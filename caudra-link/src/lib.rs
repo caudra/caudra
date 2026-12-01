@@ -26,9 +26,11 @@ pub use link::{
     Negotiated, OpenHeader, Responder,
 };
 pub use secure::REKEY_BYTES;
-pub use trust::{AddressKind, HubAddress, HubPin, HubPins, HubTrust, TrustState};
+pub use trust::{
+    AddressKind, Enrollment, HubAddress, HubPin, HubPins, HubTrust, Management, TrustState,
+};
 
-pub const WIRE_VERSION: u16 = 7;
+pub const WIRE_VERSION: u16 = 8;
 pub const MAX_RECORD: usize = 65_535;
 pub const MAX_PLAINTEXT: usize = 16 * 1024;
 pub const MAX_HANDSHAKE: usize = 4096;

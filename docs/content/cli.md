@@ -62,9 +62,10 @@ Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this mac
 | Flag | Description |
 |------|-------------|
 | `--from <LABEL>` | The sender name recipients see, `script` by default. Rate limits and duplicate checks count each label as one sender |
+| `--key <KEY>` | A [retry key](/docs/messaging/#retry-keys). Running the command again with the same key and message prints the first receipt instead of sending a second copy |
 | `--json` | Print the receipt as one JSON object |
 
-Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2. Other failures exit 1, such as a disabled experiment, no hub, an unknown name, or a history that cannot record the message.
+Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2, an invalid `--key` among them. Other failures exit 1, such as a disabled experiment, no hub, an unknown name, a history that cannot record the message, or a `--key` already used for another message.
 
 `log` prints recorded messages oldest first, the newest 20 by default:
 
@@ -74,7 +75,7 @@ Each send prints a receipt with one line per recipient and its [delivery status]
 | `--broadcast` | Only broadcasts |
 | `--with <NAME>` | Only direct messages to or from the session that held this messaging name |
 | `-n`, `--limit <COUNT>` | How many of the newest messages to print, from 1 to 1000 |
-| `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients` |
+| `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients`. A [thread](/docs/messaging/#threads) reply adds `thread`, with the `seq` and `message_id` of its `root` and `parent` |
 
 The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids. `caudra message` rejects `--ephemeral` and remote Workcell selectors.
 
@@ -724,14 +725,17 @@ In a terminal of the [web UI](/docs/serve/#terminals), opens each file as a tab 
 ### `caudra link`
 
 ```bash
-caudra link '<url>' --label box
+caudra link '<url>' --label box [--no-manage]
 caudra link
 caudra link list
 caudra link status [<hub>]
+caudra link manage <hub>
+caudra link manage --none
+caudra link limits [--root <dir>]... [--allow-new-sessions <bool>] [--max-permission-mode <mode>] [--service <service>]... [--reset]
 caudra link remove <hub>
 ```
 
-Pair this machine with a hub using the invitation `<url>` that `caudra serve pair --node` prints on that hub. `--label` names the hub. Otherwise, its name is its host and port. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, and URL. `caudra link status` prints each hub's label and whether it is `paired`, `pending`, `expired`, or `revoked`, with the time. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and stops reconnecting to it. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+Pair this machine with a hub using the invitation `<url>` that `caudra serve pair --node` prints on that hub. `--label` names the hub. Otherwise, its name is its host and port. The hub [manages](/docs/serve/#manage-a-node) this machine when no other hub does, unless you add `--no-manage`. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, URL, and whether it manages this machine. `caudra link status` prints each hub's label, whether it is `paired`, `pending`, `expired`, or `revoked`, with the time, and whether it manages this machine. `caudra link manage <hub>` hands management to the hub named by id or label, and `caudra link manage --none` stops every hub from managing this machine. `caudra link limits` prints or changes this machine's own [link limits](/docs/serve/#link-limits) while no hub manages it. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and stops reconnecting to it. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
 
 ### `caudra node`
 
@@ -742,7 +746,7 @@ caudra node --hub box
 caudra node --name build-box
 ```
 
-Serves this machine's sessions, projects, files, terminals, and browser to the hubs it paired with, inside its roots and the [`[link]`](/docs/configuration/#link) policy, and prints `Caudra node ready`. Each `--root` replaces `[link] roots`, which default to the current directory. Each `--hub` names a paired hub to link to, by id or label, and replaces `[link] hubs`. Without `--hub` or `[link] hubs`, it links to every paired hub that has not revoked it. `--name` gives the name a hub lists this machine under, from its first link until someone renames the node on the hub. It defaults to the host name. A name has 1 to 64 characters, not all spaces, and no control characters, and any other name fails with code 2. It dials each hub again after a lost link and runs until you stop it, or until every hub it paired with has revoked it or was removed. It exits with code 1, before anything dials, when no hub is left to link to, a `--hub` names no paired hub, or the link storage is not private. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+Serves this machine's sessions, projects, files, terminals, and browser to the hubs it paired with, inside its [link limits](/docs/serve/#link-limits), and prints `Caudra node ready`. Each `--root` replaces the roots of the machine's own link limits for this process, which default to the current directory. Each `--hub` names a paired hub to link to, by id or label, and replaces `[link] hubs`. Without `--hub` or `[link] hubs`, it links to every paired hub that has not revoked it. `--name` gives the name a hub lists this machine under, from its first link until someone renames the node on the hub. It defaults to the host name. A name has 1 to 64 characters, not all spaces, and no control characters, and any other name fails with code 2. It dials each hub again after a lost link and runs until you stop it, or until every hub it paired with has revoked it or was removed. It exits with code 1, before anything dials, when no hub is left to link to, a `--hub` names no paired hub, or the link storage is not private. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
 
 ### `caudra index`
 

@@ -120,6 +120,7 @@ pub mod global_file;
 pub mod images;
 pub mod interpolation;
 pub mod link;
+pub mod link_limits;
 pub mod mcp;
 pub mod memory;
 pub mod migration;
@@ -131,6 +132,7 @@ pub mod providers;
 pub mod push;
 pub mod sandbox;
 pub mod serve;
+pub mod settings;
 pub mod settings_file;
 pub mod shell_env;
 pub mod steering;
@@ -261,6 +263,10 @@ pub const DEFAULT_SKILL_MATTPOCOCK: bool = false;
 /// Off, like the other packs: Emil Kowalski's skills are a third-party design
 /// workflow, and turning them on also adds their `/emil:` commands.
 pub const DEFAULT_SKILL_EMIL: bool = false;
+/// Off, like the other packs: Anthropic's knowledge-work skills serve roles
+/// outside engineering, and turning them on also adds their `/knowledge-work:`
+/// commands.
+pub const DEFAULT_SKILL_KNOWLEDGE_WORK: bool = false;
 const SKILL_PLUGIN_DEV_FIELD: &str = "plugin_dev";
 const SKILL_AUTOMATION_DEV_FIELD: &str = "automation_dev";
 const SKILL_DOCS_FIELD: &str = "docs";
@@ -268,7 +274,8 @@ const SKILL_TYPST_FIELD: &str = "typst";
 const SKILL_PSTACK_FIELD: &str = "pstack";
 const SKILL_MATTPOCOCK_FIELD: &str = "mattpocock";
 const SKILL_EMIL_FIELD: &str = "emil";
-const SKILL_FIELDS: [&str; 7] = [
+const SKILL_KNOWLEDGE_WORK_FIELD: &str = "knowledge_work";
+const SKILL_FIELDS: [&str; 8] = [
     SKILL_PLUGIN_DEV_FIELD,
     SKILL_AUTOMATION_DEV_FIELD,
     SKILL_DOCS_FIELD,
@@ -276,6 +283,7 @@ const SKILL_FIELDS: [&str; 7] = [
     SKILL_PSTACK_FIELD,
     SKILL_MATTPOCOCK_FIELD,
     SKILL_EMIL_FIELD,
+    SKILL_KNOWLEDGE_WORK_FIELD,
 ];
 const TASK_MAX_CONCURRENT_FIELD: &str = "max_concurrent";
 pub const DEFAULT_TASK_MAX_CONCURRENT: usize = 8;
@@ -362,6 +370,7 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the builtin caudra-plugin-dev skill for writing caudra plugins. Needs `experimental.lua_plugins`.",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: SKILL_AUTOMATION_DEV_FIELD,
@@ -372,6 +381,7 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the builtin caudra-automation-dev skill for writing automations. Needs `experimental.automations`.",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: SKILL_DOCS_FIELD,
@@ -382,6 +392,7 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the builtin caudra-docs skill: this build's user documentation, loaded one page or section at a time.",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: SKILL_TYPST_FIELD,
@@ -392,6 +403,7 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the builtin typst skill: Typst syntax, fixes for common errors, and templates for reports, letters, invoices, CVs, slides, papers and math.",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: SKILL_PSTACK_FIELD,
@@ -402,6 +414,7 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:` commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles, and its scripts as `pstack` calls in `code`.",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: SKILL_MATTPOCOCK_FIELD,
@@ -412,6 +425,7 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer Matt Pocock's bundled skills (grilling, TDD, diagnosing bugs, code review, specs, tickets): the `mattpocock` skill and the `/mattpocock:` commands.",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: SKILL_EMIL_FIELD,
@@ -422,6 +436,18 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer Emil Kowalski's bundled design-engineering skills (animation, motion review, UI stress tests, prototypes, mobile polish, Swift): the `emil` skill and the `/emil:` commands.",
+        ..ConfigField::SHARED
+    },
+    ConfigField {
+        name: SKILL_KNOWLEDGE_WORK_FIELD,
+        ty: "boolean",
+        default: ConfigValue::Bool(DEFAULT_SKILL_KNOWLEDGE_WORK),
+        min: None,
+        max: None,
+        env: None,
+        choices: &[],
+        description: "Offer Anthropic's bundled knowledge-work skills (sales, support, product, marketing, legal, finance, data, HR, operations, design, research, small business): the `knowledge-work` skill and the `/knowledge-work:` commands.",
+        ..ConfigField::SHARED
     },
 ];
 
@@ -439,6 +465,7 @@ pub const NATIVE_PLUGIN_OPTIONS: &[(&str, &[ConfigField])] = &[
             env: None,
             choices: &[],
             description: "Refuse to index files larger than this many MiB.",
+            ..ConfigField::SHARED
         }],
     ),
     ("skill", SKILL_OPTIONS),
@@ -453,6 +480,7 @@ pub const NATIVE_PLUGIN_OPTIONS: &[(&str, &[ConfigField])] = &[
             env: None,
             choices: &[],
             description: "Max concurrently running subagents.",
+            ..ConfigField::SHARED
         }],
     ),
 ];
@@ -691,6 +719,40 @@ pub struct ConfigField {
     /// Every value a string key accepts, as the file spells them; empty when any string goes.
     pub choices: &'static [&'static str],
     pub description: &'static str,
+    /// Whether the value can be a credential, so nothing outside the file may show it.
+    pub secret: bool,
+    pub scope: FieldScope,
+}
+
+/// The config files that may set a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldScope {
+    Global,
+    Project,
+    Both,
+}
+
+impl ConfigField {
+    /// What a literal leaves out for a key that holds no credential and that both the global
+    /// and a project file may set.
+    pub const SHARED: Self = Self {
+        name: "",
+        ty: "",
+        default: ConfigValue::Unset,
+        min: None,
+        max: None,
+        env: None,
+        choices: &[],
+        description: "",
+        secret: false,
+        scope: FieldScope::Both,
+    };
+    /// The same for a key only the global file may set.
+    pub const GLOBAL: Self = Self {
+        scope: FieldScope::Global,
+        ..Self::SHARED
+    };
 }
 
 pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
@@ -703,6 +765,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Start every session with YOLO mode, which skips permission prompts while deny rules still apply. Global config only",
+        ..ConfigField::GLOBAL
     },
     ConfigField {
         name: "always_auto",
@@ -713,6 +776,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Start every session with Auto permission mode, which keeps required prompts and screens unmatched calls. Global config only. Screening runs only while a decision endpoint is active",
+        ..ConfigField::GLOBAL
     },
     ConfigField {
         name: "always_fast",
@@ -723,6 +787,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Start every session with fast mode, on the models that sell a fast tier (ignored otherwise)",
+        ..ConfigField::SHARED
     },
     ConfigField {
         name: "always_thinking",
@@ -733,6 +798,7 @@ pub const TOP_LEVEL_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Start every session with extended thinking (true/\"adaptive\", \"off\", an effort level (\"minimal\" to \"max\"), or a token budget)",
+        ..ConfigField::SHARED
     },
 ];
 
@@ -800,8 +866,6 @@ pub enum ConfigError {
     Serve(#[from] serve::ServeConfigError),
     #[error(transparent)]
     CodeIntel(#[from] code_intel::CodeIntelConfigError),
-    #[error(transparent)]
-    Link(#[from] link::LinkConfigError),
     #[error(transparent)]
     Memory(#[from] memory::MemoryConfigError),
     #[error(transparent)]
@@ -1275,7 +1339,7 @@ impl RawConfig {
             autopilot: AutopilotConfig::from_file(self.autopilot.unwrap_or_default()),
             web: WebConfig::from_file(self.web.unwrap_or_default())?,
             serve: ServeConfig::from_file(self.serve.unwrap_or_default())?,
-            link: LinkConfig::from_file(self.link.unwrap_or_default())?,
+            link: LinkConfig::from_file(self.link.unwrap_or_default()),
             connect: ConnectConfig::from_file(self.connect.unwrap_or_default())?,
             push: PushConfig::from_file(self.push.unwrap_or_default()),
             permissions: PermissionsConfig::default(),
@@ -1415,6 +1479,8 @@ impl RawConfig {
             pstack: self.skill_flag(SKILL_PSTACK_FIELD, DEFAULT_SKILL_PSTACK)?,
             mattpocock: self.skill_flag(SKILL_MATTPOCOCK_FIELD, DEFAULT_SKILL_MATTPOCOCK)?,
             emil: self.skill_flag(SKILL_EMIL_FIELD, DEFAULT_SKILL_EMIL)?,
+            knowledge_work: self
+                .skill_flag(SKILL_KNOWLEDGE_WORK_FIELD, DEFAULT_SKILL_KNOWLEDGE_WORK)?,
         })
     }
 
@@ -2167,6 +2233,7 @@ impl PermissionsFileConfig {
         env: None,
         choices: &[],
         description: "What a call that no rule matches does: `allow`, `deny`, or `prompt`. `allow` acts as `prompt` and waits in /permissions for review, and a project cannot weaken a global `deny`",
+        ..ConfigField::SHARED
     }];
 }
 
@@ -2181,6 +2248,7 @@ impl ToolPermissions {
             env: None,
             choices: &[],
             description: "Scopes the tool may use without asking, such as `[\"git status *\"]`, or `true` for every call. Only shell allows grant access, and a project shell allow waits until you trust the project policy. Other allows wait in /permissions for review",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "ask",
@@ -2191,6 +2259,7 @@ impl ToolPermissions {
             env: None,
             choices: &[],
             description: "Scopes that always ask, such as `[\"git push *\"]`, or `true` for every call",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "deny",
@@ -2201,6 +2270,7 @@ impl ToolPermissions {
             env: None,
             choices: &[],
             description: "Scopes the tool may never use, such as `[\"rm -rf *\"]`, or `true` for every call. A deny in either file blocks the whole call",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "default",
@@ -2211,6 +2281,7 @@ impl ToolPermissions {
             env: None,
             choices: &[],
             description: "What a call of this tool that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default`",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: READ_ONLY_KEY,
@@ -2221,6 +2292,7 @@ impl ToolPermissions {
             env: None,
             choices: &[],
             description: "Vouches that this plugin tool changes nothing, so it runs in plan mode and read-only agents. Only your global file counts, and it applies once you approve it in /permissions. Ask and deny rules still apply. It has no effect on Caudra's own tools",
+            ..ConfigField::GLOBAL
         },
     ];
 }
@@ -2236,6 +2308,7 @@ impl McpPermissions {
             env: None,
             choices: &[],
             description: "Tools to allow without asking: a list of names, one name, `\"*\"` for every tool, or `true` for every tool. MCP allows wait in /permissions for review",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "ask",
@@ -2246,6 +2319,7 @@ impl McpPermissions {
             env: None,
             choices: &[],
             description: "Tools that always ask, in the same forms as `allow`",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "deny",
@@ -2256,6 +2330,7 @@ impl McpPermissions {
             env: None,
             choices: &[],
             description: "Tools the model may never call, in the same forms as `allow`. `false` in any of the three adds nothing",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "default",
@@ -2266,6 +2341,7 @@ impl McpPermissions {
             env: None,
             choices: &[],
             description: "What a call to a tool of this server that no rule matches does: `allow`, `deny`, or `prompt`. Unset follows the top-level `default`",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: READ_ONLY_KEY,
@@ -2276,6 +2352,7 @@ impl McpPermissions {
             env: None,
             choices: &[],
             description: "Tools you vouch change nothing, in the same forms as `allow`, so they run in plan mode and read-only agents. Only your global file counts, and only for the server defined in your global mcp.toml. It applies once you approve it in /permissions, and ask and deny rules still apply",
+            ..ConfigField::GLOBAL
         },
     ];
 }
@@ -3106,6 +3183,7 @@ pub struct MessagingConfig {
     #[config(
         default = DEFAULT_HISTORY_DAYS,
         min = MIN_HISTORY_LIMIT,
+        scope = "global",
         desc = "Days the hub's message history keeps a message. The newest message on each topic outlives this until `history_max_messages` evicts it. Read from the global config of the hub's machine only"
     )]
     pub history_days: u64,
@@ -3113,6 +3191,7 @@ pub struct MessagingConfig {
     #[config(
         default = DEFAULT_HISTORY_MAX_MESSAGES,
         min = MIN_HISTORY_LIMIT,
+        scope = "global",
         desc = "Most messages the hub's message history keeps, dropping the oldest first. Read from the global config of the hub's machine only"
     )]
     pub history_max_messages: u64,
@@ -3324,6 +3403,7 @@ pub struct AgentConfig {
         default_doc = "running",
         desc = "Keep the prompt cache from expiring by re-sending the last request with no output, on the Anthropic API only: `running` while a run waits on a long tool, subagent, question or permission prompt, `idle` also for up to 30 minutes after it ends, `off` never. Each refresh is billed as a cache read. Global config only",
         choices = ["off", "running", "idle"],
+        scope = "global",
     )]
     pub cache_warming: CacheWarmingMode,
 
@@ -3515,6 +3595,7 @@ pub struct BuiltinSkills {
     pub pstack: bool,
     pub mattpocock: bool,
     pub emil: bool,
+    pub knowledge_work: bool,
 }
 
 impl Default for BuiltinSkills {
@@ -3527,6 +3608,7 @@ impl Default for BuiltinSkills {
             pstack: DEFAULT_SKILL_PSTACK,
             mattpocock: DEFAULT_SKILL_MATTPOCOCK,
             emil: DEFAULT_SKILL_EMIL,
+            knowledge_work: DEFAULT_SKILL_KNOWLEDGE_WORK,
         }
     }
 }
@@ -3537,6 +3619,7 @@ impl BuiltinSkills {
             pstack: self.pstack,
             mattpocock: self.mattpocock,
             emil: self.emil,
+            knowledge_work: self.knowledge_work,
         }
     }
 }
@@ -3548,6 +3631,7 @@ pub struct SkillPacks {
     pub pstack: bool,
     pub mattpocock: bool,
     pub emil: bool,
+    pub knowledge_work: bool,
 }
 
 #[derive(Debug, Clone, ConfigSection)]
@@ -3781,6 +3865,7 @@ impl SnapshotsConfig {
             env: None,
             choices: &[],
             description: "Record each tool call's file changes so file revert can undo them, locally and remotely. `false` turns recording and file revert off and keeps records already made. `--no-snapshots` overrides this for one run",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "max_bytes_mb",
@@ -3791,6 +3876,7 @@ impl SnapshotsConfig {
             env: None,
             choices: &[],
             description: "Most file data one change record may cover, and the size each workspace's change store is trimmed to. A record over it is refused and its call runs unrecorded. Values above the store's limit are lowered to it, and locally that limit is the default",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "max_files",
@@ -3801,6 +3887,7 @@ impl SnapshotsConfig {
             env: None,
             choices: &[],
             description: "Most files one change record may cover, counted after ignore rules. A record over it is refused and its call runs unrecorded. Values above the store's limit are lowered to it, and locally that limit is the default",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "max_file_bytes_mb",
@@ -3811,6 +3898,7 @@ impl SnapshotsConfig {
             env: None,
             choices: &[],
             description: "Largest file a change record stores. A larger file is left unrecorded, and a file revert across a call that changed it stops with a conflict. Values above the store's limit are lowered to it, and locally that limit is the default",
+            ..ConfigField::SHARED
         },
     ];
 
@@ -3869,6 +3957,7 @@ impl RetentionConfig {
             env: None,
             choices: &["directory", "none"],
             description: "Evaluate policies per working directory (`directory`) or across every session (`none`)",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "sweep_interval_hours",
@@ -3879,6 +3968,7 @@ impl RetentionConfig {
             env: None,
             choices: &[],
             description: "Hours between background sweeps. A sweep reclaims freed space, and applies `trim` and `forget` when they are set. `0` disables the sweep, and `caudra storage` commands still work",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "trim",
@@ -3889,6 +3979,7 @@ impl RetentionConfig {
             env: None,
             choices: &[],
             description: "Sessions outside this policy lose file revert, retained tool outputs, archives, and large rich outputs but stay resumable. Empty means never trim automatically",
+            ..ConfigField::SHARED
         },
         ConfigField {
             name: "forget",
@@ -3899,6 +3990,7 @@ impl RetentionConfig {
             env: None,
             choices: &[],
             description: "Sessions outside this policy are deleted. Empty means never delete automatically",
+            ..ConfigField::SHARED
         },
     ];
 
@@ -3950,12 +4042,12 @@ pub struct TelemetryConfig {
     pub protocol: Option<String>,
 
     #[config(default = None, ty = "string",
-             env = "OTEL_EXPORTER_OTLP_ENDPOINT",
+             env = "OTEL_EXPORTER_OTLP_ENDPOINT", secret,
              desc = "Collector endpoint. HTTP appends `/v1/metrics` and `/v1/logs`")]
     pub endpoint: Option<String>,
 
     #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_EXPORTER_OTLP_HEADERS",
+             env = "OTEL_EXPORTER_OTLP_HEADERS", secret,
              desc = "Extra headers sent with every export")]
     pub headers: Option<BTreeMap<String, String>>,
 
@@ -3975,12 +4067,12 @@ pub struct TelemetryConfig {
     pub metrics_protocol: Option<String>,
 
     #[config(default = None, ty = "string",
-             env = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+             env = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", secret,
              desc = "Metrics-only endpoint, used verbatim with no path appended")]
     pub metrics_endpoint: Option<String>,
 
     #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+             env = "OTEL_EXPORTER_OTLP_METRICS_HEADERS", secret,
              desc = "Metrics-only headers, merged over `headers`")]
     pub metrics_headers: Option<BTreeMap<String, String>>,
 
@@ -3995,12 +4087,12 @@ pub struct TelemetryConfig {
     pub logs_protocol: Option<String>,
 
     #[config(default = None, ty = "string",
-             env = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+             env = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", secret,
              desc = "Logs-only endpoint, used verbatim with no path appended")]
     pub logs_endpoint: Option<String>,
 
     #[config(default = None, ty = "table", default_doc = "{}",
-             env = "OTEL_EXPORTER_OTLP_LOGS_HEADERS",
+             env = "OTEL_EXPORTER_OTLP_LOGS_HEADERS", secret,
              desc = "Logs-only headers, merged over `headers`")]
     pub logs_headers: Option<BTreeMap<String, String>>,
 
@@ -4188,6 +4280,7 @@ impl AutomationsConfig {
             env: None,
             choices: &[],
             description: "Most turns automations may start in one session per rolling hour, shared by all of its automations",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: MAX_UNATTENDED_TURNS_FIELD,
@@ -4198,6 +4291,7 @@ impl AutomationsConfig {
             env: None,
             choices: &[],
             description: "Stop automation-started turns after this many since the last human input. Human input resets the count, and unset means no cap",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: ALLOW_PRIVATE_NETWORK_FIELD,
@@ -4208,6 +4302,7 @@ impl AutomationsConfig {
             env: None,
             choices: &[],
             description: "Let `http()` in automations reach loopback and private network hosts. Without it, automations reach public hosts only",
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -4296,6 +4391,7 @@ impl AutopilotConfig {
             env: None,
             choices: &[],
             description: "Most continuations autopilot may send per engagement before it ends. `0` removes the limit",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: MAX_COST_FIELD,
@@ -4306,6 +4402,7 @@ impl AutopilotConfig {
             env: None,
             choices: &[],
             description: "Most spending in USD per autopilot engagement, counting API-billed spend only. Must be positive, and unset means no cap",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: MAX_MINUTES_FIELD,
@@ -4316,6 +4413,7 @@ impl AutopilotConfig {
             env: None,
             choices: &[],
             description: "Most wall-clock minutes per autopilot engagement while the session is open. Unset means no cap",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: ERROR_RETRIES_FIELD,
@@ -4326,6 +4424,7 @@ impl AutopilotConfig {
             env: None,
             choices: &[],
             description: "Retries for transient provider errors during an autopilot engagement",
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -5217,7 +5316,6 @@ mod tests {
     use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersionError};
     use crate::connect::RelayChoice;
     use crate::decisions::{DecisionEndpoint, DecisionProtocol};
-    use caudra_storage::sessions::PermissionMode;
     use std::{env, fs};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -5727,10 +5825,10 @@ mod tests {
     #[test]
     fn global_layers_merge_link_key_by_key() {
         let mut raw: RawConfig = toml::from_str("[link]\nauto_local = false").unwrap();
-        raw.merge_global(toml::from_str("[link]\nmax_permission_mode = 'ask'").unwrap());
+        raw.merge_global(toml::from_str("[link]\nmail_hub = 'home'").unwrap());
         let link = raw.into_config(false).unwrap().link;
         assert!(!link.auto_local);
-        assert_eq!(link.max_permission_mode, PermissionMode::Ask);
+        assert_eq!(link.mail_hub.as_deref(), Some("home"));
     }
 
     #[test]
@@ -5906,7 +6004,6 @@ mod tests {
     #[test_case("storage", StorageConfig::FIELDS; "storage")]
     #[test_case("storage.retention", RetentionConfig::FIELDS; "storage_retention")]
     #[test_case("worktrees", WorktreesConfig::FIELDS; "worktrees")]
-    #[test_case("link", LinkConfig::FIELDS; "link")]
     #[test_case("code_intel", CodeIntelConfig::FIELDS; "code_intel")]
     fn every_listed_choice_parses_and_nothing_else(table: &str, fields: &[ConfigField]) {
         assert!(fields.iter().any(|field| !field.choices.is_empty()));
@@ -8728,9 +8825,10 @@ allow = [\"list_issues\"]
     #[test_case("pstack = true", BuiltinSkills { pstack: true, ..BuiltinSkills::default() } ; "pstack_alone")]
     #[test_case("mattpocock = true", BuiltinSkills { mattpocock: true, ..BuiltinSkills::default() } ; "mattpocock_alone")]
     #[test_case("emil = true", BuiltinSkills { emil: true, ..BuiltinSkills::default() } ; "emil_alone")]
+    #[test_case("knowledge_work = true", BuiltinSkills { knowledge_work: true, ..BuiltinSkills::default() } ; "knowledge_work_alone")]
     #[test_case(
-        "plugin_dev = true\nautomation_dev = false\ndocs = false\ntypst = false\npstack = true\nmattpocock = true\nemil = true",
-        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, typst: false, pstack: true, mattpocock: true, emil: true } ;
+        "plugin_dev = true\nautomation_dev = false\ndocs = false\ntypst = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = true",
+        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, typst: false, pstack: true, mattpocock: true, emil: true, knowledge_work: true } ;
         "all"
     )]
     fn skill_flags_are_read_independently(options: &str, expected: BuiltinSkills) {
@@ -9427,6 +9525,17 @@ allow = [\"list_issues\"]
 
         assert_eq!(permissions.default, DefaultEffect::Prompt);
         assert!(permissions.read_only_tools.is_empty());
+    }
+
+    /// As [`a_project_read_only_vouch_is_ignored`] enforces.
+    #[test_case(ToolPermissions::FIELDS ; "plugin_tool")]
+    #[test_case(McpPermissions::FIELDS ; "mcp_server")]
+    fn a_read_only_vouch_is_global_only(fields: &[ConfigField]) {
+        let read_only = fields
+            .iter()
+            .find(|field| field.name == READ_ONLY_KEY)
+            .unwrap();
+        assert_eq!(read_only.scope, FieldScope::Global);
     }
 
     #[test]

@@ -466,9 +466,34 @@ async function presenceStore(nodes: LinkedNode[], listed?: Promise<LinkedNode[]>
     send: (node: string, online: boolean, revoked: boolean, policy: number | null = null) =>
       opened.send(frame(NODE_EVENT, { node, online, revoked, instances: online ? instances(policy === null ? null : { ...POLICY, revision: policy }) : [] })),
     sendOpening: (presences: NodePresence[]) => opened.send(frame(NODES_EVENT, presences)),
+    tell: (presence: NodePresence) => opened.send(frame(NODE_EVENT, presence)),
     listings: () => listings,
+    listed: () => {
+      const listing = store.getState().nodeListing
+      return listing?.kind === "listed" ? listing.nodes.find((node) => node.id === NODE) : undefined
+    },
   }
 }
+
+test("a node that hands the hub management is listed as managed without listing again", async () => {
+  const { tell, listed, listings } = await presenceStore([{ ...LINKED, managed: false, no_manage: true }])
+
+  tell({ node: NODE, online: true, revoked: false, instances: [], management: "managing" })
+  await until(() => listed()?.managed === true)
+  await settled()
+
+  expect(listed()?.no_manage).toBe(false)
+  expect(listings()).toBe(0)
+})
+
+test("a node that tried to link speaking another wire version reaches the page as a version mismatch until it links", async () => {
+  const { tell, reach } = await presenceStore([LINKED])
+
+  tell({ node: NODE, online: false, revoked: false, instances: [], incompatible: true })
+  await until(() => reach() === "version")
+  tell({ node: NODE, online: true, revoked: false, instances: [] })
+  await until(() => reach() === "online")
+})
 
 test("the nodes a stream opens with apply on top of the list", async () => {
   const { reach, sendOpening, listings } = await presenceStore([{ ...LINKED, online: false }])

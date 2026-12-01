@@ -174,6 +174,16 @@ export function snippetEnding(outcome: Outcome): string | null {
   }
 }
 
+/** One line for the promises a snippet let reject with nothing awaiting
+ * them: how many, and the first. */
+export function snippetUnobserved(unobserved: OutputOf<"Code">["unobserved"]): string | null {
+  const first = unobserved?.rejections?.[0]
+  if (!first) return null
+  const count = (unobserved?.rejections?.length ?? 0) + (unobserved?.more ?? 0)
+  const code = first.code ? ` (${first.code})` : ""
+  return `${count} unawaited ${count === 1 ? "rejection" : "rejections"}: ${first.name}${code}: ${first.message}`
+}
+
 /** The snippet a call runs, from its input, for a run whose output has not said it yet. */
 export function snippetSource(input: unknown): string {
   return typeof input === "object" && input !== null && "code" in input && typeof input.code === "string" ? input.code : ""

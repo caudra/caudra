@@ -42,7 +42,7 @@ fn a_workbook_round_trips_through_the_binarys_engine(engine: Engine) {
         "{:?}",
         called.outcome
     );
-    let opened = engine.open(&saved.unwrap()).unwrap();
+    let opened = engine.open(&saved.unwrap(), false).unwrap();
     let xlsx = engine.save(&opened.encoded).unwrap();
     assert_eq!(Book::load(&xlsx).unwrap().shown(0, 2, 1), PRODUCT);
 }
@@ -50,7 +50,7 @@ fn a_workbook_round_trips_through_the_binarys_engine(engine: Engine) {
 #[test]
 fn a_workbook_computing_past_the_time_limit_is_refused() {
     assert_eq!(
-        engine(SHORT).open(&slow(&created())).err(),
+        engine(SHORT).open(&slow(&created()), false).err(),
         Some(SheetError::TimeLimit(SHORT.time.as_secs()))
     );
 }

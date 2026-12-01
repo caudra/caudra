@@ -94,6 +94,7 @@ use crate::prompt::AUTOMATIONS_MARKER;
 use crate::restart::is_resume_nudge;
 use crate::secrets::SessionSecrets;
 use crate::session::persist::turn_usage;
+use crate::skill_pack;
 use crate::template::Vars;
 use crate::tools::ToolFilter;
 use crate::tools::native::drawing;
@@ -101,7 +102,7 @@ use crate::tools::native::peers::WORK_NAME;
 use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::native::report_to_parent::GUIDANCE_PREFIX;
 use crate::tools::native::sheet::{self, ComparedSheets};
-use crate::tools::native::skill;
+use crate::tools::native::skill::{self, SkillInventoryEntry, SkillScope};
 use crate::tools::{
     BATCH_TOOL_NAME, CODE_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME,
     TASK_TOOL_NAME, TODOWRITE_TOOL_NAME,
@@ -250,6 +251,8 @@ const SKILL_NONE_CRITERION: &str = "No listed skill covers the request";
 const REQUEST_EXCERPT_BYTES: usize = 1_200;
 const DESCRIPTION_EXCERPT_BYTES: usize = 320;
 const MAX_SUGGESTION_CANDIDATES: usize = 8;
+/// Separates a pack from its skill in a suggested name, `knowledge-work/sales/call-prep`.
+const SKILL_ADDRESS_SEPARATOR: char = '/';
 const SKILL_SUGGESTED: &str = "suggested skill";
 const SKILL_FALLBACK: &str = "suggested no skill";
 /// Most of the likeliest skills a quiet suggestion reports.
@@ -4359,11 +4362,7 @@ impl<'h> Agent<'h> {
             let loaded = loaded_skills(self.history.transcript());
             let inventory = skill::inventory(&self.registry)
                 .into_iter()
-                .map(|skill| SuggestionCandidate {
-                    name: skill.name,
-                    description: skill.description,
-                    example: None,
-                })
+                .flat_map(suggestion_candidates)
                 .collect();
             match skill_shortlist(task, inventory, &loaded) {
                 Ok(skills) => {
@@ -5568,16 +5567,42 @@ fn question_nudge_request(history: &History) -> Option<&str> {
 }
 
 /// A page or search such as `caudra-docs/tools#shell` counts as loading its
-/// skill, so suggestions stop offering it.
+/// skill, so suggestions stop offering it. A pack's page counts as loading
+/// the pack skill it belongs to, and its index, areas and searches as none.
 fn loaded_skills<'a>(history: impl IntoIterator<Item = &'a HistoryItem>) -> BTreeSet<String> {
     successful_inputs(history, SKILL_TOOL_NAME)
         .filter_map(|input| input.get("name")?.as_str())
-        .map(|name| {
-            skill::split_address(name)
-                .map_or(name, |(parent, _)| parent)
-                .to_owned()
+        .filter_map(|name| {
+            let parent = skill::split_address(name).map_or(name, |(parent, _)| parent);
+            match skill_pack::is_pack(parent) {
+                true => skill_pack::skill_at(name),
+                false => Some(parent.to_owned()),
+            }
         })
         .collect()
+}
+
+/// What the suggestion may offer for one skill of the inventory: a builtin
+/// pack's single skills in place of the pack, any other skill as itself.
+fn suggestion_candidates(skill: SkillInventoryEntry) -> Vec<SuggestionCandidate> {
+    let pack = (skill.scope == SkillScope::Builtin)
+        .then(|| skill_pack::suggested_skills(&skill.name))
+        .flatten();
+    match pack {
+        Some(skills) => skills
+            .into_iter()
+            .map(|skill| SuggestionCandidate {
+                name: skill.address,
+                description: skill.description,
+                example: None,
+            })
+            .collect(),
+        None => vec![SuggestionCandidate {
+            name: skill.name,
+            description: skill.description,
+            example: None,
+        }],
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5826,17 +5851,18 @@ pub(crate) fn skill_shortlist(
     inventory: Vec<SuggestionCandidate>,
     loaded: &BTreeSet<String>,
 ) -> Result<Vec<SuggestionCandidate>, Skip> {
-    let named: BTreeSet<_> = task
+    let lowercase = task.to_lowercase();
+    let named: BTreeSet<_> = lowercase
         .split(|character: char| {
             !character.is_alphanumeric() && character != '-' && character != '_'
         })
         .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
         .collect();
-    if inventory
-        .iter()
-        .any(|skill| named.contains(&skill.name.to_lowercase()))
-    {
+    if inventory.iter().any(|skill| {
+        let name = skill.name.to_lowercase();
+        named.contains(name.as_str())
+            || (name.contains(SKILL_ADDRESS_SEPARATOR) && lowercase.contains(&name))
+    }) {
         return Err(Skip::Named);
     }
     let english = caudra_language::is_english(task);
@@ -6663,6 +6689,21 @@ mod tests {
     const MESSAGE_TASK: &str = "message @lead that the build is green";
     const MESSAGE_REMINDER: &str = "<system-reminder>\nThe code tool's `messaging` module may help with this request, e.g. `messaging.send`. Run `await help(\"messaging\")` in a `code` snippet for its calls.\n</system-reminder>";
     const SKILL_TASK: &str = "testing ";
+    const PACK_SKILL: &str = "knowledge-work/sales/call-prep";
+    const PACK_COMMAND_TASK: &str = "Load the `knowledge-work/sales/call-prep` skill with the `skill` tool and follow it.\n\nAcme";
+    const PACK_ADDRESS_TASK: &str = "follow knowledge-work/sales/call-prep for Acme";
+    const SHARED_PACK_SKILLS: [&str; 2] = [
+        "knowledge-work/marketing/competitive-brief",
+        "knowledge-work/product-management/competitive-brief",
+    ];
+    const SHARED_SKILL_DESCRIPTION: &str = "a competitive brief on a rival";
+    const SHARED_SKILL_TASK: &str = "write a competitive-brief on our rival";
+    const PACKS: [&str; 4] = [
+        caudra_pstack::NAME,
+        caudra_mattpocock::NAME,
+        caudra_emil::NAME,
+        caudra_knowledge_work::NAME,
+    ];
     const LONG_TASK_REPEATS: usize = 400;
     const RANKING_TASK: &str = "testing fixtures";
     const RANKED_FIRST: &str = "zeta-helper";
@@ -8333,6 +8374,89 @@ mod tests {
         let loaded = loaded_skills(&history.transcript_items());
         assert_eq!(loaded.len(), expected);
         assert_eq!(loaded.contains(DECISION_SKILL), !is_error);
+    }
+
+    #[test_case("knowledge-work/sales/call-prep", Some(PACK_SKILL); "pack_skill")]
+    #[test_case("knowledge-work/sales/call-prep/references/questions.md", Some(PACK_SKILL); "pack_skill_page")]
+    #[test_case("knowledge-work/sales", None; "pack_area")]
+    #[test_case("knowledge-work", None; "pack_index")]
+    #[test_case("knowledge-work?forecast", None; "pack_search")]
+    #[test_case("caudra-docs/tools#shell", Some("caudra-docs"); "plain_skill_page")]
+    fn a_load_marks_the_skill_it_belongs_to(address: &str, expected: Option<&str>) {
+        let history = History::new(skill_load(address, false));
+        let loaded = loaded_skills(&history.transcript_items());
+        assert_eq!(loaded, BTreeSet::from_iter(expected.map(str::to_owned)));
+    }
+
+    fn inventory_entry(name: &str, scope: SkillScope) -> SkillInventoryEntry {
+        SkillInventoryEntry {
+            name: name.into(),
+            description: DECISION_SKILL_TASK.into(),
+            location: String::new(),
+            scope,
+        }
+    }
+
+    #[test]
+    fn a_builtin_pack_is_offered_as_its_single_skills() {
+        let names: Vec<String> = suggestion_candidates(inventory_entry(
+            caudra_knowledge_work::NAME,
+            SkillScope::Builtin,
+        ))
+        .into_iter()
+        .map(|candidate| candidate.name)
+        .collect();
+        assert!(names.iter().any(|name| name == PACK_SKILL), "{names:?}");
+        assert!(!names.iter().any(|name| name == caudra_knowledge_work::NAME));
+    }
+
+    #[test_case(caudra_knowledge_work::NAME, SkillScope::User; "a_skill_of_the_pack_name")]
+    #[test_case(DECISION_SKILL, SkillScope::Builtin; "a_builtin_skill")]
+    fn any_other_skill_is_offered_as_itself(name: &str, scope: SkillScope) {
+        let candidates = suggestion_candidates(inventory_entry(name, scope));
+        let names: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.name.as_str())
+            .collect();
+        assert_eq!(names, [name]);
+    }
+
+    #[test_case(PACK_COMMAND_TASK; "its_command")]
+    #[test_case(PACK_ADDRESS_TASK; "its_address")]
+    fn a_task_naming_a_pack_skill_skips(task: &str) {
+        assert_eq!(
+            skill_shortlist(task, vec![decision_skill(PACK_SKILL)], &BTreeSet::new()),
+            Err(Skip::Named)
+        );
+    }
+
+    #[test]
+    fn a_shared_skill_name_alone_names_no_pack_skill() {
+        let candidates = SHARED_PACK_SKILLS.map(|name| SuggestionCandidate {
+            description: SHARED_SKILL_DESCRIPTION.into(),
+            ..decision_skill(name)
+        });
+        let offered = skill_shortlist(SHARED_SKILL_TASK, candidates.into(), &BTreeSet::new());
+        let names: Vec<String> = offered
+            .unwrap()
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert_eq!(names, SHARED_PACK_SKILLS);
+    }
+
+    #[test]
+    fn every_pack_skill_survives_redaction_and_names_no_command() {
+        for pack in PACKS {
+            for skill in skill_pack::suggested_skills(pack).unwrap() {
+                assert_eq!(redact_decision_text(&skill.address), skill.address);
+                assert!(
+                    !skill_reminder(&skill.address).contains(&format!("/{pack}:")),
+                    "{}",
+                    skill.address
+                );
+            }
+        }
     }
 
     #[test]

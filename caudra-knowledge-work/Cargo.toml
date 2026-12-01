@@ -1,0 +1,20 @@
+[package]
+name = "caudra-knowledge-work"
+description = "Anthropic's bundled knowledge-work skills: sales, support, product, marketing, legal, finance, data, HR, operations, design, research, and small business, translated for Caudra as addressable pages."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+caudra-skillpack = { workspace = true }
+include_dir = { workspace = true }
+workspace-hack.workspace = true
+
+[dev-dependencies]
+regex = { workspace = true }
+
+[lints]
+workspace = true

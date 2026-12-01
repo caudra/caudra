@@ -12,6 +12,8 @@ use crate::{CallId, RunOptions};
 
 pub const MAX_JOURNAL_ENTRIES: usize = 16_384;
 pub const MAX_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
+/// Bound on the handle a durable call's start returns.
+pub const MAX_HANDLE_BYTES: usize = 4 * 1024;
 
 const REQUEST_DIGEST_TAG: &str = "workcell-js-runtime/journal/v1\n";
 const START_DIGEST_TAG: &str = "workcell-js-runtime/start/v1\n";
@@ -47,8 +49,11 @@ pub struct StartRecord {
     pub fingerprint: String,
     /// [`source_digest`] of the script.
     pub source: String,
-    /// What the surface restores before the script runs, such as code mode's stored values.
-    pub store: Option<String>,
+    /// What the surface gives the run before it starts, such as code mode's stored values and
+    /// namespaces. A resume gets it unchanged.
+    pub inputs: Option<String>,
+    /// Charged calls the run may make; one past it is refused without being dispatched.
+    pub call_budget: Option<u32>,
 }
 
 impl StartRecord {
@@ -100,6 +105,11 @@ pub struct Settlement {
 pub enum CallState {
     /// Journaled before dispatch; no result has been recorded.
     Issued,
+    /// A durable call whose work started and returned `handle`, the JSON a resume waits on
+    /// instead of dispatching the call again.
+    Started {
+        handle: String,
+    },
     Settled(Settlement),
 }
 
@@ -110,25 +120,29 @@ pub struct Entry {
     pub request: String,
     /// Declared by the caller: dispatching the call again after a crash is harmless.
     pub replay_safe: bool,
+    /// Whether the call counts against [`StartRecord::call_budget`].
+    pub charged: bool,
     pub state: CallState,
 }
 
 impl Entry {
-    pub fn issued(name: String, request: String, replay_safe: bool) -> Self {
+    pub fn issued(name: String, request: String, replay_safe: bool, charged: bool) -> Self {
         Self {
             name,
             request,
             replay_safe,
+            charged,
             state: CallState::Issued,
         }
     }
 
     fn bytes(&self) -> usize {
-        let result = match &self.state {
+        let state = match &self.state {
             CallState::Issued => 0,
+            CallState::Started { handle } => handle.len(),
             CallState::Settled(settlement) => settlement.result.len(),
         };
-        self.name.len() + self.request.len() + result
+        self.name.len() + self.request.len() + state
     }
 }
 
@@ -140,6 +154,10 @@ pub enum JournalError {
     Unknown(CallId),
     #[error("call {} is already settled", .0.0)]
     AlreadySettled(CallId),
+    #[error("call {} has already started", .0.0)]
+    AlreadyStarted(CallId),
+    #[error("the handle of call {} is {bytes} bytes, past the {MAX_HANDLE_BYTES} a handle may hold", call.0)]
+    HandleTooLarge { call: CallId, bytes: usize },
     #[error("call {} would settle as delivery {seq}, but delivery {expected} is next", call.0)]
     OutOfOrder {
         call: CallId,
@@ -227,29 +245,51 @@ impl Journal {
             .iter()
             .filter_map(|(call, entry)| match &entry.state {
                 CallState::Settled(settlement) => Some((*call, settlement)),
-                CallState::Issued => None,
+                CallState::Issued | CallState::Started { .. } => None,
             })
     }
 
     /// Records a call the script made. `entry` must still be [`CallState::Issued`].
     pub fn issue(&mut self, call: CallId, entry: Entry) -> Result<(), JournalError> {
-        if matches!(entry.state, CallState::Settled(_)) {
-            return Err(JournalError::AlreadySettled(call));
-        }
+        only_issued(call, &entry.state)?;
         self.insert(call, entry)
     }
 
-    /// Records `settlement` for an issued call; its seq must be [`Self::settled`].
-    pub fn settle(&mut self, call: CallId, settlement: Settlement) -> Result<(), JournalError> {
-        let expected = u32::try_from(self.settled).map_err(|_| JournalError::Full)?;
-        let bytes = self.bytes.saturating_add(settlement.result.len());
+    /// Records the handle an issued durable call's start returned.
+    pub fn start_call(&mut self, call: CallId, handle: String) -> Result<(), JournalError> {
+        bounded_handle(call, &handle)?;
+        let bytes = self.bytes.saturating_add(handle.len());
         let entry = self
             .entries
             .get_mut(&call)
             .ok_or(JournalError::Unknown(call))?;
-        if matches!(entry.state, CallState::Settled(_)) {
-            return Err(JournalError::AlreadySettled(call));
+        only_issued(call, &entry.state)?;
+        if bytes > MAX_JOURNAL_BYTES {
+            return Err(JournalError::TooLarge);
         }
+        entry.state = CallState::Started { handle };
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Records `settlement` for an issued or started call; its seq must be [`Self::settled`].
+    /// The settlement replaces a started call's handle, in the journal's bytes as in what a
+    /// restore reads back.
+    pub fn settle(&mut self, call: CallId, settlement: Settlement) -> Result<(), JournalError> {
+        let expected = u32::try_from(self.settled).map_err(|_| JournalError::Full)?;
+        let entry = self
+            .entries
+            .get_mut(&call)
+            .ok_or(JournalError::Unknown(call))?;
+        unsettled(call, &entry.state)?;
+        let handle = match &entry.state {
+            CallState::Started { handle } => handle.len(),
+            CallState::Issued | CallState::Settled(_) => 0,
+        };
+        let bytes = self
+            .bytes
+            .saturating_sub(handle)
+            .saturating_add(settlement.result.len());
         if settlement.seq != expected {
             return Err(JournalError::OutOfOrder {
                 call,
@@ -273,6 +313,9 @@ impl Journal {
         if self.entries.len() >= MAX_JOURNAL_ENTRIES {
             return Err(JournalError::Full);
         }
+        if let CallState::Started { handle } = &entry.state {
+            bounded_handle(call, handle)?;
+        }
         let bytes = self.bytes.saturating_add(entry.bytes());
         if bytes > MAX_JOURNAL_BYTES {
             return Err(JournalError::TooLarge);
@@ -283,6 +326,28 @@ impl Journal {
         self.bytes = bytes;
         self.entries.insert(call, entry);
         Ok(())
+    }
+}
+
+fn only_issued(call: CallId, state: &CallState) -> Result<(), JournalError> {
+    match state {
+        CallState::Issued => Ok(()),
+        CallState::Started { .. } => Err(JournalError::AlreadyStarted(call)),
+        CallState::Settled(_) => Err(JournalError::AlreadySettled(call)),
+    }
+}
+
+fn unsettled(call: CallId, state: &CallState) -> Result<(), JournalError> {
+    match state {
+        CallState::Settled(_) => Err(JournalError::AlreadySettled(call)),
+        CallState::Issued | CallState::Started { .. } => Ok(()),
+    }
+}
+
+fn bounded_handle(call: CallId, handle: &str) -> Result<(), JournalError> {
+    match handle.len() {
+        bytes if bytes > MAX_HANDLE_BYTES => Err(JournalError::HandleTooLarge { call, bytes }),
+        _ => Ok(()),
     }
 }
 
@@ -334,6 +399,7 @@ mod tests {
     const NAME: &str = "fetch";
     const FINGERPRINT: &str = "fingerprint";
     const SOURCE: &str = "return 1;";
+    const HANDLE: &str = r#"{"commission":1}"#;
 
     fn start() -> StartRecord {
         StartRecord {
@@ -343,12 +409,13 @@ mod tests {
             deadline_unix_ms: None,
             fingerprint: FINGERPRINT.to_owned(),
             source: source_digest(SOURCE),
-            store: None,
+            inputs: None,
+            call_budget: None,
         }
     }
 
     fn issued() -> Entry {
-        Entry::issued(NAME.to_owned(), request_digest(NAME, "[]"), false)
+        Entry::issued(NAME.to_owned(), request_digest(NAME, "[]"), false, true)
     }
 
     fn settlement(seq: u32, result: String) -> Settlement {
@@ -374,11 +441,11 @@ mod tests {
     #[test]
     fn the_start_digest_changes_with_every_field() {
         let base = start();
-        let mut store = base.clone();
-        store.store = Some("{}".to_owned());
+        let mut inputs = base.clone();
+        inputs.inputs = Some("{}".to_owned());
         let mut surface = base.clone();
         surface.surface = Surface::Automation;
-        assert_ne!(base.digest(), store.digest());
+        assert_ne!(base.digest(), inputs.digest());
         assert_ne!(base.digest(), surface.digest());
         assert_eq!(base.digest(), start().digest());
     }
@@ -458,5 +525,82 @@ mod tests {
             (CallId(call as u32), entry)
         });
         Journal::restore(start(), entries).map(drop)
+    }
+
+    fn started(handle: &str) -> Entry {
+        Entry {
+            state: CallState::Started {
+                handle: handle.to_owned(),
+            },
+            ..issued()
+        }
+    }
+
+    #[test]
+    fn a_call_starts_only_while_issued_and_settles_after() {
+        let mut journal = Journal::new(start());
+        journal.issue(CallId(0), issued()).expect("issue");
+        journal.issue(CallId(1), issued()).expect("issue");
+        journal
+            .start_call(CallId(0), HANDLE.to_owned())
+            .expect("start");
+        assert_eq!(
+            journal.start_call(CallId(0), HANDLE.to_owned()),
+            Err(JournalError::AlreadyStarted(CallId(0)))
+        );
+        journal
+            .settle(CallId(0), settlement(0, "null".to_owned()))
+            .expect("a started call settles");
+        journal
+            .settle(CallId(1), settlement(1, "null".to_owned()))
+            .expect("an issued call settles");
+        assert_eq!(
+            journal.start_call(CallId(1), HANDLE.to_owned()),
+            Err(JournalError::AlreadySettled(CallId(1)))
+        );
+        assert_eq!(
+            journal.start_call(CallId(2), HANDLE.to_owned()),
+            Err(JournalError::Unknown(CallId(2)))
+        );
+        assert_eq!(
+            journal.issue(CallId(2), started(HANDLE)),
+            Err(JournalError::AlreadyStarted(CallId(2)))
+        );
+    }
+
+    #[test]
+    fn an_oversized_handle_is_refused_live_and_on_restore() {
+        let oversized = "x".repeat(MAX_HANDLE_BYTES + 1);
+        let refused = Err(JournalError::HandleTooLarge {
+            call: CallId(0),
+            bytes: oversized.len(),
+        });
+        let mut journal = Journal::new(start());
+        journal.issue(CallId(0), issued()).expect("issue");
+        assert_eq!(journal.start_call(CallId(0), oversized.clone()), refused);
+        assert_eq!(journal.get(CallId(0)), Some(&issued()));
+        assert_eq!(
+            Journal::restore(start(), [(CallId(0), started(&oversized))]).map(drop),
+            refused
+        );
+    }
+
+    /// A restore reads back the journal as the run kept it, its byte count included, whether the
+    /// durable call is still started or has settled.
+    #[test_case(false ; "started")]
+    #[test_case(true ; "settled")]
+    fn a_durable_call_survives_a_restore(settled: bool) {
+        let mut journal = Journal::new(start());
+        journal.issue(CallId(0), issued()).expect("issue");
+        journal
+            .start_call(CallId(0), HANDLE.to_owned())
+            .expect("start");
+        if settled {
+            journal
+                .settle(CallId(0), settlement(0, "null".to_owned()))
+                .expect("settle");
+        }
+        let entries = journal.entries().map(|(call, entry)| (call, entry.clone()));
+        assert_eq!(Journal::restore(start(), entries), Ok(journal.clone()));
     }
 }

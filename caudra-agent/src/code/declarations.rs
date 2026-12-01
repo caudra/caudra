@@ -6,12 +6,17 @@ use std::sync::Arc;
 
 use super::gateway::HELP_DOC;
 use super::module::{Declaration, HostModule};
-use super::names::{CONSOLE, HELP, LOAD, STORE};
+use super::names::{CONSOLE, HELP, LOAD, STORE, WITH_TIMEOUT};
+use super::runner::ErrorCode;
 use super::types::TS_INDENT;
 
 const CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug"];
 const VALUES_NOTE: &str =
     "// Values cross as JSON. Integers above 2^53 - 1 arrive as decimal strings.\n";
+const HOST_ERROR_NOTE: &str = "// A failed host call rejects with a HostError.\n";
+const WITH_TIMEOUT_NOTE: &str = "/** Cancels each host call `start` makes before its first `await` once it has run for\n \
+     * `seconds`, and the call rejects with code \"timeout\". Throws a TypeError when `start` makes no\n \
+     * call before its first `await`. */\n";
 
 /// One `.d.ts` text for `modules`, the modules one run reaches.
 pub fn declarations(modules: &[Arc<dyn HostModule>]) -> String {
@@ -30,12 +35,23 @@ fn globals() -> String {
         .iter()
         .map(|method| format!("{TS_INDENT}{method}(...values: unknown[]): void;\n"))
         .collect();
+    let codes = ErrorCode::ALL
+        .map(|code| format!("\"{}\"", code.as_str()))
+        .join(" | ");
     format!(
         "{VALUES_NOTE}\
          declare function {HELP}{};\n\
          declare function {STORE}(key: string, value: unknown): void;\n\
          declare function {LOAD}<T = any>(key: string): T | undefined;\n\
-         declare const {CONSOLE}: {{\n{console}}};\n",
+         {WITH_TIMEOUT_NOTE}\
+         declare function {WITH_TIMEOUT}<T>(seconds: number, start: () => Promise<T>): Promise<T>;\n\
+         declare const {CONSOLE}: {{\n{console}}};\n\
+         {HOST_ERROR_NOTE}\
+         type HostErrorCode = {codes};\n\
+         interface HostError extends Error {{\n\
+         {TS_INDENT}code?: HostErrorCode;\n\
+         {TS_INDENT}suggestions?: readonly string[];\n\
+         }}\n",
         HELP_DOC.typescript()
     )
 }
@@ -52,10 +68,12 @@ mod tests {
     use crate::AgentMode;
     use crate::code::board::BoardModule;
     use crate::code::decide::DecisionsModule;
+    use crate::code::gateway::Gateway;
     use crate::code::history::HistoryModule;
     use crate::code::messaging::MessagingModule;
     use crate::code::module::HostModule;
     use crate::code::pstack::PstackModule;
+    use crate::code::runner::ScriptHost;
     use crate::code::tool_module::ToolModule;
     use crate::mcp::code::module::McpModule;
     use crate::mcp::code::view::{ServerState, ServerView, ToolView};
@@ -63,6 +81,7 @@ mod tests {
     use crate::tools::test_support::stub_ctx;
 
     const GITHUB: &str = "github";
+    const LINEAR: &str = "linear";
     const LIST_ISSUES: &str = "list_issues";
     const ASSIGNABILITY: u32 = 2322;
     const ARGUMENT: u32 = 2345;
@@ -210,7 +229,7 @@ return issues.total_count;
                 ServerState::Connected,
                 vec![tool("list", json!({}))],
             ),
-            server("linear", ServerState::NeedsLogin, Vec::new()),
+            server(LINEAR, ServerState::NeedsLogin, Vec::new()),
         ]
     }
 
@@ -271,6 +290,21 @@ return issues.total_count;
         let mut reversed = modules();
         reversed.reverse();
         assert_eq!(declarations(&modules()), declarations(&reversed));
+    }
+
+    /// A run records the namespaces the checker was given, a server not connected among them.
+    #[test]
+    fn the_gateway_lists_the_namespaces_its_declarations_declare() {
+        let mut declared: Vec<String> = modules()
+            .iter()
+            .flat_map(|module| module.declarations())
+            .map(|declaration| declaration.namespace)
+            .collect();
+        declared.sort();
+        declared.dedup();
+        assert!(declared.iter().any(|namespace| namespace == LINEAR));
+        let gateway = Gateway::new(stub_ctx(&AgentMode::Build), modules());
+        assert_eq!(gateway.namespaces(), declared);
     }
 
     #[test_case(GITHUB, LIST_ISSUES, true ; "a_tool_its_server_marks_read_only")]

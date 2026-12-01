@@ -38,6 +38,7 @@ pub const RENAMED_GLOBALS: &[(&str, &str)] = &[
 pub const STORE: &str = "store";
 pub const LOAD: &str = "load";
 pub const CONSOLE: &str = "console";
+pub const WITH_TIMEOUT: &str = "withTimeout";
 /// Words JavaScript in strict mode or TypeScript's declarations cannot bind as a namespace.
 const JS_RESERVED: &[&str] = &[
     "arguments",
@@ -108,6 +109,7 @@ const JS_GLOBALS: &[&str] = &[
     STORE,
     LOAD,
     CONSOLE,
+    WITH_TIMEOUT,
     "globalThis",
     "Infinity",
     "NaN",
@@ -192,8 +194,8 @@ pub fn is_reserved(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONSOLE, DECIDE_HELPER, HISTORY_MODULE, JS_GLOBALS, JS_RESERVED, STORE, is_reserved,
-        renamed,
+        CONSOLE, DECIDE_HELPER, HISTORY_MODULE, JS_GLOBALS, JS_RESERVED, STORE, WITH_TIMEOUT,
+        is_reserved, renamed,
     };
     use crate::code::{MODULE_DOCS, pstack};
     use test_case::test_case;
@@ -204,6 +206,7 @@ mod tests {
     #[test_case("Math")]
     #[test_case(CONSOLE)]
     #[test_case(STORE)]
+    #[test_case(WITH_TIMEOUT)]
     fn reserved_names_cannot_be_shadowed_by_a_server(name: &str) {
         assert!(is_reserved(name));
     }

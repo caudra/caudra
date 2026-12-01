@@ -3603,6 +3603,7 @@ pub(crate) mod tests {
             ingress: false,
             automation: None,
             assignment: None,
+            topic_thread: None,
             commission: None,
             sender_machine: None,
             thread: None,

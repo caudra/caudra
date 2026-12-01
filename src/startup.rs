@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use caudra_agent::mcp::config as mcp_config;
 use caudra_config::config_file::{self, CONFIG_FORMAT, ConfigFileError};
+use caudra_config::link_limits;
 use caudra_config::mcp::MCP_FORMAT;
 use caudra_config::migration::disk::{Outcome, UpgradableFile, UpgradeReport, upgrade_global};
 use caudra_config::migration::{self, Stamp};
@@ -27,26 +28,32 @@ pub const GLOBAL_FILES: &[UpgradableFile] = &[
     UpgradableFile {
         format: &CONFIG_FORMAT,
         validate: config_file::validate_global,
+        before_rewrite: Some(link_limits::keep_before_rewrite),
     },
     UpgradableFile {
         format: &PERMISSIONS_FORMAT,
         validate: validate_global_permissions,
+        before_rewrite: None,
     },
     UpgradableFile {
         format: &MCP_FORMAT,
         validate: mcp_config::validate_global,
+        before_rewrite: None,
     },
     UpgradableFile {
         format: &PROVIDERS_FORMAT,
         validate: ProvidersConfig::validate,
+        before_rewrite: None,
     },
     UpgradableFile {
         format: &WORKCELL_FORMAT,
         validate: validate_workcell_profiles,
+        before_rewrite: None,
     },
     UpgradableFile {
         format: &SANDBOX_FORMAT,
         validate: SandboxDraft::validate_file,
+        before_rewrite: None,
     },
 ];
 
@@ -56,14 +63,17 @@ pub const PROJECT_FILES: &[UpgradableFile] = &[
     UpgradableFile {
         format: &CONFIG_FORMAT,
         validate: config_file::validate_project,
+        before_rewrite: None,
     },
     UpgradableFile {
         format: &PERMISSIONS_FORMAT,
         validate: validate_project_permissions,
+        before_rewrite: None,
     },
     UpgradableFile {
         format: &MCP_FORMAT,
         validate: mcp_config::validate_project,
+        before_rewrite: None,
     },
 ];
 
@@ -222,14 +232,21 @@ fn open_elsewhere(holders: &[SessionId], titles: &HashMap<SessionId, String>) ->
 mod tests {
     use std::collections::{HashMap, HashSet};
     use std::fs;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_config::files::{CONFIG_FILES, Scope};
-    use caudra_config::migration::disk::{Outcome, UpgradableFile, UpgradeReport};
-    use caudra_config::migration::{ConfigFormat, MigrationError, Step, Upgrade};
+    use caudra_config::link_limits::{LIMITS_FILE, LimitsStore, MAX_PERMISSION_MODE_KEY};
+    use caudra_config::migration::disk::{Outcome, UpgradableFile, UpgradeReport, upgrade_global};
+    use caudra_config::migration::{ConfigFormat, MigrationError, Stamp, Step, Upgrade};
     use caudra_config::{Feature, FeatureFlags, PROJECT_DIR};
+    use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
+    use caudra_storage::sessions::PermissionMode;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -242,6 +259,11 @@ mod tests {
     const BLOCKED_PREFIX: &str = "behind.toml is format version 1; Caudra read it as version 2. It stays unchanged on disk while ";
     const BLOCKED_SUFFIX: &str = ". Close them and restart, or run `caudra config migrate`.";
     const WRITE_FAILED: &str = "permission denied";
+    const OLD_LINK_LIMITS: &str = "version = 8\n[link]\nmax_permission_mode = \"ask\"\n";
+    const NOT_LINK_LIMITS: &str = "not link limits";
+    const BACKUPS_DIRECTORY: &str = "backups";
+    #[cfg(unix)]
+    const PRIVATE_DIR_MODE: u32 = 0o700;
     const BEHIND: ConfigFormat = ConfigFormat {
         file: BEHIND_FILE,
         latest: 2,
@@ -255,6 +277,7 @@ mod tests {
     const BEHIND_FILES: &[UpgradableFile] = &[UpgradableFile {
         format: &BEHIND,
         validate: accepts,
+        before_rewrite: None,
     }];
 
     fn unchanged(_: &mut Upgrade<'_>) -> Result<(), MigrationError> {
@@ -312,6 +335,100 @@ mod tests {
             ..Startup::default()
         };
         assert_eq!(startup.features_changed(), changed);
+    }
+
+    /// A global config directory whose `caudra.toml` still sets a link limit
+    /// under `[link]`, and a state directory.
+    struct OldLimits {
+        config: TempDir,
+        state: TempDir,
+        state_dir: StateDir,
+    }
+
+    impl OldLimits {
+        fn new() -> Self {
+            let config = TempDir::new().unwrap();
+            fs::write(config.path().join(CONFIG_FILE), OLD_LINK_LIMITS).unwrap();
+            let mut private = tempfile::Builder::new();
+            #[cfg(unix)]
+            private.permissions(Permissions::from_mode(PRIVATE_DIR_MODE));
+            let state = private.tempdir().unwrap();
+            let state_dir = StateDir::from_path(state.path().to_path_buf());
+            Self {
+                config,
+                state,
+                state_dir,
+            }
+        }
+
+        fn upgrade(&self) -> Vec<Outcome> {
+            upgrade_global(
+                self.config.path(),
+                &self.state_dir,
+                &Stamp::now(),
+                GLOBAL_FILES,
+            )
+            .outcomes
+        }
+
+        fn config(&self) -> String {
+            fs::read_to_string(self.config.path().join(CONFIG_FILE)).unwrap()
+        }
+
+        fn store(&self) -> LimitsStore {
+            LimitsStore::open(&self.state.path().canonicalize().unwrap()).unwrap()
+        }
+    }
+
+    #[test]
+    fn the_link_limits_leave_caudra_toml_only_once_the_store_holds_them() {
+        let old = OldLimits::new();
+        fs::write(old.state.path().join(LIMITS_FILE), NOT_LINK_LIMITS).unwrap();
+
+        let refused = old.upgrade();
+
+        assert!(
+            matches!(&refused[..], [Outcome::Failed { .. }]),
+            "{refused:?}"
+        );
+        assert_eq!(old.config(), OLD_LINK_LIMITS);
+        fs::remove_file(old.state.path().join(LIMITS_FILE)).unwrap();
+
+        let upgraded = old.upgrade();
+
+        assert!(
+            matches!(&upgraded[..], [Outcome::Upgraded { .. }]),
+            "{upgraded:?}"
+        );
+        assert!(
+            !old.config()
+                .lines()
+                .any(|line| line.starts_with(MAX_PERMISSION_MODE_KEY)),
+            "{}",
+            old.config()
+        );
+        assert_eq!(
+            old.store().load().unwrap().own.max_permission_mode,
+            Some(PermissionMode::Ask)
+        );
+    }
+
+    #[test]
+    fn a_rewrite_that_fails_after_the_store_took_the_link_limits_keeps_them_in_force() {
+        let old = OldLimits::new();
+        fs::write(old.state.path().join(BACKUPS_DIRECTORY), NOT_LINK_LIMITS).unwrap();
+
+        let failed = old.upgrade();
+
+        assert!(
+            matches!(&failed[..], [Outcome::Failed { .. }]),
+            "{failed:?}"
+        );
+        assert_eq!(old.config(), OLD_LINK_LIMITS);
+        assert_eq!(
+            old.store().load().unwrap().own.max_permission_mode,
+            Some(PermissionMode::Ask)
+        );
     }
 
     #[test]

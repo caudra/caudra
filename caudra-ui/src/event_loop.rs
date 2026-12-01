@@ -134,9 +134,9 @@ use caudra_lua::{
     TaskRequest, UiAction, UiReply, UntrustedInit,
 };
 use caudra_providers::Timeouts;
+use caudra_providers::accounts::login_flow::{self, Subscription};
 use caudra_providers::accounts::{Reroute, save_login};
 use caudra_providers::manifest::ManifestRegistry;
-use caudra_providers::openai_auth;
 use caudra_providers::provider::{Provider, fetch_all_models, from_model, unconfigured};
 use caudra_providers::{AgentError, Message, Model, UserFailure};
 use caudra_storage::StateDir;
@@ -6550,12 +6550,14 @@ impl<'t> EventLoop<'t> {
                 };
                 self.loading.close();
                 let result = terminal::with_normal_terminal(self.terminal, || match provider {
-                    SubscriptionProvider::OpenAi => openai_auth::login()
-                        .and_then(|login| {
-                            save_login(&storage, provider.slug(), login, account.as_ref())
-                        })
-                        .map(drop)
-                        .map_err(Into::into),
+                    SubscriptionProvider::OpenAi => {
+                        login_flow::terminal::login(Subscription::OpenAi)
+                            .and_then(|login| {
+                                save_login(&storage, provider.slug(), login, account.as_ref())
+                            })
+                            .map(drop)
+                            .map_err(Into::into)
+                    }
                     SubscriptionProvider::Anthropic
                     | SubscriptionProvider::Xai
                     | SubscriptionProvider::Copilot(_) => {

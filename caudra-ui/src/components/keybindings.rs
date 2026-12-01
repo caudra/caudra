@@ -1809,6 +1809,11 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::PeerManager,
     },
     Keybind {
+        label: KeyLabel::Alt("t", "T"),
+        description: "Mark a topic message with replies; Enter opens its thread",
+        context: KeybindContext::PeerManager,
+    },
+    Keybind {
         label: KeyLabel::Single("s"),
         description: "Subscribe to or unsubscribe from the selected topic, or switch broadcasts on or off",
         context: KeybindContext::PeerManager,

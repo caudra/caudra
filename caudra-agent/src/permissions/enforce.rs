@@ -44,6 +44,7 @@ pub(super) const CURRENT_POLICY_DENIES_REQUEST: &str =
     "current permission policy denies this request";
 pub(super) const CURRENT_DEFAULT_DENIES_REQUEST: &str =
     "current permission default denies this request";
+const NO_INTENT_RESOURCES: &str = "tool permission intent did not identify any resources";
 const ACTIVE_PLAN_INTENT_MISMATCH: &str =
     "plan permission intent does not match the active target and requested action";
 const USER_GUIDANCE_LABEL: &str = "User guidance:";
@@ -680,7 +681,72 @@ impl PermissionManager {
         identity: Option<(PermissionSubject, PermissionExecutorKind)>,
         include_builtin_allows: bool,
     ) -> UnaskedStanding {
-        let scopes = &intent.scopes;
+        self.weigh_unasked(
+            tool,
+            &intent.scopes,
+            Some(intent),
+            input,
+            identity,
+            include_builtin_allows,
+            None,
+        )
+        .unwrap_or(UnaskedStanding::Unsettled)
+    }
+
+    /// The refusal the current rules give `tool` running `scopes`, described
+    /// by `intent` when it has one, for a call whose ask is already answered:
+    /// a deny rule or a denying default still refuses it, and nothing is
+    /// prompted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refusal_unasked(
+        &self,
+        tool: &ToolKey,
+        scopes: &PermissionScopes,
+        intent: Option<&PermissionIntent>,
+        input: &Value,
+        identity: Option<(PermissionSubject, PermissionExecutorKind)>,
+        include_builtin_allows: bool,
+        action: Option<&str>,
+    ) -> Option<PermissionError> {
+        let tool_name = tool.to_string();
+        let refusal = match self.weigh_unasked(
+            tool,
+            scopes,
+            intent,
+            input,
+            identity,
+            include_builtin_allows,
+            action,
+        ) {
+            None => PermissionError::with_guidance(
+                &tool_name,
+                &scopes.scopes.join("; "),
+                NO_INTENT_RESOURCES.to_owned(),
+            ),
+            Some(UnaskedStanding::Denies(error)) => error,
+            Some(_) => return None,
+        };
+        caudra_otel::emit::tool_decision(
+            &tool_name,
+            caudra_otel::emit::DECISION_REJECT,
+            DECISION_SOURCE_RULE,
+        );
+        Some(refusal)
+    }
+
+    /// How the current rules stand on the request, or `None` when its
+    /// intent names no resources.
+    #[allow(clippy::too_many_arguments)]
+    fn weigh_unasked(
+        &self,
+        tool: &ToolKey,
+        scopes: &PermissionScopes,
+        intent: Option<&PermissionIntent>,
+        input: &Value,
+        identity: Option<(PermissionSubject, PermissionExecutorKind)>,
+        include_builtin_allows: bool,
+        action: Option<&str>,
+    ) -> Option<UnaskedStanding> {
         let (cwd, revision) = {
             let revision = self
                 .context_revision
@@ -688,26 +754,52 @@ impl PermissionManager {
                 .unwrap_or_else(|error| error.into_inner());
             (self.project().cwd.clone(), *revision)
         };
-        let mut request = match identity {
-            Some((subject, executor)) => PermissionRequest::from_intent_with_identity(
+        let unreviewed = scopes.force_prompt || scopes.plan_scoped;
+        let mut request = match (intent, identity) {
+            (Some(intent), Some((subject, executor))) => {
+                PermissionRequest::from_intent_with_identity(
+                    String::new(),
+                    tool.clone(),
+                    intent,
+                    input.clone(),
+                    &cwd,
+                    subject,
+                    executor,
+                )
+            }
+            (Some(intent), None) => PermissionRequest::from_intent(
                 String::new(),
                 tool.clone(),
                 intent,
                 input.clone(),
                 &cwd,
+            ),
+            (None, Some((subject, executor))) => PermissionRequest::from_legacy_with_identity(
+                String::new(),
+                tool.clone(),
+                scopes.scopes.clone(),
+                input.clone(),
+                &cwd,
+                unreviewed,
                 subject,
                 executor,
             ),
-            None => PermissionRequest::from_intent(
+            (None, None) => PermissionRequest::from_legacy(
                 String::new(),
                 tool.clone(),
-                intent,
+                scopes.scopes.clone(),
                 input.clone(),
                 &cwd,
+                unreviewed,
             ),
         };
-        if request.resources.is_empty() && !is_unscoped_tool(tool) {
-            return UnaskedStanding::Unsettled;
+        if intent.is_none()
+            && let Some(action) = action
+        {
+            request = request.with_action(action);
+        }
+        if intent.is_some() && request.resources.is_empty() && !is_unscoped_tool(tool) {
+            return None;
         }
         let context = EvaluationContext {
             revision,
@@ -725,7 +817,7 @@ impl PermissionManager {
         if scopes.plan_scoped {
             contain_authority_to_the_plan(&mut request);
         }
-        match self.current_policy(&request, &context) {
+        Some(match self.current_policy(&request, &context) {
             Err(error) => UnaskedStanding::Denies(PermissionError::with_guidance(
                 &tool.to_string(),
                 &scopes.scopes.join("; "),
@@ -736,7 +828,7 @@ impl PermissionManager {
                 UnaskedStanding::Asks
             }
             Ok(_) => UnaskedStanding::Unsettled,
-        }
+        })
     }
 
     pub async fn enforce_active_plan(
@@ -912,10 +1004,7 @@ impl PermissionManager {
         };
         if intent.is_some() && full_request.resources.is_empty() && !is_unscoped_tool(tool) {
             warn!(tool = %tool, "explicit permission intent has no resources");
-            return Err(deny(
-                DECISION_SOURCE_RULE,
-                Some("tool permission intent did not identify any resources".into()),
-            ));
+            return Err(deny(DECISION_SOURCE_RULE, Some(NO_INTENT_RESOURCES.into())));
         }
         let context = EvaluationContext {
             revision: reviewed_revision,

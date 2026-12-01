@@ -11,6 +11,7 @@ use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
+use caudra_link::Acting;
 use http::header::InvalidHeaderValue;
 use http::header::{
     ACCEPT_RANGES, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_DISPOSITION,
@@ -27,7 +28,6 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{Action, Requester, Resource, Target, authorize};
-use crate::accounts::{self, Accounts};
 use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH, TicketReply, offered_ticket};
 use crate::addresses;
 use crate::agents;
@@ -35,7 +35,7 @@ use crate::agents;
 use crate::assets::pages;
 use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, NO_CREDENTIAL_REFUSED, PairingId,
-    SocketScope, request_host, require_cli, require_credential, require_known_host,
+    Principal, SocketScope, request_host, require_cli, require_credential, require_known_host,
     require_same_origin,
 };
 use crate::browser::{CROSS_ORIGIN_RESOURCE_POLICY, VIEWER_TICKET_PATH};
@@ -61,6 +61,7 @@ use crate::link::{self, HUB_HEADER_PREFIX, Selection};
 use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
+use crate::manage::{self, settings};
 use crate::node::{
     Caller, FRAME_ROUTES, FRAMES_PREFIX, NODES_PREFIX, Node, NodeLookup, Nodes, SELF_NODE,
 };
@@ -75,7 +76,8 @@ use crate::route::Route;
 use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
 use crate::workbench::sheets::{
-    SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER, SHEET_SAVE_REFUSED_HEADER,
+    SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_NUMBERS_HEADER, SHEET_READ_ONLY_HEADER,
+    SHEET_SAVE_REFUSED_HEADER,
 };
 use crate::workbench::{BINARY_HEADER, HASH_HEADER, STREAM_TICKET_PATH, TYPST_HEAD_HEADER};
 use crate::{Ingress, Peer, StopCause, console};
@@ -121,7 +123,7 @@ pub(crate) const FRAME_SANDBOX: &str =
 pub(crate) const INTERFACE_SANDBOX: &str = "sandbox; default-src 'none'";
 /// The headers a node's reply keeps on the hub's origin: none of them
 /// redirects the browser, stores anything on the origin or clears it.
-const NODE_REPLY_HEADERS: [HeaderName; 24] = [
+const NODE_REPLY_HEADERS: [HeaderName; 25] = [
     ACCEPT_RANGES,
     ALLOW,
     CACHE_CONTROL,
@@ -145,6 +147,7 @@ const NODE_REPLY_HEADERS: [HeaderName; 24] = [
     SHEET_DROPPED_HEADER,
     SHEET_SAVE_REFUSED_HEADER,
     SHEET_READ_ONLY_HEADER,
+    SHEET_NUMBERS_HEADER,
     TYPST_HEAD_HEADER,
 ];
 /// What a node's reply keeps beside [`NODE_REPLY_HEADERS`] when it opens a
@@ -161,6 +164,12 @@ const INVALID_NODE_PATH: &str = "The path within the node is not a valid URI\n";
 const NO_NODE_ROUTE: &str = "No route of a node starts with this path\n";
 const ROUTING_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const INVALID_DIRECTORY_REQUEST: &str = "Send a JSON object naming the directory\n";
+/// What a node's management routes start with, relative to its prefix.
+const MANAGE_PREFIX: &str = "manage/";
+const AUDITED_KEYS_SEPARATOR: &str = ",";
+/// The most keys the audit names, and counts, of one write.
+const MAX_AUDITED_KEYS: usize = 64;
+const MANAGED_A_NODE: &str = "a request managed a node";
 
 #[derive(Clone, Serialize)]
 #[cfg_attr(test, derive(Default))]
@@ -243,7 +252,6 @@ pub(crate) struct AppState {
     pub connect: Arc<Connect>,
     pub push: Result<Arc<WebPush>, PushOff>,
     pub live: Arc<Live>,
-    pub accounts: Arc<Accounts>,
     /// What proves this server to a paired phone, or why it has no key.
     pub pairing: Result<PairingKey, PairingUnavailable>,
     pub device_sessions: Arc<DeviceSessions>,
@@ -284,7 +292,6 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(notification_policy::routes())
         .merge(addresses::routes())
         .merge(hub_name::routes())
-        .merge(accounts::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -474,12 +481,96 @@ fn noted_caller(state: &AppState, request: &Request) -> Caller {
 }
 
 /// What the node `request` addresses answers, [`NodeClass::confined`], or
-/// why the hub refused it.
+/// why the hub refused it. Each request that manages a node is audited.
 async fn delivered(nodes: &Nodes, class: NodeClass, caller: Caller, request: Request) -> Response {
-    match addressed(nodes, class, caller, request).await {
-        Ok((node, request)) => class.confined(node.http(request).await),
-        Err(refusal) => *refusal,
+    let audit = ManageAudit::of(class, &caller, &request);
+    let (response, keys) = match addressed(nodes, class, caller, request).await {
+        Ok((node, request)) => {
+            let reply = node.http(request).await;
+            let keys = audit
+                .as_ref()
+                .and_then(|audit| audited_keys(&reply, audit.operation));
+            (class.confined(reply), keys)
+        }
+        Err(refusal) => (*refusal, None),
+    };
+    if let Some(audit) = audit {
+        audit.log(response.status(), keys);
     }
+    response
+}
+
+/// A request that manages a node, as the hub's audit log names it: who
+/// asked, of which node, and what, never with a value it carries.
+struct ManageAudit {
+    acting: Option<Acting>,
+    node: String,
+    method: Method,
+    operation: &'static str,
+}
+
+impl ManageAudit {
+    fn of(class: NodeClass, caller: &Caller, request: &Request) -> Option<Self> {
+        let (node, path) = request
+            .uri()
+            .path()
+            .strip_prefix(class.prefix())?
+            .split_once('/')?;
+        path.starts_with(MANAGE_PREFIX).then(|| Self {
+            acting: caller.principal.as_ref().and_then(Principal::acting),
+            node: node.to_owned(),
+            method: request.method().clone(),
+            operation: manage::operation(request.method(), path),
+        })
+    }
+
+    fn log(self, status: StatusCode, keys: Option<AuditedKeys>) {
+        let (keys, unknown_keys) = keys.map_or((None, None), |keys| {
+            (
+                Some(keys.known.join(AUDITED_KEYS_SEPARATOR)),
+                Some(keys.unknown),
+            )
+        });
+        tracing::info!(
+            acting = ?self.acting,
+            node = self.node,
+            method = %self.method,
+            operation = self.operation,
+            keys,
+            unknown_keys,
+            status = status.as_u16(),
+            "{MANAGED_A_NODE}"
+        );
+    }
+}
+
+/// The keys a node's reply says a write named: those the hub knows the
+/// write `operation` to change, and how many others it named, which the
+/// log never prints. The header stops at the hub.
+#[derive(Debug, PartialEq)]
+struct AuditedKeys {
+    known: Vec<String>,
+    unknown: usize,
+}
+
+fn audited_keys(reply: &Response, operation: &str) -> Option<AuditedKeys> {
+    let named = reply.headers().get(settings::KEYS_HEADER)?.to_str().ok()?;
+    let mut keys = AuditedKeys {
+        known: Vec::new(),
+        unknown: 0,
+    };
+    for key in named
+        .split(AUDITED_KEYS_SEPARATOR)
+        .filter(|key| !key.is_empty())
+        .take(MAX_AUDITED_KEYS)
+    {
+        if manage::writes_key(operation, key) {
+            keys.known.push(key.to_owned());
+        } else {
+            keys.unknown += 1;
+        }
+    }
+    Some(keys)
 }
 
 /// The node `request`'s path names, and the request as that node takes it:
@@ -539,7 +630,11 @@ async fn addressed(
     } else {
         Action::Read
     };
-    let resource = Resource::Routes(selection.service);
+    let resource = if selection.manage {
+        Resource::Manage
+    } else {
+        Resource::Routes(selection.service)
+    };
     let node = reach(nodes, &id, &selection, requester, resource, action).await?;
     let routed = class.routed(&path);
     let relative = match request.uri().query() {
@@ -808,7 +903,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     use crate::acp_socket::BEARER_SCHEME;
-    use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED, Principal};
+    use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED};
+    use crate::manage::CAPABILITIES_PATH;
     use crate::media::PREFIX;
     use crate::node::{AcpClient, SELF_FRAME_PREFIX, SELF_PREFIX};
     #[cfg(not(feature = "web-ui"))]
@@ -846,6 +942,14 @@ mod tests {
     const SOME_VALUE: &str = "someone";
     const FOREIGN_HOST: &str = "elsewhere.example";
     const UNKNOWN_API_PATH: &str = "/api/no-such-route";
+    const LEAKED_SEGMENT: &str = "sk-ant-api03-nEvErLoGgEd";
+    const CAPABILITIES_OPERATION: &str = "capabilities.read";
+    const UNKNOWN_OPERATION: &str = "unknown";
+    const SETTINGS_WRITE: &str = "settings.write";
+    const LIMITS_WRITE: &str = "limits.write";
+    const SETTING_KEY: &str = "ui.update_check";
+    const LIMIT_KEY: &str = "roots";
+    const AUDITED_NODE: &str = "node";
     /// What [`hardened`] sets on every reply, a node's among them.
     const HUB_SET_HEADERS: [HeaderName; 4] = [
         CACHE_CONTROL,
@@ -1063,6 +1167,91 @@ mod tests {
         for ticket in tickets {
             assert!(!logs.contains(ticket), "{ticket} logged in {logs}");
         }
+    }
+
+    /// The audit names each management request by its operation, and one no
+    /// route answers `unknown`, never by the path the caller sent.
+    #[test]
+    fn the_management_audit_never_logs_the_path_it_was_sent() {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(Level::TRACE)
+                .with_ansi(false)
+                .with_writer(|| LOGS.make_writer())
+                .finish(),
+        )
+        .unwrap();
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        for path in [
+            format!("{SELF_PREFIX}{CAPABILITIES_PATH}"),
+            format!("{SELF_PREFIX}/{MANAGE_PREFIX}{LEAKED_SEGMENT}"),
+        ] {
+            server.send(Method::GET, &path, |request| request.bearer_auth(&token));
+        }
+
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        let audited: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains(MANAGED_A_NODE))
+            .collect();
+        assert_eq!(audited.len(), 2, "{logs}");
+        assert!(audited[0].contains(CAPABILITIES_OPERATION), "{logs}");
+        assert!(audited[1].contains(UNKNOWN_OPERATION), "{logs}");
+        assert!(!logs.contains(LEAKED_SEGMENT), "the path logged in {logs}");
+    }
+
+    /// A node names the keys of a write in a reply header. The audit prints
+    /// only those the hub knows the write to change, and counts the rest.
+    #[test_case(SETTINGS_WRITE, &[SETTING_KEY, LIMIT_KEY], &[SETTING_KEY] ; "a_settings_write")]
+    #[test_case(LIMITS_WRITE, &[LIMIT_KEY, SETTING_KEY], &[LIMIT_KEY] ; "a_limits_write")]
+    #[test_case(CAPABILITIES_OPERATION, &[SETTING_KEY], &[] ; "a_read")]
+    fn the_audit_names_only_keys_the_write_changes(
+        operation: &'static str,
+        named: &[&str],
+        known: &[&str],
+    ) {
+        let logs: &'static Mutex<Vec<u8>> = Box::leak(Box::default());
+        let header = [named, &[LEAKED_SEGMENT]]
+            .concat()
+            .join(AUDITED_KEYS_SEPARATOR);
+        let reply = Response::builder()
+            .header(settings::KEYS_HEADER, header)
+            .body(Body::empty())
+            .unwrap();
+        let audit = ManageAudit {
+            acting: None,
+            node: AUDITED_NODE.to_owned(),
+            method: Method::PATCH,
+            operation,
+        };
+
+        let keys = audited_keys(&reply, operation).unwrap();
+        let unknown = named.len() + 1 - known.len();
+        assert_eq!(
+            keys,
+            AuditedKeys {
+                known: known.iter().copied().map(str::to_owned).collect(),
+                unknown,
+            }
+        );
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || logs.make_writer())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || audit.log(StatusCode::OK, Some(keys)));
+
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains(&format!(
+                "keys=\"{}\" unknown_keys={unknown}",
+                known.join(AUDITED_KEYS_SEPARATOR)
+            )),
+            "{logged}"
+        );
+        assert!(!logged.contains(LEAKED_SEGMENT), "{logged}");
     }
 
     #[test_case(UNLINKED_NODE_PROJECTS, StatusCode::NOT_FOUND, UNKNOWN_NODE ; "unknown_node")]

@@ -25,7 +25,7 @@ pub use crate::engine::Limits;
 pub use crate::engine::run_in_process;
 pub use call::{Act, CallJob, Called, Edited, MAX_NOTED_CELLS, OTHER_SIDE, Outcome, UNCOMPARED};
 
-use super::book::{Book, within_engine_bytes};
+use super::book::{Book, CellNumber, within_engine_bytes};
 use super::diff::diff;
 use super::{MAX_ENGINE_BYTES, SheetError, archive, within_bound};
 use crate::engine::frame::{Layout, MAGIC_START};
@@ -143,9 +143,9 @@ pub enum Engine {
 /// What the engine does with the workbooks a request carries.
 #[derive(Debug, Serialize, Deserialize)]
 enum Job {
-    /// Converts an `.xlsx` workbook to the engine's encoding for a web viewer. Takes the
-    /// workbook.
-    Open,
+    /// Converts an `.xlsx` workbook to the engine's encoding for a web viewer, with the exact
+    /// number of every cell that holds one when `numbers` asks. Takes the workbook.
+    Open { numbers: bool },
     /// Names the features of an `.xlsx` workbook a save would drop. Takes the workbook.
     Inspect,
     /// Names the features of an `.xlsx` workbook a save from the web viewer over it would drop,
@@ -163,12 +163,13 @@ enum Job {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Answer {
-    /// The features the encoding leaves out, why a save of the workbook would be refused, and why
-    /// the encoding is a read-only copy. Gives the encoding.
+    /// The features the encoding leaves out, why a save of the workbook would be refused, why
+    /// the encoding is a read-only copy, and the numbers asked for. Gives the encoding.
     Opened {
         dropped: Vec<String>,
         save_refused: Option<SheetError>,
         read_only: Option<String>,
+        numbers: Vec<CellNumber>,
     },
     /// The features a save would drop.
     Inspected(Vec<String>),
@@ -194,6 +195,8 @@ pub struct Opened {
     /// What the encoding leaves out, as the viewer shows it, when it is a read-only copy with
     /// values in place of formulas past what the viewer's engine takes.
     pub read_only: Option<String>,
+    /// Each cell that holds a number, with every bit of it, when asked for; else none.
+    pub numbers: Vec<CellNumber>,
 }
 
 impl Engine {
@@ -206,14 +209,16 @@ impl Engine {
         Self::Own
     }
 
-    /// `xlsx` in the engine's encoding, once it passed the bounds.
-    pub fn open(&self, xlsx: &[u8]) -> Result<Opened, SheetError> {
-        match self.run(Job::Open, &[xlsx], &never)? {
+    /// `xlsx` in the engine's encoding, once it passed the bounds, with the exact number of each
+    /// cell that holds one when `numbers` asks.
+    pub fn open(&self, xlsx: &[u8], numbers: bool) -> Result<Opened, SheetError> {
+        match self.run(Job::Open { numbers }, &[xlsx], &never)? {
             (
                 Answer::Opened {
                     dropped,
                     save_refused,
                     read_only,
+                    numbers,
                 },
                 Some(encoded),
             ) => Ok(Opened {
@@ -221,6 +226,7 @@ impl Engine {
                 dropped,
                 save_refused,
                 read_only,
+                numbers,
             }),
             _ => Err(mismatched()),
         }
@@ -334,7 +340,7 @@ fn mismatched() -> SheetError {
 /// Runs `job` on `workbooks`: what the engine's process does with a request.
 fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
     match (job, workbooks) {
-        (Job::Open, [xlsx]) => {
+        (Job::Open { numbers }, [xlsx]) => {
             let book = Book::load(xlsx)?;
             let (encoded, read_only) = match book.browser_copy()? {
                 Some(copy) => (copy.encoded, Some(copy.notice)),
@@ -343,11 +349,16 @@ fn answer(job: Job, workbooks: &[&[u8]]) -> Response {
             within_engine_bytes(encoded.len())?;
             let dropped = book.dropped().iter().map(ToString::to_string).collect();
             let save_refused = book.savable().and_then(|()| book.savable_by_viewer()).err();
+            let numbers = match numbers {
+                true => book.numbers(),
+                false => Vec::new(),
+            };
             Ok((
                 Answer::Opened {
                     dropped,
                     save_refused,
                     read_only,
+                    numbers,
                 },
                 Some(encoded),
             ))

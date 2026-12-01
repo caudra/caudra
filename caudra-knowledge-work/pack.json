@@ -1,0 +1,198 @@
+{
+  "repository": "https://github.com/anthropics/knowledge-work-plugins",
+  "roots": [
+    {
+      "from": "",
+      "to": "",
+      "files": [
+        "LICENSE"
+      ]
+    },
+    {
+      "from": "bio-research",
+      "to": "bio-research",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "customer-support",
+      "to": "customer-support",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "data",
+      "to": "data",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "design",
+      "to": "design",
+      "files": [
+        "README.md",
+        "CONNECTORS.md"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "engineering",
+      "to": "engineering",
+      "files": [
+        "README.md",
+        "CONNECTORS.md"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "enterprise-search",
+      "to": "enterprise-search",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "finance",
+      "to": "finance",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "human-resources",
+      "to": "human-resources",
+      "files": [
+        "README.md",
+        "CONNECTORS.md"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "legal",
+      "to": "legal",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "marketing",
+      "to": "marketing",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "operations",
+      "to": "operations",
+      "files": [
+        "README.md",
+        "CONNECTORS.md"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "product-management",
+      "to": "product-management",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "productivity",
+      "to": "productivity",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "sales",
+      "to": "sales",
+      "files": [
+        "README.md",
+        "CONNECTORS.md",
+        "LICENSE"
+      ],
+      "trees": [
+        "skills"
+      ]
+    },
+    {
+      "from": "small-business",
+      "to": "small-business",
+      "files": [
+        "README.md"
+      ],
+      "trees": [
+        "skills",
+        "shared"
+      ]
+    }
+  ],
+  "skipped_parts": [
+    ".DS_Store",
+    "__pycache__"
+  ],
+  "text_suffixes": [
+    ".md",
+    ".py",
+    ".yaml",
+    ".txt",
+    ".html"
+  ]
+}

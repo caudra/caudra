@@ -121,6 +121,7 @@ export function imageStore({ maxImages = MAX_IMAGES, maxBytes = MAX_BYTES } = {}
         if (stale && !entry.revalidating) revalidate(key, entry, load)
         return Promise.resolve(entry.blob)
       }
+      if (signal?.aborted) return Promise.reject(signal.reason)
       let flight = flights.get(key)
       if (!flight) {
         const controller = new AbortController()

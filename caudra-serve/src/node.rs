@@ -5,6 +5,7 @@
 //! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,8 +38,11 @@ use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require
 use crate::compression::compressed;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
-    LinkHub, LinkingUnavailable, LiveNodePolicy, PAUSED, PolicyAdmission, RoutingRefusal, Selection,
+    LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED, PolicyAdmission,
+    RoutingRefusal, Selection,
 };
+use crate::manage::accounts::Accounts;
+use crate::manage::{self, Managers};
 use crate::projects::{
     self, PROJECT_PATH, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH,
 };
@@ -69,7 +73,7 @@ pub(crate) const SELF_FRAME_PREFIX: &str = "/f/self";
 /// frame request's path, so no route answers outside its class.
 pub(crate) const FRAME_ROUTES: &str = "/f";
 pub(crate) const NOT_SERVED: &str =
-    "This machine does not serve it to hubs: [link] services leaves out";
+    "This machine does not serve it to hubs: its link limits leave out";
 const ERROR_FIELD: &str = "error";
 const KIND_FIELD: &str = "kind";
 /// How long reading the names of sessions waits for a SQLite writer.
@@ -176,7 +180,7 @@ impl Nodes {
             if selection.instance.is_some() {
                 return NodeLookup::Refused(RoutingRefusal::UnknownInstance);
             }
-            return NodeLookup::Found(Arc::clone(&self.own), Scope::all());
+            return NodeLookup::Found(Arc::clone(&self.own), Scope::held(Scope::all(), true));
         }
         match &self.links {
             Ok(links) => links.lookup(id, selection).await,
@@ -403,6 +407,15 @@ pub(crate) struct NodeState {
     pub policy: Option<LiveNodePolicy>,
     pub diffs: Arc<Diffs>,
     pub merges: Arc<Merges>,
+    pub accounts: Arc<Accounts>,
+    /// The global `caudra.toml` its settings edit, `None` without a
+    /// configuration directory.
+    pub config_path: Option<PathBuf>,
+    /// Which hub manages the node, `None` for the hub's own node.
+    pub managers: Option<Managers>,
+    /// What keeps `policy` at the link limits in force, `None` for the
+    /// hub's own node and a policy held as it is.
+    pub limits: Option<NodeLimits>,
 }
 
 impl NodeState {
@@ -527,6 +540,10 @@ fn services(state: Arc<NodeState>) -> Router {
         .merge(serving(LinkService::Browser, browser::frame_routes()))
         .merge(serving(LinkService::Workbench, workbench::frame_routes()))
         .merge(media::frame_routes());
+    let management = manage::routes(state.managers.clone())
+        .route_layer(middleware::from_fn(require_principal))
+        .route_layer(middleware::from_fn(require_admitted_origin))
+        .route_layer(middleware::from_fn(audit));
     let policy = state.policy.clone();
     Router::new()
         .merge(media::routes())
@@ -562,6 +579,7 @@ fn services(state: Arc<NodeState>) -> Router {
                 admitted.scope(next.run(request)).await
             }
         }))
+        .merge(management)
         .with_state(state)
 }
 
@@ -628,8 +646,8 @@ fn compressed_reads(workbench: Router<Arc<NodeState>>) -> Router<Arc<NodeState>>
     )
 }
 
-/// Runs `request` when the node serves `service`, else refuses it, naming
-/// the service and the setting that leaves it out.
+/// Runs `request` when the link limits in force let hubs reach `service`,
+/// else refuses it, naming the service. Management routes sit outside it.
 async fn served_only(served: bool, service: LinkService, request: Request, next: Next) -> Response {
     if served {
         return next.run(request).await;

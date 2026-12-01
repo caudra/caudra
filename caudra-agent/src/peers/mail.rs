@@ -1,5 +1,5 @@
 //! The mail channel between a node and its hub: `u32be length || JSON`
-//! frames tagged `{"v":3,"type":...}`, the node's client that sends through
+//! frames tagged `{"v":5,"type":...}`, the node's client that sends through
 //! it, and the [`MailLink`] a [`PeerHost`] sends through. A client outside
 //! every session, such as `caudra message`, sends [`MailCommand`]s on it.
 
@@ -39,7 +39,7 @@ use super::{
 };
 use crate::native::{FromWire, Project, WireHeldReview, WirePeerDecision, WirePeerDecisionResult};
 
-pub const MAIL_VERSION: u64 = 3;
+pub const MAIL_VERSION: u64 = 5;
 /// A 32 KiB body with its metadata, JSON escaping included.
 pub const MAX_MAIL_FRAME: usize = 128 * 1024;
 /// Frames either side queues for the other before it waits.
@@ -59,6 +59,8 @@ pub const CHARGE_UNRECORDED: &str = "The messaging hub could not record the spen
 
 /// Where the answer to a work or history call goes.
 type LedgerReply<T> = flume::Sender<Result<Box<T>, LedgerFailure>>;
+/// Which of [`Calls`]' tables holds the calls awaiting an answer of `T`.
+type Table<T> = fn(&Calls) -> &Mutex<HashMap<u64, flume::Sender<T>>>;
 
 /// A machine as the hub attests it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,15 +104,22 @@ pub enum MailFrame {
         asleep: Vec<RegisteredAgent>,
     },
     /// `target` is `@alias`, `@alias#agt_...` or a route. Reclaimed aliases
-    /// require the agent-qualified form.
+    /// require the agent-qualified form. A send under a retry `key` the
+    /// sender used before answers what the first one got.
     Send {
         id: u64,
         target: String,
         delivery: Box<Delivery>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
+    /// `replay` names the route an earlier send under the same retry key
+    /// went out from, when the receipt is the one it got.
     Sent {
         id: u64,
         receipt: SendReceipt,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<String>,
     },
     /// `queued_until_ms` is when the hub's queue drops this mail, set only
     /// for mail it held for an `@alias`. The node takes such mail until then
@@ -222,14 +231,20 @@ pub enum MailFrame {
     /// Records a topic or broadcast message in the hub's history, queues
     /// its group work and its subscribed agents' mail, and sends it to every
     /// live subscriber. Sending it again leaves one record and its first
-    /// audience.
+    /// audience, as does a publication under a retry `key` used before.
     Publish {
         id: u64,
         delivery: Box<Delivery>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
+    /// `replay` names the route an earlier publication under the same
+    /// retry key went out from, when the result is the one it got.
     Published {
         id: u64,
         result: Publication,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<String>,
     },
     /// Runs `op` on the hub's commissions for the agent of the session
     /// `route` names, after every frame the node sent before it.
@@ -317,21 +332,28 @@ pub struct HubStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MailCommand {
-    /// Sends `text` to the session holding the messaging name `to`.
+    /// Sends `text` to the session holding the messaging name `to`. A
+    /// retry `key` the same script used before answers the first receipt.
     Send {
         from: String,
         to: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     Publish {
         from: String,
         topic: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     /// Sends `text` to every listed session that takes broadcasts.
     Broadcast {
         from: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     /// The newest `limit` messages on `channel`, newest first.
     Log {
@@ -402,8 +424,12 @@ pub struct LogEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CommandAnswer {
+    /// `replay` when the receipt is the one an earlier command under the
+    /// same retry key got.
     Receipt {
         receipt: PublishReceipt,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replay: bool,
     },
     /// Newest first; the oldest entries are cut to fit a frame.
     Log {
@@ -498,6 +524,24 @@ pub enum MailError {
     Protocol(&'static str),
 }
 
+/// The hub's answer to a send or publication. `replay` names the route the
+/// first request under the same retry key went out from, when the answer
+/// is the one it got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered<T> {
+    pub answer: T,
+    pub replay: Option<String>,
+}
+
+impl<T> Answered<T> {
+    pub fn fresh(answer: T) -> Self {
+        Self {
+            answer,
+            replay: None,
+        }
+    }
+}
+
 pub type MailFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,9 +584,14 @@ pub trait MailLink: Send + Sync {
     fn node(&self) -> &SenderNode;
     /// The hub's directory of messaging sessions and sleeping agents.
     fn directory(&self) -> MailFuture<'_, Result<Directory, String>>;
-    /// Sends `delivery` to `target`, an `@alias` or a route, and returns the
-    /// hub's receipt.
-    fn send(&self, target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt>;
+    /// Sends `delivery` to `target`, an `@alias` or a route, under the retry
+    /// `key` when one is given, and returns the hub's receipt.
+    fn send(
+        &self,
+        target: String,
+        delivery: Delivery,
+        key: Option<String>,
+    ) -> MailFuture<'_, Answered<SendReceipt>>;
     /// Replaces this instance's roster at the hub.
     fn roster(&self, peers: Vec<PeerInfo>) -> MailFuture<'_, ()>;
     /// Asks the hub to grant `handle` to `session` alone, answering why not.
@@ -596,15 +645,19 @@ pub trait MailLink: Send + Sync {
     fn admitted(&self, token: SettlementToken, status: String, reason: Option<String>) {
         let _ = (token, status, reason);
     }
-    /// Publishes `delivery` through the hub, which records it and picks its
-    /// audience.
-    fn publish(&self, delivery: Delivery) -> MailFuture<'_, Publication> {
-        let _ = delivery;
+    /// Publishes `delivery` through the hub under the retry `key` when one
+    /// is given. The hub records it and picks its audience.
+    fn publish(
+        &self,
+        delivery: Delivery,
+        key: Option<String>,
+    ) -> MailFuture<'_, Answered<Publication>> {
+        let _ = (delivery, key);
         Box::pin(async {
-            Err(PublishRefusal::new(
+            Answered::fresh(Err(PublishRefusal::new(
                 PublishRefusalKind::Unavailable,
                 HUB_LOST,
-            ))
+            )))
         })
     }
     /// Whether the hub reads this instance's roster itself whenever it needs
@@ -723,7 +776,7 @@ async fn within<T>(deadline: Duration, answer: impl Future<Output = Option<T>>) 
 struct Calls {
     next: AtomicU64,
     lists: Mutex<HashMap<u64, flume::Sender<Directory>>>,
-    sends: Mutex<HashMap<u64, flume::Sender<SendReceipt>>>,
+    sends: Mutex<HashMap<u64, flume::Sender<Answered<SendReceipt>>>>,
     claims: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     settlements: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
     charges: Mutex<HashMap<u64, flume::Sender<Option<String>>>>,
@@ -731,7 +784,7 @@ struct Calls {
     works: Mutex<HashMap<u64, LedgerReply<WorkAnswer>>>,
     recalls: Mutex<HashMap<u64, LedgerReply<HistoryAnswer>>>,
     commissions: Mutex<HashMap<u64, LedgerReply<CommissionAnswer>>>,
-    publications: Mutex<HashMap<u64, flume::Sender<Publication>>>,
+    publications: Mutex<HashMap<u64, flume::Sender<Answered<Publication>>>>,
     /// The tokens of the reviews the hub asked for, newest last.
     reviews: Mutex<VecDeque<(u64, SessionId, PeerReviewToken)>>,
 }
@@ -782,17 +835,37 @@ impl Calls {
         host.decide_hub_held(session, &token, decision)
             .map(|result| result.project())
     }
-    fn open<T>(&self, table: &Mutex<HashMap<u64, flume::Sender<T>>>) -> (u64, flume::Receiver<T>) {
+    fn open<T>(self: &Arc<Self>, table: Table<T>) -> Opened<T> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let (answer, answered) = flume::bounded(1);
-        lock(table).insert(id, answer);
-        (id, answered)
+        let (sender, answer) = flume::bounded(1);
+        lock(table(self)).insert(id, sender);
+        Opened {
+            calls: Arc::clone(self),
+            table,
+            id,
+            answer,
+        }
     }
 
     fn answer<T>(table: &Mutex<HashMap<u64, flume::Sender<T>>>, id: u64, value: T) {
         if let Some(answer) = lock(table).remove(&id) {
             let _ = answer.try_send(value);
         }
+    }
+}
+
+/// A call awaiting the hub's answer, which leaves its table however the call ends, a caller
+/// that stopped waiting included.
+struct Opened<T> {
+    calls: Arc<Calls>,
+    table: Table<T>,
+    id: u64,
+    answer: flume::Receiver<T>,
+}
+
+impl<T> Drop for Opened<T> {
+    fn drop(&mut self) {
+        lock((self.table)(&self.calls)).remove(&self.id);
     }
 }
 
@@ -864,14 +937,32 @@ async fn read(
             MailFrame::Peers { id, peers, asleep } => {
                 Calls::answer(&calls.lists, id, Directory { peers, asleep });
             }
-            MailFrame::Sent { id, receipt } => Calls::answer(&calls.sends, id, receipt),
+            MailFrame::Sent {
+                id,
+                receipt,
+                replay,
+            } => Calls::answer(
+                &calls.sends,
+                id,
+                Answered {
+                    answer: receipt,
+                    replay,
+                },
+            ),
             MailFrame::Claimed { id, refusal } => Calls::answer(&calls.claims, id, refusal),
             MailFrame::Settled { id, refusal } => Calls::answer(&calls.settlements, id, refusal),
             MailFrame::Charged { id, refusal } => Calls::answer(&calls.charges, id, refusal),
             MailFrame::Answer { id, answer } => Calls::answer(&calls.commands, id, *answer),
             MailFrame::Worked { id, result } => Calls::answer(&calls.works, id, result),
             MailFrame::Recalled { id, result } => Calls::answer(&calls.recalls, id, result),
-            MailFrame::Published { id, result } => Calls::answer(&calls.publications, id, result),
+            MailFrame::Published { id, result, replay } => Calls::answer(
+                &calls.publications,
+                id,
+                Answered {
+                    answer: result,
+                    replay,
+                },
+            ),
             MailFrame::Commissioned { id, result } => {
                 Calls::answer(&calls.commissions, id, result);
             }
@@ -984,17 +1075,16 @@ impl MailLink for MailClient {
         outcome: SettlementOutcome,
     ) -> MailFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let (id, answer) = self.calls.open(&self.calls.settlements);
+            let call = self.calls.open(|calls| &calls.settlements);
+            let id = call.id;
             if self
                 .outbound
                 .try_send(MailFrame::Settle { id, token, outcome })
                 .is_err()
             {
-                lock(&self.calls.settlements).remove(&id);
                 return Err(HUB_LOST.into());
             }
-            let answer = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
-            lock(&self.calls.settlements).remove(&id);
+            let answer = within(SEND_TIMEOUT, async { call.answer.recv_async().await.ok() }).await;
             match answer {
                 Some(None) => Ok(()),
                 Some(Some(reason)) => Err(reason),
@@ -1005,17 +1095,16 @@ impl MailLink for MailClient {
 
     fn report_spend(&self, spend: TurnSpend) -> MailFuture<'_, Result<Option<String>, String>> {
         Box::pin(async move {
-            let (id, answer) = self.calls.open(&self.calls.charges);
+            let call = self.calls.open(|calls| &calls.charges);
+            let id = call.id;
             if self
                 .outbound
                 .try_send(MailFrame::Spent { id, spend })
                 .is_err()
             {
-                lock(&self.calls.charges).remove(&id);
                 return Err(HUB_LOST.into());
             }
-            let answer = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
-            lock(&self.calls.charges).remove(&id);
+            let answer = within(SEND_TIMEOUT, async { call.answer.recv_async().await.ok() }).await;
             match answer {
                 None => Err(HUB_SILENT.into()),
                 Some(Some(refusal)) if refusal == CHARGE_UNRECORDED => Err(refusal),
@@ -1030,40 +1119,59 @@ impl MailLink for MailClient {
 
     fn directory(&self) -> MailFuture<'_, Result<Directory, String>> {
         Box::pin(async move {
-            let (id, answer) = self.calls.open(&self.calls.lists);
+            let call = self.calls.open(|calls| &calls.lists);
             if self
                 .outbound
-                .send_async(MailFrame::List { id })
+                .send_async(MailFrame::List { id: call.id })
                 .await
                 .is_err()
             {
                 return Err(HUB_LOST.into());
             }
-            let peers = within(DIRECTORY_TIMEOUT, async { answer.recv_async().await.ok() }).await;
-            lock(&self.calls.lists).remove(&id);
+            let peers = within(DIRECTORY_TIMEOUT, async {
+                call.answer.recv_async().await.ok()
+            })
+            .await;
             peers.ok_or_else(|| HUB_SILENT.into())
         })
     }
 
-    fn send(&self, target: String, delivery: Delivery) -> MailFuture<'_, SendReceipt> {
+    fn send(
+        &self,
+        target: String,
+        delivery: Delivery,
+        key: Option<String>,
+    ) -> MailFuture<'_, Answered<SendReceipt>> {
         Box::pin(async move {
             let message_id = delivery.message_id.clone();
-            let (id, answer) = self.calls.open(&self.calls.sends);
+            let call = self.calls.open(|calls| &calls.sends);
             let frame = MailFrame::Send {
-                id,
+                id: call.id,
                 target,
                 delivery: Box::new(delivery),
+                key,
             };
             if self.outbound.send_async(frame).await.is_err() {
-                lock(&self.calls.sends).remove(&id);
-                return SendReceipt::new(STATUS_UNAVAILABLE, &message_id, Some(HUB_LOST));
+                return Answered::fresh(SendReceipt::new(
+                    STATUS_UNAVAILABLE,
+                    &message_id,
+                    Some(HUB_LOST),
+                ));
             }
-            let receipt = within(SEND_TIMEOUT, async { Some(answer.recv_async().await) }).await;
-            lock(&self.calls.sends).remove(&id);
+            let receipt =
+                within(SEND_TIMEOUT, async { Some(call.answer.recv_async().await) }).await;
             match receipt {
-                Some(Ok(receipt)) => receipt,
-                Some(Err(_)) => SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(HUB_LOST)),
-                None => SendReceipt::new(STATUS_UNKNOWN, &message_id, Some(HUB_SILENT)),
+                Some(Ok(answered)) => answered,
+                Some(Err(_)) => Answered::fresh(SendReceipt::new(
+                    STATUS_UNKNOWN,
+                    &message_id,
+                    Some(HUB_LOST),
+                )),
+                None => Answered::fresh(SendReceipt::new(
+                    STATUS_UNKNOWN,
+                    &message_id,
+                    Some(HUB_SILENT),
+                )),
             }
         })
     }
@@ -1077,18 +1185,17 @@ impl MailLink for MailClient {
 
     fn claim(&self, session: SessionId, handle: String) -> MailFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let (id, answer) = self.calls.open(&self.calls.claims);
+            let call = self.calls.open(|calls| &calls.claims);
             let frame = MailFrame::Claim {
-                id,
+                id: call.id,
                 session,
                 handle,
             };
             if self.outbound.send_async(frame).await.is_err() {
-                lock(&self.calls.claims).remove(&id);
                 return Err(HUB_LOST.into());
             }
-            let refusal = within(CLAIM_TIMEOUT, async { answer.recv_async().await.ok() }).await;
-            lock(&self.calls.claims).remove(&id);
+            let refusal =
+                within(CLAIM_TIMEOUT, async { call.answer.recv_async().await.ok() }).await;
             match refusal {
                 Some(None) => Ok(()),
                 Some(Some(refusal)) => Err(refusal),
@@ -1103,77 +1210,60 @@ impl MailLink for MailClient {
 
     fn command(&self, command: MailCommand) -> MailFuture<'_, CommandAnswer> {
         Box::pin(async move {
-            let (id, answer) = self.calls.open(&self.calls.commands);
+            let call = self.calls.open(|calls| &calls.commands);
             if self
                 .outbound
                 .send_async(MailFrame::Command {
-                    id,
+                    id: call.id,
                     command: Box::new(command),
                 })
                 .await
                 .is_err()
             {
-                lock(&self.calls.commands).remove(&id);
                 return CommandAnswer::refused(HUB_LOST);
             }
-            let answer = within(SEND_TIMEOUT, async { answer.recv_async().await.ok() }).await;
-            lock(&self.calls.commands).remove(&id);
+            let answer = within(SEND_TIMEOUT, async { call.answer.recv_async().await.ok() }).await;
             answer.unwrap_or_else(|| CommandAnswer::refused(HUB_SILENT))
         })
     }
 
     fn work(&self, route: String, op: WorkOp) -> LedgerFuture<WorkAnswer> {
-        let calls = Arc::clone(&self.calls);
-        let (id, answer) = calls.open(&calls.works);
+        let call = self.calls.open(|calls| &calls.works);
         let sent = queue(
             &self.outbound,
             MailFrame::Work {
-                id,
+                id: call.id,
                 route,
                 op: Box::new(op),
             },
         );
-        Box::pin(async move {
-            let answer = answered(sent, answer).await;
-            lock(&calls.works).remove(&id);
-            answer?.map(|answer| *answer)
-        })
+        Box::pin(async move { answered(sent, call).await?.map(|answer| *answer) })
     }
 
     fn recall(&self, route: String, read: HistoryRead) -> LedgerFuture<HistoryAnswer> {
-        let calls = Arc::clone(&self.calls);
-        let (id, answer) = calls.open(&calls.recalls);
+        let call = self.calls.open(|calls| &calls.recalls);
         let sent = queue(
             &self.outbound,
             MailFrame::Recall {
-                id,
+                id: call.id,
                 route,
                 read: Box::new(read),
             },
         );
-        Box::pin(async move {
-            let answer = answered(sent, answer).await;
-            lock(&calls.recalls).remove(&id);
-            answer?.map(|answer| *answer)
-        })
+        Box::pin(async move { answered(sent, call).await?.map(|answer| *answer) })
     }
 
     fn commission(&self, route: String, op: CommissionOp) -> LedgerFuture<CommissionAnswer> {
-        let calls = Arc::clone(&self.calls);
-        let (id, answer) = calls.open(&calls.commissions);
+        let call = self.calls.open(|calls| &calls.commissions);
         let sent = queue(
             &self.outbound,
             MailFrame::Commission {
-                id,
+                id: call.id,
                 route,
                 op: Box::new(op),
             },
         );
-        Box::pin(async move {
-            let answer = answered(sent, answer).await;
-            lock(&calls.commissions).remove(&id);
-            answer?.map(|answer| *answer)
-        })
+        Box::pin(async move { answered(sent, call).await?.map(|answer| *answer) })
     }
 
     fn note(&self, route: String, note: HistoryNote) {
@@ -1198,21 +1288,26 @@ impl MailLink for MailClient {
         }
     }
 
-    fn publish(&self, delivery: Delivery) -> MailFuture<'_, Publication> {
+    fn publish(
+        &self,
+        delivery: Delivery,
+        key: Option<String>,
+    ) -> MailFuture<'_, Answered<Publication>> {
         Box::pin(async move {
-            let (id, answer) = self.calls.open(&self.calls.publications);
+            let call = self.calls.open(|calls| &calls.publications);
             let frame = MailFrame::Publish {
-                id,
+                id: call.id,
                 delivery: Box::new(delivery),
+                key,
             };
-            let answer = answered(self.outbound.send_async(frame), answer).await;
-            lock(&self.calls.publications).remove(&id);
-            answer.unwrap_or_else(|failure| {
-                Err(PublishRefusal::new(
-                    PublishRefusalKind::Unavailable,
-                    failure.reason(),
-                ))
-            })
+            answered(self.outbound.send_async(frame), call)
+                .await
+                .unwrap_or_else(|failure| {
+                    Answered::fresh(Err(PublishRefusal::new(
+                        PublishRefusalKind::Unavailable,
+                        failure.reason(),
+                    )))
+                })
         })
     }
 }
@@ -1237,21 +1332,23 @@ fn queue(
     }
 }
 
-/// The answer to a call whose frame `sent` sends, within the send deadline.
+/// The answer to `call`, whose frame `sent` sends, within the send deadline.
 async fn answered<T, E>(
     sent: impl Future<Output = Result<(), E>>,
-    answer: flume::Receiver<T>,
+    call: Opened<T>,
 ) -> Result<T, LedgerFailure> {
     if sent.await.is_err() {
         return Err(LedgerFailure::unavailable(HUB_LOST));
     }
-    within(SEND_TIMEOUT, async { answer.recv_async().await.ok() })
+    within(SEND_TIMEOUT, async { call.answer.recv_async().await.ok() })
         .await
         .ok_or_else(|| LedgerFailure::unavailable(HUB_SILENT))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use caudra_config::InboundPolicy;
     use caudra_providers::PeerAudience;
     use caudra_storage::chains::ChainStamp;
@@ -1261,12 +1358,15 @@ mod tests {
     };
     use caudra_storage::sessions::PermissionMode;
     use futures_lite::io::Cursor;
+    use futures_lite::{FutureExt, future};
     use serde_json::Value;
+    use smol::block_on;
     use test_case::test_case;
 
     use super::{
-        HUB_LOST, LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand, MailError, MailFrame,
-        SettlementOutcome, SettlementToken, TurnSpend, decode, encode, read_frame,
+        Calls, CommandAnswer, HUB_LOST, LogChannel, MAIL_VERSION, MAX_MAIL_FRAME, MailCommand,
+        MailError, MailFrame, SettlementOutcome, SettlementToken, TurnSpend, answered, decode,
+        encode, lock, read_frame,
     };
     use crate::native::{WirePeerDecision, WirePeerDecisionResult};
     use crate::peers::commission::{
@@ -1277,8 +1377,8 @@ mod tests {
         WorkAdmission, WorkAnswer, WorkOp,
     };
     use crate::peers::{
-        Delivery, MessageKey, PolicyHold, Route, STALE_REVIEW, STATUS_HELD, STATUS_QUEUED,
-        SendReceipt, Sender, SkippedWork, WireMode, WorkAction,
+        Delivery, MessageKey, PolicyHold, PublishReceipt, Route, STALE_REVIEW, STATUS_HELD,
+        STATUS_QUEUED, SendReceipt, Sender, SkippedWork, WireMode, WorkAction,
     };
 
     const MESSAGE_ID: &str = "pmsg_brisk-calm-otter";
@@ -1294,6 +1394,7 @@ mod tests {
     const MICROS: u64 = 12_345;
     const WORK: &str = "wrk_nightly";
     const GROUP: &str = "ci-triage";
+    const REQUEST_KEY: &str = "deploy-42";
 
     /// A delivery that answers another, as the hub placed it in its chain.
     fn chained() -> Delivery {
@@ -1332,13 +1433,36 @@ mod tests {
                 hop: HOP,
             }),
             commission: None,
+            thread: None,
         }
     }
 
-    fn sent() -> MailFrame {
+    fn sent(replay: Option<&str>) -> MailFrame {
         MailFrame::Sent {
             id: 7,
             receipt: SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None),
+            replay: replay.map(str::to_owned),
+        }
+    }
+
+    fn published(replay: Option<&str>) -> MailFrame {
+        MailFrame::Published {
+            id: 11,
+            result: Ok(Box::new(PublishReceipt {
+                message_id: MESSAGE_ID.into(),
+                audience: PeerAudience::Broadcast,
+                recipients: Vec::new(),
+                skipped: 0,
+                queued: Vec::new(),
+            })),
+            replay: replay.map(str::to_owned),
+        }
+    }
+
+    fn command(command: MailCommand) -> MailFrame {
+        MailFrame::Command {
+            id: 5,
+            command: Box::new(command),
         }
     }
 
@@ -1459,10 +1583,20 @@ mod tests {
     #[test_case(commissioned(CommissionAnswer::Renewed { until_ms: ISSUED_MS }); "commissioned_renewed")]
     #[test_case(commissioned(CommissionAnswer::Guided { commission: Box::new(stored_commission()), note: Box::new(stored_note()), receipt: SendReceipt::new(STATUS_QUEUED, MESSAGE_ID, None) }); "commissioned_guided")]
     #[test_case(MailFrame::Commissioned { id: 12, result: Err(LedgerFailure::Refused { reason: STALE_REVIEW.into() }) }; "commissioned_refused")]
+    #[test_case(MailFrame::Commissioned { id: 12, result: Err(LedgerFailure::failed(STALE_REVIEW)) }; "commissioned_failed")]
     #[test_case(MailFrame::Revoke { route: HOST.into(), commission: CommissionId::generate(), reason: TEXT.into() }; "revoke")]
     #[test_case(MailFrame::Hello { host: HOST.into() }; "hello")]
     #[test_case(MailFrame::List { id: 3 }; "list")]
-    #[test_case(sent(); "sent")]
+    #[test_case(sent(None); "sent")]
+    #[test_case(sent(Some(HOST)); "sent_replay")]
+    #[test_case(MailFrame::Send { id: 8, target: HOST.into(), delivery: Box::new(chained()), key: Some(REQUEST_KEY.into()) }; "send_keyed")]
+    #[test_case(MailFrame::Publish { id: 11, delivery: Box::new(chained()), key: Some(REQUEST_KEY.into()) }; "publish_keyed")]
+    #[test_case(published(None); "published")]
+    #[test_case(published(Some(HOST)); "published_replay")]
+    #[test_case(command(MailCommand::Send { from: SENDER_NAME.into(), to: format!("@{SENDER_NAME}"), text: TEXT.into(), key: Some(REQUEST_KEY.into()) }); "command_send_keyed")]
+    #[test_case(command(MailCommand::Publish { from: SENDER_NAME.into(), topic: GROUP.into(), text: TEXT.into(), key: Some(REQUEST_KEY.into()) }); "command_publish_keyed")]
+    #[test_case(command(MailCommand::Broadcast { from: SENDER_NAME.into(), text: TEXT.into(), key: None }); "command_broadcast")]
+    #[test_case(MailFrame::Answer { id: 5, answer: Box::new(CommandAnswer::Receipt { receipt: PublishReceipt { message_id: MESSAGE_ID.into(), audience: PeerAudience::Broadcast, recipients: Vec::new(), skipped: 0, queued: Vec::new() }, replay: true }) }; "answer_replay")]
     #[test_case(settle(); "settle")]
     #[test_case(MailFrame::Settled { id: 1, refusal: None }; "settled")]
     #[test_case(MailFrame::Claimed { id: 4, refusal: None }; "claimed")]
@@ -1485,8 +1619,8 @@ mod tests {
     #[test_case(MailFrame::Recalled { id: 10, result: Err(LedgerFailure::unavailable(HUB_LOST)) }; "recalled")]
     #[test_case(MailFrame::Note { route: HOST.into(), note: Box::new(HistoryNote::Seen { sender_route: HOST.into(), message_id: MESSAGE_ID.into() }) }; "note")]
     #[test_case(MailFrame::Admitted { token: SettlementToken { row: 4, agent: AgentId::generate(), nonce: SETTLEMENT_NONCE.into() }, status: STATUS_HELD.into(), reason: Some(TEXT.into()) }; "admitted")]
-    #[test_case(MailFrame::Publish { id: 11, delivery: Box::new(chained()) }; "publish")]
-    #[test_case(MailFrame::Published { id: 11, result: Err(PublishRefusal::new(PublishRefusalKind::GroupFull, STALE_REVIEW)) }; "published_refused")]
+    #[test_case(MailFrame::Publish { id: 11, delivery: Box::new(chained()), key: None }; "publish")]
+    #[test_case(MailFrame::Published { id: 11, result: Err(PublishRefusal::new(PublishRefusalKind::GroupFull, STALE_REVIEW)), replay: None }; "published_refused")]
     fn frames_round_trip_through_the_stream(frame: MailFrame) {
         let bytes = encode(&frame).unwrap();
         let read = smol::block_on(read_frame(&mut Cursor::new(bytes))).unwrap();
@@ -1496,7 +1630,7 @@ mod tests {
         );
     }
 
-    #[test_case(|delivery| MailFrame::Send { id: 8, target: HOST.into(), delivery }; "send")]
+    #[test_case(|delivery| MailFrame::Send { id: 8, target: HOST.into(), delivery, key: None }; "send")]
     #[test_case(|delivery| MailFrame::Deliver { id: 9, delivery, queued_until_ms: None, settlement: None }; "deliver")]
     fn a_delivery_keeps_its_cause_chain_and_commission_on_the_wire(
         frame: fn(Box<Delivery>) -> MailFrame,
@@ -1562,15 +1696,17 @@ mod tests {
 
     #[test_case(r#"{"type":"list","id":3}"#; "missing_version")]
     #[test_case(r#"{"v":1,"type":"list","id":3}"#; "older_version")]
-    #[test_case(r#"{"v":2,"type":"list","id":3}"#; "previous_version")]
-    #[test_case(r#"{"v":4,"type":"list","id":3}"#; "future_version")]
+    #[test_case(r#"{"v":2,"type":"list","id":3}"#; "second_version")]
+    #[test_case(r#"{"v":3,"type":"list","id":3}"#; "third_version")]
+    #[test_case(r#"{"v":4,"type":"list","id":3}"#; "previous_version")]
+    #[test_case(r#"{"v":6,"type":"list","id":3}"#; "future_version")]
     fn other_versions_are_refused(body: &str) {
         assert!(matches!(decode(body.as_bytes()), Err(MailError::Version)));
     }
 
-    #[test_case(r#"{"v":3,"type":"gossip","id":3}"#; "unknown_type")]
-    #[test_case(r#"{"v":3,"type":"list","id":3,"extra":true}"#; "unknown_field")]
-    #[test_case(r#"{"v":3,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
+    #[test_case(r#"{"v":5,"type":"gossip","id":3}"#; "unknown_type")]
+    #[test_case(r#"{"v":5,"type":"list","id":3,"extra":true}"#; "unknown_field")]
+    #[test_case(r#"{"v":5,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
     #[test_case(r#"[1]"#; "not_an_object")]
     fn malformed_frames_are_refused(body: &str) {
         assert!(matches!(
@@ -1582,7 +1718,7 @@ mod tests {
     #[test]
     fn a_malformed_frame_error_never_quotes_the_frame() {
         const QUOTED: &str = "the deploy key is hunter2";
-        let body = format!(r#"{{"v":3,"type":"list","id":"{QUOTED}"}}"#);
+        let body = format!(r#"{{"v":{MAIL_VERSION},"type":"list","id":"{QUOTED}"}}"#);
 
         let Err(error) = decode(body.as_bytes()) else {
             panic!("a string id decoded");
@@ -1610,5 +1746,41 @@ mod tests {
             host: "h".repeat(MAX_MAIL_FRAME),
         };
         assert!(matches!(encode(&frame), Err(MailError::Length(_))));
+    }
+
+    /// A call leaves its table however its caller stops: a commission wait raced against a
+    /// cancel and dropped mid-send, one dropped while awaiting its answer, or one answered.
+    #[test_case(Ending::DroppedSending ; "dropped_while_sending")]
+    #[test_case(Ending::DroppedWaiting ; "dropped_while_waiting")]
+    #[test_case(Ending::Answered ; "answered")]
+    fn a_call_leaves_its_table_however_it_ends(ending: Ending) {
+        let calls = Arc::new(Calls::default());
+        let call = calls.open(|calls| &calls.commissions);
+        let id = call.id;
+        assert_eq!(lock(&calls.commissions).len(), 1);
+        let sent = match ending {
+            Ending::DroppedSending => future::pending::<Result<(), ()>>().boxed(),
+            Ending::DroppedWaiting | Ending::Answered => future::ready(Ok(())).boxed(),
+        };
+        let mut waiting = answered(sent, call).boxed();
+        assert!(block_on(future::poll_once(&mut waiting)).is_none());
+        match ending {
+            Ending::Answered => {
+                Calls::answer(
+                    &calls.commissions,
+                    id,
+                    Err(LedgerFailure::unavailable(HUB_LOST)),
+                );
+                assert!(block_on(waiting).is_ok());
+            }
+            Ending::DroppedSending | Ending::DroppedWaiting => drop(waiting),
+        }
+        assert!(lock(&calls.commissions).is_empty());
+    }
+
+    enum Ending {
+        DroppedSending,
+        DroppedWaiting,
+        Answered,
     }
 }

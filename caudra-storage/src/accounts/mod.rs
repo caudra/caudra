@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{MAX_NAME_BYTES, NameError, validate_name};
 
 pub use active::{
-    AccountSelection, persist_account_selection, read_account_selection, read_account_selections,
+    AccountSelection, SavedSelection, persist_account_selection, persist_saved_selection,
+    read_account_selection, read_account_selections, read_saved_selection,
 };
 pub use credentials::{
     StoredAccount, StoredSecret, delete_account, list_account_providers, list_accounts,

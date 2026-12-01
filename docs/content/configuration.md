@@ -10,7 +10,7 @@ Settings go in `caudra.toml`. It has two places, and both are optional:
 
 When both exist, project settings override global ones field by field. A few settings are global-only, and their descriptions say so. Caudra notices when either file changes while it runs, see [Hot reload](#hot-reload). `/reload` reads both files again, except for the [experimental switches](#experimental-features), which apply from startup.
 
-In the terminal UI, `/settings` edits most tables of the global `caudra.toml` for you and keeps your comments. Each key shows its description, its allowed values and default, and when an edit applies. Its `[?]` opens the key's section of this page, and `/` filters every tab by key or table name.
+In the terminal UI, `/settings` edits most tables of the global `caudra.toml` for you and keeps your comments. Each key shows its description, its allowed values and default, and when an edit applies. Its `[?]` opens the key's section of this page, and `/` filters every tab by key or table name. The web UI's [node settings](/docs/serve/#node-settings) edit the same file, and a save from either refuses to overwrite a change the other made after it read the file.
 
 Settings apply in this order, and each layer overrides the ones before it:
 
@@ -71,7 +71,7 @@ timeout_secs = 180
 max_file_size_mb = 4
 ```
 
-All fields are optional. A file starts with `version = 8`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
+All fields are optional. A file starts with `version = 9`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
 
 For every setting in one file, with its type, default, and description, see [Reference configs](/docs/reference-configs/#caudra-toml) or run [`caudra config example`](/docs/cli/#caudra-config).
 
@@ -121,7 +121,7 @@ A tab that works in another directory, such as one a linked hub opened, has its 
 
 | What changed | When it applies |
 |--------------|-----------------|
-| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), and [`plugins.skill.emil`](/docs/skills/#emil) at once, in every open session. `[agent]` and [`[images]`](#images) settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
+| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), [`plugins.skill.emil`](/docs/skills/#emil), and [`plugins.skill.knowledge_work`](/docs/skills/#knowledge-work) at once, in every open session. `[agent]` and [`[images]`](#images) settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
 | `permissions.toml` | Before the next tool call. |
 | `mcp.toml` | At once. New servers start, even when Caudra started with none. Removed and disabled servers stop, and changed servers restart. The other servers keep running. |
 | `providers.toml` | The next time Caudra reads it, such as when a model list opens. An edit to the active [decision endpoint](/docs/providers/#decision-endpoints) applies at once, and removing its table turns decisions off. |
@@ -964,20 +964,15 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `hubs` | string[] | `[]` | The hubs paired with `caudra link` that this process links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked |
-| `allow_new_sessions` | bool | `true` for `caudra node`, `false` for the TUI | Lets a hub start sessions here, each in one of `roots`. When off, a hub reaches only the sessions this process already runs |
-| `roots` | string[] | the directory the process starts in | Absolute paths of the directories a hub may start sessions in and reach files, searches, terminals, and browser file URLs under. A symlink that leads out of them is refused. `caudra node --root` replaces them |
-| `max_permission_mode` | string | `auto` | The highest permission mode a session a hub starts or changes runs in. A hub asking for more is refused, and `caudra serve --yolo` or `--auto` never raises it |
-| `services` | string[] | `["workbench", "terminal", "browser", "mail", "memory"]` | What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, `browser`, `mail` for experimental agent messaging, and `memory` for experimental sync of the global memory collections this machine accepts from the hub. Services left out are refused |
 | `auto_local` | bool | `true` | Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket |
 | `mail_hub` | string | the local server when `auto_local` is on, otherwise the only selected paired hub | The paired hub that holds this machine's experimental agent messaging mail, by id or label. With `auto_local` off and several hubs selected, set this to choose one |
 
-This table sets what a hub may do on this machine once it is [linked](/docs/serve/#linked-processes-experimental). Linking is experimental and needs `serve = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot widen what a hub reaches. `caudra node` reads it when it starts.
+This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) process links to. Linking is experimental and needs `serve = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do here, and the hub that manages the machine changes them.
 
 ```toml
 [link]
-roots = ["/home/me/projects"]
-max_permission_mode = "ask"
-services = ["workbench", "terminal"]
+hubs = ["home"]
+auto_local = false
 ```
 
 ### `[connect]`
@@ -1077,6 +1072,7 @@ enabled = false
 | `pstack` | boolean | `false` | Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:` commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles, and its scripts as `pstack` calls in `code`. |
 | `mattpocock` | boolean | `false` | Offer Matt Pocock's bundled skills (grilling, TDD, diagnosing bugs, code review, specs, tickets): the `mattpocock` skill and the `/mattpocock:` commands. |
 | `emil` | boolean | `false` | Offer Emil Kowalski's bundled design-engineering skills (animation, motion review, UI stress tests, prototypes, mobile polish, Swift): the `emil` skill and the `/emil:` commands. |
+| `knowledge_work` | boolean | `false` | Offer Anthropic's bundled knowledge-work skills (sales, support, product, marketing, legal, finance, data, HR, operations, design, research, small business): the `knowledge-work` skill and the `/knowledge-work:` commands. |
 
 ### `plugins.task`
 
@@ -1121,7 +1117,7 @@ Each TOML config file starts with a top-level `version`, the version of its form
 
 | File | Version | Without `version` | Newer than this build reads |
 |------|---------|-------------------|-----------------------------|
-| `caudra.toml` | 8 | Read as version 1 | Caudra stops with an error |
+| `caudra.toml` | 9 | Read as version 1 | Caudra stops with an error |
 | `permissions.toml` | 3 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
 | `providers.toml` | 1 | Read as version 1 | Caudra stops with an error |
@@ -1162,7 +1158,7 @@ reads like this after the upgrade:
 # My settings
 
 # Added by Caudra 0.2.0-preview.12 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 8
+version = 9
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 0.2.0-preview.12 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.

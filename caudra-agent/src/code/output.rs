@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::hosted::{Observed, holds};
+use super::js::STREAM_CAPTURE_BYTES;
 use super::sheet::quoted;
 use crate::mcp::SEPARATOR;
 use crate::mcp::output::{McpHelper, McpInteraction, McpOutput};
@@ -34,8 +35,10 @@ const UNTOLD_ADVICE: &str = "Read them again before you change them.";
 const FILES_SEPARATOR: &str = ", ";
 const CALL_NOUN: &str = "call";
 const PRINTED_LABEL: &str = "Printed:";
+const BYTES_PER_KIB: usize = 1024;
 const RESULT_LABEL: &str = "Result:";
 const NOTE_LABEL: &str = "Note:";
+pub(crate) const SUGGESTIONS_LABEL: &str = "Did you mean:";
 const NOTHING: &str = "The snippet returned nothing and printed nothing.";
 pub(crate) const CANCELLED: &str = "The user cancelled the run.";
 const CALLS_LABEL: &str =
@@ -44,6 +47,7 @@ const SUCCEEDED: &str = "succeeded";
 const FAILED: &str = "failed";
 const REFUSED: &str = "refused";
 const RUNNING: &str = "did not finish";
+pub(crate) const UNOBSERVED_LABEL: &str = "These promises rejected and nothing awaited them:";
 const COMMENT: &str = "//";
 const FENCE: &str = "```";
 const ELLIPSIS: char = '…';
@@ -119,6 +123,32 @@ pub struct CodeOutput {
     /// saved before runs were timed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Unobserved::is_empty")]
+    pub unobserved: Unobserved,
+    /// Whether the snippet printed more than a run keeps, so `stdout` ends where it was cut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub printed_truncated: bool,
+}
+
+/// Promises that rejected while nothing awaited or caught them, the snippet's own excepted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unobserved {
+    /// The first of them, in the order they rejected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejections: Vec<UnobservedRejection>,
+    /// How many more rejected.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub more: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnobservedRejection {
+    /// The error's name, such as `TypeError`.
+    pub name: String,
+    pub message: String,
+    /// The `code` the error carried, such as a failed call's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +161,11 @@ pub enum CodeOutcome {
     Raised {
         kind: String,
         message: String,
+        /// The `code` the error carried, such as a failed call's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        suggestions: Vec<String>,
     },
     /// The snippet never ran: it did not parse or type-check.
     Rejected {
@@ -244,6 +279,52 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_zero_count(count: &usize) -> bool {
+    *count == 0
+}
+
+/// What the model reads after printed output that passed the cap.
+pub(crate) fn printed_cut_notice() -> String {
+    format!(
+        "Printed output passed {} KiB and was cut. Print less, or return a summary.",
+        STREAM_CAPTURE_BYTES / BYTES_PER_KIB
+    )
+}
+
+impl Unobserved {
+    pub fn is_empty(&self) -> bool {
+        self.rejections.is_empty() && self.more == 0
+    }
+
+    /// How many rejected in all.
+    pub fn count(&self) -> usize {
+        self.rejections.len() + self.more
+    }
+
+    fn model_text(&self) -> String {
+        let mut lines = vec![UNOBSERVED_LABEL.to_owned()];
+        lines.extend(
+            self.rejections
+                .iter()
+                .map(|rejection| format!("- {}", rejection.line())),
+        );
+        if self.more > 0 {
+            lines.push(format!("- and {} more", self.more));
+        }
+        lines.join("\n")
+    }
+}
+
+impl UnobservedRejection {
+    /// `TypeError (denied): message`.
+    pub fn line(&self) -> String {
+        match &self.code {
+            Some(code) => format!("{} ({code}): {}", self.name, self.message),
+            None => format!("{}: {}", self.name, self.message),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodeCallStatus {
@@ -304,7 +385,22 @@ impl CodeOutcome {
     pub fn describe(&self) -> Option<String> {
         match self {
             Self::Running | Self::Completed => None,
-            Self::Raised { kind, message } => Some(format!("The snippet threw {kind}: {message}")),
+            Self::Raised {
+                kind,
+                message,
+                code,
+                suggestions,
+            } => {
+                let code = code
+                    .as_ref()
+                    .map(|code| format!(" ({code})"))
+                    .unwrap_or_default();
+                let mut text = format!("The snippet threw {kind}{code}: {message}");
+                if !suggestions.is_empty() {
+                    text.push_str(&format!("\n{SUGGESTIONS_LABEL} {}", suggestions.join(", ")));
+                }
+                Some(text)
+            }
             Self::Rejected { message } => Some(format!("The snippet did not run: {message}")),
             Self::Limited { message } => Some(format!("The snippet was stopped: {message}")),
             Self::Unavailable { message } => Some(message.clone()),
@@ -343,6 +439,9 @@ impl CodeOutput {
         if !self.stdout.trim().is_empty() {
             parts.push(format!("{PRINTED_LABEL}\n{}", self.stdout.trim_end()));
         }
+        if self.printed_truncated {
+            parts.push(printed_cut_notice());
+        }
         if let Some(result) = &self.result {
             parts.push(format!("{RESULT_LABEL}\n{result}"));
         }
@@ -351,6 +450,9 @@ impl CodeOutput {
             if !self.calls.is_empty() {
                 parts.push(self.calls_made());
             }
+        }
+        if !self.unobserved.is_empty() {
+            parts.push(self.unobserved.model_text());
         }
         if let Some(note) = &self.state_note {
             parts.push(format!("{NOTE_LABEL} {note}"));
@@ -513,6 +615,10 @@ mod tests {
     const SET: &str = "sheet.set";
     const EXTRA_IMAGES: usize = 3;
     const NOTE: &str = "note";
+    const REJECTION_NAME: &str = "TypeError";
+    const REJECTION_MESSAGE: &str = "no such issue";
+    const REJECTION_CODE: &str = "not_found";
+    const MORE_REJECTIONS: usize = 3;
     /// What a call told, with a line break and quotes that JSON escapes.
     const TOLD_TEXT: &str =
         "The file changed since the version you last saw\nQ1!A1    \"draft\" → \"final\"";
@@ -603,6 +709,28 @@ mod tests {
             "{}",
             run.model_text()
         );
+    }
+
+    /// Rejections nothing awaited are listed however the run ended, after why it failed.
+    #[test_case(CodeOutcome::Completed ; "completed")]
+    #[test_case(CodeOutcome::Cancelled ; "cancelled")]
+    fn unobserved_rejections_are_listed_however_the_run_ended(outcome: CodeOutcome) {
+        let run = CodeOutput {
+            outcome,
+            unobserved: Unobserved {
+                rejections: vec![UnobservedRejection {
+                    name: REJECTION_NAME.to_owned(),
+                    message: REJECTION_MESSAGE.to_owned(),
+                    code: Some(REJECTION_CODE.to_owned()),
+                }],
+                more: MORE_REJECTIONS,
+            },
+            ..CodeOutput::default()
+        };
+        let listed = format!(
+            "{UNOBSERVED_LABEL}\n- {REJECTION_NAME} ({REJECTION_CODE}): {REJECTION_MESSAGE}\n- and {MORE_REJECTIONS} more"
+        );
+        assert!(run.model_text().ends_with(&listed), "{}", run.model_text());
     }
 
     /// Outputs saved while snippets ran as Python carried repair fields, and still load.

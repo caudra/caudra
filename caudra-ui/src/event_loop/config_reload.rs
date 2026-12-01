@@ -22,6 +22,7 @@ use caudra_config::config_file::{global_config_path, project_config_path};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::own_writes::{self, fingerprint};
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::settings::{ApplyTiming, NOW_KEYS, apply_timing};
 use caudra_config::websearch::WebsearchConfig;
 use caudra_config::{Config, PermissionsConfig, fail_closed_permissions, try_load_permissions};
 use caudra_workcell::WebsearchControl;
@@ -56,28 +57,10 @@ const DECISION_ENGINE: &str = "decision engine";
 const DECISION_ENGINE_KEPT: &str = "keeping the running decision engine";
 const DECISIONS_TURNED_OFF: &str =
     "the active decision endpoint is gone from providers.toml, so decisions are off";
-/// The tables every session screens, fetches or searches with as soon as the file is saved.
-const NOW_TABLES: [&str; 3] = ["decisions", "web", WEBSEARCH_TABLE];
 const WEBSEARCH_TABLE: &str = "websearch";
 const WEBSEARCH_REMOTE: &str =
     "[websearch] does not apply here: web tools run on the remote Workcell";
-/// Keys that apply as soon as the file is saved, in a table whose other keys wait. A key
-/// may be a dotted path into the table.
-const NOW_KEYS: [(&str, &str); 4] = [
-    ("ui", "show_decisions"),
-    ("plugins", "skill.pstack"),
-    ("plugins", "skill.mattpocock"),
-    ("plugins", "skill.emil"),
-];
 const KEY_PATH_SEPARATOR: char = '.';
-/// The tables whose settings a session adopts at its next turn.
-const LIVE_TABLES: [&str; 2] = ["agent", "autopilot"];
-/// The table read once, at startup.
-const STARTUP_TABLE: &str = "experimental";
-const NOW_SUFFIX: &str = "at once";
-const LIVE_SUFFIX: &str = "from the next turn";
-const RELOAD_SUFFIX: &str = "after /reload";
-const RESTART_SUFFIX: &str = "after a restart";
 const INIT_LUA_CHANGED: &str = "init.lua changed; /reload runs it again";
 const WORKCELL_CHANGED: &str = "workcell.toml changed; /reload to apply it";
 const SANDBOXES_CHANGED: &str = "sandboxes.toml changed; /reload to apply it";
@@ -259,46 +242,6 @@ impl SettingsTables {
             compare(&self.project, &after.project);
         }
         changed
-    }
-}
-
-/// When a key that changed in the global or project `caudra.toml` takes effect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ApplyTiming {
-    Now,
-    NextTurn,
-    Reload,
-    Restart,
-}
-
-impl ApplyTiming {
-    /// In the order a note lists them, which is also their discriminant order.
-    const ALL: [Self; 4] = [Self::Now, Self::NextTurn, Self::Reload, Self::Restart];
-
-    /// How a sentence ends that says when the change applies, such as `after /reload`.
-    pub(crate) const fn suffix(self) -> &'static str {
-        match self {
-            Self::Now => NOW_SUFFIX,
-            Self::NextTurn => LIVE_SUFFIX,
-            Self::Reload => RELOAD_SUFFIX,
-            Self::Restart => RESTART_SUFFIX,
-        }
-    }
-}
-
-/// When `key` of the top-level table `table` applies: `[decisions]`, `[web]`, `[websearch]` and
-/// the [`NOW_KEYS`] at once, `[agent]` and `[autopilot]` from the next turn, `[experimental]`
-/// after a restart, everything else after `/reload`. A top-level key is its own `table` with an
-/// empty `key`, and `key` may be a dotted path into the table.
-pub(crate) fn apply_timing(table: &str, key: &str) -> ApplyTiming {
-    if NOW_TABLES.contains(&table) || NOW_KEYS.contains(&(table, key)) {
-        ApplyTiming::Now
-    } else if LIVE_TABLES.contains(&table) {
-        ApplyTiming::NextTurn
-    } else if table == STARTUP_TABLE {
-        ApplyTiming::Restart
-    } else {
-        ApplyTiming::Reload
     }
 }
 
@@ -1227,14 +1170,18 @@ pub(super) mod tests {
         idle_runtime_configured, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
     };
     use super::{
-        Change, ConfigChange, ConfigReload, EventLoop, Fingerprints, LIST_SEPARATOR, LIVE_SUFFIX,
-        NOW_SUFFIX, RELOAD_SUFFIX, RELOADED, RESTART_SUFFIX, Report, SEPARATOR, SETTINGS_FILE,
-        SettingsReloader, SettingsTables, TabRootWatch, WEBSEARCH_REMOTE, WEBSEARCH_TABLE,
-        canonical_cwd, profile_problem, settings_note, websearch_env_changed, websearch_saved,
+        ApplyTiming, Change, ConfigChange, ConfigReload, EventLoop, Fingerprints, LIST_SEPARATOR,
+        RELOADED, Report, SEPARATOR, SETTINGS_FILE, SettingsReloader, SettingsTables, TabRootWatch,
+        WEBSEARCH_REMOTE, WEBSEARCH_TABLE, canonical_cwd, profile_problem, settings_note,
+        websearch_env_changed, websearch_saved,
     };
     use crate::AppSession;
     use crate::components::test_model;
 
+    const NOW_SUFFIX: &str = ApplyTiming::Now.suffix();
+    const LIVE_SUFFIX: &str = ApplyTiming::NextTurn.suffix();
+    const RELOAD_SUFFIX: &str = ApplyTiming::Reload.suffix();
+    const RESTART_SUFFIX: &str = ApplyTiming::Restart.suffix();
     const PROBLEM: &str = "providers.toml: expected `=`";
     const FIRST: &str = "skills";
     const SECOND: &str = "commands";
@@ -1256,6 +1203,8 @@ pub(super) mod tests {
     const MATTPOCOCK_KEY: &str = "plugins.skill.mattpocock";
     const EMIL_ON: &str = "[plugins.skill]\npstack = false\nemil = true\n";
     const EMIL_KEY: &str = "plugins.skill.emil";
+    const KNOWLEDGE_WORK_ON: &str = "[plugins.skill]\npstack = false\nknowledge_work = true\n";
+    const KNOWLEDGE_WORK_KEY: &str = "plugins.skill.knowledge_work";
     const PLUGINS_TABLE: &str = "plugins";
     const DECISIONS_ADDED: &str = "[agent]\nmax_output_lines = 10\n\n[ui]\ntheme = \"dark\"\n\n[decisions.features]\nmemory_search = \"enforce\"\n";
     const LOADING_PROFILE: (&str, &str) = ("review", "Review carefully.");
@@ -1670,6 +1619,7 @@ pub(super) mod tests {
     #[test_case(PSTACK_OFF, PSTACK_ON, &[(PSTACK_KEY, false)] ; "the_pstack_switch_alone")]
     #[test_case(PSTACK_OFF, MATTPOCOCK_ON, &[(MATTPOCOCK_KEY, false)] ; "the_mattpocock_switch_alone")]
     #[test_case(PSTACK_OFF, EMIL_ON, &[(EMIL_KEY, false)] ; "the_emil_switch_alone")]
+    #[test_case(PSTACK_OFF, KNOWLEDGE_WORK_ON, &[(KNOWLEDGE_WORK_KEY, false)] ; "the_knowledge_work_switch_alone")]
     #[test_case(PSTACK_OFF, PSTACK_ON_DOCS_OFF, &[(PLUGINS_TABLE, true), (PSTACK_KEY, false)] ; "the_switch_beside_another_skill_flag")]
     #[test_case(PSTACK_ON, PSTACK_ON_DOCS_OFF, &[(PLUGINS_TABLE, true)] ; "another_skill_flag_alone")]
     fn a_nested_key_that_applies_at_once_is_named_by_its_path(

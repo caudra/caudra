@@ -3,7 +3,7 @@ use serde::Deserialize;
 use thiserror::Error;
 use url::{Host, Url};
 
-use crate::{ConfigError, ConfigField, ConfigValue, global_env_value};
+use crate::{ConfigError, ConfigField, ConfigValue, FieldScope, global_env_value};
 
 pub const DEFAULT_URL: &str = "https://models.caudra.ai/v1/models.json";
 const REFRESH_ENV: &str = "CAUDRA_MODELS_REFRESH";
@@ -17,12 +17,13 @@ pub struct ModelsFileConfig {
 }
 
 #[derive(Debug, Clone, ConfigSection)]
-#[config(section = "models", fields_only)]
+#[config(section = "models", fields_only, scope = "global")]
 pub struct ModelsConfig {
     #[config(
         ty = "bool",
         default = true,
         env = "CAUDRA_MODELS_REFRESH",
+        scope = "both",
         desc = "Check for signed model updates daily in long-running sessions. A project may only disable refresh. The environment variable accepts 0/1, false/true, no/yes or off/on. Cached models remain usable when disabled"
     )]
     pub refresh: bool,

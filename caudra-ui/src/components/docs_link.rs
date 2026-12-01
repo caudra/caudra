@@ -1,6 +1,7 @@
 //! The `?` a modal carries on its top border: the section of the manual that
 //! explains it, opened in the docs modal above it.
 
+use caudra_config::settings;
 use ratatui::layout::Rect;
 use strum::{EnumIter, IntoEnumIterator};
 use unicode_width::UnicodeWidthStr;
@@ -58,19 +59,8 @@ pub enum DocsTopic {
     MessageActions,
     Queue,
     WebSearch,
-    ConfigTopLevel,
-    ConfigUi,
-    ConfigAgent,
-    ConfigMessaging,
-    ConfigSkills,
-    ConfigProvider,
-    ConfigStorage,
-    ConfigSnapshots,
-    ConfigRetention,
-    ConfigWorktrees,
-    ConfigAutopilot,
-    ConfigAutomations,
-    ConfigWeb,
+    /// A section of the configuration reference, as a settings table names it.
+    Config(&'static str),
 }
 
 impl DocsTopic {
@@ -116,26 +106,17 @@ impl DocsTopic {
             Self::MessageActions => "sessions#message-actions",
             Self::Queue => "queue",
             Self::WebSearch => "web-search#edit-from-caudra",
-            Self::ConfigTopLevel => "configuration#top-level",
-            Self::ConfigUi => "configuration#ui",
-            Self::ConfigAgent => "configuration#agent",
-            Self::ConfigMessaging => "configuration#agent-messaging",
-            Self::ConfigSkills => "configuration#plugins-skill",
-            Self::ConfigProvider => "configuration#provider",
-            Self::ConfigStorage => "configuration#storage",
-            Self::ConfigSnapshots => "configuration#storage-snapshots",
-            Self::ConfigRetention => "configuration#storage-retention",
-            Self::ConfigWorktrees => "configuration#worktrees",
-            Self::ConfigAutopilot => "configuration#autopilot",
-            Self::ConfigAutomations => "configuration#automations",
-            Self::ConfigWeb => "configuration#web",
+            Self::Config(address) => address,
         }
     }
 
     /// Every address a modal links to, so the binary that embeds the manual
     /// can check each one resolves.
     pub fn addresses() -> impl Iterator<Item = &'static str> {
-        Self::iter().map(Self::address)
+        Self::iter()
+            .filter(|topic| !matches!(topic, Self::Config(_)))
+            .map(Self::address)
+            .chain(settings::tables().map(|table| table.docs))
     }
 }
 

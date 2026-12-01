@@ -12,7 +12,7 @@ use caudra_config::ToolKey;
 use serde_json::{Map, Value, json};
 
 use super::catalog::unavailable;
-use super::naming::Names;
+use super::naming::{Names, started_namespace};
 use super::search::{DEFAULT_LIMIT, MAX_LIMIT, search};
 use super::signature::{SERVER_INTERFACE, declarations};
 use super::view::ServerView;
@@ -26,7 +26,7 @@ use crate::code::names::{
 };
 use crate::code::output::CodeCall;
 use crate::code::runner::{
-    ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName, ScriptReply,
+    ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName, ScriptReply,
 };
 use crate::code::types::{Fallback, Param, Type};
 use crate::mcp::call::CallScope;
@@ -177,14 +177,12 @@ impl McpModule {
             .or_else(|| names.namespace(requested).and(Some(requested)))
             .map(str::to_owned)
             .ok_or_else(|| {
-                let suggestion = names
-                    .suggest_namespace(requested)
-                    .map(|namespace| format!(" Did you mean `{namespace}`?"))
-                    .unwrap_or_default();
                 ScriptError::new(
                     ScriptErrorKind::Value,
-                    format!("No MCP server `{requested}`.{suggestion}"),
+                    format!("No MCP server `{requested}`."),
                 )
+                .with_code(ErrorCode::NotFound)
+                .with_suggestions(names.suggest_namespace(requested))
             })
     }
 
@@ -239,7 +237,11 @@ impl McpModule {
             .map(|hit| format!("await {}.{}\n    {}", hit.namespace, hit.signature, hit.doc))
             .collect();
         match (method, lines.is_empty()) {
-            (Some(method), true) => Some(no_tool_message(&self.names, namespace, method)),
+            (Some(method), true) => Some(no_tool_message(
+                namespace,
+                method,
+                self.names.suggest_tool(namespace, method),
+            )),
             _ => Some(format!(
                 "MCP server `{namespace}` ({server}):\n{}",
                 lines.join("\n")
@@ -364,7 +366,8 @@ impl McpModule {
             return Err(ScriptError::new(
                 ScriptErrorKind::Runtime,
                 format!("MCP server `{namespace}` is not connected ({reason})"),
-            ));
+            )
+            .with_code(ErrorCode::Unavailable));
         }
         let Some(tool) = names
             .raw_tool(namespace, &method)
@@ -372,8 +375,10 @@ impl McpModule {
         else {
             return Err(ScriptError::new(
                 ScriptErrorKind::Attribute,
-                no_tool_message(names, namespace, &method),
-            ));
+                no_tool_message(namespace, &method, None),
+            )
+            .with_code(ErrorCode::NotFound)
+            .with_suggestions(names.suggest_tool(namespace, &method)));
         };
         let input = Value::Object(tool_arguments(&method, call, &tool.input_schema)?);
         let qualified = format!("{server}{SEPARATOR}{}", tool.name);
@@ -475,6 +480,51 @@ impl HostModule for McpModule {
         declarations
     }
 
+    fn namespaces(&self) -> Vec<String> {
+        self.names
+            .namespaces()
+            .filter(|(_, server)| self.view(server).is_some())
+            .map(|(namespace, _)| namespace)
+            .chain([MCP_MODULE])
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn bindings(&self) -> Vec<(String, Value)> {
+        self.names
+            .namespaces()
+            .filter(|(_, server)| self.view(server).is_some())
+            .filter_map(|(namespace, _)| {
+                Some((namespace.to_owned(), self.names.binding(namespace)?))
+            })
+            .collect()
+    }
+
+    /// The namespace of the server a helper's `server` argument names, by namespace or by
+    /// configured name, now or else when the run started, so a server removed since is found
+    /// gone rather than unknown.
+    fn reached(&self, call: &ScriptCall, started: &BTreeMap<String, Value>) -> Option<String> {
+        if call.namespace.as_deref() != Some(MCP_MODULE) {
+            return None;
+        }
+        let (called, params) = match call.name.as_str() {
+            SEARCH_HELPER => (SEARCH_CALL, SEARCH_PARAMS),
+            RESOURCES_HELPER => (RESOURCES_CALL, RESOURCES_PARAMS),
+            READ_RESOURCE_HELPER => (READ_RESOURCE_CALL, READ_RESOURCE_PARAMS),
+            _ => return None,
+        };
+        let arguments = bind(called, params, call).ok()?;
+        let requested = text(&arguments, called, SERVER_PARAM).ok()??;
+        match self.names.server(&requested) {
+            Some(_) => Some(requested),
+            None => self
+                .names
+                .namespace(&requested)
+                .map(str::to_owned)
+                .or_else(|| started_namespace(started, &requested)),
+        }
+    }
+
     /// A server's tool is made again only when a recognised server annotated it `readOnlyHint`.
     fn replay_safe(&self, namespace: &str, name: &str) -> bool {
         if namespace == MCP_MODULE {
@@ -536,7 +586,11 @@ impl HostModule for McpModule {
                     .strip_suffix(SERVER_INTERFACE)?
                     .strip_suffix(NAMESPACE_SEPARATOR)?;
                 self.names.server(namespace)?;
-                Some(no_tool_message(&self.names, namespace, method))
+                Some(no_tool_message(
+                    namespace,
+                    method,
+                    self.names.suggest_tool(namespace, method),
+                ))
             })
             .collect()
     }
@@ -549,9 +603,9 @@ fn undefined_namespace(namespace: &str) -> ScriptError {
     )
 }
 
-fn no_tool_message(names: &Names, namespace: &str, method: &str) -> String {
-    let suggestion = names
-        .suggest_tool(namespace, method)
+/// Why a server has no tool `method`, with `suggestion` written in where nothing else shows it.
+fn no_tool_message(namespace: &str, method: &str, suggestion: Option<&str>) -> String {
+    let suggestion = suggestion
         .map(|tool| format!(" Did you mean `{tool}`?"))
         .unwrap_or_default();
     format!(

@@ -3,7 +3,7 @@ import { parser as javascript } from "@lezer/javascript"
 
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession } from "@/chat/types"
-import { activeSessionDrafts, DRAFT_CELLS, DRAFT_COLUMNS, DRAFT_ROWS, draftedDrawings, draftedWrites, sessionDrafts, type DraftBook, type DraftedWrite } from "./draft"
+import { activeSessionDrafts, DRAFT_CELLS, DRAFT_COLUMNS, DRAFT_ROWS, DRAFT_SKELETONS, draftedAdds, draftedDrawings, draftedWrites, sessionDrafts, type DraftBook, type DraftedAdd, type DraftedWrite } from "./draft"
 
 const parser = javascript.configure({ dialect: "ts" })
 const PATH = "reports/budget.xlsx"
@@ -246,5 +246,53 @@ describe("draftedDrawings", () => {
     ["another module's call", `await sheet.update("${DRAWING_PATH}", "a", {})`, []],
   ])("%s", (_name, code, paths) => {
     expect(draftedDrawings(code, parser)).toEqual(paths)
+  })
+})
+
+describe("draftedAdds", () => {
+  const ADD = `await drawing.add("${DRAWING_PATH}", [`
+  const box = { type: "rectangle", id: "box", x: 0, y: 0 }
+  const note = { type: "ellipse", id: "note", x: 200, y: -1 }
+  const BOX = `{ type: "rectangle", id: "box", x: 0, y: 0 }`
+  const NOTE = `{ type: 'ellipse', "id": \`note\`, x: 2_00, y: -1 }`
+
+  function adds(code: string): DraftedAdd[] {
+    return draftedAdds(code, parser)
+  }
+
+  test.each<[string, string, DraftedAdd[]]>([
+    ["finished skeletons, without the one the model still writes", `${ADD}${BOX}, ${NOTE}, { type: "diam`, [{ path: DRAWING_PATH, skeletons: [box, note] }]],
+    ["a skeleton cut where it still parses as a pattern", `${ADD}${BOX},\n  { ty`, [{ path: DRAWING_PATH, skeletons: [box] }]],
+    ["a skeleton cut inside a nested object", `${ADD}${BOX}, { type: "ellipse", label: { text: "No`, [{ path: DRAWING_PATH, skeletons: [box] }]],
+    ["each literal kind", `${ADD}{ type: "line", x: -1.5, y: +2e1, points: [[0, 0], [0x10, 1]], locked: false, link: null, 3: "three" }])`, [{ path: DRAWING_PATH, skeletons: [{ type: "line", x: -1.5, y: 20, points: [[0, 0], [16, 1]], locked: false, link: null, "3": "three" }] }]],
+    ["a path a const binds", `const ${FLOW} = "${DRAWING_PATH}"\nawait drawing.add(${FLOW}, [${BOX}`, [{ path: DRAWING_PATH, skeletons: [box] }]],
+    ["a path no line binds", `await drawing.add(target, [${BOX}`, [{ path: null, skeletons: [box] }]],
+    ["the elements create starts with", `await drawing.create("${DRAWING_PATH}", { appState: { gridSize: 20 }, elements: [${BOX}, {`, [{ path: DRAWING_PATH, skeletons: [box] }]],
+    ["entries that draw nothing left out", `${ADD}{ type: "delete", ids: ["old"] }, ${BOX}, { type: "cameraUpdate", x: 0, y: 0, width: 800, height: 600 }]`, [{ path: DRAWING_PATH, skeletons: [box] }]],
+    ["an arrow end bound to an element only the drawing holds left unbound", `${ADD}${BOX}, { type: "arrow", start: { id: "box" }, end: { id: "elsewhere" }, endBinding: { elementId: "gone" } }]`, [{ path: DRAWING_PATH, skeletons: [box, { type: "arrow", start: { id: "box" } }] }]],
+    ["no skeleton finished yet", `${ADD}{ type: "rect`, []],
+    ["each call apart", `${ADD}${BOX}])\nawait drawing.add("other.excalidraw", [${NOTE}`, [{ path: DRAWING_PATH, skeletons: [box] }, { path: "other.excalidraw", skeletons: [note] }]],
+  ])("%s", (_name, code, expected) => {
+    expect(adds(code)).toEqual(expected)
+  })
+
+  test.each<[string, string]>([
+    ["a spread entry", `${ADD}${BOX}, ...more, ${NOTE}]`],
+    ["a spread field", `${ADD}{ ...base, id: "box" }, ${NOTE}]`],
+    ["a name for an entry", `${ADD}${BOX}, shape, ${NOTE}]`],
+    ["a name for a value", `${ADD}{ type: "rectangle", x: left }]`],
+    ["a shorthand field", `${ADD}{ type: "rectangle", x }]`],
+    ["a call for a value", `${ADD}{ type: "rectangle", x: offset(2) }]`],
+    ["a computed key", `${ADD}{ type: "rectangle", [key]: 1 }]`],
+    ["a template that interpolates", `${ADD}{ type: "text", text: \`Step \${n}\` }]`],
+    ["a skeleton list that is no list", `await drawing.add("${DRAWING_PATH}", shapes)`],
+    ["a snippet that defines its own drawing", `const drawing = fake\n${ADD}${BOX}]`],
+  ])("withdraws a call whose list holds %s", (_name, code) => {
+    expect(adds(code)).toEqual([])
+  })
+
+  test("takes at most the skeletons one call takes", () => {
+    const many = Array.from({ length: DRAFT_SKELETONS + 1 }, (_, index) => `{ type: "rectangle", x: ${index} }`).join(", ")
+    expect(adds(`${ADD}${many}]`)[0].skeletons).toHaveLength(DRAFT_SKELETONS)
   })
 })

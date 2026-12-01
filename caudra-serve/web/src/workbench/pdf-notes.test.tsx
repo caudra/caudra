@@ -159,14 +159,15 @@ const attached = async (store: Awaited<ReturnType<typeof mount>>["store"]) => {
   return store.getState().drafts[SESSION]?.attachments ?? []
 }
 
-test("the notes on the page shown draw over it, and Show goes to a note's page", async () => {
+test("the notes draw over every page they are on, and Show goes to a note's page", async () => {
   await mount(JSON.stringify(sidecar()))
   expect(viewer?.page).toBe(1)
-  expect(viewer?.marks).toMatchObject({ list: [BOX] })
+  expect(viewer?.marks?.get(1)).toMatchObject({ list: [BOX] })
+  expect(viewer?.marks?.get(2)).toMatchObject({ list: [SECOND_BOX] })
 
   await click(goNoteLabel(SHOW_NOTE, 2))
   expect(viewer?.page).toBe(2)
-  expect(viewer?.marks).toMatchObject({ list: [SECOND_BOX] })
+  expect(viewer?.marks?.get(1)).toMatchObject({ list: [BOX] })
 })
 
 test.each<[string, Shown | undefined, string]>([
@@ -179,7 +180,7 @@ test.each<[string, Shown | undefined, string]>([
 
   expect(viewer?.item.source).toMatchObject({ type: "file", path: PATH, version })
   expect(client.probe).toHaveBeenCalledTimes(stream ? 0 : 1)
-  expect(client.hash.mock.calls).toEqual([[PATH, version]])
+  expect(client.hash.mock.calls as unknown[][]).toEqual([[PATH, version]])
   const [path, contents] = client.createFile.mock.calls[0]!
   expect(path).toBe(NOTES_PATH)
   expect(parseSidecar(contents)?.sidecar).toEqual(sidecar({ source: { name: NAME, sha256: HASHES[version]!, media: "pdf", pages: PAGES }, notes: [] }))

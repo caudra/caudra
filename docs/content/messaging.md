@@ -38,18 +38,18 @@ warning: No decision engine is configured, so messages are delivered unscreened.
 It checks these, in order:
 
 - The `agent_messaging` and `serve` switches.
-- Whether `[link] services` carries `mail`.
+- Whether the [link limits](/docs/serve/#link-limits) serve `mail`.
 - The hub that holds this machine's mail, which is this machine's server or a paired hub, and whether it answers. With no hub, the check says how to start or pair one.
 - Whether the hub's owner paused mail.
 - This machine's [persistent agents](#persistent-agents), and whether mail wakes each one now.
 - The decision engine that [screens received messages](/docs/permissions/#screening-received-messages). With no engine, or with `content_screening` off, messages are delivered unscreened, and the check warns.
 - Push notifications, when the hub is this machine's server.
 
-The hub answers the same check, as it sees it, at [`GET /api/messaging/status`](#agents-and-the-inbox-over-http). `/peers` runs the check too, each time it opens or you refresh it. Above the Sessions list, it shows the lines that are not `ok`, or `Messaging setup: ready` when every line is `ok`. It leaves out the `[link] services` line and push notifications, which a TUI does not read. A tab attached to a session running in another process shows no check.
+The hub answers the same check, as it sees it, at [`GET /api/messaging/status`](#agents-and-the-inbox-over-http). `/peers` runs the check too, each time it opens or you refresh it. Above the Sessions list, it shows the lines that are not `ok`, or `Messaging setup: ready` when every line is `ok`. It leaves out the link limits line and push notifications, which a TUI does not read. A tab attached to a session running in another process shows no check.
 
 ## The hub
 
-Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which `[link] services` lists by default, and the hub's `mail` [scope](/docs/serve/#node-scopes) for that node. The hub wakes the node's persistent agents only with the `mail:wake` scope. Pairing grants both. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
+Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which the [link limits](/docs/serve/#link-limits) allow by default, and the hub's `mail` [scope](/docs/serve/#node-scopes) for that node. The hub wakes the node's persistent agents only with the `mail:wake` scope. Pairing grants both. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
 
 A process that links to several hubs sends its mail through one of them: the hub that `[link] mail_hub` names by id or label, else the server on this machine, else the only hub it links to. With several paired hubs and no local server, set `mail_hub`, or the process does not take part in messaging and logs which key to set.
 
@@ -163,7 +163,7 @@ caudra message log --topic 'ci.**' -n 5
 
 The command needs the same global experiment switch. It sends each command to the hub that holds this machine's mail: the server on this machine, or a paired hub over a link of its own, chosen as for any other process. Nothing can connect to the command. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/#caudra-message) lists every option and exit code.
 
-The `--from` label names the sender, `script` by default. Recipients see the message as coming from a script rather than a session, and the label tells scripts apart. A script has no messaging name, mode, or reply target. [Rate limits and duplicate checks](#rate-limits-and-cost) count each label as one sender across runs.
+The `--from` label names the sender, `script` by default. Recipients see the message as coming from a script rather than a session, and the label tells scripts apart. A script has no messaging name, mode, or reply target. A script that may run twice for one event passes `--key` with a [retry key](#retry-keys), such as the build number, so the message goes out once. [Rate limits and duplicate checks](#rate-limits-and-cost) count each label as one sender across runs.
 
 The [message history](#message-history) records script messages like any other. A topic message that no live session receives is still available for catch-up, so a session that subscribes later catches up on the newest one.
 
@@ -207,9 +207,17 @@ Only you control subscriptions, and agents have no tool to change them. The sess
 
 Agents publish with `messaging.publish`, giving either a concrete `topic` or `broadcast: true`. Wildcards belong only in subscriptions. A session that has not opted in to broadcasts never receives one, so a broadcast cannot wake it.
 
-The publisher discovers live sessions once and keeps the matching ones as the fixed recipient set. It sends to at most `max_fanout` of them and reports the rest as skipped. Each recipient checks its own subscriptions again on arrival and refuses the message as not subscribed when they no longer match. The receipt lists every recipient with its own status. A retry under the same identity sends again only to recipients whose status is `unknown`.
+The publisher discovers live sessions once and keeps the matching ones as the fixed recipient set. It sends to at most `max_fanout` of them and reports the rest as skipped. Each recipient checks its own subscriptions again on arrival and refuses the message as not subscribed when they no longer match. The receipt lists every recipient with its own status. A retry under the same [retry key](#retry-keys) sends again only to recipients whose status is `unknown`.
 
-The recipient sees the audience in the message provenance. A reply goes to the publisher alone through `messaging.send`, as a direct message between the two sessions. Published messages pass the same inbound policy, permission review, and rate limits as direct messages.
+The recipient sees the audience in the message provenance. It answers in one of two ways. `messaging.send` with `reply_to` answers the publisher alone, as a direct message between the two sessions. `messaging.publish` with `reply_to` and the same topic answers in the message's [thread](#threads), where every subscriber reads it. Published messages pass the same inbound policy, permission review, and rate limits as direct messages.
+
+### Threads
+
+Every topic message can start a thread. A session replies in it with `messaging.publish`, giving the topic and the name of the message it answers as `reply_to`. The topic must be the one the answered message went to, so the permission prompt shows the audience before you approve. A reply to a reply joins the same thread. A broadcast or a direct message has no thread, and the hub refuses a published reply to one.
+
+A thread reply goes to every live session and persistent agent that subscribes to the topic when the reply is sent. It also goes to the author of the thread's first message, even one that no longer subscribes. A persistent agent gets it in its queue, and any other session gets it while that session is live. The session that wrote the reply never receives it. The recipient sees a `thread` line in the message provenance that names the message that started the thread. A thread holds at most 100 replies. The hub refuses a reply past that, and the agent publishes a new message on the topic instead.
+
+A thread reply reaches the sessions on the topic but queues no work in the topic's [consumer groups](#consumer-groups). It is one hop further along its [chain](#chains-and-budgets), like any other message an agent sends. Sessions and their [automations](/docs/automations/#messaging) reply in threads. Scripts and webhooks cannot, but [`caudra message log --json`](/docs/cli/#caudra-message) and the [event stream](#stream-events-to-a-program) show the thread of every reply.
 
 ## Message history
 
@@ -217,9 +225,9 @@ Every message a session or script sends is recorded in the hub's message history
 
 The history is a record rather than an inbox, so a message still needs a live recipient when it is sent. Sessions use the history in two ways.
 
-Catch-up brings a session up to date on its topics. When a session registers, changes its subscriptions, or starts a turn, it collects the newest message it has not seen on each topic it subscribes to, at most 16 messages. They join the next turn without starting one. A message counts as seen once the conversation takes it in or you reject it. Caught-up messages pass the same inbound policy as live ones, so a message the policy holds waits in Held messages.
+Catch-up brings a session up to date on its topics. When a session registers, changes its subscriptions, or starts a turn, it collects the newest message it has not seen on each topic it subscribes to, at most 16 messages. Catch-up offers only messages that start threads, never a thread reply. They join the next turn without starting one. A message counts as seen once the conversation takes it in or you reject it. Caught-up messages pass the same inbound policy as live ones, so a message the policy holds waits in Held messages.
 
-Agents read the history with `messaging.read`. Without arguments it lists stored topics with their message counts and latest activity. With a topic or subscription pattern, or with `broadcast: true`, it returns up to 50 messages per page, newest first. While older messages remain, the page also returns a `before` value that reads them. Reading wakes no session and leaves catch-up unchanged. Direct messages stay out of its results. The session's inbound policy decides what its agent may read:
+Agents read the history with `messaging.read`. Without arguments it lists stored topics with their message counts and latest activity. With a topic or subscription pattern, or with `broadcast: true`, it returns up to 50 messages per page, newest first. While older messages remain, the page also returns a `before` value that reads them. A topic read lists only the messages that start threads, each with its count of replies. Every message it returns carries its name in `message`, which `messaging.publish` takes as `reply_to`. With `thread` and the name of any message in a thread, it reads the message that started the thread and its replies, newest first, in pages like a topic read. Reading wakes no session and leaves catch-up unchanged. Direct messages stay out of its results. The session's inbound policy decides what its agent may read:
 
 | Inbound policy | `messaging.read` returns |
 |---|---|
@@ -227,7 +235,7 @@ Agents read the history with `messaging.read`. Without arguments it lists stored
 | `auto` | Messages from senders the session would accept automatically. The rest are counted as withheld, without their text |
 | `hold`, `refuse` | An error |
 
-The hub removes messages older than `history_days`, except the newest message on each topic, and then the oldest messages beyond `history_max_messages`. It prunes when it starts and at most once an hour after that. Every project shares one history, so only the global `caudra.toml` on the hub's machine sets these limits:
+The hub removes messages older than `history_days`, except the newest message on each topic, and then the oldest messages beyond `history_max_messages`. It removes a thread whole, judged by the age of its newest message, so the thread of the newest message on a topic stays too. It prunes when it starts and at most once an hour after that. Every project shares one history, so only the global `caudra.toml` on the hub's machine sets these limits:
 
 ```toml
 [agent.messaging]
@@ -242,6 +250,8 @@ A project file that sets either key fails to load.
 The Messages view of the peer manager lists every stored topic, the broadcasts, and this session's direct conversations, most recently active first. Each row shows its message count and latest activity, and marks a topic this session receives by exact subscription or through a wildcard pattern. `/topics` opens the view limited to topics, and `3` shows every channel again.
 
 Enter reads the selected channel, with the newest message at the bottom. Each message shows its sender, time, and audience, with every recipient's outcome below it. A script sender is marked as a script, and a recipient shows the messaging name it held. While the reader shows the newest message, it follows new ones as they arrive. `o` loads older messages above the ones on screen. `Ctrl+R` reloads the list and the open channel.
+
+A topic reader shows only the messages that start threads, each with its count of replies. `t` marks the lowest message on screen that has replies, and each further press marks the next older one. `T` goes the other way, from the highest on screen. Enter opens the marked thread: the message that started it and every reply, newest at the bottom. The thread page follows new replies as they arrive, and `o` loads older ones. Esc returns to the topic as you left it, with the older messages you loaded and the same message marked.
 
 `s` subscribes this session to the selected topic or unsubscribes it, and on Broadcast it switches broadcasts on or off. A topic that this session receives only through a wildcard pattern needs the [This session](#find-peers-and-review-messages) panel to change that pattern.
 
@@ -318,6 +328,8 @@ Each group counts as one of a publication's `max_fanout` destinations. A group h
 
 A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents call `messaging.commission(target, text)` and the other `messaging.*_commission` calls from the [`code`](/docs/code/#modules) tool, which run the [`commission`](/docs/tools/#reached-from-code) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it.
 
+With `{ wait: true }`, `messaging.commission` returns once the commission finishes, with the commission as `messaging.show_commission` returns it. Reading that outcome asks for no permission, and [content screening](/docs/permissions/#screening-received-messages) checks it as it checks `messaging.show_commission`. When a [`withTimeout()`](/docs/code/#run-time) runs out or the run is stopped, only the wait ends, and the commission goes on. When Caudra stops during the wait, the [resumed run](/docs/code/#runs-that-caudra-stopped) waits on the same commission and does not request it again. When Caudra stops before it records the request's answer, the resumed call throws an `Error` with the code `interrupted` and sends nothing.
+
 The assignee accepts or declines the request. Once it accepts, its session holds the commission until it completes or fails it, and the commission is in progress while a session works on it. A request to a persistent agent whose inbound policy is `hold` first waits at the hub for your approval, and your rejection declines it. An optional deadline fails the commission once it passes. The requester, or you, can cancel an unfinished commission. The hub holds at most 1,000 unfinished commissions, and at most 100 for one assignee.
 
 [`caudra commissions`](/docs/cli/#caudra-commissions), the web UI's [inbox](#the-inbox-in-the-web-ui), and the phone's inbox let you approve, reject, guide, and cancel commissions as the hub's owner. The same actions are on the hub's API, with the credential of the rest of the [API](/docs/serve/#api):
@@ -335,6 +347,12 @@ A missing or blank `reason` gets `400` with `reason_required`, an unknown commis
 The requester also reaches its commissions through the [`task_control`](/docs/tools/#task_control) tool. Its `list` adds a separate commissions section with the commissions the session's agent requested, newest first. When the hub cannot answer, the section gives the reason and the local task list still answers. A commission's `com_` id works with `status`, `cancel`, and `guide`, which ask and refuse exactly as `messaging.show_commission`, `messaging.cancel_commission`, and `messaging.guide_commission` do. `background` answers that a commission always runs in the background.
 
 The outcome and reports go to the requester's messaging name. A session that holds none when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub. The hub generates it from the session id, as it generates other names, and pins it to the session's machine. The tool's answer names it, and the session answers to it from then on. The hub forgets a generated name 30 days after its session was last seen, unless mail still waits for it.
+
+### Repeated requests
+
+Each request has a key. By default it names the `code` call that made the request, and a snippet can pass its own with `{ key }`. When the requester sends a key again with the same target, text, and deadline, the hub creates no new commission. It answers with the first commission and the receipt of its request. The same key with a different request fails. If the hub recorded the request but stopped before it mailed it, the repeat mails it, and the assignee never gets it twice.
+
+The hub keeps a key as long as it keeps the commission, then for its 50,000 most recently pruned commissions. It mails a recorded request on a repeat only within 30 days of the request. A key belongs to the requesting agent, so a session that comes back to the hub as a different agent makes a new commission.
 
 ### Reports and the outcome
 
@@ -395,7 +413,7 @@ The hub keeps one inbox of what waits for you across every linked machine: held 
 
 **Inbox** in the [web UI](/docs/serve/#web-ui)'s **Settings** menu groups the items under **Waiting for you**, for a persistent agent's conversation that waits on a permission, a question, or a sign-in, then **Commissions to approve**, **Failed commissions**, **Paused group work**, **Held for review**, **Not delivered yet**, **Expired**, and **Undeliverable**. Each item names its recipient, its age, its sender, and the reason. A message from a webhook, a script, or another machine says so after the sender's name. While the hub has messaging off, **Inbox** says so.
 
-**Review** on a held message shows its text and approves or rejects it. The machine that holds the message decides with its own inbound policy. When the message changed there after you opened it, that machine refuses the decision, and the review shows the message as it is now.
+**Review** on a held message shows its text and approves or rejects it. The machine that holds the message decides with its own inbound policy. When the message changed there after you opened it, that machine refuses the decision, and the review shows the message as it is now. A held [thread](#threads) reply names the topic of its thread in the list and in the review.
 
 A paused [group work item](#consumer-groups) shows its group, its publisher, the start of its message, and why it paused. **Retry** hands it to the group's members again with a full set of attempts, and **Cancel** in its **⋯** menu gives up on it, as `/groups retry` and `/groups cancel` do. When the item changed after the list showed it, the hub refuses, and the list shows it as it is now. **Paused** at the top of the list shows only those items.
 
@@ -451,13 +469,13 @@ curl http://localhost:22837/mail/send \
 | `alias` | For `send`, the messaging name, with or without its `@` |
 | `topic` | For `publish`, one concrete topic |
 | `text` | The message, UTF-8 within 32 KiB |
-| `request_id` | At most 128 bytes, new for each message the token sends |
+| `request_id` | A [retry key](#retry-keys), new for each message the token sends |
 | `timestamp_ms` | When the request was made, in Unix milliseconds, within 5 minutes of the hub's clock |
 | `label` | Optional. The sender name recipients see instead of the token's label, under the same rules as `--from` |
 
 The hub refuses any other field, and a body over 40 KiB. It answers an admitted request with the receipt as JSON: `message_id`, and `recipients` with each one's [delivery status](#delivery-receipts-and-lifetime). A send to a name whose session is not linked waits at the hub, as any other send does. A publication reaches the live sessions subscribed to the topic and queues work for its [consumer groups](#consumer-groups).
 
-A retry with the same `request_id` and the same body within 24 hours gets the first receipt and sends nothing again, even after the hub restarts or the timestamp has gone stale. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits, and `--daily-usd` caps what the agent turns the token's messages start may spend in a UTC day.
+A retry with the same `request_id` and the same `alias` or `topic`, `text`, and `label` within 24 hours gets the first receipt, even after the hub restarts, and sends again only as [Retry keys](#retry-keys) describes. The next retry recovers a request that a crash left unfinished and never sends it twice. A retry may carry a new `timestamp_ms` and signature. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits, and `--daily-usd` caps what the agent turns the token's messages start may spend in a UTC day.
 
 Recipients see the message as coming from `<label> (webhook)`, with no reply target. A token made with `--policy hold`, the default, has every message held for review. With `--policy accept`, the recipient's [inbound policy](#inbound-policy-and-screening) decides, and `auto` delivers it only once [content screening](/docs/permissions/#screening-received-messages) finds it clean, as it does a script's message. With `--signed`, each request also needs an `X-Caudra-Signature: sha256=<hex>` header, the HMAC-SHA256 of the raw body under the token's signing key. Signed tokens need a hub on Linux or macOS. The hub refuses a request whose `Origin` header names a site it does not admit, so a web page elsewhere cannot post.
 
@@ -469,11 +487,11 @@ A refusal is JSON such as `{"reason": "out_of_scope"}`:
 | `400` | `stale_timestamp` | `timestamp_ms` is more than 5 minutes from the hub's clock |
 | `403` | `unauthorized` | The token is missing, unknown, or revoked, or the signature does not match |
 | `403` | `out_of_scope` | The token does not list that name or a pattern that matches that topic |
-| `409` | `request_id_conflict` | The token used this `request_id` for another body |
+| `409` | `request_id_conflict` | The token used this `request_id` for another message. The conflict does not count against the token's limits |
 | `409` | `request_in_flight` | The first request with this `request_id` has not finished |
 | `413` | `invalid_request` | The body is over 40 KiB |
 | `429` | `rate_limited`, `daily_messages`, `daily_bytes` | A limit is spent. `Retry-After` gives the seconds to wait, and the daily limits reset at midnight UTC |
-| `503` | `mail_unavailable` | Messaging is off on the hub, or the hub could not store or route the message |
+| `503` | `mail_unavailable` | Messaging is off on the hub, the hub could not store or route the message, or it holds too many [retry keys](#retry-keys) |
 
 From another machine, post to an address the server answers, as [Ports and addresses](/docs/serve/#ports-and-addresses) describes. With [`caudra connect`](/docs/connect/), a service on the internet can post to the connect address. Each network such a service posts from counts toward the relay's [client network limit](/docs/connect/#abuse-and-limits).
 
@@ -492,7 +510,7 @@ A subscribe token can only read events. The hub refuses it on `send` and `publis
 |---|---|
 | `commission` | A [commission](#commissions) was created or changed state. `body` is the whole commission |
 | `commission_note` | An assignee reported on a commission, or your guidance reached it |
-| `topic` | A message was published on a topic. `body.text` holds at most 8 KiB, and `body.truncated` says when the hub cut it |
+| `topic` | A message was published on a topic. `body.text` holds at most 8 KiB, and `body.truncated` says when the hub cut it. A [thread](#threads) reply carries `body.thread`, with the `message` and `message_id` of its `root` and `parent` |
 | `held` | Mail started waiting for your review |
 | `undelivered` | The hub gave up on mail, because it expired or failed too often |
 
@@ -552,6 +570,25 @@ A message that a live session takes at once waits in its inbox only in bounded m
 
 Each body is limited to 32 KiB of UTF-8. The inbox admits at most 50 messages across pending, held, and claimed states, with a 1 MiB session ceiling and an 8 MiB process ceiling. A full inbox rejects new messages rather than evicting older ones.
 
+### Retry keys
+
+A retry key makes a send or a publication safe to repeat. Give the same key and the same message again, and the hub returns the first receipt instead of sending a second copy.
+
+| Sender | Key |
+|---|---|
+| An agent | `key` on `messaging.send` or `messaging.publish`. Without one, Caudra recognizes only a repeat of the same tool call within 5 minutes |
+| A script | `caudra message send`, `publish`, or `broadcast` with `--key <key>` |
+| An automation | Set for you from the firing and the order of its `send()`, `reply()`, `publish()`, and `broadcast()` calls, so a firing replayed after a restart sends once |
+| A webhook | `request_id` |
+
+A key is 1 to 128 bytes of text with no control characters, and not only whitespace. The hub keeps each sender's keys for 24 hours, across restarts. It refuses a key used again for different text, recipient, or topic, and sends nothing. Use a new key for each new message, such as the build number or the event ID the script acts on.
+
+A retry sends nothing again, with one exception. Within 5 minutes of the first attempt, while the same hub runs, a retry sends again to each recipient whose status is still `unknown`. After that, or once the hub restarts, it returns the stored receipt as it is.
+
+While the first attempt still runs, a retry gets `unavailable` with a reason that says so, and a webhook gets `request_in_flight`. Try again shortly. When a crash interrupts the first attempt, the next retry returns a receipt rebuilt from what the hub recorded, with `unknown` for each recipient it never heard from. When nothing went out, the retry sends the message. Either way the message goes out once.
+
+The hub holds at most 10,000 unexpired keys for one sender and 100,000 in total. Past either limit it refuses a new key with `unavailable` and sends nothing. It never drops a key before its 24 hours end.
+
 ### Rate limits and cost
 
 A receiving session admits at most 64 messages per minute in total and 16 per minute from any one sender. A message over either limit gets `rate_limited` and never enters the inbox. A session publishes at most 16 topic or broadcast messages per minute. A publication over that rate is refused before anything is sent, and a retry of an earlier publication does not count. Each publication reaches at most 32 recipients. All windows are rolling. Set the limits in the global `caudra.toml`:
@@ -568,7 +605,7 @@ A project file can lower these limits but cannot raise them.
 
 The hub also limits sends, whatever the sessions set: 64 a minute from one process, 256 a minute from one machine, and 128 a minute to one recipient. A send past one of them gets `rate_limited` with the reason.
 
-The same text from the same sender within one minute gets `refused` as a duplicate. A retry of one message under its original identity is not a duplicate and returns the first receipt.
+The same text from the same sender within one minute gets `refused` as a duplicate. A retry under the message's [retry key](#retry-keys) is not a duplicate and returns the first receipt.
 
 The per-sender limit and the duplicate check follow the sending session rather than its process, so a restarted or resumed session keeps its counts. Each `--from` label of a script counts as one sender across runs.
 

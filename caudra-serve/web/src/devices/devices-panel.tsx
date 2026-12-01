@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { BellIcon, CircleAlertIcon, InfoIcon, LogOutIcon, MonitorSmartphoneIcon, RotateCwIcon } from "lucide-react"
 
 import { ConfirmAction, DangerZone } from "#web/components/surfaces/confirm-action"
@@ -6,17 +6,13 @@ import { DetailList, DetailRow } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
-import { PanelHeader } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
-import { Sheet, SheetBody, SheetContent, SheetFooter } from "#web/components/ui/sheet"
-import { ConnectSection } from "#web/connect/connect-section"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import type { Device } from "@/devices/api"
 import { formatTime, lastUsed, NOT_SAVED, pushText, UNSAVED_SIGN_OUTS } from "@/devices/text"
 import { lastRouteLabel, routeDetail, routesLabel } from "@/lib/route"
-import { PairDeviceDialog } from "#web/devices/pair-device-dialog"
 import { useApp } from "@/store"
 
 /** A sheet the shell opens, and where the keyboard goes when it closes. */
@@ -146,7 +142,7 @@ function DeviceDetails({ device, onOpenChange }: { device: Device | undefined; o
 }
 
 /** The menu of what changes every browser at once. */
-function ManageDevices() {
+export function ManageDevices() {
   const signOutAll = useApp((state) => state.signOutEveryDevice)
   const [confirming, setConfirming] = useState(false)
   return (
@@ -175,8 +171,8 @@ export function DeviceList() {
   const [shown, setShown] = useState<string | null>(null)
   const notSaved = devices?.find((device) => device.unsaved_sign_out !== null)?.unsaved_sign_out
   return (
-    <SheetBody className="flex flex-col gap-2 pb-3">
-      <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{SIGNED_IN}</h3>
+    <div className="flex flex-col gap-2">
+      <h2 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{SIGNED_IN}</h2>
       {notSaved && <Notice tone="warning" role="alert" data-testid="devices-warning">{UNSAVED_SIGN_OUTS[notSaved]}</Notice>}
       {error && <Notice tone="danger" role="alert" data-testid="devices-error">{error}</Notice>}
       {devices?.length === 0 && <EmptyState icon={MonitorSmartphoneIcon}>{NO_DEVICES}</EmptyState>}
@@ -188,28 +184,6 @@ export function DeviceList() {
         </ul>
       )}
       <DeviceDetails device={devices?.find((device) => device.id === shown)} onOpenChange={(open) => { if (!open) setShown(null) }} />
-    </SheetBody>
-  )
-}
-
-/** The list of signed-in browsers, read fresh each time it opens. */
-export function DevicesPanel({ open, onOpenChange, onCloseAutoFocus }: PanelSheet) {
-  const refresh = useApp((state) => state.refreshDevices)
-  useEffect(() => {
-    if (open) void refresh()
-  }, [open, refresh])
-  return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent onCloseAutoFocus={onCloseAutoFocus}>
-        <PanelHeader title="Devices" topic="devices" description={DEVICES_DETAIL} actions={<ManageDevices />} />
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-          {open && <div className="px-4 pb-3"><ConnectSection /></div>}
-          <DeviceList />
-        </div>
-        <SheetFooter>
-          <PairDeviceDialog />
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+    </div>
   )
 }

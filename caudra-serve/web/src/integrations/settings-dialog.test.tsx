@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
-import IntegrationsDialog, { ADD_CONNECTION, CONNECTION_PILLS, ConnectForm, DISCONNECT_WARNING, NOT_CONNECTED, SECURE_CONTEXT_REQUIRED, tokenHelpUrl } from "./settings-dialog"
+import IntegrationsSettings, { ADD_CONNECTION, CONNECTION_PILLS, ConnectForm, DISCONNECT_WARNING, NOT_CONNECTED, SECURE_CONTEXT_REQUIRED, tokenHelpUrl } from "./settings-dialog"
 import { cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount } from "./testing"
 import type { Connection } from "@/integrations/schema"
 
@@ -117,7 +117,7 @@ test.each([null, "other.example.test"])("a fixed host replaces the host field, h
 test.each([null, HOST])("disconnect needs confirmation and recheck uses the saved connection with fixed host %p", async fixed_host => {
   const descriptor = { ...DESCRIPTOR, fixed_host }
   const paths: string[] = []
-  await mount(<IntegrationsDialog open onOpenChange={() => {}} onCloseAutoFocus={() => {}} />, async (path, init) => {
+  await mount(<IntegrationsSettings />, async (path, init) => {
     paths.push(`${init?.method ?? "GET"} ${path}`)
     if (init?.method === "DELETE") return new Response(null, { status: 204 })
     return Response.json(path.endsWith("/probe") ? CONNECTION : { integrations: [descriptor], connections: [CONNECTION] })
@@ -136,7 +136,7 @@ test("each service shows its connections with their state, and its form only onc
   setSecure(true)
   const other = { ...DESCRIPTOR, id: "other", name: "Other" }
   let connections: Connection[] = [{ ...CONNECTION, status: "unreachable", detail: "No answer." }]
-  await mount(<IntegrationsDialog open onOpenChange={() => {}} onCloseAutoFocus={() => {}} />, async (_path, init) => {
+  await mount(<IntegrationsSettings />, async (_path, init) => {
     if (init?.method === "POST") {
       connections = [...connections, { ...CONNECTION, id: "other-connection", integration: other.id }]
       return Response.json(connections[1])

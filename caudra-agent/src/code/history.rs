@@ -997,9 +997,7 @@ mod tests {
     use crate::AgentMode;
     use crate::code::gateway::Gateway;
     use crate::code::output::{CodeCallStatus, written_call};
-    use crate::code::runner::{
-        ScriptHost, ScriptInvocation, ScriptOutput, ScriptReply, ScriptStatus,
-    };
+    use crate::code::runner::{ScriptHost, ScriptOutput, ScriptReply, ScriptStatus};
     use crate::history::tests::{seed, seeded_text, stamped};
     use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode};
     use crate::tools::registry::PermissionIntent;
@@ -1094,14 +1092,13 @@ mod tests {
             name: method.to_owned(),
             args: vec![Value::from(QUERY)],
             kwargs: Map::from_iter([(SCOPE_PARAM.to_owned(), scope)]),
+            timeout: None,
+            key: None,
         }
     }
 
     fn invoke(host: &dyn ScriptHost, call: ScriptCall) -> ScriptReply {
-        match host.call(call) {
-            ScriptInvocation::Ready(reply) => reply,
-            ScriptInvocation::Deferred(future) => smol::block_on(future),
-        }
+        smol::block_on(host.call(call).reply())
     }
 
     fn verdict(reply: &ScriptReply) -> Verdict {
@@ -1360,6 +1357,8 @@ mod tests {
             name: method.to_owned(),
             args: Vec::new(),
             kwargs,
+            timeout: None,
+            key: None,
         };
 
         assert_eq!(invoke(&gateway, call).unwrap_err().kind, kind);

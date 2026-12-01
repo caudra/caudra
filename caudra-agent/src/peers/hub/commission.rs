@@ -8,16 +8,18 @@ use std::sync::{Arc, Weak};
 
 use caudra_providers::PeerAudience;
 use caudra_storage::agents::Resolution;
-use caudra_storage::chains::ChainStamp;
+use caudra_storage::chains::{ChainStamp, LINK_RETENTION_MS, LinkRecipient};
 use caudra_storage::id::{AgentId, CommissionId};
 use caudra_storage::messages::{
     Approval, Commission, CommissionError, CommissionNote, CommissionPage, CommissionQuery,
-    CommissionState, DEADLINE_EXCEEDED, ListedCommission, MAX_SHOWN_NOTES, MessageLog,
-    MessageLogError, MessageRecipient, NewCommission, NewGuidance, NewReport, Placement,
-    ReportKind, Requested, Worker,
+    CommissionState, DEADLINE_EXCEEDED, DeliveryRecord, KeptRequest, ListedCommission,
+    MAX_SHOWN_NOTES, MessageLog, MessageLogError, MessageRecipient, NewCommission, NewGuidance,
+    NewReport, PENDING, Placement, Replay, ReportKind, Requested, StoredMessage, Worker,
+    request_digest,
 };
 use caudra_storage::sessions::PermissionMode;
 use futures_lite::future;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::warn;
@@ -54,6 +56,9 @@ pub const AWAITING_APPROVAL: &str = "The hub holds it until the assignee's owner
 pub const GUIDE_REQUESTER_ONLY: &str = "Only a commission's requester may guide it";
 pub const INTERRUPT_COOLING: &str = "Guidance interrupted this commission less than 10 minutes \
      ago: send plain guidance, or wait";
+/// Why a repeat of a request whose commission was pruned before the hub kept its answer refuses.
+pub const ANSWER_FORGOTTEN: &str =
+    "The commission this request made is gone, and the hub kept no answer to repeat";
 /// Why the hub took back guidance still queued as its commission finished.
 pub const GUIDANCE_UNREAD: &str = "The commission finished before its assignee read the guidance";
 /// How long an interrupt keeps another from its commission.
@@ -77,6 +82,13 @@ const GENERATION_PART: &str = "generation";
 const OUTCOME_PART: &str = "outcome";
 /// Outcomes one pass of the outbox mails at most.
 const OUTCOMES_PER_PASS: usize = 64;
+
+/// What the hub answered a request, which it keeps for the request's repeats.
+#[derive(Serialize, Deserialize)]
+struct FirstAnswer {
+    commission: Commission,
+    receipt: Option<SendReceipt>,
+}
 
 /// Why the hub's owner could not act on a commission.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -102,7 +114,9 @@ impl OwnerRefusal {
             CommissionError::RevisionConflict { expected, current } => {
                 Self::Stale { expected, current }
             }
-            CommissionError::Invalid(_) => Self::Invalid(error.to_string()),
+            CommissionError::Invalid(_) | CommissionError::HeldMail(_) => {
+                Self::Invalid(error.to_string())
+            }
             CommissionError::Log(MessageLogError::Refused(refusal)) => {
                 Self::WrongState(refusal.to_string())
             }
@@ -127,7 +141,9 @@ impl From<LedgerFailure> for OwnerRefusal {
     fn from(failure: LedgerFailure) -> Self {
         match failure {
             LedgerFailure::Refused { reason } => Self::WrongState(reason),
-            LedgerFailure::Unavailable { reason } => Self::Unavailable(reason),
+            LedgerFailure::Unavailable { reason } | LedgerFailure::Failed { reason } => {
+                Self::Unavailable(reason)
+            }
         }
     }
 }
@@ -135,7 +151,7 @@ impl From<LedgerFailure> for OwnerRefusal {
 impl From<OwnerRefusal> for LedgerFailure {
     fn from(refusal: OwnerRefusal) -> Self {
         match refusal {
-            OwnerRefusal::Unavailable(reason) => Self::Unavailable { reason },
+            OwnerRefusal::Unavailable(reason) => Self::Failed { reason },
             refusal => Self::Refused {
                 reason: refusal.to_string(),
             },
@@ -181,7 +197,7 @@ impl<S> RouterState<S> {
         let pin = self
             .store
             .pin(&handle)
-            .map_err(LedgerFailure::unavailable)?
+            .map_err(LedgerFailure::failed)?
             .ok_or_else(|| refused(NO_AGENT))?;
         Ok(Acting {
             address: agent_address(&handle, &pin.agent),
@@ -245,7 +261,7 @@ impl<S> RouterState<S> {
         let agent = match self
             .store
             .resolve(&alias, agent.as_ref())
-            .map_err(LedgerFailure::unavailable)?
+            .map_err(LedgerFailure::failed)?
         {
             Resolution::Agent { agent, .. } => agent.id,
             Resolution::Retired { .. } => return Err(refused(ALIAS_RETIRED)),
@@ -255,7 +271,7 @@ impl<S> RouterState<S> {
         let needs_approval = self
             .store
             .revision(&agent)
-            .map_err(LedgerFailure::unavailable)?
+            .map_err(LedgerFailure::failed)?
             .is_some_and(|revision| revision.definition.inbound_policy == HOLD_POLICY);
         Ok((agent, agent_address(&alias, &agent), needs_approval))
     }
@@ -274,7 +290,7 @@ impl<S> RouterState<S> {
         if self
             .store
             .stopped(&stamp.chain_id)
-            .map_err(LedgerFailure::unavailable)?
+            .map_err(LedgerFailure::failed)?
             .is_some()
         {
             return Err(refused(CHAIN_STOPPED));
@@ -286,7 +302,7 @@ impl<S> RouterState<S> {
                 Err(refused(&reason))
             }
             Err(AdmissionRefusal::Limit(reason)) => Err(refused(&reason)),
-            Err(AdmissionRefusal::Store(error)) => Err(LedgerFailure::unavailable(error)),
+            Err(AdmissionRefusal::Store(error)) => Err(LedgerFailure::failed(error)),
         }
     }
 
@@ -344,14 +360,43 @@ fn admission_failure(admission: Admission) -> LedgerFailure {
         Admission::Answer(receipt) => LedgerFailure::Refused {
             reason: receipt.reason.unwrap_or(receipt.status),
         },
-        Admission::Forward(_) | Admission::Queued { .. } => {
-            LedgerFailure::unavailable(NOT_RECORDED)
+        Admission::Failed(receipt) => {
+            LedgerFailure::failed(receipt.reason.unwrap_or(receipt.status))
         }
+        Admission::Forward(_) | Admission::Queued { .. } => LedgerFailure::failed(NOT_RECORDED),
+    }
+}
+
+/// What the hub answers at once for mail it sends on a commission's behalf.
+enum Mailed {
+    /// The queue took the mail, or said why not.
+    Answered(SendReceipt),
+    /// The hub's history or store failed to take the mail.
+    Failed(SendReceipt),
+}
+
+impl Mailed {
+    fn receipt(&self) -> &SendReceipt {
+        let (Self::Answered(receipt) | Self::Failed(receipt)) = self;
+        receipt
+    }
+
+    fn into_receipt(self) -> SendReceipt {
+        let (Self::Answered(receipt) | Self::Failed(receipt)) = self;
+        receipt
+    }
+
+    /// The failure a commission answers when the queue did not take the mail.
+    fn failure(self) -> LedgerFailure {
+        admission_failure(match self {
+            Self::Answered(receipt) => Admission::Answer(receipt),
+            Self::Failed(receipt) => Admission::Failed(receipt),
+        })
     }
 }
 
 /// Runs `job` on the history after everything queued before it. A refused
-/// change answers its reason; a history that could not answer is unavailable.
+/// change answers its reason; a history that could not answer failed.
 async fn commissions<T: Send + 'static>(
     ledger: &HubHistory,
     job: impl FnOnce(&mut MessageLog) -> Result<T, CommissionError> + Send + 'static,
@@ -370,7 +415,7 @@ async fn commissions<T: Send + 'static>(
     match decided {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(reason)) => Err(LedgerFailure::Refused { reason }),
-        Err(reason) => Err(LedgerFailure::Unavailable { reason }),
+        Err(reason) => Err(LedgerFailure::Failed { reason }),
     }
 }
 
@@ -423,6 +468,84 @@ fn request_tag(commission: &Commission, approved: bool) -> CommissionTag {
         finish: None,
         guidance: None,
     }
+}
+
+fn requested_answer(commission: Commission, receipt: Option<SendReceipt>) -> CommissionAnswer {
+    CommissionAnswer::Requested {
+        commission: Box::new(commission),
+        receipt,
+        alias: None,
+    }
+}
+
+/// The answer the hub kept as `kept`, unless it no longer reads.
+fn kept_answer(kept: &str) -> Option<CommissionAnswer> {
+    serde_json::from_str::<FirstAnswer>(kept)
+        .inspect_err(|error| warn!(%error, "kept commission answer unreadable"))
+        .ok()
+        .map(|first| requested_answer(first.commission, first.receipt))
+}
+
+/// The owner's approval of `id` at revision `expected`, with the request mail it releases,
+/// whose pending delivery the approval records. A held mail that does not read commits nothing.
+fn approve_held(
+    log: &mut MessageLog,
+    id: CommissionId,
+    expected: u32,
+    now: u64,
+) -> Result<(Commission, Delivery), CommissionError> {
+    log.commissions().approve(&id, expected, now, |mail| {
+        let delivery = serde_json::from_str::<Delivery>(mail).map_err(|error| error.to_string())?;
+        Ok((assignee_recipient(&delivery.target), delivery))
+    })
+}
+
+/// The recipient the history records for request mail to the assignee at `address`.
+fn assignee_recipient(address: &str) -> MessageRecipient {
+    MessageRecipient {
+        session: address.to_owned(),
+        name: None,
+        handle: None,
+    }
+}
+
+fn queued(message_id: &str) -> SendReceipt {
+    SendReceipt::new(STATUS_QUEUED, message_id, Some(QUEUED_AT_HUB))
+}
+
+fn held(message_id: &str) -> SendReceipt {
+    SendReceipt::new(STATUS_HELD, message_id, Some(AWAITING_APPROVAL))
+}
+
+/// The receipt of request mail `message_id` as `delivery` records it: queued until the queue
+/// reports what became of it.
+fn recorded_receipt(message_id: &str, delivery: &DeliveryRecord) -> SendReceipt {
+    match delivery.status.as_str() {
+        PENDING => queued(message_id),
+        status => SendReceipt::new(status, message_id, delivery.reason.as_deref()),
+    }
+}
+
+/// The request mail of `commission` as the history recorded it, for its assignee at `address`.
+fn request_mail(commission: &Commission, stored: StoredMessage, address: &str) -> Option<Delivery> {
+    let message = stored.message;
+    Some(Delivery {
+        message_id: message.message_id,
+        issued_ms: message.created_ms,
+        target: address.to_owned(),
+        sender: Sender::from_history(&message.sender)?,
+        text: message.text,
+        reply_to: message.reply_to,
+        reply_sender: None,
+        audience: PeerAudience::Direct,
+        cause: None,
+        chain: None,
+        commission: Some(request_tag(
+            commission,
+            commission.approval == Approval::Approved,
+        )),
+        thread: None,
+    })
 }
 
 /// A token only `commission` and `part` derive, so mail the hub sends again
@@ -483,6 +606,7 @@ fn commission_mail(
         cause: None,
         chain: commission.chain.clone(),
         commission: Some(tag),
+        thread: None,
     }
 }
 
@@ -831,25 +955,22 @@ impl<S: MailStore> Router<S> {
     }
 
     /// Mails the request the owner approved to its assignee, through the
-    /// durable queue as any request. One that cannot go out is cancelled,
-    /// and its requester told why.
+    /// durable queue as any request, unless a repeat of the request queued it
+    /// first. One that cannot go out is cancelled, and its requester told why.
     async fn release(
         self: &Arc<Self>,
         commission: Commission,
-        held_mail: &str,
+        mut delivery: Delivery,
     ) -> Result<Commission, OwnerRefusal> {
-        let reason = match serde_json::from_str::<Delivery>(held_mail) {
-            Ok(mut delivery) => {
-                delivery.commission = Some(request_tag(&commission, true));
-                let target = delivery.target.clone();
-                let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
-                let receipt = self.mail(delivery, &target, stamp);
-                if receipt.status == STATUS_QUEUED {
-                    return Ok(commission);
-                }
+        delivery.commission = Some(request_tag(&commission, true));
+        let target = delivery.target.clone();
+        let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
+        let reason = match self.mail_once(commission.assignee, delivery, &target, stamp)? {
+            Some(mailed) if mailed.receipt().status != STATUS_QUEUED => {
+                let receipt = mailed.into_receipt();
                 receipt.reason.unwrap_or(receipt.status)
             }
-            Err(error) => error.to_string(),
+            _ => return Ok(commission),
         };
         let (id, now) = (commission.id, (self.options.clock)());
         let cancelled = owned(self.ledger()?, move |log| {
@@ -865,8 +986,8 @@ impl<S: MailStore> Router<S> {
 
     /// Records the request `delivery` carries for the agent `target` names,
     /// once the hub admits it as any send, and mails it to the assignee's
-    /// durable queue. A key the requester used before answers its first
-    /// commission and mails nothing.
+    /// durable queue. A key the requester used before answers as
+    /// [`Self::replayed`] says, before the hub admits anything.
     async fn request(
         self: &Arc<Self>,
         endpoint: u64,
@@ -880,6 +1001,17 @@ impl<S: MailStore> Router<S> {
         }
         let ledger = self.ledger()?;
         let now = (self.options.clock)();
+        let replay = {
+            let (agent, key) = (requester.agent, key.clone());
+            let digest = request_digest(target, &delivery.text, deadline_ms);
+            commissions(ledger, move |log| {
+                log.commissions().replay(&agent, &key, &digest)
+            })
+            .await?
+        };
+        if let Some(replay) = replay {
+            return self.replayed(replay, now).await;
+        }
         let (assignee, address, stamp, needs_approval) = {
             let mut state = lock(&self.state);
             let (assignee, address, needs_approval) = state.assignee(target)?;
@@ -902,7 +1034,7 @@ impl<S: MailStore> Router<S> {
             delivery.chain = Some(stamp.clone());
             Some(
                 serde_json::to_string(&delivery)
-                    .map_err(|error| LedgerFailure::unavailable(error.to_string()))?,
+                    .map_err(|error| LedgerFailure::failed(error.to_string()))?,
             )
         } else {
             None
@@ -912,77 +1044,201 @@ impl<S: MailStore> Router<S> {
             requester_route: requester.address,
             assignee,
             key,
-            request: entry.clone(),
+            target: target.to_owned(),
+            request: entry,
+            recipient: assignee_recipient(&address),
             deadline_ms,
             held_mail,
             chain: Some(stamp.clone()),
             mail_row: None,
         };
-        let recipient = MessageRecipient {
-            session: address.clone(),
-            name: None,
-            handle: None,
-        };
-        let requested = commissions(ledger, move |log| {
-            let requested = log.commissions().request(&new, now)?;
-            if matches!(requested, Requested::Created(_)) {
-                log.record(&entry, &[recipient])?;
-            }
-            Ok(requested)
-        })
-        .await?;
+        let requested =
+            commissions(ledger, move |log| log.commissions().request(&new, now)).await?;
         let commission = match requested {
-            Requested::Replayed(commission) => {
-                return Ok(CommissionAnswer::Requested {
-                    commission: Box::new(commission),
-                    receipt: None,
-                    alias: None,
-                });
-            }
-            Requested::Created(commission) => commission,
+            Requested::Replayed(replay) => return self.replayed(*replay, now).await,
+            Requested::Created(commission) => *commission,
         };
         if commission.deadline_ms.is_some() {
             self.deadlines.notify(usize::MAX);
         }
         self.inbox_changed();
         if commission.approval == Approval::Pending {
-            let receipt =
-                SendReceipt::new(STATUS_HELD, &delivery.message_id, Some(AWAITING_APPROVAL));
-            return Ok(CommissionAnswer::Requested {
-                commission: Box::new(commission),
-                receipt: Some(receipt),
-                alias: None,
-            });
+            let receipt = held(&delivery.message_id);
+            return self.first_answer(commission, Some(receipt)).await;
         }
         delivery.commission = Some(request_tag(&commission, false));
-        let receipt = self.mail(delivery, &address, stamp);
-        let commission = match receipt.status.as_str() {
-            STATUS_QUEUED => commission,
-            _ => {
-                let (id, reason) = (commission.id, receipt.reason.clone().unwrap_or_default());
-                commissions(ledger, move |log| {
-                    let current = load(log, id)?;
-                    log.commissions()
-                        .withdraw(&id, current.revision, &reason, now)
-                })
-                .await?
+        let message_id = delivery.message_id.clone();
+        let (commission, receipt) = self
+            .mail_request(commission, delivery, &address, stamp, now)
+            .await?;
+        let receipt = receipt.unwrap_or_else(|| queued(&message_id));
+        self.first_answer(commission, Some(receipt)).await
+    }
+
+    /// Keeps what the hub answers the first request of `commission` for the request's repeats,
+    /// unless a concurrent repeat kept one first, and answers what was kept.
+    async fn first_answer(
+        self: &Arc<Self>,
+        commission: Commission,
+        receipt: Option<SendReceipt>,
+    ) -> Result<CommissionAnswer, LedgerFailure> {
+        let id = commission.id;
+        let answer = serde_json::to_string(&FirstAnswer {
+            commission,
+            receipt,
+        })
+        .map_err(|error| LedgerFailure::failed(error.to_string()))?;
+        let kept = commissions(self.ledger()?, move |log| {
+            log.commissions().answered(&id, &answer)
+        })
+        .await?;
+        kept_answer(&kept).ok_or_else(|| refused(ANSWER_FORGOTTEN))
+    }
+
+    /// What a repeated request answers: what the hub answered the first, as kept. A request a
+    /// crash kept from its assignee's queue, after the hub recorded it, goes out now, and only
+    /// once.
+    async fn replayed(
+        self: &Arc<Self>,
+        replay: Replay,
+        now: u64,
+    ) -> Result<CommissionAnswer, LedgerFailure> {
+        let (commission, request, delivery, kept) = match replay {
+            Replay::Pruned { answer } => {
+                return answer
+                    .as_deref()
+                    .and_then(kept_answer)
+                    .ok_or_else(|| refused(ANSWER_FORGOTTEN));
+            }
+            Replay::Kept(kept) => {
+                let KeptRequest {
+                    commission,
+                    request,
+                    delivery,
+                    answer,
+                } = *kept;
+                (commission, request, delivery, answer)
             }
         };
-        Ok(CommissionAnswer::Requested {
-            commission: Box::new(commission),
-            receipt: Some(receipt),
-            alias: None,
+        let (commission, receipt) = self.resent(commission, request, delivery, now).await?;
+        match kept.as_deref().and_then(kept_answer) {
+            Some(answer) => Ok(answer),
+            None => self.first_answer(commission, receipt).await,
+        }
+    }
+
+    /// `commission` with the receipt of its request mail as the mail stands now, after mailing
+    /// a request that a crash kept from its assignee's queue.
+    async fn resent(
+        self: &Arc<Self>,
+        commission: Commission,
+        request: Option<StoredMessage>,
+        delivery: Option<DeliveryRecord>,
+        now: u64,
+    ) -> Result<(Commission, Option<SendReceipt>), LedgerFailure> {
+        let Some(request) = request else {
+            return Ok((commission, None));
+        };
+        let message_id = request.message.message_id.clone();
+        if commission.approval == Approval::Pending {
+            return Ok((commission, Some(held(&message_id))));
+        }
+        let Some(delivery) = delivery else {
+            return Ok((commission, None));
+        };
+        let recorded = recorded_receipt(&message_id, &delivery);
+        let address = delivery.recipient_session;
+        let unqueued = commission.state == CommissionState::Requested
+            && now.saturating_sub(commission.created_ms) < LINK_RETENTION_MS;
+        let mail = commission
+            .chain
+            .clone()
+            .filter(|_| unqueued)
+            .zip(request_mail(&commission, request, &address));
+        let Some((stamp, mail)) = mail else {
+            return Ok((commission, Some(recorded)));
+        };
+        let (commission, receipt) = self
+            .mail_request(commission, mail, &address, stamp, now)
+            .await?;
+        Ok((commission, Some(receipt.unwrap_or(recorded))))
+    }
+
+    /// Mails `commission`'s request `delivery` to its assignee at `address` under `stamp`, and
+    /// withdraws the commission when the mail cannot go out. No receipt when the assignee's
+    /// queue took the mail before.
+    async fn mail_request(
+        self: &Arc<Self>,
+        commission: Commission,
+        delivery: Delivery,
+        address: &str,
+        stamp: ChainStamp,
+        now: u64,
+    ) -> Result<(Commission, Option<SendReceipt>), LedgerFailure> {
+        let Some(mailed) = self.mail_once(commission.assignee, delivery, address, stamp)? else {
+            return Ok((commission, None));
+        };
+        let receipt = mailed.into_receipt();
+        if receipt.status == STATUS_QUEUED {
+            return Ok((commission, Some(receipt)));
+        }
+        let (id, reason) = (commission.id, receipt.reason.clone().unwrap_or_default());
+        let withdrawn = commissions(self.ledger()?, move |log| {
+            let current = load(log, id)?;
+            log.commissions()
+                .withdraw(&id, current.revision, &reason, now)
         })
+        .await?;
+        Ok((withdrawn, Some(receipt)))
+    }
+
+    /// [`Self::mail`] for mail to `agent`, unless its queue took the mail before: `None` then.
+    /// The check and the queueing hold the router's lock together, so two attempts never both
+    /// queue it.
+    fn mail_once(
+        self: &Arc<Self>,
+        agent: AgentId,
+        delivery: Delivery,
+        target: &str,
+        stamp: ChainStamp,
+    ) -> Result<Option<Mailed>, LedgerFailure> {
+        let (sender_route, message_id) =
+            (delivery.sender.route.target(), delivery.message_id.clone());
+        let now = (self.options.clock)();
+        let admission = {
+            let mut state = lock(&self.state);
+            let taken = state
+                .store
+                .linked(&LinkRecipient::Agent(agent), &sender_route, &message_id)
+                .map_err(LedgerFailure::failed)?;
+            if taken.is_some() {
+                return Ok(None);
+            }
+            state.route(target, delivery, stamp, now, &self.options)
+        };
+        Ok(Some(self.sent(admission, sender_route, message_id, target)))
     }
 
     /// Queues `delivery` under `stamp` for `target`, an agent's durable
     /// address, answering at once: queued, or why not. The queue delivers it
     /// in the background and the history records what became of it.
-    fn mail(self: &Arc<Self>, delivery: Delivery, target: &str, stamp: ChainStamp) -> SendReceipt {
+    fn mail(self: &Arc<Self>, delivery: Delivery, target: &str, stamp: ChainStamp) -> Mailed {
         let (sender_route, message_id) =
             (delivery.sender.route.target(), delivery.message_id.clone());
         let now = (self.options.clock)();
         let admission = lock(&self.state).route(target, delivery, stamp, now, &self.options);
+        self.sent(admission, sender_route, message_id, target)
+    }
+
+    /// The receipt `admission` answers at once, while what became of the mail reaches the
+    /// history once it settles.
+    fn sent(
+        self: &Arc<Self>,
+        admission: Admission,
+        sender_route: String,
+        message_id: String,
+        target: &str,
+    ) -> Mailed {
         let record = {
             let (router, target) = (Arc::clone(self), target.to_owned());
             move |receipt: &SendReceipt| {
@@ -997,13 +1253,17 @@ impl<S: MailStore> Router<S> {
                 }
             }
         };
-        let queued = match &admission {
+        let receipt = match &admission {
             Admission::Answer(receipt) => {
                 record(receipt);
-                return receipt.clone();
+                return Mailed::Answered(receipt.clone());
             }
-            Admission::Forward(forward) => forward.message_id.clone(),
-            Admission::Queued { message_id, .. } => message_id.clone(),
+            Admission::Failed(receipt) => {
+                record(receipt);
+                return Mailed::Failed(receipt.clone());
+            }
+            Admission::Forward(forward) => queued(&forward.message_id),
+            Admission::Queued { message_id, .. } => queued(message_id),
         };
         let router = Arc::clone(self);
         smol::spawn(async move {
@@ -1011,7 +1271,7 @@ impl<S: MailStore> Router<S> {
             record(&receipt);
         })
         .detach();
-        SendReceipt::new(STATUS_QUEUED, &queued, Some(QUEUED_AT_HUB))
+        Mailed::Answered(receipt)
     }
 
     /// Records the assignee's report on `id` under the lease `token` holds
@@ -1043,20 +1303,20 @@ impl<S: MailStore> Router<S> {
             kind,
             author: agent,
             body,
-            message_id: message_name().map_err(LedgerFailure::unavailable)?,
+            message_id: message_name().map_err(LedgerFailure::failed)?,
         };
         let (commission, note) = commissions(ledger, move |log| {
             log.commissions().report(&id, &token, &report, now)
         })
         .await?;
-        let receipt = self
+        let mailed = self
             .mail_requester(
                 &commission,
                 report_delivery(&commission, (kind, &note), &acting.handle, node),
             )
             .await;
-        if receipt.status != STATUS_QUEUED {
-            return Err(admission_failure(Admission::Answer(receipt)));
+        if mailed.receipt().status != STATUS_QUEUED {
+            return Err(mailed.failure());
         }
         Ok(commission)
     }
@@ -1068,11 +1328,11 @@ impl<S: MailStore> Router<S> {
         self: &Arc<Self>,
         commission: &Commission,
         delivery: Delivery,
-    ) -> SendReceipt {
+    ) -> Mailed {
         let target = commission.requester_route.clone();
         let ledger = match self.recorded(commission, &delivery, &target).await {
             Ok(ledger) => ledger,
-            Err(receipt) => return receipt,
+            Err(unrecorded) => return unrecorded,
         };
         let message_id = delivery.message_id.clone();
         let replaced = lock(&self.state).coalesce(&commission.requester, &delivery);
@@ -1084,7 +1344,11 @@ impl<S: MailStore> Router<S> {
                 STATUS_DROPPED.into(),
                 Some(SUPERSEDED.into()),
             );
-            return SendReceipt::new(STATUS_QUEUED, &message_id, Some(QUEUED_AT_HUB));
+            return Mailed::Answered(SendReceipt::new(
+                STATUS_QUEUED,
+                &message_id,
+                Some(QUEUED_AT_HUB),
+            ));
         }
         let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
         self.mail(delivery, &target, stamp)
@@ -1098,9 +1362,14 @@ impl<S: MailStore> Router<S> {
         commission: &Commission,
         delivery: &Delivery,
         target: &str,
-    ) -> Result<&HubHistory, SendReceipt> {
-        let unrecorded =
-            || SendReceipt::new(STATUS_UNAVAILABLE, &delivery.message_id, Some(NOT_RECORDED));
+    ) -> Result<&HubHistory, Mailed> {
+        let unrecorded = || {
+            Mailed::Failed(SendReceipt::new(
+                STATUS_UNAVAILABLE,
+                &delivery.message_id,
+                Some(NOT_RECORDED),
+            ))
+        };
         let ledger = self.ledger().map_err(|_| unrecorded())?;
         let recipient = MessageRecipient {
             session: target.to_owned(),
@@ -1190,16 +1459,17 @@ impl<S: MailStore> Router<S> {
                 ..request_tag(&commission, false)
             },
         );
-        let mut receipt = match self.recorded(&commission, &delivery, &target).await {
+        let mailed = match self.recorded(&commission, &delivery, &target).await {
             Ok(_) => {
                 let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
                 self.mail(delivery, &target, stamp)
             }
-            Err(receipt) => receipt,
+            Err(unrecorded) => unrecorded,
         };
-        if receipt.status != STATUS_QUEUED {
-            return Err(admission_failure(Admission::Answer(receipt)).into());
+        if mailed.receipt().status != STATUS_QUEUED {
+            return Err(mailed.failure().into());
         }
+        let mut receipt = mailed.into_receipt();
         if interrupt && !note.interrupt {
             receipt.reason = Some(INTERRUPT_DOWNGRADED.into());
         }
@@ -1292,7 +1562,10 @@ impl<S: MailStore> Router<S> {
                     });
                 let unread = self.take_back_guidance(&commission).await;
                 let delivery = outcome_delivery(&commission, (assignee, unread), &self.hub);
-                let receipt = self.mail_requester(&commission, delivery).await;
+                let receipt = self
+                    .mail_requester(&commission, delivery)
+                    .await
+                    .into_receipt();
                 if outcome_waits(&receipt) {
                     waiting = true;
                     continue;
@@ -1446,15 +1719,12 @@ impl<S: MailStore> MailRouter<S> {
         expected: u32,
     ) -> Result<Commission, OwnerRefusal> {
         let now = (self.0.options.clock)();
-        let approved = owned(self.0.ledger()?, move |log| {
-            log.commissions().approve(&id, expected, now)
+        let (commission, held_mail) = owned(self.0.ledger()?, move |log| {
+            approve_held(log, id, expected, now)
         })
         .await?;
         self.0.inbox_changed();
-        match approved.mail {
-            Some(held_mail) => self.0.release(approved.commission, &held_mail).await,
-            None => Ok(approved.commission),
-        }
+        self.0.release(commission, held_mail).await
     }
 
     /// Rejects the request `id` at revision `expected`, which declines it
@@ -1576,11 +1846,11 @@ mod tests {
     use caudra_storage::commission_spans::SpanKind;
     use caudra_storage::id::{AgentId, CommissionId, SessionId};
     use caudra_storage::messages::{
-        Approval, CommissionError, CommissionState, DEADLINE_EXCEEDED, GUIDANCE_TOO_FAST,
-        GUIDANCE_UNREAD, HistoryChannel, INTERRUPT_UNREAD, LEASE_MS, LONG_GUIDANCE, LONG_REPORT,
-        MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_REPORT_BYTES, MAX_REPORTS,
-        MAX_REPORTS_PER_MINUTE, MAX_UNREAD_GUIDANCE, NewMessage, REPORTS_EXHAUSTED,
-        REPORTS_TOO_FAST, ReportKind,
+        Approval, COMMISSION_RETENTION_MS, CommissionError, CommissionState, DEADLINE_EXCEEDED,
+        GUIDANCE_TOO_FAST, GUIDANCE_UNREAD, HistoryChannel, INTERRUPT_UNREAD, LEASE_MS,
+        LONG_GUIDANCE, LONG_REPORT, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_REPORT_BYTES,
+        MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_UNREAD_GUIDANCE, MessageRecipient, NewCommission,
+        NewMessage, REPORTS_EXHAUSTED, REPORTS_TOO_FAST, ReportKind, Requested,
     };
     use caudra_storage::sessions::StoredPeerControls;
     use event_listener::Event;
@@ -1589,10 +1859,11 @@ mod tests {
     use test_case::test_case;
 
     use super::super::super::commission::{
-        CommissionAnswer, CommissionOp, GuidanceFrom, INTERRUPT_DOWNGRADED, NOT_HELD,
-        RequestedCommission,
+        CommissionAnswer, CommissionOp, CommissionRead, GuidanceFrom, INTERRUPT_DOWNGRADED,
+        NOT_HELD, RequestedCommission,
     };
-    use super::super::super::ledger::picked;
+    use super::super::super::history::STOPPED as HISTORY_STOPPED;
+    use super::super::super::ledger::{LedgerFailure, picked};
     use super::super::super::mail::{MailFuture, SenderNode};
     use super::super::super::tests::{Recorder, descriptor, directory, observe};
     use super::super::super::{
@@ -1601,15 +1872,17 @@ mod tests {
         message_name, push_roster, token, unsaved_spans, wall_ms,
     };
     use super::super::budget::CHAIN_TURNS_SPENT;
+    use super::super::command::NO_HUB_HISTORY;
     use super::super::{
-        Budgets, HOP_LIMIT, HOST_LINKED, HubHistory, MailRouter, MailStore, MemoryMailStore,
-        RouterOptions, WakeHost, WakeRequest, WakeSender, attach_remote, usd_micros,
+        Budgets, HOP_LIMIT, HOST_LINKED, HUB_STORE, HubHistory, MailRouter, MailStore,
+        MemoryMailStore, RouterOptions, WakeHost, WakeRequest, WakeSender, attach_remote,
+        usd_micros,
     };
     use super::{
         AWAITING_APPROVAL, CANCELLED_BY_OWNER, CANCELLED_BY_REQUESTER, GUIDE_REQUESTER_ONLY,
         INTERRUPT_COOLDOWN_MS, INTERRUPT_COOLING, OUTCOME_PART, OUTCOME_SENDER, OWNER_SENDER,
-        OwnerRefusal, REQUESTER_ONLY, UNREAD_GUIDANCE_LABEL, commission_route, derived_token,
-        outcome_delivery,
+        OwnerRefusal, REQUESTER_ONLY, UNREAD_GUIDANCE_LABEL, agent_address, approve_held,
+        commission_route, commissions, derived_token, outcome_delivery,
     };
 
     const HUB_NODE: &str = "hub";
@@ -1636,6 +1909,8 @@ mod tests {
     const DAILY_USD: f64 = 1.0;
     const ONE_MAIL: &str = "a commission must mail its outcome to its requester once";
     const ONE_REQUEST: &str = "a replayed key must leave one commission and one request mail";
+    const SAME_RECEIPT: &str = "a repeat must answer the receipt of the first request's mail";
+    const MAILED_ONCE: &str = "a request the hub recorded must reach the queue exactly once";
     const STOPPED: &str = "losing a commission must ask once for the turn working on it to stop";
     const LATE_REPORT: &str = "the hub must refuse a report under a voided lease";
     const NOT_MAILED: &str = "a request awaiting approval must not reach its assignee";
@@ -1780,6 +2055,64 @@ mod tests {
             }
         }
 
+        /// Rows the hub ever queued.
+        fn queued_rows(&self) -> i64 {
+            lock(&self.hub.0.state).store.next_id
+        }
+
+        /// Records the requester's request as the hub does, then stops as a crash before the
+        /// hub queues its mail would: the commission, and the request mail's id.
+        async fn recorded_unmailed(&self) -> (CommissionId, String) {
+            let (requester, assignee) = (self.agent(REQUESTER), self.agent(ASSIGNEE));
+            let address = agent_address(ASSIGNEE, &assignee);
+            let mut delivery = Delivery {
+                message_id: message_name().unwrap(),
+                issued_ms: wall_ms(),
+                target: address.clone(),
+                sender: lock(&self.requester.0.state)
+                    .sender(&self.requester.0.route, &SendOrigin::Session),
+                text: TEXT.into(),
+                reply_to: None,
+                reply_sender: None,
+                audience: PeerAudience::Direct,
+                cause: None,
+                chain: None,
+                commission: None,
+                thread: None,
+            };
+            delivery.sender.node = Some(node(REQUESTING));
+            let message_id = delivery.message_id.clone();
+            let now = self.now();
+            let new = NewCommission {
+                requester,
+                requester_route: agent_address(REQUESTER, &requester),
+                assignee,
+                key: KEY.into(),
+                target: handle_address(ASSIGNEE),
+                request: delivery.history_entry(now),
+                recipient: MessageRecipient {
+                    session: address,
+                    name: None,
+                    handle: None,
+                },
+                deadline_ms: None,
+                held_mail: None,
+                chain: Some(ChainStamp {
+                    chain_id: CHAIN.into(),
+                    hop: 0,
+                }),
+                mail_row: None,
+            };
+            let ledger = self.hub.0.ledger().unwrap();
+            let requested = commissions(ledger, move |log| log.commissions().request(&new, now))
+                .await
+                .unwrap();
+            let Requested::Created(commission) = requested else {
+                panic!("a fresh key replayed");
+            };
+            (commission.id, message_id)
+        }
+
         /// Messages the hub's history recorded that `matches`.
         async fn recorded(&self, matches: fn(&NewMessage) -> bool) -> usize {
             self.hub
@@ -1902,6 +2235,13 @@ mod tests {
 
     /// A session the hub granted `handle`, listed at the hub before this answers.
     async fn named(host: &PeerHost, cwd: &Path, handle: &str) -> PeerSession {
+        let session = registered(host, cwd, handle).await;
+        session.commissions(LISTED).await.unwrap();
+        session
+    }
+
+    /// A session the hub granted `handle`, its roster sent to the hub.
+    async fn registered(host: &PeerHost, cwd: &Path, handle: &str) -> PeerSession {
         let descriptor = descriptor(cwd, InboundPolicy::Auto);
         host.reserve_handle(descriptor.session_id, handle)
             .await
@@ -1920,8 +2260,36 @@ mod tests {
         if let Some((link, Some(pushed))) = host.0.mail() {
             push_roster(&Arc::downgrade(&host.0), link.as_ref(), &pushed).await;
         }
-        session.commissions(LISTED).await.unwrap();
         session
+    }
+
+    /// A read the hub was reached for but cannot serve, because it keeps no history or its
+    /// history failed, is refused at once rather than read as lost, so no wait outlasts it.
+    #[test_case(false, NO_HUB_HISTORY ; "a_hub_without_history")]
+    #[test_case(true, HISTORY_STOPPED ; "a_history_that_failed")]
+    fn a_read_the_hub_cannot_serve_is_not_lost(kept: bool, reason: &str) {
+        smol::block_on(async {
+            let machine = directory();
+            let hub_node = SenderNode {
+                id: HUB_NODE.into(),
+                label: HUB_NODE.into(),
+            };
+            let (store, options) = (MemoryMailStore::default(), RouterOptions::default());
+            let hub = match kept {
+                true => MailRouter::with_history(store, hub_node, options, HubHistory::stopped()),
+                false => MailRouter::new(store, hub_node, options),
+            };
+            let host = PeerHost::unlinked_in(machine.path().to_owned(), Arc::default()).unwrap();
+            attach_remote(&hub, &host, node(REQUESTING)).unwrap();
+            let session = registered(&host, machine.path(), REQUESTER).await;
+
+            let read = session
+                .awaited_commission(CommissionId::generate())
+                .await
+                .unwrap_err();
+
+            assert_eq!(read, CommissionRead::Refused(reason.to_owned()));
+        });
     }
 
     async fn next_message(session: &PeerSession) -> Message {
@@ -2107,9 +2475,15 @@ mod tests {
         smol::block_on(async {
             let fixture = Fixture::new().await;
             let first = fixture.request(TEXT, None).await.unwrap();
+            let queued = fixture.queued_rows();
             let replayed = fixture.request(TEXT, None).await.unwrap();
             assert_eq!(replayed.commission.id, first.commission.id);
-            assert_eq!(replayed.receipt, None);
+            assert_eq!(
+                replayed.receipt.map(|receipt| receipt.message_id),
+                first.receipt.map(|receipt| receipt.message_id),
+                "{SAME_RECEIPT}"
+            );
+            assert_eq!(fixture.queued_rows(), queued, "{ONE_REQUEST}");
             assert_eq!(
                 fixture.requester.commissions(LISTED).await.unwrap().len(),
                 1,
@@ -2124,6 +2498,117 @@ mod tests {
                 fixture.request(OTHER_TEXT, None).await.unwrap_err(),
                 CommissionError::IdempotencyMismatch.to_string()
             );
+        });
+    }
+
+    /// A hub that stopped after it recorded a request and before it queued the request's mail
+    /// queues that mail when the requester repeats the request, under its first message id,
+    /// and never again.
+    #[test]
+    fn a_repeat_mails_a_request_a_crash_kept_from_the_queue_once() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let (id, message_id) = fixture.recorded_unmailed().await;
+            let queued = fixture.queued_rows();
+
+            let repeated = fixture.request(TEXT, None).await.unwrap();
+            assert_eq!(repeated.commission.id, id);
+            let receipt = repeated.receipt.unwrap();
+            assert_eq!(
+                (receipt.status.as_str(), receipt.message_id.as_str()),
+                (STATUS_QUEUED, message_id.as_str()),
+                "{SAME_RECEIPT}"
+            );
+            let request = next_message(&fixture.assignee).await;
+            let tag = request.peer_event.unwrap().commission.unwrap();
+            assert_eq!(tag.id, id.to_string());
+            assert_eq!(fixture.queued_rows(), queued + 1, "{MAILED_ONCE}");
+
+            let again = fixture.request(TEXT, None).await.unwrap();
+            assert_eq!(again.commission.id, id);
+            assert_eq!(fixture.queued_rows(), queued + 1, "{MAILED_ONCE}");
+        });
+    }
+
+    /// What happens to a request before its repeat arrives.
+    enum Between {
+        ApprovalRequired,
+        ApprovalDropped,
+        Pruned,
+    }
+
+    /// A repeat answers what the first request answered and makes no commission: the owner's
+    /// approval setting is no part of the request, so changing it between two attempts answers
+    /// what the first answered, held or mailed, and so does a repeat of a pruned commission.
+    #[test_case(Between::ApprovalRequired ; "approval_required_after_the_first")]
+    #[test_case(Between::ApprovalDropped ; "approval_dropped_after_the_first")]
+    #[test_case(Between::Pruned ; "pruned_after_the_first")]
+    fn a_repeat_answers_what_the_first_answered(between: Between) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let policies = match between {
+                Between::ApprovalRequired => Some([ACCEPT, HOLD]),
+                Between::ApprovalDropped => Some([HOLD, ACCEPT]),
+                Between::Pruned => None,
+            };
+            if let Some([first_policy, _]) = policies {
+                fixture.define(first_policy, None);
+            }
+            let first = fixture.request(TEXT, None).await.unwrap();
+            match policies {
+                Some([_, then_policy]) => {
+                    fixture.define(then_policy, None);
+                }
+                None => {
+                    fixture
+                        .requester
+                        .cancel_commission(first.commission.id, REASON)
+                        .await
+                        .unwrap();
+                    let pruned_ms = fixture.now() + COMMISSION_RETENTION_MS + 1;
+                    let ledger = fixture.hub.0.ledger().unwrap();
+                    commissions(ledger, move |log| log.commissions().prune(pruned_ms))
+                        .await
+                        .unwrap();
+                }
+            }
+            let queued = fixture.queued_rows();
+
+            let repeated = fixture.request(TEXT, None).await.unwrap();
+            assert_eq!(
+                (repeated.commission, repeated.receipt),
+                (first.commission, first.receipt),
+                "{SAME_RECEIPT}"
+            );
+            assert_eq!(fixture.queued_rows(), queued, "{ONE_REQUEST}");
+        });
+    }
+
+    /// A repeat that arrives once the owner's approval is stored, and before the approval
+    /// mails the request, mails it; the approval's own mailing then finds it queued.
+    #[test]
+    fn an_approved_request_a_repeat_mailed_first_is_queued_once() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            fixture.define(HOLD, None);
+            let first = fixture.request(TEXT, None).await.unwrap();
+            let queued = fixture.queued_rows();
+            let (id, revision, now) = (
+                first.commission.id,
+                first.commission.revision,
+                fixture.now(),
+            );
+            let ledger = fixture.hub.0.ledger().unwrap();
+            let (approved, held_mail) =
+                commissions(ledger, move |log| approve_held(log, id, revision, now))
+                    .await
+                    .unwrap();
+
+            let repeated = fixture.request(TEXT, None).await.unwrap();
+            assert_eq!(repeated.receipt, first.receipt, "{SAME_RECEIPT}");
+            assert_eq!(fixture.queued_rows(), queued + 1, "{MAILED_ONCE}");
+            fixture.hub.0.release(approved, held_mail).await.unwrap();
+            assert_eq!(fixture.queued_rows(), queued + 1, "{MAILED_ONCE}");
         });
     }
 
@@ -2145,6 +2630,7 @@ mod tests {
                     cause: None,
                     chain: None,
                     commission: None,
+                    thread: None,
                 }
             };
             forged.sender.handle = Some(ASSIGNEE.into());
@@ -3005,6 +3491,22 @@ mod tests {
     }
 
     #[test]
+    fn mail_the_hub_store_cannot_queue_fails_rather_than_reads_as_link_loss() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            let commission = fixture.hub.commission(id).await.unwrap().commission;
+            let alias = Some(ASSIGNEE.to_owned());
+            let delivery = outcome_delivery(&commission, (alias, 0), fixture.hub.hub());
+            lock(&fixture.hub.0.state).store.full = true;
+
+            let mailed = fixture.hub.0.mail_requester(&commission, delivery).await;
+
+            assert_eq!(mailed.failure(), LedgerFailure::failed(HUB_STORE));
+        }));
+    }
+
+    #[test]
     fn an_outcome_the_queue_could_not_take_is_mailed_once_after_a_crash() {
         smol::block_on(Box::pin(async {
             let fixture = Fixture::new().await;
@@ -3021,7 +3523,7 @@ mod tests {
             let alias = Some(ASSIGNEE.to_owned());
             let delivery = outcome_delivery(&finished, (alias, 0), fixture.hub.hub());
             let queued = fixture.hub.0.mail_requester(&finished, delivery).await;
-            assert_eq!(queued.status, STATUS_QUEUED);
+            assert_eq!(queued.receipt().status, STATUS_QUEUED);
 
             assert!(!fixture.hub.0.mail_outcomes().await);
 

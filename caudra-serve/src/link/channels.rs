@@ -39,6 +39,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::controls::LinkActivity;
 use super::dial::{Hub, LinkStore};
+use super::hub_leases::{HubLeases, TERMS_CHECKED_EVERY};
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
@@ -235,6 +236,7 @@ pub(crate) async fn serve_link(
                     &link,
                     pins.as_deref().map(|store| store as &dyn HubPins),
                     pins.as_deref().map(LinkStore::direct_offers),
+                    pins.as_deref().map(|store| &**store.hub_leases()),
                     &hub,
                     &served.moves,
                     Some(&*served.node),
@@ -606,7 +608,7 @@ async fn serve_http(channel: Channel, node: Arc<dyn Node>, caller: HubCaller) {
 pub(super) async fn serve_control(link: &Link, served: &Served) -> LinkError {
     future::or(
         announce(link, served),
-        hear(link, None, None, "", &served.moves, None),
+        hear(link, None, None, None, "", &served.moves, None),
     )
     .await
 }
@@ -806,12 +808,13 @@ fn inventory(
 
 /// Notes each control message the hub sends until the link ends, the
 /// addresses it lists in `pins`, what its direct endpoint offers in
-/// `offers` and the devices signed in to it in `node`, and answers each
-/// Move it asks with `moves`.
+/// `offers`, the accounts it lends in `leases` and the devices signed in to
+/// it in `node`, and answers each Move it asks with `moves`.
 async fn hear(
     link: &Link,
     pins: Option<&dyn HubPins>,
     offers: Option<&DirectOffers>,
+    leases: Option<&HubLeases>,
     hub: &str,
     moves: &Moves,
     node: Option<&dyn Node>,
@@ -827,12 +830,21 @@ async fn hear(
     {
         return error;
     }
+    let linked = leases.map(|leases| leases.linked(hub, link.control()));
+    let mut terms = time::interval(TERMS_CHECKED_EVERY);
+    terms.reset();
     let mut control = link.control();
     let mut asked_moves = JoinSet::new();
     loop {
         let heard = tokio::select! {
             heard = control.recv() => heard,
             Some(_) = asked_moves.join_next() => continue,
+            _ = terms.tick(), if linked.is_some() => {
+                if let Some(linked) = &linked {
+                    linked.renew();
+                }
+                continue;
+            }
         };
         match heard {
             Ok(Message::Addresses { addresses }) => {
@@ -903,6 +915,21 @@ async fn hear(
             Ok(Message::SignedIn { devices }) => {
                 if let Some(node) = node {
                     node.hub_signed_in(hub, devices);
+                }
+            }
+            Ok(Message::HubAccounts { tenure, accounts }) => {
+                if let Some(leases) = leases {
+                    leases.told(hub, tenure, accounts);
+                }
+            }
+            Ok(Message::Lease { request, outcome }) => {
+                if let Some(linked) = &linked {
+                    linked.answered(&request.to_string(), outcome);
+                }
+            }
+            Ok(Message::LeaseRevoked { provider, account }) => {
+                if let Some(leases) = leases {
+                    leases.revoked(hub, &provider, &account);
                 }
             }
             Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),
@@ -1233,7 +1260,18 @@ mod tests {
                 tenures: Arc::default(),
                 releases: None,
             };
-            async move { hear(&link, Some(pins.as_ref()), None, &hub_id, &moves, None).await }
+            async move {
+                hear(
+                    &link,
+                    Some(pins.as_ref()),
+                    None,
+                    None,
+                    &hub_id,
+                    &moves,
+                    None,
+                )
+                .await
+            }
         });
         timeout(SAVE_DEADLINE, changes.changed())
             .await

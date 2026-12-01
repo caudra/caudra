@@ -106,6 +106,43 @@
         {"name": "herdr", "description": "Control Herdr, the terminal multiplexer this session runs in: inspect and drive its workspaces, tabs, panes, commands, and the agents running in them. Use only when the user asks for Herdr."}
       ],
       "expect": "none"
+    },
+    {
+      "request": "Prep me for my call with Acme tomorrow at 10: who is attending, where the deal stands, and what to ask.",
+      "skills": [
+        {"name": "knowledge-work/sales/call-prep", "description": "Pre-call brief for an upcoming meeting - attendees, account history, prior call context from transcripts, open opportunity status, and suggested discovery questions. Use when the user asks \"prep me for [meeting/company]\", \"call prep [company]\", \"I'm meeting with [company], prep me\", \"get me ready for [meeting]\", or \"what do I need to know before my [time] call\"."},
+        {"name": "knowledge-work/sales/call-summary", "description": "Turn a call transcript or call notes into a customer follow-up email draft, an internal chat summary, and proposed CRM updates. Use when the user says \"call summary\", \"follow up on my [company] call\", \"summarize my call with [account]\", \"write the recap\", \"process this transcript\", \"process my call notes\", \"capture the objections and next steps\", or pastes rough notes or a transcript after a discovery, demo, or negotiation call."},
+        {"name": "knowledge-work/sales/account-research", "description": "Research a target company and optionally a specific contact - company overview, recent news, likely priorities, and fit against your ICP. Cross-references existing CRM records. Use when the user asks to \"research [company]\", \"look into [company]\", \"prospect research on [company]\", \"look up [person]\", \"intel on [prospect]\", \"who is [person] at [company]\", or \"tell me about [company]\" when the company is a prospect rather than an existing account."},
+        {"name": "knowledge-work/customer-support/customer-research", "description": "Multi-source research on a customer question or topic with source attribution. Use when a customer asks something you need to look up, investigating whether a bug has been reported before, checking what was previously told to a specific account, or gathering background before drafting a response."}
+      ],
+      "expect": "knowledge-work/sales/call-prep"
+    },
+    {
+      "request": "Write a competitive brief on Northwind for our launch campaign: their messaging, positioning, and how our content should counter it.",
+      "skills": [
+        {"name": "knowledge-work/marketing/competitive-brief", "description": "Research competitors and generate a positioning and messaging comparison with content gaps, opportunities, and threats. Use when building sales battlecards, when finding positioning gaps and messaging angles competitors haven't claimed, or when a competitor makes a move and you need to assess the impact."},
+        {"name": "knowledge-work/product-management/competitive-brief", "description": "Create a competitive analysis brief for one or more competitors or a feature area. Use when informing product strategy or feature prioritization, building sales battle cards, prepping board or investor materials, or deciding where to differentiate vs. achieve parity."},
+        {"name": "knowledge-work/sales/competitive-intelligence", "description": "Competitive analysis two ways - the in-deal play against a named competitor, and win/loss patterns, competitor mentions, and battlecards across the book. Use when the user asks \"competitive intel\", \"research competitors\", \"how do we compare to [competitor]\", \"what's new with [competitor]\", \"battlecard for [competitor]\", \"how do we beat [competitor]\", \"what's the play against [competitor] in [deal]\", \"where are we losing to [competitor]\", \"win/loss patterns\", \"competitive analysis\", \"refresh the battlecards\", or on a weekly schedule."}
+      ],
+      "expect": "knowledge-work/marketing/competitive-brief"
+    },
+    {
+      "request": "Write a competitive brief on Northwind's product: the features they shipped this quarter and the gaps it shows in our roadmap.",
+      "skills": [
+        {"name": "knowledge-work/marketing/competitive-brief", "description": "Research competitors and generate a positioning and messaging comparison with content gaps, opportunities, and threats. Use when building sales battlecards, when finding positioning gaps and messaging angles competitors haven't claimed, or when a competitor makes a move and you need to assess the impact."},
+        {"name": "knowledge-work/product-management/competitive-brief", "description": "Create a competitive analysis brief for one or more competitors or a feature area. Use when informing product strategy or feature prioritization, building sales battle cards, prepping board or investor materials, or deciding where to differentiate vs. achieve parity."},
+        {"name": "knowledge-work/product-management/roadmap-update", "description": "Update, create, or reprioritize your product roadmap. Use when adding a new initiative and deciding what moves to make room, shifting priorities after new information comes in, moving timelines due to a dependency slip, or building a Now/Next/Later view from scratch."}
+      ],
+      "expect": "knowledge-work/product-management/competitive-brief"
+    },
+    {
+      "request": "Write a SQL query against our Snowflake warehouse for weekly active users by plan over the last 90 days.",
+      "skills": [
+        {"name": "knowledge-work/data/sql-queries", "description": "Write correct, performant SQL across all major data warehouse dialects (Snowflake, BigQuery, Databricks, PostgreSQL, etc.). Use when writing queries, optimizing slow SQL, translating between dialects, or building complex analytical queries with CTEs, window functions, or aggregations."},
+        {"name": "knowledge-work/data/build-dashboard", "description": "Build an interactive HTML dashboard with charts, filters, and tables. Use when creating an executive overview with KPI cards, turning query results into a shareable self-contained report, building a team monitoring snapshot, or needing multiple charts with filters in one browser-openable file."},
+        {"name": "knowledge-work/data/explore-data", "description": "Profile and explore a dataset to understand its shape, quality, and patterns. Use when encountering a new table or file, checking null rates and column distributions, spotting data quality issues like duplicates or suspicious values, or deciding which dimensions and metrics to analyze."}
+      ],
+      "expect": "knowledge-work/data/sql-queries"
     }
   ]
 }

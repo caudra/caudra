@@ -1,0 +1,178 @@
+import { Refused } from "@/lib/api"
+import { PROCESS_KINDS, type NodeInstance } from "@/nodes/api"
+import { refusalSchema, type Applies, type Envelope, type Problem, type SettingEdit, type SettingField, type SettingsSchema, type SettingValue, type Written } from "@/settings/api"
+
+/** The statuses a node refuses a write with: a stale revision, and a file it cannot write now. */
+export const STALE_STATUS = 412
+export const CONFLICT_STATUS = 409
+const INVALID_STATUS = 422
+export const PENDING_KIND = "migration_pending"
+const WHOLE_NUMBER = /^-?\d+$/
+
+export const NOT_A_NUMBER = "Enter a whole number."
+export const NOT_A_DECIMAL = "Enter a number such as 2.5."
+export const NOT_A_CHOICE = "Pick one of the choices."
+export const DUPLICATE_ITEM = "The list holds an item twice."
+export const EMPTY_SECRET = "Enter the new value, or cancel the replacement."
+export const belowMin = (min: number) => `Enter a number no lower than ${min}.`
+export const aboveMax = (max: number) => `Enter a number no higher than ${max}.`
+export const SECRET_SET = "Set"
+export const SECRET_UNSET = "Not set"
+export const NO_PROJECT = "No project"
+export const STALE = "These settings changed on the node since this page read them, so nothing was saved. Reload them and make the change again."
+export const APPLIES_TEXT: Record<Applies, string> = {
+  now: "Applies at once",
+  new_session: "Applies to new sessions. A running terminal session picks it up after /reload",
+  restart: "Applies after a restart",
+}
+
+/** What the form holds for a key the user changed: a value as typed, or the key removed, so the default applies. */
+export type Input = boolean | string | string[]
+export type Draft = { op: "set"; input: Input } | { op: "unset" }
+export type Drafts = Readonly<Record<string, Draft>>
+
+/** Why a save did not happen: the node's file moved on, cannot be written now, or refused some values. */
+export type SaveFailure =
+  | { kind: "stale"; message: string }
+  | { kind: "pending"; message: string }
+  | { kind: "invalid"; message: string; problems: Record<string, string> }
+  | { kind: "failed"; message: string }
+
+export function fieldsOf(schema: SettingsSchema): SettingField[] {
+  return schema.sections.flatMap((section) => section.tables.flatMap((table) => table.fields))
+}
+
+/** What the form shows for a key before the user changes it: the value in force, as the key's kind holds it. A
+ * secret starts empty, as the page never learns it. */
+export function initialInput(field: SettingField, envelope: Envelope | undefined): Input {
+  const shown = envelope?.effective?.state === "value" ? envelope.effective.value : field.default
+  switch (field.kind) {
+    case "bool":
+      return shown === true
+    case "list":
+      return Array.isArray(shown) ? shown : []
+    default:
+      return field.secret || shown === null || Array.isArray(shown) ? "" : String(shown)
+  }
+}
+
+/** The value `input` spells for `field`, or why it does not fit. No message repeats the value. */
+export function parseInput(field: SettingField, input: Input): { value: SettingValue } | { error: string } {
+  switch (field.kind) {
+    case "bool":
+      return { value: input === true }
+    case "integer": {
+      const text = String(input).trim()
+      if (!WHOLE_NUMBER.test(text)) return { error: NOT_A_NUMBER }
+      return bounded(field, Number(text))
+    }
+    case "float": {
+      const text = String(input).trim()
+      const number = Number(text)
+      if (text === "" || !Number.isFinite(number)) return { error: NOT_A_DECIMAL }
+      return bounded(field, number)
+    }
+    case "choice":
+      return field.choices.includes(String(input)) ? { value: String(input) } : { error: NOT_A_CHOICE }
+    case "list": {
+      const items = (Array.isArray(input) ? input : []).map((item) => item.trim()).filter((item) => item !== "")
+      if (new Set(items).size !== items.length) return { error: DUPLICATE_ITEM }
+      if (field.choices.length > 0 && items.some((item) => !field.choices.includes(item))) return { error: NOT_A_CHOICE }
+      return { value: items }
+    }
+    case "text":
+      if (field.secret && String(input) === "") return { error: EMPTY_SECRET }
+      return { value: String(input) }
+  }
+}
+
+function bounded(field: SettingField, number: number): { value: number } | { error: string } {
+  if (field.min !== null && number < field.min) return { error: belowMin(field.min) }
+  if (field.max !== null && number > field.max) return { error: aboveMax(field.max) }
+  return { value: number }
+}
+
+/** The edits `drafts` make, in schema order, and why each draft that does not fit does not. */
+export function pendingEdits(schema: SettingsSchema, drafts: Drafts): { edits: SettingEdit[]; problems: Record<string, string> } {
+  const edits: SettingEdit[] = []
+  const problems: Record<string, string> = {}
+  for (const field of fieldsOf(schema)) {
+    const draft = drafts[field.key]
+    if (draft === undefined) continue
+    if (draft.op === "unset") {
+      edits.push({ op: "unset", key: field.key })
+      continue
+    }
+    const parsed = parseInput(field, draft.input)
+    if ("error" in parsed) problems[field.key] = parsed.error
+    else edits.push({ op: "set", key: field.key, value: parsed.value })
+  }
+  return { edits, problems }
+}
+
+/** What a secret key holds, as the page may show it: its reference as written, or only whether it is set. */
+export function secretState(envelope: Envelope | undefined): string {
+  const stored = envelope?.stored ?? envelope?.effective
+  if (stored?.state === "reference") return stored.reference
+  return stored === null || stored === undefined ? SECRET_UNSET : SECRET_SET
+}
+
+/** Why the value in force is not the one this page edits, null when it is. */
+export function overrideNote(field: SettingField, envelope: Envelope | undefined): string | null {
+  const variable = field.env ?? "An environment variable"
+  switch (envelope?.source) {
+    case "env":
+      return field.env_overrides
+        ? `${variable} overrides this in the node's server process. Saving changes the global caudra.toml, which applies where the variable is not set.`
+        : `${variable} sets this in the node's server process while the global caudra.toml leaves it unset. A value saved here replaces it.`
+    case "project":
+      return "The project sets this, which wins over the global caudra.toml in that project."
+    case "cli":
+      return "A command-line option overrides this in the node's server process."
+    default:
+      return null
+  }
+}
+
+/** Why the node's server process ignores the key's variable, null when it does not. */
+export function ignoredNote(field: SettingField, envelope: Envelope | undefined): string | null {
+  if (!envelope?.env_invalid) return null
+  return `${field.env ?? "The key's environment variable"} is set in the node's server process to something this key does not take, so the process ignores it.`
+}
+
+/** The drafts left once a save of `submitted` went through: each one changed while the save was on its way. */
+export function unsentDrafts(current: Drafts, submitted: Drafts): Drafts {
+  return Object.fromEntries(Object.entries(current).filter(([key, draft]) => submitted[key] !== draft))
+}
+
+/** Why the node refused a save, with each refused key's reason. */
+export function saveFailure(error: unknown, edits: readonly SettingEdit[]): SaveFailure {
+  if (!(error instanceof Refused)) return { kind: "failed", message: error instanceof Error ? error.message : String(error) }
+  if (error.status === STALE_STATUS) return { kind: "stale", message: STALE }
+  const refusal = refusalSchema.safeParse(error.details)
+  if (error.status === CONFLICT_STATUS && refusal.success && refusal.data.kind === PENDING_KIND) return { kind: "pending", message: error.message }
+  if (error.status === INVALID_STATUS) {
+    const problems = refusal.success ? keyed(refusal.data.errors ?? [], edits) : {}
+    return { kind: "invalid", message: error.message, problems }
+  }
+  return { kind: "failed", message: error.message }
+}
+
+function keyed(problems: Problem[], edits: readonly SettingEdit[]): Record<string, string> {
+  return Object.fromEntries(
+    problems
+      .map((problem) => [problem.key ?? edits[problem.index]?.key ?? "", problem.message] as const)
+      .filter(([key]) => key !== ""),
+  )
+}
+
+/** Which running processes a saved change needs something of: a restart for any key that applies after one,
+ * else a new session for any that applies to new sessions. Null when every change applies at once. */
+export function savedNotice(written: Written, instances: readonly NodeInstance[]): string | null {
+  const restart = written.changed.some((change) => change.applies === "restart")
+  const newSession = written.changed.some((change) => change.applies === "new_session")
+  if (!restart && !newSession) return null
+  const running = instances.map((instance) => `${PROCESS_KINDS[instance.process_kind]} (pid ${instance.pid})`).join(", ")
+  if (restart) return running === "" ? "Saved. Restart the node's Caudra processes to apply it." : `Saved. Restart to apply it: ${running}.`
+  return running === "" ? "Saved. New sessions pick it up." : `Saved. New sessions pick it up; running terminal sessions after /reload: ${running}.`
+}

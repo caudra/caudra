@@ -1,0 +1,29 @@
+{
+  "path": "docs/flow.excalidraw",
+  "chunks": [
+    "const flow = \"do",
+    "cs/flow.excalidr",
+    "aw\"\nawait drawin",
+    "g.add(flow, [\n  ",
+    "{ type: \"rectang",
+    "le\", id: \"start\"",
+    ", x: 0, y: 0, wi",
+    "dth: 120, height",
+    ": 60, label: { t",
+    "ext: \"Start\" } }",
+    ",\n  { type: \"dia",
+    "mond\", id: \"chec",
+    "k\", x: 240, y: -",
+    "20, width: 120, ",
+    "height: 100, lab",
+    "el: { text: `Val",
+    "id?` } },\n  { ty",
+    "pe: \"arrow\", x: ",
+    "120, y: 30, poin",
+    "ts: [[0, 0], [12",
+    "0, 0]], start: {",
+    " id: \"start\" }, ",
+    "end: { id: \"chec",
+    "k\" } },\n])\n"
+  ]
+}

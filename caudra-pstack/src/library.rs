@@ -311,7 +311,7 @@ mod tests {
             );
             let key = page_key(retired);
             assert!(!pages().contains_key(&key), "{UNSERVED_MSG}: {key}");
-            if let Some(name) = skill_of(&key) {
+            if let Some(name) = skill_of(&key).map(|place| place.directory) {
                 assert!(
                     library().pages().skill(name).is_none(),
                     "{UNSERVED_MSG}: {name}"

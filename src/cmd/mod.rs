@@ -816,8 +816,13 @@ pub fn dispatch(
         Some(Command::Node { roots, hubs, name }) => {
             return node::run(roots, hubs, name, &cli, held).map(Finish::Exit);
         }
-        Some(Command::Link { action, url, label }) => {
-            return link::run(action, url, label.as_deref()).map(Finish::Exit);
+        Some(Command::Link {
+            action,
+            url,
+            label,
+            no_manage,
+        }) => {
+            return link::run(action, url, label.as_deref(), !no_manage).map(Finish::Exit);
         }
         Some(Command::Connect {
             action,

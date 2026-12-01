@@ -93,7 +93,8 @@ export function toggled<T>(set: ReadonlySet<T>, value: T): ReadonlySet<T> {
   return next
 }
 
-function lineDepth(line: ChangeLine): number {
+/** How deep a line nests: a group's header at the top, its rows below it. */
+export function lineDepth(line: ChangeLine): number {
   return line.kind === "group" ? 0 : line.row.depth + 1
 }
 

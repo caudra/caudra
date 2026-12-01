@@ -16,6 +16,7 @@ use workcell_js_runtime::StartRecord;
 use workcell_js_runtime::Surface;
 
 use super::gateway;
+use super::js::started_store;
 use crate::mailbox::SessionMailbox;
 use crate::restart::{DanglingCall, InterruptedCodeRun, OwedCodeReport, RestoredWork, RunDeadline};
 #[cfg(test)]
@@ -277,7 +278,7 @@ fn finish(
 
 /// The store `row` started from, `None` when its start record cannot be read.
 fn start_store(row: &ScriptRunRow) -> Option<String> {
-    start_record(row).ok()?.store
+    started_store(&start_record(row).ok()?)
 }
 
 /// Records `code` run `run_id` of `session` as running for the call `call`, with the deadline
@@ -297,7 +298,8 @@ pub(crate) fn begin_test_run(
         deadline_unix_ms,
         fingerprint: String::new(),
         source: String::new(),
-        store: None,
+        inputs: None,
+        call_budget: None,
     };
     StoredJournal::begin(
         SessionDatabase::open(state_dir).unwrap(),

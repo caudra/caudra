@@ -8,8 +8,9 @@ use test_case::test_case;
 
 use super::*;
 use crate::accounts::credential::{AccountSecret, CredentialSource};
+use crate::accounts::hub::{HubAccountKind, HubAssignment, Lease};
 use crate::accounts::quota::{QuotaWindow, WindowKind};
-use crate::accounts::registry::test_support::{slot, snapshot};
+use crate::accounts::registry::test_support::{slot, snapshot, with_hub_slot};
 use crate::accounts::registry::{AccountSlot, ProviderFactory, follow_rename, register_pool};
 use crate::accounts::route::RerouteReason;
 use crate::accounts::route::SelectionMode;
@@ -43,6 +44,9 @@ const TWIN: &str = "twin";
 const RENAME_SLUG: &str = "test-rename";
 const SIGNED_OUT: &str = "signed out";
 const RENAME_KEEPS_ACCOUNT: &str = "a renamed account is the same account, never a refused one";
+const HUB: &str = "hub-node-id";
+const LENT: &str = "work";
+const LENT_SLOT: &str = "work-hub";
 
 #[derive(Default)]
 struct Script {
@@ -909,4 +913,39 @@ fn reload_auth_skips_accounts_that_left_the_pool() {
     ));
 
     assert!(smol::block_on(harness.router.reload_auth_if_changed()).is_ok());
+}
+
+/// The pool as the node lists it: the hub's account first, signed in with
+/// `lease`, and the node's own account after it.
+fn lent_first(lease: Option<Lease>) -> PoolSnapshot {
+    let assignment = HubAssignment {
+        hub: HUB.to_owned(),
+        provider: SLUG.to_owned(),
+        account: AccountName::new(LENT).unwrap(),
+        kind: HubAccountKind::Subscription,
+    };
+    let mut slots = with_hub_slot(Vec::new(), &assignment, lease);
+    slots.push(slot(subscription(PRIMARY), false));
+    snapshot(slots, AccountSelection::Auto)
+}
+
+/// A hub that goes offline leaves its account with nothing lent, so the
+/// conversation on it and every new one go to the node's own account.
+#[test]
+fn an_offline_hub_moves_its_conversations_to_the_nodes_own_account() {
+    let harness = Harness::new(&[PRIMARY], AccountSelection::Auto);
+    let lease = Lease::Access(OAuthTokens {
+        access: LENT.to_owned(),
+        refresh: String::new(),
+        expires: u64::MAX,
+        account_id: None,
+    });
+    harness.state.replace_snapshot(lent_first(Some(lease)));
+    harness.send(SESSION).unwrap();
+
+    harness.state.replace_snapshot(lent_first(None));
+    harness.send(SESSION).unwrap();
+    harness.send(OTHER_SESSION).unwrap();
+
+    assert_eq!(harness.served(), vec![LENT_SLOT, PRIMARY, PRIMARY]);
 }

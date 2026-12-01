@@ -804,11 +804,13 @@ impl PeerSession {
                 return true;
             }
             Err(LedgerFailure::Refused { reason }) => reason,
-            Err(LedgerFailure::Unavailable { reason }) if wall_ms() < work.lease_until_ms => {
+            Err(LedgerFailure::Unavailable { reason } | LedgerFailure::Failed { reason })
+                if wall_ms() < work.lease_until_ms =>
+            {
                 warn!(%reason, work = %name, "renewing a work lease failed");
                 return true;
             }
-            Err(LedgerFailure::Unavailable { reason }) => reason,
+            Err(LedgerFailure::Unavailable { reason } | LedgerFailure::Failed { reason }) => reason,
             Ok(_) => UNEXPECTED_ANSWER.into(),
         };
         let stop = work.stage.taken();
@@ -851,7 +853,9 @@ impl PeerSession {
             (finishing, token)
         };
         let reported = match finishing.await {
-            Err(LedgerFailure::Unavailable { reason }) => return Err(reason),
+            Err(LedgerFailure::Unavailable { reason } | LedgerFailure::Failed { reason }) => {
+                return Err(reason);
+            }
             reported => reported,
         };
         let mut state = lock(&self.0.state);
@@ -943,7 +947,7 @@ impl PeerSession {
                     }
                     Err(reason)
                 }
-                Err(LedgerFailure::Unavailable { reason }) => {
+                Err(LedgerFailure::Unavailable { reason } | LedgerFailure::Failed { reason }) => {
                     Err(format!("{PAUSE_UNCONFIRMED} {name}: {reason}"))
                 }
             };
@@ -997,9 +1001,11 @@ impl PeerSession {
                 format!("Paused work {name}: {reason}. /groups to retry or cancel it")
             }
             Err(LedgerFailure::Refused { reason }) => reason,
-            Err(LedgerFailure::Unavailable { reason }) => format!(
-                "{PAUSE_UNCONFIRMED} {name}: {reason}; it returns to the queue once its lease lapses"
-            ),
+            Err(LedgerFailure::Unavailable { reason } | LedgerFailure::Failed { reason }) => {
+                format!(
+                    "{PAUSE_UNCONFIRMED} {name}: {reason}; it returns to the queue once its lease lapses"
+                )
+            }
         };
         state.work.notify(text, false);
         self.0.host.changed.notify(usize::MAX);
@@ -1231,7 +1237,6 @@ pub(crate) mod unix_tests {
         check_memberships, picked,
     };
     use crate::decisions::Decisions;
-    use crate::peers::HELD_SCREENED;
     use crate::peers::hub::{
         HubHistory, MailRouter, MemoryMailStore, RouterOptions, attach_remote,
     };
@@ -1239,6 +1244,7 @@ pub(crate) mod unix_tests {
     use crate::peers::screening::testing::{CLEAN, FLAGGED, Reply, screening, source};
     use crate::peers::script::tests::{script, script_hub, script_publish};
     use crate::peers::tests::{Recorder, configured_host, descriptor, directory, host, observe};
+    use crate::peers::{HELD_SCREENED, RequestIdentity};
     use crate::peers::{
         PeerDescriptor, PeerHost, PeerSession, PolicyHold, PublishReceipt, SendFailure,
         SendFailureKind, SendOrigin, WorkCursor, WorkPause, WorkReported, lock, recipient_room,
@@ -1324,7 +1330,10 @@ pub(crate) mod unix_tests {
         let audience = PeerAudience::Topic {
             topic: TOPIC.into(),
         };
-        let receipt = publisher.publish(audience, TEXT, REQUEST_ID).await.unwrap();
+        let receipt = publisher
+            .publish(audience, TEXT, RequestIdentity::call(REQUEST_ID))
+            .await
+            .unwrap();
         receipt.queued[0].work.clone()
     }
 
@@ -2034,7 +2043,13 @@ pub(crate) mod unix_tests {
         let text = format!("{TEXT} {index}");
         let request_id = format!("{REQUEST_ID}-{index}");
         publisher
-            .publish_from(origin, topic(), &text, &request_id)
+            .publish_from(
+                origin,
+                topic(),
+                &text,
+                None,
+                RequestIdentity::call(&request_id),
+            )
             .await
     }
 
@@ -2273,6 +2288,7 @@ pub(crate) mod unix_tests {
                 text: TEXT.into(),
                 reply_to: None,
                 created_ms: wall_ms(),
+                thread: None,
             })
             .collect();
         publisher

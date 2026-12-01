@@ -14,15 +14,15 @@ use crate::lifecycle::StartRequest;
 use crate::methods;
 
 pub(crate) const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it \
-     already runs, since [link] allow_new_sessions is off";
+     already runs, since its link limits turn new sessions off";
 pub(crate) const OUTSIDE_ROOTS: &str =
-    "is outside every directory [link] roots lets a hub start sessions in";
-pub(crate) const ABOVE_CAP: &str = "is above the permission mode [link] max_permission_mode \
-     lets a hub use on this machine";
+    "is outside every root its link limits let a hub start sessions in";
+pub(crate) const ABOVE_CAP: &str = "is above the highest permission mode the link limits \
+     let a hub use on this machine";
 pub(crate) const REMOTE_CONTROL_OFF: &str = "Remote control is off in this process";
 /// Why a hub may not ask what runs code on this machine, after what it asked.
 pub(crate) const RUNS_CODE: &str = "runs code on this machine, which a hub may ask only when \
-     [link] max_permission_mode lets its sessions run shell commands unasked: auto or yolo";
+     the link limits let its sessions run shell commands unasked: max_permission_mode auto or yolo";
 /// The mode in which a session runs shell commands without asking first.
 const RUNS_SHELL_UNASKED: PermissionMode = PermissionMode::Auto;
 

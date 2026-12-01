@@ -13,12 +13,13 @@ use crate::projects::ProjectError;
 use crate::terminal::TerminalRefusal;
 
 pub(super) const CONTROL_PAUSED: &str = "Remote control is paused";
-const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it already runs, since [link] allow_new_sessions is off";
+const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it already runs, since its link limits turn new sessions off";
 const SESSION_OUTSIDE_ROOTS: &str =
-    "is outside every directory [link] roots lets a hub start sessions in";
+    "is outside every root its link limits let a hub start sessions in";
 const SESSION_NOT_SERVED: &str = "session is not served by this process";
 const MISSING_DIRECTORY: &str = "Choose the new session's directory";
 const NO_INSTANCE: &str = "No linked instance admits this request";
+const NOT_MACHINE_MANAGER: &str = "This instance does not manage the machine. Select its caudra node, or the process linked longest";
 /// The first segment of each node route, relative to the node's prefix.
 const TERMINALS_SEGMENT: &str = "terminals";
 const BROWSER_SEGMENT: &str = "browser";
@@ -28,6 +29,8 @@ const SESSIONS_SEGMENT: &str = "sessions";
 const PROJECTS_SEGMENT: &str = "projects";
 const FOLDERS_SEGMENT: &str = "folders";
 const MEDIA_SEGMENT: &str = "media";
+const MANAGE_SEGMENT: &str = "manage";
+const SHEET_SEGMENT: &str = "sheet";
 
 #[derive(Default, Deserialize)]
 pub(crate) struct Selection {
@@ -39,6 +42,10 @@ pub(crate) struct Selection {
     pub new_session: bool,
     #[serde(skip)]
     pub service: Option<LinkService>,
+    /// It manages the node: reaches its settings or accounts, which one
+    /// process of the node serves for the whole machine.
+    #[serde(skip)]
+    pub manage: bool,
     #[serde(skip)]
     http: bool,
     #[serde(skip)]
@@ -101,6 +108,8 @@ pub(crate) enum RoutingRefusal {
     },
     #[error("More than one instance admits this request. Select an instance")]
     AmbiguousInstance,
+    #[error("{NOT_MACHINE_MANAGER}")]
+    NotMachineManager,
 }
 
 impl IntoResponse for RoutingRefusal {
@@ -114,7 +123,7 @@ impl IntoResponse for RoutingRefusal {
         let status = match self {
             Self::UnknownInstance | Self::SessionNotServed { .. } => StatusCode::NOT_FOUND,
             Self::OfflineInstance => StatusCode::SERVICE_UNAVAILABLE,
-            Self::AmbiguousInstance => StatusCode::CONFLICT,
+            Self::AmbiguousInstance | Self::NotMachineManager => StatusCode::CONFLICT,
             Self::PolicyDenied { .. } | Self::ServiceDenied { .. } => StatusCode::FORBIDDEN,
         };
         let error = self.to_string();
@@ -125,8 +134,8 @@ impl IntoResponse for RoutingRefusal {
 impl Selection {
     /// The selection for an HTTP request for `path`, relative to a node's
     /// prefix, with the service it reaches, `None` for its sessions and
-    /// projects. A path whose first segment no node route starts with
-    /// reaches nothing, so no scope covers it.
+    /// projects and for its management. A path whose first segment no node
+    /// route starts with reaches nothing, so no scope covers it.
     pub(crate) fn for_http(mut self, path: &str, mutation: bool) -> Option<Self> {
         self.http = true;
         self.mutation = mutation;
@@ -144,7 +153,12 @@ impl Selection {
                 }
                 None
             }
-            WORKTREES_SEGMENT | PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT => None,
+            WORKTREES_SEGMENT | PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT
+            | SHEET_SEGMENT => None,
+            MANAGE_SEGMENT => {
+                self.manage = true;
+                None
+            }
             _ => return None,
         };
         Some(self)
@@ -205,6 +219,9 @@ impl Linked {
     }
 
     pub(super) fn select(&self, selection: &Selection) -> Result<&Attached, RoutingRefusal> {
+        if selection.manage {
+            return self.manager(selection.instance.as_deref());
+        }
         let owner = selection.session.as_ref().and_then(|session| {
             session
                 .parse::<SessionRef>()
@@ -212,12 +229,7 @@ impl Linked {
                 .and_then(|session| self.sessions.get(&session.id()))
         });
         if let Some(instance) = &selection.instance {
-            let instance = Locator::parse(instance).map_err(|_| RoutingRefusal::UnknownInstance)?;
-            let attached = self
-                .serving()
-                .find(|attached| attached.instance == instance)
-                .ok_or(RoutingRefusal::UnknownInstance)?;
-            return Ok(attached);
+            return self.serving_instance(instance);
         }
         if let Some(owner) = owner {
             let attached = self
@@ -233,6 +245,35 @@ impl Linked {
             };
         }
         self.admitted(selection, selection.session.is_some())
+    }
+
+    fn serving_instance(&self, instance: &str) -> Result<&Attached, RoutingRefusal> {
+        let instance = Locator::parse(instance).map_err(|_| RoutingRefusal::UnknownInstance)?;
+        self.serving()
+            .find(|attached| attached.instance == instance)
+            .ok_or(RoutingRefusal::UnknownInstance)
+    }
+
+    /// The process that serves management of the whole machine, whether
+    /// paused or not, as [`machine_manager`] picks it, of `instance` when
+    /// the request names one.
+    fn manager(&self, instance: Option<&str>) -> Result<&Attached, RoutingRefusal> {
+        let serving: Vec<&Attached> = self.serving().collect();
+        let named = instance
+            .map(|instance| {
+                let instance =
+                    Locator::parse(instance).map_err(|_| RoutingRefusal::UnknownInstance)?;
+                serving
+                    .iter()
+                    .position(|attached| attached.instance == instance)
+                    .ok_or(RoutingRefusal::UnknownInstance)
+            })
+            .transpose()?;
+        let processes: Vec<(&ProcessKind, u64)> = serving
+            .iter()
+            .map(|attached| (&attached.process_kind, attached.linked_at))
+            .collect();
+        machine_manager(&processes, named).map(|index| serving[index])
     }
 
     /// The process that opens a persistent agent's conversation in `cwd`,
@@ -300,6 +341,39 @@ fn below(path: &str, root: &str) -> bool {
     }
 }
 
+/// Which of `processes`, each its kind and when it linked, serves management
+/// of the whole machine: the one `named` when it may, else the only one
+/// that may. Each headless node may when one links, else each process
+/// linked longest, so one of two such processes is never guessed.
+fn machine_manager(
+    processes: &[(&ProcessKind, u64)],
+    named: Option<usize>,
+) -> Result<usize, RoutingRefusal> {
+    let headless = processes
+        .iter()
+        .any(|(kind, _)| **kind == ProcessKind::Headless);
+    let oldest = processes.iter().map(|(_, linked_at)| *linked_at).min();
+    let may = |index: &usize| {
+        let (kind, linked_at) = processes[*index];
+        if headless {
+            *kind == ProcessKind::Headless
+        } else {
+            Some(linked_at) == oldest
+        }
+    };
+    if let Some(named) = named {
+        return Some(named)
+            .filter(may)
+            .ok_or(RoutingRefusal::NotMachineManager);
+    }
+    let mut preferred = (0..processes.len()).filter(may);
+    match (preferred.next(), preferred.next()) {
+        (Some(only), None) => Ok(only),
+        (Some(_), Some(_)) => Err(RoutingRefusal::AmbiguousInstance),
+        (None, _) => Err(RoutingRefusal::OfflineInstance),
+    }
+}
+
 fn components(path: &str, windows: bool) -> Option<Vec<&str>> {
     let separator = |ch| ch == '/' || (windows && ch == '\\');
     let drive = windows && path.as_bytes().get(1) == Some(&b':');
@@ -333,8 +407,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CONTROL_PAUSED, InstanceRefusal, NEW_SESSIONS_OFF, SESSION_OUTSIDE_ROOTS, Selection, below,
-        explain,
+        CONTROL_PAUSED, InstanceRefusal, NEW_SESSIONS_OFF, RoutingRefusal, SESSION_OUTSIDE_ROOTS,
+        Selection, below, explain, machine_manager,
     };
     use crate::link::PolicyView;
 
@@ -385,6 +459,8 @@ mod tests {
     #[test_case("/projects", Some(None); "projects")]
     #[test_case("/worktrees/tree/sessions", Some(None); "worktree_sessions")]
     #[test_case("/media/hash/frame-ticket", Some(None); "media")]
+    #[test_case("/manage/accounts", Some(None); "manage")]
+    #[test_case("/sheet/convert", Some(None); "sheet_convert")]
     #[test_case("/terminals/1", Some(Some(LinkService::Terminal)); "terminal")]
     #[test_case("/browser/project/status", Some(Some(LinkService::Browser)); "browser")]
     #[test_case("/f/media/hash/frame", None; "frame_segment")]
@@ -400,6 +476,36 @@ mod tests {
                 .map(|selection| selection.service),
             expected
         );
+    }
+
+    #[test_case(&[(ProcessKind::Tui, 1), (ProcessKind::Headless, 2)], None, Ok(1) ; "its_headless_node")]
+    #[test_case(&[(ProcessKind::Headless, 1), (ProcessKind::Headless, 2)], None, Err(RoutingRefusal::AmbiguousInstance) ; "two_headless_nodes")]
+    #[test_case(&[(ProcessKind::Headless, 1), (ProcessKind::Headless, 2)], Some(1), Ok(1) ; "a_named_headless_node")]
+    #[test_case(&[(ProcessKind::Tui, 1), (ProcessKind::Headless, 2)], Some(0), Err(RoutingRefusal::NotMachineManager) ; "a_named_tui_beside_a_headless_node")]
+    #[test_case(&[(ProcessKind::Tui, 2), (ProcessKind::Server, 1)], None, Ok(1) ; "the_one_linked_longest")]
+    #[test_case(&[(ProcessKind::Tui, 1), (ProcessKind::Tui, 1)], None, Err(RoutingRefusal::AmbiguousInstance) ; "a_tie")]
+    #[test_case(&[(ProcessKind::Tui, 1), (ProcessKind::Tui, 1)], Some(0), Ok(0) ; "one_named_of_a_tie")]
+    #[test_case(&[(ProcessKind::Tui, 1), (ProcessKind::Tui, 2)], Some(1), Err(RoutingRefusal::NotMachineManager) ; "a_named_newer_process")]
+    #[test_case(&[], None, Err(RoutingRefusal::OfflineInstance) ; "no_process")]
+    fn one_process_manages_the_machine(
+        processes: &[(ProcessKind, u64)],
+        named: Option<usize>,
+        expected: Result<usize, RoutingRefusal>,
+    ) {
+        let processes: Vec<(&ProcessKind, u64)> = processes
+            .iter()
+            .map(|(kind, linked_at)| (kind, *linked_at))
+            .collect();
+
+        assert_eq!(machine_manager(&processes, named), expected);
+    }
+
+    #[test_case("/manage/accounts/refresh", true; "management")]
+    #[test_case("/projects/manage", false; "projects")]
+    fn only_management_routes_manage(path: &str, manage: bool) {
+        let selection = Selection::default().for_http(path, false).unwrap();
+
+        assert_eq!(selection.manage, manage);
     }
 
     #[test_case(false; "one_candidate")]

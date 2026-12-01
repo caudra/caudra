@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent } from "react"
 
+import { STICKY_ROW } from "../sticky-band"
+
 /** How long files held over a closed folder take to open it. */
 export const EXPAND_ON_HOVER_MS = 600
 /** What marks a tree row, whose `data-path` names it, `data-folder` marks a folder and `data-collapsed` a closed one. */
@@ -7,12 +9,14 @@ export const TREE_ROW = "[data-tree-row]"
 
 const carriesFiles = (event: DragEvent) => event.dataTransfer.types.includes("Files")
 
-/** The tree row under `target`, if any. */
-const rowAt = (target: EventTarget) => target instanceof Element ? target.closest<HTMLElement>(TREE_ROW) : null
+/** The tree row under `target`, if any, a folder pinned over the list among them. */
+const rowAt = (target: EventTarget) => target instanceof Element ? target.closest<HTMLElement>(`${TREE_ROW}, ${STICKY_ROW}`) : null
+
+const pathOf = (row: HTMLElement | null) => row?.dataset.path ?? row?.dataset.stickyPath
 
 /** The folder files dropped on `row` go to: the folder itself, a file's folder, or the root off the rows. */
 function folderOf(row: HTMLElement | null): string {
-  const path = row?.dataset.path
+  const path = pathOf(row)
   if (path === undefined) return ""
   return row!.dataset.folder !== undefined ? path : path.slice(0, Math.max(0, path.lastIndexOf("/")))
 }
@@ -37,7 +41,7 @@ export function useFileDrop(drop: (folder: string, transfer: DataTransfer) => vo
       event.dataTransfer.dropEffect = "copy"
       const row = rowAt(event.target)
       setTarget(folderOf(row))
-      const path = row?.dataset.path ?? null
+      const path = pathOf(row) ?? null
       if (path === hovered.current) return
       hovered.current = path
       clearTimeout(timer.current)

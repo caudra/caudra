@@ -6,7 +6,6 @@ import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { useApp } from "@/store"
 import { ExternalLink, IntegrationFailure } from "./parts"
 import { integrationIcon } from "./registry"
@@ -14,7 +13,6 @@ import type { Connection, Descriptor } from "@/integrations/schema"
 import { useIntegrations } from "./use-integrations"
 import { normalizeHost } from "@/integrations/connection"
 
-export const INTEGRATIONS_DETAIL = "Services this server connects to. Credentials stay on its machine."
 export const DISCONNECT_WARNING = "Caudra deletes the saved connection and its credentials. To use this service again, connect again."
 export const SECURE_CONTEXT_REQUIRED = "Use HTTPS, localhost, or a Tailscale address to send a token. This page is not a secure context, so Caudra will not send your credentials."
 export const ADD_CONNECTION = "Add connection"
@@ -142,7 +140,7 @@ function ServiceCard({ descriptor, connections }: { descriptor: Descriptor; conn
   return <section aria-label={descriptor.name} className="flex flex-col gap-3 rounded-xl border p-3">
     <div className="flex min-h-8 flex-wrap items-center gap-2">
       <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"><Icon className="size-4" /></span>
-      <h3 className="font-medium">{descriptor.name}</h3>
+      <h2 className="font-medium">{descriptor.name}</h2>
       {connections.length === 0 && <StatusPill size="sm" label={NOT_CONNECTED} />}
       {!adding && <Button size="sm" variant="outline" className="ml-auto pointer-coarse:min-h-11 pointer-coarse:min-w-11" title={ADD_CONNECTION} onClick={() => setAdding(true)}><PlusIcon /><span className="max-sm:sr-only">{ADD_CONNECTION}</span></Button>}
     </div>
@@ -151,20 +149,12 @@ function ServiceCard({ descriptor, connections }: { descriptor: Descriptor; conn
   </section>
 }
 
-function IntegrationsSettings() {
+/** Every service the server knows, with its connections and a form to add one. */
+export default function IntegrationsSettings() {
   const { data, error, refresh } = useIntegrations()
   return <div className="flex flex-col gap-3">
     {error && <><IntegrationFailure error={error} /><Button variant="outline" className="self-start" onClick={() => { void refresh() }}>Retry</Button></>}
     {!data && !error && <p role="status" className="text-muted-foreground">Loading integrations…</p>}
     {data?.integrations.map(descriptor => <ServiceCard key={descriptor.id} descriptor={descriptor} connections={data.connections.filter(connection => connection.integration === descriptor.id)} />)}
   </div>
-}
-
-export default function IntegrationsDialog({ open, onOpenChange, onCloseAutoFocus }: { open: boolean; onOpenChange: (open: boolean) => void; onCloseAutoFocus: (event: Event) => void }) {
-  return <Dialog open={open} onOpenChange={onOpenChange}>
-    <DialogContent className="sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
-      <DialogHeader><DialogTitle>Integrations</DialogTitle><DialogDescription>{INTEGRATIONS_DETAIL}</DialogDescription></DialogHeader>
-      <DialogBody>{open && <IntegrationsSettings />}</DialogBody>
-    </DialogContent>
-  </Dialog>
 }

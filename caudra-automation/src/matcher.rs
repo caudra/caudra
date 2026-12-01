@@ -179,6 +179,7 @@ mod tests {
             sender_cwd: None,
             text: Untrusted::text(TEXT),
             reply_to: None,
+            thread: None,
             admission: Admission::Queued,
             delivery: Delivery::Live,
             consumed: false,

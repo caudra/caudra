@@ -19,7 +19,7 @@ use super::testing::{
 use super::testing::{SMALL, SMALL_MEBIBYTES, doubling};
 use super::*;
 use crate::code::sheet::MAX_CELLS;
-use crate::code::sheet::book::CellInput;
+use crate::code::sheet::book::{CellInput, CellNumber};
 use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
 use crate::engine::frame::{self, FrameError};
 use crate::engine::process::Slot;
@@ -97,6 +97,34 @@ fn answer_of(output: &[u8]) -> Result<Answer, SheetError> {
 }
 
 #[test]
+fn an_open_that_asks_gives_every_bit_of_each_number_across_the_process() {
+    let xlsx = with_sheet(
+        &created(),
+        "<c r=\"A1\"><f>0.1+0.2</f></c><c r=\"B1\"><f>2^-1074</f></c><c r=\"C1\"><f>1/3*1E+300</f></c>",
+    );
+    let mut numbers = Engine::Entry(LIMITS).open(&xlsx, true).unwrap().numbers;
+    numbers.sort_by_key(|number| number.column);
+    let exact = [0.1 + 0.2, f64::from_bits(1), 1.0 / 3.0 * 1e300];
+    let expected: Vec<CellNumber> = (1..)
+        .zip(exact)
+        .map(|(column, value)| CellNumber {
+            sheet: 0,
+            row: 1,
+            column,
+            value,
+        })
+        .collect();
+    assert_eq!(numbers, expected);
+    assert!(
+        Engine::Entry(LIMITS)
+            .open(&xlsx, false)
+            .unwrap()
+            .numbers
+            .is_empty()
+    );
+}
+
+#[test]
 fn every_job_runs_in_the_engine_process() {
     let engine = Engine::Entry(LIMITS);
     let created = created();
@@ -117,7 +145,7 @@ fn every_job_runs_in_the_engine_process() {
         .map(|cell| (cell.cell.as_str(), &cell.value))
         .collect();
     assert_eq!(values, [("A1", &json!(2.0)), ("A2", &json!(42.0))]);
-    let opened = engine.open(&saved.unwrap()).unwrap();
+    let opened = engine.open(&saved.unwrap(), false).unwrap();
     let xlsx = engine.save(&opened.encoded).unwrap();
     assert_eq!(Book::load(&xlsx).unwrap().shown(0, 2, 1), "42");
     let told = engine.changed(&created, &xlsx, HEADING, PATH).unwrap();
@@ -139,7 +167,7 @@ fn the_deepest_formulas_within_the_limits_compute_save_and_open_again(formula: &
     let (_, saved) = engine
         .call(set(json!({"Q1!A1": formula})), &created(), None, &never)
         .unwrap();
-    engine.open(&saved.unwrap()).unwrap();
+    engine.open(&saved.unwrap(), false).unwrap();
 }
 
 /// IronCalc keeps `1^1^1` as `(1^1)^1`, a level deeper with each power after the second.
@@ -181,7 +209,7 @@ fn a_workbook_holding_a_formula_a_save_writes_past_the_limits_opens_and_saves_on
     let xlsx = holding(&quoted_at_the_limit());
     let engine = Engine::Entry(LIMITS);
     assert_eq!(
-        engine.open(&xlsx).unwrap().save_refused,
+        engine.open(&xlsx, false).unwrap().save_refused,
         Some(written_past_the_limit())
     );
     assert_eq!(
@@ -193,7 +221,10 @@ fn a_workbook_holding_a_formula_a_save_writes_past_the_limits_opens_and_saves_on
     let (_, saved) = engine
         .call(set(json!({"Q1!A1": "=Q1!B3"})), &xlsx, None, &never)
         .unwrap();
-    assert_eq!(engine.open(&saved.unwrap()).unwrap().save_refused, None);
+    assert_eq!(
+        engine.open(&saved.unwrap(), false).unwrap().save_refused,
+        None
+    );
 }
 
 /// A formula a save writes in exactly as many characters as the limit lets in opens, takes an edit
@@ -204,11 +235,14 @@ fn a_formula_a_save_writes_at_the_limit_opens_and_saves() {
     let rest = MAX_FORMULA_CHARS - (terms * WRITTEN_TERM_CHARS - 1);
     let xlsx = holding(&format!("{}+{}", summed(terms), "1".repeat(rest - 1)));
     let engine = Engine::Entry(LIMITS);
-    assert_eq!(engine.open(&xlsx).unwrap().save_refused, None);
+    assert_eq!(engine.open(&xlsx, false).unwrap().save_refused, None);
     let (_, saved) = engine
         .call(set(json!({"Q1!C1": 5})), &xlsx, None, &never)
         .unwrap();
-    assert_eq!(engine.open(&saved.unwrap()).unwrap().save_refused, None);
+    assert_eq!(
+        engine.open(&saved.unwrap(), false).unwrap().save_refused,
+        None
+    );
 }
 
 /// A workbook with a cell fewer than the bound lets in, nearly all of them in one array formula
@@ -255,7 +289,9 @@ fn a_workbook_an_array_formula_takes_past_the_cell_bound_is_refused_as_it_opens(
         "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"array\" ref=\"B1:B{last}\">ROW(C1:C{last})</f><v>1</v></c></row>{plain}"
     );
     assert_eq!(
-        Engine::InProcess.open(&with_rows(&created(), &rows)).err(),
+        Engine::InProcess
+            .open(&with_rows(&created(), &rows), false)
+            .err(),
         Some(SheetError::TooManyCells)
     );
 }
@@ -263,7 +299,7 @@ fn a_workbook_an_array_formula_takes_past_the_cell_bound_is_refused_as_it_opens(
 #[test]
 fn a_workbook_computing_past_the_time_limit_is_refused() {
     assert_eq!(
-        Engine::Entry(SHORT).open(&slow(&created())).err(),
+        Engine::Entry(SHORT).open(&slow(&created()), false).err(),
         Some(SheetError::TimeLimit(SHORT.time.as_secs()))
     );
 }
@@ -286,7 +322,7 @@ fn a_workbook_computing_past_the_memory_cap_is_refused() {
 #[test]
 fn what_the_engine_prints_stays_before_its_answer() {
     let dated = with_sheet(&created(), DATED_CELL);
-    let head = process::request::<Sheets>(&LIMITS, Job::Open).unwrap();
+    let head = process::request::<Sheets>(&LIMITS, Job::Open { numbers: false }).unwrap();
     let output = output(frame::stamp(), &head, &[&dated]);
     assert!(
         output
@@ -296,7 +332,7 @@ fn what_the_engine_prints_stays_before_its_answer() {
         String::from_utf8_lossy(&output)
     );
     assert!(matches!(answer_of(&output), Ok(Answer::Opened { .. })));
-    Engine::Entry(LIMITS).open(&dated).unwrap();
+    Engine::Entry(LIMITS).open(&dated, false).unwrap();
 }
 
 /// The engine sits in the middle of reading a request larger than a pipe holds once the write of
@@ -347,15 +383,21 @@ fn the_engine_holds_itself_to_its_limits_before_it_reads_a_request(arena: bool) 
 
 #[test]
 fn a_request_of_another_build_is_answered_with_a_restart() {
-    let head = process::request::<Sheets>(&LIMITS, Job::Open).unwrap();
+    let head = process::request::<Sheets>(&LIMITS, Job::Open { numbers: false }).unwrap();
     let output = output(OTHER_BUILD, &head, &[&created()]);
     assert_eq!(answer_of(&output).unwrap_err(), SheetError::Restart);
 }
 
 #[test]
 fn an_engine_that_ends_without_an_answer_fails_the_job() {
-    let error = process::run::<Sheets>(entry(CRASH), &LIMITS, Job::Open, &[&created()], &never)
-        .unwrap_err();
+    let error = process::run::<Sheets>(
+        entry(CRASH),
+        &LIMITS,
+        Job::Open { numbers: false },
+        &[&created()],
+        &never,
+    )
+    .unwrap_err();
     let SheetError::EngineFailed(message) = error else {
         panic!("{error}");
     };
@@ -371,7 +413,7 @@ fn an_engine_that_ends_without_an_answer_fails_the_job() {
 fn a_workbook_past_the_web_viewers_engine_opens_read_only_and_refuses_its_saves() {
     let engine = Engine::Entry(LIMITS);
     let xlsx = past_the_viewer();
-    let notice = engine.open(&xlsx).unwrap().read_only.unwrap();
+    let notice = engine.open(&xlsx, false).unwrap().read_only.unwrap();
     assert!(notice.contains(PAST_THE_VIEWER), "{notice}");
     assert_eq!(
         engine.replace(&xlsx).unwrap_err(),
@@ -383,7 +425,7 @@ fn a_workbook_past_the_web_viewers_engine_opens_read_only_and_refuses_its_saves(
 fn a_workbook_the_web_viewers_engine_takes_opens_and_saves_as_it_is() {
     let engine = Engine::Entry(LIMITS);
     let created = created();
-    assert_eq!(engine.open(&created).unwrap().read_only, None);
+    assert_eq!(engine.open(&created, false).unwrap().read_only, None);
     assert_eq!(engine.replace(&created).unwrap(), Vec::<String>::new());
 }
 
@@ -392,12 +434,14 @@ fn a_workbook_the_web_viewers_engine_takes_opens_and_saves_as_it_is() {
 #[test]
 fn a_formula_recursing_past_the_engines_stack_is_refused_naming_it() {
     assert_eq!(
-        Engine::Entry(LIMITS).open(&recursing(PAST_THE_STACK)).err(),
+        Engine::Entry(LIMITS)
+            .open(&recursing(PAST_THE_STACK), false)
+            .err(),
         Some(SheetError::StackOverflow)
     );
 }
 
-#[test_case(Job::Open, 0 ; "an_open_without_its_workbook")]
+#[test_case(Job::Open { numbers: false }, 0 ; "an_open_without_its_workbook")]
 #[test_case(Job::Save, 2 ; "a_save_of_two")]
 #[test_case(Job::Changed { heading: HEADING.to_owned(), path: PATH.to_owned() }, 1 ; "a_comparison_of_one")]
 fn a_job_given_other_workbooks_than_it_takes_is_refused(job: Job, count: usize) {
@@ -417,7 +461,14 @@ fn a_stopped_job_ends_at_once_and_frees_its_place() {
     let endless = endless(&created());
     let started = Instant::now();
     assert_eq!(
-        process::placed::<Sheets>(&slots, entry_command(), Job::Open, &[&endless], &|| true).err(),
+        process::placed::<Sheets>(
+            &slots,
+            entry_command(),
+            Job::Open { numbers: false },
+            &[&endless],
+            &|| true
+        )
+        .err(),
         Some(SheetError::Cancelled)
     );
     assert!(started.elapsed() < PROMPTLY, "{:?}", started.elapsed());
@@ -432,7 +483,7 @@ fn an_engine_for_tests_takes_no_place() {
         .map(|_| SLOTS.take(Duration::ZERO, &never).unwrap())
         .collect();
     assert_eq!(
-        Engine::Entry(SHORT).open(&slow(&created())).err(),
+        Engine::Entry(SHORT).open(&slow(&created()), false).err(),
         Some(SheetError::TimeLimit(SHORT.time.as_secs()))
     );
 }

@@ -6,7 +6,9 @@
 //! own (`<run>:<n>`) so the prompt and the run's card can find each other. A refusal throws
 //! `PermissionError` where the call was made; only the user cancelling stops the run.
 
+use std::collections::BTreeMap;
 use std::mem;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -27,8 +29,8 @@ use super::history::HistoryModule;
 use super::hosted::{HostedCall, HostedRun};
 use super::messaging::MessagingModule;
 use super::module::{
-    AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
-    ToolCallPlan,
+    AbsentModule, CallFailure, DurablePlan, HostCallPlan, HostModule, MemberDoc, ModuleDoc,
+    Prepared, ToolCallPlan,
 };
 use super::names::{HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
 use super::output::{
@@ -38,9 +40,9 @@ use super::output::{
 use super::pstack::PstackModule;
 use super::repeats::{Answer, printed_repeats, result_repeats};
 use super::runner::{
-    ReplLease, ReplNote, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
+    ErrorCode, ReplLease, ReplNote, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
     ScriptHost, ScriptInvocation, ScriptName, ScriptOutcome, ScriptOutput, ScriptReply,
-    ScriptResume, ScriptRun, ScriptStatus, installed,
+    ScriptResume, ScriptRun, ScriptStatus, Started, installed,
 };
 use super::tool_module::{ToolModule, output_value};
 use super::types::{Fallback, Param, Type};
@@ -48,6 +50,7 @@ use crate::agent::change_recording::{self, Recording};
 use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened, error_type};
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::mcp::code::module::{DOC as MCP_DOC, McpModule};
+use crate::mcp::code::naming::closest;
 use crate::mcp::output::{McpBlock, McpInteraction, McpOutput};
 use crate::permissions::{
     PermissionExecutorKind, PermissionManager, PermissionSubject, guard_tool_call,
@@ -76,6 +79,20 @@ const HELP_PARAMS: &[&str] = &[HELP_TOPIC];
 const HELP_TOPIC: &str = "topic";
 const HELP_INDEX: &str = "Modules (`help(\"<module>\")` for one, `help(\"<module>.<name>\")` for a call, `help(\"<server>\")` for an MCP server):";
 const AVAILABLE: &str = "available";
+/// Follows the call on the row of a durable call a resume waits on again.
+pub(super) const RESUMED_SUFFIX: &str = ", resumed";
+const NO_HANDLE: &str = "started work but its answer names nothing to wait on";
+const NOT_DURABLE: &str =
+    "this call started work Caudra could wait on before it stopped, and now starts none";
+/// A durable call's start is never made again: one a crash stopped before its handle was journaled
+/// rejects as interrupted on resume.
+const DURABLE_REPLAY_SAFE: &str = "a durable call's start must not be replay-safe";
+/// How long a call past its `withTimeout()` has to stop once cancelled, before it settles anyway.
+const TIMEOUT_GRACE: Duration = Duration::from_secs(1);
+/// How long a durable call waits before it reads again after its outcome read was lost, doubled
+/// on each loss up to [`LOST_READ_BACKOFF_MOST`].
+pub(super) const LOST_READ_BACKOFF_FIRST: Duration = Duration::from_millis(250);
+const LOST_READ_BACKOFF_MOST: Duration = Duration::from_secs(30);
 const NO_RUNNER: &str =
     "The `code` tool is unavailable: no code runner is installed in this process";
 const GONE_NOTE: &str = "The values earlier `code` runs in this conversation kept with `store()` are gone (Caudra restarted, or the conversation was resumed, rewound or forked). This run started empty. Fetch what you need again.";
@@ -321,6 +338,9 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
         stderr,
         exception,
         diagnostic,
+        unobserved,
+        stdout_truncated,
+        stderr_truncated,
         ..
     } = output;
     if !stderr.is_empty() {
@@ -337,12 +357,12 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
     let outcome = match status {
         ScriptStatus::Completed => CodeOutcome::Completed,
         ScriptStatus::Exception => {
-            let (kind, message) = exception
-                .map(|exception| (exception.kind, exception.message))
-                .unwrap_or_default();
+            let exception = exception.unwrap_or_default();
             CodeOutcome::Raised {
-                kind,
-                message: with_diagnostic(message),
+                kind: exception.kind,
+                message: with_diagnostic(exception.message),
+                code: exception.code,
+                suggestions: exception.suggestions,
             }
         }
         ScriptStatus::Rejected => CodeOutcome::Rejected {
@@ -361,6 +381,8 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
         stdout,
         result: rendered(&result),
         outcome,
+        unobserved,
+        printed_truncated: stdout_truncated || stderr_truncated,
         ..CodeOutput::default()
     }
 }
@@ -645,14 +667,15 @@ impl Gateway {
     }
 
     /// A hosted tool has started: its row takes the card the tool introduced itself with, so the
-    /// header and body it draws on its own show while it works.
-    fn started(&self, index: usize, start: &ToolStartEvent) {
+    /// header and body it draws on its own show while it works, and the tool's summary as its
+    /// title when `retitle`.
+    fn started(&self, index: usize, start: &ToolStartEvent, retitle: bool) {
         let call = {
             let mut calls = self.calls();
             let Some(call) = calls.get_mut(index) else {
                 return;
             };
-            if !start.summary.is_empty() {
+            if retitle && !start.summary.is_empty() {
                 call.title = Some(start.summary.clone());
             }
             let card = call
@@ -715,14 +738,20 @@ impl Gateway {
     /// A host call counts as one of `code`'s, never as a read tool's.
     fn within_allowance(&self) -> Result<(), ScriptError> {
         match self.0.ctx.call_allowance.refusal(CODE_TOOL_NAME) {
-            Some(refusal) => Err(ScriptError::new(ScriptErrorKind::Permission, refusal)),
+            Some(refusal) => Err(ScriptError::new(ScriptErrorKind::Permission, refusal)
+                .with_code(ErrorCode::CallLimit)),
             None => Ok(()),
         }
     }
 
     /// Shows a call `module` planned as a row, holds it to the session's mode, the plugins' tool
-    /// guards and permissions, and runs it once it is let through.
-    async fn execute(self, module: &str, plan: HostCallPlan) -> ScriptReply {
+    /// guards and permissions, and runs it once it is let through, for at most `timeout`.
+    async fn execute(
+        self,
+        module: &str,
+        plan: HostCallPlan,
+        timeout: Option<Duration>,
+    ) -> ScriptReply {
         let HostCallPlan {
             row,
             permission,
@@ -734,7 +763,7 @@ impl Gateway {
         let guarded = guard_name(module, &row);
         let input = row.input.clone();
         let index = self.begin(row);
-        let child = self.child(index);
+        let mut child = self.child(index);
         let started = Instant::now();
         let authorized = authorize(&child, &name, guarded, &input, permission, read_only).await;
         if let Err(error) = authorized {
@@ -748,84 +777,361 @@ impl Gateway {
                 CallFailure::new(ToolFailure::Other, message),
             );
         }
-        match run(child).await {
-            Ok((output, value)) => self.succeeded(index, started, output, value),
-            Err(failure) => self.failed(index, started, failure),
+        let timeout = CallTimeout::arm(timeout, &mut child);
+        match within(timeout, future::ready(()), run(child)).await {
+            Ok(Ok((output, value))) => self.succeeded(index, started, output, value),
+            Ok(Err(failure)) => self.failed(index, started, failure),
+            Err(after) => {
+                let message = timed_out(&self.called_as(index), after);
+                self.expired(index, started, message, None)
+            }
         }
+    }
+
+    /// The module that answers `call`, unless the call names nothing defined or a namespace that
+    /// cannot answer now.
+    fn owner(&self, call: &ScriptCall) -> Result<&Arc<dyn HostModule>, ScriptError> {
+        let module = self.definer(call)?;
+        if call.namespace.as_deref() == Some(module.doc().namespace)
+            && let Some(reason) = module.unavailable()
+        {
+            return Err(ScriptError::new(ScriptErrorKind::Runtime, reason)
+                .with_code(ErrorCode::Unavailable));
+        }
+        Ok(module)
+    }
+
+    /// The module that defines what `call` names, whether or not it can answer now.
+    fn definer(&self, call: &ScriptCall) -> Result<&Arc<dyn HostModule>, ScriptError> {
+        let owner = match &call.namespace {
+            Some(namespace) => self.defining(namespace, &ScriptName::Namespace),
+            None => self.defining(&call.name, &ScriptName::Function),
+        };
+        let Some(module) = owner else {
+            let name = call.namespace.as_deref().unwrap_or(&call.name);
+            let message = renamed(name).unwrap_or_else(|| format!("`{name}` is not defined"));
+            return Err(
+                ScriptError::new(ScriptErrorKind::Name, message).with_code(ErrorCode::NotFound)
+            );
+        };
+        Ok(module)
+    }
+
+    /// The call at `index` as the snippet wrote it.
+    fn called_as(&self, index: usize) -> String {
+        self.calls()
+            .get(index)
+            .map(|call| call.called_as.clone())
+            .unwrap_or_default()
     }
 
     /// Runs a registered tool for a module call through tool dispatch, which holds it to the
     /// session's mode, asks under the tool's own rules and records what it changes, as it would a
     /// call the model made. The row keeps the tool's own result for its card and the ledger.
-    async fn run_tool(self, plan: ToolCallPlan) -> ScriptReply {
-        let ToolCallPlan {
-            mut row,
-            tool,
-            input,
-        } = plan;
-        self.within_allowance()?;
+    /// `timeout` counts from the tool's start, which follows its permission prompt.
+    async fn run_tool(self, plan: ToolCallPlan, timeout: Option<Duration>) -> ScriptReply {
+        let ToolCallPlan { row, tool, input } = plan;
         let name = row.called_as.clone();
-        if self.0.ctx.policy().is_read_only() && changes_state(&self.0.ctx, tool, &input) {
-            let index = self.begin(row);
-            return self.refused(
-                index,
-                Instant::now(),
-                ScriptError::new(
-                    ScriptErrorKind::Permission,
-                    format!("{READ_ONLY_TOOL_RESTRICTED}: {name}"),
-                ),
-            );
+        let index = match self.begin_tool(row, tool, &input) {
+            Ok(index) => index,
+            Err(reply) => return reply,
+        };
+        let started = Instant::now();
+        match self
+            .hosted(index, started, tool, &input, timeout, Hosting::Call)
+            .await
+        {
+            Ok(answer) => self.settle_hosted(index, started, &name, answer),
+            Err(reply) => reply,
         }
-        let hosted = HostedCall::new(tool, prompt_action(&name, &row.input, None))
-            .in_run(self.0.hosted.clone());
+    }
+
+    /// Starts a durable call's work as [`Self::run_tool`] runs a tool, reports the handle its
+    /// answer holds to `reported`, then waits on `module` for the outcome. The row runs until the
+    /// outcome settles it, and `timeout` bounds only the wait.
+    async fn run_durable(
+        self,
+        module: Arc<dyn HostModule>,
+        plan: DurablePlan,
+        reported: Started,
+    ) -> ScriptReply {
+        let DurablePlan {
+            call,
+            start: ToolCallPlan { row, tool, input },
+            handle,
+        } = plan;
+        let name = row.called_as.clone();
+        let index = match self.begin_tool(row, tool, &input) {
+            Ok(index) => index,
+            Err(reply) => return reply,
+        };
+        let started = Instant::now();
+        let answer = match self
+            .hosted(index, started, tool, &input, None, Hosting::Call)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(reply) => return reply,
+        };
+        if answer.failure.is_some() {
+            return self.settle_hosted(index, started, &name, answer);
+        }
+        let Some(handle) = answer.structured.as_ref().and_then(handle) else {
+            let message = format!("`{name}` {NO_HANDLE}");
+            return self.failed(
+                index,
+                started,
+                CallFailure::new(ToolFailure::Other, message),
+            );
+        };
+        reported.report(handle.clone());
+        if let Some(row) = self.calls().get_mut(index) {
+            row.hosted = answer.card;
+        }
+        self.republish(index);
+        self.wait_out(module, index, started, &call, handle).await
+    }
+
+    /// Waits again on the durable call a resume found started with `handle`, in a row marked
+    /// resumed. The start was let through before, so nothing is asked or counted again.
+    async fn rejoin(
+        self,
+        module: Arc<dyn HostModule>,
+        plan: DurablePlan,
+        handle: Value,
+    ) -> ScriptReply {
+        let DurablePlan {
+            call,
+            start: ToolCallPlan { mut row, tool, .. },
+            ..
+        } = plan;
+        row.title = Some(format!("{}{RESUMED_SUFFIX}", row.called_as));
+        row.hosted = Some(Box::new(HostedResult::pending(tool)));
+        let index = self.begin(row);
+        self.wait_out(module, index, Instant::now(), &call, handle)
+            .await
+    }
+
+    /// Waits on `module` for the outcome of the durable `call` at `index`, for at most its
+    /// timeout from now, then settles the row with the answer of the read the module names, run
+    /// through tool dispatch so it is screened. A read its tool marked lost waits again after a
+    /// growing pause, within the same deadline; any other failure settles the row. A wait that
+    /// times out leaves the work running.
+    async fn wait_out(
+        &self,
+        module: Arc<dyn HostModule>,
+        index: usize,
+        started: Instant,
+        call: &ScriptCall,
+        handle: Value,
+    ) -> ScriptReply {
+        let deadline = call.timeout.map(|after| Instant::now() + after);
+        let remaining =
+            || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let name = self.called_as(index);
+        let card = || self.calls().get(index).and_then(|row| row.hosted.clone());
+        let mut backoff = None;
+        loop {
+            if remaining().is_some_and(|left| left.is_zero()) {
+                let message = wait_timed_out(&name, call.timeout.unwrap_or_default());
+                return self.expired(index, started, message, card());
+            }
+            let mut child = self.child(index);
+            let timeout = CallTimeout::arm(remaining(), &mut child);
+            let waiting = async {
+                if let Some(pause) = backoff {
+                    let _ = child.cancel.race(Timer::after(pause)).await;
+                }
+                module.wait(&child, call, handle.clone()).await
+            };
+            let waited = within(timeout, future::ready(()), waiting).await;
+            let read = match waited {
+                Ok(Ok(read)) => read,
+                Ok(Err(error)) => {
+                    self.settle(
+                        index,
+                        started,
+                        Ending {
+                            status: CodeCallStatus::Error,
+                            failure: Some(ToolFailure::Other),
+                            error: Some(error.message.clone()),
+                            hosted: card(),
+                            ..Ending::default()
+                        },
+                    );
+                    return Err(error);
+                }
+                Err(after) => {
+                    let message = wait_timed_out(&name, call.timeout.unwrap_or(after));
+                    return self.expired(index, started, message, card());
+                }
+            };
+            let answer = match self
+                .hosted(
+                    index,
+                    started,
+                    read.tool,
+                    &read.input,
+                    remaining(),
+                    Hosting::Outcome {
+                        limit: call.timeout,
+                    },
+                )
+                .await
+            {
+                Ok(answer) => answer,
+                Err(reply) => return reply,
+            };
+            if !answer.lost {
+                return self.settle_hosted(index, started, &name, answer);
+            }
+            backoff = Some(backoff.map_or(LOST_READ_BACKOFF_FIRST, |pause: Duration| {
+                (pause * 2).min(LOST_READ_BACKOFF_MOST)
+            }));
+        }
+    }
+
+    /// Shows a module's call of `tool` as a row, unless the run has used its calls, or read-only
+    /// mode refuses `input`, when its reply is the refusal.
+    fn begin_tool(
+        &self,
+        mut row: CodeCall,
+        tool: &'static str,
+        input: &Value,
+    ) -> Result<usize, ScriptReply> {
+        self.within_allowance().map_err(Err)?;
+        if self.0.ctx.policy().is_read_only() && changes_state(&self.0.ctx, tool, input) {
+            let error = ScriptError::new(
+                ScriptErrorKind::Permission,
+                format!("{READ_ONLY_TOOL_RESTRICTED}: {}", row.called_as),
+            );
+            let index = self.begin(row);
+            return Err(self.refused(index, Instant::now(), error));
+        }
         row.title = Some(self.0.ctx.registry.resolve_header(
             tool,
-            &input,
+            input,
             &self.0.ctx.permissions.project_cwd(),
         ));
         row.hosted = Some(Box::new(HostedResult::pending(tool)));
-        let index = self.begin(row);
+        Ok(self.begin(row))
+    }
+
+    /// Runs `tool` with `input` through tool dispatch for the row at `index`, for at most
+    /// `timeout` from the tool's start, or from now for an outcome read, whose deadline counts its
+    /// wait and any prompt: what it answered, or the reply of a call that ran past its timeout.
+    async fn hosted(
+        &self,
+        index: usize,
+        started: Instant,
+        tool: &'static str,
+        input: &Value,
+        timeout: Option<Duration>,
+        hosting: Hosting,
+    ) -> Result<HostedAnswer, ScriptReply> {
+        let prompt = self.calls().get(index).map_or_else(String::new, |row| {
+            prompt_action(&row.called_as, &row.input, None)
+        });
+        let hosted = HostedCall::new(tool, prompt).in_run(self.0.hosted.clone());
+        let hosted = match hosting {
+            Hosting::Call => hosted,
+            Hosting::Outcome { .. } => hosted.covered(),
+        };
+        let retitle = hosting == Hosting::Call;
         let mut child = self.child(index);
         child.live_sink = None;
         child.hosted = Some(hosted.clone());
-        let started = Instant::now();
+        let timeout = CallTimeout::arm(timeout, &mut child);
         let id = child.tool_use_id.clone().unwrap_or_default();
         let gateway = self.clone();
-        let mut on_start = move |start: &ToolStartEvent| gateway.started(index, start);
-        let (done, screened) = tool_dispatch::run_screened(
-            &child.registry,
-            child.mcp.as_ref(),
-            id,
-            tool,
-            &input,
-            &child,
-            Emit::Capture(&mut on_start),
+        let (begin_timer, timer_begun) = flume::bounded(1);
+        let mut on_start = move |start: &ToolStartEvent| {
+            let _ = begin_timer.try_send(());
+            gateway.started(index, start, retitle);
+        };
+        let begun = async {
+            if hosting == Hosting::Call && timer_begun.recv_async().await.is_err() {
+                future::pending::<()>().await;
+            }
+        };
+        // Boxed so this frame, and those of the waits that await it, hold no copy of the
+        // dispatch's state: a debug build overflows a 2 MiB thread stack otherwise.
+        let dispatched = within(
+            timeout,
+            begun,
+            Box::pin(tool_dispatch::run_screened(
+                &child.registry,
+                child.mcp.as_ref(),
+                id,
+                tool,
+                input,
+                &child,
+                Emit::Capture(&mut on_start),
+            )),
         )
         .await;
+        let (done, screened) = match dispatched {
+            Ok(dispatched) => dispatched,
+            Err(after) => {
+                let card = Box::new(self.hosted_card(index, tool));
+                let name = self.called_as(index);
+                let message = match hosting {
+                    Hosting::Call => timed_out(&name, after),
+                    Hosting::Outcome { limit } => wait_timed_out(&name, limit.unwrap_or(after)),
+                };
+                return Err(self.expired(index, started, message, Some(card)));
+            }
+        };
         let failure = match (done.is_error, done.accounting.outcome) {
             (false, _) => None,
             (true, outcome) => Some(outcome.map_or(ToolFailure::Other, failure_of)),
         };
         let text = done.composed_model_output();
-        let offered = hosted.take();
-        let structured = || offered.or_else(|| output_value(&done.output));
+        let structured = hosted.take().or_else(|| output_value(&done.output));
+        let card = Some(Box::new(HostedResult {
+            source: done.accounting.source.as_deref().map(str::to_owned),
+            output: Some(done.output),
+            annotation: done.annotation,
+            ..self.hosted_card(index, tool)
+        }));
+        Ok(HostedAnswer {
+            lost: failure.is_some() && hosted.is_lost(),
+            failure,
+            text,
+            screened,
+            structured,
+            card,
+        })
+    }
+
+    /// Settles the row at `index`, the call `name`, with what its hosted tool answered: the
+    /// snippet receives only what screening let through.
+    fn settle_hosted(
+        &self,
+        index: usize,
+        started: Instant,
+        name: &str,
+        answer: HostedAnswer,
+    ) -> ScriptReply {
+        let HostedAnswer {
+            failure,
+            text,
+            screened,
+            structured,
+            card,
+            ..
+        } = answer;
         let value = match screened {
             Screened::Withheld | Screened::Preview => Value::String(text.clone()),
-            Screened::Cautioned => match structured() {
+            Screened::Cautioned => match structured {
                 Some(Value::Object(mut fields)) => {
                     fields.insert(CAUTION_FIELD.into(), CONTENT_CAUTION.into());
                     Value::Object(fields)
                 }
                 _ => Value::String(text.clone()),
             },
-            Screened::Quiet => structured().unwrap_or_else(|| Value::String(text.clone())),
+            Screened::Quiet => structured.unwrap_or_else(|| Value::String(text.clone())),
         };
-        let result = Some(Box::new(HostedResult {
-            source: done.accounting.source.as_deref().map(str::to_owned),
-            output: Some(done.output),
-            annotation: done.annotation,
-            ..self.hosted_card(index, tool)
-        }));
         let (status, error) = match failure {
             None => {
                 let size = serde_json::to_vec(&value).map_or(0, |bytes| bytes.len());
@@ -835,7 +1141,7 @@ impl Gateway {
                         started,
                         Ending {
                             status: CodeCallStatus::Success,
-                            hosted: result,
+                            hosted: card,
                             ..Ending::default()
                         },
                     );
@@ -843,16 +1149,17 @@ impl Gateway {
                 }
                 (
                     CodeCallStatus::Error,
-                    ScriptError::new(ScriptErrorKind::Runtime, too_large(&name, size)),
+                    ScriptError::new(ScriptErrorKind::Runtime, too_large(name, size))
+                        .with_code(ErrorCode::TooLarge),
                 )
             }
             Some(ToolFailure::Denied) => (
                 CodeCallStatus::Refused,
-                ScriptError::new(ScriptErrorKind::Permission, text),
+                ScriptError::new(ScriptErrorKind::Permission, text).with_code(ErrorCode::Denied),
             ),
-            Some(_) => (
+            Some(failure) => (
                 CodeCallStatus::Error,
-                ScriptError::new(ScriptErrorKind::Runtime, text),
+                ScriptError::new(ScriptErrorKind::Runtime, text).with_code(failure),
             ),
         };
         self.settle(
@@ -862,7 +1169,7 @@ impl Gateway {
                 status,
                 failure: failure.or(Some(ToolFailure::Other)),
                 error: Some(error.message.clone()),
-                hosted: result,
+                hosted: card,
                 ..Ending::default()
             },
         );
@@ -898,6 +1205,8 @@ impl Gateway {
                 Some(member) => {
                     let member = doc.member(member).ok_or_else(|| {
                         ScriptError::new(ScriptErrorKind::Value, doc.no_member(member))
+                            .with_code(ErrorCode::NotFound)
+                            .with_suggestions(closest(member, doc.member_names()))
                     })?;
                     self.0
                         .ctx
@@ -917,10 +1226,13 @@ impl Gateway {
             .find_map(|module| module.dynamic_help(&topic))
             .map(Value::String)
             .ok_or_else(|| {
+                let namespaces = self.0.modules.iter().map(|module| module.doc().namespace);
                 ScriptError::new(
                     ScriptErrorKind::Value,
                     format!("help() knows no topic `{topic}`; call help() for the modules"),
                 )
+                .with_code(ErrorCode::NotFound)
+                .with_suggestions(closest(namespace, namespaces))
             })
     }
 
@@ -938,10 +1250,10 @@ impl Gateway {
             return None;
         }
         code.mark_read([qualified]);
-        Some(ScriptError::new(
-            ScriptErrorKind::Runtime,
-            doc.unread(member),
-        ))
+        Some(
+            ScriptError::new(ScriptErrorKind::Runtime, doc.unread(member))
+                .with_code(ErrorCode::ReadFirst),
+        )
     }
 
     fn help_index(&self) -> String {
@@ -977,11 +1289,13 @@ impl Gateway {
                 .map(|call| call.called_as.clone())
                 .unwrap_or_default();
             let message = too_large(&name, size);
-            return self.failed(
-                index,
-                started,
-                CallFailure::new(ToolFailure::Other, message).with_output(output),
-            );
+            return self
+                .failed(
+                    index,
+                    started,
+                    CallFailure::new(ToolFailure::Other, message).with_output(output),
+                )
+                .map_err(|error| error.with_code(ErrorCode::TooLarge));
         }
         self.settle(
             index,
@@ -996,9 +1310,10 @@ impl Gateway {
     }
 
     fn failed(&self, index: usize, started: Instant, failure: CallFailure) -> ScriptReply {
-        let message = failure.error.clone();
+        let error = ScriptError::new(ScriptErrorKind::Runtime, failure.error.clone())
+            .with_code(failure.failure);
         self.settle(index, started, Ending::from(failure));
-        Err(ScriptError::new(ScriptErrorKind::Runtime, message))
+        Err(error)
     }
 
     fn refused(&self, index: usize, started: Instant, error: ScriptError) -> ScriptReply {
@@ -1016,8 +1331,121 @@ impl Gateway {
                 ..Ending::default()
             },
         );
+        Err(error.with_code(failure))
+    }
+
+    /// The call at `index` ran past its `withTimeout()`, as `message` says. A hosted call keeps
+    /// its tool's `card`.
+    fn expired(
+        &self,
+        index: usize,
+        started: Instant,
+        message: String,
+        card: Option<Box<HostedResult>>,
+    ) -> ScriptReply {
+        let error =
+            ScriptError::new(ScriptErrorKind::Runtime, message).with_code(ErrorCode::Timeout);
+        self.settle(
+            index,
+            started,
+            Ending {
+                status: CodeCallStatus::Error,
+                failure: Some(ToolFailure::Timeout),
+                error: Some(error.message.clone()),
+                hosted: card,
+                ..Ending::default()
+            },
+        );
         Err(error)
     }
+}
+
+/// A timed call's limit, and the trigger of the token it runs on, which fires only once the limit
+/// passed, so work the call handed its token to outlives a call that answered in time.
+struct CallTimeout {
+    after: Duration,
+    trigger: CancelTrigger,
+}
+
+impl CallTimeout {
+    /// Gives a timed call's `child` a token of its own, so its timeout stops it and nothing else.
+    fn arm(after: Option<Duration>, child: &mut ToolContext) -> Option<Self> {
+        let after = after?;
+        let (trigger, cancel) = child.cancel.child();
+        child.cancel = cancel;
+        Some(Self { after, trigger })
+    }
+}
+
+/// What `work` answers, or its limit once that has passed since `begun`. A call past its limit is
+/// cancelled and gets [`TIMEOUT_GRACE`] to stop; what it answers then is dropped, so the timeout
+/// settles it once.
+async fn within<T>(
+    timeout: Option<CallTimeout>,
+    begun: impl Future<Output = ()>,
+    work: impl Future<Output = T>,
+) -> Result<T, Duration> {
+    let Some(CallTimeout { after, trigger }) = timeout else {
+        return Ok(work.await);
+    };
+    let mut work = pin!(work);
+    let answered = future::or(async { Some(work.as_mut().await) }, async {
+        begun.await;
+        Timer::after(after).await;
+        None
+    })
+    .await;
+    if let Some(answer) = answered {
+        trigger.disarm();
+        return Ok(answer);
+    }
+    trigger.cancel();
+    future::or(
+        async {
+            work.await;
+        },
+        async {
+            Timer::after(TIMEOUT_GRACE).await;
+        },
+    )
+    .await;
+    Err(after)
+}
+
+fn timed_out(name: &str, after: Duration) -> String {
+    format!(
+        "`{name}` ran past its {} ms timeout and was cancelled",
+        after.as_millis()
+    )
+}
+
+fn wait_timed_out(name: &str, after: Duration) -> String {
+    format!(
+        "`{name}` waited past its {} ms timeout; the work it started goes on",
+        after.as_millis()
+    )
+}
+
+/// What a module call runs a hosted tool for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hosting {
+    /// The call itself, whose tool's summary titles its row.
+    Call,
+    /// The read that ends a durable call's wait, covered by the start and under the row's title.
+    /// It runs out the wait's `limit`, which a read past it reports.
+    Outcome { limit: Option<Duration> },
+}
+
+/// What a hosted tool answered a module call, before the call's row settles.
+struct HostedAnswer {
+    failure: Option<ToolFailure>,
+    /// The tool failed because the service it reads could not answer it yet.
+    lost: bool,
+    text: String,
+    screened: Screened,
+    /// What the tool offered the snippet before screening.
+    structured: Option<Value>,
+    card: Option<Box<HostedResult>>,
 }
 
 /// How a call ended, as its row keeps it.
@@ -1067,45 +1495,66 @@ impl ScriptHost for Gateway {
         if call.namespace.is_none() && call.name == HELP {
             return ScriptInvocation::Ready(self.help(&call));
         }
-        let owner = match &call.namespace {
-            Some(namespace) => self.defining(namespace, &ScriptName::Namespace),
-            None => self.defining(&call.name, &ScriptName::Function),
+        let module = match self.owner(&call) {
+            Ok(module) => module,
+            Err(error) => return ScriptInvocation::Ready(Err(error)),
         };
-        let Some(module) = owner else {
-            let name = call.namespace.as_deref().unwrap_or(&call.name);
-            let message = renamed(name).unwrap_or_else(|| format!("`{name}` is not defined"));
-            return ScriptInvocation::Ready(Err(ScriptError::new(ScriptErrorKind::Name, message)));
-        };
-        if call.namespace.as_deref() == Some(module.doc().namespace)
-            && let Some(reason) = module.unavailable()
-        {
-            return ScriptInvocation::Ready(Err(ScriptError::new(
-                ScriptErrorKind::Runtime,
-                reason,
-            )));
-        }
         if let Some(refusal) = self.unread(module.doc(), &call) {
             return ScriptInvocation::Ready(Err(refusal));
         }
         let namespace = module.doc().namespace;
+        let timeout = call.timeout;
         match module.prepare(&self.0.ctx, call) {
             Prepared::Answer(invocation) => invocation,
             Prepared::Plan(plan) => {
                 let gateway = self.clone();
                 ScriptInvocation::Deferred(Box::pin(async move {
-                    gateway.execute(namespace, *plan?).await
+                    gateway.execute(namespace, *plan?, timeout).await
                 }))
             }
             Prepared::Later(plan) => {
                 let gateway = self.clone();
                 ScriptInvocation::Deferred(Box::pin(async move {
-                    gateway.execute(namespace, *plan.await?).await
+                    gateway.execute(namespace, *plan.await?, timeout).await
                 }))
             }
             Prepared::Tool(plan) => {
                 let gateway = self.clone();
-                ScriptInvocation::Deferred(Box::pin(async move { gateway.run_tool(*plan).await }))
+                ScriptInvocation::Deferred(Box::pin(async move {
+                    gateway.run_tool(*plan, timeout).await
+                }))
             }
+            Prepared::Durable(plan) => {
+                debug_assert!(!self.replay_safe(&plan.call), "{DURABLE_REPLAY_SAFE}");
+                let gateway = self.clone();
+                let module = Arc::clone(module);
+                ScriptInvocation::Durable(Box::new(move |reported| {
+                    Box::pin(async move { gateway.run_durable(module, *plan, reported).await })
+                }))
+            }
+        }
+    }
+
+    /// A module that cannot answer now, as messaging before a restarted session registered again,
+    /// still waits: its wait tells what may pass from a refusal.
+    fn reattach(&self, call: ScriptCall, handle: Value) -> ScriptInvocation {
+        let module = match self.definer(&call) {
+            Ok(module) => Arc::clone(module),
+            Err(error) => return ScriptInvocation::Ready(Err(error)),
+        };
+        match module.prepare(&self.0.ctx, call) {
+            Prepared::Durable(plan) => {
+                let gateway = self.clone();
+                ScriptInvocation::Deferred(Box::pin(async move {
+                    gateway.rejoin(module, *plan, handle).await
+                }))
+            }
+            Prepared::Plan(Err(error)) => ScriptInvocation::Ready(Err(error)),
+            _ => ScriptInvocation::Ready(Err(ScriptError::new(
+                ScriptErrorKind::Runtime,
+                NOT_DURABLE,
+            )
+            .with_code(ErrorCode::Unavailable))),
         }
     }
 
@@ -1118,12 +1567,32 @@ impl ScriptHost for Gateway {
             .0
             .modules
             .iter()
-            .flat_map(|module| module.declarations())
-            .map(|declaration| declaration.namespace)
+            .flat_map(|module| module.namespaces())
             .collect();
         namespaces.sort();
         namespaces.dedup();
         namespaces
+    }
+
+    fn bindings(&self) -> BTreeMap<String, Value> {
+        self.0
+            .modules
+            .iter()
+            .flat_map(|module| module.bindings())
+            .collect()
+    }
+
+    fn read(&self) -> Vec<String> {
+        self.0.ctx.code.read_references()
+    }
+
+    fn resuming(&self, read: Vec<String>) {
+        self.0.ctx.code.mark_read(read);
+    }
+
+    fn reached(&self, call: &ScriptCall, started: &BTreeMap<String, Value>) -> Option<String> {
+        self.defining(call.namespace.as_deref()?, &ScriptName::Namespace)?
+            .reached(call, started)
     }
 
     /// Positional parameters come first, as the member's page lists them; a further object is its
@@ -1163,6 +1632,8 @@ impl ScriptHost for Gateway {
             name: name.to_owned(),
             args,
             kwargs,
+            timeout: None,
+            key: None,
         }
     }
 
@@ -1313,7 +1784,6 @@ fn excerpt(output: &mut McpOutput) {
 mod tests {
     use caudra_automation::snapshot::ArmOrigin;
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
-    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1411,6 +1881,7 @@ mod tests {
     const RUN_ID: &str = "run";
     const DEADLINE: Duration = Duration::from_secs(120);
     const SHORT_DEADLINE: Duration = Duration::from_secs(1);
+    const CALL_TIMEOUT: Duration = Duration::from_millis(50);
 
     /// Any other snippet completes at once and returns the size of the variables an earlier run
     /// kept.
@@ -1425,6 +1896,8 @@ mod tests {
                         name: LOOKUP.to_owned(),
                         args: Vec::new(),
                         kwargs: Map::new(),
+                        timeout: None,
+                        key: None,
                     })
                 {
                     call.await.expect("the lookup runs");
@@ -1492,16 +1965,15 @@ mod tests {
                 name: method.to_owned(),
                 args: Vec::new(),
                 kwargs,
+                timeout: None,
+                key: None,
             },
         )
         .await
     }
 
     async fn invoke(gateway: &Gateway, call: ScriptCall) -> ScriptReply {
-        match gateway.call(call) {
-            ScriptInvocation::Ready(reply) => reply,
-            ScriptInvocation::Deferred(future) => future.await,
-        }
+        gateway.call(call).reply().await
     }
 
     fn verdict(reply: &ScriptReply) -> Verdict {
@@ -1850,6 +2322,7 @@ mod tests {
             exception: Some(ScriptException {
                 kind: TYPE_ERROR.to_owned(),
                 message: errors.to_owned(),
+                ..ScriptException::default()
             }),
             diagnostic: None,
             ..ScriptOutput::refused(ScriptStatus::Rejected, String::new())
@@ -1881,6 +2354,8 @@ mod tests {
             outcome: CodeOutcome::Raised {
                 kind: RAISED.to_owned(),
                 message: error.message,
+                code: None,
+                suggestions: Vec::new(),
             },
             ..CodeOutput::default()
         }
@@ -2021,6 +2496,8 @@ mod tests {
             name: name.to_owned(),
             args: Vec::new(),
             kwargs,
+            timeout: None,
+            key: None,
         };
         invoke(gateway, call).await
     }
@@ -2185,6 +2662,8 @@ mod tests {
                 name: name.to_owned(),
                 args: Vec::new(),
                 kwargs: Map::new(),
+                timeout: None,
+                key: None,
             },
         ))
         .unwrap_err();
@@ -2214,6 +2693,8 @@ mod tests {
                 name: HELP.to_owned(),
                 args: topic.map(Value::from).into_iter().collect(),
                 kwargs: Map::new(),
+                timeout: None,
+                key: None,
             },
         ))
     }
@@ -2292,8 +2773,18 @@ mod tests {
     #[derive(Default)]
     struct FakeModule {
         runs: Arc<AtomicUsize>,
-        /// Whether a call answers only once its context is cancelled.
-        awaits_cancel: bool,
+        answers: Answers,
+    }
+
+    /// When a [`FakeModule`] call answers.
+    #[derive(Clone, Copy, Debug, Default)]
+    enum Answers {
+        #[default]
+        AtOnce,
+        /// Once its context is cancelled.
+        OnCancel,
+        /// Never, even cancelled.
+        Never,
     }
 
     static FAKE_DOC: ModuleDoc = ModuleDoc {
@@ -2328,11 +2819,13 @@ mod tests {
 
         fn prepare(&self, _ctx: &ToolContext, call: ScriptCall) -> Prepared {
             let runs = Arc::clone(&self.runs);
-            let awaits_cancel = self.awaits_cancel;
+            let answers = self.answers;
             let run: CallRun = Box::new(move |ctx: ToolContext| {
                 Box::pin(async move {
-                    if awaits_cancel {
-                        ctx.cancel.cancelled().await;
+                    match answers {
+                        Answers::AtOnce => {}
+                        Answers::OnCancel => ctx.cancel.cancelled().await,
+                        Answers::Never => future::pending().await,
                     }
                     runs.fetch_add(1, Ordering::SeqCst);
                     Ok((McpOutput::default(), json!(LOOKUP_RESULT)))
@@ -2393,6 +2886,8 @@ mod tests {
             name: FAKE_METHOD.to_owned(),
             args: Vec::new(),
             kwargs: Map::new(),
+            timeout: None,
+            key: None,
         };
         let reply = smol::block_on(invoke(&gateway, call));
         assert_eq!(verdict(&reply), expected, "{reply:?}");
@@ -2408,7 +2903,7 @@ mod tests {
     #[test]
     fn a_call_awaiting_cancellation_ends_at_the_run_deadline() {
         let module = FakeModule {
-            awaits_cancel: true,
+            answers: Answers::OnCancel,
             ..FakeModule::default()
         };
         let runs = Arc::clone(&module.runs);
@@ -2422,6 +2917,8 @@ mod tests {
             name: FAKE_METHOD.to_owned(),
             args: Vec::new(),
             kwargs: Map::new(),
+            timeout: None,
+            key: None,
         };
         let (reply, ()) = smol::block_on(future::zip(invoke(&gateway, call), async {
             gateway.expire();
@@ -2430,6 +2927,48 @@ mod tests {
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert!(gateway.cancel().is_cancelled());
         assert!(!gateway.0.ctx.cancel.is_cancelled());
+    }
+
+    /// A call past its `withTimeout()` is cancelled and settles once as timed out, its row and its
+    /// rejection alike, whether its work stops when cancelled or never does. The run goes on.
+    #[test_case(Answers::OnCancel ; "work_that_stops")]
+    #[test_case(Answers::Never ; "work_that_ignores_the_cancel")]
+    fn a_call_past_its_timeout_settles_once_as_timed_out(answers: Answers) {
+        let module = FakeModule {
+            answers,
+            ..FakeModule::default()
+        };
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
+        let (tx, events) = flume::unbounded();
+        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
+        ctx.event_tx = EventSender::new(tx, 0);
+        ctx.tool_use_id = Some(RUN_ID.to_owned());
+        let gateway = Gateway::new(ctx, vec![Arc::new(module)]);
+        let call = ScriptCall {
+            namespace: Some(FAKE_MODULE.to_owned()),
+            name: FAKE_METHOD.to_owned(),
+            args: Vec::new(),
+            kwargs: Map::new(),
+            timeout: Some(CALL_TIMEOUT),
+            key: None,
+        };
+        let error = smol::block_on(invoke(&gateway, call)).unwrap_err();
+        let settled: Vec<CodeCall> = events
+            .try_iter()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::CodeProgress(progress) => Some(progress.call),
+                _ => None,
+            })
+            .filter(|call| call.status.is_terminal())
+            .collect();
+        let [row] = settled.as_slice() else {
+            panic!("{settled:?}");
+        };
+        assert_eq!(error.code, Some(ErrorCode::Timeout));
+        assert_eq!(row.status, CodeCallStatus::Error);
+        assert_eq!(row.failure, Some(ToolFailure::Timeout));
+        assert_eq!(row.error.as_deref(), Some(error.message.as_str()));
+        assert!(!gateway.cancel().is_cancelled());
     }
 
     fn read_first_gateway() -> (tempfile::TempDir, Gateway, Arc<AtomicUsize>) {
@@ -2451,6 +2990,8 @@ mod tests {
                 name: method.to_owned(),
                 args: Vec::new(),
                 kwargs: Map::new(),
+                timeout: None,
+                key: None,
             },
         ))
     }
@@ -2518,6 +3059,22 @@ mod tests {
         assert!(call_fake(&gateway, FAKE_READ_FIRST_METHOD).is_err());
     }
 
+    /// A resume restores only the reads its run had: a call its run read the reference of runs at
+    /// once, and a call of any other still meets the gate.
+    #[test_case(FAKE_READ_FIRST_METHOD, true ; "a_call_the_run_had_read")]
+    #[test_case(FAKE_METHOD, false ; "a_call_it_had_not")]
+    fn a_resume_restores_only_the_reads_its_run_had(read: &str, ran: bool) {
+        let (_dir, gateway, runs) = read_first_gateway();
+
+        gateway.resuming(vec![format!("{FAKE_MODULE}.{read}")]);
+
+        let code = call_fake(&gateway, FAKE_READ_FIRST_METHOD)
+            .err()
+            .and_then(|error| error.code);
+        assert_eq!(code, (!ran).then_some(ErrorCode::ReadFirst));
+        assert_eq!(runs.load(Ordering::SeqCst), usize::from(ran));
+    }
+
     const HISTORY_READ: &str = "history.read";
     const READ_CONTEXT: &str = "Reads from \"Release notes\" in the history of /work/other";
 
@@ -2554,7 +3111,11 @@ mod tests {
     const DELETE: &str = "delete";
 
     /// Stands in for the Workcell tool `host.environment()` runs.
-    struct FakeEnvironment;
+    #[derive(Default)]
+    struct FakeEnvironment {
+        /// Whether it answers only once its context is cancelled.
+        awaits_cancel: bool,
+    }
 
     impl Tool for FakeEnvironment {
         fn name(&self) -> &str {
@@ -2570,19 +3131,26 @@ mod tests {
         }
 
         fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            Ok(Box::new(FakeEnvironmentCall))
+            Ok(Box::new(FakeEnvironmentCall {
+                awaits_cancel: self.awaits_cancel,
+            }))
         }
     }
 
-    struct FakeEnvironmentCall;
+    struct FakeEnvironmentCall {
+        awaits_cancel: bool,
+    }
 
     impl ToolInvocation for FakeEnvironmentCall {
         fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(HOSTED_HEADER.to_owned()))
         }
 
-        fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
-            Box::pin(async {
+        fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
+            Box::pin(async move {
+                if self.awaits_cancel {
+                    ctx.cancel.cancelled().await;
+                }
                 ToolExecResult::from(Ok(ToolOutput::Environment {
                     headline: HOSTED_HEADLINE.to_owned(),
                     summary: String::new(),
@@ -2594,18 +3162,19 @@ mod tests {
     }
 
     fn hosted_ctx(mode: &AgentMode, effect: ToolEffect) -> ToolContext {
-        hosted_ctx_with(mode, effect, None)
+        hosted_ctx_with(mode, effect, None, FakeEnvironment::default())
     }
 
     fn hosted_ctx_with(
         mode: &AgentMode,
         effect: ToolEffect,
         events: Option<&EventSender>,
+        tool: FakeEnvironment,
     ) -> ToolContext {
         let registry = Arc::new(ToolRegistry::new());
         registry
             .register_audited(
-                Arc::new(FakeEnvironment),
+                Arc::new(tool),
                 ToolSource::Native {
                     owner: HOSTED_OWNER.into(),
                     contract: HOSTED_TOOL.into(),
@@ -2620,15 +3189,46 @@ mod tests {
     }
 
     fn call_environment(ctx: &ToolContext) -> (ScriptReply, Vec<CodeCall>) {
+        call_environment_within(ctx, None)
+    }
+
+    fn call_environment_within(
+        ctx: &ToolContext,
+        timeout: Option<Duration>,
+    ) -> (ScriptReply, Vec<CodeCall>) {
         let gateway = Gateway::new(ctx.clone(), vec![Arc::new(ToolModule::host(ctx))]);
         let call = ScriptCall {
             namespace: Some(HOST_MODULE.to_owned()),
             name: ENVIRONMENT_METHOD.to_owned(),
             args: Vec::new(),
             kwargs: Map::new(),
+            timeout,
+            key: None,
         };
         let reply = smol::block_on(invoke(&gateway, call));
         (reply, gateway.finish())
+    }
+
+    /// A hosted tool past its `withTimeout()` rejects as timed out, and its row keeps the card the
+    /// tool started.
+    #[test]
+    fn a_hosted_call_past_its_timeout_keeps_its_card() {
+        let tool = FakeEnvironment {
+            awaits_cancel: true,
+        };
+        let ctx = hosted_ctx_with(&AgentMode::Build, ToolEffect::ReadOnly, None, tool);
+        let (reply, calls) = call_environment_within(&ctx, Some(CALL_TIMEOUT));
+        let error = reply.unwrap_err();
+        let [row] = calls.as_slice() else {
+            panic!("{calls:?}");
+        };
+        assert_eq!(error.code, Some(ErrorCode::Timeout));
+        assert_eq!(row.failure, Some(ToolFailure::Timeout));
+        assert_eq!(row.error.as_deref(), Some(error.message.as_str()));
+        assert_eq!(
+            row.hosted.as_ref().map(|card| card.tool.as_str()),
+            Some(HOSTED_TOOL)
+        );
     }
 
     /// A module call runs its tool through dispatch: the snippet reads the card's fields, and
@@ -2773,6 +3373,8 @@ mod tests {
                         name: "arm".into(),
                         args: vec![json!(AUTOMATION_NAME)],
                         kwargs: Map::new(),
+                        timeout: None,
+                        key: None,
                     },
                 )
                 .await
@@ -2879,6 +3481,7 @@ mod tests {
             &AgentMode::Build,
             ToolEffect::ReadOnly,
             Some(&EventSender::new(tx, 0)),
+            FakeEnvironment::default(),
         );
         call_environment(&ctx).0.expect("the tool answers");
         let running: Vec<CodeCall> = events
@@ -3004,6 +3607,8 @@ mod tests {
                     name: method.to_owned(),
                     args: argument.into_iter().map(Value::from).collect(),
                     kwargs: Map::new(),
+                    timeout: None,
+                    key: None,
                 },
             )
             .await;
@@ -3049,5 +3654,28 @@ mod tests {
             .iter()
             .any(|module| module.doc().namespace == caudra_pstack::NAME);
         assert_eq!(reached, pstack);
+    }
+
+    /// A timed call that answers in time leaves its token live for whatever it handed it to, and
+    /// only one past its limit cancels it.
+    #[test_case(true ; "answered_in_time")]
+    #[test_case(false ; "past_its_limit")]
+    fn a_timed_call_cancels_its_token_only_past_its_limit(answers: bool) {
+        let (trigger, token) = CancelToken::new();
+        let timeout = CallTimeout {
+            after: CALL_TIMEOUT,
+            trigger,
+        };
+        let stopping = token.clone();
+        let work = async move {
+            if !answers {
+                stopping.cancelled().await;
+            }
+        };
+        let answered = smol::block_on(within(Some(timeout), future::ready(()), work));
+        assert_eq!(
+            (answered.is_ok(), token.is_cancelled()),
+            (answers, !answers)
+        );
     }
 }

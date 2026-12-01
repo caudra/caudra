@@ -3,6 +3,7 @@ import { InfoIcon } from "lucide-react"
 
 import { CHANGES_FEATURE } from "@/acp/changes"
 import { useNear } from "#web/chat/near"
+import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { ABOUT_CHANGES, changedFilesLabel, changeTotals, unreportedEditsExplanation } from "#web/changes/tree"
 import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popover"
 import { sessionFeatures, useApp } from "@/store"
@@ -27,8 +28,8 @@ export function TurnChanges({ sessionId, messageId }: { sessionId: string; messa
   const { additions, deletions } = changeTotals(turn.files)
   const count = turn.files.length + turn.omittedFiles
   return (
-    <div ref={sentinel} className="turn-changes" data-testid="turn-changes">
-      <div className="flex items-center">
+    <div ref={sentinel} className={`turn-changes ${STICKY_SCOPE}`} data-testid="turn-changes">
+      <div ref={measureHeader} className={`flex items-center ${STICKY_HEADER}`}>
         <button
           type="button"
           className="-mx-1 flex min-h-6 items-center gap-2 rounded-md px-1 hover:bg-accent hover:text-accent-foreground pointer-coarse:min-h-11"

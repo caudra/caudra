@@ -4,10 +4,10 @@ import type { AppState } from "@/store"
 
 export const AMBIGUOUS_INSTANCE = "More than one instance admits this request. Select an instance"
 export const NO_INSTANCE = "No linked instance admits this request"
-export const NEW_SESSIONS_OFF = "this machine lets a hub reach only the sessions it already runs, since [link] allow_new_sessions is off"
+export const NEW_SESSIONS_OFF = "this machine lets a hub reach only the sessions it already runs, since its link limits turn new sessions off"
 export const SESSION_NOT_SERVED = "session is not served by this process"
 export const OUTSIDE_ROOTS = "is outside the directories this machine lets a hub reach"
-export const OUTSIDE_START_ROOTS = "is outside every directory [link] roots lets a hub start sessions in"
+export const OUTSIDE_START_ROOTS = "is outside every root its link limits let a hub start sessions in"
 const PROCESS_LABELS = { tui: "TUI", headless: "Headless node", server: "Server" }
 
 export interface InstanceTarget {
@@ -76,7 +76,7 @@ function refusal({ policy, process_kind }: NodeInstance, request: InstanceReques
   if (request.savedSession && process_kind === "tui") return SESSION_NOT_SERVED
   if (policy.paused) return "Remote control is paused"
   if (request.service !== undefined && !policy.services.includes(request.service)) {
-    return `This machine does not serve it to hubs: [link] services leaves out ${request.service}`
+    return `This machine does not serve it to hubs: its link limits leave out ${request.service}`
   }
   const cwd = request.cwd
   if (request.newSession) {

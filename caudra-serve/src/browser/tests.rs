@@ -194,7 +194,7 @@ impl Fixture {
         Self::starting(limits, false, browsers)
     }
 
-    /// No browser, on a hub held to [link] roots that hold only the project.
+    /// No browser, on a hub held to link limit roots that hold only the project.
     fn rooted() -> Self {
         Self::starting(SERVE_LIMITS, true, |state, cache| {
             Browsers::new(state).configured(

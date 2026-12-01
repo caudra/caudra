@@ -1,18 +1,25 @@
+use std::convert::Infallible;
 use std::fs;
+use std::future::ready;
 use std::io::{Cursor, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+use std::sync::mpsc;
 
+use axum::body::Bytes;
 use caudra_agent::code::sheet::book::{Book, CellInput};
 use caudra_agent::code::sheet::engine::testing::{
     PAST_THE_VIEWER, holding, past_the_viewer, summed_in_groups,
 };
 use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
-use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, SheetError};
-use http::header::CACHE_CONTROL;
+use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, MAX_FILE_BYTES, SheetError, within_bound};
+use futures_util::{StreamExt, stream};
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH};
 use http::{Method, StatusCode};
+use reqwest::Body;
 use serde_json::{Value, json};
 use test_case::test_case;
+use tokio::time::timeout;
 use url::form_urlencoded;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -21,10 +28,12 @@ use super::super::BODY_LIMIT;
 use super::super::files::{STALE, hash};
 use super::{DOWNLOAD_TICKET, FILE, Fixture, ticket_url};
 use crate::routes::NO_STORE;
-use crate::test_server::Reply;
+use crate::test_server::{RawReply, Reply, self_path};
+use crate::workbench::SHEET_CONVERT_PATH;
 use crate::workbench::sheets::{
-    LOSSY, SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_READ_ONLY_HEADER,
-    SHEET_SAVE_REFUSED_HEADER, TAKEN,
+    BODY_TOO_SLOW, CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, LOSSY, MAX_CONVERSIONS,
+    SHEET_DROPPED_HEADER, SHEET_HASH_HEADER, SHEET_NUMBERS_HEADER, SHEET_READ_ONLY_HEADER,
+    SHEET_SAVE_REFUSED_HEADER, TAKEN, WORKBOOK_FAILED, blocking_with, refusal,
 };
 
 const BOOK: &str = "budget.xlsx";
@@ -46,6 +55,9 @@ const STALE_HASH: &str = "stale";
 const TICKET_FIELD: &str = "&ticket=";
 const CHART_PART: &str = "xl/charts/chart1.xml";
 const CHARTS: &str = "charts";
+const NUMBERS_QUERY: &str = "?numbers=true";
+/// A cell's sheet, row and column as 32-bit integers, then its number's 64 bits.
+const NUMBER_RECORD_BYTES: usize = 20;
 const CELLS: [(i32, i32, &str); 4] = [
     (1, 1, "Item"),
     (1, 2, "Cost"),
@@ -533,4 +545,213 @@ fn a_save_without_access_to_change_the_worktree_is_refused(
     assert_eq!(reply.status, status, "{}", reply.body);
     assert_eq!(fs::read(fixture.root.path().join(BOOK)).unwrap(), xlsx);
     assert!(!fixture.root.path().join(COPY_BOOK).exists());
+}
+
+fn convert(fixture: &Fixture, body: Vec<u8>, signed_in: bool) -> RawReply {
+    convert_at(fixture, &self_path(SHEET_CONVERT_PATH), body, signed_in)
+}
+
+fn convert_at(fixture: &Fixture, path: &str, body: Vec<u8>, signed_in: bool) -> RawReply {
+    fixture.server.send_raw(
+        Some(fixture.server.origin()),
+        Method::POST,
+        path,
+        |request| {
+            let request = request.body(body);
+            match signed_in {
+                true => request.bearer_auth(&fixture.token),
+                false => request,
+            }
+        },
+    )
+}
+
+/// A viewer's own `.xlsx` bytes, such as a side of a diff, reach the engine as a worktree's
+/// workbook does.
+#[test]
+fn workbook_bytes_convert_without_a_file() {
+    let fixture = Fixture::new();
+    let xlsx = workbook();
+
+    let reply = convert(&fixture, xlsx.clone(), true);
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers[SHEET_HASH_HEADER], hash(&xlsx).as_str());
+    assert_eq!(reply.headers[SHEET_READ_ONLY_HEADER], "");
+    assert_eq!(reply.headers[CACHE_CONTROL], NO_STORE);
+    assert_eq!(reply.headers[SHEET_NUMBERS_HEADER], "0");
+    let book = Book::from_bytes(&reply.body).unwrap();
+    assert_eq!(book.shown(0, 3, 2), "2400");
+}
+
+/// A diff asks for every bit of each number, which follows the encoding in the body.
+#[test]
+fn a_conversion_that_asks_follows_the_encoding_with_every_bit_of_each_number() {
+    let fixture = Fixture::new();
+    let path = format!("{}{NUMBERS_QUERY}", self_path(SHEET_CONVERT_PATH));
+
+    let reply = convert_at(&fixture, &path, holding("=0.1+0.2"), true);
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.headers[SHEET_NUMBERS_HEADER], "1");
+    let (encoded, numbers) = reply.body.split_at(reply.body.len() - NUMBER_RECORD_BYTES);
+    assert_eq!(Book::from_bytes(encoded).unwrap().shown(0, 1, 1), "0.3");
+    let expected: Vec<u8> = [
+        0_u32.to_le_bytes(),
+        1_i32.to_le_bytes(),
+        1_i32.to_le_bytes(),
+    ]
+    .concat()
+    .into_iter()
+    .chain((0.1_f64 + 0.2).to_le_bytes())
+    .collect();
+    assert_eq!(numbers, expected);
+}
+
+/// Formulas past what the viewer's engine takes come back as a read-only copy that names them,
+/// as a worktree's workbook does.
+#[test]
+fn workbook_bytes_past_the_viewers_engine_convert_read_only() {
+    let fixture = Fixture::new();
+
+    let reply = convert(&fixture, past_the_viewer(), true);
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let notice: String = form_urlencoded::parse(reply.headers[SHEET_READ_ONLY_HEADER].as_bytes())
+        .map(|(text, _)| text.into_owned())
+        .collect();
+    assert!(notice.contains(PAST_THE_VIEWER), "{notice}");
+}
+
+#[test_case(b"not a workbook".to_vec(), StatusCode::UNPROCESSABLE_ENTITY ; "bytes_that_are_no_workbook")]
+#[test_case(too_deep().save().unwrap(), StatusCode::PAYLOAD_TOO_LARGE ; "formulas_past_the_limits")]
+fn workbook_bytes_the_engine_cannot_load_are_refused(body: Vec<u8>, status: StatusCode) {
+    let fixture = Fixture::new();
+    let reply = convert(&fixture, body, true);
+    assert_eq!(
+        reply.status,
+        status,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+}
+
+const ENGINE_INTERNALS: &str = "child exited with signal 9 in /tmp/caudra-engine-7";
+
+#[test]
+fn an_engine_that_failed_answers_without_its_internals() {
+    let (status, message) = refusal(&SheetError::EngineFailed(ENGINE_INTERNALS.into()));
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(message, WORKBOOK_FAILED);
+}
+
+#[test]
+fn a_workbook_past_a_bound_answers_why() {
+    let error = within_bound(MAX_FILE_BYTES + 1).unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        (StatusCode::PAYLOAD_TOO_LARGE, error.to_string())
+    );
+}
+
+/// Sends `sent` and then waits forever, declaring `declared` as the body's length, so only a reply
+/// that reads no further comes back.
+fn convert_unfinished(fixture: &Fixture, sent: Vec<u8>, declared: Option<u64>) -> RawReply {
+    let endless =
+        stream::once(ready(Ok::<_, Infallible>(Bytes::from(sent)))).chain(stream::pending());
+    fixture.server.send_raw(
+        Some(fixture.server.origin()),
+        Method::POST,
+        &self_path(SHEET_CONVERT_PATH),
+        |request| {
+            let request = request
+                .bearer_auth(&fixture.token)
+                .timeout(CONVERSION_WAIT * 4)
+                .body(Body::wrap_stream(endless));
+            match declared {
+                Some(size) => request.header(CONTENT_LENGTH, size),
+                None => request,
+            }
+        },
+    )
+}
+
+fn convert_unread(fixture: &Fixture, declared: u64) -> RawReply {
+    convert_unfinished(fixture, b"PK".to_vec(), Some(declared))
+}
+
+#[test]
+fn bytes_declared_past_the_workbook_bound_are_refused_unread() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        convert_unread(&fixture, MAX_FILE_BYTES + 1).status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[test]
+fn undeclared_bytes_past_the_workbook_bound_are_refused_once_read_that_far() {
+    let fixture = Fixture::new();
+    let past = vec![0; MAX_FILE_BYTES as usize + 1];
+    assert_eq!(
+        convert_unfinished(&fixture, past, None).status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[test]
+fn bytes_past_the_conversions_at_once_wait_unread_and_are_refused() {
+    let fixture = Fixture::new();
+    let _held = fixture
+        .server
+        .block_on(CONVERSIONS.acquire_many(MAX_CONVERSIONS as u32))
+        .unwrap();
+
+    let reply = convert_unread(&fixture, MAX_FILE_BYTES);
+
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["error"], CONVERSIONS_BUSY);
+}
+
+#[test]
+fn an_admitted_body_that_stops_arriving_is_refused_and_frees_its_slot() {
+    let fixture = Fixture::new();
+
+    let reply = convert_unread(&fixture, MAX_FILE_BYTES);
+
+    assert_eq!(reply.status, StatusCode::REQUEST_TIMEOUT);
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["error"], BODY_TOO_SLOW);
+    assert_eq!(CONVERSIONS.available_permits(), MAX_CONVERSIONS);
+}
+
+#[test]
+fn a_conversion_keeps_its_slot_until_the_engine_is_done_with_the_body() {
+    let fixture = Fixture::new();
+    let (finish, finished) = mpsc::channel::<()>();
+    fixture.server.block_on(async {
+        let permit = CONVERSIONS.acquire().await.unwrap();
+        drop(blocking_with(permit, move || finished.recv()));
+    });
+
+    assert_eq!(CONVERSIONS.available_permits(), MAX_CONVERSIONS - 1);
+    finish.send(()).unwrap();
+    let freed = fixture.server.block_on(async {
+        timeout(
+            CONVERSION_WAIT,
+            CONVERSIONS.acquire_many(MAX_CONVERSIONS as u32),
+        )
+        .await
+    });
+    assert!(freed.is_ok_and(|permits| permits.is_ok()));
+}
+
+#[test]
+fn workbook_bytes_convert_only_for_a_signed_in_page() {
+    let fixture = Fixture::new();
+    assert_eq!(
+        convert(&fixture, workbook(), false).status,
+        StatusCode::UNAUTHORIZED
+    );
 }

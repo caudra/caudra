@@ -100,7 +100,7 @@ const codeOutput = z.strictObject({
   outcome: z.discriminatedUnion("status", [
     z.strictObject({ status: z.literal("running") }), z.strictObject({ status: z.literal("completed") }),
     z.strictObject({ status: z.literal("cancelled") }),
-    z.strictObject({ status: z.literal("raised"), kind: z.string(), message: z.string() }),
+    z.strictObject({ status: z.literal("raised"), kind: z.string(), message: z.string(), code: z.string().optional(), suggestions: z.array(z.string()).optional() }),
     z.strictObject({ status: z.literal("rejected"), message: z.string() }),
     z.strictObject({ status: z.literal("limited"), message: z.string() }),
     z.strictObject({ status: z.literal("unavailable"), message: z.string() }),
@@ -108,6 +108,11 @@ const codeOutput = z.strictObject({
   ]),
   state_note: z.string().optional(), printed_repeats: z.array(count).optional(), result_repeats: count.optional(),
   duration_ms: count.optional(),
+  unobserved: z.strictObject({
+    rejections: z.array(z.strictObject({ name: z.string(), message: z.string(), code: z.string().optional() })).optional(),
+    more: count.optional(),
+  }).optional(),
+  printed_truncated: z.boolean().optional(),
 })
 export const taskCardSchema = z.strictObject({
   kind: z.string(), owner: json, shell: json.optional(), task_id: z.string(), invocation_id: z.string(),
