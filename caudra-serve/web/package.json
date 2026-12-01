@@ -102,6 +102,7 @@
     "vite": "^8.3.5"
   },
   "patchedDependencies": {
-    "@excalidraw/excalidraw@0.18.0-dabd83c": "patches/@excalidraw%2Fexcalidraw@0.18.0-dabd83c.patch"
+    "@excalidraw/excalidraw@0.18.0-dabd83c": "patches/@excalidraw%2Fexcalidraw@0.18.0-dabd83c.patch",
+    "@legendapp/list@3.7.1": "patches/@legendapp%2Flist@3.7.1.patch"
   }
 }

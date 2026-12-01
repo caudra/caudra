@@ -10,7 +10,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 /// Every file and directory under `web` that a built web UI's contents depend on.
-pub const FRONTEND_INPUTS: [&str; 12] = [
+pub const FRONTEND_INPUTS: [&str; 13] = [
     "src",
     "client",
     "public",
@@ -21,6 +21,7 @@ pub const FRONTEND_INPUTS: [&str; 12] = [
     "bunfig.toml",
     "patches",
     "vite.config.ts",
+    "scripts",
     "tsconfig.json",
     "components.json",
 ];
@@ -75,11 +76,12 @@ fn collect(web: &Path, relative: &str, files: &mut Vec<String>) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
 
     /// `scripts/test-web-ui-stamp.py` pins the same digest for the same tree.
-    const FIXTURE_DIGEST: &str = "42988476a9f285c1d9bb50d289c500b69dfd1ab7d878a403cbdfb41e3d18bda4";
+    const FIXTURE_DIGEST: &str = "756d3de65f80b20308f7bd21f474d282e200147b3d2cdb5e2d5713389a7e7212";
     const FIXTURE_SOURCES: &str = "src";
     const FIXTURE_VERSION: &str = "0.0.0-fixture";
     const NEXT_VERSION: &str = "0.0.1-fixture";
@@ -107,16 +109,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn any_source_change_changes_the_digest() {
+    #[test_case("src/chat/view.tsx" ; "a_source")]
+    #[test_case("scripts" ; "a_build_script_vite_config_imports")]
+    fn a_change_changes_the_digest(changed: &str) {
         let web = fixture();
         let before = sources_digest(web.path(), FIXTURE_VERSION).unwrap();
 
-        fs::write(
-            web.path().join(FIXTURE_SOURCES).join("chat/view.tsx"),
-            "changed\n",
-        )
-        .unwrap();
+        fs::write(web.path().join(changed), "changed\n").unwrap();
 
         assert_ne!(sources_digest(web.path(), FIXTURE_VERSION).unwrap(), before);
     }

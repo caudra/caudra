@@ -1,0 +1,5 @@
+export const TURN_ON = "Turn on browser notifications"
+export const TURN_OFF = "Turn off browser notifications"
+export const NOTIFICATIONS_ON = "This browser shows the server's alerts."
+export const NOTIFICATIONS_OFF = "This browser shows no alerts."
+export const NOTIFICATIONS_BLOCKED = "Notifications blocked in browser settings"

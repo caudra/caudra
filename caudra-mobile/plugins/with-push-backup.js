@@ -10,6 +10,7 @@ const EXCLUSIONS = [
   ["sharedpref", "unifiedpush.connector.xml"],
   ["sharedpref", "ai.caudra.push.xml"],
   ["sharedpref", "ai.caudra.push.answers.v1.xml"],
+  ["sharedpref", "ai.caudra.push.alerts.xml"],
   ["database", "unifiedpush-connector"],
   ["database", "unifiedpush-connector-journal"],
   ["file", "servers/"],

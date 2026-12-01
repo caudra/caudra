@@ -37,6 +37,7 @@ impl PushConfig {
         env: None,
         choices: &[],
         description: "Lets the server push to endpoints on LAN and tailnet addresses, such as a self-hosted ntfy. Loopback and link-local addresses stay refused",
+        ..ConfigField::GLOBAL
     }];
 
     pub(crate) fn from_file(file: PushFileConfig) -> Self {

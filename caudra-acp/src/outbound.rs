@@ -42,10 +42,11 @@ pub(crate) use self::live_child::LIVE_CHILD_BYTES;
 use self::live_child::{LiveChildren, LiveFrame, Superseded, known_call};
 pub(crate) use self::queue::{Frame, Frames, Written};
 use self::queue::{Pushed, Queue, Reserved, Shaped, ShapedReplay};
-use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
+use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer, Tail};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::child_work::{ChildView, project, projected_id};
 use crate::claims::SESSION_CLOSED_METHOD;
+use crate::editors::EDITOR_SAVE;
 use crate::errors::{OBSERVING, OBSERVING_KIND, not_served, replay_changed, still_replaying};
 use crate::locked;
 use crate::structured::{self, Legacy, OutputCache, OutputRequest};
@@ -200,6 +201,9 @@ pub(crate) struct AskCaps {
     /// Whether the connection keeps task guidance queues, and so is told how they change and
     /// counts present to the sessions it attaches to.
     pub(crate) task_queue: bool,
+    /// Whether the connection shows files in editors, and so is asked to save them before an
+    /// agent call works on one.
+    pub(crate) editor_saves: bool,
 }
 
 impl AskCaps {
@@ -445,6 +449,7 @@ struct ReplayLine {
     line: Line,
     retained: Retained,
     subagent: Option<String>,
+    superseded: Option<Superseded>,
 }
 
 #[derive(Default)]
@@ -456,19 +461,46 @@ struct DuringReplay {
 }
 
 impl DuringReplay {
-    fn keep(&mut self, line: &Line, retained: Retained, subagent: Option<&str>) -> bool {
-        if self.overflowed || self.bytes.saturating_add(line.len()) > RUN_BUFFER_BYTES {
+    /// Holds `line` until the replay is read, in place of the line held of
+    /// the same subagent that `about` names as superseded.
+    fn keep(&mut self, line: &Line, retained: Retained, about: &RunLine<'_>) -> bool {
+        let earlier = about.superseded.as_ref().and_then(|superseded| {
+            self.lines.iter().rposition(|held| {
+                held.subagent.as_deref() == about.subagent
+                    && held
+                        .superseded
+                        .as_ref()
+                        .is_some_and(|earlier| superseded.replaces(earlier))
+            })
+        });
+        let freed = earlier.map_or(0, |at| self.lines[at].line.len());
+        let bytes = (self.bytes - freed).saturating_add(line.len());
+        if self.overflowed || bytes > RUN_BUFFER_BYTES {
             self.overflowed = true;
             return false;
         }
-        self.bytes += line.len();
-        self.lines.push(ReplayLine {
+        self.bytes = bytes;
+        let held = ReplayLine {
             line: Arc::clone(line),
             retained,
-            subagent: subagent.map(str::to_owned),
-        });
+            subagent: about.subagent.map(str::to_owned),
+            superseded: about.superseded.clone(),
+        };
+        match earlier {
+            Some(at) => self.lines[at] = held,
+            None => self.lines.push(held),
+        }
         true
     }
+}
+
+/// What a line of a session run is about: the subagent it shows, the
+/// commission it is tagged with, and the line of the run it replaces.
+#[derive(Default)]
+struct RunLine<'a> {
+    subagent: Option<&'a str>,
+    tag: Option<&'a str>,
+    superseded: Option<Superseded>,
 }
 
 impl Member {
@@ -988,15 +1020,14 @@ impl Audience {
         &mut self,
         line: &Line,
         retained: Retained,
-        subagent: Option<&str>,
-        tag: Option<&str>,
+        about: &RunLine<'_>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) -> Vec<ConnectionId> {
         if self.closed {
             return Vec::new();
         }
         let wanted =
-            |id, member: &Member| member.sees(tag) && wanted(id, member) && !member.boundary;
+            |id, member: &Member| member.sees(about.tag) && wanted(id, member) && !member.boundary;
         let shaped = Shaped::live(
             line,
             self.members
@@ -1011,7 +1042,7 @@ impl Audience {
                     return None;
                 }
                 let delivered = match member.during_replay.as_mut() {
-                    Some(held) => held.keep(line, retained, subagent),
+                    Some(held) => held.keep(line, retained, about),
                     None => member.queue.push(&shaped, false) != Pushed::Undeliverable,
                 };
                 (!delivered).then_some(id)
@@ -1027,15 +1058,20 @@ impl Audience {
         lines: &ChildLines,
         retained: Retained,
         subagent: &str,
+        superseded: Option<Superseded>,
         wanted: impl Fn(&Member) -> bool,
     ) -> Vec<(ConnectionId, ChildView)> {
+        let about = RunLine {
+            subagent: Some(subagent),
+            tag: None,
+            superseded,
+        };
         let mut unshown = Vec::new();
         for view in ChildView::ALL {
             if let Some(line) = lines.of(view) {
-                let missed =
-                    self.deliver_transcript(line, retained, Some(subagent), None, |_, member| {
-                        member.child_view == view && wanted(member)
-                    });
+                let missed = self.deliver_transcript(line, retained, &about, |_, member| {
+                    member.child_view == view && wanted(member)
+                });
                 unshown.extend(missed.into_iter().map(|id| (id, view)));
             }
         }
@@ -1065,13 +1101,44 @@ impl Audience {
     /// Keeps `line` of `run` for connections that attach before storage
     /// holds the run. A new run means the answers of earlier runs' questions
     /// are no longer told apart from strays.
-    fn keep(&mut self, run: u64, line: &Line) {
+    fn keep(&mut self, run: u64, line: &Line, superseded: Option<Superseded>) {
         if self.run < Some(run) {
             self.run = Some(run);
             self.asks.retain(|_, ask| matches!(ask, Ask::Open { .. }));
         }
         if let Some(buffer) = self.buffer.as_mut() {
-            buffer.keep(run, line);
+            buffer.keep(run, line, superseded);
+        }
+    }
+
+    /// Sends `tail` to every connection that missed its run, observes its
+    /// commission and, for a subagent's, reads child sessions and knows the
+    /// subagent, and keeps it for those that join, in place of the shell's
+    /// earlier one. A connection reading a replay is sent it only where the
+    /// replay does not end with it, and holds only the shell's latest.
+    fn tell_tail(&mut self, tail: Tail, superseded: Option<Superseded>) {
+        let kept = self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.keeps_tail_of(tail.run));
+        let about = RunLine {
+            subagent: tail.subagent.as_deref(),
+            tag: tail.tag.as_deref(),
+            superseded,
+        };
+        self.deliver_transcript(
+            &tail.line,
+            Retained::replayed_if(kept),
+            &about,
+            |_, member| {
+                tail.run.is_none_or(|run| member.missed(run))
+                    && tail.subagent.as_deref().is_none_or(|subagent| {
+                        member.child_view == ChildView::Sessions && member.knows(subagent)
+                    })
+            },
+        );
+        if kept && let Some(buffer) = self.buffer.as_mut() {
+            buffer.keep_tail(tail);
         }
     }
 }
@@ -1294,6 +1361,7 @@ impl Outbound {
             questions_as_permission: true,
             plan_choice: false,
             task_queue: false,
+            editor_saves: true,
         });
         (outbound, frames.queue)
     }
@@ -1526,6 +1594,9 @@ impl Outbound {
     /// newer one running.
     pub(crate) fn runs_ended_before(&self, next: u64) {
         let mut audience = locked(&self.0);
+        if let Some(buffer) = audience.buffer.as_mut() {
+            buffer.runs_ended_before(next);
+        }
         if audience.running.take_if(|run| *run < next).is_some() {
             audience.tell_activity();
         }
@@ -1795,15 +1866,11 @@ impl Outbound {
         let stored = replay_lines(sid, updates);
         let scope = observer.as_ref().and_then(Observer::commission);
         let missed = |view| {
-            let mut kept = audience
+            audience
                 .buffer
                 .as_ref()
-                .map(|buffer| buffer.missed(loaded_through, view))
-                .unwrap_or_default();
-            if let Some(commission) = scope {
-                kept.retain(|line| line_commission(line).as_deref() == Some(commission));
-            }
-            kept
+                .map(|buffer| buffer.missed(loaded_through, view, scope))
+                .unwrap_or_default()
         };
         let kept: Vec<(ChildView, Vec<Line>)> = ChildView::ALL
             .into_iter()
@@ -2054,12 +2121,18 @@ impl Outbound {
         subagent: Option<&str>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) {
+        let superseded = Superseded::content(&update);
         let commission = locked(&self.0).commission.clone();
         if let Some(commission) = &commission {
             structured::extend(&mut update, json!({ META_COMMISSION: commission }));
         }
         if let Some(line) = frame(session_notification(sid, update, meta)) {
-            self.send_line_of_run(sid, run, &line, subagent, commission.as_deref(), wanted);
+            let about = RunLine {
+                subagent,
+                tag: commission.as_deref(),
+                superseded,
+            };
+            self.send_line_of_run(sid, run, &line, about, wanted);
         }
     }
 
@@ -2073,7 +2146,7 @@ impl Outbound {
             params: Some(params),
         };
         if let Some(line) = frame(notice) {
-            self.send_line_of_run(sid, Some(run), &line, None, None, |_, member| {
+            self.send_line_of_run(sid, Some(run), &line, RunLine::default(), |_, member| {
                 member.missed(run)
             });
         }
@@ -2084,17 +2157,69 @@ impl Outbound {
         sid: &SessionId,
         run: Option<u64>,
         line: &Line,
-        subagent: Option<&str>,
-        tag: Option<&str>,
+        about: RunLine<'_>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) {
         let mut audience = locked(&self.0);
         if let Some(run) = run {
-            audience.keep(run, line);
+            audience.keep(run, line, about.superseded.clone());
         }
         let retained = Retained::replayed_if(run.is_some() && audience.buffer.is_some());
-        let unshown = audience.deliver_transcript(line, retained, subagent, tag, wanted);
+        let unshown = audience.deliver_transcript(line, retained, &about, wanted);
         audience.tell_unshown(sid, &unshown);
+    }
+
+    /// Sends the `_caudra/event` notice `params`, the `shellOutput` of the
+    /// call `call` running in session run `run`, as [`Self::run_notice`]
+    /// sends that run's output, tagged with the commission the session works
+    /// on. Only the call's latest is kept for those that attach, until it is
+    /// done or its run ended.
+    pub(crate) fn call_tail(&self, call: &str, run: u64, params: Value) {
+        self.tell_tail(call, Some(run), None, params);
+    }
+
+    /// Sends the `_caudra/event` notice `params`, the `taskOutput` of the
+    /// background shell run `invocation`, of no session run, to every
+    /// connection, or to those reading child sessions that know `subagent`
+    /// where its shell is the subagent's. Only the shell's latest is kept for
+    /// those that attach, while it runs.
+    pub(crate) fn task_tail(&self, invocation: &str, subagent: Option<&str>, params: Value) {
+        self.tell_tail(invocation, None, subagent, params);
+    }
+
+    fn tell_tail(&self, key: &str, run: Option<u64>, subagent: Option<&str>, params: Value) {
+        let superseded = Superseded::of(&params);
+        let Some(line) = frame(Notification {
+            method: Arc::from(structured::EVENT_METHOD),
+            params: Some(params),
+        }) else {
+            return;
+        };
+        let mut audience = locked(&self.0);
+        let tail = Tail {
+            key: key.to_owned(),
+            run,
+            subagent: subagent.map(str::to_owned),
+            tag: run.and_then(|_| audience.commission.clone()),
+            line,
+        };
+        audience.tell_tail(tail, superseded);
+    }
+
+    /// The call `call` is done: those that attach are no longer sent what it
+    /// or a call nested in it printed last.
+    pub(crate) fn shell_done(&self, call: &str) {
+        if let Some(buffer) = locked(&self.0).buffer.as_mut() {
+            buffer.call_done(call);
+        }
+    }
+
+    /// Keeps the background shells' latest output only of the invocations
+    /// `running` names.
+    pub(crate) fn task_outputs_running(&self, running: impl Fn(&str) -> bool) {
+        if let Some(buffer) = locked(&self.0).buffer.as_mut() {
+            buffer.keep_task_tails(running);
+        }
     }
 
     /// Withdraws a request the client was asked, which it may still be showing.
@@ -2369,7 +2494,7 @@ impl Outbound {
         let mut audience = locked(&self.0);
         let announced = matches!(frame, ChildFrame::Announced);
         let retained = Retained::replayed_if(audience.buffer.is_some());
-        audience.deliver_child(lines, retained, subagent, |member| {
+        audience.deliver_child(lines, retained, subagent, None, |member| {
             announced || member.knows(subagent)
         });
         if !matches!(frame, ChildFrame::Progressed) {
@@ -2425,9 +2550,21 @@ impl Outbound {
             let [sessions, standard, projects] = ChildView::ALL.map(|view| audience.reads(view));
             (sessions, standard, projects, audience.keeps_live(subagent))
         };
+        let plain = plain_only(&update);
+        let everywhere = structured::for_every_client(&update);
+        let standard_line = OnceCell::new();
+        let standard_child = || match &everywhere {
+            Some(shown) => standard_line
+                .get_or_init(|| frame(session_notification(sid, shown.clone(), None)))
+                .clone(),
+            None => child(),
+        };
         let (sessions, standard, projects, keeps) = reads(&locked(&self.0));
-        if sessions || standard || keeps {
+        if sessions || keeps {
             child();
+        }
+        if standard {
+            standard_child();
         }
         if projects {
             projected();
@@ -2436,24 +2573,28 @@ impl Outbound {
         let (sessions, standard, projects, keeps) = reads(&audience);
         let lines = ChildLines {
             sessions: sessions.then(child).flatten(),
-            standard: standard.then(child).flatten(),
+            standard: standard.then(standard_child).flatten(),
             projected: projects.then(projected).flatten(),
         };
         let started = match &update {
             SessionUpdate::ToolCall(call) => Some(call.tool_call_id.to_string()),
             _ => None,
         };
-        let shown_start = started.as_deref().filter(|_| !plain_only(&update));
+        let shown_start = started.as_deref().filter(|_| !plain);
         let call = match &update {
             SessionUpdate::ToolCallUpdate(call) => Some(call.tool_call_id.to_string()),
             _ => None,
         };
         let retained = audience.live_retained(subagent);
-        if keeps && let Some(line) = child() {
+        let superseded = Superseded::content(&update);
+        if keeps
+            && !plain
+            && let Some(line) = child()
+        {
             let frame = LiveFrame {
                 starts: shown_start,
                 about: call.as_deref(),
-                superseded: Superseded::content(&update),
+                superseded: superseded.clone(),
             };
             audience.keep_live(subagent, &line, frame);
         }
@@ -2467,7 +2608,7 @@ impl Outbound {
                 }
             }
         }
-        let unshown = audience.deliver_child(&lines, retained, subagent, |member| {
+        let unshown = audience.deliver_child(&lines, retained, subagent, superseded, |member| {
             member.shows_call(subagent, call.as_ref())
         });
         if let Some(started) = started.filter(|_| lines.projected.is_some()) {
@@ -2534,7 +2675,7 @@ impl Outbound {
         let retained = audience.live_retained(subagent);
         let frame = LiveFrame {
             about: call.as_deref(),
-            superseded,
+            superseded: superseded.clone(),
             ..LiveFrame::default()
         };
         audience.keep_live(subagent, &line, frame);
@@ -2542,7 +2683,7 @@ impl Outbound {
             sessions: Some(line),
             ..ChildLines::default()
         };
-        audience.deliver_child(&lines, retained, subagent, |member| {
+        audience.deliver_child(&lines, retained, subagent, superseded, |member| {
             member.shows_call(subagent, call.as_ref())
         });
     }
@@ -2705,15 +2846,18 @@ impl Outbound {
                     .map(|line| (id, Arc::clone(line)))
             })
             .collect();
+        let about = RunLine {
+            subagent,
+            tag: tag.as_deref(),
+            superseded: None,
+        };
         let mut unshown = Vec::new();
         for line in shown.lines() {
-            unshown.extend(audience.deliver_transcript(
-                line,
-                retained,
-                subagent,
-                tag.as_deref(),
-                |id, _| reading.get(&id).is_some_and(|read| Arc::ptr_eq(read, line)),
-            ));
+            unshown.extend(
+                audience.deliver_transcript(line, retained, &about, |id, _| {
+                    reading.get(&id).is_some_and(|read| Arc::ptr_eq(read, line))
+                }),
+            );
         }
         let Audience {
             members,
@@ -3056,6 +3200,27 @@ impl Outbound {
         withdrawn
     }
 
+    /// Sends `_caudra/editor/save` request `id`, asking to save the files `params` names, to this
+    /// connection when its client shows files in editors, and says whether it went out.
+    pub(crate) fn ask_editors(&self, id: i64, params: Value) -> bool {
+        let Some(line) = frame(Request {
+            id: RequestId::Number(id),
+            method: Arc::from(EDITOR_SAVE),
+            params: Some(params),
+        }) else {
+            return false;
+        };
+        let audience = locked(&self.0);
+        let keeps = |_: ConnectionId, member: &Member| {
+            !member.boundary && member.sees(None) && member.asks.editor_saves
+        };
+        let unsent = audience.deliver(&line, false, keeps);
+        !audience.closed
+            && audience.members.iter().any(|(&connection, member)| {
+                keeps(connection, member) && !unsent.contains(&connection)
+            })
+    }
+
     /// Drops `id` once nothing waits on its answer, so a late one is refused
     /// and no connection that attaches later is asked it.
     pub(crate) fn forget(&self, pending: &PendingState, id: i64) {
@@ -3142,11 +3307,12 @@ fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i
 
 /// Whether `update` is one no structured client is sent.
 fn plain_only(update: &SessionUpdate) -> bool {
-    let SessionUpdate::ToolCall(call) = update else {
-        return false;
+    let meta = match update {
+        SessionUpdate::ToolCall(call) => &call.meta,
+        SessionUpdate::ToolCallUpdate(call) => &call.meta,
+        _ => return false,
     };
-    call.meta
-        .as_ref()
+    meta.as_ref()
         .and_then(|meta| meta.get(META_NAMESPACE))
         .and_then(|meta| meta.get(structured::PLAIN_ONLY))
         .and_then(Value::as_bool)
@@ -3297,7 +3463,7 @@ mod tests {
     use super::child_states::{KEPT_CHILD_BYTES, KEPT_CHILDREN};
     use caudra_terminal_host::status::PaneState;
 
-    use super::run_buffer::RUN_BUFFER_BYTES;
+    use super::run_buffer::{MAX_KEPT_TAILS, RUN_BUFFER_BYTES};
     use super::*;
     use crate::activity::{ActivityChange, SessionActivity};
     use crate::asks::REQUEST_PERMISSION_METHOD;
@@ -3320,6 +3486,10 @@ mod tests {
     const SUBAGENT_FIELD: &str = "subagentId";
     const WORKING_SESSION: &str = "working-session";
     const SHELL_CALL: &str = "shell-call";
+    const NESTED_SHELL_CALL: &str = "shell-call:0";
+    const SHELL_OUTPUT_EVENT: &str = "shellOutput";
+    const TASK_OUTPUT_EVENT: &str = "taskOutput";
+    const RUNNING_STATE: &str = "running";
     const BACKGROUND_CALL: &str = "background-shell-call";
     const BACKGROUND_TASK: &str = "background-shell-task";
     const FIRST_RUN: u64 = 7;
@@ -3373,6 +3543,7 @@ mod tests {
         questions_as_permission: false,
         plan_choice: false,
         task_queue: false,
+        editor_saves: false,
     };
 
     /// A queue change meant for structured clients reaches no plain one, each revision
@@ -6484,5 +6655,288 @@ mod tests {
             session.answer(&pending, id, opener_id),
             Answer::First { .. }
         ));
+    }
+
+    fn running_output(text: &str) -> SessionUpdate {
+        structured::running_output(translate::tool_output(SHELL_CALL, None, text))
+    }
+
+    /// What a command printed so far is set again whole each time, so the buffer keeps only
+    /// the latest, and a command printing past the buffer's cap still leaves a load whole: a
+    /// plain client joining reads the latest, a structured one the tail alone.
+    #[test_case(false => vec![LIVE.to_owned()] ; "a_plain_client")]
+    #[test_case(true => Vec::<String>::new() ; "a_structured_client")]
+    fn a_long_command_leaves_a_load_only_its_latest_output(structured: bool) -> Vec<String> {
+        let (_, session, _) = opened();
+        session.keep_runs(SavedRun::default());
+        let large = "x".repeat(RUN_BUFFER_BYTES / OVERFLOWING_CHUNKS);
+        for _ in 0..=OVERFLOWING_CHUNKS {
+            session.run_update(&sid(), Some(RUN), running_output(&large), None, None);
+        }
+        session.run_update(&sid(), Some(RUN), running_output(LIVE), None, None);
+        let (_, late, frames) = connection(&AskCaps::default());
+        late.structured(structured);
+
+        session.attach(&late, &sid(), || Ok(Vec::new())).unwrap();
+
+        shown_output(&frames)
+    }
+
+    fn shown_output(frames: &Receiver<Frame>) -> Vec<String> {
+        frames
+            .drain()
+            .filter_map(|frame| {
+                let text = frame.message()["params"]["update"]["content"][0]["content"]["text"]
+                    .as_str()?
+                    .to_owned();
+                Some(text.trim_matches('`').trim().to_owned())
+            })
+            .collect()
+    }
+
+    /// A busy command sets its output again many times while a connection's reload is read,
+    /// past what a reload holds back in all, and the reload still succeeds: it holds only the
+    /// latest of each, which the connection, plain, is told once after the replay.
+    #[test]
+    fn a_reload_during_a_busy_command_holds_only_its_latest_output() {
+        let (_, opener, frames) = connection(&AskCaps::default());
+        let session = opener.session();
+        let mut reading = session.begin_replay();
+        reading.pause(&opener, 0);
+        let half = "x".repeat(RUN_BUFFER_BYTES / OVERFLOWING_CHUNKS / 2);
+        for _ in 0..=OVERFLOWING_CHUNKS {
+            session.run_update(&sid(), Some(RUN), running_output(&half), None, None);
+            session.call_tail(SHELL_CALL, RUN, shell_tail_notice(SHELL_CALL, &half));
+        }
+        session.run_update(&sid(), Some(RUN), running_output(LIVE), None, None);
+        let held = shown_output(&frames);
+
+        reading.attach(&opener, &sid(), Vec::new(), None).unwrap();
+        drop(reading);
+
+        assert_eq!(
+            (held, shown_output(&frames)),
+            (Vec::new(), vec![LIVE.to_owned()])
+        );
+    }
+
+    fn shell_tail_notice(call: &str, tail: &str) -> Value {
+        json!({
+            "sessionId": SESSION, "runId": RUN,
+            "event": { "type": SHELL_OUTPUT_EVENT, "toolCallId": call, "tail": tail, "bytes": tail.len() },
+        })
+    }
+
+    fn task_tail_notice(subagent: Option<&str>, tail: &str) -> Value {
+        let mut event = json!({
+            "type": TASK_OUTPUT_EVENT, "taskId": BACKGROUND_TASK, "invocationId": BACKGROUND_TASK,
+            "toolCallId": BACKGROUND_CALL, "state": RUNNING_STATE, "tail": tail, "bytes": tail.len(),
+        });
+        if let Some(subagent) = subagent {
+            event[SUBAGENT_FIELD] = json!(subagent);
+        }
+        json!({ "sessionId": SESSION, "runId": null, "event": event })
+    }
+
+    fn tell_call(session: &Outbound, tail: &str) {
+        session.call_tail(SHELL_CALL, RUN, shell_tail_notice(SHELL_CALL, tail));
+    }
+
+    fn tell_nested_call(session: &Outbound, tail: &str) {
+        session.call_tail(
+            NESTED_SHELL_CALL,
+            RUN,
+            shell_tail_notice(NESTED_SHELL_CALL, tail),
+        );
+    }
+
+    fn tell_task(session: &Outbound, tail: &str) {
+        session.task_tail(BACKGROUND_TASK, None, task_tail_notice(None, tail));
+    }
+
+    fn tell_childs_task(session: &Outbound, tail: &str) {
+        session.task_tail(
+            BACKGROUND_TASK,
+            Some(WORKING),
+            task_tail_notice(Some(WORKING), tail),
+        );
+    }
+
+    fn told_tails(frames: &Receiver<Frame>) -> Vec<String> {
+        frames
+            .drain()
+            .map(|frame| frame.message())
+            .filter(|message| message["method"] == structured::EVENT_METHOD)
+            .filter_map(|message| Some(message["params"]["event"]["tail"].as_str()?.to_owned()))
+            .collect()
+    }
+
+    /// A connection joining mid-command is told what each shell running printed last, once,
+    /// after the run's updates, until the call is done or its run ended. A background shell's
+    /// is kept while it runs.
+    #[test_case(tell_call, |_: &Outbound| () => vec![NEXT.to_owned()] ; "while_it_runs")]
+    #[test_case(tell_call, |session: &Outbound| session.shell_done(SHELL_CALL) => Vec::<String>::new() ; "once_it_is_done")]
+    #[test_case(tell_nested_call, |session: &Outbound| session.shell_done(SHELL_CALL) => Vec::<String>::new() ; "once_the_call_it_ran_in_is_done")]
+    #[test_case(tell_call, |session: &Outbound| session.runs_ended_before(RUN + 1) => Vec::<String>::new() ; "once_its_run_ended")]
+    #[test_case(tell_task, |session: &Outbound| session.runs_ended_before(RUN + 1) => vec![NEXT.to_owned()] ; "a_background_shell_past_a_run")]
+    #[test_case(tell_task, |session: &Outbound| session.task_outputs_running(|_| false) => Vec::<String>::new() ; "a_background_shell_that_stopped")]
+    fn a_joiner_is_told_a_running_shells_latest_tail(
+        tell: fn(&Outbound, &str),
+        then: fn(&Outbound),
+    ) -> Vec<String> {
+        let (_, session, _) = opened();
+        session.keep_runs(SavedRun::default());
+        for tail in [LIVE, NEXT] {
+            tell(&session, tail);
+        }
+        then(&session);
+        let (_, late, frames) = connection(&AskCaps::default());
+        late.structured(true);
+
+        session.attach(&late, &sid(), || Ok(Vec::new())).unwrap();
+
+        told_tails(&frames)
+    }
+
+    /// A subagent's background shell is told, live and to a joiner, only to a connection
+    /// reading child sessions, and the session's own to every one.
+    #[test_case(tell_childs_task, ChildView::Sessions => (vec![LIVE.to_owned(), NEXT.to_owned()], vec![NEXT.to_owned()]) ; "a_subagents_to_child_sessions")]
+    #[test_case(tell_childs_task, ChildView::Standard => (Vec::<String>::new(), Vec::<String>::new()) ; "a_subagents_to_standard_subagent_sessions")]
+    #[test_case(tell_childs_task, ChildView::Projected => (Vec::<String>::new(), Vec::<String>::new()) ; "a_subagents_to_the_parents_transcript")]
+    #[test_case(tell_task, ChildView::Standard => (vec![LIVE.to_owned(), NEXT.to_owned()], vec![NEXT.to_owned()]) ; "the_sessions_own_to_standard_subagent_sessions")]
+    fn a_background_shell_is_told_where_its_owner_is_read(
+        tell: fn(&Outbound, &str),
+        view: ChildView,
+    ) -> (Vec<String>, Vec<String>) {
+        let (_, session, _) = opened();
+        session.keep_runs(SavedRun::default());
+        let (_, watching, watched) = connection(&AskCaps::default());
+        watching.structured(true);
+        watching.child_view(view);
+        session
+            .attach(&watching, &sid(), || Ok(Vec::new()))
+            .unwrap();
+        watched.drain().for_each(drop);
+
+        for tail in [LIVE, NEXT] {
+            tell(&session, tail);
+        }
+        let (_, late, joined) = connection(&AskCaps::default());
+        late.structured(true);
+        late.child_view(view);
+        session.attach(&late, &sid(), || Ok(Vec::new())).unwrap();
+
+        (told_tails(&watched), told_tails(&joined))
+    }
+
+    /// A shell's tail tagged with the commission the session works on reaches an observer of
+    /// that commission, live and when it attaches, and never one of another.
+    #[test_case(true => (vec![LIVE.to_owned()], vec![LIVE.to_owned()]) ; "an_observer_of_its_commission")]
+    #[test_case(false => (Vec::<String>::new(), Vec::<String>::new()) ; "an_observer_of_another_commission")]
+    fn a_tail_reaches_observers_of_its_commission(ours: bool) -> (Vec<String>, Vec<String>) {
+        let (_, opener, _) = connection(&AskCaps::default());
+        let session = opener.session();
+        session.keep_runs(SavedRun::default());
+        let commission = CommissionId::generate();
+        let observed = if ours {
+            commission
+        } else {
+            CommissionId::generate()
+        };
+        let observer = || Observer::Commission(observed.to_string());
+        let (_, watching, watched) = connection(&AskCaps::default());
+        watching.structured(true);
+        session
+            .begin_replay()
+            .observe(&watching, &sid(), Vec::new(), None, observer())
+            .unwrap();
+        session.commission_span(&sid(), &span(commission, SpanKind::Claim));
+        watched.drain().for_each(drop);
+
+        tell_call(&session, LIVE);
+        let (_, late, joined) = connection(&AskCaps::default());
+        late.structured(true);
+        session
+            .begin_replay()
+            .observe(&late, &sid(), Vec::new(), None, observer())
+            .unwrap();
+
+        (told_tails(&watched), told_tails(&joined))
+    }
+
+    /// A connection reading standard subagent sessions is sent what a child's running call
+    /// printed, structured or not, without what keeps it from structured clients elsewhere, and
+    /// never another update a structured client is not sent.
+    #[test_case(true, true => true ; "running_output_to_a_structured_client")]
+    #[test_case(true, false => true ; "running_output_to_a_plain_client")]
+    #[test_case(false, true => false ; "another_plain_update_to_a_structured_client")]
+    #[test_case(false, false => true ; "another_plain_update_to_a_plain_client")]
+    fn a_standard_subagent_session_is_sent_running_output_alone(
+        running: bool,
+        structured: bool,
+    ) -> bool {
+        let (_, session, _) = opened();
+        let (_, standard, frames) = connection(&AskCaps::default());
+        standard.child_view(ChildView::Standard);
+        standard.structured(structured);
+        session.join(&standard);
+        let printed = translate::tool_output(SHELL_CALL, None, LIVE);
+        let update = if running {
+            structured::running_output(printed)
+        } else {
+            structured::only_plain(printed)
+        };
+
+        session.subagent_update(WORKING, &SessionId::from(WORKING_SESSION), update, None);
+
+        frames.drain().any(|frame| {
+            let update = &frame.message()["params"]["update"];
+            update["content"].to_string().contains(LIVE)
+                && update["_meta"][META_NAMESPACE]
+                    .get(structured::PLAIN_ONLY)
+                    .is_none()
+        })
+    }
+
+    /// A tail told while a connection's reload is read waits behind the replay, which ends
+    /// with the latest, so the connection is told it once and never ahead of the replay.
+    #[test]
+    fn a_tail_told_during_a_reload_reaches_it_once_after_the_replay() {
+        let (_, opener, frames) = connection(&AskCaps::default());
+        opener.structured(true);
+        let session = opener.session();
+        session.keep_runs(SavedRun::default());
+        tell_call(&session, LIVE);
+        let live = told_tails(&frames);
+        let mut reading = session.begin_replay();
+        reading.pause(&opener, 0);
+
+        tell_call(&session, NEXT);
+        let held = told_tails(&frames);
+        reading.attach(&opener, &sid(), Vec::new(), None).unwrap();
+        drop(reading);
+
+        assert_eq!(
+            (live, held, told_tails(&frames)),
+            (vec![LIVE.to_owned()], Vec::new(), vec![NEXT.to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_session_keeps_the_tails_of_only_so_many_shells() {
+        let (_, session, _) = opened();
+        session.keep_runs(SavedRun::default());
+        let calls: Vec<String> = (0..=MAX_KEPT_TAILS)
+            .map(|n| format!("{SHELL_CALL}-{n}"))
+            .collect();
+        for call in &calls {
+            session.call_tail(call, RUN, shell_tail_notice(call, call));
+        }
+        let (_, late, frames) = connection(&AskCaps::default());
+        late.structured(true);
+
+        session.attach(&late, &sid(), || Ok(Vec::new())).unwrap();
+
+        assert_eq!(told_tails(&frames), calls[1..]);
     }
 }

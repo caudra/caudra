@@ -39,7 +39,10 @@ function askedOf(state: AppState): Asked[] {
   return [...seen.values()]
 }
 
-/** The newest commits and open board cards where the picked row says, while
+/** The fewest commits an overview may ask for, as Home reads only its cards. */
+const FEWEST_COMMITS = 1
+
+/** The open board cards where the picked row says, while
  * `shown`, asked again when a board or a session list changes. Null until
  * the first answer. */
 export function useOverview(shown: boolean, limit: number): { overview: Overview | null; error: string | null } {
@@ -52,7 +55,7 @@ export function useOverview(shown: boolean, limit: number): { overview: Overview
     if (!shown) return
     let current = true
     const rows = asked.map((row) => JSON.parse(row) as Asked)
-    void Promise.allSettled(rows.map(({ scope, ...where }) => fetchOverview(signedIn(fetch, localStorage), where, scope, limit))).then((results) => {
+    void Promise.allSettled(rows.map(({ scope, ...where }) => fetchOverview(signedIn(fetch, localStorage), where, scope, limit, FEWEST_COMMITS))).then((results) => {
       if (!current) return
       const answered = results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []))
       const failed = results.find((result) => result.status === "rejected")

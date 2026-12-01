@@ -36,9 +36,11 @@ export const PROBLEM_LABELS: Record<Problem, { state: string; counted: string }>
 
 /** The time a row shows: a clock since its start while it runs, how long it
  * took once done, a blank that holds a timed call's column until it has
- * either, or null where its kind shows no time at all. */
-export type HeaderClock = { since: number } | { ms: number } | typeof BLANK_CLOCK | null
+ * either or while its output box tells the time, or null where its kind
+ * shows no time at all. */
+export type HeaderClock = { since: number } | { ms: number } | typeof BLANK_CLOCK | typeof BOXED_CLOCK | null
 export const BLANK_CLOCK = "blank"
+export const BOXED_CLOCK = "boxed"
 
 /** Everything a call's header says, in the order it says it. */
 export interface HeaderParts {

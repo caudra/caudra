@@ -5028,6 +5028,7 @@ fn idle_compact_samples_finished_background_work_before_done(show_reminders: boo
                         peer_event: None,
                         automation_event: None,
                         autopilot_event: None,
+                        ..
                     } if text.contains(caudra_agent::prompt::ENVIRONMENT_MARKER) => {
                         assert!(summary_seen);
                         assert!(reminder.is_none(), "{SNAPSHOT_STAYS_LAST}");
@@ -5039,6 +5040,7 @@ fn idle_compact_samples_finished_background_work_before_done(show_reminders: boo
                         peer_event: None,
                         automation_event: None,
                         autopilot_event: None,
+                        ..
                     } => {
                         assert!(summary_seen);
                         assert!(!done);

@@ -10,7 +10,7 @@ use caudra_providers::{
 
 use super::autopilot::{autopilot_row, live_autopilot_text};
 use super::{NoticeKind, NoticeTone, SessionNotice};
-use crate::restart::is_resume_nudge;
+use crate::restart::{is_resume_nudge, is_task_nudge};
 use crate::{AgentEvent, COMPACTION_ANCHOR, EMPTY_RESPONSE_RULE};
 
 const INJECTED_FALLBACK_TITLE: &str = "injected message";
@@ -85,25 +85,46 @@ pub fn injected_title(text: &str) -> &str {
         .unwrap_or(INJECTED_FALLBACK_TITLE)
 }
 
+/// Whose conversation a history holds, which decides whether a prompt can be the harness's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Conversation {
+    /// A main session's, every prompt of which someone wrote.
+    #[default]
+    Main,
+    /// A task's, whose prompt can be the reminder a restart wrote.
+    Task,
+}
+
 /// Whether `item` is a message the harness wrote rather than the user, which
 /// [`InjectedRows::restore`] decides the row of, if it draws one.
-pub fn is_injected_item(item: &HistoryItem) -> bool {
-    matches!(
-        &item.kind,
+pub fn is_injected_item(item: &HistoryItem, conversation: Conversation) -> bool {
+    match &item.kind {
         HistoryItemKind::User {
             peer_event: Some(_),
             ..
-        } | HistoryItemKind::User {
+        }
+        | HistoryItemKind::User {
             automation_event: Some(_),
             ..
-        } | HistoryItemKind::User {
+        }
+        | HistoryItemKind::User {
             autopilot_event: Some(_),
             ..
-        } | HistoryItemKind::User {
-            origin: UserOrigin::Observation | UserOrigin::Synthetic,
-            ..
-        }
-    )
+        } => true,
+        HistoryItemKind::User { origin, text, .. } => harness_written(origin, text, conversation),
+        _ => false,
+    }
+}
+
+/// Whether a user item without a sender is the harness's own. A task a restart resumed before
+/// its reminder was kept as an observation holds that reminder, whole, as its prompt, which
+/// counts as the harness's in a task's conversation only.
+fn harness_written(origin: &UserOrigin, text: &str, conversation: Conversation) -> bool {
+    match origin {
+        UserOrigin::Observation | UserOrigin::Synthetic => true,
+        UserOrigin::Turn => conversation == Conversation::Task && is_task_nudge(text),
+        UserOrigin::Mention => false,
+    }
 }
 
 fn is_stall_prompt(steering: Option<&SteeringOrigin>) -> bool {
@@ -123,9 +144,17 @@ pub struct InjectedRows {
     stall_pending: bool,
     /// The current stall slot may take the next stall prompt.
     stall_open: bool,
+    conversation: Conversation,
 }
 
 impl InjectedRows {
+    pub fn of(conversation: Conversation) -> Self {
+        Self {
+            conversation,
+            ..Self::default()
+        }
+    }
+
     fn stall_slot(&mut self) -> String {
         if !self.stall_open {
             self.stalls += 1;
@@ -144,6 +173,7 @@ impl InjectedRows {
             peer_event,
             automation_event,
             autopilot_event,
+            ..
         } = event
         else {
             if let AgentEvent::Nudge { attempt, .. } = event {
@@ -208,9 +238,7 @@ impl InjectedRows {
             (Some(origin), ..) => (InjectedOrigin::Peer((**origin).clone()), shown()),
             (None, Some(origin), _) => (InjectedOrigin::Automation(origin.clone()), shown()),
             (None, None, Some(_)) => (InjectedOrigin::Autopilot, shown()),
-            (None, None, None)
-                if matches!(origin, UserOrigin::Observation | UserOrigin::Synthetic) =>
-            {
+            (None, None, None) if harness_written(origin, text, self.conversation) => {
                 if !(task_event.is_some()
                     || is_resume_nudge(text)
                     || (show_reminders && text != COMPACTION_ANCHOR))
@@ -253,7 +281,7 @@ mod tests {
 
     use super::*;
     use crate::History;
-    use crate::restart::NUDGE_OPEN;
+    use crate::restart::{self, NUDGE_OPEN, StopCause};
 
     const REMINDER: &str = "<system-reminder>\n# Environment\n2026-09-10\n</system-reminder>";
     const REMINDER_TITLE: &str = "Environment";
@@ -261,10 +289,17 @@ mod tests {
     const AUTOMATION: &str = "nightly";
     const IMPLEMENT_HEADER: &str = "Implement the plan";
     const PLAN: &str = "1. write it";
+    const PASTED_QUESTION: &str = "why did the build stop?";
+
+    /// The reminder a task a shutdown cut off restarts with.
+    fn task_reminder() -> String {
+        restart::nudge(StopCause::Shutdown, true, &[], None).unwrap()
+    }
 
     fn injected(text: &str) -> AgentEvent {
         AgentEvent::Injected {
             text: text.into(),
+            message_id: None,
             task_event: None,
             peer_event: None,
             automation_event: None,
@@ -320,11 +355,9 @@ mod tests {
 
     #[test]
     fn a_resume_nudge_shows_with_reminders_hidden() {
-        let nudge = format!("{NUDGE_OPEN}\n</system-reminder>");
-
         assert!(
             InjectedRows::default()
-                .observe(&injected(&nudge), false)
+                .observe(&injected(&task_reminder()), false)
                 .is_some()
         );
     }
@@ -344,6 +377,7 @@ mod tests {
     fn a_live_implement_row_draws_its_header_alone() {
         let event = AgentEvent::Injected {
             text: format!("{IMPLEMENT_HEADER}\n\n{PLAN}"),
+            message_id: None,
             task_event: None,
             peer_event: None,
             automation_event: None,
@@ -425,11 +459,35 @@ mod tests {
         assert_eq!(row.is_some(), shown);
     }
 
+    /// A restarted task keeps its resume reminder as an observation. One restarted before that
+    /// kept the whole reminder as its prompt, which still draws the reminder's row, with
+    /// reminders hidden, in a task's conversation only: a main session's prompts are a
+    /// person's, as a conversation is unless told otherwise. A prompt quoting only the
+    /// reminder's heading is a person's.
+    #[test_case(Message::observation(task_reminder()), Conversation::Task => (true, true) ; "an_observation")]
+    #[test_case(Message::user(task_reminder()), Conversation::Task => (true, true) ; "a_prompt_kept_before_it_was_an_observation")]
+    #[test_case(Message::user(task_reminder()), Conversation::default() => (false, false) ; "the_same_prompt_in_a_main_session")]
+    #[test_case(Message::user(format!("{NUDGE_OPEN}\n{PASTED_QUESTION}")), Conversation::Task => (false, false) ; "a_prompt_quoting_its_heading")]
+    fn a_restored_task_resume_reminder_is_a_row_with_reminders_hidden(
+        kept: Message,
+        conversation: Conversation,
+    ) -> (bool, bool) {
+        let text = kept.user_text().unwrap().to_owned();
+        let items = History::new(vec![kept]).into_items();
+
+        let row = InjectedRows::of(conversation).restore(&items[0], false);
+
+        (
+            is_injected_item(&items[0], conversation),
+            row.map(|row| (row.origin, row.text)) == Some((InjectedOrigin::Reminder, text)),
+        )
+    }
+
     #[test]
     fn the_compaction_anchor_never_shows() {
         let items = History::new(vec![Message::synthetic(COMPACTION_ANCHOR.into())]).into_items();
 
-        assert!(is_injected_item(&items[0]));
+        assert!(is_injected_item(&items[0], Conversation::Main));
         assert_eq!(InjectedRows::default().restore(&items[0], true), None);
     }
 }

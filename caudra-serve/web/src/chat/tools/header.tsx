@@ -16,7 +16,7 @@ import { formatElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
 import { keepFoldInSight, measureHeader, STICKY_HEADER } from "#web/chat/sticky"
 import { DecisionChips } from "#web/chat/tools/decisions"
-import { BLANK_CLOCK, EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
+import { BLANK_CLOCK, BOXED_CLOCK, EARLY_NOTE, PROVENANCE_LABELS, type HeaderClock, type HeaderParts } from "@/chat/tools/model"
 import type { Decision, Execution } from "@/chat/types"
 import { cn } from "#web/lib/utils"
 import "#web/chat/tools/tools.css"
@@ -62,6 +62,7 @@ export function Qualifier({ text, hidden }: { text: string; hidden: boolean }) {
 function ClockColumn({ clock }: { clock: HeaderClock }) {
   if (clock === null) return null
   if (clock === BLANK_CLOCK) return <span className="tool-clock" data-still />
+  if (clock === BOXED_CLOCK) return <span className="tool-clock" />
   return "since" in clock ? <Clock since={clock.since} className="tool-clock" /> : <span className="tool-clock" data-still>{formatElapsed(clock.ms)}</span>
 }
 

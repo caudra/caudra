@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { DOCS_PATH, type DocsFound, type DocsHit } from "@/docs/api"
 import { SELF_NODE } from "@/lib/node"
 import { COMPARE_ACTIONS } from "#web/workbench/compare-selection"
-import Palette, { NO_RESULTS, PICK_TO_SEARCH, PROJECTS_GROUP } from "#web/palette/palette"
+import Palette, { NO_RESULTS, PICK_TO_SEARCH, PROJECTS_GROUP, type PaletteAction } from "#web/palette/palette"
 import { worktreeGroup, type Project, type Worktree } from "@/projects/api"
 import { appRouter } from "#web/router"
 import { searchPath, type SessionMatch, type SessionSearch } from "@/sessions/api"
@@ -74,7 +74,7 @@ function serving(answers: Promise<SessionSearch>[], docs: DocsFound = NOTHING_IN
   return searched
 }
 
-async function mountPalette() {
+async function mountPalette({ actions = [], reveal }: { actions?: PaletteAction[]; reveal?: () => void } = {}) {
   const store = createAppStore({
     fetch: async () => Response.json({}),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -95,7 +95,7 @@ async function mountPalette() {
     root.render(
       <RouterContextProvider router={router}>
         <StoreContext.Provider value={store}>
-          <Palette close={() => undefined} actions={[]} />
+          <Palette close={() => undefined} actions={actions} reveal={reveal} />
         </StoreContext.Provider>
       </RouterContextProvider>
     )
@@ -178,6 +178,23 @@ test("an action query lists the active file's compare actions, and choosing one 
   await act(async () => options()[0]!.click())
 
   expect(store.getState().comparingRevision).toEqual({ worktree: FILE_WORKTREE, path: COMPARED_FILE, kind: "file" })
+})
+
+test.each([
+  ["a session the search finds shows the workspace before it opens", WORDS, "In messages", ["reveal", "open"]],
+  ["an action of the caller runs as given", ">Open Nodes", "Actions", ["action"]],
+] as const)("%s", async (_, query, group, expected) => {
+  serving([Promise.resolve({ matches: [MATCH], indexing: false })])
+  const ran: string[] = []
+  const { store } = await mountPalette({ actions: [{ id: "nodes", label: "Open Nodes", run: () => ran.push("action") }], reveal: () => ran.push("reveal") })
+  act(() => store.setState({ open: () => void ran.push("open") }))
+
+  type(query)
+  const option = () => document.querySelector<HTMLButtonElement>(`[role="group"][aria-label="${group}"] [role="option"]`)
+  await settled(() => option() !== null)
+  await act(async () => option()!.click())
+
+  expect(ran).toEqual([...expected])
 })
 
 test("a docs section the search finds opens in the Docs panel", async () => {

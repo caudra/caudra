@@ -95,6 +95,7 @@ impl MemoryConfig {
             env: None,
             choices: &[],
             description: "A folder that holds the global memory collections instead, such as one a file sync tool keeps in step between machines. Each collection is a `<collection>/memories/` folder in it. While the folder is missing, global notes stay out of the view and recall, and nothing is deleted. Dreams never change the collections in this folder",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "global_decisions",
@@ -105,6 +106,7 @@ impl MemoryConfig {
             env: None,
             choices: &[],
             description: "Lets the decision engine read global notes: recall, search ranking and duplicate advice then cover the collections a project sees, and `memory_scope` and a dream's decision features may judge them. When off, the engine reads only project notes",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "index",
@@ -115,6 +117,7 @@ impl MemoryConfig {
             env: None,
             choices: &[],
             description: "Keeps a topic index at the head of the memory view once a project's notes no longer fit a line each. Dreams write its rows, each naming a kind of task and up to 4 notes it needs, at most 40 rows and 4 KiB, and recall reads them for candidates. A row whose note changed stays out until the next dream rewrites the index",
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -128,6 +131,7 @@ impl MemoryConfig {
             env: None,
             choices: &[],
             description: "The collection: lowercase ASCII letters, digits and `-`, at most 64 bytes",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "projects",
@@ -138,6 +142,7 @@ impl MemoryConfig {
             env: None,
             choices: &[],
             description: "Globs over project roots that see this collection, such as `~/work/**`. A linked worktree matches as its main checkout. `**` matches every project",
+            ..ConfigField::GLOBAL
         },
     ];
 

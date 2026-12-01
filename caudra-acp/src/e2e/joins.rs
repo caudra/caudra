@@ -1489,7 +1489,7 @@ fn a_plan_across_a_link_starts_in_a_fresh_session_on_the_host() {
     });
 }
 
-/// R-4HANDOFFOP: a link that may not start a session, as `[link] allow_new_sessions` is off or
+/// R-4HANDOFFOP: a link that may not start a session, as the link limits turn new sessions off or
 /// the session works outside its roots, or whose cap runs no code a plan file needs, starts no
 /// session for a plan it hands over, and the session it joined runs on.
 #[test_case(false, true, PermissionMode::Auto, NEW_SESSIONS_OFF ; "new_sessions_off")]

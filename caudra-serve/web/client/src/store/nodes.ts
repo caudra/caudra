@@ -36,7 +36,7 @@ export const NO_NEW_SESSIONS = "Allows no new sessions"
 /** The hub's name while the server has not said one. */
 export const THIS_SERVER = "This server"
 
-function listedNodes(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
+export function listedNodes(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
   return state.nodeListing?.kind === "listed" ? state.nodeListing.nodes : NO_NODES
 }
 
@@ -44,10 +44,12 @@ function listedNode(state: Pick<NodesState, "nodeListing">, node: NodeId): Linke
   return listedNodes(state).find((linked) => linked.id === node)
 }
 
-/** `node` as `presence` tells it: linked or not, and revoked once told so. */
+/** `node` as `presence` tells it: linked or not, managed or not, and revoked once told so. */
 function heardNode(node: LinkedNode, presence: NodePresence | undefined): LinkedNode {
   if (presence === undefined) return node
-  return { ...node, online: presence.online, instances: presence.instances, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
+  const heard = { ...node, online: presence.online, instances: presence.instances, incompatible: presence.incompatible === true, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
+  if (presence.management === undefined) return heard
+  return { ...heard, managed: presence.management === "managing", no_manage: presence.management === "opted_out" }
 }
 
 /** The paired machines other than the server's own, revoked ones aside. A
@@ -167,6 +169,7 @@ function reachOf(state: AppState, node: NodeId, sessionId: string | null): Reach
   const listed = listedNode(state, node)
   if (listed?.revoked_at != null) return "revoked"
   if (chat?.ended) return chat.ended
+  if (listed?.online === false && listed.incompatible === true) return "version"
   if ((sessionId !== null && state.statuses[sessionId]?.offline) || listed?.online === false) return "offline"
   if (chat?.connection === "reconnecting" || chat?.connection === "connecting") return "reconnecting"
   if (instancePolicy(listed, instance)?.paused) return "paused"

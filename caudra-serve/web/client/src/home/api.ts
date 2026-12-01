@@ -48,15 +48,15 @@ export const EMPTY_OVERVIEW: Overview = { commits: [], cards: [] }
 /** What a node's overview covers: every checkout, or one project's or one worktree's. */
 export type OverviewScope = { project: string } | { worktree: string } | null
 
-/** A node's newest commits and open board cards, each named with the node.
+/** A node's newest `commits` commits and `limit` open board cards, each named with the node.
  * A node too old to answer has none. */
-export async function fetchOverview(send: Send, where: Located, scope: OverviewScope, limit: number): Promise<Overview> {
-  const query = new URLSearchParams({ commits: String(limit), cards: String(limit), ...scope })
+export async function fetchOverview(send: Send, where: Located, scope: OverviewScope, limit: number, commits = limit): Promise<Overview> {
+  const query = new URLSearchParams({ commits: String(commits), cards: String(limit), ...scope })
   try {
     const response = await send(instancePath(`${nodePrefix(where.node)}/overview?${query}`, where.instance))
-    const { commits, cards } = overviewSchema.parse(await response.json())
+    const overview = overviewSchema.parse(await response.json())
     const placed = where.node === SELF_NODE ? { node: SELF_NODE } : where
-    return { commits: commits.map((commit) => ({ ...commit, ...placed })), cards: cards.map((card) => ({ ...card, ...placed })) }
+    return { commits: overview.commits.map((commit) => ({ ...commit, ...placed })), cards: overview.cards.map((card) => ({ ...card, ...placed })) }
   } catch (error) {
     if (error instanceof Refused && error.status === NOT_FOUND) return EMPTY_OVERVIEW
     throw error

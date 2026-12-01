@@ -18,7 +18,7 @@ use tracing::debug;
 use caudra_storage::paths;
 use caudra_storage::thinking::ReasoningOptions;
 
-use crate::atomic_file::{self, AtomicFileError};
+use crate::atomic_file::{self, AtomicFileError, Locking};
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
 use crate::decisions::{DECISIONS_TABLE, DecisionEndpointDef};
 use crate::images::{IMAGES_TABLE, ImageEndpointDef};
@@ -79,6 +79,7 @@ pub(crate) const PURPOSE_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Model id prefixes for small, fast models, best first. A prefix covers every id that starts with it, and the first one also names the model that fills the slot, so it has to be a real id",
+        ..ConfigField::GLOBAL
     },
     ConfigField {
         name: ModelPurpose::Best.as_str(),
@@ -89,6 +90,7 @@ pub(crate) const PURPOSE_FIELDS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Model id prefixes for flagship models, best first. A prefix cannot also be in `fast`. A model a job is bound to in the picker wins over both lists",
+        ..ConfigField::GLOBAL
     },
 ];
 
@@ -333,6 +335,7 @@ impl ModelDef {
         env: None,
         choices: &[],
         description: "The model id, which makes the spec `SLUG/ID`",
+        ..ConfigField::GLOBAL
     }];
 }
 
@@ -393,6 +396,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "Tokens of context",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "max_output_tokens",
@@ -403,6 +407,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "The most tokens one response may hold",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "supports_tool_examples",
@@ -413,6 +418,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "Send tool examples as a structured field. It is off unless declared, because the protocol says nothing about the model behind it",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "supports_thinking",
@@ -423,6 +429,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "The model accepts extended thinking. On `openai` and `openai-responses`, the default is on only when `reasoning_options` declares levels",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "requires_thinking",
@@ -433,6 +440,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "For an API that rejects requests with thinking off. It implies `supports_thinking` and raises thinking to minimal effort when it is off, compaction included",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "supports_vision",
@@ -443,6 +451,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "The model accepts images. When false, image input and `view_image` are off",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "supports_pdf",
@@ -453,6 +462,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "`anthropic` and `openai-responses` only. The model reads a PDF that `webfetch` attaches inside its tool result. When it is off, `webfetch` returns the text of the PDF instead",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "supports_cache_breakpoints",
@@ -463,6 +473,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "`openai-responses` only. The endpoint honours an explicit `prompt_cache_breakpoint`, so the system prompt closes with one",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "reasoning_options",
@@ -473,6 +484,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "The reasoning controls the model takes, such as `[{ type = \"effort\", values = [\"low\", \"high\"] }]`. A `type` is `toggle`, `effort` with `values`, or `budget_tokens` with an optional `min` and `max`. `[]` declares that it takes none, so Caudra sends no reasoning level",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "pricing_input",
@@ -483,6 +495,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "USD per million input tokens",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "pricing_output",
@@ -493,6 +506,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "USD per million output tokens",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "pricing_cache_write",
@@ -503,6 +517,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "USD per million tokens written to the prompt cache",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "pricing_cache_read",
@@ -513,6 +528,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "USD per million tokens read from the prompt cache",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "pricing_fast_input",
@@ -523,6 +539,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "USD per million input tokens in fast mode",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "pricing_fast_output",
@@ -533,6 +550,7 @@ impl ModelFields {
             env: None,
             choices: &[],
             description: "USD per million output tokens in fast mode",
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -705,6 +723,7 @@ impl OverrideFields {
             env: None,
             choices: &[],
             description: "Tokens of context",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "max_output_tokens",
@@ -715,6 +734,7 @@ impl OverrideFields {
             env: None,
             choices: &[],
             description: "The most tokens one response may hold",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "supports_thinking",
@@ -725,6 +745,7 @@ impl OverrideFields {
             env: None,
             choices: &[],
             description: "The models accept extended thinking",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "supports_vision",
@@ -735,6 +756,7 @@ impl OverrideFields {
             env: None,
             choices: &[],
             description: "The models accept images",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "base",
@@ -745,6 +767,7 @@ impl OverrideFields {
             env: None,
             choices: &[],
             description: "The native provider an opaque upstream works like, such as `llama-cpp`, `google`, or `anthropic`. Caudra warns about a value it does not know and ignores it",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "path_prefix",
@@ -757,6 +780,7 @@ impl OverrideFields {
             env: None,
             choices: &[],
             description: "The path Caudra sends ahead of each request, which Aperture appends to the upstream base URL. Set it to `\"\"` when that URL already has its own path",
+            ..ConfigField::GLOBAL
         },
     ];
 }
@@ -783,6 +807,7 @@ impl ProviderOverride {
         env: None,
         choices: &[],
         description: "Overrides for single models, keyed by model id, which win key by key. Quote an id that holds a dot, such as `models.\"qwen-3.6\"`",
+        ..ConfigField::GLOBAL
     }];
 }
 
@@ -844,6 +869,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "The name pickers and auth status show",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "protocol",
@@ -854,6 +880,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "The wire format: `openai`, `openai-responses`, `anthropic`, or `google`",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "base_url",
@@ -864,6 +891,8 @@ impl ProviderDef {
             env: Some("<SLUG>_BASE_URL"),
             choices: &[],
             description: "The API origin. Caudra appends the protocol paths",
+            secret: true,
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "plan",
@@ -874,6 +903,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "A built-in plan key, which sets the base URL and the default model",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "api_key_env",
@@ -884,6 +914,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "The environment variable that holds the API key",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "api_key",
@@ -894,6 +925,8 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "An API key, stored as plain text unless you write `{env:NAME}` or `{file:PATH}` to read it from your environment or a file. Caudra tries the environment variable and saved credentials first",
+            secret: true,
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "default_model",
@@ -904,6 +937,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "The model to use after login when none is saved yet, such as `my-provider/my-model`",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "discover_models",
@@ -914,6 +948,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "Also list the models the provider's model endpoint reports",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "enable_free_models",
@@ -924,6 +959,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "Opencode only. Show the free models of its catalog. Unset counts as `false`",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "overrides",
@@ -934,6 +970,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "Aperture only. Overrides for the upstream providers it routes, keyed by upstream id",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "model_defaults",
@@ -944,6 +981,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "Model keys for every model of the provider",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "purposes",
@@ -954,6 +992,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "Model id prefixes for the `fast` and `best` purposes",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "models",
@@ -964,6 +1003,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "The models the provider serves",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "switching",
@@ -974,6 +1014,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "When Auto moves a session to another of the provider's accounts",
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "accounts",
@@ -984,6 +1025,7 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "The accounts to sign in with, highest priority first",
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -1271,7 +1313,12 @@ impl ProvidersFile {
             migration::ensure_current(&document, format)?;
         }
         let revision = atomic_file::revision_of(on_disk.as_deref());
-        atomic_file::commit(path, &revision, self.render().as_bytes())?;
+        atomic_file::commit(
+            path,
+            &revision,
+            self.render().as_bytes(),
+            Locking::BestEffort,
+        )?;
         debug!(path = %path.display(), "saved providers config");
         Ok(())
     }

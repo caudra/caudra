@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
+use caudra_config::config_file::CONFIG_FILE;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Control, Counter, DIRECT_FEATURE, Hello, Holder, Message as ControlMessage,
     Policy, ProcessKind,
@@ -23,7 +24,7 @@ use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
     Acting, AddressKind, CloseCode, HubAddress, HubPins, HubTrust, Invitation, Link, LinkError,
-    LinkOptions, NodeIdentity, Session,
+    LinkOptions, Management, NodeIdentity, Session, WIRE_VERSION,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -84,6 +85,7 @@ use crate::events::{
 };
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
+use crate::manage::accounts::{self, Accounts};
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
 };
@@ -156,7 +158,10 @@ const URLS_FIELD: &str = "urls";
 const QR_CODES_FIELD: &str = "qr_codes";
 const INTERFACES_FIELD: &str = "interfaces";
 const ONLINE_FIELD: &str = "online";
+const INCOMPATIBLE_FIELD: &str = "incompatible";
 const REVOKED_FIELD: &str = "revoked";
+const MANAGEMENT_FIELD: &str = "management";
+const OPERATIONAL: &str = "operational";
 const POLICY_FIELD: &str = "policy";
 const INSTANCES_FIELD: &str = "instances";
 const ROUTE_FIELD: &str = "route";
@@ -417,9 +422,19 @@ struct TestNode {
     projects: Arc<Projects>,
     runtime: Runtime,
     state: TempDir,
+    /// The node's link store, which keeps what its hubs lend, when it
+    /// serves its hub through one.
+    store: Option<Arc<LinkStore>>,
 }
 
 impl TestNode {
+    /// The node serving its hub through a link store of its own, as
+    /// `caudra node` does, so it hears the accounts its hub lends.
+    fn with_store(mut self) -> Self {
+        self.store = Some(Arc::new(LinkStore::open(self.root()).unwrap()));
+        self
+    }
+
     /// A node whose own projects, files and terminals it serves, with
     /// `agent` as its ACP host.
     fn local(agent: Arc<Agent>) -> Self {
@@ -435,6 +450,7 @@ impl TestNode {
     fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>) -> Self {
         Self::new(identity, |state_dir, prefix| {
             let feed = no_status();
+            let pins = state_dir.persistent_path().to_path_buf();
             let projects = Arc::new(projects_of(state_dir));
             let auth = Devices::load(
                 &state_dir.persistent_path().join(SERVE_DIRECTORY),
@@ -456,6 +472,10 @@ impl TestNode {
                 policy: None,
                 diffs: Arc::default(),
                 merges: Arc::default(),
+                accounts: Arc::new(Accounts::new(accounts::registry())),
+                config_path: Some(state_dir.persistent_path().join(CONFIG_FILE)),
+                managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
+                limits: None,
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
@@ -510,6 +530,7 @@ impl TestNode {
                 .build()
                 .unwrap(),
             state,
+            store: None,
         }
     }
 
@@ -542,6 +563,16 @@ impl TestNode {
 
     /// Links again to the hub it paired with, now at `hub`.
     fn reconnect(&self, hub: &TestServer) -> Result<OpenLink, LinkError> {
+        self.reconnect_speaking(hub, BTreeSet::from([WIRE_VERSION]))
+    }
+
+    /// Links again to the hub at `hub` as a Caudra that speaks only the
+    /// link wire versions `link_versions`.
+    fn reconnect_speaking(
+        &self,
+        hub: &TestServer,
+        link_versions: BTreeSet<u16>,
+    ) -> Result<OpenLink, LinkError> {
         let pin = self.trust.list()?.pop().ok_or(LinkError::Authentication)?;
         let address = Url::parse(&format!(
             "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
@@ -552,16 +583,35 @@ impl TestNode {
             let frames = WebSocketTransport.dial(&address).await?;
             let session =
                 Session::reconnect(frames, &self.identity, &self.trust, &pin.id, now_ms()).await?;
-            self.serve(session)
+            self.serve_speaking(session, link_versions)
         })
     }
 
     /// Serves the hub at the other end of `session` until the link ends.
     fn serve(&self, session: Session) -> Result<OpenLink, LinkError> {
+        self.serve_speaking(session, BTreeSet::from([WIRE_VERSION]))
+    }
+
+    /// Serves the hub at the other end of `session`, speaking the link wire
+    /// versions `link_versions`, until the link ends.
+    fn serve_speaking(
+        &self,
+        session: Session,
+        link_versions: BTreeSet<u16>,
+    ) -> Result<OpenLink, LinkError> {
         let hub = session.peer_identity().clone();
+        let management = self
+            .trust
+            .list()?
+            .into_iter()
+            .find(|pin| pin.identity == hub)
+            .map(|pin| pin.management)
+            .unwrap_or_default();
         let options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
+                link_versions,
+                management,
                 policy: Policy {
                     revision: Counter(INITIAL_REVISION),
                     allow_new_sessions: true,
@@ -600,8 +650,9 @@ impl TestNode {
                 releases: None,
             },
         };
+        let store = self.store.clone();
         self.runtime
-            .spawn(async move { serve_link(link, &hub, served, None, None, None).await });
+            .spawn(async move { serve_link(link, &hub, served, None, None, store).await });
         Ok(OpenLink { driven, link: told })
     }
 
@@ -1584,7 +1635,13 @@ fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
     let rig = Rig::start();
     let node = TestNode::local(Arc::default());
     let id = node.id();
-    let presence = |online: bool, revoked: bool, instances: Value| json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, INSTANCES_FIELD: instances });
+    let presence = |online: bool, revoked: bool, instances: Value| {
+        let mut told = json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, INSTANCES_FIELD: instances });
+        if !revoked {
+            told[MANAGEMENT_FIELD] = OPERATIONAL.into();
+        }
+        told
+    };
     let mut stream = StatusStream::open(&rig);
     // Pair after the opening snapshot, so the presence arrives as a change rather than in it.
     stream.presence(&rig, SESSIONS_EVENT, SELF_NODE);
@@ -1733,6 +1790,42 @@ fn a_node_linked_again_immediately_uses_its_new_hello_policy() {
     );
 }
 
+/// A node whose Caudra speaks another link wire version still proves its
+/// keys, so the hub lists it as needing an update rather than as offline,
+/// until a process of it links again.
+#[test]
+fn a_node_speaking_another_wire_version_is_listed_as_incompatible() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start(Arc::default());
+    node.lose(open);
+    rig.until_online(&id, false);
+    let mut stream = StatusStream::open(&rig);
+    stream.presence(&rig, NODES_EVENT, &id);
+
+    let _refused = node
+        .reconnect_speaking(&rig.hub, BTreeSet::from([WIRE_VERSION + 1]))
+        .unwrap();
+    let told = stream.until(&rig, |event, told| {
+        event == NODE_EVENT && told[NODE_FIELD] == id && told[INCOMPATIBLE_FIELD] == true
+    });
+    let listed = rig.node(&id).unwrap();
+    let _relinked = node.reconnect(&rig.hub).unwrap();
+    let relinked = stream.presence(&rig, NODE_EVENT, &id);
+
+    assert_eq!(told[ONLINE_FIELD], false, "{told}");
+    assert_eq!(
+        (&listed[ONLINE_FIELD], &listed[INCOMPATIBLE_FIELD]),
+        (&json!(false), &json!(true)),
+        "{listed}"
+    );
+    assert_eq!(relinked.get(INCOMPATIBLE_FIELD), None, "{relinked}");
+    assert_eq!(rig.node(&id).unwrap()[INCOMPATIBLE_FIELD], false);
+}
+
 #[test]
 fn a_node_the_hub_revoked_is_told_so_once_it_proves_its_keys() {
     let Linked {
@@ -1814,11 +1907,12 @@ fn link_addresses_omit_loopback_for_remote_nodes(url: &str, kind: NodeKind, adve
 }
 
 /// The next control message the hub sends a node besides the devices
-/// signed in to it, which it tells as a link opens.
+/// signed in to it and the hub accounts it may use, which it tells as a
+/// link opens.
 async fn told(control: &mut Control) -> caudra_link::Result<ControlMessage> {
     loop {
         match control.recv().await {
-            Ok(ControlMessage::SignedIn { .. }) => {}
+            Ok(ControlMessage::SignedIn { .. } | ControlMessage::HubAccounts { .. }) => {}
             heard => return heard,
         }
     }
@@ -2092,6 +2186,7 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
             instances: Vec::new(),
             sessions: BTreeMap::from([(session, announced)]),
             watched: Watched::default(),
+            management: Management::Operational,
         },
     );
 }
@@ -2296,10 +2391,13 @@ mod agents;
 mod connect;
 mod directory;
 mod headless;
+mod hub_accounts;
+mod limits;
 #[cfg(unix)]
 mod mail;
 #[cfg(unix)]
 mod mail_link;
+mod manage;
 #[cfg(unix)]
 mod memory;
 #[cfg(unix)]

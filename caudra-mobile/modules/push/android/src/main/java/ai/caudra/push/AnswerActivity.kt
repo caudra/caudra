@@ -6,31 +6,15 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.util.Base64
 import android.widget.Toast
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import java.security.MessageDigest
-import java.security.SecureRandom
-import java.util.concurrent.TimeUnit
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
 
-private const val NONCE_BYTES = 32
-private const val PROOF_LIMIT = 512L
-private const val TIMEOUT_SECONDS = 8L
-private const val URL64 = Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING
 private const val UNAVAILABLE = "Open the session to review this request."
-private const val CHALLENGE = "/auth/challenge"
 private const val ANSWER_PATH = "/api/devices/self/push/answer/"
 private const val ANSWER_SCHEME = "caudra-answer"
 private const val EXTRA_SESSION = "session"
@@ -42,8 +26,6 @@ internal const val EXTRA_REQUEST = "answer.request"
 private const val PREVIEW_OPTIONS = 4
 private const val ACTION_LIMIT = 3
 private val SESSION_ID = Regex("[a-zA-Z0-9_-]+")
-private val transport = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-  .retryOnConnectionFailure(false).callTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS).build()
 
 internal data class AnswerAction(val label: String, val request: String, val action: String, val index: Int? = null) {
   fun intent(context: Context, instance: String, session: String, title: String, description: String): PendingIntent {
@@ -101,36 +83,9 @@ internal fun credentialAnswer(resultType: Int, send: () -> Unit) {
   if (resultType == BiometricPrompt.AUTHENTICATION_RESULT_TYPE_DEVICE_CREDENTIAL) send()
 }
 
-internal fun provesOrigin(key: ByteArray, server: String, origin: String, nonce: ByteArray, proof: ByteArray): Boolean {
-  val mac = Mac.getInstance("HmacSHA256")
-  mac.init(SecretKeySpec(key, mac.algorithm))
-  for (field in listOf("caudra pairing proof v1".toByteArray(), server.toByteArray(), origin.toByteArray(), nonce)) {
-    mac.update(field)
-    mac.update(0.toByte())
-  }
-  return MessageDigest.isEqual(proof, mac.doFinal())
-}
-
 private fun sendAnswer(context: Context, instance: String, session: String, choice: String): Int {
   require(session.matches(SESSION_ID))
-  val binding = AnswerKeys.read(context, instance) ?: return 0
-  val origin = binding.getString("origin")
-  val url = origin.toHttpUrl()
-  require(url.isHttps && url.toString() == "$origin/" && url.username.isEmpty() && url.password.isEmpty())
-  fun request(path: String, json: String) = Request.Builder().url(url.newBuilder().encodedPath(path).build())
-    .header("Origin", origin).post(json.toRequestBody("application/json".toMediaType()))
-
-  val nonce = ByteArray(NONCE_BYTES).also(SecureRandom()::nextBytes)
-  val challenge = JSONObject().put("device", binding.getString("device")).put("nonce", Base64.encodeToString(nonce, URL64))
-  val proof = transport.newCall(request(CHALLENGE, challenge.toString()).build()).execute().use { response ->
-    if (response.code != 200) return 0
-    val text = response.peekBody(PROOF_LIMIT).string()
-    Base64.decode(JSONObject(text).getString("proof"), URL64)
-  }
-  if (!provesOrigin(Base64.decode(binding.getString("key"), URL64), binding.getString("server"), origin, nonce, proof)) return 0
-  if (binding.toString() != AnswerKeys.read(context, instance)?.toString()) return 0
-  val post = request("$ANSWER_PATH$session", choice).header("Authorization", "Bearer ${binding.getString("token")}").build()
-  return transport.newCall(post).execute().use { it.code }
+  return deviceCall(context, instance, "$ANSWER_PATH$session", body = choice)?.status ?: 0
 }
 
 class AnswerActivity : FragmentActivity() {

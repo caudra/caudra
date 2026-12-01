@@ -12,32 +12,29 @@ import {
   LIVE_OUTPUT_LATER,
   LIVE_OUTPUT_UNAVAILABLE,
   OPENS_SHELL,
-  nestedTail,
   OUTPUT_NOT_HERE,
   outputLabel,
   ownerText,
   SHELL_COMMAND_ACTIONS,
-  sameShell,
+  sameHead,
+  shellBoxRaw,
+  shellBoxText,
   shellCall,
-  shellCommand,
+  shellHead,
   shellOutputText,
   shellRefusal,
-  shellStanding,
   shellTitle,
   shownShell,
   STOP_COMMAND,
   STOP_FOREGROUND_KEEPS,
-  type ShownShell,
+  type ShellHead,
 } from "@/chat/shell-view"
-import { ServicesContext, TranscriptContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
-import type { Subagent } from "@/chat/types"
-import { Clock } from "#web/chat/clock-leaf"
-import { childTranscript, ParentContext, useParent, useSubagent } from "#web/chat/children/source"
+import { ServicesContext, type ChatServices } from "@/chat/transcript"
+import { ParentContext, useParent, useSubagent } from "#web/chat/children/source"
+import { DeferredBody } from "#web/chat/deferred-output"
+import { useFramed } from "@/chat/framed"
 import { ShowInChat } from "#web/chat/show-in-chat"
-import { CallBody } from "#web/chat/tools/bodies/call"
-import { OutputBody } from "#web/chat/tools/bodies/output"
-import { TailWindow } from "#web/chat/tools/window"
-import { parsedOutput } from "@/chat/tools/nested"
+import { FullOutputAction, OutputBox, type BoxStatus } from "#web/chat/tools/output-box"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu } from "#web/components/surfaces/list-card"
 import { SideView, type SideViewMode } from "#web/components/surfaces/side-view"
@@ -51,10 +48,7 @@ import { ActivityTrigger } from "#web/status/activity-chips"
 import { useControl } from "@/headless/use-control"
 import { sessionFeatures, useApp, type ShellTarget } from "@/store"
 
-const META = "shrink-0 text-xs text-muted-foreground tabular-nums"
 const TASKS_PANEL = "tasks"
-/** Where the output of a command a batch or snippet ran keeps what its reader opened. */
-const OUTPUT_SCOPE = "shell-view"
 
 function refusal(error: unknown): never {
   throw shellRefusal(error)
@@ -64,8 +58,9 @@ function refusal(error: unknown): never {
  * way to its task, and, while it runs and the session lets this page, moving
  * it to the background and stopping it once the reader confirms. What an
  * action answered shows under the head. */
-function ShellViewMenu({ sessionId, shell, shown, running, ready }: { sessionId: string; shell: ShellTarget; shown: ShownShell; running: boolean; ready: boolean }) {
+function ShellViewMenu({ sessionId, shell, head, running, ready }: { sessionId: string; shell: ShellTarget; head: ShellHead; running: boolean; ready: boolean }) {
   const router = useRouter({ warn: false })
+  const parent = useContext(ParentContext)
   const control = useApp((state) => sessionFeatures(state, sessionId).includes(SHELL_CONTROL_FEATURE))
   const stopChild = useApp((state) => state.stopChild)
   const stopShell = useApp((state) => state.stopShell)
@@ -73,11 +68,9 @@ function ShellViewMenu({ sessionId, shell, shown, running, ready }: { sessionId:
   const openShell = useApp((state) => state.openShell)
   const acted = useControl()
   const [confirming, setConfirming] = useState(false)
-  const { taskId } = shown
-  const command = shellCommand(shown)
-  const output = shellOutputText(shown)
+  const { taskId, command } = head
   const call = shellCall(shell)
-  const foreground = running && ready && control && taskId === null && shown.item !== null
+  const foreground = running && ready && control && taskId === null && head.inTurn
   const stoppable = running && ready && (taskId !== null || foreground)
   const moveToBackground = () =>
     void acted.run(async () => {
@@ -92,7 +85,7 @@ function ShellViewMenu({ sessionId, shell, shown, running, ready }: { sessionId:
     })
   const actions = offered(
     command === null ? null : { label: COPY_LABELS.copyCommand, icon: CopyIcon, onSelect: () => copy(command, COPY_LABELS.copyCommand) },
-    output === "" ? null : { label: COPY_LABELS.copyOutput, icon: CopyIcon, onSelect: () => copy(output, COPY_LABELS.copyOutput, true) },
+    head.known ? { label: COPY_LABELS.copyOutput, icon: CopyIcon, onSelect: () => copy(shellOutputText(shownShell(parent?.get(), shell)), COPY_LABELS.copyOutput, true) } : null,
     taskId === null || !router
       ? null
       : {
@@ -131,46 +124,45 @@ function Note({ title, children }: { title: string; children?: ReactNode }) {
   )
 }
 
-/** What the command printed: as it prints while it runs, the call's own
- * result once it ended in its turn, and its task's report once it ended in the background. */
-function ShellOutput({ shown, running, streams }: { shown: ShownShell; running: boolean; streams: boolean }) {
-  const { item, nested, taskId, live, report } = shown
-  if (taskId === null && item === null && nested === null) return <Note title={OUTPUT_NOT_HERE} />
-  if (taskId !== null && running && !streams) return <Note title={LIVE_OUTPUT_UNAVAILABLE}>{LIVE_OUTPUT_LATER}</Note>
-  const settled = taskId === null && !running
-  const ranOutput = settled && nested !== null ? parsedOutput(nested.output) : null
-  return (
-    <div className="shell-view-body">
-      {settled && item !== null ? (
-        <CallBody item={item} tier="card" />
-      ) : ranOutput !== null ? (
-        <OutputBody output={ranOutput} scope={OUTPUT_SCOPE} input={nested?.input} />
-      ) : (
-        <TailWindow tail={(taskId === null ? (item?.call.tail ?? nestedTail(shown)) : running ? live?.tail : report?.output) ?? ""} live={running} empty fill />
-      )}
-    </div>
+/** The box that fills the view with what `shell` printed, read at most once a
+ * frame so only the box draws as it prints: what it prints while it runs,
+ * then its result in the same box, or its task's report once it ran in the
+ * background. Its status line tells the time, which the head's pill leaves
+ * out. A result too large to send with its call leaves the box for the whole
+ * of it, read from `pageSession`, once the reader asks. */
+function ShellBox({ shell, head, pageSession }: { shell: ShellTarget; head: ShellHead; pageSession: string | null }) {
+  const parent = useContext(ParentContext)
+  const outputPage = useApp((state) => state.outputPage)
+  const [released, setReleased] = useState(false)
+  const services = useMemo<ChatServices>(
+    () => (pageSession === null ? {} : { sessionId: pageSession, outputPage: (id, handle, offset) => outputPage(pageSession, id, handle, offset) }),
+    [outputPage, pageSession]
   )
+  const key = `${shell.callId}:${shell.lane}:${shell.taskId}`
+  const text = useFramed(parent, (session) => shellBoxText(shownShell(session, shell)), key)
+  const raw = useFramed(parent, (session) => shellBoxRaw(shownShell(session, shell)), key)
+  const { deferred } = head
+  if (released && deferred !== null) {
+    return (
+      <ServicesContext value={services}>
+        <DeferredBody key={deferred.handle} id={shell.callId} deferred={deferred} />
+      </ServicesContext>
+    )
+  }
+  const running = isOpen(head.execution)
+  const status: BoxStatus = running ? { running, label: null, since: head.startedAt } : { running, label: head.duration }
+  return <OutputBox text={text} raw={raw} status={status} cap={null} action={deferred && <FullOutputAction onClick={() => setReleased(true)} />} />
 }
 
-/** The rows around the call that started `shell`, so its result reads its
- * conversation's pages, decisions and services as its card there does. */
-function useOwningRows(sessionId: string, shell: ShellTarget, owner: Subagent | undefined) {
-  const parent = useContext(ParentContext)!
-  const root = useSessionTranscript(sessionId)
-  const outputPage = useApp((state) => state.outputPage)
-  const rowsSessionId = shell.lane === null ? sessionId : (owner?.childSessionId ?? `${sessionId}/${shell.lane}`)
-  const transcript = useMemo(() => (shell.lane === null ? root : childTranscript(parent, shell.lane)), [shell.lane, root, parent])
-  const services = useMemo<ChatServices>(
-    () => ({
-      sessionId: rowsSessionId,
-      rootSessionId: sessionId,
-      childConversation: shell.lane !== null,
-      ...(shell.lane !== null && { lane: shell.lane }),
-      outputPage: (id, handle, offset) => outputPage(rowsSessionId, id, handle, offset),
-    }),
-    [rowsSessionId, sessionId, shell.lane, outputPage]
+/** What the command printed, or why the view cannot show it. */
+function ShellOutput({ shell, head, streams, pageSession }: { shell: ShellTarget; head: ShellHead; streams: boolean; pageSession: string | null }) {
+  if (!head.known) return <Note title={OUTPUT_NOT_HERE} />
+  if (head.taskId !== null && isOpen(head.execution) && !streams) return <Note title={LIVE_OUTPUT_UNAVAILABLE}>{LIVE_OUTPUT_LATER}</Note>
+  return (
+    <div className="shell-view-body">
+      <ShellBox shell={shell} head={head} pageSession={pageSession} />
+    </div>
   )
-  return { transcript, services }
 }
 
 /** What the shell command `shell` of `sessionId` prints, beside or over the
@@ -178,29 +170,24 @@ function useOwningRows(sessionId: string, shell: ShellTarget, owner: Subagent | 
  * how it ended once it did. It stays open after the command ends. A command
  * moved to the background goes on showing here as its task. */
 export function ShellView({ sessionId, shell, mode, ready, seat, actions }: { sessionId: string; shell: ShellTarget; mode: SideViewMode; ready: boolean; seat?: ReactNode; actions?: ReactNode }) {
-  const shown = useParent((session) => shownShell(session, shell), sameShell)
-  const standing = shellStanding(shown)
-  const running = isOpen(standing.execution)
-  const command = shellCommand(shown)
-  const title = shellTitle(command)
+  const head = useParent((session) => shellHead(shownShell(session, shell)), sameHead)
+  const running = isOpen(head.execution)
+  const title = shellTitle(head.command)
   const owner = useSubagent(shell.lane ?? "")
   const streams = useApp((state) => sessionFeatures(state, sessionId).includes(TASK_OUTPUT_FEATURE))
   const taskOutput = useApp((state) => state.taskOutput)
   const openChild = useApp((state) => state.openChild)
   const close = useCallback(() => openChild(sessionId, null), [openChild, sessionId])
-  const { transcript, services } = useOwningRows(sessionId, shell, owner)
-  const { taskId } = shown
-  const startedAt = shown.item?.call.startedAt
+  const { taskId } = head
   useEffect(() => {
     if (taskId !== null && streams) taskOutput(sessionId, { taskId }).catch(() => undefined)
   }, [taskOutput, sessionId, taskId, streams])
-  const head = (
+  const heading = (
     <>
-      <StatusPill size="sm" tone={stateTone(standing.execution)} live={running} label={standing.label} data-testid="shell-state" />
+      <StatusPill size="sm" tone={stateTone(head.execution)} live={running} label={head.label} data-testid="shell-state" />
       <ModeMark background={taskId !== null} />
-      {running && startedAt !== undefined && <Clock since={startedAt} className={META} />}
       <ShowInChat sessionId={sessionId} target={{ kind: "shell", shell }} mode={mode} testId="shell-show-in-chat" />
-      <ShellViewMenu sessionId={sessionId} shell={shell} shown={shown} running={running} ready={ready} />
+      <ShellViewMenu sessionId={sessionId} shell={shell} head={head} running={running} ready={ready} />
       {actions}
       <div className="child-meta">
         {owner && <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{ownerText(owner.label || owner.id)}</span>}
@@ -217,15 +204,11 @@ export function ShellView({ sessionId, shell, mode, ready, seat, actions }: { se
       label={outputLabel(title)}
       icon={SquareTerminalIcon}
       title={title}
-      mono={command !== null}
-      head={head}
+      mono={head.command !== null}
+      head={heading}
       marks={{ "data-testid": "shell-view", "data-call": shell.callId, "data-task": taskId ?? "", "data-running": running }}
     >
-      <TranscriptContext value={transcript}>
-        <ServicesContext value={services}>
-          <ShellOutput shown={shown} running={running} streams={streams} />
-        </ServicesContext>
-      </TranscriptContext>
+      <ShellOutput shell={shell} head={head} streams={streams} pageSession={shell.lane === null ? sessionId : (owner?.childSessionId ?? null)} />
       {seat !== undefined && <div className="child-bar">{seat}</div>}
     </SideView>
   )

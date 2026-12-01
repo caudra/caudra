@@ -10,6 +10,9 @@ const switcherOf = (page: Page) => page.getByTestId(TAB_SWITCHER).filter({ visib
 /** The list of every tab, found while a menu over it hides it from assistive technology, so a wait for it to close holds until it leaves the page. */
 const listOf = (page: Page) => page.getByRole("dialog", { name: ALL_TABS, exact: true, includeHidden: true })
 
+/** The tab a bar below 1024 px shows, leaving out the Home button beside it. */
+export const barTabs = (page: Page) => page.getByRole("tablist", { name: OPEN_TABS, exact: true }).locator('[role="tab"]:not([data-testid="home-tab"])')
+
 /** Whether the tab bar shows one tab and a count that opens the list of every tab, as below 1024 px. */
 async function listsTabs(page: Page): Promise<boolean> {
   return await switcherOf(page).count() > 0
@@ -69,6 +72,6 @@ export async function openNewTab(page: Page, testId: string, touch = false) {
 /** Opens the shown tab's actions: the bar's Tab actions menu within `scope`, or
  * below 1024 px the context menu of the one tab the bar shows. */
 export async function openTabActions(page: Page, scope: Page | Locator = page) {
-  if (await listsTabs(page)) await page.getByRole("tablist", { name: OPEN_TABS, exact: true }).getByRole("tab").click({ button: "right" })
+  if (await listsTabs(page)) await barTabs(page).click({ button: "right" })
   else await scope.getByRole("button", { name: TAB_ACTIONS, exact: true }).click()
 }

@@ -84,6 +84,8 @@ fn options(identity: &PublicIdentity, process_kind: ProcessKind) -> LinkOptions 
             required_features: BTreeSet::new(),
             policy: Policy::default(),
             label: None,
+            management: Default::default(),
+            tenure: None,
         },
         link_epoch: Counter(1),
         authorize: Arc::new(|header| {
@@ -128,6 +130,7 @@ impl MemoryLink {
                 created_at: 0,
                 expires_at: None,
                 revoked_at: None,
+                management: Default::default(),
             })
             .unwrap();
         let acceptor = Acceptor::new(hub, Authority(node.public().clone()));

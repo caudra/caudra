@@ -16,9 +16,35 @@ const = "IDENTITY_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "link-limits"
+path = "caudra-config/src/link_limits.rs"
+const = "LIMITS_VERSION"
+# v1 keeps a node's workload limits beside its hub pins: its own, and the
+# managing hub's with the management revision it set them under. caudra.toml
+# version 9 moved the node's own out of [link].
+kind = "record"
+
+[[tracked]]
 name = "link-hubs"
 path = "caudra-link/src/trust.rs"
 const = "HUBS_VERSION"
+# v2 adds the revision a managing hub's enrollment is checked against.
+# Loading a v1 file starts it at 0. An older build refuses a v2 file.
+kind = "record"
+
+[[tracked]]
+name = "serve-hub-accounts"
+path = "caudra-serve/src/link/hub_accounts.rs"
+const = "HUB_ACCOUNTS_VERSION"
+# v1 lists which of the hub's accounts each node may lease, with no secrets.
+kind = "record"
+
+[[tracked]]
+name = "link-hub-accounts"
+path = "caudra-serve/src/link/hub_leases.rs"
+const = "HUB_LEASES_VERSION"
+# v1 is the node's copy of the hub accounts each paired hub lets it use,
+# names only, so they stay listed while the hub is unreachable.
 kind = "record"
 
 [[tracked]]
@@ -44,7 +70,34 @@ const = "WIRE_VERSION"
 # v6 adds fenced take-over requests, restricted local control links, and the
 # hub's `agent` channel for opening persistent agents. v7 names whom the hub
 # opens each channel for (`on_behalf_of`), which a node that predates it
-# refuses as an unknown field, and the hub's `signed_in` list of devices.
+# refuses as an unknown field, and the hub's `signed_in` list of devices. v8
+# adds the hello's `management` and the `management` message, by which a node
+# tells each hub whether it manages the node.
+kind = "protocol"
+
+[[tracked]]
+name = "link-handshake"
+path = "caudra-link/src/handshake.rs"
+const = "HANDSHAKE_VERSION"
+# The version a link's preamble and handshake confirmations carry, 8 from
+# when it split from WIRE_VERSION. It stays put as WIRE_VERSION rises, so a hub
+# authenticates a node of another wire version before refusing it.
+kind = "protocol"
+
+[[tracked]]
+name = "serve-manage-capabilities"
+path = "caudra-serve/src/manage/mod.rs"
+const = "CAPABILITIES_VERSION"
+# v1 lists the management operations a node answers under `manage/`:
+# `accounts.read`, `accounts.refresh`, `settings.read` and `settings.write`.
+kind = "protocol"
+
+[[tracked]]
+name = "serve-manage-settings-schema"
+path = "caudra-serve/src/manage/settings.rs"
+const = "SCHEMA_VERSION"
+# v1 describes the sections and keys `manage/settings` reads and writes, as
+# `caudra_config::settings::schema` builds them.
 kind = "protocol"
 
 [[tracked]]
@@ -335,6 +388,16 @@ const = "PRE_MEMORY_NODES_VERSION"
 reason = "The nodes.json version before the memory scope, which loading upgrades, fixed history and never written"
 
 [[exempt]]
+path = "caudra-link/src/trust.rs"
+const = "PRE_ENROLLMENT_HUBS_VERSION"
+reason = "The hubs.json version before the management revision, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_MANAGEMENT_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
 path = "caudra-serve/src/link/wake.rs"
 const = "ACP_PROTOCOL_VERSION"
 reason = "ACP protocol version the hub's agent-wake client announces, set by the ACP spec"
@@ -468,3 +531,8 @@ reason = "Excel's limit on the length of a number format, a sheet edit's input b
 path = "caudra-files/src/fs/digest.rs"
 const = "VERSION_BYTES"
 reason = "Length of a file's version token. The serving process computes and checks it on each request and browsers keep it only in memory, so a new length answers 412 like a changed file"
+
+[[exempt]]
+path = "caudra-serve/src/workbench/sheets.rs"
+const = "MAX_CONVERSIONS"
+reason = "How many sheet conversions run at once, a process-local bound whose name only contains VERSION"

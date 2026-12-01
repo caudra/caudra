@@ -5,5 +5,6 @@
   "tasks": "serve#background-work-experimental",
   "nodes": "serve#nodes-in-the-web-ui",
   "devices": "serve#devices",
+  "notifications": "serve#browser-notifications-experimental",
   "webhooks": "messaging#webhooks-and-machine-senders"
 }

@@ -7,7 +7,7 @@ import { isOpen } from "@/chat/calls"
 import { settleCallDecisions } from "@/chat/decisions"
 import { defined, toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
-import { editTurns, NO_TURNS, NO_USAGE, type Turn, type Turns } from "@/chat/turns"
+import { editTurns, NO_TURNS, NO_USAGE, transcriptKeys, type Turn, type Turns } from "@/chat/turns"
 import type { ChatEvent, ChatItem, ChatSession, Decision, MessageItem, ToolItem, Transcript } from "@/chat/types"
 import { TRANSCRIPT_PAGE_MESSAGES, type TaskRun, type TranscriptPage, type TranscriptSaved } from "@/orchestration/model"
 import { MAX_HAVE_ID_BYTES, MAX_HAVE_IDS } from "@/sessions/meta"
@@ -25,6 +25,7 @@ const TOOL_PREFIX = "tool:"
 const DRAFTING = "drafting"
 const AWAITING_APPROVAL = "awaitingApproval"
 const carriedDecisionsSchema = z.object({ caudra: z.object({ decisions: z.array(z.unknown()) }) })
+const indexedSchema = z.object({ caudra: z.object({ messageIndex: z.number() }) })
 const encoder = new TextEncoder()
 const timedMessages = new WeakMap<MessageItem, MessageItem>()
 const detailed = new WeakMap<ToolItem, { live: ToolItem; shown: ToolItem }>()
@@ -48,6 +49,7 @@ export interface HeldPage {
   start: number
   end: number
   updates: readonly SessionUpdate[]
+  notices: NonNullable<TranscriptPage["notices"]>
 }
 
 /** What this page holds of the child's saved history. */
@@ -83,6 +85,8 @@ export interface Injected {
   text: string
   /** The id of the live item it came after, or null for the first. */
   after: string | null
+  /** Told before a rewrite: the next page read holds it under the id the history told anew gave it. */
+  retiring?: true
 }
 
 /** One child's conversation: what streamed live on its session, the saved
@@ -107,8 +111,8 @@ export interface ChildConversation {
   owners: Readonly<Record<string, string>>
   notices: readonly Injected[]
   history: History
-  /** The held pages as a transcript, and the ids they show. */
-  saved: { transcript: ChatSession; ids: Readonly<Record<string, true>> }
+  /** The held pages as a transcript, the ids they show, and the notices they carry. */
+  saved: { transcript: ChatSession; ids: Readonly<Record<string, true>>; notices: readonly Injected[] }
   shown: Transcript
 }
 
@@ -133,7 +137,7 @@ function liveSession(id: string): ChatSession {
   return { ...emptySession(id, null), readiness: "ready" }
 }
 
-const NO_SAVED: ChildConversation["saved"] = { transcript: liveSession(""), ids: {} }
+const NO_SAVED: ChildConversation["saved"] = { transcript: liveSession(""), ids: {}, notices: [] }
 
 /** A child's conversation before any frame of it. One without a session,
  * such as a past `run`, is read from saved pages only, as one saved without ids. */
@@ -264,6 +268,11 @@ function turnEnded(live: ChatSession, now: number | null): ChatSession {
   return { ...live, turn: null, turns: turns.done(), revision: live.revision + 1 }
 }
 
+/** The last message or call the conversation shows, which a notice told before any live item follows. */
+function shownTail({ shown }: ChildConversation): string | null {
+  return transcriptKeys(shown.turns).map(idOf).findLast((id) => id !== null) ?? null
+}
+
 /** One frame of the child's own session, as it streamed, at `now`. Progress
  * is its parent's `childPrefill`, never part of the conversation. A prompt
  * that streams live starts a running turn, which runs until the next prompt
@@ -275,9 +284,9 @@ export function applyLive(conversation: ChildConversation, event: ChatEvent, now
     const told = event.notification.event
     if (told.type === "stream_reset") return compose(streamReset(conversation, told.messageId))
     if (told.type === "injected") {
-      const key = `${INJECTED_PREFIX}${event.notification.eventId ?? conversation.notices.length}`
+      const key = `${INJECTED_PREFIX}${told.message_id ?? event.notification.eventId ?? conversation.notices.length}`
       if (conversation.notices.some((notice) => notice.key === key)) return conversation
-      const notice = { key, text: told.text, after: conversation.arrivals.at(-1) ?? null }
+      const notice = { key, text: told.text, after: conversation.arrivals.at(-1) ?? shownTail(conversation) }
       return compose({ ...conversation, notices: [...conversation.notices, notice] })
     }
     if (told.type === "tool_pending") applied = pendingCall(told.id, told.name)
@@ -335,6 +344,26 @@ function savedEvents(update: SessionUpdate): ChatEvent[] {
   return [{ type: "update", update }, ...carried.map((event): ChatEvent => ({ type: "structured", notification: { sessionId: "", runId: null, event } }))]
 }
 
+/** The injected notices saved pages hold, under the key their live copies
+ * have, each after the last item of an earlier message: first where none is held. */
+function savedNotices(pages: readonly HeldPage[]): Injected[] {
+  const items = pages.flatMap((page) =>
+    page.updates.flatMap((update) => {
+      const id = updateId(update)
+      const indexed = indexedSchema.safeParse(update._meta)
+      return id === null || !indexed.success ? [] : [{ id, index: indexed.data.caudra.messageIndex }]
+    }),
+  )
+  return pages.flatMap((page) =>
+    page.notices.flatMap(({ eventId, event, messageIndex }) => {
+      const told = structuredEventSchema.safeParse(event)
+      if (!told.success || told.data.type !== "injected") return []
+      const after = items.findLast((item) => item.index < messageIndex)?.id ?? null
+      return [{ key: `${INJECTED_PREFIX}${told.data.message_id ?? eventId}`, text: told.data.text, after }]
+    }),
+  )
+}
+
 function savedOf(pages: readonly HeldPage[]): ChildConversation["saved"] {
   const events = pages.flatMap((page) => page.updates.flatMap(savedEvents))
   const transcript = reduce(liveSession(""), events)
@@ -343,7 +372,7 @@ function savedOf(pages: readonly HeldPage[]): ChildConversation["saved"] {
     const id = idOf(key)
     if (id !== null) ids[id] = true
   }
-  return { transcript, ids }
+  return { transcript, ids, notices: savedNotices(pages) }
 }
 
 /** The live calls that wait on an ask, and the messages that own them. */
@@ -374,6 +403,7 @@ function rewrite(conversation: ChildConversation, invocationId: string | null, t
     verdicts: {},
     owners: Object.fromEntries(Object.entries(conversation.owners).filter(([id]) => asking.has(id))),
     discarded,
+    notices: conversation.notices.map((notice): Injected => ({ ...notice, retiring: true })),
     history: { ...EMPTY_HISTORY, invocationId, told },
     saved: NO_SAVED,
   }
@@ -422,7 +452,7 @@ export function applyPage(conversation: ChildConversation, read: PageRead, page:
   const start = pageStart(page, read)
   const end = page.end ?? page.nextCursor ?? page.total ?? start
   const updates = page.stableIds ? (page.updates as SessionUpdate[]) : positionalIds(page.updates as SessionUpdate[], start)
-  const pages = insertPage(history.pages, { start, end, updates })
+  const pages = insertPage(history.pages, { start, end, updates, notices: page.notices ?? [] })
   const saved = new Set(page.saved)
   const verdicts = { ...conversation.verdicts }
   for (const id of read.have) verdicts[id] = saved.has(id) ? "saved" : "newer"
@@ -432,6 +462,7 @@ export function applyPage(conversation: ChildConversation, read: PageRead, page:
   return compose({
     ...conversation,
     verdicts,
+    notices: conversation.notices.filter((notice) => notice.retiring === undefined),
     history: {
       ...history,
       reading: null,
@@ -623,9 +654,19 @@ function withLiveDetail(saved: ToolItem, live: ToolItem): ToolItem {
   const decisions = mergedDecisions(saved.decisions, live.decisions, ended)
   const tail = call.tail ?? (ended ? undefined : live.call.tail)
   const childTails = call.childTails ?? (ended ? undefined : live.call.childTails)
-  const carried = output !== call.structured?.output || decisions !== saved.decisions || tail !== call.tail || childTails !== call.childTails
+  const printedLines = call.printedLines ?? (ended ? undefined : live.call.printedLines)
+  const childLines = call.childLines ?? (ended ? undefined : live.call.childLines)
+  const carried =
+    output !== call.structured?.output ||
+    decisions !== saved.decisions ||
+    tail !== call.tail ||
+    childTails !== call.childTails ||
+    printedLines !== call.printedLines ||
+    childLines !== call.childLines
   const structured = output === undefined ? undefined : { ...call.structured, output }
-  const shown = carried ? { ...saved, ...defined({ decisions }), call: { ...call, ...defined({ structured, tail, childTails }) } } : saved
+  const shown = carried
+    ? { ...saved, ...defined({ decisions }), call: { ...call, ...defined({ structured, tail, childTails, printedLines, childLines }) } }
+    : saved
   detailed.set(saved, { live, shown })
   return shown
 }
@@ -636,11 +677,14 @@ function noticeTurn(id: string): Turn {
 
 /** The transcript the saved pages and the live items make: saved items by
  * their order on the pages, then live items newer than the whole snapshot
- * in arrival order, each injected notice after the item it followed. Turns
- * whose items did not change stay the same objects. */
+ * in arrival order, each injected notice after the item it followed, a
+ * notice the pages carry drawn once, where they place it. Turns whose items
+ * did not change stay the same objects. */
 export function compose(conversation: ChildConversation): ChildConversation {
-  const { live, saved, history, notices, paged, verdicts } = conversation
+  const { live, saved, history, paged, verdicts } = conversation
   const previous = conversation.shown
+  const carried = new Set(saved.notices.map((notice) => notice.key))
+  const notices = paged ? [...saved.notices, ...conversation.notices.filter((notice) => !carried.has(notice.key))] : conversation.notices
   if (!paged && !history.dropped && notices.length === 0 && Object.keys(verdicts).length === 0) {
     return { ...conversation, shown: { entities: live.entities, turns: live.turns, openCalls: [], revision: previous.revision + 1 } }
   }

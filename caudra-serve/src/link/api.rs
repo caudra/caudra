@@ -21,7 +21,7 @@ use url::{Url, form_urlencoded};
 
 #[cfg(test)]
 use super::registry::node_id;
-use super::{LinkHub, NodeKind, memory_api};
+use super::{LinkHub, NodeKind, hub_accounts, memory_api};
 use crate::Peer;
 use crate::access::Scope;
 use crate::auth::Principal;
@@ -87,6 +87,18 @@ pub(crate) struct NodeView {
     pub created_at: Option<u64>,
     pub last_seen: Option<u64>,
     pub revoked_at: Option<u64>,
+    /// The node lets this hub manage it, which a process of this machine
+    /// always does.
+    #[serde(default)]
+    pub managed: bool,
+    /// No hub manages the node, after it paired with `--no-manage`, ran
+    /// `caudra link manage --none`, or its managing hub's pin went.
+    #[serde(default)]
+    pub no_manage: bool,
+    /// A process of the node last tried to link speaking another link wire
+    /// version, so the node or this hub needs a Caudra update.
+    #[serde(default)]
+    pub incompatible: bool,
 }
 
 /// One process of a node with a link open.
@@ -153,9 +165,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(INVITATIONS_PATH, post(invite))
         .route(NODE_PATH, patch(change).delete(revoke))
         .merge(memory_api::routes())
+        .merge(hub_accounts::routes())
 }
 
-fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {
+pub(super) fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {
     state.nodes.links().map_err(|unavailable| {
         Box::new((StatusCode::SERVICE_UNAVAILABLE, format!("{unavailable}\n")).into_response())
     })

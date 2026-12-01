@@ -25,9 +25,15 @@ const UNLOADED_FONTS = "The text was measured before its fonts loaded."
 const loadedTexts = new Set<unknown>()
 /** The fields the pinned restore gives an element that sets none of them. */
 const DEFAULT_FIELDS = { x: 0, y: 0, angle: 0, strokeWidth: 2, roughness: 1, backgroundColor: "transparent", fillStyle: "solid" }
+const TEXT = "text"
+/** The side of a shape a skeleton makes without a size, as the pinned version makes it. */
+const SHAPE_SIDE = 100
+/** The start of the id the stand-in gives an element whose skeleton names none. */
+const MADE_ID = "made-"
 
-type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number; fileId?: string }
-type Text = { text: string; fontFamily: number; fontSize: number; lineHeight?: number }
+type Element = { id: string; type?: string; text?: unknown; isDeleted?: boolean; x?: number; y?: number; width?: number; height?: number; angle?: number; fileId?: string; version?: number; versionNonce?: number }
+type Text = { type?: string; text: string; fontFamily: number; fontSize: number; lineHeight?: number }
+type Skeleton = Record<string, unknown> & { type?: string; id?: string }
 type Picture = {
   type: string
   data: { elements: readonly Element[]; files: Record<string, { id: string; mimeType: string; dataURL: string }> }
@@ -132,6 +138,13 @@ function loadImages({ data, config }: Picture): void {
   }
 }
 
+/** Whether the pinned reconcile keeps `local` over `remote`: the newer version, and on a tie the
+ * lower nonce, or the local one with the same nonce. */
+function keepsLocal(local: Element, remote: Element): boolean {
+  const [mine, theirs] = [local.version ?? 0, remote.version ?? 0]
+  return mine > theirs || (mine === theirs && (local.versionNonce ?? 0) <= (remote.versionNonce ?? 0))
+}
+
 /** A main menu entry the stand-in draws by its name. */
 function menuItem(name: string) {
   return () => createElement("span", { "data-menu-item": name })
@@ -142,11 +155,13 @@ const FILED_STATE = ["viewBackgroundColor", "gridSize", "gridStep", "gridModeEna
 
 /** Stands in for Excalidraw, whose canvas export the test DOM cannot run: restoring gives an element
  * the pinned defaults of the fields it lacks, placing it at the origin, unturned, and deletes what it
- * cannot see when asked; a text measures `GLYPH_WIDTH` for each character of its longest line, and
+ * cannot see when asked; a skeleton of a shape makes the shape, `SHAPE_SIDE` square unless it sets a
+ * size; a text measures `GLYPH_WIDTH` for each character of its longest line, and
  * its lines at its font size and line height; it must have loaded its fonts first, which load at once, unless it is in the local Helvetica; and a picture loads its images,
  * is recorded, and starts with the same bytes. The editor records the props it draws with, which
- * `shownDrawings.editor` holds, and draws its children; an element made anew is one version on; and
- * a file is the elements and the filed state as JSON. */
+ * `shownDrawings.editor` holds, and draws its children; an element made anew is one version on;
+ * reconcile keeps each remote element in its order, or the local one the pinned version rule keeps,
+ * then the local elements the remote lacks; and a file is the elements and the filed state as JSON. */
 void mock.module("@excalidraw/excalidraw", () => ({
   Fonts: {
     registered: shownDrawings.fonts,
@@ -157,8 +172,10 @@ void mock.module("@excalidraw/excalidraw", () => ({
   },
   FONT_FAMILY: { Helvetica: HELVETICA },
   getCommonBounds: commonBounds,
-  convertToExcalidrawElements: (texts: readonly Text[]) =>
-    texts.map((text) => {
+  convertToExcalidrawElements: (skeletons: readonly (Text | Skeleton)[]) =>
+    skeletons.map((skeleton, index) => {
+      if (skeleton.type !== TEXT) return { ...DEFAULT_FIELDS, width: SHAPE_SIDE, height: SHAPE_SIDE, version: 1, versionNonce: index, isDeleted: false, ...skeleton, id: (skeleton as Skeleton).id ?? `${MADE_ID}${index}` }
+      const text = skeleton as Text
       if (text.fontFamily !== HELVETICA && !loadedTexts.has(text.text)) throw new Error(UNLOADED_FONTS)
       const lines = text.text.split("\n")
       return { ...text, width: Math.max(...lines.map((line) => line.length)) * GLYPH_WIDTH, height: lines.length * text.fontSize * (text.lineHeight ?? LINE_HEIGHT) }
@@ -180,6 +197,15 @@ void mock.module("@excalidraw/excalidraw", () => ({
   }),
   viewportCoordsToSceneCoords: ({ clientX, clientY }: { clientX: number; clientY: number }) => ({ x: clientX, y: clientY }),
   getNonDeletedElements: (elements: readonly Element[]) => elements.filter(({ isDeleted }) => !isDeleted),
+  reconcileElements: (local: readonly Element[], remote: readonly Element[]) => {
+    const mine = new Map(local.map((element) => [element.id, element]))
+    const merged = remote.map((element) => {
+      const kept = mine.get(element.id)
+      return kept && keepsLocal(kept, element) ? kept : element
+    })
+    const ids = new Set(merged.map(({ id }) => id))
+    return [...merged, ...local.filter(({ id }) => !ids.has(id))]
+  },
   newElementWith: (element: Element & { version?: number }, updates: Partial<Element>) => ({ ...element, ...updates, version: (element.version ?? 0) + 1 }),
   CaptureUpdateAction: { IMMEDIATELY: "IMMEDIATELY", NEVER: "NEVER", EVENTUALLY: "EVENTUALLY" },
   serializeAsJSON: (elements: readonly Element[], appState: Record<string, unknown>, files: Record<string, unknown>, type: string) =>

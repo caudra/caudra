@@ -15,6 +15,7 @@ use caudra_storage::mail::{InboxEntry, InboxKind, InboxQuery, MailQueue};
 use caudra_storage::messages::{ListedCommission, WorkItem};
 use tokio::task;
 
+use super::ledger::Stamp;
 use super::triggers::{Alert, Payload};
 use crate::link::LinkHub;
 
@@ -114,6 +115,14 @@ struct Seen {
     capped: bool,
 }
 
+impl Seen {
+    /// Whether nothing of this kind waits for review, unknown when more
+    /// waited than were read.
+    fn empty(&self) -> Option<bool> {
+        (!self.capped).then_some(self.waiting.is_empty())
+    }
+}
+
 /// What waited in the inbox when the server last read it, and when it reads
 /// it next.
 pub(super) struct Reviews {
@@ -144,6 +153,15 @@ impl Reviews {
     /// The inbox could not be read, so it is read again at its next change.
     pub(super) fn skip(&mut self) {
         self.due = None;
+    }
+
+    /// Whether the last read found nothing waiting for review. Paused work
+    /// counts items paused for other reasons than screening in its total, so
+    /// only what was read tells, and a capped read cannot.
+    pub(super) fn nothing_waits(&self) -> bool {
+        self.seen
+            .as_ref()
+            .is_some_and(|seen| seen.values().all(|seen| seen.empty() == Some(true)))
     }
 
     /// What waits now: a push's title when anything began to wait since the
@@ -181,8 +199,8 @@ impl Reviews {
     }
 }
 
-/// The push for the inbox titled `title`.
-pub(super) fn payload(title: &str) -> Result<Vec<u8>, serde_json::Error> {
+/// The push for the inbox titled `title`, stamped `stamp`.
+pub(super) fn payload(title: &str, stamp: &Stamp) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&Payload {
         id: REVIEW_ID.to_owned(),
         detail: None,
@@ -191,6 +209,9 @@ pub(super) fn payload(title: &str) -> Result<Vec<u8>, serde_json::Error> {
         body: Alert::Review.body(),
         url: INBOX_URL.to_owned(),
         quiet: false,
+        seq: stamp.seq,
+        at: stamp.at,
+        alert: Alert::Review,
     })
 }
 
@@ -298,7 +319,9 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{INBOX_URL, REVIEW_ID, Reviews, SETTLE, Waits, payload, reviews};
+    use super::{INBOX_URL, MAX_READ, REVIEW_ID, Reviews, SETTLE, Waits, payload, reviews};
+    use crate::push::ledger::Stamp;
+    use crate::push::ledger::wire::{ALERT_FIELD, AT, AT_FIELD, SEQ, SEQ_FIELD};
     use crate::push::triggers::REVIEW_BODY;
 
     const ALIAS: &str = "deployer";
@@ -316,6 +339,7 @@ mod tests {
     const TITLE_FIELD: &str = "title";
     const BODY_FIELD: &str = "body";
     const URL_FIELD: &str = "url";
+    const REVIEW_ALERT: &str = "review";
 
     #[derive(Clone, Copy, Debug)]
     enum Case {
@@ -400,17 +424,23 @@ mod tests {
 
         let told = reviews.read(waits.clone()).unwrap();
 
-        let sent = payload(&told).unwrap();
+        let sent = payload(&told, &Stamp { seq: SEQ, at: AT }).unwrap();
         let read: Value = serde_json::from_slice(&sent).unwrap();
         let shown = String::from_utf8(sent).unwrap();
         assert_eq!(read[TITLE_FIELD], title);
         assert_eq!(read[BODY_FIELD], REVIEW_BODY);
         assert_eq!(read[ID_FIELD], REVIEW_ID);
         assert_eq!(read[URL_FIELD], INBOX_URL);
+        assert_eq!(read[SEQ_FIELD], SEQ);
+        assert_eq!(read[AT_FIELD], AT);
+        assert_eq!(read[ALERT_FIELD], REVIEW_ALERT);
+        assert!(!reviews.nothing_waits());
         for withheld in [SECRET, HELD_SCREENED, POLICY_HOLD, HELD_SCREENED_WORK] {
             assert!(!shown.contains(withheld), "{shown}");
         }
         assert_eq!(reviews.read(waits), None);
+        assert_eq!(reviews.read(Vec::new()), None);
+        assert!(reviews.nothing_waits());
     }
 
     #[test]
@@ -468,6 +498,28 @@ mod tests {
         );
 
         assert_eq!(reviews.read(read), None);
+    }
+
+    /// Work paused for another reason than screening waits for no review,
+    /// so the inbox reads empty once nothing else waits, unless more work
+    /// waited than was read.
+    #[test_case(1, true ; "read_whole")]
+    #[test_case(MAX_READ + 1, false ; "more_paused_than_read")]
+    fn the_inbox_reads_empty_with_only_work_paused_for_another_reason(
+        paused_total: usize,
+        empty: bool,
+    ) {
+        let mut reviews = seeded();
+        let read = super::reviews(
+            whole(Vec::new()),
+            whole(Vec::new()),
+            (vec![paused(COMPLETION_REQUIRED)], paused_total),
+            |_| None,
+        );
+
+        reviews.read(read);
+
+        assert_eq!(reviews.nothing_waits(), empty);
     }
 
     #[test_case(&[ROW, OTHER_ROW], 3, &[OTHER_ROW, THIRD_ROW], 2, None; "one_moving_in_after_the_owner_handled_one")]

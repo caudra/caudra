@@ -71,9 +71,9 @@ test("a pinned tab comes back pinned in the next page, and unpins there", () => 
   first.getState().pinCenterTab(tabId(TERMINAL))
 
   const second = store(storage)
-  expect(second.getState().center.groups.main).toMatchObject({ tabs: [tabId(TERMINAL), HOME_TAB], pinned: 1 })
+  expect(second.getState().center.groups.main).toMatchObject({ tabs: [HOME_TAB, tabId(TERMINAL)], pinned: 2 })
   second.getState().unpinCenterTab(tabId(TERMINAL))
-  expect(store(storage).getState().center.groups.main!.pinned).toBeUndefined()
+  expect(store(storage).getState().center.groups.main!.pinned).toBe(1)
 })
 
 test("chats side by side come back in the next page, the one focused last still focused", () => {

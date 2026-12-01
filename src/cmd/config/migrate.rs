@@ -303,10 +303,12 @@ mod tests {
         UpgradableFile {
             format: &BEHIND,
             validate: accepts,
+            before_rewrite: None,
         },
         UpgradableFile {
             format: &CURRENT_FORMAT,
             validate: accepts,
+            before_rewrite: None,
         },
     ];
 

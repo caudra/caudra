@@ -185,6 +185,7 @@ impl AutomationHandle {
             history.push(Message::observation(text.clone()));
             let _ = event_tx.send(AgentEvent::Injected {
                 text,
+                message_id: history.message_ids().next_back(),
                 task_event: None,
                 peer_event: None,
                 automation_event: None,

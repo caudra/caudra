@@ -2,16 +2,40 @@
 //! edit touches one key, keeps the rest of the file as written, and commits only while the file
 //! still holds what was read and still loads.
 
+use std::fmt::{self, Debug, Formatter};
 use std::path::Path;
 
+use caudra_storage::private_file::FileRevision;
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
-use crate::config_file::{CONFIG_FORMAT, ConfigFileError};
+use crate::atomic_file::Locking;
+use crate::config_file::{CONFIG_FORMAT, ConfigFileError, parse_project};
 use crate::global_file::{GlobalDocument, GlobalFileError};
 use crate::migration;
+use crate::settings::REDACTED;
 use crate::toml_document::set_value;
 
 const UNEXPECTED_LAYOUT: &str = "a table on the way to the key is not a table";
+
+/// One key of the table at `table` set to `value`, or removed when `value` is `None`. A debug
+/// print never shows the value, which may be a credential.
+#[derive(Clone)]
+pub struct KeyChange<'a> {
+    pub table: &'a [&'a str],
+    pub key: &'a str,
+    pub value: Option<Value>,
+}
+
+impl Debug for KeyChange<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeyChange")
+            .field("table", &self.table)
+            .field("key", &self.key)
+            .field("value", &self.value.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GlobalSettingsFile {
@@ -30,6 +54,11 @@ impl GlobalSettingsFile {
 
     pub fn document(&self) -> &DocumentMut {
         &self.file.document
+    }
+
+    /// What the file held when it was read, which every edit commits against.
+    pub fn revision(&self) -> &FileRevision {
+        &self.file.revision
     }
 
     /// `key` of the table at `table` as written, `None` while unset. An empty `table` is the root.
@@ -56,21 +85,34 @@ impl GlobalSettingsFile {
         key: &str,
         value: Option<Value>,
     ) -> Result<Self, GlobalFileError> {
+        self.edit_all([KeyChange { table, key, value }], Locking::BestEffort)
+    }
+
+    /// Every change in one write, or none of them when one is refused.
+    pub fn edit_all<'a>(
+        &self,
+        changes: impl IntoIterator<Item = KeyChange<'a>>,
+        locking: Locking,
+    ) -> Result<Self, GlobalFileError> {
         let mut document = self.file.document.clone();
-        let edited = match value {
-            Some(value) => created_table(&mut document, table).map(|parent| {
-                set_value(parent, key, value);
-            }),
-            None => {
-                removed(&mut document, table, key);
-                Ok(())
-            }
-        };
-        edited.map_err(|()| GlobalFileError::Invalid {
-            path: self.file.path.clone(),
-            message: UNEXPECTED_LAYOUT.into(),
-        })?;
-        self.file.commit(&document).map(|file| Self { file })
+        for KeyChange { table, key, value } in changes {
+            let edited = match value {
+                Some(value) => created_table(&mut document, table).map(|parent| {
+                    set_value(parent, key, value);
+                }),
+                None => {
+                    removed(&mut document, table, key);
+                    Ok(())
+                }
+            };
+            edited.map_err(|()| GlobalFileError::Invalid {
+                path: self.file.path.clone(),
+                message: UNEXPECTED_LAYOUT.into(),
+            })?;
+        }
+        self.file
+            .commit_with(&document, locking)
+            .map(|file| Self { file })
     }
 }
 
@@ -81,11 +123,13 @@ pub struct ProjectSettings {
 }
 
 impl ProjectSettings {
-    /// A missing file sets nothing.
+    /// A missing file sets nothing. A file the project loader refuses is refused here too, so
+    /// no key reads a shape the config cannot hold.
     pub fn load(path: &Path) -> Result<Self, ConfigFileError> {
         let Some(loaded) = migration::read(path, &CONFIG_FORMAT)? else {
             return Ok(Self::default());
         };
+        parse_project(path, &loaded.text)?;
         toml::from_str(&loaded.text)
             .map(|table| Self { table })
             .map_err(|source| ConfigFileError::Invalid {
@@ -96,10 +140,15 @@ impl ProjectSettings {
 
     /// Whether the file sets `key` of the table at `table`. An empty `table` is the root.
     pub fn sets(&self, table: &[&str], key: &str) -> bool {
+        self.get(table, key).is_some()
+    }
+
+    /// What the file sets `key` of the table at `table` to. An empty `table` is the root.
+    pub fn get(&self, table: &[&str], key: &str) -> Option<&toml::Value> {
         table
             .iter()
-            .try_fold(&self.table, |current, name| current.get(*name)?.as_table())
-            .is_some_and(|current| current.contains_key(key))
+            .try_fold(&self.table, |current, name| current.get(*name)?.as_table())?
+            .get(key)
     }
 }
 
@@ -159,10 +208,11 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::config_file::CONFIG_FILE;
+    use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
+    use crate::config_version::CONFIG_VERSION_KEY;
 
     const ORIGINAL: &str =
-        "# my settings\nversion = 8\n\n[ui]\n# keep this\ntheme = \"dark\" # trailing\n";
+        "# my settings\nversion = 9\n\n[ui]\n# keep this\ntheme = \"dark\" # trailing\n";
     const UI: &str = "ui";
     const SCROLLBAR: &str = "scrollbar";
     const THEME: &str = "theme";
@@ -203,6 +253,31 @@ mod tests {
             .remove(&[], ALWAYS_FAST)
             .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), ORIGINAL);
+    }
+
+    /// The first edit stamps the version, so the second does not take the file for one
+    /// waiting for its upgrade.
+    #[test_case(None; "no_file")]
+    #[test_case(Some(""); "an_empty_file")]
+    fn a_new_file_takes_the_current_version(contents: Option<&str>) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        if let Some(contents) = contents {
+            fs::write(&path, contents).unwrap();
+        }
+        GlobalSettingsFile::load(&path)
+            .unwrap()
+            .set(&[], ALWAYS_FAST, Value::from(true))
+            .unwrap();
+        GlobalSettingsFile::load(&path)
+            .unwrap()
+            .set(&[UI], SCROLLBAR, Value::from(false))
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with(&format!("{CONFIG_VERSION_KEY} = {CONFIG_VERSION}\n")),
+            "{text}"
+        );
     }
 
     #[test]

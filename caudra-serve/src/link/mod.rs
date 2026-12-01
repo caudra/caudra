@@ -11,6 +11,10 @@ mod controls;
 mod dial;
 mod directory;
 mod headless;
+mod hub_accounts;
+mod hub_leases;
+mod lease_work;
+mod limits;
 mod linked;
 mod lists;
 mod mail;
@@ -45,8 +49,9 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
-    PUNCH_FEATURE, Policy, ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
+    Inventory, InventorySession, LeaseOutcome, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS,
+    MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
+    StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -54,9 +59,11 @@ use caudra_link::todos::TodoSummary;
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
     Acceptor, AddressKind, ChannelKind, CloseCode, Driver, HubAddress, HubAuthenticator,
-    Invitation, Link, LinkError, LinkOptions, NodeIdentity, PublicIdentity, Session, WIRE_VERSION,
+    Invitation, Link, LinkError, LinkOptions, Management, NodeIdentity, PublicIdentity, Session,
+    WIRE_VERSION,
 };
 use caudra_storage::StateDir;
+use caudra_storage::accounts::AccountName;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
@@ -66,6 +73,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::{self, JoinSet};
+use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
@@ -102,8 +110,12 @@ use directory::announced_name;
 pub(crate) use headless::machine_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
-    NodePolicy, hub_lines, hub_status, pair_hub, remove_hub,
+    NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub,
 };
+use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading};
+use lease_work::{InFlight, LeaseWork, LinkWork};
+pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
+pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
 use linked::{HubLink, LinkedNode};
 use lists::{Heard, Watched, listed};
@@ -127,6 +139,9 @@ use registry::{NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
 
 const IDLE: &str = "idle";
+/// How often each link reads the hub's accounts again, so a key replaced or
+/// removed by another process withdraws what was lent of it.
+const VAULT_REREAD_EVERY: Duration = Duration::from_secs(15);
 const WORKING: &str = "working";
 const BLOCKED: &str = "blocked";
 const BLOCKED_ON_PERMISSION: &str = "blocked_on_permission";
@@ -207,16 +222,25 @@ struct Pairing {
 }
 
 impl Pairing {
-    /// The scopes node `id` holds while it may link, saving the name `label`
-    /// gives it when it has none yet; `None` once it may not.
-    fn admit(&self, id: &str, label: Option<&NodeLabel>) -> Option<BTreeSet<Scope>> {
+    /// The scopes node `id` holds while it may link, and whether it lets
+    /// this hub manage it, as its record holds once `label`, the name it
+    /// gives itself when it has none yet, and `management` and `tenure`,
+    /// what it tells, are saved; `None` once it may not.
+    fn admit(
+        &self,
+        id: &str,
+        label: Option<&NodeLabel>,
+        management: Management,
+        tenure: Option<&Locator>,
+    ) -> Option<(BTreeSet<Scope>, Management)> {
         if self.registry.revoked(id) {
             return None;
         }
-        if let Some(label) = label
-            && let Err(error) = self.registry.name(id, label.as_str())
+        if let Err(error) = self
+            .registry
+            .told(id, label.map(NodeLabel::as_str), management, tenure)
         {
-            tracing::warn!(node = %id, %error, "could not save the name a node gave itself");
+            tracing::warn!(node = %id, %error, "could not save what a node told of itself");
         }
         self.registry
             .list()
@@ -226,7 +250,7 @@ impl Pairing {
             .ok()?
             .into_iter()
             .find(|record| record.id == id)
-            .map(|record| record.scopes)
+            .map(|record| (record.scopes, record.management))
     }
 }
 
@@ -348,6 +372,9 @@ struct Linked {
     instances: Vec<Attached>,
     sessions: BTreeMap<SessionId, Announced>,
     watched: Watched,
+    /// Whether the node lets this hub manage it, as its record held once
+    /// what it last told was saved: always for a process of this machine.
+    management: Management,
 }
 
 /// Why a server links no process. It opens its key and its paired nodes
@@ -402,6 +429,11 @@ pub(crate) struct LinkHub {
     /// Where the server's own sessions, and those of the processes sharing its state, are
     /// saved.
     store: StateDir,
+    /// Which of the hub's accounts each node may use.
+    hub_accounts: Arc<HubAccountsStore>,
+    /// The lease requests and quota readings the hub works on for its
+    /// nodes, and the lends they share.
+    lease_work: LeaseWork,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -420,6 +452,7 @@ impl LinkHub {
         let root = persistent.canonicalize().map_err(LinkError::Io)?;
         let identity = NodeIdentity::load_or_create(&root)?;
         let public = identity.public().clone();
+        let hub_accounts = Arc::new(HubAccountsStore::open(&root.join(SERVE_DIRECTORY))?);
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),
@@ -447,6 +480,8 @@ impl LinkHub {
             inbox: watch::channel(0).0,
             moves: Mutex::default(),
             store: StateDir::from_path(root),
+            hub_accounts,
+            lease_work: LeaseWork::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         })
@@ -641,6 +676,9 @@ impl LinkHub {
                     .attach(&id, kind, epoch, &negotiated.peer, &link, carries)
                     .await
                 {
+                    if kind == NodeKind::Remote {
+                        self.forget_stale_accounts(&id).await;
+                    }
                     let seen = seen.filter(|_| {
                         carries == Carries::Channels
                             && kind == NodeKind::Remote
@@ -661,9 +699,14 @@ impl LinkHub {
                         }, if carries == Carries::Channels && negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
                         () = self.offer_direct(&link), if carries == Carries::Channels && kind == NodeKind::Remote && negotiated.peer.features.contains(DIRECT_FEATURE) => {}
                         () = self.tell_signed_in(&link), if carries == Carries::Channels => {}
+                        () = self.tell_hub_accounts(&id, &link), if carries == Carries::Channels && kind == NodeKind::Remote => {}
                     }
                 }
                 Some(instance)
+            }
+            Err(LinkError::Closed(CloseCode::VersionMismatch)) if kind == NodeKind::Remote => {
+                self.note_incompatible(&id);
+                None
             }
             Err(error) => {
                 tracing::debug!(node = %id, %error, "a link ended before its hello");
@@ -741,6 +784,103 @@ impl LinkHub {
                 return;
             }
         }
+    }
+
+    /// Tells the node at the other end of `link` which of the hub's
+    /// accounts it may use, and again each time that changes, withdrawing
+    /// first the lease of each account it lost and of each key the hub
+    /// replaced. Reads the hub's accounts again every [`VAULT_REREAD_EVERY`]
+    /// too, as another process may change them. Ends once the link refused
+    /// a message.
+    async fn tell_hub_accounts(self: &Arc<Self>, id: &str, link: &HubLink) {
+        let mut changes = self.hub_accounts.changes();
+        let mut rereads = time::interval(VAULT_REREAD_EVERY);
+        rereads.reset();
+        rereads.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut told: Option<Lending> = None;
+        loop {
+            changes.borrow_and_update();
+            let (links, node) = (Arc::clone(self), id.to_owned());
+            match blocking(move || hub_accounts::lent_to(&links, &node)).await {
+                Ok(Ok(lending)) if told.as_ref() != Some(&lending) => {
+                    let before = told.take().unwrap_or_default();
+                    let withdrawn = before.accounts.iter().filter(|held| {
+                        let key = (held.provider.clone(), held.account.clone());
+                        !lending.accounts.contains(held)
+                            || lending.keys.get(&key) != before.keys.get(&key)
+                    });
+                    let messages = withdrawn
+                        .map(|held| Message::LeaseRevoked {
+                            provider: held.provider.clone(),
+                            account: held.account.clone(),
+                        })
+                        .chain(
+                            (before.accounts != lending.accounts
+                                || before.tenure != lending.tenure)
+                                .then(|| Message::HubAccounts {
+                                    tenure: lending.tenure.clone(),
+                                    accounts: lending.accounts.clone(),
+                                }),
+                        );
+                    for message in messages {
+                        if let Err(error) = link.link.control().send(message) {
+                            link.close(error.close_code());
+                            return;
+                        }
+                    }
+                    told = Some(lending);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => {
+                    tracing::warn!(node = %id, "could not read which hub accounts a node may use");
+                }
+            }
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() {
+                    return;
+                },
+                _ = rereads.tick() => {}
+            }
+        }
+    }
+
+    /// Keeps what node `id` read of the quota of a hub account it may use,
+    /// under `in_flight`, the place a bound let it in.
+    fn note_quota_reading(
+        self: &Arc<Self>,
+        id: &str,
+        in_flight: InFlight,
+        provider: String,
+        account: String,
+        observed_at_ms: u64,
+        windows: Vec<QuotaWindowReading>,
+    ) {
+        let (links, node) = (Arc::clone(self), id.to_owned());
+        tokio::spawn(blocking(move || {
+            let _in_flight = in_flight;
+            let Ok(account) = AccountName::new(account) else {
+                return;
+            };
+            let allowed = hub_accounts::managed_in(&links, &node)
+                .ok()
+                .flatten()
+                .is_some_and(|tenure| {
+                    links
+                        .hub_accounts
+                        .allows(&node, &tenure, &provider, account.as_str())
+                });
+            if !allowed {
+                return;
+            }
+            let reading = NodeReading {
+                node: node.clone(),
+                observed_at_ms,
+                windows,
+            };
+            links
+                .hub_accounts
+                .note_reading(&node, Assignment { provider, account }, reading);
+        }));
     }
 
     /// Offers the node at the other end of `link` punch round `round` and
@@ -843,7 +983,8 @@ impl LinkHub {
                 attached.link.clone(),
                 Arc::clone(&self.auth),
             ));
-            return NodeLookup::Found(node, linked.scopes.clone());
+            let managed = linked.management == Management::Managing;
+            return NodeLookup::Found(node, Scope::held(linked.scopes.clone(), managed));
         }
         let pairing = Arc::clone(&self.pairing);
         match blocking(move || pairing.registry.list()).await {
@@ -879,6 +1020,9 @@ impl LinkHub {
             self.note_presence(id, None, true);
             drop(linked);
             self.drop_memory_node(id);
+            if let Err(error) = self.hub_accounts.forget(id) {
+                tracing::warn!(node = %id, %error, "could not take a revoked node's hub accounts away");
+            }
             self.changed.notify_one();
         }
         revoked
@@ -939,8 +1083,12 @@ impl LinkHub {
             .map(|(id, node)| local_view(id.clone(), node))
             .collect();
         views.extend(records.into_iter().map(|record| {
-            let node = linked.get(&record.id);
-            paired_view(record, node)
+            let (node, incompatible) =
+                (linked.get(&record.id), self.noted_incompatible(&record.id));
+            NodeView {
+                incompatible,
+                ..paired_view(record, node)
+            }
         }));
         Ok(views)
     }
@@ -1087,15 +1235,23 @@ impl LinkHub {
         let (admitted, mut linked) = loop {
             let grants = self.grants.load(Ordering::Relaxed);
             let admitted = match kind {
-                NodeKind::Local => Some(Scope::all()),
-                NodeKind::Remote => self.admit(id, hello.label.clone()).await,
+                NodeKind::Local => Some((Scope::all(), Management::Managing)),
+                NodeKind::Remote => {
+                    self.admit(
+                        id,
+                        hello.label.clone(),
+                        hello.management,
+                        hello.tenure.clone(),
+                    )
+                    .await
+                }
             };
             let linked = self.linked();
             if self.grants.load(Ordering::Relaxed) == grants {
                 break (admitted, linked);
             }
         };
-        let Some(scopes) = admitted.filter(|_| !self.noted_revoked(id)) else {
+        let Some((scopes, management)) = admitted.filter(|_| !self.noted_revoked(id)) else {
             link.close(CloseCode::Revoked);
             return false;
         };
@@ -1105,8 +1261,10 @@ impl LinkHub {
             instances: Vec::new(),
             sessions: BTreeMap::new(),
             watched: Watched::default(),
+            management,
         });
         node.scopes = scopes;
+        node.management = management;
         if let Some(index) = node
             .instances
             .iter()
@@ -1131,6 +1289,7 @@ impl LinkHub {
             heard: None,
         });
         self.note_presence(id, Some(node), false);
+        self.note_compatibility(id, false);
         drop(linked);
         tracing::info!(node = %id, ?kind, process = ?hello.process_kind, "a node linked");
         self.changed.notify_one();
@@ -1143,9 +1302,15 @@ impl LinkHub {
     }
 
     /// [`Pairing::admit`], off the runtime's workers.
-    async fn admit(&self, id: &str, label: Option<NodeLabel>) -> Option<BTreeSet<Scope>> {
+    async fn admit(
+        &self,
+        id: &str,
+        label: Option<NodeLabel>,
+        management: Management,
+        tenure: Option<Locator>,
+    ) -> Option<(BTreeSet<Scope>, Management)> {
         let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
-        blocking(move || pairing.admit(&id, label.as_ref()))
+        blocking(move || pairing.admit(&id, label.as_ref(), management, tenure.as_ref()))
             .await
             .ok()
             .flatten()
@@ -1199,6 +1364,7 @@ impl LinkHub {
         let mut control = link.link.control();
         let mut inventory = Inventory::default();
         let mut punching = Punching::default();
+        let link_work = LinkWork::default();
         loop {
             let message = tokio::select! {
                 message = control.recv() => message,
@@ -1260,6 +1426,71 @@ impl LinkHub {
                 Ok(Message::Unlink { .. }) => {
                     link.close(CloseCode::LinkDisabled);
                     return;
+                }
+                Ok(Message::Management { management, tenure }) => {
+                    self.note_management(id, management, tenure).await;
+                    Ok(())
+                }
+                Ok(Message::LeaseRequest {
+                    request,
+                    provider,
+                    account,
+                    rejected,
+                }) => {
+                    let Some(in_flight) = self.lease_work.lease(&link_work) else {
+                        tracing::debug!(node = %id, "refused a lease request over the bound");
+                        let outcome = LeaseOutcome::Refused {
+                            code: hub_accounts::LEASE_BUSY.to_owned(),
+                        };
+                        if let Err(error) = control.send(Message::Lease { request, outcome }) {
+                            link.close(error.close_code());
+                            return;
+                        }
+                        continue;
+                    };
+                    let (links, node, control) =
+                        (Arc::clone(self), id.to_owned(), link.link.control());
+                    tokio::spawn(async move {
+                        let _in_flight = in_flight;
+                        let outcome = blocking(move || {
+                            hub_accounts::lend(
+                                &links,
+                                &node,
+                                &provider,
+                                &account,
+                                rejected.as_ref(),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|_| LeaseOutcome::Refused {
+                            code: hub_accounts::LEASE_FAILED.to_owned(),
+                        });
+                        if let Err(error) = control.send(Message::Lease { request, outcome }) {
+                            tracing::debug!(%error, "could not answer a lease request");
+                        }
+                    });
+                    Ok(())
+                }
+                Ok(Message::QuotaReading {
+                    provider,
+                    account,
+                    observed_at_ms,
+                    windows,
+                }) => {
+                    match self.lease_work.reading(&link_work) {
+                        Some(in_flight) => self.note_quota_reading(
+                            id,
+                            in_flight,
+                            provider,
+                            account,
+                            observed_at_ms,
+                            windows,
+                        ),
+                        None => {
+                            tracing::debug!(node = %id, "dropped a quota reading over the bound")
+                        }
+                    }
+                    Ok(())
                 }
                 Ok(Message::PunchRequest { round, local }) => match seen {
                     Some(seen) => self.punch_toward(id, link, seen, round, local, &mut punching),
@@ -1379,16 +1610,53 @@ impl LinkHub {
 
     /// Notes how node `id` stands, as `node` holds it while the hub keeps
     /// one, for the streams to tell. Called with `linked` held, so a newer
-    /// presence never lands before an older one.
+    /// presence never lands before an older one. Keeps the node
+    /// incompatible until it is revoked or a process of it links.
     fn note_presence(&self, id: &str, node: Option<&Linked>, revoked: bool) {
+        let mut presences = self.noted_presences();
+        let incompatible = !revoked
+            && presences
+                .get(id)
+                .is_some_and(|presence| presence.incompatible);
         let presence = NodePresence {
             node: id.to_owned(),
             online: node.is_some_and(|node| node.serving().next().is_some()),
             revoked,
             instances: instance_views(node),
+            management: node.map(|node| node.management),
+            incompatible,
         };
+        presences.insert(presence.node.clone(), presence);
+    }
+
+    /// Notes whether a process of remote node `id` last tried to link
+    /// speaking another link wire version than this hub.
+    fn note_compatibility(&self, id: &str, incompatible: bool) {
+        if let Some(presence) = self.noted_presences().get_mut(id) {
+            presence.incompatible = incompatible;
+        }
+    }
+
+    /// Notes that a process of remote node `id` tried to link speaking
+    /// another link wire version, for the streams to tell.
+    fn note_incompatible(&self, id: &str) {
+        if self.noted_revoked(id) {
+            return;
+        }
+        let linked = self.linked();
+        self.note_presence(id, linked.get(id), false);
+        self.note_compatibility(id, true);
+        drop(linked);
+        tracing::warn!(node = %id, "a node speaks another link wire version than this hub");
+        self.changed.notify_one();
+    }
+
+    /// Whether a process of node `id` last tried to link speaking another
+    /// link wire version.
+    fn noted_incompatible(&self, id: &str) -> bool {
         self.noted_presences()
-            .insert(presence.node.clone(), presence);
+            .get(id)
+            .is_some_and(|presence| presence.incompatible)
     }
 
     /// Whether this hub revoked node `id` since it started. Revoking notes
@@ -1397,6 +1665,69 @@ impl LinkHub {
         self.noted_presences()
             .get(id)
             .is_some_and(|presence| presence.revoked)
+    }
+
+    /// Notes that remote node `id` lets this hub manage it, in `tenure`, or
+    /// no longer does, once that is saved, so the node's listing never
+    /// changes back. The streams tell it. A save that fails changes nothing
+    /// here either.
+    async fn note_management(
+        self: &Arc<Self>,
+        id: &str,
+        management: Management,
+        tenure: Option<Locator>,
+    ) {
+        let remote = self
+            .linked()
+            .get(id)
+            .is_some_and(|node| node.kind == NodeKind::Remote);
+        if !remote {
+            return;
+        }
+        let pairing = Arc::clone(&self.pairing);
+        let saving = id.to_owned();
+        let saved = blocking(move || {
+            pairing
+                .registry
+                .told(&saving, None, management, tenure.as_ref())
+        })
+        .await;
+        if let Err(error) = saved.and_then(|saved| saved) {
+            tracing::warn!(node = %id, %error, "could not save whether a node lets this hub manage it");
+            return;
+        }
+        self.forget_stale_accounts(id).await;
+        let mut linked = self.linked();
+        let Some(node) = linked.get_mut(id) else {
+            return;
+        };
+        node.management = management;
+        self.note_presence(id, Some(node), false);
+        drop(linked);
+        tracing::info!(node = %id, ?management, "a node changed whether this hub manages it");
+        self.changed.notify_one();
+    }
+
+    /// Takes every hub account off node `id` unless it was given them in
+    /// the tenure in which it lets this hub manage it now, as its record
+    /// says, which withdraws each lease over its links. A node that hands
+    /// management back, or away and back, starts with none.
+    async fn forget_stale_accounts(self: &Arc<Self>, id: &str) {
+        let (links, node) = (Arc::clone(self), id.to_owned());
+        let forgotten = blocking(move || {
+            let tenure =
+                hub_accounts::managed_in(&links, &node).map_err(|error| error.to_string())?;
+            links
+                .hub_accounts
+                .forget_unless(&node, tenure.as_ref())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|forgotten| forgotten);
+        if let Err(error) = forgotten {
+            tracing::warn!(node = %id, %error, "could not take hub accounts off a node outside their tenure");
+        }
     }
 
     fn note_policy(&self, id: &str, instance: &Locator, policy: PolicyView) {
@@ -1473,7 +1804,13 @@ fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
         last_seen: Some(record.last_seen),
         revoked_at: record.revoked_at,
         scopes: record.scopes,
-        ..linked_view(record.id, label, NodeKind::Remote, linked)
+        ..linked_view(
+            record.id,
+            label,
+            NodeKind::Remote,
+            linked,
+            record.management,
+        )
     }
 }
 
@@ -1481,12 +1818,27 @@ fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
 fn local_view(id: String, linked: &Linked) -> NodeView {
     NodeView {
         scopes: Scope::all(),
-        ..linked_view(id, LOCAL_LABEL.to_owned(), NodeKind::Local, Some(linked))
+        ..linked_view(
+            id,
+            LOCAL_LABEL.to_owned(),
+            NodeKind::Local,
+            Some(linked),
+            Management::Managing,
+        )
     }
 }
 
-fn linked_view(id: String, label: String, kind: NodeKind, linked: Option<&Linked>) -> NodeView {
+/// A node as listed, linked now when `linked` holds it, which lets this hub
+/// manage it as `saved` says, or as `linked` does while it holds the node.
+fn linked_view(
+    id: String,
+    label: String,
+    kind: NodeKind,
+    linked: Option<&Linked>,
+    saved: Management,
+) -> NodeView {
     let instances = instance_views(linked);
+    let management = linked.map_or(saved, |node| node.management);
     let sessions = linked.map_or_else(SessionCounts::default, |node| SessionCounts {
         total: node.sessions.len(),
         offline: node
@@ -1506,6 +1858,9 @@ fn linked_view(id: String, label: String, kind: NodeKind, linked: Option<&Linked
         created_at: None,
         last_seen: None,
         revoked_at: None,
+        managed: management == Management::Managing,
+        no_manage: management == Management::OptedOut,
+        incompatible: false,
     }
 }
 
@@ -1545,6 +1900,8 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         required_features: BTreeSet::new(),
         policy: Policy::default(),
         label: None,
+        management: Management::Operational,
+        tenure: None,
     }
 }
 

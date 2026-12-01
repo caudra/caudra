@@ -13,7 +13,7 @@ import { withoutTaskOutput, withTaskOutput } from "@/chat/task-output"
 import { addUsage, lastKey, lastTurn, NO_TURNS, NO_USAGE, transcriptKeys, turnKeys, turnsBefore, turnsWithout, turnUsage, type UsageTotals } from "@/chat/turns"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
-import type { ChatEvent, ChatItem, ChatSession, MessageItem, Role, Subagent, ToolCallState, Transcript } from "@/chat/types"
+import type { ChatEvent, ChatItem, ChatSession, MessageItem, Role, Subagent, Transcript } from "@/chat/types"
 
 export const STOPPED_TEXT = "Stopped."
 export const UNSHOWN_TEXT = "Part of this turn was too long to show in the browser."
@@ -260,7 +260,7 @@ function structured(draft: Draft, notification: StructuredNotification) {
   }
   switch (event.type) {
     case "shellOutput":
-      applyTool(draft, event.toolCallId, { tail: event.tail }, false)
+      applyTool(draft, event.toolCallId, defined({ tail: event.tail, printedLines: event.lines }), false)
       return
     case "taskOutput": {
       const { type: _type, ...output } = event
@@ -306,8 +306,10 @@ function structured(draft: Draft, notification: StructuredNotification) {
       const output = withProgress(item?.call.structured?.output, path, event)
       if (output === null) return
       const status = event.type === "batch_progress" ? event.entry.status : event.call.status
-      const tails = SETTLED_CHILDREN.has(status) ? withoutTail(item?.call.childTails, childCallId(event.id, event.index)) : undefined
-      applyTool(draft, rowId, { structured: { output }, ...(tails === undefined ? {} : { childTails: tails }) }, false)
+      const settledChild = SETTLED_CHILDREN.has(status) ? childCallId(event.id, event.index) : null
+      const tails = settledChild === null ? undefined : withoutChild(item?.call.childTails, settledChild)
+      const lines = settledChild === null ? undefined : withoutChild(item?.call.childLines, settledChild)
+      applyTool(draft, rowId, { structured: { output }, ...defined({ childTails: tails, childLines: lines }) }, false)
       return
     }
     case "task_guidance_queued": {
@@ -360,10 +362,10 @@ function progressed(output: ToolOutput | DeferredOutput | undefined, progress: P
   return { Code: { ...code, calls } }
 }
 
-/** `tails` without what the call `id` printed, or undefined where they hold none of it. */
-function withoutTail(tails: ToolCallState["childTails"], id: string): ToolCallState["childTails"] {
-  if (tails === undefined || !Object.hasOwn(tails, id)) return undefined
-  const { [id]: _settled, ...rest } = tails
+/** `byChild` without what it holds of the call `id`, or undefined where it holds none of it. */
+function withoutChild<T>(byChild: Readonly<Record<string, T>> | undefined, id: string): Readonly<Record<string, T>> | undefined {
+  if (byChild === undefined || !Object.hasOwn(byChild, id)) return undefined
+  const { [id]: _settled, ...rest } = byChild
   return rest
 }
 

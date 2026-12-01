@@ -92,14 +92,18 @@ test("binary diffs compare images and bytes, and binary files open in hex or as 
   await page.goto(`${session}?panel=changes`)
   await page.getByRole("region", { name: "Changes", exact: true }).getByRole("button", { name: `Git status M ${IMAGE}`, exact: true }).click()
   await expect(page.getByTestId("diff-tab").filter({ hasText: IMAGE })).toHaveAttribute("aria-selected", "true")
-  const modes = page.getByRole("radiogroup", { name: "Binary view", exact: true }).filter({ visible: true })
-  await expect(modes.getByRole("radio", { name: "2-up", exact: true })).toHaveAttribute("aria-checked", "true")
+  const modes = page.getByRole("radiogroup", { name: "Diff view", exact: true }).filter({ visible: true })
+  const views = page.getByRole("radiogroup", { name: "Image view", exact: true }).filter({ visible: true })
+  await expect(modes.getByRole("radio", { name: "Visual", exact: true })).toHaveAttribute("aria-checked", "true")
+  await expect(views.getByRole("radio", { name: "Highlight", exact: true })).toHaveAttribute("aria-checked", "true")
+  await expect(page.getByRole("figure", { name: "Highlight", exact: true })).toContainText("1 region, 100% of pixels changed")
+  await views.getByRole("radio", { name: "2-up", exact: true }).click()
   for (const side of ["Before", "After"]) {
     const image = page.getByRole("figure", { name: side, exact: true }).getByRole("img")
     await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth)).toBe(IMAGE_SIZE)
   }
 
-  await modes.getByRole("radio", { name: "Swipe", exact: true }).click()
+  await views.getByRole("radio", { name: "Swipe", exact: true }).click()
   await expect(page.getByRole("slider", { name: "How much of the new side shows", exact: true })).toBeVisible()
   await expect(page.getByRole("img", { name: "After", exact: true })).toBeVisible()
 

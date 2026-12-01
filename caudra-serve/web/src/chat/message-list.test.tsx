@@ -92,6 +92,8 @@ function working(): ChatSession {
   return reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, [prompt("u1"), reply("a1", "Looking."), call("c1"), call("c2"), reply("a2", "So far")])
 }
 
+const nextFrame = () => act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
+
 /** What React committed inside each row, and how often the list drew, since the last call. */
 function committed(): { list: number; rows: Record<string, number> } {
   const seen = { list: shownList.renders, rows: shownList.commits }
@@ -164,15 +166,17 @@ describe("what a change to the transcript draws again", () => {
     expect(committed()).toEqual({ list: 0, rows: { "tool:c1": 1 } })
   })
 
-  test("output streaming into one window commits that row alone, and no other window", () => {
+  test("output streaming into one box commits that row once a frame, and no other box", async () => {
     const { store, container } = shown(reduce({ ...emptySession(SESSION, DIR), readiness: "ready" }, [prompt("u1"), shell("x1"), reply("a1", "Between."), shell("x2")]))
+    await nextFrame()
     const rows = committed().rows
 
     for (let chunk = 0; chunk < BURST; chunk++) publish(store, [printed("x1", `line ${chunk}\n`)])
+    await nextFrame()
 
-    expect(container.querySelector('[data-tool="shell"] [data-testid="tool-window"]')?.textContent).toContain(`line ${BURST - 1}`)
+    expect(container.querySelector('[data-tool="shell"] [data-testid="output-box"]')?.textContent).toContain(`line ${BURST - 1}`)
     expect(rows).toEqual({})
-    expect(committed()).toEqual({ list: 0, rows: { "work:tool:x1": BURST } })
+    expect(committed()).toEqual({ list: 0, rows: { "work:tool:x1": 1 } })
   })
 
   test("a call keeps its node when a second call joins its run", () => {

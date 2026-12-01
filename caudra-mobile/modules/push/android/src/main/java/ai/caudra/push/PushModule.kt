@@ -10,6 +10,8 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.core.os.bundleOf
 import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -34,10 +36,17 @@ class PushModule : Module() {
         body.putString("type", type)
         sendEvent(EVENT, body)
       }
+      AppVisibility.visible = (appContext.currentActivity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
+      appContext.reactContext?.let(CatchUpJob::periodic)
     }
+
+    OnActivityEntersForeground { AppVisibility.visible = true }
+    OnActivityEntersBackground { AppVisibility.visible = false }
 
     OnDestroy {
       PushEvents.sink = null
+      AppVisibility.visible = false
+      AppVisibility.shown = null
     }
 
     Function("channels") {
@@ -73,6 +82,7 @@ class PushModule : Module() {
     Function("registerInstance") { vapid: String, instance: String ->
       PushStore(context).allow(instance, true)
       UnifiedPush.register(context, instance, REGISTRATION_NOTE, vapid)
+      CatchUpJob.periodic(context)
     }
 
     Function("unregisterInstance") { instance: String ->
@@ -80,14 +90,29 @@ class PushModule : Module() {
       AnswerKeys.bind(context, instance, null)
       UnifiedPush.unregister(context, instance)
       PushStore(context).clear(instance)
+      PushNotifications.forget(context, instance)
       LiveStore(context).forget(instance)
-      PushNotifications.cancel(context, instance)
+      CatchUpJob.periodic(context)
     }
+
+    Function("showServer") { instance: String? -> AppVisibility.shown = instance }
+    Function("alertLedger") { instance: String ->
+      val store = AlertStore(context)
+      bundleOf("generation" to store.generation(instance).toDouble(), "seeded" to (store.ledger(instance).floor != null))
+    }
+    Function("seedAlerts") { instance: String, generation: Double, cursor: Double ->
+      PushNotifications.seed(context, instance, generation.toLong(), cursor.toLong())
+    }
+    Function("seenAlerts") { instance: String, generation: Double, cursor: Double ->
+      PushNotifications.seen(context, instance, generation.toLong(), cursor.toLong())
+    }
+    Function("catchUpInBackground") { instance: String -> AnswerKeys.read(context, instance) != null }
 
     Function("subscriptionFor") { instance: String -> PushStore(context).subscription(instance) }
     Function("takeUnregistered") { PushStore(context).takeUnregistered() }
     Function("takeOpenedNotification") { PushStore(context).takeOpenedNotification() }
     Function("takeProbe") { instance: String -> PushStore(context).takeProbe(instance) }
+    Function("takeFailure") { instance: String -> PushStore(context).takeFailure(instance) }
     Function("notificationsAllowed") { NotificationManagerCompat.from(context).areNotificationsEnabled() }
 
     Function("armFollow") { instance: String, node: String, session: String, generation: Double ->

@@ -7,7 +7,7 @@ export const ARRIVAL_WAIT_MS = 60_000
 const MS_PER_SECOND = 1000
 const ARRIVAL_WAIT = `${ARRIVAL_WAIT_MS / MS_PER_SECOND} seconds`
 
-export const STEPS = ["permission", "category", "service", "background", "registration", "server", "roundtrip"] as const
+export const STEPS = ["permission", "category", "service", "background", "registration", "server", "roundtrip", "missed"] as const
 export type StepName = (typeof STEPS)[number]
 export type StepState = "waiting" | "running" | "ok" | "warn" | "fail" | "skipped"
 /** What the screen offers to put a failed or warned step right. */
@@ -27,6 +27,7 @@ export const STEP_TITLES: Record<StepName, string> = {
   registration: "Phone registration",
   server: "Server subscription",
   roundtrip: "Test notification",
+  missed: "Missed alerts",
 }
 
 export const WAITING: StepResult = { state: "waiting", text: "Waiting" }
@@ -41,12 +42,16 @@ export const GOOGLE_BACKGROUND = "Google Play services delivers in the backgroun
 export const NOT_REGISTERED = "This phone is not registered with the push service."
 export const REGISTERED = "This phone is registered with the push service."
 export const STILL_REGISTERING = "This phone is still registering with the push service. Run the check again in a minute."
+export const GOOGLE_STILL_REGISTERING = "Google Play services has not answered yet. Allow it to run in the background, then run the check again in a minute."
 export const SERVER_TOO_OLD = "Update caudra serve to check the subscription it holds."
 export const TEST_UNCONFIRMED = "The server sent a test notification. Update caudra serve to confirm that it arrives."
 export const SERVER_HOLDS_NONE = "The server holds no subscription for this phone."
 export const SERVER_HOLDS_OTHER = "The server holds an older subscription for this phone."
 export const SERVER_HOLDS_THIS = "The server holds this phone's subscription."
 export const GOOGLE_LOST = `The push service accepted the test, but it did not arrive within ${ARRIVAL_WAIT}. Check that the phone is online and Google Play services is up to date.`
+export const MISSED_IN_BACKGROUND = "This phone can recover missed alerts in the background."
+export const MISSED_IN_APP = "Background recovery is unavailable for this server. It needs an HTTPS address. Open Caudra to check your sessions."
+export const MISSED_TOO_OLD = "Update caudra serve to fetch the alerts this phone missed while offline."
 
 export function delivering(name: string): string {
   return `Delivering through ${name}.`
@@ -85,6 +90,10 @@ export interface CheckDeps {
   /** Whether the test push carrying `probe` arrived within `ms`. */
   arrived(probe: string, ms: number): Promise<boolean>
   probe(): string
+  /** Whether the server keeps the alerts this phone missed, which older servers do not. */
+  keepsMissed(): Promise<boolean>
+  /** Whether the phone may fetch them while the app is closed, which needs an answer binding. */
+  catchUpInBackground(): boolean
   now(): number
   /** Stops the check: no step starts or reports after it aborts. */
   signal: AbortSignal
@@ -119,10 +128,10 @@ const CHECKS: Record<StepName, Step> = {
     if (allowed === false) return { state: "warn", text: backgroundLimited(channel.name), fix: "open-service" }
     return { state: "ok", text: backgroundAllowed(channel.name) }
   },
-  registration: async (deps) => {
+  registration: async (deps, { channel }) => {
     const state = await deps.registration()
     if (state.status === "on" && deps.subscription()) return { state: "ok", text: REGISTERED }
-    if (state.status === "starting") return { state: "fail", text: STILL_REGISTERING }
+    if (state.status === "starting") return { state: "fail", text: channel?.kind === "google" ? GOOGLE_STILL_REGISTERING : STILL_REGISTERING }
     return { state: "fail", text: state.detail ?? NOT_REGISTERED, fix: "register" }
   },
   server: async (deps, found) => {
@@ -143,6 +152,13 @@ const CHECKS: Record<StepName, Step> = {
     if (await deps.arrived(probe, ARRIVAL_WAIT_MS)) return { state: "ok", text: receivedAfter(deps.now() - started) }
     if (channel?.kind === "unifiedpush") return { state: "fail", text: distributorLost(channel.name), fix: "open-service" }
     return { state: "fail", text: GOOGLE_LOST }
+  },
+  missed: async (deps) => {
+    const keeps = await deps.keepsMissed().catch((error: unknown) => errorMessage(error))
+    if (typeof keeps === "string") return { state: "warn", text: keeps }
+    if (!keeps) return { state: "skipped", text: MISSED_TOO_OLD }
+    if (deps.catchUpInBackground()) return { state: "ok", text: MISSED_IN_BACKGROUND }
+    return { state: "warn", text: MISSED_IN_APP }
   },
 }
 

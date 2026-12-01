@@ -10,7 +10,8 @@ import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { closeTabList, expectTabCount, tabsOf } from "./tabs"
 
 const exec = promisify(execFile)
-const HOME = "Home"
+const ALL_PROJECTS = "All projects"
+const BRANCH = "main"
 const OPEN_HOME = "Open Home"
 const SEARCH = "Search everything"
 const SHOW_ALL = "Show all"
@@ -51,6 +52,13 @@ async function closeTab(page: Page, find: (scope: Page | Locator) => Locator) {
   await expect(find(page)).toHaveCount(0)
 }
 
+/** Opens Home's folded section `testId`. */
+async function unfold(home: Locator, testId: string) {
+  const section = home.getByTestId(testId)
+  await section.locator("summary").click()
+  await expect(section).toHaveAttribute("open", "")
+}
+
 async function paletteAction(page: Page, action: string) {
   await appAction(page, SEARCH)
   const search = page.getByRole("combobox", { name: SEARCH })
@@ -64,14 +72,14 @@ async function waitForReply(page: Page, session: string) {
   await expect(chatOf(page, session)).toHaveAttribute("data-busy", "false")
 }
 
-test("Home opens first, starts a session from its prompt beside itself, reopens from the palette, and returns when the last tab closes", async ({ page }, info) => {
-  const phone = info.project.name !== "desktop"
+test("Home opens first, starts a session from its prompt beside itself, can't be closed, and the palette brings it back", async ({ page }, info) => {
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   const { runtime, root } = await fixture(`home-start-${info.project.name}`, "Start Home")
   await signIn(page, runtime)
   const home = shownHome(page)
-  await expect(home.getByRole("heading", { level: 1 })).toHaveText(HOME)
+  await expect(home.getByRole("heading", { level: 1 })).toHaveText(ALL_PROJECTS)
+  await expect(home.getByTestId("home-create")).toBeVisible()
   await expectTabCount(page, (scope) => scope.getByTestId("home-tab"), 1)
 
   const flow = await choosePlace(home, root)
@@ -86,23 +94,16 @@ test("Home opens first, starts a session from its prompt beside itself, reopens 
   await expectTabCount(page, chatTab, 1)
   await expectTabCount(page, (scope) => scope.getByTestId("home-tab"), 1)
 
-  await paletteAction(page, OPEN_HOME)
-  await expect(home).toBeVisible()
-  await expectTabCount(page, (scope) => scope.getByTestId("home-tab"), 1)
-  const needs = (await home.getByTestId("home-needs").boundingBox())!
-  const places = (await home.getByTestId("home-places").boundingBox())!
-  if (phone) {
-    expect(places.x).toBe(needs.x)
-    expect(places.y).toBeGreaterThan(needs.y + needs.height)
-  } else expect(places.x).toBeGreaterThanOrEqual(needs.x + needs.width)
-  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-home.png`), animations: "disabled" })
-  await closeTab(page, (scope) => scope.getByTestId("home-tab"))
-  await expect(chatOf(page, session).getByTestId("prompt")).toBeVisible()
-  await paletteAction(page, OPEN_HOME)
-  await expect(home).toBeVisible()
-  await expectTabCount(page, (scope) => scope.getByTestId("home-tab"), 1)
+  const homeTab = (await tabsOf(page)).getByTestId("home-tab").locator("..")
+  await expect(homeTab.getByTestId("close-tab")).toHaveCount(0)
+  await expect(homeTab.getByTestId("unpin-tab")).toHaveCount(0)
+  await closeTabList(page)
 
-  await closeTab(page, (scope) => scope.getByTestId("home-tab"))
+  await paletteAction(page, OPEN_HOME)
+  await expect(home).toBeVisible()
+  await expectTabCount(page, (scope) => scope.getByTestId("home-tab"), 1)
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-home.png`), animations: "disabled" })
+
   await closeTab(page, chatTab)
   await expect(home).toBeVisible()
   await expectTabCount(page, (scope) => scope.getByTestId("home-tab"), 1)
@@ -134,8 +135,10 @@ test("Home's rows open a session, a commit and a board card in tabs, and a proje
   if (!(await place.isVisible())) await placesSection.getByRole("button", { name: SHOW_ALL, exact: true }).click()
   await place.getByRole("button").first().click()
   await expect(home.getByRole("heading", { level: 1 })).toContainText(basename(pickedRoot))
-  const row = (id: string) => home.getByTestId("home-recent").locator(`[data-testid="home-session"][data-session-id="${id}"]`)
-  await expect(row(session)).toBeVisible()
+  await expect(home.getByTestId("home-branch")).toHaveText(BRANCH)
+  await expect(placesSection).toHaveCount(0)
+  const row = (id: string) => home.locator(`[data-testid="home-session"][data-session-id="${id}"]`)
+  await expect(home.getByTestId("home-resume").locator(`[data-session-id="${session}"]`)).toBeVisible()
   await expect(row(elsewhere)).toHaveCount(0)
 
   await row(session).getByRole("button").first().click()
@@ -143,12 +146,12 @@ test("Home's rows open a session, a commit and a board card in tabs, and a proje
   await expect(homeTab).toHaveCount(1)
 
   await homeTab.click()
-  await home.getByTestId("home-commit").filter({ hasText: commit }).getByRole("button").first().click()
+  await unfold(home, "home-commits")
+  await home.getByTestId("home-commit").filter({ hasText: commit }).click()
   await expect(page.getByTestId("commit-tab")).toHaveAttribute("aria-selected", "true")
 
   await homeTab.click()
-  await place.getByTestId("home-place-menu").click()
-  await page.getByTestId("home-place-board").click()
+  await home.getByTestId("home-scope-board").click()
   await expect(page.getByTestId("board-tab")).toHaveAttribute("aria-selected", "true")
   const backlog = page.getByRole("region", { name: "Backlog", exact: true }).filter({ visible: true })
   await backlog.getByRole("button", { name: "Add card to Backlog", exact: true }).click()
@@ -158,6 +161,7 @@ test("Home's rows open a session, a commit and a board card in tabs, and a proje
   await closeTab(page, (scope) => scope.getByTestId("board-tab"))
 
   await homeTab.click()
+  await unfold(home, "home-cards")
   await home.getByTestId("home-card").filter({ hasText: CARD }).getByRole("button").first().click()
   await expect(page.getByTestId("board-tab")).toHaveAttribute("aria-selected", "true")
   const dialog = page.getByRole("dialog", { name: "Edit card", exact: true })

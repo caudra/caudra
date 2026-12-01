@@ -38,9 +38,10 @@ use crate::{
     WIRE_VERSION,
     clock::{Clock, SystemClock},
     control::{
-        Counter, Heartbeat, Hello, Holder, Inventory, InventorySession, LIVENESS_TIMEOUT,
-        LOCAL_CONTROL_SERVICE, MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue,
-        MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, StatusActivity,
+        Counter, Heartbeat, Hello, Holder, HubAccount, HubAccountKind, Inventory, InventorySession,
+        LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeasedSecret,
+        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, MoveOutcome, MoveWhen,
+        NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading, StatusActivity,
         StatusShell, StatusSubagent, read_json, write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
@@ -78,6 +79,8 @@ const PRE_CHANGED_WIRE_VERSION: u16 = 3;
 const NORMAL_GO_AWAY: &[u8] = &[0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const PRE_MAIL_WIRE_VERSION: u16 = 4;
 const PRE_LOCAL_CONTROL_WIRE_VERSION: u16 = 5;
+const PRE_MANAGEMENT_WIRE_VERSION: u16 = 7;
+const MANAGEMENT_FIELD: &str = "management";
 const UNKNOWN_CHANNEL_KIND: &str = "unknown-kind";
 const REFUSED_RESPONSE: &str = "refused";
 const PROTOCOL_ERROR: &str = "protocol_error";
@@ -99,6 +102,12 @@ const INVENTORY_TITLE: &str = "Fix the flaky test";
 const INVENTORY_PROMPT: &str = "why does the test fail";
 const HOLDER_EPOCH: Counter = Counter(42);
 const IDLE_STATE: &str = "idle";
+const LEASED_PROVIDER: &str = "anthropic";
+const LEASED_ACCOUNT: &str = "work";
+const LEASED_ACCESS: &str = "sk-ant-oat-leased-canary";
+const LEASED_KEY: &str = "sk-leased-key-canary";
+const LEASED_WINDOW: &str = "5h";
+const LEASED_USED_PERCENT: f32 = 42.0;
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
 const ENDED_UNADVISED: &str = "an unadvised end must wait for the close advisory";
@@ -116,7 +125,6 @@ struct LegacyHubPin {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct LegacyHubRegistry {
     version: u32,
     hubs: Vec<LegacyHubPin>,
@@ -324,6 +332,8 @@ fn hello(identity: &PublicIdentity) -> Hello {
         required_features: BTreeSet::new(),
         policy: Policy::default(),
         label: None,
+        management: Default::default(),
+        tenure: None,
     }
 }
 
@@ -738,7 +748,7 @@ async fn a_hub_answering_http_instead_of_linking_is_refused_with_what_it_said() 
 
 #[test_case(LinkError::Storage(PrivateFileError::DirectoryPermissions { path: STATE_PARENT.into(), mode: GROUP_WRITABLE_MODE }), true; "a_group_writable_directory")]
 #[test_case(LinkError::CorruptStore("link/hubs.json"), true; "a_corrupt_store")]
-#[test_case(LinkError::StoreVersion { file: "link/hubs.json", version: 2 }, true; "a_newer_store_version")]
+#[test_case(LinkError::StoreVersion { file: "link/hubs.json", version: 3 }, true; "a_newer_store_version")]
 #[test_case(LinkError::Storage(PrivateFileError::Io(io::ErrorKind::Interrupted)), false; "transient_io")]
 #[test_case(LinkError::Storage(PrivateFileError::DurabilityUnknown), false; "uncertain_durability")]
 #[test_case(LinkError::Storage(PrivateFileError::Busy), false; "another_writer_holding_the_lock")]
@@ -880,6 +890,8 @@ fn framing_rejects_before_allocating(length: usize) {
 #[test_case(PRE_CHANGED_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v3_hello")]
 #[test_case(PRE_MAIL_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v4_hello")]
 #[test_case(PRE_LOCAL_CONTROL_WIRE_VERSION, LABEL_FIELD, CloseCode::VersionMismatch; "v5_hello")]
+#[test_case(PRE_MANAGEMENT_WIRE_VERSION, MANAGEMENT_FIELD, CloseCode::VersionMismatch; "v7_hello_without_management")]
+#[test_case(WIRE_VERSION, MANAGEMENT_FIELD, CloseCode::ProtocolError; "current_requires_management")]
 fn hello_version_is_checked_before_its_fields(version: u16, missing: &str, expected: CloseCode) {
     let identity = NodeIdentity::generate().unwrap();
     let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
@@ -1261,6 +1273,96 @@ fn an_inventory_keeps_a_prompt_out_of_the_title(title: &str, prompt: Option<&str
     );
 }
 
+fn hub_account_messages() -> Vec<(Message, &'static str)> {
+    let (request, tenure) = (random_id().unwrap(), random_id().unwrap());
+    vec![
+        (
+            Message::HubAccounts {
+                tenure: Some(tenure.clone()),
+                accounts: vec![HubAccount {
+                    provider: LEASED_PROVIDER.into(),
+                    account: LEASED_ACCOUNT.into(),
+                    kind: HubAccountKind::Subscription,
+                }],
+            },
+            "hub_accounts",
+        ),
+        (
+            Message::LeaseRequest {
+                request: request.clone(),
+                provider: LEASED_PROVIDER.into(),
+                account: LEASED_ACCOUNT.into(),
+                rejected: Some(LeasedSecret::new(LEASED_ACCESS)),
+            },
+            "lease_request",
+        ),
+        (
+            Message::Lease {
+                request: request.clone(),
+                outcome: LeaseOutcome::Granted {
+                    grant: LeaseGrant::Access {
+                        access: LeasedSecret::new(LEASED_ACCESS),
+                        expires_ms: NOW_MS,
+                        account_id: None,
+                    },
+                    tenure: tenure.clone(),
+                },
+            },
+            "lease",
+        ),
+        (
+            Message::Lease {
+                request,
+                outcome: LeaseOutcome::Granted {
+                    grant: LeaseGrant::ApiKey {
+                        key: LeasedSecret::new(LEASED_KEY),
+                        host: None,
+                    },
+                    tenure,
+                },
+            },
+            "lease",
+        ),
+        (
+            Message::LeaseRevoked {
+                provider: LEASED_PROVIDER.into(),
+                account: LEASED_ACCOUNT.into(),
+            },
+            "lease_revoked",
+        ),
+        (
+            Message::QuotaReading {
+                provider: LEASED_PROVIDER.into(),
+                account: LEASED_ACCOUNT.into(),
+                observed_at_ms: NOW_MS,
+                windows: vec![QuotaWindowReading {
+                    label: LEASED_WINDOW.into(),
+                    used_percent: LEASED_USED_PERCENT,
+                    resets_at_ms: Some(NOW_MS),
+                }],
+            },
+            "quota_reading",
+        ),
+    ]
+}
+
+/// Each hub account message round-trips under its own type, and no debug
+/// output, as a log line prints one, shows a leased credential.
+#[test]
+fn hub_account_messages_round_trip_and_never_print_a_secret() {
+    for (message, kind) in hub_account_messages() {
+        let encoded = message.encode().unwrap();
+
+        let wire: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(wire["type"], kind);
+        assert_eq!(Message::decode(&encoded).unwrap(), message);
+        let printed = format!("{message:?}");
+        for secret in [LEASED_ACCESS, LEASED_KEY] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+    }
+}
+
 #[test]
 fn inventory_is_atomic_bounded_and_excludes_private_sessions() {
     let session = inventory_session(INVENTORY_TITLE, None);
@@ -1330,6 +1432,7 @@ fn hub_pin(id: &str) -> HubPin {
         created_at: NOW_MS,
         expires_at: None,
         revoked_at: None,
+        management: Default::default(),
     }
 }
 
@@ -1553,6 +1656,7 @@ fn persisted_identity_and_hubs_are_private_and_versioned() {
         created_at: NOW_MS,
         expires_at: None,
         revoked_at: None,
+        management: Default::default(),
     };
     trust.save(&pin).unwrap();
     assert_eq!(trust.list().unwrap(), vec![pin.clone()]);
@@ -1712,7 +1816,7 @@ async fn heartbeat_closes_the_real_driver_without_sleeping(transport: TransportC
 #[tokio::test]
 async fn mismatched_hello_never_admits_data(transport: TransportCase) {
     timeout(DEADLINE, async {
-        let mismatches: [fn(&mut Hello); 5] = [
+        let mismatches: [fn(&mut Hello); 6] = [
             |hello| {
                 hello.required_features.insert(MISSING_FEATURE.into());
             },
@@ -1720,6 +1824,7 @@ async fn mismatched_hello_never_admits_data(transport: TransportCase) {
             |hello| hello.link_versions = BTreeSet::from([PRE_CHANGED_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_MAIL_WIRE_VERSION]),
             |hello| hello.link_versions = BTreeSet::from([PRE_LOCAL_CONTROL_WIRE_VERSION]),
+            |hello| hello.link_versions = BTreeSet::from([PRE_MANAGEMENT_WIRE_VERSION]),
         ];
         for mismatch in mismatches {
             let fixture = Fixture::new();

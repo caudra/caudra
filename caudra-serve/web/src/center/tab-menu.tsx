@@ -28,7 +28,7 @@ import {
   browserProjectKey,
   groupOf,
   groupOrder,
-  HOME,
+  HOME_TAB,
   isPinned,
   MAX_GROUPS,
   pinnedCount,
@@ -42,6 +42,8 @@ import {
   type TabId,
 } from "@/center/model"
 import { worktreeFileMention } from "@/composer/draft"
+import { tabAttacher } from "@/media/editors"
+import { previewKind, type PreviewKind } from "@/media/model"
 import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { copy } from "#web/lib/clipboard"
@@ -67,6 +69,8 @@ import type { GitStatus } from "@/workbench/schema"
 import { findWorktree, keyOf, useWorktree } from "#web/workbench/use-worktree"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
 import { WRAP } from "#web/workbench/wrap-button"
+
+const DRAWING_KIND: PreviewKind = "drawing"
 
 export const NOTIFY_ME = "Notify me when terminals ring"
 export const NEW_TERMINAL_HERE = "New terminal here"
@@ -194,10 +198,7 @@ export function useChatActions(online: boolean): { id: string; label: string; ru
     state.openCenterTab(tab, { group, focus: true })
     if (beside) state.splitCenterTab(tabId(tab), group, "right")
   }
-  const openHome = () => {
-    const state = store.getState()
-    state.openCenterTab(HOME, { group: state.center.activeGroup, focus: true })
-  }
+  const openHome = () => store.getState().focusCenterTab(HOME_TAB)
   return [
     { id: "open-home", label: OPEN_HOME, run: openHome },
     ...(online
@@ -273,7 +274,10 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
   const lone = useApp((state) => state.center.groups[group]?.tabs.length === 1)
   const others = useApp(useShallow((state) => groupOrder(state.center.root)))
   const counts = useApp(useShallow((state) => BULK.map(({ scope }) => bulkTargets(state, id, scope).length)))
-  const pinnedHere = useApp((state) => state.center.groups[group] !== undefined && pinnedCount(state.center.groups[group]) > 0)
+  const pinnedHere = useApp((state) => {
+    const current = state.center.groups[group]
+    return current !== undefined && current.tabs.slice(0, pinnedCount(current)).some((other) => other !== HOME_TAB)
+  })
   const pinned = useApp((state) => isPinned(state.center, id))
   const split = useApp((state) => state.splitCenterTab)
   const move = useApp((state) => state.moveCenterTab)
@@ -283,16 +287,19 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
   const preview = usePreview(id)
   const close = useCloseTabs()
   if (tab === undefined) return null
+  const home = id === HOME_TAB
   const copies = tabCopies(store.getState(), tab)
   const full = others.length >= MAX_GROUPS
   const sections: ReactNode[] = [
     tab.kind === "file" && <Note className="max-w-72 font-mono text-xs font-normal break-all text-muted-foreground">{tab.path}</Note>,
     <>
-      <Item disabled={closeWaits(tab)} onSelect={() => close([id])}>
-        <XIcon />
-        {CLOSE_TAB}
-        <Hint className={KEYS_ONLY}>{TAB_KEYS.close}</Hint>
-      </Item>
+      {!home && (
+        <Item disabled={closeWaits(tab)} onSelect={() => close([id])}>
+          <XIcon />
+          {CLOSE_TAB}
+          <Hint className={KEYS_ONLY}>{TAB_KEYS.close}</Hint>
+        </Item>
+      )}
       {BULK.map(({ scope, label }, index) => (
         <Item key={scope} inset disabled={counts[index] === 0} onSelect={() => close(bulkTargets(store.getState(), id, scope))}>
           {label}
@@ -314,15 +321,17 @@ export function TabActionItems({ id, group, kind }: { id: TabId; group: GroupId;
       )),
     (tab.kind === "file" || tab.kind === "diff" || tab.kind === "merge") && <FileItems tab={tab} kind={kind} />,
     tab.kind === "file" && <EditorItems kind={kind} />,
-    <>
-      {preview && <Item inset onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
-      <Item onSelect={() => (pinned ? unpin(id) : pin(id))}>
-        {pinned ? <PinOffIcon /> : <PinIcon />}
-        {pinned ? UNPIN_TAB : PIN_TAB}
-        <Hint className={KEYS_ONLY}>{TAB_KEYS.pin}</Hint>
-      </Item>
-    </>,
-    !flat && (
+    !home && (
+      <>
+        {preview && <Item inset onSelect={() => keep(id)}>{KEEP_OPEN}</Item>}
+        <Item onSelect={() => (pinned ? unpin(id) : pin(id))}>
+          {pinned ? <PinOffIcon /> : <PinIcon />}
+          {pinned ? UNPIN_TAB : PIN_TAB}
+          <Hint className={KEYS_ONLY}>{TAB_KEYS.pin}</Hint>
+        </Item>
+      </>
+    ),
+    !flat && !home && (
       <>
         {SPLITS.map(({ edge, label, icon: Icon }) => (
           <Item key={edge} disabled={lone || full} onSelect={() => split(id, group, edge)}>
@@ -368,6 +377,8 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
   const changes = tab.kind === "file" ? changeTarget(status, tab.path) : null
   const conflicted = tab.kind !== "merge" && (status?.conflicts.some((entry) => entry.path === tab.path) ?? false)
   const mention = cwd && hosted ? worktreeFileMention(cwd, hosted.worktree.root, tab.path) : null
+  const attachDrawing = tabAttacher(tabId(tab))
+  const drawing = tab.kind === "file" && previewKind({ filename: tab.path }) === DRAWING_KIND
   return (
     <>
       <Item
@@ -384,7 +395,7 @@ function FileItems({ tab, kind }: { tab: Extract<CenterTab, { kind: "file" | "di
       {conflicted && <Item onSelect={() => open.merge(tab, tab.path)}><GitMergeIcon />{OPEN_IN_MERGE_EDITOR}</Item>}
       {tab.kind !== "file" && <Item onSelect={() => open.file(tab, tab.path)}><FileIcon />Open file</Item>}
       {sessionId !== null && (
-        <Item disabled={mention === null} onSelect={() => mention && addToChat(mention)}>
+        <Item disabled={!attachDrawing && (drawing || mention === null)} onSelect={() => (attachDrawing ? attachDrawing() : mention && addToChat(mention))}>
           <AtSignIcon />
           Add to chat
         </Item>

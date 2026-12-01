@@ -148,6 +148,7 @@ fn caudra_message_commands_reach_the_paired_hub_over_a_link_of_their_own() {
             &LinkStore::open(node_state.persistent_path()).unwrap(),
             invitation["urls"][0].as_str().unwrap(),
             Some(HUB_LABEL),
+            true,
         )
         .unwrap();
         let link = LinkConfig::default();
@@ -357,6 +358,7 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
             &store,
             invitation["urls"][0].as_str().unwrap(),
             Some(HUB_LABEL),
+            true,
         )
         .unwrap();
         let mut cli = Cli::try_parse_from(["caudra", "node"]).unwrap();
@@ -371,11 +373,13 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
         .unwrap();
         let node_host = served.peer_host.as_deref().cloned().expect(NO_MESSAGING);
         let (parts, _guards) = node_parts(
+            &store,
             served,
             vec![cwd.clone()],
             Vec::new(),
             NODE_NAME.parse::<NodeLabel>().ok(),
         )
+        .unwrap()
         .unwrap();
         let node = HeadlessNode::start(store, parts).unwrap();
         let id = hub.until_linked();

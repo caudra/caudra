@@ -66,7 +66,7 @@ const STATUS_OK: u16 = 200;
 /// `tool_choice` types that make the model call a tool, so it must output.
 const FORCED_TOOL_CHOICES: &[&str] = &["any", "tool"];
 
-const PROVIDER: &str = "anthropic";
+pub(crate) const PROVIDER: &str = "anthropic";
 const ENV_VAR: &str = "ANTHROPIC_API_KEY";
 
 inventory::submit!(caudra_config::providers::BuiltInProvider {

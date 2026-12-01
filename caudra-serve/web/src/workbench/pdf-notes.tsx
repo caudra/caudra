@@ -17,7 +17,7 @@ import { NotesList, type NoteAction } from "#web/annotate/notes-list"
 import { MARKS_FAILED, canvasPicture, drawMarks, type Picture } from "#web/annotate/render"
 import { isConflict, useSidecar, type Notes } from "#web/annotate/use-sidecar"
 import { changedSince } from "#web/media/client"
-import type { LoadedPdf } from "#web/media/pdf-viewer"
+import type { LoadedPdf, PageMarks } from "#web/media/pdf-viewer"
 import { usePanel } from "#web/router"
 import type { HostedWorkbench } from "./editors"
 import { ANNOTATE, ATTACH_TO_CHAT, NEWER_NOTES, NOTES_CHANGED, SAVE_NOTES, notesName } from "./image-notes"
@@ -82,11 +82,15 @@ export default function PdfNotes({
   const stale = sidecar !== null && current !== null && sidecar.source.sha256 !== current
   const editable = (notes.kind === "none" || (notes.kind === "read" && !notes.readOnly)) && loaded !== null && failure === null
   const overlay = useMemo(() => {
-    const owners = sidecar?.notes.filter((note) => onPage(note.target, page)).flatMap((note) => note.marks.map(() => note.id)) ?? []
-    if (!sidecar || !owners.length) return undefined
-    const faded = active === null ? undefined : owners.flatMap((owner, index) => (owner === active ? [] : [index]))
-    return { list: sidecarMarks(sidecar, page), faded }
-  }, [sidecar, page, active])
+    const pages = new Map<number, PageMarks>()
+    for (const number of new Set(sidecar?.notes.flatMap((note) => (note.target.type === "pdf" ? [note.target.page] : [])))) {
+      const owners = sidecar!.notes.filter((note) => onPage(note.target, number)).flatMap((note) => note.marks.map(() => note.id))
+      if (!owners.length) continue
+      const faded = active === null ? undefined : owners.flatMap((owner, index) => (owner === active ? [] : [index]))
+      pages.set(number, { list: sidecarMarks(sidecar, number), faded })
+    }
+    return pages
+  }, [sidecar, active])
   const message =
     failure ??
     (notes.kind === "failed"

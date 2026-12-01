@@ -55,10 +55,10 @@ describe("a row under another row", () => {
     expect([under.dataset.tier, under.dataset.frame, under.dataset.nested, under.dataset.open]).toEqual([tier, "row", "true", "true"])
   })
 
-  test("a running window under another row still follows what it prints", () => {
+  test("a running shell under another row still prints into its box", () => {
     const under = shown(<Nest>{view("shell", "running")}</Nest>)
 
-    expect(under.querySelector('[data-testid="tool-window"]')!.hasAttribute("data-live")).toBe(true)
+    expect(under.querySelector<HTMLElement>('[data-testid="output-box"]')!.dataset.running).toBe("true")
   })
 
   test("a call alone in its run sits on the timeline, and one of several sits under the run's sentence", () => {

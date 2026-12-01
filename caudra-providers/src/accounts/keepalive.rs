@@ -12,6 +12,7 @@ use caudra_storage::accounts::list_account_providers;
 use tracing::warn;
 
 use super::credential::CredentialSource;
+use super::hub::hub_credentials;
 use super::registry::{SlugState, slug_state};
 use crate::model_data::{Current, current};
 use crate::providers::Timeouts;
@@ -42,13 +43,18 @@ async fn refresh_pass() {
     let providers = StateDir::resolve()
         .map_err(|error| error.to_string())
         .and_then(|dir| list_account_providers(&dir).map_err(|error| error.to_string()));
-    let providers = match providers {
+    let mut providers = match providers {
         Ok(providers) => providers,
         Err(error) => {
             warn!(%error, "could not list providers with stored accounts");
             return;
         }
     };
+    for assignment in hub_credentials().map_or_else(Vec::new, |lender| lender.assigned()) {
+        if !providers.contains(&assignment.provider) {
+            providers.push(assignment.provider);
+        }
+    }
     let data = current();
     for provider in providers {
         match slug_state(&provider) {
@@ -62,7 +68,11 @@ async fn renew_pool(state: &SlugState, data: &Arc<Current>) {
     let snapshot = state.snapshot();
     for slot in &snapshot.accounts {
         let Some(credential) = slot.credential.as_ref().filter(|credential| {
-            credential.is_oauth() && credential.source == CredentialSource::Stored
+            credential.is_oauth()
+                && matches!(
+                    credential.source,
+                    CredentialSource::Stored | CredentialSource::Hub { .. }
+                )
         }) else {
             continue;
         };

@@ -147,6 +147,21 @@ export const SHELL_CHILD_OUTPUT = "show-in-chat-output"
 /** Enough steps after the command that the child's conversation opens with its row out of view. */
 const SHELL_CHILD_STEPS = 16
 export const SHELL_CHILD_DONE = "The command child is done."
+export const BOX_PROMPT = "Run the command that prints forty lines, for the output box check."
+export const BOX_REPLY = "The forty-line command ended."
+export const BOX_BACKGROUND_PROMPT = "Start the forty-line command in the background, for the output box check."
+export const BOX_BACKGROUND_REPLY = "The forty-line command runs in the background."
+export const BOX_CHILD_PROMPT = "Start a child that runs the forty-line command, for the output box check."
+export const BOX_CHILD_LABEL = "Print forty lines"
+const BOX_CHILD_TASK = "Run the forty-line command, for the output box child check."
+export const BOX_CHILD_REPLY = "The forty-line child reported back."
+const BOX_CHILD_DONE = "The forty-line child is done."
+/** What the forty-line command prints before each line's number, and once released. */
+export const BOX_LINE = "box-line-"
+export const BOX_PRINTED = 40
+export const BOX_DONE = "box-done"
+export const BOX_RELEASE = "output-box.release"
+const BOX_COMMAND = `for i in $(seq 1 ${BOX_PRINTED}); do echo ${BOX_LINE}$i; sleep 0.05; done; until [ -e ${BOX_RELEASE} ]; do sleep 0.1; done; echo ${BOX_DONE}`
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$, and \\(a^2+b^2=c^2\\).\n\n\\[\n\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n\\]\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n  classDef done fill:#2e7d32\n  class Verify done\n```"
 export const MOBILE_PROMPT = "Exercise the phone layout fixtures."
 export const MOBILE_REPLY_START = "The phone layout fixtures are ready."
@@ -185,8 +200,8 @@ export const SHEET_RAISED_RENT = 1300
 const SHEET_GRID = `Item,Cost\nRent,${SHEET_RENT}\nTotal,=SUM(B2:B2)`
 export const SHEET_AGENT_PROMPT = "Raise the rent once more in the open budget."
 export const SHEET_AGENT_RENT = 1400
-export const SHEET_AGENT_WAIT = "The rent is raised, and the turn waits to be stopped."
-const SHEET_AGENT_REPLY = "The turn finished without a stop."
+export const SHEET_AGENT_WAIT = "The rent is raised, and the turn waits."
+export const SHEET_AGENT_REPLY = "The turn finished after the rent went up."
 export const SHEET_BATCHES_PROMPT = "Raise the budget's rent, then add when each cost is due."
 export const SHEET_BATCHES_REPLY = "The budget has the higher rent and a column for when each cost is due."
 export const SHEET_BATCH_RENT = 1350
@@ -198,6 +213,8 @@ export const SHEET_AGAIN_RENT = 1450
 export const SHEET_AGAIN_REPLY = "The rent is raised again, beside your edit."
 /** A `code` call that sets `cells` of the budget workbook. */
 const setBudget = (cells: Record<string, string | number>) => ({ name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, ${JSON.stringify(cells)})` } })
+/** The start of a `sheet.write` of the budget's rent, as far as a draft names the workbook and starts its grid. */
+const WRITING_RENT = `sheet.write(${JSON.stringify(SHEET_BOOK)}, "Q1!B2", "${String(SHEET_AGENT_RENT).slice(0, 2)}`
 export const DRAWING_PROMPT = "Draw the review flow, then mark its check."
 export const DRAWING_REPLY = "The review flow is drawn, with its check marked."
 export const DRAWING_FILE = "flow.excalidraw"
@@ -214,6 +231,31 @@ const DRAWING_MARK = [
 export const DRAWING_PHOTO_PROMPT = "Read the drawing with the photo."
 export const DRAWING_PHOTO_REPLY = "The drawing holds one photo."
 export const DRAWING_PHOTO_FILE = "photo.excalidraw"
+/** The drawing a person edits while the agent writes it, the shape it holds that the agent colours,
+ * and the one it removes. */
+export const DRAWING_SHARED_FILE = "edited.excalidraw"
+export const DRAWING_SHARED_BOX = "box"
+export const DRAWING_SHARED_GONE = "note"
+export const DRAWING_AGENT_FILL = "#ffc9c9"
+export const DRAWING_TURNS_PROMPT = "Colour the box I drew beside, and remove the note."
+export const DRAWING_TURNS_WAIT = "The drawing waits for your shape."
+export const DRAWING_TURNS_REPLY = "The box is coloured and the note is gone."
+/** What the call answers before the number of elements it read. */
+export const DRAWING_SEEN = "Elements read: "
+export const DRAWING_STOP_PROMPT = "Colour the box in the open drawing, until stopped."
+const DRAWING_STOP_REPLY = "The box is coloured without a stop."
+const SHARED = JSON.stringify(DRAWING_SHARED_FILE)
+const NAMED_BOX = `drawing.update(${SHARED}, ${JSON.stringify(DRAWING_SHARED_BOX)}`
+const COLOUR_BOX = `await ${NAMED_BOX}, { backgroundColor: ${JSON.stringify(DRAWING_AGENT_FILL)} })`
+/** A `code` call running `code`, its arguments sent in two parts with a pause once `named`, the start
+ * of a call that writes, so the snippet drafts the write while the model holds it. */
+function draftedCall(code: string, named: string): ScriptedCall {
+  const args = JSON.stringify({ code })
+  const escaped = JSON.stringify(named).slice(1, -1)
+  const cut = args.indexOf(escaped) + escaped.length
+  return { name: "code", parts: [args.slice(0, cut), args.slice(cut)] }
+}
+const draftedDrawingCall = (code: string) => draftedCall(code, NAMED_BOX)
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
 export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
 <style>.exported-bar{fill:#a5bcdf}</style>
@@ -496,6 +538,10 @@ export const SCENARIOS: Scenario[] = [{
     { text: TUI_CHILD_RUNNING, tool: { name: "shell", arguments: { command: TUI_CHILD_COMMAND } } },
     { text: TUI_CHILD_REPLY, hold: true },
   ] },
+  { prompt: BOX_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: BOX_COMMAND } } }, { text: BOX_REPLY }] },
+  { prompt: BOX_BACKGROUND_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: BOX_COMMAND, background: true } } }, { text: BOX_BACKGROUND_REPLY }] },
+  { prompt: BOX_CHILD_PROMPT, turns: [{ tool: childTask(BOX_CHILD_LABEL, BOX_CHILD_TASK) }, { text: BOX_CHILD_REPLY }] },
+  { prompt: BOX_CHILD_TASK, turns: [{ tool: { name: "shell", arguments: { command: BOX_COMMAND } } }, { text: BOX_CHILD_DONE }] },
   { prompt: SHELL_CHILD_PROMPT, turns: [
     { tool: childTask(SHELL_CHILD_LABEL, SHELL_CHILD_TASK) },
     { text: SHELL_CHILD_REPLY },
@@ -536,7 +582,7 @@ export const SCENARIOS: Scenario[] = [{
     { text: SHEET_REPLY },
   ] },
   { prompt: SHEET_AGENT_PROMPT, turns: [
-    { tool: setBudget({ "Q1!B2": SHEET_AGENT_RENT }) },
+    { tool: draftedCall(`return await ${WRITING_RENT}${String(SHEET_AGENT_RENT).slice(2)}")`, WRITING_RENT) },
     { text: SHEET_AGENT_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
     { text: SHEET_AGENT_REPLY },
   ] },
@@ -557,6 +603,16 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: DRAWING_PHOTO_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: `return await drawing.read(${JSON.stringify(DRAWING_PHOTO_FILE)})` } } },
     { text: DRAWING_PHOTO_REPLY },
+  ] },
+  { prompt: DRAWING_TURNS_PROMPT, turns: [
+    { text: DRAWING_TURNS_WAIT, hold: true, tool: draftedDrawingCall(
+      `const { count } = await drawing.read(${SHARED})\n${COLOUR_BOX}\nawait drawing.delete(${SHARED}, [${JSON.stringify(DRAWING_SHARED_GONE)}])\nreturn ${JSON.stringify(DRAWING_SEEN)} + count`
+    ) },
+    { text: DRAWING_TURNS_REPLY },
+  ] },
+  { prompt: DRAWING_STOP_PROMPT, turns: [
+    { tool: draftedDrawingCall(`return ${COLOUR_BOX}`) },
+    { text: DRAWING_STOP_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,

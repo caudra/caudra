@@ -34,6 +34,7 @@ import { rewoundSchema, rewindSchema, serverFeatures } from "@/acp/composer"
 import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
+  EDITOR_SAVE,
   INTERRUPTION_ENDED,
   MODELS_LIST,
   MODELS_CHANGED,
@@ -59,6 +60,7 @@ import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema
 import { DIFF, SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changeViewSchema, changesPageSchema, type ChangeDiff, type ChangeView, type ChangesPage, type ChangesRequest, type EditRequest } from "@/acp/changes"
 import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
 import { TOKENS_ESTIMATE, tokenEstimateSchema, type TokenEstimate } from "@/acp/tokens"
+import type { Link } from "@/media/editors"
 import type { BackgroundAnswer, Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
 import {
   NATIVE_QUESTION,
@@ -113,6 +115,7 @@ const renameResultSchema = z.object({ title: z.string() })
 const forkedSchema = z.object({ sessionId: z.string(), _meta: z.unknown().optional() })
 export const refusedRequestSchema = z.object({ sessionId: z.string(), requestId: z.union([z.string(), z.number(), z.null()]), kind: z.enum(["paused", "policy_denied"]), message: z.string() })
 const deliveryNoticeSchema = z.object({ sessionId: z.string(), kind: z.enum(["retrying", "recovered", STOP_FAILED_KIND]), message: z.string() })
+const editorSaveSchema = z.object({ paths: z.array(z.string()), named: z.string().optional(), file: z.string().optional() })
 const runSeenSchema = z.looseObject({ sessionId: z.string(), runId: z.number().int().nonnegative().nullish() })
 const CLIENT_VERSION = "0"
 
@@ -161,6 +164,9 @@ export interface AcpEvents {
   taskQueue?: (changed: TaskQueueChanged) => void
   questionResolved?: (resolved: QuestionResolved) => void
   permissionResolved?: (resolved: Omit<QuestionResolved, "status">) => void
+  /** Saves what the page's editors of the files `paths` names hold, settling once each save ends,
+   * however it ends. `link` tells where the path the call names leads. */
+  saveEditors?: (paths: readonly string[], link?: Link) => Promise<void>
 }
 
 export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse | NativeAnswer
@@ -360,6 +366,13 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
         },
         signal
       )
+    })
+    .onRequest(EDITOR_SAVE, identity, async ({ params }) => {
+      const parsed = editorSaveSchema.safeParse(params)
+      if (!parsed.success) return {}
+      const { paths, named, file } = parsed.data
+      await events.saveEditors?.(paths, named === undefined || file === undefined ? undefined : { named, file })
+      return {}
     })
     .onNotification(QUESTION_RESOLVED, identity, ({ params }) => {
       const parsed = questionResolvedSchema.safeParse(params)

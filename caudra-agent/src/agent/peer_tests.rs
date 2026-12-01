@@ -701,6 +701,7 @@ mod peer_tests {
                         task_event,
                         automation_event,
                         autopilot_event,
+                        ..
                     } => {
                         assert_eq!(saved, &origin);
                         assert!(task_event.is_none());

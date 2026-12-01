@@ -1,6 +1,7 @@
 //! The form `/settings` opens over its list to change a key that holds a list of strings: a
 //! checklist when the key names its choices, else the items in order with a line to add one.
 
+use caudra_config::settings::ValueError;
 use caudra_workbench::text_field::{FieldKind, TextField};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Frame;
@@ -23,7 +24,6 @@ const ADD_LABEL: &str = "Add: ";
 const NO_ITEMS: &str = "(empty)";
 const CHECKLIST_HINT: &str = "Space checks or unchecks, Enter saves, Esc cancels.";
 const ITEMS_HINT: &str = "Type and press Enter to add. ↑/↓ select, Shift+↑/↓ move, Delete removes the selected item while the line is empty. Enter on an empty line saves, Esc cancels.";
-pub(super) const DUPLICATE: &str = "The list already holds that.";
 /// The line under the rows that says why an item was refused.
 const MESSAGE_ROWS: u16 = 1;
 
@@ -41,7 +41,7 @@ pub(super) struct ListForm {
     choices: &'static [&'static str],
     selected: usize,
     input: TextField,
-    message: Option<&'static str>,
+    message: Option<ValueError>,
     area: Rect,
 }
 
@@ -113,7 +113,7 @@ impl ListForm {
             return ListKey::Save(self.items.clone());
         }
         if self.items.contains(&text) {
-            self.message = Some(DUPLICATE);
+            self.message = Some(ValueError::DuplicateItem);
             return ListKey::Consumed;
         }
         self.items.push(text);
@@ -223,8 +223,8 @@ impl ListForm {
             line.spans.insert(0, Span::styled(ADD_LABEL, t.tool_dim));
             lines.push(line);
         }
-        lines.push(match self.message {
-            Some(text) => Line::styled(text, t.error),
+        lines.push(match &self.message {
+            Some(error) => Line::styled(error.to_string(), t.error),
             None => Line::default(),
         });
         lines.push(description);
@@ -295,7 +295,7 @@ mod tests {
         let mut form = ListForm::new(TITLE.to_owned(), "", items(&[FIRST]), &[]);
         form.handle_text(FIRST, false);
         press(&mut form, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(form.message, Some(DUPLICATE));
+        assert_eq!(form.message, Some(ValueError::DuplicateItem));
         assert_eq!(form.items, items(&[FIRST]));
     }
 

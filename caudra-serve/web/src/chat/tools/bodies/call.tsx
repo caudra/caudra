@@ -8,6 +8,8 @@ import { ToolContent } from "#web/chat/tool-content"
 import { LiveOutput, NotApplied, Unstarted } from "#web/chat/tools/bodies/kit"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { CallDecisionContext } from "#web/chat/tools/decisions"
+import { CallOutputBox, type OutputBoxHold } from "#web/chat/tools/output-box"
+import { boxesOutput } from "@/chat/output-box"
 import { shownCommand, type Tier } from "@/chat/tools/model"
 import { COMMAND_LANGUAGE, PLAIN, SCRIPT_LANGUAGES, shownOf } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
@@ -16,8 +18,11 @@ import type { ToolItem } from "@/chat/types"
 
 /** What a call shows under its header: the command it runs, then its output
  * or the preview of it, in a window that follows what it prints while it
- * runs, and the decisions taken about it. */
-export function CallBody({ item, tier }: { item: ToolItem; tier: Tier }) {
+ * runs, and the decisions taken about it. A shell command prints into its
+ * output `box` while it holds, which `useOutputBox` says, and the box tells
+ * how it ended in place of the header's `qualifier`. A result too large to
+ * send with the call leaves the box only once the reader asks for it. */
+export function CallBody({ item, tier, box, qualifier }: { item: ToolItem; tier: Tier; box: OutputBoxHold; qualifier: string | null }) {
   const { call } = item
   const { structured } = call
   const entry = toolEntry(structured?.card?.family, call.toolName)
@@ -26,6 +31,7 @@ export function CallBody({ item, tier }: { item: ToolItem; tier: Tier }) {
   const shown = useMemo(() => shownOf(structured, entry.drafts), [structured, entry.drafts])
   const ended = !isOpen(call.execution) && call.execution !== "unknown"
   const proposed = shown?.kind === "output" && shown.proposed
+  const boxes = boxesOutput(call)
   return (
     <CallDecisionContext value={item}>
       {command && (
@@ -33,27 +39,31 @@ export function CallBody({ item, tier }: { item: ToolItem; tier: Tier }) {
           <CodeBlock text={command} language={COMMAND_LANGUAGE} numbered />
         </Streaming>
       )}
-      <LiveWindow id={item.key} live={tier === "window"} empty={shown === null && call.content.length === 0}>
-        {shown?.kind === "deferred" ? (
-          <DeferredBody key={shown.deferred.handle} id={item.id} deferred={shown.deferred} />
-        ) : shown?.kind === "output" ? (
-          <LiveOutput value={proposed && !ended}>
-            <NotApplied value={ended && (proposed || call.execution !== "succeeded")}>
-              <Unstarted value={proposed && isUnstarted(call.execution)}>
-                <Streaming value={drafting}>
-                  <OutputBody output={shown.output} scope={item.key} input={call.rawInput} />
-                </Streaming>
-              </Unstarted>
-            </NotApplied>
-          </LiveOutput>
-        ) : shown?.kind === "script" ? (
-          <Streaming value={drafting}>
-            <CodeBlock text={shown.text} language={SCRIPT_LANGUAGES[call.toolName ?? ""] ?? PLAIN} />
-          </Streaming>
-        ) : (
-          call.content.map((content, index) => <ToolContent key={index} content={content} />)
-        )}
-      </LiveWindow>
+      {box.held ? (
+        <CallOutputBox ref={box.ref} item={item} qualifier={qualifier} release={ended && shown?.kind === "deferred" ? box.release : undefined} />
+      ) : (
+        <LiveWindow id={item.key} live={tier === "window"} empty={!boxes && shown === null && call.content.length === 0}>
+          {shown?.kind === "deferred" ? (
+            <DeferredBody key={shown.deferred.handle} id={item.id} deferred={shown.deferred} />
+          ) : shown?.kind === "output" ? (
+            <LiveOutput value={proposed && !ended}>
+              <NotApplied value={ended && (proposed || call.execution !== "succeeded")}>
+                <Unstarted value={proposed && isUnstarted(call.execution)}>
+                  <Streaming value={drafting}>
+                    <OutputBody output={shown.output} scope={item.key} input={call.rawInput} />
+                  </Streaming>
+                </Unstarted>
+              </NotApplied>
+            </LiveOutput>
+          ) : shown?.kind === "script" ? (
+            <Streaming value={drafting}>
+              <CodeBlock text={shown.text} language={SCRIPT_LANGUAGES[call.toolName ?? ""] ?? PLAIN} />
+            </Streaming>
+          ) : (
+            call.content.map((content, index) => <ToolContent key={index} content={content} />)
+          )}
+        </LiveWindow>
+      )}
     </CallDecisionContext>
   )
 }

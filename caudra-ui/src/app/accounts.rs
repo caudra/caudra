@@ -522,6 +522,7 @@ mod tests {
     fn status(name: &str, kind: AccountKind, observed_at: u64) -> AccountStatus {
         AccountStatus {
             name: name.into(),
+            hub_account: None,
             kind,
             billing: Billing::from_oauth(kind == AccountKind::Subscription),
             fallback: false,

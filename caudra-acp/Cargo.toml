@@ -29,6 +29,7 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 color-eyre = { workspace = true }
 url = { workspace = true }
+workcell-output-filter = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]

@@ -22,6 +22,7 @@ const ACCESS_FIELD: &str = "access";
 const API_KEY_FIELD: &str = "api_key";
 const EXPIRES_FIELD: &str = "expires";
 const REFRESH_FIELD: &str = "refresh";
+const REDACTED: &str = "<redacted>";
 const WORKCELL_AUTH_DIR: &str = "workcell";
 const DECISION_AUTH_DIR: &str = "decisions";
 const IMAGE_AUTH_DIR: &str = "images";
@@ -237,7 +238,7 @@ impl fmt::Debug for WorkcellCredential {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("WorkcellCredential")
-            .field("bearer_token", &"<redacted>")
+            .field("bearer_token", &REDACTED)
             .finish()
     }
 }
@@ -261,13 +262,25 @@ struct WorkcellCredentialRecordRef<'a> {
     bearer_token: &'a str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthTokens {
     pub access: String,
     pub refresh: String,
     pub expires: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+}
+
+impl fmt::Debug for OAuthTokens {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OAuthTokens")
+            .field(ACCESS_FIELD, &REDACTED)
+            .field(REFRESH_FIELD, &REDACTED)
+            .field(EXPIRES_FIELD, &self.expires)
+            .field("account_id", &self.account_id.as_ref().map(|_| REDACTED))
+            .finish()
+    }
 }
 
 impl OAuthTokens {
@@ -300,11 +313,21 @@ pub struct McpAuthData {
     pub issuer: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderCredentials {
     pub api_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+}
+
+impl fmt::Debug for ProviderCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderCredentials")
+            .field(API_KEY_FIELD, &REDACTED)
+            .field("host", &self.host)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -818,6 +841,33 @@ mod tests {
 
         assert!(!debug.contains(TOKEN));
         assert!(debug.contains("<redacted>"));
+    }
+
+    #[test]
+    fn credentials_never_print_their_secrets() {
+        const ACCESS: &str = "access-canary";
+        const REFRESH: &str = "refresh-canary";
+        const ACCOUNT: &str = "account-canary";
+        const KEY: &str = "key-canary";
+        let tokens = OAuthTokens {
+            access: ACCESS.into(),
+            refresh: REFRESH.into(),
+            expires: 0,
+            account_id: Some(ACCOUNT.into()),
+        };
+        let key = ProviderCredentials {
+            api_key: KEY.into(),
+            host: None,
+        };
+
+        let printed = format!(
+            "{tokens:?} {key:?} {:?}",
+            ProviderAuth::OAuth(tokens.clone())
+        );
+
+        for secret in [ACCESS, REFRESH, ACCOUNT, KEY] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
     }
 
     #[test]

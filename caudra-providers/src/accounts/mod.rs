@@ -5,8 +5,10 @@
 pub mod across;
 pub mod credential;
 mod health;
+pub mod hub;
 mod keepalive;
 pub mod login;
+pub mod login_flow;
 pub mod manage;
 pub mod policy;
 pub mod quota;

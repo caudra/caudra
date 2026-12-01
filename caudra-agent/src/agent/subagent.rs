@@ -802,9 +802,22 @@ impl Subagent {
     /// instruction, which is all a caller continuing an interrupted task has
     /// to say.
     pub async fn prompt(&mut self, message: Option<String>) -> Result<PromptResult, PromptFailure> {
+        self.start_invocation()?;
+        let resume = message.is_none();
+        self.prompt_inner(message, Vec::new(), resume).await
+    }
+
+    /// Picks the subagent's history back up with `reminder` as the turn's
+    /// only new message: the host's word, which no one wrote as a prompt.
+    pub async fn remind(&mut self, reminder: Message) -> Result<PromptResult, PromptFailure> {
+        self.start_invocation()?;
+        self.prompt_inner(None, vec![reminder], false).await
+    }
+
+    /// Only an external prompt, a reminder or an explicit resume starts a new invocation
+    /// budget. Automatic report corrections rebuild Agent but retain this shared state.
+    fn start_invocation(&mut self) -> Result<(), PromptFailure> {
         self.ensure_open()?;
-        // Only an external prompt or explicit resume starts a new invocation budget.
-        // Automatic report corrections rebuild Agent but retain this shared state.
         self.steering = Arc::new(Mutex::new(Steering::new(
             self.params
                 .config
@@ -814,8 +827,7 @@ impl Subagent {
         if let Some(ready) = &self.report_ready {
             ready.store(false, Ordering::Release);
         }
-        let resume = message.is_none();
-        self.prompt_inner(message, Vec::new(), resume).await
+        Ok(())
     }
 
     pub(crate) fn with_report_ready(mut self, ready: Arc<AtomicBool>) -> Self {

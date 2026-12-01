@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use super::Line;
 use crate::child_work::META_SUBAGENT_ID;
+use crate::structured::{PLAIN_ONLY, RUNNING_OUTPUT};
 use crate::translate::{META_NAMESPACE, META_TOOL_NAME};
 
 /// What a running subagent keeps of its child session's frames since its
@@ -30,16 +31,23 @@ const INDEX: &str = "index";
 const BATCH_STATUS: &str = "/entry/status";
 const CODE_STATUS: &str = "/call/status";
 const SHELL_OUTPUT: &str = "shellOutput";
+const TASK_OUTPUT: &str = "taskOutput";
+const INVOCATION_ID: &str = "invocationId";
 const BATCH_PROGRESS: &str = "batch_progress";
 const CODE_PROGRESS: &str = "code_progress";
 const CONTENT: &str = "content";
+/// A call's content set for plain clients alone, which replaces only content
+/// set that way.
+const PLAIN_CONTENT: &str = "plainContent";
 /// What a call's update may name besides its content and still only set
 /// that content.
-const CONTENT_ONLY_META: [&str; 2] = [META_TOOL_NAME, META_SUBAGENT_ID];
+const CONTENT_ONLY_META: [&str; 4] = [META_TOOL_NAME, META_SUBAGENT_ID, PLAIN_ONLY, RUNNING_OUTPUT];
 
 /// A frame a later one of the same kind replaces whole: a call's latest
-/// shell tail or content, or one nested call's state in a batch or code
-/// run, which a settled state keeps as its reader does.
+/// shell tail or content, a background shell run's latest output, or one
+/// nested call's state in a batch or code run, which a settled state keeps
+/// as its reader does.
+#[derive(Clone)]
 pub(super) struct Superseded {
     kind: &'static str,
     call: String,
@@ -52,12 +60,13 @@ impl Superseded {
     pub(super) fn of(params: &Value) -> Option<Self> {
         let event = params.get(EVENT)?;
         let named = event.get(EVENT_TYPE)?.as_str()?;
-        let kind = [SHELL_OUTPUT, BATCH_PROGRESS, CODE_PROGRESS]
+        let kind = [SHELL_OUTPUT, TASK_OUTPUT, BATCH_PROGRESS, CODE_PROGRESS]
             .into_iter()
             .find(|kind| *kind == named)?;
         let status = |pointer| event.pointer(pointer).cloned();
         let (call, index, settled) = match kind {
             SHELL_OUTPUT => (event.get(CALL_ID)?, None, false),
+            TASK_OUTPUT => (event.get(INVOCATION_ID)?, None, false),
             BATCH_PROGRESS => (
                 event.get(PARENT_ID)?,
                 Some(event.get(INDEX)?.as_u64()?),
@@ -105,15 +114,20 @@ impl Superseded {
                     })
             })
         });
+        let only_plain = call
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get(META_NAMESPACE)?.get(PLAIN_ONLY)?.as_bool())
+            == Some(true);
         (only_content && plain_meta).then(|| Self {
-            kind: CONTENT,
+            kind: if only_plain { PLAIN_CONTENT } else { CONTENT },
             call: call.tool_call_id.to_string(),
             index: None,
             settled: false,
         })
     }
 
-    fn replaces(&self, earlier: &Self) -> bool {
+    pub(super) fn replaces(&self, earlier: &Self) -> bool {
         self.kind == earlier.kind && self.call == earlier.call && self.index == earlier.index
     }
 }

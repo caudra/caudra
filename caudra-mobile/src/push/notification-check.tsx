@@ -92,6 +92,8 @@ function checkDeps(manager: PushManager, server: string, signal: AbortSignal): C
     sendTest: async (probe) => { await registration.testDelivery(probe) },
     arrived: (probe, ms) => arrival(manager, server, probe, ms, signal),
     probe: randomUUID,
+    keepsMissed: async () => await registration.missedCursor() !== null,
+    catchUpInBackground: () => !!push?.catchUpInBackground(server),
     now: Date.now,
     signal,
   }

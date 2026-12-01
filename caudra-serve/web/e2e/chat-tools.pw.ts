@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOLD_STATUS, THINK_LINES, THINK_PROMPT, THINK_REPLY } from "./model"
-import { shoot } from "./timeline"
+import { backToLatest, revealEarlier, shoot } from "./timeline"
 import { startSession } from "./actions"
 import { AT_END_PX } from "../client/src/chat/follow"
 import { THINKING_LABEL, THOUGHT_LABEL } from "../client/src/chat/reasoning-summary"
@@ -22,6 +22,8 @@ const SLOP_PX = 1.5
 const WHEEL_PX = 120
 const FOLLOWING = "Following"
 const PAUSED = "Paused"
+const OUTPUT_BOX = "output-box"
+const PAUSED_PILL = "output-box-pill"
 const LIVE_REASONING = "Live reasoning"
 /** How long a thought took, once the server said it. */
 const SETTLED_TIME = /^· \d+(\.\d)?s$/
@@ -132,9 +134,17 @@ async function runningShell(page: Page, count: number, below: string | null = pa
   await call(page, SHELL_ID, "in_progress", { toolName: "shell", card: shell.card }, { rawInput: { command: "cargo test" } })
   if (below !== null) await reply(page, "tools-below", below)
   await printed(page, SHELL_ID, lines(0, count))
-  const window = toolRow(page, SHELL_ID).getByTestId("tool-window")
-  await expect(window).toContainText(`test case ${count - 1} ... ok`)
-  return window
+  const box = toolRow(page, SHELL_ID).getByTestId(OUTPUT_BOX)
+  await expect(box).toContainText(`test case ${count - 1} ... ok`)
+  return box
+}
+
+/** Takes the timeline past `row` with a long reply, so its ended box lets go, then brings `row` back into view. */
+async function passAndReturn(page: Page, row: Locator) {
+  await reply(page, "tools-past", paragraphs("Past"))
+  await expect(row.getByTestId(OUTPUT_BOX)).toHaveCount(0)
+  await revealEarlier(page, row)
+  await paint(page)
 }
 
 /** Lets go of the timeline's end and brings `row` into view, as a reader scrolling back would. */
@@ -145,7 +155,7 @@ async function readAt(page: Page, row: Locator) {
   await paint(page)
 }
 
-test("a running shell keeps its place while it prints and when it settles", async ({ page }) => {
+test("a running shell keeps its place and height while it prints and when it settles", async ({ page }) => {
   await start(page)
   await runningShell(page, WINDOW_LINES + 2)
   const shell = toolRow(page, SHELL_ID)
@@ -166,12 +176,10 @@ test("a running shell keeps its place while it prints and when it settles", asyn
 
   await settle(page, SHELL_ID, { output: fixture("shell").output })
   await expect(shell.getByTestId("tool-card")).toHaveAttribute("data-status", "succeeded")
+  await expect(shell.getByTestId(OUTPUT_BOX)).toHaveAttribute("data-running", "false")
   await paint(page)
   expect(Math.abs((await top(shell)) - shellTop)).toBeLessThan(SLOP_PX)
-  const settled = await top(below)
-  await paint(page)
-  expect(Math.abs((await top(below)) - settled)).toBeLessThan(SLOP_PX)
-  await expect(shell.locator('[data-testid="tool-window"][data-live]')).toHaveCount(0)
+  expect(Math.abs((await top(below)) - belowTop)).toBeLessThan(SLOP_PX)
   await page.getByTestId("stop").click()
 })
 
@@ -200,7 +208,7 @@ test("a shell command grows as the model writes it and never loses what it showe
   for (const [at, text] of seen.slice(1).entries()) expect(text.startsWith(seen[at]!)).toBe(true)
 })
 
-test("a shell that ends a followed timeline keeps its place when it settles shorter", async ({ page }) => {
+test("a shell that ends a followed timeline keeps its place and height when it settles shorter, and folds once passed", async ({ page }) => {
   await start(page)
   await runningShell(page, WINDOW_LINES + 2, null)
   await expect(page.getByTestId("timeline")).toHaveAttribute("data-follow", "following")
@@ -216,8 +224,10 @@ test("a shell that ends a followed timeline keeps its place when it settles shor
   await expect(shell.getByTestId("tool-card")).toHaveAttribute("data-status", "succeeded")
   await paint(page)
 
-  expect(await contentHeight()).toBeLessThan(runningHeight)
+  expect(Math.abs((await contentHeight()) - runningHeight)).toBeLessThan(SLOP_PX)
   expect(Math.abs((await top(shell)) - shellTop)).toBeLessThan(SLOP_PX)
+  await passAndReturn(page, shell)
+  expect(await contentHeight()).toBeLessThan(runningHeight)
   await page.getByTestId("stop").click()
 })
 
@@ -238,7 +248,7 @@ test("the wheel over a window scrolls the timeline until the reader clicks insid
   await page.mouse.wheel(0, -WHEEL_PX)
   await expect.poll(scrolled).toBeLessThan(listBefore)
   expect(await inside()).toBe(windowBefore)
-  await expect(window).toContainText(FOLLOWING)
+  await expect(window.getByTestId(PAUSED_PILL)).toHaveCount(0)
 
   const moved = (await scroller.boundingBox())!
   await page.mouse.click(moved.x + moved.width / 2, moved.y + moved.height / 2)
@@ -253,7 +263,7 @@ test("the wheel over a window scrolls the timeline until the reader clicks insid
   await printed(page, SHELL_ID, lines(0, WINDOW_LINES + MORE_LINES + 1))
   await expect(scroller).not.toContainText(newest)
   await page.mouse.wheel(0, WHEEL_PX * MORE_LINES)
-  await expect(window).toContainText(FOLLOWING)
+  await expect(window.getByTestId(PAUSED_PILL)).toHaveCount(0)
   await expect(scroller).toContainText(newest)
   expect(await scrolled()).toBe(listHeld)
   await page.getByTestId("stop").click()
@@ -311,14 +321,19 @@ test("tool bodies draw their outputs", async ({ page }, info) => {
   }
 
   const window = await runningShell(page, WINDOW_LINES + 5, "Below the running shell.")
-  await expect(window).toContainText(FOLLOWING)
+  await expect(window).toHaveAttribute("data-running", "true")
   await shoot("shell-running")
   await settle(page, SHELL_ID, { output: fixture("shell").output })
   const shell = toolRow(page, SHELL_ID)
+  await expect(window).toHaveAttribute("data-running", "false")
+  await expect(window).toContainText("Exit 101")
+  await shoot("shell-settled")
+  await passAndReturn(page, shell)
   await shell.getByRole("button", { name: SHOW_RAW, exact: true }).click()
   await expect(shell.getByRole("region", { name: "stderr", exact: true })).toContainText("error: test failed")
   await expect(shell).toContainText("Exit 101")
-  await shoot("shell-settled")
+  await shoot("shell-folded")
+  await backToLatest(page)
 
   const edit = fixture("edit")
   await call(page, "chat-tools-edit", "pending", { toolName: "file_edit", card: edit.card, preview: edit.preview, stage: "drafting" })
@@ -371,7 +386,7 @@ test("tool bodies draw their outputs", async ({ page }, info) => {
   await deferred.getByRole("button", { name: LOAD_FULL, exact: true }).click()
   await expect(deferred.locator('[data-card-kind="Shell"]')).toContainText("Exit 101")
 
-  expect(shots).toHaveLength(10)
+  expect(shots).toHaveLength(11)
   await page.getByTestId("stop").click()
 })
 

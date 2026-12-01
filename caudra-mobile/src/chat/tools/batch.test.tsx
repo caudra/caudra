@@ -1,5 +1,6 @@
 import { expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
+import { Dimensions } from "react-native"
 
 import { subagentReport } from "@/acp/meta"
 import { structuredEventNotificationSchema, type BatchEntry, type CodeCall, type ToolOutput } from "@/acp/structured"
@@ -8,6 +9,7 @@ import { delegationKey, reduceChildren } from "@/chat/children/session"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { conversationLabel } from "@/chat/children/words"
 import { toolKey } from "@/chat/draft"
+import { NESTED_BOX_LINES } from "@/chat/output-box"
 import { emptySession, reduce } from "@/chat/reducer"
 import { STATE_LABELS } from "@/chat/tools/model"
 import { MAX_NESTING, moreEntries, PAGE_ENTRIES, TOO_DEEP } from "@/chat/tools/output"
@@ -19,6 +21,7 @@ import { ChildSheet } from "~/chat/child-sheet"
 import { MessageList } from "~/chat/message-list"
 import { TimelineItem } from "~/chat/rows"
 import { OpenSheet, RowScopeContext, type RowScope } from "~/chat/sheets"
+import { linesHeight } from "~/chat/tools/output-box"
 import { openStore, SESSION, sessionWith } from "~/test/chat-session"
 
 const BATCH = "batch-1"
@@ -27,6 +30,9 @@ const CHILD: Subagent = { id: "child-1", label: "Fix the parser", state: "workin
 const GRANDCHILD: Subagent = { ...CHILD, id: "grandchild-1", label: "Read the lexer" }
 const CHILD_SESSION = `${SESSION}/${CHILD.id}`
 const PRINTED = "compiling caudra\n"
+const MANY_LINES = Array.from({ length: 10 }, (_, index) => `line ${index}`).join("\n")
+const PRINTED_IN_ALL = 100
+const EARLIER_LINES = "↑ 94 earlier lines"
 const MISSING = "No such file: src/lexer.rs"
 const LEGACY_TEXT = "## shell\ncargo build finished"
 const IMAGE_TITLE = "The rendered chart"
@@ -115,7 +121,7 @@ async function expectRunning(open: jest.Mock | null) {
   expect(rowFold()).toBeExpanded()
   expect(screen.getAllByTestId("tool-row")).toHaveLength(1)
   expect(screen.getAllByTestId("nested-call")).toHaveLength(3)
-  expect(screen.getByTestId("live-tail")).toHaveTextContent(PRINTED.trim())
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(PRINTED.trim())
   const link = screen.queryByRole("button", { name: conversationLabel(GRANDCHILD.label) })
   if (open === null) return expect(link).toBeNull()
   await fireEvent.press(link!)
@@ -219,7 +225,7 @@ test("a shell a batch's snippet runs prints under its own row, never as a row of
   await renderChat(storeAfter([started(BATCH, "batch"), progress(0, snippet), printed(`${BATCH}:0:0`)]))
   expect(screen.getAllByTestId("tool-row")).toHaveLength(1)
   expect(screen.getAllByTestId("nested-call")).toHaveLength(2)
-  expect(screen.getByTestId("live-tail")).toHaveTextContent(PRINTED.trim())
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(PRINTED.trim())
 })
 
 test("a snippet's host calls show as they run, each with what it prints", async () => {
@@ -229,7 +235,19 @@ test("a snippet's host calls show as they run, each with what it prints", async 
   await fireEvent.press(rowFold())
   expect(screen.getAllByTestId("tool-row")).toHaveLength(1)
   expect(screen.getAllByTestId("nested-call")).toHaveLength(1)
-  expect(screen.getByTestId("live-tail")).toHaveTextContent(PRINTED.trim())
+  expect(screen.getByTestId("output-box-scroll")).toHaveTextContent(PRINTED.trim())
+})
+
+test("a shell a batch runs prints into a box at most six lines tall, which keeps its height and shows how it ended once the batch ends", async () => {
+  const many = structured({ type: "shellOutput", toolCallId: `${BATCH}:0`, tail: MANY_LINES, bytes: MANY_LINES.length, lines: PRINTED_IN_ALL })
+  const store = storeAfter([...RUNNING, many])
+  await renderChat(store)
+  expect(screen.getByTestId("output-box-scroll")).toHaveStyle({ height: linesHeight(NESTED_BOX_LINES, Dimensions.get("window").fontScale) })
+  expect(screen.getByTestId("output-box-status")).toHaveTextContent(new RegExp(EARLIER_LINES))
+  await advance(store, [...RUNNING, many, ...SETTLED.slice(RUNNING.length)])
+  expect(screen.getAllByTestId("output-box")).toHaveLength(1)
+  expect(screen.getByTestId("output-box-scroll")).toHaveStyle({ height: linesHeight(NESTED_BOX_LINES, Dimensions.get("window").fontScale) })
+  expect(screen.getByTestId("output-box-status")).toHaveTextContent(new RegExp(STATE_LABELS.succeeded))
 })
 
 test("a batch result saved before batches listed their calls shows its text", async () => {
