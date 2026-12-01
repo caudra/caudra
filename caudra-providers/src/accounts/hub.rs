@@ -65,12 +65,8 @@ pub struct VaultAccount {
 /// the hub lends one only when Caudra's own device sign-in got it with no
 /// scope beyond `read:user`.
 pub fn leasable(provider: &str, secret: &StoredSecret) -> bool {
-    match secret {
-        StoredSecret::ApiKey(credentials) if CopilotIdentity::from_slug(provider).is_some() => {
-            copilot::lendable(credentials)
-        }
-        _ => true,
-    }
+    CopilotIdentity::from_slug(provider).is_none()
+        || matches!(secret, StoredSecret::ApiKey(credentials) if copilot::lendable(credentials))
 }
 
 /// Whether the hub whose store is `dir` may lend `provider`'s `account`,
@@ -493,6 +489,7 @@ mod tests {
     /// token, so a hub lends only one its own device sign-in got for
     /// `read:user`, never one imported, pasted, or granted more.
     #[test_case(key(), false ; "imported_or_pasted")]
+    #[test_case(oauth(), false ; "login_shaped")]
     #[test_case(signed_in_copilot("read:user,repo"), false ; "wider_scope")]
     #[test_case(signed_in_copilot("read:user"), true ; "device_sign_in")]
     fn a_copilot_account_is_lent_only_from_a_read_user_device_sign_in(
