@@ -6,12 +6,13 @@
 //! `workcell-source-icons`. Search transport, icon resolution, time, and PDF
 //! extraction remain injectable so conformance tests never require a network.
 //!
-//! PDF text is extracted natively with `pdf_oxide` from a six-MiB input prefix,
-//! with bounded page/text work in a panic-contained blocking worker. Its layout
-//! and metadata decoding are not byte-for-byte identical to TypeScript `unpdf`:
-//! complex reading order, uncommon PDF string encodings, and malformed partial
-//! PDFs can produce different text or no title. The MCP shape, normalization,
-//! limits, attachment mode, and failure classification remain compatible.
+//! PDF text is extracted natively with hayro, through `workcell-pdf-text`, from
+//! a six-MiB input prefix, with bounded page/text work in a panic-contained
+//! blocking worker. Its layout and metadata decoding are not byte-for-byte
+//! identical to TypeScript `unpdf`: complex reading order, uncommon PDF string
+//! encodings, and malformed partial PDFs can produce different text or no title.
+//! The MCP shape, normalization, limits, attachment mode, and failure
+//! classification remain compatible.
 
 mod blocking;
 mod catalog;
@@ -63,6 +64,7 @@ pub use types::{
     WebfetchPdfMode, WebsearchFallback, WebsearchInput, WebsearchOutput, WebsearchResult,
 };
 pub use user_agent::{InvalidUserAgent, SharedWebToolUserAgent, WebToolUserAgent};
+pub use workcell_pdf_text::OpenError as PdfOpenError;
 // Re-exported so a host configuring outbound egress needs only this crate.
 pub use workcell_net::{
     OperatorConfiguredPolicy, PrivateAllowlist, PrivateHost, PrivateNetwork, ProxyConfiguration,

@@ -13,7 +13,7 @@ use super::output::{filename_from_url, normalize_pdf_text, truncate_model_output
 use super::{MAX_PDF_RESPONSE_BYTES, MIB, WebfetchError, WebfetchExecution};
 use crate::WebToolDependencies;
 use crate::blocking::{self, BlockingError};
-use crate::pdf::MAX_EXTRACTED_TEXT_BYTES;
+use crate::pdf::{MAX_EXTRACTED_TEXT_BYTES, PdfExtractionError};
 use crate::types::{WebfetchOutput, WebfetchPdfAttachment, WebfetchPdfMode};
 
 const ATTACHMENTS_DISABLED: &str = "PDF attachments are disabled";
@@ -62,7 +62,7 @@ pub(super) async fn execute(
     })
     .await
     .map_err(|error| blocking_error(error, timeout_seconds))?;
-    let page_count = page_count.map_err(|_| parse_error())?;
+    let page_count = page_count.map_err(extraction_error)?;
     if page_count > page_limit {
         let reason = format!(
             "the PDF has {}, above the {page_limit}-page attachment limit",
@@ -97,11 +97,11 @@ async fn extract(
     })
     .await
     .map_err(|error| blocking_error(error, timeout_seconds))?;
-    let extracted = extracted.map_err(|_| match &fallback {
+    let extracted = extracted.map_err(|error| match &fallback {
         Some(reason) => WebfetchError::Operation(format!(
             "Not attached because {reason}, and the PDF text could not be extracted."
         )),
-        None => parse_error(),
+        None => extraction_error(error),
     })?;
     let text = normalize_pdf_text(&extracted.text);
     let text = match &fallback {
@@ -239,6 +239,14 @@ fn pages(count: usize) -> String {
 
 fn parse_error() -> WebfetchError {
     WebfetchError::Operation("Failed to parse PDF content.".to_owned())
+}
+
+/// Says why the PDF could not be read, when the extractor knows.
+fn extraction_error(error: PdfExtractionError) -> WebfetchError {
+    match error {
+        PdfExtractionError::Failed => parse_error(),
+        error => WebfetchError::Operation(format!("Failed to parse PDF content: {error}.")),
+    }
 }
 
 fn blocking_error(error: BlockingError, timeout_seconds: u64) -> WebfetchError {

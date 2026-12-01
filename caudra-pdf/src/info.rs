@@ -15,6 +15,7 @@ use hayro_interpret::{
 };
 use kurbo::{Affine, BezPath, Rect};
 use serde::{Deserialize, Serialize};
+use workcell_pdf_text::decode_text;
 
 use crate::fonts::{FontInfo, listed, page_fonts};
 use crate::{PdfError, open, round};
@@ -30,8 +31,6 @@ const MAX_OUTLINE_DEPTH: usize = 32;
 /// The most name-tree nodes one named destination's lookup visits.
 const MAX_NAME_TREE_NODES: usize = 4_096;
 const ENCRYPT_KEY: &[u8] = b"/Encrypt";
-const UTF16_BOM: &[u8] = &[0xFE, 0xFF];
-const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 const GO_TO: &str = "GoTo";
 const AES_128: &str = "AESV2";
 const AES_256: &str = "AESV3";
@@ -241,26 +240,6 @@ fn iso_8601(date: DateTime) -> String {
         date.utc_offset_hour.unsigned_abs(),
         date.utc_offset_minute,
     )
-}
-
-/// A PDF text string: UTF-16 or UTF-8 after a byte order mark, else PDFDocEncoding, read as
-/// Latin-1, which it matches for letters. Empty text is none.
-fn decode_text(bytes: &[u8]) -> Option<String> {
-    let text = if let Some(utf16) = bytes.strip_prefix(UTF16_BOM) {
-        let units: Vec<u16> = utf16
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_be_bytes(pair))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else if let Some(utf8) = bytes.strip_prefix(UTF8_BOM) {
-        String::from_utf8_lossy(utf8).into_owned()
-    } else {
-        bytes.iter().map(|&byte| char::from(byte)).collect()
-    };
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!text.is_empty()).then_some(text)
 }
 
 /// The encryption the last trailer's `/Encrypt` entry describes.

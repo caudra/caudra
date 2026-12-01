@@ -1,13 +1,16 @@
-use pdf_oxide::PdfDocument;
-use pdf_oxide::object::Object;
+use workcell_pdf_text::hayro_interpret::hayro_syntax::Pdf;
+use workcell_pdf_text::{OpenError, decode_text, document_text};
 
-const MAX_PDF_INPUT_BYTES: usize = 6 * 1024 * 1024;
+use crate::fetch::{MAX_PDF_RESPONSE_BYTES, MIB};
+
+const MAX_PDF_INPUT_BYTES: usize = MAX_PDF_RESPONSE_BYTES;
 const MAX_PDF_PAGES: usize = 200;
 const MAX_PDF_OBJECTS: usize = 20_000;
 const MAX_PDF_STRUCTURE_DEPTH: usize = 64;
 const MAX_PDF_WORK_UNITS: usize = 2_000_000;
+const MAX_TITLE_CHARS: usize = 200;
 /// The most PDF text an extraction returns.
-pub const MAX_EXTRACTED_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_EXTRACTED_TEXT_BYTES: usize = 2 * MIB;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PdfExtraction {
@@ -18,9 +21,19 @@ pub struct PdfExtraction {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("PDF extraction failed")]
-pub struct PdfExtractionError;
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PdfExtractionError {
+    #[error("PDF extraction failed")]
+    Failed,
+    #[error(transparent)]
+    Unreadable(#[from] OpenError),
+    #[error("the PDF is over the {} MiB limit", MAX_PDF_INPUT_BYTES / MIB)]
+    TooLarge,
+    #[error("the PDF holds more objects, or nests them deeper, than the reader allows")]
+    TooComplex,
+    #[error("the PDF has {0} pages, over the {MAX_PDF_PAGES}-page limit")]
+    TooManyPages(usize),
+}
 
 /// Synchronous extraction interface. Callers always invoke it in a bounded
 /// blocking worker and contain panics from third-party parsers.
@@ -34,40 +47,28 @@ pub trait PdfExtractor: Send + Sync {
     }
 }
 
-/// Pure-Rust native extractor selected for production.
+/// Pure-Rust native extractor selected for production: hayro reads each page's text in the order
+/// the page draws it. An encrypted PDF reads when its user password is empty.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativePdfExtractor;
 
 impl PdfExtractor for NativePdfExtractor {
     fn extract(&self, bytes: &[u8]) -> Result<PdfExtraction, PdfExtractionError> {
-        let OpenedPdf {
-            document,
-            object_count,
-            page_count,
-        } = open(bytes)?;
-        if page_count > MAX_PDF_PAGES
-            || page_count.saturating_mul(object_count.max(1)) > MAX_PDF_WORK_UNITS
-        {
-            return Err(PdfExtractionError);
+        let OpenedPdf { pdf, object_count } = open(bytes)?;
+        let page_count = pdf.pages().len();
+        if page_count > MAX_PDF_PAGES {
+            return Err(PdfExtractionError::TooManyPages(page_count));
         }
-        let title = pdf_title(&document);
-        let mut text = String::new();
-        let mut truncated = false;
-        for page in 0..page_count {
-            let page_text = document
-                .extract_text(page)
-                .map_err(|_| PdfExtractionError)?;
-            if page > 0 {
-                text.push('\u{000c}');
-            }
-            if text.len().saturating_add(page_text.len()) > MAX_EXTRACTED_TEXT_BYTES {
-                let remaining = MAX_EXTRACTED_TEXT_BYTES.saturating_sub(text.len());
-                text.push_str(crate::fetch::utf8_prefix(&page_text, remaining));
-                truncated = true;
-                break;
-            }
-            text.push_str(&page_text);
+        if page_count.saturating_mul(object_count.max(1)) > MAX_PDF_WORK_UNITS {
+            return Err(PdfExtractionError::TooComplex);
         }
+        let title = pdf
+            .metadata()
+            .title
+            .as_deref()
+            .and_then(decode_text)
+            .map(|title| title.chars().take(MAX_TITLE_CHARS).collect());
+        let (text, truncated) = document_text(&pdf, MAX_EXTRACTED_TEXT_BYTES);
         Ok(PdfExtraction {
             text,
             title,
@@ -77,35 +78,29 @@ impl PdfExtractor for NativePdfExtractor {
     }
 
     fn page_count(&self, bytes: &[u8]) -> Result<usize, PdfExtractionError> {
-        open(bytes).map(|opened| opened.page_count)
+        open(bytes).map(|opened| opened.pdf.pages().len())
     }
 }
 
 struct OpenedPdf {
-    document: PdfDocument,
+    pdf: Pdf,
     object_count: usize,
-    page_count: usize,
 }
 
+/// Opens `bytes` within the input, object, and nesting limits. Opening comes before the object
+/// count, so a file cut off before its end fails as truncated.
 fn open(bytes: &[u8]) -> Result<OpenedPdf, PdfExtractionError> {
-    preflight_pdf(bytes)?;
-    let document = PdfDocument::from_bytes(bytes.to_vec()).map_err(|_| PdfExtractionError)?;
-    let object_count = document.all_object_ids().len();
-    if object_count > MAX_PDF_OBJECTS {
-        return Err(PdfExtractionError);
+    if bytes.len() > MAX_PDF_INPUT_BYTES {
+        return Err(PdfExtractionError::TooLarge);
     }
-    let page_count = document.page_count().map_err(|_| PdfExtractionError)?;
-    Ok(OpenedPdf {
-        document,
-        object_count,
-        page_count,
-    })
+    let pdf = workcell_pdf_text::open(bytes.to_vec())?;
+    let object_count = preflight_pdf(bytes)?;
+    Ok(OpenedPdf { pdf, object_count })
 }
 
-fn preflight_pdf(bytes: &[u8]) -> Result<(), PdfExtractionError> {
-    if bytes.len() > MAX_PDF_INPUT_BYTES || !bytes.starts_with(b"%PDF-") {
-        return Err(PdfExtractionError);
-    }
+/// Counts the objects in `bytes`, and refuses a file with more than [`MAX_PDF_OBJECTS`] or with
+/// arrays and dictionaries nested deeper than [`MAX_PDF_STRUCTURE_DEPTH`].
+fn preflight_pdf(bytes: &[u8]) -> Result<usize, PdfExtractionError> {
     let mut index = 0;
     let mut depth = 0_usize;
     let mut objects = 0_usize;
@@ -138,24 +133,24 @@ fn preflight_pdf(bytes: &[u8]) -> Result<(), PdfExtractionError> {
             _ if token_at(bytes, index, b"stream") => {
                 index += b"stream".len();
                 let Some(end) = find_bytes(&bytes[index..], b"endstream") else {
-                    return Err(PdfExtractionError);
+                    return Err(OpenError::Malformed.into());
                 };
                 index += end + b"endstream".len();
             }
             _ if token_at(bytes, index, b"obj") => {
                 objects = objects.saturating_add(1);
                 if objects > MAX_PDF_OBJECTS {
-                    return Err(PdfExtractionError);
+                    return Err(PdfExtractionError::TooComplex);
                 }
                 index += b"obj".len();
             }
             _ => index += 1,
         }
         if depth > MAX_PDF_STRUCTURE_DEPTH {
-            return Err(PdfExtractionError);
+            return Err(PdfExtractionError::TooComplex);
         }
     }
-    Ok(())
+    Ok(objects)
 }
 
 fn skip_pdf_string(bytes: &[u8], index: &mut usize) {
@@ -207,22 +202,6 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn pdf_title(document: &PdfDocument) -> Option<String> {
-    let info = document.trailer().as_dict()?.get("Info")?;
-    let info = match info {
-        Object::Reference(reference) => document.load_object(*reference).ok()?,
-        object => object.clone(),
-    };
-    let bytes = info.as_dict()?.get("Title")?.as_string()?;
-    let decoded = pdf_oxide::optional_content::decode_pdf_text_string(bytes);
-    let normalized = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(normalized.chars().take(200).collect())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,7 +212,7 @@ mod tests {
         for object in 0..=MAX_PDF_OBJECTS {
             bytes.extend_from_slice(format!("{object} 0 obj\nnull\nendobj\n").as_bytes());
         }
-        assert!(preflight_pdf(&bytes).is_err());
+        assert_eq!(preflight_pdf(&bytes), Err(PdfExtractionError::TooComplex));
     }
 
     #[test]
@@ -242,6 +221,6 @@ mod tests {
         bytes.extend(std::iter::repeat_n(b'[', MAX_PDF_STRUCTURE_DEPTH + 1));
         bytes.extend(std::iter::repeat_n(b']', MAX_PDF_STRUCTURE_DEPTH + 1));
         bytes.extend_from_slice(b"\nendobj\n");
-        assert!(preflight_pdf(&bytes).is_err());
+        assert_eq!(preflight_pdf(&bytes), Err(PdfExtractionError::TooComplex));
     }
 }

@@ -46,6 +46,8 @@ const HEADER_WINDOW: usize = 1024;
 const TRAILER_WINDOW: usize = 8 * 1024;
 const END_OF_FILE: &[u8] = b"%%EOF";
 const START_XREF: &[u8] = b"startxref";
+const UTF16_BOM: &[u8] = &[0xFE, 0xFF];
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 const UNITS_PER_EM: f64 = 1000.0;
 /// How far outside the page, in points, a glyph's origin may lie and still count.
 const BOUNDS_MARGIN: f64 = 2.0;
@@ -94,6 +96,27 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// A PDF text string, such as a title: UTF-16 or UTF-8 after a byte order mark, else
+/// PDFDocEncoding, read as Latin-1, which it matches for letters. Runs of whitespace become one
+/// space, and empty text is none.
+pub fn decode_text(bytes: &[u8]) -> Option<String> {
+    let text = if let Some(utf16) = bytes.strip_prefix(UTF16_BOM) {
+        let units: Vec<u16> = utf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_be_bytes(pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if let Some(utf8) = bytes.strip_prefix(UTF8_BOM) {
+        String::from_utf8_lossy(utf8).into_owned()
+    } else {
+        bytes.iter().map(|&byte| char::from(byte)).collect()
+    };
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!text.is_empty()).then_some(text)
 }
 
 /// How hayro reads pages for text and images: the 14 standard fonts come from Typst's assets,

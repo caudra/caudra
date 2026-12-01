@@ -12,12 +12,13 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use workcell_mcp_web::{
     NativePdfExtractor, OperatorConfiguredPolicy, PageRenderer, PdfExtraction, PdfExtractionError,
-    PdfExtractor, PreparedWebOperation, PrivateAllowlist, PrivateHost, PrivateNetwork, RenderError,
-    RenderRequest, RenderedPage, STALE_WEBSEARCH_CONFIGURATION_ERROR, SharedAllowlist,
-    SharedWebToolUserAgent, UrlPolicy, WebExecution, WebHttpError, WebHttpRequestKind,
-    WebOperationError, WebOperationExecution, WebToolGroup, WebToolUserAgent, WebfetchError,
-    WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfMode, WebsearchBackend,
-    WebsearchConfigurationSource, WebsearchExecutionConfiguration, WebsearchInput,
+    PdfExtractor, PdfOpenError, PreparedWebOperation, PrivateAllowlist, PrivateHost,
+    PrivateNetwork, RenderError, RenderRequest, RenderedPage, STALE_WEBSEARCH_CONFIGURATION_ERROR,
+    SharedAllowlist, SharedWebToolUserAgent, UrlPolicy, WebExecution, WebHttpError,
+    WebHttpRequestKind, WebOperationError, WebOperationExecution, WebToolGroup, WebToolUserAgent,
+    WebfetchError, WebfetchFormat, WebfetchInput, WebfetchOutput, WebfetchPdfMode,
+    WebsearchBackend, WebsearchConfigurationSource, WebsearchExecutionConfiguration,
+    WebsearchInput,
 };
 
 use support::*;
@@ -480,6 +481,18 @@ const PAGED_PDF_TEXT: &str = "Text from every page.";
 
 const PAGED_PDF_URL: &str = "https://example.test/paper.pdf";
 
+/// One page, encrypted with RC4 and an empty user password.
+const ENCRYPTED_EMPTY_PASSWORD_PDF: &[u8] =
+    include_bytes!("fixtures/pdf/encrypted-empty-password.pdf");
+
+const SEALED_WORDS: &str = "Sealed report";
+
+/// How much of a PDF a truncated copy keeps.
+const TRUNCATED_PERCENT: usize = 55;
+
+const TRUNCATED_PDF_MESSAGE: &str =
+    "Failed to parse PDF content: the PDF is cut off before its end, so it cannot be read.";
+
 /// A real two-page PDF with one line of text on each page, built here so the
 /// native extractor is exercised on a valid document instead of a stub.
 fn two_page_pdf() -> Vec<u8> {
@@ -538,6 +551,41 @@ fn the_native_extractor_reads_every_page_of_a_real_pdf_in_order() {
     );
 }
 
+#[test]
+fn the_native_extractor_reads_a_pdf_encrypted_with_an_empty_password() {
+    let extraction = NativePdfExtractor
+        .extract(ENCRYPTED_EMPTY_PASSWORD_PDF)
+        .expect("encrypted PDF");
+    assert_eq!(extraction.page_count, 1);
+    assert!(
+        extraction.text.contains(SEALED_WORDS),
+        "{:?}",
+        extraction.text
+    );
+}
+
+fn truncated_pdf() -> Vec<u8> {
+    let mut pdf = two_page_pdf();
+    pdf.truncate(pdf.len() * TRUNCATED_PERCENT / 100);
+    pdf
+}
+
+#[test]
+fn the_native_extractor_says_a_truncated_pdf_is_cut_off() {
+    let pdf = truncated_pdf();
+    let cut_off = PdfExtractionError::Unreadable(PdfOpenError::Truncated);
+    assert_eq!(NativePdfExtractor.extract(&pdf), Err(cut_off.clone()));
+    assert_eq!(NativePdfExtractor.page_count(&pdf), Err(cut_off));
+}
+
+#[tokio::test]
+async fn fetching_a_truncated_pdf_fails_saying_it_is_cut_off() {
+    let error = fetch_pdf(truncated_pdf(), Arc::new(NativePdfExtractor), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), TRUNCATED_PDF_MESSAGE);
+}
+
 struct PagedPdf(usize);
 
 impl PdfExtractor for PagedPdf {
@@ -556,6 +604,17 @@ async fn fetch_pdf_as_attachment(
     extractor: Arc<dyn PdfExtractor>,
     page_limit: usize,
 ) -> WebExecution<WebfetchOutput> {
+    fetch_pdf(pdf, extractor, Some(page_limit))
+        .await
+        .expect("webfetch")
+}
+
+/// Fetches `pdf` as an attachment within `page_limit` pages when there is one, else as text.
+async fn fetch_pdf(
+    pdf: Vec<u8>,
+    extractor: Arc<dyn PdfExtractor>,
+    page_limit: Option<usize>,
+) -> Result<WebExecution<WebfetchOutput>, WebfetchError> {
     let group = WebToolGroup::with_dependencies(
         WebsearchExecutionConfiguration::unconfigured(),
         dependencies(
@@ -573,15 +632,20 @@ async fn fetch_pdf_as_attachment(
         .prepare_webfetch(WebfetchInput {
             url: PAGED_PDF_URL.to_owned(),
             format: WebfetchFormat::default(),
-            pdf_mode: WebfetchPdfMode::Attachment,
+            pdf_mode: match page_limit {
+                Some(_) => WebfetchPdfMode::Attachment,
+                None => WebfetchPdfMode::Extract,
+            },
             timeout: None,
         })
-        .expect("prepared webfetch")
-        .with_pdf_attachment_page_limit(page_limit);
+        .expect("prepared webfetch");
+    let prepared = match page_limit {
+        Some(limit) => prepared.with_pdf_attachment_page_limit(limit),
+        None => prepared,
+    };
     group
         .execute_webfetch(prepared, CancellationToken::new())
         .await
-        .expect("webfetch")
 }
 
 #[tokio::test]

@@ -136,7 +136,7 @@ impl PdfExtractor for FakePdf {
                 page_count: 1,
                 truncated: false,
             }),
-            PdfOutcome::Failure => Err(PdfExtractionError),
+            PdfOutcome::Failure => Err(PdfExtractionError::Failed),
             PdfOutcome::Panic => panic!("malformed parser input"),
         }
     }
