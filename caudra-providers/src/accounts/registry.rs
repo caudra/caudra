@@ -19,7 +19,7 @@ use caudra_config::providers::{
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
     AccountId, AccountIdentity, AccountName, AccountSelection, SavedSelection, StoredAccount,
-    StoredAccountHealth, StoredSecret, list_account_providers, list_accounts,
+    StoredAccountHealth, StoredSecret, list_account_providers, list_accounts, load_account,
     persist_saved_selection, read_saved_selection, save_account_health,
 };
 use caudra_storage::auth::now_millis;
@@ -38,7 +38,7 @@ use crate::provider::{
     CredentialSpec, Provider, create_for_account, credential_spec, credential_spec_in,
 };
 use crate::providers::Timeouts;
-use crate::types::ProviderUsage;
+use crate::types::{ProviderUsage, UsageLimit};
 
 /// How often a cold decision re-reads config, stored credentials, and the
 /// selection, so changes another process made reach this one.
@@ -1296,6 +1296,51 @@ pub async fn fetch_account_usage(
         state.persist_health(row);
     }
     Ok(usage)
+}
+
+/// Asks the provider for the quota of `account` as this machine's account
+/// store holds it, never an account of the same name from the environment
+/// or `providers.toml`. The windows are recorded for switching only while
+/// the pool's account of that name is this stored one. `None` when the
+/// provider reports no quota.
+pub async fn fetch_stored_account_usage(
+    provider: &str,
+    account: &AccountName,
+    timeouts: Timeouts,
+) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
+    let id = AccountId::new(provider, account.clone());
+    let stored = load_account(&StateDir::resolve()?, &id)?.ok_or_else(|| AgentError::Config {
+        message: format!("{provider} stores no account named `{account}`"),
+    })?;
+    let credential = stored_credential(provider, (account.clone(), stored));
+    let instance = create_for_account(provider, &credential, timeouts, &current())?;
+    let Some(usage) = instance.fetch_usage().await? else {
+        return Ok(None);
+    };
+    let windows: Vec<QuotaWindow> = usage
+        .limits
+        .iter()
+        .filter_map(UsageLimit::quota_window)
+        .collect();
+    let state = slug_state(provider)?;
+    let snapshot = state.snapshot();
+    let pooled = snapshot
+        .position(account.as_str())
+        .and_then(|index| snapshot.accounts[index].credential.as_ref())
+        .is_some_and(|held| {
+            held.source == CredentialSource::Stored
+                && held.fingerprint() == credential.fingerprint()
+        });
+    if pooled {
+        let row = state.health.observe(
+            account.as_str(),
+            QuotaSource::Usage,
+            windows.clone(),
+            now_millis(),
+        );
+        state.persist_health(row);
+    }
+    Ok(Some(windows))
 }
 
 #[cfg(test)]

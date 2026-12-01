@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use caudra_link::control::{HubAccount, HubAccountKind as WireKind, Message as ControlMessage};
 use caudra_link::{HubTrust, Management};
+use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{HubCredentials, Lease};
+use caudra_providers::accounts::{QuotaWindow, WindowKind};
 
 use caudra_storage::accounts::{
     AccountId, AccountIdentity, AccountName, StoredAccount, StoredAccountHealth, StoredQuotaWindow,
@@ -21,11 +23,14 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
+use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::hub_accounts::{Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits};
 use crate::link::hub_leases::HubLeases;
+use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
-use crate::test_server::Reply;
+use crate::manage::accounts::{AccountSource, ProviderPool};
+use crate::test_server::{Reply, TestServer};
 
 const SUBSCRIPTION_PROVIDER: &str = "anthropic";
 const KEY_PROVIDER: &str = "openrouter";
@@ -45,6 +50,14 @@ const NEVER_LEASED: &str = "the node never held the hub's lease";
 const NEVER_WITHDRAWN: &str = "the hub never withdrew the node's lease";
 const NEVER_READ: &str = "the hub never showed the node's quota reading";
 const FLEET_PATH: &str = "/api/hub-accounts";
+const FLEET_REFRESH_PATH: &str = "/api/hub-accounts/refresh";
+const HUB_READING_FIELD: &str = "hub_reading";
+const STATE_FIELD: &str = "state";
+const NOT_READ: &str = "not_read";
+const NEVER_READ_ITSELF: &str = "the hub never read its own account's quota";
+/// What a provider that refuses a read says, which the hub must never pass on.
+const PROVIDER_ANSWER: &str = "ada@example.com may not read sk-ant-oat-canary-access";
+const UNAUTHORIZED: u16 = 401;
 const READINGS_FIELD: &str = "readings";
 const WINDOW_KIND: &str = "five_hour";
 const USED_PERCENT: f32 = 42.0;
@@ -713,4 +726,79 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
             .collect(),
     };
     assert!(encoded.encode().is_ok());
+}
+
+/// A provider that answers the hub's own read of a stored account's quota
+/// with `Ok` windows, `Ok(None)` for none, or `Err` with a status.
+struct ProviderQuota(Result<Option<Vec<QuotaWindow>>, u16>);
+
+impl AccountSource for ProviderQuota {
+    fn pools(&self) -> Vec<ProviderPool> {
+        Vec::new()
+    }
+
+    fn read_quota(&self, _: &str, _: &str) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn read_stored_quota(
+        &self,
+        _: &str,
+        _: &AccountName,
+    ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
+        self.0
+            .clone()
+            .map_err(|status| AgentError::api(status, PROVIDER_ANSWER.to_owned()))
+    }
+}
+
+fn five_hours_used() -> Vec<QuotaWindow> {
+    vec![QuotaWindow {
+        kind: WindowKind::FiveHour,
+        used_percent: USED_PERCENT,
+        resets_at: None,
+        length_secs: None,
+    }]
+}
+
+#[test_case(Ok(Some(five_hours_used())), json!({"reading": false, "state": "read", "stale": false, "windows": [{"label": WindowKind::FiveHour.label(), "used_percent": USED_PERCENT}]}) ; "read")]
+#[test_case(Ok(None), json!({"reading": false, "state": "unsupported"}) ; "unsupported")]
+#[test_case(Err(UNAUTHORIZED), json!({"reading": false, "state": "failed", "reason": SIGN_IN_REFUSED}) ; "refused")]
+fn a_refresh_reads_a_stored_subscription_with_no_node_linked(
+    answer: Result<Option<Vec<QuotaWindow>>, u16>,
+    expected: Value,
+) {
+    let rig = Rig::around(TestServer::start_with_access(Access {
+        accounts: Some(Arc::new(ProviderQuota(answer))),
+        ..Access::default()
+    }));
+    vault(&rig);
+    let hub_reading = |provider: &str| {
+        let fleet: Value =
+            serde_json::from_str(&rig.send(Method::GET, FLEET_PATH, None).body).unwrap();
+        fleet[ACCOUNTS_FIELD]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|account| account["provider"] == provider)
+            .unwrap()[HUB_READING_FIELD]
+            .clone()
+    };
+    assert_eq!(hub_reading(SUBSCRIPTION_PROVIDER)[STATE_FIELD], NOT_READ);
+    assert_eq!(hub_reading(KEY_PROVIDER), Value::Null);
+
+    let refreshed = rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+
+    assert_eq!(refreshed.status, StatusCode::ACCEPTED, "{}", refreshed.body);
+    eventually(NEVER_READ_ITSELF, || {
+        let reading = hub_reading(SUBSCRIPTION_PROVIDER);
+        reading[STATE_FIELD] != NOT_READ && reading["reading"] == false
+    });
+    let mut reading = hub_reading(SUBSCRIPTION_PROVIDER);
+    if let Some(read) = reading.as_object_mut() {
+        read.remove("observed_at_ms");
+    }
+    assert_eq!(reading, expected);
+    let body = rig.send(Method::GET, FLEET_PATH, None).body;
+    assert!(!body.contains(PROVIDER_ANSWER), "{body}");
 }

@@ -3,9 +3,9 @@ import { cn } from "cn"
 
 import type { Account, ProviderAccounts } from "@/accounts/api"
 import type { NodeAccounts } from "@/accounts/fleet"
-import { accountName, accountStates, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, resetText, sessionUsage, windowUsage, type Thresholds } from "@/accounts/usage"
+import { accountName, accountStates, listedAge, NO_ACCOUNTS, NODE_NO_ACCOUNTS, readingAge, sessionUsage, type Thresholds } from "@/accounts/usage"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { QuotaBar } from "#web/accounts/quota-bar"
+import { QuotaWindowRow } from "#web/accounts/quota-bar"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
@@ -42,12 +42,8 @@ function AccountCard({ account, thresholds }: { account: Account; thresholds: Th
       meta={[account.plan, readingAge(account.reading_age_secs)].filter(Boolean).join(" · ")}
     >
       {account.windows.map((window) => (
-        <div key={window.label} className="mt-2 flex flex-col gap-1">
-          <div className="flex flex-wrap justify-between gap-x-2 text-xs">
-            <span>{windowUsage(window.label, window.used_percent)}</span>
-            <span className="text-muted-foreground">{resetText(window.resets_at)}</span>
-          </div>
-          <QuotaBar label={`${accountName(account)} ${window.label} used`} used={window.used_percent} thresholds={thresholds} />
+        <div key={window.label} className="mt-2">
+          <QuotaWindowRow account={accountName(account)} label={window.label} used={window.used_percent} resetsAt={window.resets_at} thresholds={thresholds} />
         </div>
       ))}
     </ListCard>

@@ -7,6 +7,7 @@ import { useApp } from "@/store"
 
 const STALE_STATUS = 412
 const LOGIN_POLL_MS = 2_000
+const READING_POLL_MS = 1_000
 const WAITING: readonly Login["state"][] = ["pending", "in_progress"]
 export const STALE_ASSIGNMENT = "The hub's accounts for this node changed since this page read them, so nothing was saved. Reload them and choose again."
 export const ASSIGNMENT_SAVED = "Saved. The node uses the accounts checked here from now on."
@@ -14,11 +15,13 @@ export const ASSIGNMENT_SAVED = "Saved. The node uses the accounts checked here 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const keyOf = (account: Assignment) => `${account.provider}/${account.account}`
 
-/** Every account the hub stores, the nodes that may use each, and what each node last read of its quota. */
-export function useFleetHubAccounts() {
+/** Every account the hub stores, the nodes that may use each, and what each node and the hub itself last read of
+ * its quota. `refresh` asks the hub to read its subscriptions, and the list is read again until no read is under way. */
+export function useFleetHubAccounts(pollMs = READING_POLL_MS) {
   const client = useApp((state) => state.hubAccountsClient)
   const [accounts, setAccounts] = useState<FleetHubAccount[] | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
+  const [asking, setAsking] = useState(false)
   const [generation, setGeneration] = useState(0)
   useEffect(() => {
     const cancel = new AbortController()
@@ -29,7 +32,24 @@ export function useFleetHubAccounts() {
     return () => cancel.abort()
   }, [client, generation])
   const reload = useCallback(() => setGeneration((current) => current + 1), [])
-  return { accounts, failure, reload }
+  const reading = accounts?.some((account) => account.hub_reading?.reading) ?? false
+  useEffect(() => {
+    if (!reading) return
+    const timer = setTimeout(reload, pollMs)
+    return () => clearTimeout(timer)
+  }, [reading, accounts, reload, pollMs])
+  const refresh = async () => {
+    setAsking(true)
+    try {
+      await client.refreshFleet()
+    } catch (error) {
+      setFailure(messageOf(error))
+    } finally {
+      setAsking(false)
+      reload()
+    }
+  }
+  return { accounts, failure, reload, refresh, busy: asking || reading }
 }
 
 export type AssignmentView = { state: "loading" } | { state: "failed"; message: string } | { state: "ready"; reply: HubAccountsReply }

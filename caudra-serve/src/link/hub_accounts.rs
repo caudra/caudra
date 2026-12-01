@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use caudra_config::providers::ProvidersConfig;
 use caudra_link::LinkError;
 use caudra_link::control::{
     HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, LeasedSecret,
@@ -26,6 +27,7 @@ use caudra_providers::accounts::hub::{
 };
 use caudra_providers::accounts::login_flow::{LoginRequest, Subscription};
 use caudra_storage::accounts::AccountName;
+use caudra_storage::auth::now_millis;
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -33,6 +35,7 @@ use serde_json::json;
 use tokio::sync::watch;
 
 use super::lease_work::Lent;
+use super::vault_quota::HubReading;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
 use crate::precondition::{STALE_KIND, if_match_counter, refused, with_etag};
@@ -40,6 +43,7 @@ use crate::routes::AppState;
 
 pub(crate) const HUB_ACCOUNTS_PATH: &str = "/api/nodes/{id}/hub-accounts";
 pub(crate) const FLEET_ACCOUNTS_PATH: &str = "/api/hub-accounts";
+pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-accounts/refresh";
 /// The first version of the file.
 pub(crate) const HUB_ACCOUNTS_VERSION: u32 = 1;
 const HUB_ACCOUNTS_FILE: &str = "hub-accounts.json";
@@ -583,6 +587,8 @@ pub(crate) struct ListedAccount {
     /// What this node last read of its quota.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<NodeReading>,
+    #[serde(flatten)]
+    pub thresholds: Thresholds,
 }
 
 #[derive(Debug, Serialize)]
@@ -610,6 +616,27 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(HUB_ACCOUNTS_PATH, get(read).put(replace))
         .route(FLEET_ACCOUNTS_PATH, get(fleet))
+        .route(FLEET_REFRESH_PATH, post(refresh_fleet))
+}
+
+/// The share of quota left below which the hub's switching prefers another
+/// account of the provider, and below which it leaves one.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[cfg_attr(test, derive(Deserialize, PartialEq))]
+pub(crate) struct Thresholds {
+    pub switch_below: u8,
+    pub prefer_below: u8,
+}
+
+fn thresholds(config: &ProvidersConfig, provider: &str) -> Thresholds {
+    let switching = config
+        .get(provider)
+        .and_then(|definition| definition.switching.clone())
+        .unwrap_or_default();
+    Thresholds {
+        switch_below: switching.switch_below,
+        prefer_below: switching.prefer_below,
+    }
 }
 
 /// One of the hub's accounts across the fleet: the nodes that may use it,
@@ -623,6 +650,11 @@ pub(crate) struct FleetAccount {
     pub leasable: bool,
     pub nodes: Vec<String>,
     pub readings: Vec<NodeReading>,
+    /// What the hub itself last read of a subscription's quota.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_reading: Option<HubReading>,
+    #[serde(flatten)]
+    pub thresholds: Thresholds,
 }
 
 #[derive(Debug, Serialize)]
@@ -632,15 +664,19 @@ pub(crate) struct FleetReply {
 }
 
 /// `GET /api/hub-accounts`: every account the hub stores, which nodes may
-/// use it, and what each of them last read of its quota.
+/// use it, what each of them last read of its quota, and what the hub read
+/// of a subscription's itself.
 async fn fleet(State(state): State<Arc<AppState>>) -> Response {
     let links = match super::api::links(&state) {
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
     };
+    let quota = Arc::clone(&state.vault_quota);
     let answered = blocking(move || -> Result<FleetReply, Failure> {
         let mut readings = links.hub_accounts.readings();
         let assigned = links.hub_accounts.current(&tenures(&links)?)?;
+        let config = ProvidersConfig::load();
+        let now_ms = now_millis();
         let accounts = vault(&links.store)?
             .into_iter()
             .map(|account| {
@@ -655,6 +691,9 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                         .map(|(node, _)| node.clone())
                         .collect(),
                     readings: readings.remove(&key).unwrap_or_default(),
+                    hub_reading: (account.kind == HubAccountKind::Subscription)
+                        .then(|| quota.reading(&key, now_ms)),
+                    thresholds: thresholds(&config, &account.provider),
                     leasable: leasable(&account.provider),
                     provider: account.provider,
                     account: account.account.to_string(),
@@ -670,6 +709,37 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
         Ok(Err(failure)) => failure.into_response(),
         Err(error) => unreadable(&error),
     }
+}
+
+/// `POST /api/hub-accounts/refresh`: asks the provider of every
+/// subscription the hub stores for its quota, and answers before they do.
+async fn refresh_fleet(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let links = match super::api::links(&state) {
+        Ok(links) => Arc::clone(links),
+        Err(refusal) => return *refusal,
+    };
+    let subscriptions = match blocking(move || vault(&links.store)).await {
+        Ok(Ok(stored)) => stored
+            .into_iter()
+            .filter(|account| account.kind == HubAccountKind::Subscription)
+            .map(|account| Assignment {
+                provider: account.provider,
+                account: account.account,
+            })
+            .collect::<Vec<_>>(),
+        Ok(Err(error)) => return Failure::from(error).into_response(),
+        Err(error) => return unreadable(&error),
+    };
+    tracing::info!(
+        acting = ?principal.acting(),
+        accounts = subscriptions.len(),
+        "asked for the hub's own quota readings"
+    );
+    Arc::clone(&state.vault_quota).refresh(subscriptions);
+    StatusCode::ACCEPTED.into_response()
 }
 
 fn unreadable(error: &dyn Display) -> Response {
@@ -834,6 +904,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
     let shared = links.hub_accounts.shared(id, &tenures)?;
     let stored = vault(&links.store)?;
     let readings = links.hub_accounts.readings();
+    let config = ProvidersConfig::load();
     let usage = |key: &Assignment| {
         readings
             .get(key)
@@ -842,7 +913,15 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
     };
     let mut accounts: Vec<ListedAccount> = stored
         .iter()
-        .map(|account| listed(account, &assigned, &shared, usage))
+        .map(|account| {
+            listed(
+                account,
+                &assigned,
+                &shared,
+                usage,
+                thresholds(&config, &account.provider),
+            )
+        })
         .collect();
     accounts.extend(
         assigned
@@ -860,6 +939,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
                 assigned: true,
                 shared_with: shared.get(held).copied().unwrap_or_default(),
                 usage: usage(held),
+                thresholds: thresholds(&config, &held.provider),
             }),
     );
     let warning = accounts
@@ -886,6 +966,7 @@ fn listed(
     assigned: &[Assignment],
     shared: &BTreeMap<Assignment, usize>,
     usage: impl Fn(&Assignment) -> Option<NodeReading>,
+    thresholds: Thresholds,
 ) -> ListedAccount {
     let key = Assignment {
         provider: account.provider.clone(),
@@ -899,5 +980,6 @@ fn listed(
         assigned: assigned.contains(&key),
         shared_with: shared.get(&key).copied().unwrap_or_default(),
         usage: usage(&key),
+        thresholds,
     }
 }

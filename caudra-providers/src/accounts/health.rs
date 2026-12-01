@@ -17,7 +17,7 @@ const PERSIST_STEP_PERCENT: f32 = 1.0;
 /// How often a process re-reads what the others wrote.
 const RELOAD_INTERVAL: Duration = Duration::from_secs(30);
 /// How old a reading may be before the router asks the provider again.
-pub(crate) const QUOTA_STALE: Duration = Duration::from_secs(10 * 60);
+pub const QUOTA_STALE: Duration = Duration::from_secs(10 * 60);
 
 const KIND_FIVE_HOUR: &str = "five_hour";
 const KIND_WEEKLY: &str = "weekly";

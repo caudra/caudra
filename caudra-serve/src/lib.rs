@@ -137,7 +137,7 @@ use hub_name::HubName;
 use instance::{SERVE_DIRECTORY, ServerUrl};
 use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
-use link::{HostedSessions, LinkHub};
+use link::{HostedSessions, LinkHub, VaultQuota};
 #[cfg(test)]
 use manage::accounts::AccountSource;
 use manage::accounts::{self, Accounts};
@@ -663,6 +663,7 @@ impl Server {
         };
         let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
         let accounts = Arc::new(Accounts::new(accounts::source(&access)));
+        let vault_quota = Arc::new(VaultQuota::new(accounts::source(&access)));
         let config_path = settings::config_path(&access);
         let pair_interfaces = pair_interfaces(bound, dual_stack);
         let link_addresses: Vec<_> = pair_interfaces
@@ -857,6 +858,7 @@ impl Server {
             live,
             pairing,
             device_sessions,
+            vault_quota,
         });
         connect.serve(router.clone(), stop.clone(), runtime.handle().clone());
         if let Some(instance) = &serving.claim {

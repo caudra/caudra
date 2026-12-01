@@ -18,6 +18,7 @@ mod router;
 
 pub use across::{CrossRoute, cross_route};
 pub use credential::{AccountCredential, AccountSecret, CredentialSource};
+pub use health::QUOTA_STALE;
 pub use keepalive::start_account_refresh;
 pub use login::{
     LoginCredential, LoginTarget, SavedLogin, login_target, save_login, suggest_account_name,
@@ -29,9 +30,9 @@ pub use manage::{
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{
     AccountKind, AccountOverrideError, AccountStatus, PoolStatus, account_providers,
-    api_key_account, fetch_account_usage, invalidate, listed_providers, oauth_account,
-    parse_account_override, parse_account_overrides, pool_status, require_account, select_account,
-    set_process_selection,
+    api_key_account, fetch_account_usage, fetch_stored_account_usage, invalidate, listed_providers,
+    oauth_account, parse_account_override, parse_account_overrides, pool_status, require_account,
+    select_account, set_process_selection,
 };
 pub use route::{
     AccountAlternative, AccountExhaustion, AccountSwitch, AccountTier, Failover, Reroute,

@@ -6,9 +6,9 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
 import { NodeHubAccounts, NOT_MANAGED_NOTICE } from "#web/hub-accounts/node-assignment"
-import { NEVER_LENT_DETAIL } from "@/hub-accounts/text"
+import { HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
-import { FLEET_HUB_ACCOUNTS_PATH, hubAccountsPath, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login } from "@/hub-accounts/api"
+import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, hubAccountsPath, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
 import { nodeIdSchema } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
@@ -28,21 +28,23 @@ const WARNING = "Sharing a consumer subscription across machines may break the p
 const STALE_STATUS = 412
 const NOTICE_STATUS = 409
 const READING = { observed_at_ms: Date.now(), windows: [{ label: "5h", used_percent: 40 }] }
+const THRESHOLDS = { switch_below: 5, prefer_below: 20 }
 const FLEET: FleetHubAccount[] = [{
-  provider: "anthropic", account: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS],
+  provider: "anthropic", account: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS], ...THRESHOLDS,
   readings: [{ node: GPU, ...READING }, { node: NAS, ...READING, windows: [{ label: "5h", used_percent: 70 }] }],
 }]
 const LISTING: HubAccountsReply = {
   revision: "3",
   managed: true,
   accounts: [
-    { provider: "anthropic", account: "work", kind: "subscription", leasable: true, assigned: false, shared_with: 1 },
-    { provider: "openai", account: "key", kind: "api_key", leasable: true, assigned: true, shared_with: 0, usage: { node: GPU, ...READING } },
-    { provider: "copilot", account: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0 },
+    { provider: "anthropic", account: "work", kind: "subscription", leasable: true, assigned: false, shared_with: 1, ...THRESHOLDS },
+    { provider: "openai", account: "key", kind: "api_key", leasable: true, assigned: true, shared_with: 0, usage: { node: GPU, ...READING }, ...THRESHOLDS },
+    { provider: "copilot", account: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0, ...THRESHOLDS },
   ],
 }
 const TOO_MANY = "The list must fit in one link message. Assign fewer accounts"
 const TOO_MANY_STATUS = 422
+const FAILED_READING = "The provider refused the account's sign-in. Sign in to it again on this server."
 
 interface Sent {
   path: string
@@ -122,6 +124,36 @@ test("the vault lists each node's quota reading on its own line, never added up"
   expect(readings[0]).toContain("40% used")
   expect(readings[1]).toContain("70% used")
   expect(testId("hub-account")?.textContent).toContain("Lent to gpu")
+})
+
+test("Refresh asks the hub to read its own subscriptions, with no node linked, and shows the reading", async () => {
+  const own = (hub_reading: FleetHubAccount["hub_reading"]): FleetHubAccount => ({ ...FLEET[0]!, nodes: [], readings: [], hub_reading })
+  let refreshed = false
+  const { sent } = await mount(<HubAccountsPage />, ({ path, method }) => {
+    if (path === FLEET_REFRESH_PATH && method === "POST") {
+      refreshed = true
+      return new Response(null, { status: 202 })
+    }
+    if (path !== FLEET_HUB_ACCOUNTS_PATH) return undefined
+    return Response.json({ accounts: [own(refreshed ? { state: "read", reading: false, stale: false, ...READING } : { state: "not_read", reading: false })] })
+  })
+  expect(testId("hub-own-reading")?.textContent).toContain(HUB_READING_STATES.not_read)
+
+  await click("hub-accounts-refresh")
+
+  expect(sent.map(({ method, path }) => [method, path])).toEqual([["POST", FLEET_REFRESH_PATH]])
+  const reading = testId("hub-own-reading")!
+  expect(reading.textContent).toContain(HUB_READER)
+  expect(reading.textContent).toContain("5h · 40% used")
+  expect(reading.querySelector('[role="progressbar"]')?.getAttribute("data-tier")).toBe("healthy")
+  expect(testId("hub-account")?.textContent).not.toContain(NO_READING)
+})
+
+test("a failed hub reading shows its reason", async () => {
+  const failed: FleetHubAccount = { ...FLEET[0]!, hub_reading: { state: "failed", reading: false, reason: FAILED_READING } }
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json({ accounts: [failed] }) : undefined))
+
+  expect(testId("hub-own-reading")?.textContent).toContain(FAILED_READING)
 })
 
 test("an API key login sends the key once, keeps it out of storage, and lists the saved account", async () => {
@@ -248,7 +280,7 @@ test("a list too large for the link shows the hub's reason", async () => {
 })
 
 test("the vault marks a Copilot account as never lent", async () => {
-  const copilot: FleetHubAccount = { provider: "copilot", account: "github", kind: "subscription", leasable: false, nodes: [], readings: [] }
+  const copilot: FleetHubAccount = { provider: "copilot", account: "github", kind: "subscription", leasable: false, nodes: [], readings: [], ...THRESHOLDS }
   await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json({ accounts: [copilot] }) : undefined))
 
   expect(testId("hub-account")?.textContent).toContain(NEVER_LENT_DETAIL)

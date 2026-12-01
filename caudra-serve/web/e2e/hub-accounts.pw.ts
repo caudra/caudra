@@ -14,6 +14,7 @@ const GPU_ACCOUNTS = `/api/n/${GPU}/manage/accounts`
 const API_KEY = "sk-e2e-canary-hub-vault-7731"
 const WARNING = "Sharing one consumer subscription across machines may break the provider's terms."
 const REVISION = 7
+const THRESHOLDS = { switch_below: 5, prefer_below: 20 }
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -59,8 +60,8 @@ test("a node's Accounts page chooses the hub accounts it may borrow, against the
     revision: String(revision),
     managed: true,
     accounts: [
-      { provider: "anthropic", account: "work", kind: "subscription", leasable: true, assigned: assigned.some((held) => held.account === "work"), shared_with: 1 },
-      { provider: "openai", account: "key", kind: "api_key", leasable: true, assigned: assigned.some((held) => held.account === "key"), shared_with: 0 },
+      { provider: "anthropic", account: "work", kind: "subscription", leasable: true, assigned: assigned.some((held) => held.account === "work"), shared_with: 1, ...THRESHOLDS },
+      { provider: "openai", account: "key", kind: "api_key", leasable: true, assigned: assigned.some((held) => held.account === "key"), shared_with: 0, ...THRESHOLDS },
     ],
     ...(assigned.some((held) => held.account === "work") ? { warning: WARNING } : {}),
   })

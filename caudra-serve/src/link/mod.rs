@@ -31,6 +31,7 @@ mod relay;
 mod routing;
 #[cfg(test)]
 mod tests;
+mod vault_quota;
 mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -137,6 +138,7 @@ pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 use registry::{NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
+pub(crate) use vault_quota::VaultQuota;
 
 const IDLE: &str = "idle";
 /// How often each link reads the hub's accounts again, so a key replaced or

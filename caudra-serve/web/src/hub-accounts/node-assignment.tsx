@@ -15,6 +15,7 @@ export const NO_ACCOUNTS_TO_LEND = "This server has no accounts to lend. Sign in
 export const LOADING_ASSIGNMENT = "Loading hub accounts…"
 export const SAVE_ASSIGNMENT = "Save"
 export const RELOAD_ASSIGNMENT = "Reload"
+const THIS_NODE = "This node"
 export const NOT_MANAGED_NOTICE = "This server does not manage the node, so it lends it no accounts. Run caudra link manage on the node to hand it to this one."
 
 /** Which of the hub's accounts a paired node may borrow. */
@@ -60,7 +61,7 @@ export function NodeHubAccounts({ node }: { node: NodeId }) {
                   {shared && <span className="text-xs text-muted-foreground">{shared}</span>}
                 </label>
                 {!account.leasable && <p className="pl-6 text-xs text-muted-foreground">{NEVER_LENT_DETAIL}</p>}
-                {account.usage && <div className="pl-6"><ReadingLines reading={account.usage} /></div>}
+                {account.usage && <div className="pl-6"><ReadingLines reading={account.usage} label={THIS_NODE} account={account.account} thresholds={account} /></div>}
               </li>
             )
           })}

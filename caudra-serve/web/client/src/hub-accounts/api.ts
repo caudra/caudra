@@ -8,6 +8,7 @@ const JSON_TYPE = "application/json"
 export const LOGINS_PATH = `${nodePrefix(SELF_NODE)}/manage/logins`
 const NOTICE_STATUS = 409
 export const FLEET_HUB_ACCOUNTS_PATH = "/api/hub-accounts"
+export const FLEET_REFRESH_PATH = "/api/hub-accounts/refresh"
 
 export const hubAccountsPath = (node: NodeId) => `/api/nodes/${node}/hub-accounts`
 export const loginPath = (id: string) => `${LOGINS_PATH}/${id}`
@@ -30,6 +31,17 @@ const readingSchema = z.object({
   windows: z.array(windowSchema),
 })
 
+/** The hub's own share-left thresholds for the provider, which colour a reading's bars. */
+const thresholds = { switch_below: z.number(), prefer_below: z.number() }
+
+/** What the hub read itself of a subscription it stores. `reading` while a read is under way. */
+const hubReadingSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("not_read"), reading: z.boolean() }),
+  z.object({ state: z.literal("read"), reading: z.boolean(), observed_at_ms: z.number(), stale: z.boolean(), windows: z.array(windowSchema) }),
+  z.object({ state: z.literal("unsupported"), reading: z.boolean() }),
+  z.object({ state: z.literal("failed"), reading: z.boolean(), reason: z.string() }),
+])
+
 const listedSchema = z.object({
   provider: z.string(),
   account: z.string(),
@@ -41,6 +53,7 @@ const listedSchema = z.object({
   /** How many other nodes may use it. */
   shared_with: z.number(),
   usage: readingSchema.optional(),
+  ...thresholds,
 })
 
 export const hubAccountsReplySchema = z.object({
@@ -59,6 +72,8 @@ const fleetAccountSchema = z.object({
   leasable: z.boolean(),
   nodes: z.array(z.string()),
   readings: z.array(readingSchema),
+  hub_reading: hubReadingSchema.optional(),
+  ...thresholds,
 })
 
 export const fleetReplySchema = z.object({ accounts: z.array(fleetAccountSchema) })
@@ -82,6 +97,7 @@ export const loginSchema = z.object({
 
 export type HubAccountKind = z.infer<typeof kindSchema>
 export type QuotaReading = z.infer<typeof readingSchema>
+export type HubReading = z.infer<typeof hubReadingSchema>
 export type ListedHubAccount = z.infer<typeof listedSchema>
 export type HubAccountsReply = z.infer<typeof hubAccountsReplySchema>
 export type FleetHubAccount = z.infer<typeof fleetAccountSchema>
@@ -95,6 +111,8 @@ export type LoginAnswer = { pasted: string } | { api_key: string }
 
 export interface HubAccountsClient {
   fleet: (signal?: AbortSignal) => Promise<FleetHubAccount[]>
+  /** Asks the hub to read every subscription it stores. It answers before the providers do. */
+  refreshFleet: () => Promise<void>
   read: (node: NodeId, signal?: AbortSignal) => Promise<HubAccountsReply>
   /** Replaces the accounts `node` may use, while the hub's list is still at `revision`. */
   write: (node: NodeId, revision: string, assigned: Assignment[]) => Promise<HubAccountsReply>
@@ -109,6 +127,7 @@ export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccou
   const post = (path: string, body: unknown) => send(path, { method: "POST", headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify(body) })
   return {
     fleet: async (signal) => fleetReplySchema.parse(await (await send(FLEET_HUB_ACCOUNTS_PATH, { signal })).json()).accounts,
+    refreshFleet: async () => { await send(FLEET_REFRESH_PATH, { method: "POST" }) },
     read: async (node, signal) => hubAccountsReplySchema.parse(await (await send(hubAccountsPath(node), { signal })).json()),
     write: async (node, revision, assigned) => {
       const written = await send(hubAccountsPath(node), {
