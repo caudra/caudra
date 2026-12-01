@@ -360,9 +360,38 @@ fn admission_failure(admission: Admission) -> LedgerFailure {
         Admission::Answer(receipt) => LedgerFailure::Refused {
             reason: receipt.reason.unwrap_or(receipt.status),
         },
-        Admission::Forward(_) | Admission::Queued { .. } => {
-            LedgerFailure::unavailable(NOT_RECORDED)
+        Admission::Failed(receipt) => {
+            LedgerFailure::failed(receipt.reason.unwrap_or(receipt.status))
         }
+        Admission::Forward(_) | Admission::Queued { .. } => LedgerFailure::failed(NOT_RECORDED),
+    }
+}
+
+/// What the hub answers at once for mail it sends on a commission's behalf.
+enum Mailed {
+    /// The queue took the mail, or said why not.
+    Answered(SendReceipt),
+    /// The hub's history or store failed to take the mail.
+    Failed(SendReceipt),
+}
+
+impl Mailed {
+    fn receipt(&self) -> &SendReceipt {
+        let (Self::Answered(receipt) | Self::Failed(receipt)) = self;
+        receipt
+    }
+
+    fn into_receipt(self) -> SendReceipt {
+        let (Self::Answered(receipt) | Self::Failed(receipt)) = self;
+        receipt
+    }
+
+    /// The failure a commission answers when the queue did not take the mail.
+    fn failure(self) -> LedgerFailure {
+        admission_failure(match self {
+            Self::Answered(receipt) => Admission::Answer(receipt),
+            Self::Failed(receipt) => Admission::Failed(receipt),
+        })
     }
 }
 
@@ -935,7 +964,8 @@ impl<S: MailStore> Router<S> {
         let target = delivery.target.clone();
         let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
         let reason = match self.mail_once(commission.assignee, delivery, &target, stamp)? {
-            Some(receipt) if receipt.status != STATUS_QUEUED => {
+            Some(mailed) if mailed.receipt().status != STATUS_QUEUED => {
+                let receipt = mailed.into_receipt();
                 receipt.reason.unwrap_or(receipt.status)
             }
             _ => return Ok(commission),
@@ -1143,9 +1173,10 @@ impl<S: MailStore> Router<S> {
         stamp: ChainStamp,
         now: u64,
     ) -> Result<(Commission, Option<SendReceipt>), LedgerFailure> {
-        let Some(receipt) = self.mail_once(commission.assignee, delivery, address, stamp)? else {
+        let Some(mailed) = self.mail_once(commission.assignee, delivery, address, stamp)? else {
             return Ok((commission, None));
         };
+        let receipt = mailed.into_receipt();
         if receipt.status == STATUS_QUEUED {
             return Ok((commission, Some(receipt)));
         }
@@ -1168,7 +1199,7 @@ impl<S: MailStore> Router<S> {
         delivery: Delivery,
         target: &str,
         stamp: ChainStamp,
-    ) -> Result<Option<SendReceipt>, LedgerFailure> {
+    ) -> Result<Option<Mailed>, LedgerFailure> {
         let (sender_route, message_id) =
             (delivery.sender.route.target(), delivery.message_id.clone());
         let now = (self.options.clock)();
@@ -1189,7 +1220,7 @@ impl<S: MailStore> Router<S> {
     /// Queues `delivery` under `stamp` for `target`, an agent's durable
     /// address, answering at once: queued, or why not. The queue delivers it
     /// in the background and the history records what became of it.
-    fn mail(self: &Arc<Self>, delivery: Delivery, target: &str, stamp: ChainStamp) -> SendReceipt {
+    fn mail(self: &Arc<Self>, delivery: Delivery, target: &str, stamp: ChainStamp) -> Mailed {
         let (sender_route, message_id) =
             (delivery.sender.route.target(), delivery.message_id.clone());
         let now = (self.options.clock)();
@@ -1205,7 +1236,7 @@ impl<S: MailStore> Router<S> {
         sender_route: String,
         message_id: String,
         target: &str,
-    ) -> SendReceipt {
+    ) -> Mailed {
         let record = {
             let (router, target) = (Arc::clone(self), target.to_owned());
             move |receipt: &SendReceipt| {
@@ -1223,7 +1254,11 @@ impl<S: MailStore> Router<S> {
         let receipt = match &admission {
             Admission::Answer(receipt) => {
                 record(receipt);
-                return receipt.clone();
+                return Mailed::Answered(receipt.clone());
+            }
+            Admission::Failed(receipt) => {
+                record(receipt);
+                return Mailed::Failed(receipt.clone());
             }
             Admission::Forward(forward) => queued(&forward.message_id),
             Admission::Queued { message_id, .. } => queued(message_id),
@@ -1234,7 +1269,7 @@ impl<S: MailStore> Router<S> {
             record(&receipt);
         })
         .detach();
-        receipt
+        Mailed::Answered(receipt)
     }
 
     /// Records the assignee's report on `id` under the lease `token` holds
@@ -1272,14 +1307,14 @@ impl<S: MailStore> Router<S> {
             log.commissions().report(&id, &token, &report, now)
         })
         .await?;
-        let receipt = self
+        let mailed = self
             .mail_requester(
                 &commission,
                 report_delivery(&commission, (kind, &note), &acting.handle, node),
             )
             .await;
-        if receipt.status != STATUS_QUEUED {
-            return Err(admission_failure(Admission::Answer(receipt)));
+        if mailed.receipt().status != STATUS_QUEUED {
+            return Err(mailed.failure());
         }
         Ok(commission)
     }
@@ -1291,11 +1326,11 @@ impl<S: MailStore> Router<S> {
         self: &Arc<Self>,
         commission: &Commission,
         delivery: Delivery,
-    ) -> SendReceipt {
+    ) -> Mailed {
         let target = commission.requester_route.clone();
         let ledger = match self.recorded(commission, &delivery, &target).await {
             Ok(ledger) => ledger,
-            Err(receipt) => return receipt,
+            Err(unrecorded) => return unrecorded,
         };
         let message_id = delivery.message_id.clone();
         let replaced = lock(&self.state).coalesce(&commission.requester, &delivery);
@@ -1307,7 +1342,11 @@ impl<S: MailStore> Router<S> {
                 STATUS_DROPPED.into(),
                 Some(SUPERSEDED.into()),
             );
-            return SendReceipt::new(STATUS_QUEUED, &message_id, Some(QUEUED_AT_HUB));
+            return Mailed::Answered(SendReceipt::new(
+                STATUS_QUEUED,
+                &message_id,
+                Some(QUEUED_AT_HUB),
+            ));
         }
         let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
         self.mail(delivery, &target, stamp)
@@ -1321,9 +1360,14 @@ impl<S: MailStore> Router<S> {
         commission: &Commission,
         delivery: &Delivery,
         target: &str,
-    ) -> Result<&HubHistory, SendReceipt> {
-        let unrecorded =
-            || SendReceipt::new(STATUS_UNAVAILABLE, &delivery.message_id, Some(NOT_RECORDED));
+    ) -> Result<&HubHistory, Mailed> {
+        let unrecorded = || {
+            Mailed::Failed(SendReceipt::new(
+                STATUS_UNAVAILABLE,
+                &delivery.message_id,
+                Some(NOT_RECORDED),
+            ))
+        };
         let ledger = self.ledger().map_err(|_| unrecorded())?;
         let recipient = MessageRecipient {
             session: target.to_owned(),
@@ -1413,16 +1457,17 @@ impl<S: MailStore> Router<S> {
                 ..request_tag(&commission, false)
             },
         );
-        let mut receipt = match self.recorded(&commission, &delivery, &target).await {
+        let mailed = match self.recorded(&commission, &delivery, &target).await {
             Ok(_) => {
                 let stamp = delivery.chain.clone().unwrap_or_else(|| root(&delivery));
                 self.mail(delivery, &target, stamp)
             }
-            Err(receipt) => receipt,
+            Err(unrecorded) => unrecorded,
         };
-        if receipt.status != STATUS_QUEUED {
-            return Err(admission_failure(Admission::Answer(receipt)).into());
+        if mailed.receipt().status != STATUS_QUEUED {
+            return Err(mailed.failure().into());
         }
+        let mut receipt = mailed.into_receipt();
         if interrupt && !note.interrupt {
             receipt.reason = Some(INTERRUPT_DOWNGRADED.into());
         }
@@ -1515,7 +1560,10 @@ impl<S: MailStore> Router<S> {
                     });
                 let unread = self.take_back_guidance(&commission).await;
                 let delivery = outcome_delivery(&commission, (assignee, unread), &self.hub);
-                let receipt = self.mail_requester(&commission, delivery).await;
+                let receipt = self
+                    .mail_requester(&commission, delivery)
+                    .await
+                    .into_receipt();
                 if outcome_waits(&receipt) {
                     waiting = true;
                     continue;
@@ -1813,7 +1861,7 @@ mod tests {
         NOT_HELD, RequestedCommission,
     };
     use super::super::super::history::STOPPED as HISTORY_STOPPED;
-    use super::super::super::ledger::picked;
+    use super::super::super::ledger::{LedgerFailure, picked};
     use super::super::super::mail::{MailFuture, SenderNode};
     use super::super::super::tests::{Recorder, descriptor, directory, observe};
     use super::super::super::{
@@ -1824,8 +1872,9 @@ mod tests {
     use super::super::budget::CHAIN_TURNS_SPENT;
     use super::super::command::NO_HUB_HISTORY;
     use super::super::{
-        Budgets, HOP_LIMIT, HOST_LINKED, HubHistory, MailRouter, MailStore, MemoryMailStore,
-        RouterOptions, WakeHost, WakeRequest, WakeSender, attach_remote, usd_micros,
+        Budgets, HOP_LIMIT, HOST_LINKED, HUB_STORE, HubHistory, MailRouter, MailStore,
+        MemoryMailStore, RouterOptions, WakeHost, WakeRequest, WakeSender, attach_remote,
+        usd_micros,
     };
     use super::{
         AWAITING_APPROVAL, CANCELLED_BY_OWNER, CANCELLED_BY_REQUESTER, GUIDE_REQUESTER_ONLY,
@@ -3438,6 +3487,22 @@ mod tests {
     }
 
     #[test]
+    fn mail_the_hub_store_cannot_queue_fails_rather_than_reads_as_link_loss() {
+        smol::block_on(Box::pin(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.running(None).await;
+            let commission = fixture.hub.commission(id).await.unwrap().commission;
+            let alias = Some(ASSIGNEE.to_owned());
+            let delivery = outcome_delivery(&commission, (alias, 0), fixture.hub.hub());
+            lock(&fixture.hub.0.state).store.full = true;
+
+            let mailed = fixture.hub.0.mail_requester(&commission, delivery).await;
+
+            assert_eq!(mailed.failure(), LedgerFailure::failed(HUB_STORE));
+        }));
+    }
+
+    #[test]
     fn an_outcome_the_queue_could_not_take_is_mailed_once_after_a_crash() {
         smol::block_on(Box::pin(async {
             let fixture = Fixture::new().await;
@@ -3454,7 +3519,7 @@ mod tests {
             let alias = Some(ASSIGNEE.to_owned());
             let delivery = outcome_delivery(&finished, (alias, 0), fixture.hub.hub());
             let queued = fixture.hub.0.mail_requester(&finished, delivery).await;
-            assert_eq!(queued.status, STATUS_QUEUED);
+            assert_eq!(queued.receipt().status, STATUS_QUEUED);
 
             assert!(!fixture.hub.0.mail_outcomes().await);
 

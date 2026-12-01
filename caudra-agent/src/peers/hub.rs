@@ -905,16 +905,18 @@ enum QueueRefusal {
 impl QueueRefusal {
     /// The answer to the sender of `message_id` to `target`.
     fn answer(self, message_id: &str, target: &str) -> Admission {
-        Admission::Answer(match self {
-            Self::Full => receipt(STATUS_REFUSED, message_id, HUB_FULL),
-            Self::Policy(reason) => receipt(STATUS_REFUSED, message_id, reason),
-            Self::RateLimited(reason) => receipt(STATUS_RATE_LIMITED, message_id, reason),
-            Self::Budget(reason) => receipt(STATUS_REFUSED, message_id, &reason),
+        let answer =
+            |status: &str, reason: &str| Admission::Answer(receipt(status, message_id, reason));
+        match self {
+            Self::Full => answer(STATUS_REFUSED, HUB_FULL),
+            Self::Policy(reason) => answer(STATUS_REFUSED, reason),
+            Self::RateLimited(reason) => answer(STATUS_RATE_LIMITED, reason),
+            Self::Budget(reason) => answer(STATUS_REFUSED, &reason),
             Self::Store(error) => {
                 warn!(%error, target, "mail not routed");
-                receipt(STATUS_UNAVAILABLE, message_id, HUB_STORE)
+                Admission::Failed(receipt(STATUS_UNAVAILABLE, message_id, HUB_STORE))
             }
-        })
+        }
     }
 }
 
@@ -933,6 +935,8 @@ fn root(delivery: &Delivery) -> ChainStamp {
 
 enum Admission {
     Answer(SendReceipt),
+    /// The hub's store failed, with the receipt the sender gets.
+    Failed(SendReceipt),
     Forward(Forward),
     Queued {
         pin: AgentPin,
@@ -1463,7 +1467,7 @@ impl<S: MailStore> Router<S> {
     /// The receipt `admission` comes to.
     async fn settle(self: Arc<Self>, admission: Admission) -> SendReceipt {
         match admission {
-            Admission::Answer(receipt) => receipt,
+            Admission::Answer(receipt) | Admission::Failed(receipt) => receipt,
             Admission::Forward(forward) => {
                 let message_id = forward.message_id.clone();
                 self.forwarded(forward)

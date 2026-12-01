@@ -593,7 +593,7 @@ impl<S: MailStore> MailConnection<S> {
                     Ok(_) => {
                         lock(&router.state).route(&target, delivery, stamp, now, &router.options)
                     }
-                    Err(error) => Admission::Answer(SendReceipt::new(
+                    Err(error) => Admission::Failed(SendReceipt::new(
                         STATUS_UNAVAILABLE,
                         &message_id,
                         Some(&format!("{NOT_RECORDED}: {error}")),
