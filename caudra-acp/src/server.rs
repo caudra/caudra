@@ -1593,6 +1593,7 @@ impl Server {
             remote: state.remote,
             directories: state.owner.handle().remote_directories(),
             storage: state.owner.storage().clone(),
+            session: state.owner.session().id(),
             config: state.runtime.config.clone(),
             prompt_profiles: Arc::clone(&state.runtime.prompt_profiles),
             registry: Arc::clone(&state.runtime.registry),

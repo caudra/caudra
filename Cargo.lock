@@ -1968,6 +1968,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
+ "rusqlite",
  "rustix",
  "rustls",
  "rustls-native-certs",

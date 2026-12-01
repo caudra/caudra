@@ -3,7 +3,7 @@ use std::future::{self, Future};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -12,7 +12,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{self, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::code::sheet::{SheetError, within_bound};
+use caudra_agent::session::live_media::{self, Served};
+use caudra_agent::session::persist::SessionWriter;
+use caudra_agent::session::shown_media::{saved_session_shows, saved_sessions_show};
 use caudra_browser::render::FRAME_CSP;
+use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::SessionDatabase;
@@ -25,6 +29,8 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use tokio_util::io::ReaderStream;
 use url::form_urlencoded;
 
@@ -57,9 +63,17 @@ pub(crate) const NOT_PLAYABLE: &str =
     "Only audio and video play in the browser. Download this file instead.";
 pub(crate) const NOT_SVG: &str = "Only an SVG image opens in an SVG frame.";
 const SNIFF_BYTES: usize = 4096;
+/// How long a media request for a hash no stored session names waits for the saves queued
+/// before it, which the tool result that named the hash may still be in.
+const QUEUED_SAVES_WAIT: Duration = Duration::from_secs(5);
+/// Requests that may wait for the queued saves at once. One past them is answered from what is
+/// stored already.
+const QUEUED_SAVES_WAITERS: usize = 64;
 const HTML_KIND: Kind = ("text/html; charset=utf-8", "html");
 pub(crate) const SVG_KIND: Kind = ("image/svg+xml", "svg");
 pub(crate) const PDF_KIND: Kind = ("application/pdf", "pdf");
+
+static QUEUED_SAVES_ADMISSION: Semaphore = Semaphore::const_new(QUEUED_SAVES_WAITERS);
 
 /// The media routes a page this server served opens with a credential: the
 /// stored bytes and the ticket mints. Every reply runs sandboxed, refusals
@@ -505,37 +519,20 @@ pub(crate) async fn ranged(
 
 /// The stored file `hash` names, once a session the caller may see refers to
 /// it in a form `delivery` serves. `shown_in` is searched first, and only
-/// while it is visible.
+/// while it is visible. A session hands its clients a tool result before its
+/// writer stores it, so a hash no stored session names yet is looked up again
+/// once the saves queued so far are on disk.
 async fn open(
     state: Arc<NodeState>,
     hash: MediaHash,
     delivery: Delivery,
     shown_in: Option<SessionId>,
 ) -> Result<MediaFile, Refusal> {
+    let named = || stored_reference(&state, &hash, delivery, shown_in);
+    if !(named().await? || (queued_saves_written(&state.state_dir).await && named().await?)) {
+        return Err(StatusCode::NOT_FOUND.into());
+    }
     spawn_blocking(move || -> Result<MediaFile, Refusal> {
-        let database =
-            SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
-        let visible = state
-            .host
-            .session_visibility()
-            .snapshot(&state.state_dir)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let referenced = match delivery {
-            Delivery::Html => {
-                database.references_html_render_where(&hash, |id| visible.contains(id))
-            }
-            Delivery::Download | Delivery::Play | Delivery::Svg => {
-                let shown = shown_in.filter(|session| visible.contains(*session));
-                match shown.map(|session| database.references_media_in_session(&hash, session)) {
-                    Some(Ok(true)) => Ok(true),
-                    Some(Err(error)) => Err(error),
-                    _ => database.references_media_where(&hash, |id| visible.contains(id)),
-                }
-            }
-        };
-        if !referenced.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
-            return Err(StatusCode::NOT_FOUND.into());
-        }
         let mut file =
             File::open(MediaStore::new(&state.state_dir).path(&hash)).map_err(|error| {
                 if error.kind() == ErrorKind::NotFound {
@@ -554,6 +551,75 @@ async fn open(
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+/// [`referenced`] on a database connection of its own, closed before it answers, so no request
+/// holds one while it waits for the writer.
+async fn stored_reference(
+    state: &Arc<NodeState>,
+    hash: &MediaHash,
+    delivery: Delivery,
+    shown_in: Option<SessionId>,
+) -> Result<bool, StatusCode> {
+    let (state, hash) = (Arc::clone(state), hash.clone());
+    spawn_blocking(move || {
+        let database =
+            SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
+        referenced(&state, &database, &hash, delivery, shown_in)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
+
+/// Whether a session the caller may see now names `hash` in a form `delivery` serves, in its
+/// record or in what a call it is running here has shown its clients. A session no longer
+/// saved, deleted, holds no grant.
+fn referenced(
+    state: &NodeState,
+    database: &SessionDatabase,
+    hash: &MediaHash,
+    delivery: Delivery,
+    shown_in: Option<SessionId>,
+) -> Result<bool, StatusCode> {
+    let visible = state
+        .host
+        .session_visibility()
+        .snapshot(&state.state_dir)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let served = match delivery {
+        Delivery::Html => Served::Page,
+        Delivery::Download | Delivery::Play | Delivery::Svg => Served::File,
+    };
+    let granted = live_media::publishers(&state.state_dir, hash, served)
+        .into_iter()
+        .filter(|session| visible.contains(*session));
+    if !database
+        .saved_among(granted)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .is_empty()
+    {
+        return Ok(true);
+    }
+    let shown = shown_in.filter(|session| visible.contains(*session));
+    match shown.map(|session| saved_session_shows(database, session, hash, served)) {
+        Some(Ok(true)) => Ok(true),
+        Some(Err(error)) => Err(error),
+        _ => saved_sessions_show(database, hash, served, |id| visible.contains(id)),
+    }
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Waits up to [`QUEUED_SAVES_WAIT`] for the saves this process's sessions queued so far to
+/// reach disk, on the notice every waiter for the writer's next pass shares. False when none
+/// run here, the writer did not answer in time, or [`QUEUED_SAVES_WAITERS`] already wait.
+async fn queued_saves_written(state_dir: &StateDir) -> bool {
+    let Ok(_admitted) = QUEUED_SAVES_ADMISSION.try_acquire() else {
+        return false;
+    };
+    let Some(notice) = SessionWriter::running(state_dir).map(|writer| writer.pass_notice()) else {
+        return false;
+    };
+    timeout(QUEUED_SAVES_WAIT, notice.given()).await.is_ok()
 }
 
 /// The kind of `file` from its first bytes, leaving it at its start.
@@ -653,14 +719,24 @@ pub(crate) fn content_type(bytes: &[u8]) -> Kind {
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
+    use std::thread;
     use std::time::{Duration, Instant};
 
-    use caudra_agent::code::output::{CodeCall, CodeOutput, HostedResult};
+    use caudra_agent::code::output::{
+        CodeCall, CodeCallStatus, CodeOutput, CodeProgressEvent, HostedResult,
+    };
+    use caudra_agent::session::live_media::LiveMedia;
+    use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::native::html_render;
-    use caudra_agent::{StoredSession, ToolOutput};
+    use caudra_agent::{AgentEvent, Envelope, History, StoredSession, ToolDoneEvent, ToolOutput};
+    use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::id::SessionId;
-    use caudra_storage::media::{MediaHash, MediaStore};
-    use caudra_storage::sessions::{SessionDatabase, SessionLease};
+    use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
+    use caudra_storage::sessions::{
+        PendingConversationRevert, SESSIONS_DB_FILE, SessionDatabase, SessionLease,
+    };
+    use flume::Selector;
     use http::header::{
         ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
         CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, REFERRER_POLICY,
@@ -674,8 +750,9 @@ mod tests {
 
     use super::{
         BYTE_RANGES, CSP, Delivery, FRAME_CSP, FrameTicketReply, INSTANCE_FIELD, NOT_PLAYABLE,
-        NOT_SVG, PLAYBACK_CACHE, PREFIX, PlayTicketReply, SVG_FRAME_CSP, SVG_KIND,
-        frame_ticket_reply, play_ticket_reply, ticketed,
+        NOT_SVG, PLAYBACK_CACHE, PREFIX, PlayTicketReply, QUEUED_SAVES_ADMISSION,
+        QUEUED_SAVES_WAITERS, SVG_FRAME_CSP, SVG_KIND, frame_ticket_reply, play_ticket_reply,
+        ticketed,
     };
     use crate::auth::{PLAYBACK_TICKET_LIFETIME, Principal, TICKET_LIFETIME};
     use crate::devices::DEVICES_PATH;
@@ -690,6 +767,13 @@ mod tests {
     const VIDEO: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom";
     const AUDIO: &[u8] = b"OggS\0\x02\0\0\0\0\0\0\0\0";
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    const SECRET: &[u8] = b"a file only a hidden session holds";
+    const REWOUND_PAGE_OPENED: &str = "a page only a rewound turn rendered must not open";
+    const UNDONE_REWIND_CLOSED: &str = "undoing the rewind must open its turn's page again";
+    const PAST_BOUND_WAITED: &str = "a request past the waiting bound must not wait for the writer";
+    const UNREADABLE_SESSION_CLOSED: &str =
+        "a saved session that cannot be read must not close media another session shows";
+    const WAITING_REQUESTS: usize = 4;
     const VIDEO_TYPE: &str = "video/mp4";
     const AUDIO_TYPE: &str = "audio/ogg";
     const FRAME_TICKET: &str = "frame-ticket";
@@ -697,6 +781,10 @@ mod tests {
     const PLAY_TICKET: &str = "play-ticket";
     const MODEL: &str = "test/model";
     const CALL: &str = "media-call";
+    const TASK_CALL: &str = "task-call";
+    const CHILD_CALL: &str = "child-call";
+    const TASK_TOOL: &str = "task";
+    const CODE_TOOL: &str = "code";
     const SAVED_PATH: &str = "saved.bin";
     const FIXTURE_BYTES: &[u8] = b"hello";
     const FIXTURE_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -768,8 +856,10 @@ mod tests {
         path.replacen(SELF_PREFIX, SELF_FRAME_PREFIX, 1)
     }
 
+    /// Saves a session whose one turn's call `CALL` produced `output`.
     fn save(server: &TestServer, output: ToolOutput) -> SessionId {
         let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        push(&mut session, call_turn(CALL, html_render::NAME));
         session.insert_tool_output(CALL.into(), output);
         SessionDatabase::open_state(&server.state_dir)
             .unwrap()
@@ -1254,6 +1344,584 @@ mod tests {
             request.bearer_auth(server.device_token())
         });
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    /// A session hands its clients a rendered page before its writer stores the call, so a
+    /// viewer that opens the page at once asks for a ticket the database cannot grant yet.
+    #[test]
+    fn a_frame_ticket_waits_for_the_queued_save_that_renders_the_page() {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir)
+            .put(HTML.as_bytes())
+            .unwrap();
+        let path = html_render::url(&media);
+        let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+        push(&mut session, call_turn(CALL, html_render::NAME));
+        session.insert_tool_output(
+            CALL.into(),
+            ToolOutput::HtmlRender {
+                bytes: media.bytes,
+                media,
+                title: None,
+            },
+        );
+        let token = server.device_token();
+        let writer = SessionWriter::shared(&server.state_dir);
+        let pause = writer.pause();
+        writer.send(Arc::new(session));
+        let (replied, reply) = flume::bounded(1);
+        let reply = thread::scope(|scope| {
+            scope.spawn(|| {
+                let reply =
+                    server.send(Method::POST, &format!("{path}/{FRAME_TICKET}"), |request| {
+                        request.bearer_auth(&token)
+                    });
+                replied.send(reply).unwrap();
+            });
+            let answered_first = Selector::new()
+                .recv(pause.passes(), |_| None)
+                .recv(&reply, |reply| reply.ok())
+                .wait();
+            drop(pause);
+            answered_first.unwrap_or_else(|| reply.recv().unwrap())
+        });
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+
+    /// Requests for a hash no session names wait for the paused writer on one shared notice,
+    /// holding no database connection or worker, so a request for a named file still answers.
+    #[test]
+    fn requests_waiting_for_the_writer_hold_up_no_other_request() {
+        let server = TestServer::start();
+        let known = seeded(&server, HTML.as_bytes());
+        let unnamed = unnamed_svg(&server);
+        let writer = SessionWriter::shared(&server.state_dir);
+        let pause = writer.pause();
+        let download = |path: &str| {
+            server
+                .send(Method::GET, path, |request| {
+                    request.bearer_auth(server.device_token())
+                })
+                .status
+        };
+
+        thread::scope(|scope| {
+            let waiting: Vec<_> = (0..WAITING_REQUESTS)
+                .map(|_| scope.spawn(|| download(&unnamed)))
+                .collect();
+            for _ in 0..WAITING_REQUESTS {
+                pause.passes().recv().unwrap();
+            }
+            assert_eq!(download(&known), StatusCode::OK);
+            assert_eq!(writer.passes_waiting(), 1);
+            drop(pause);
+            for request in waiting {
+                assert_eq!(request.join().unwrap(), StatusCode::NOT_FOUND);
+            }
+        });
+    }
+
+    /// A newer session row that names the hash as a draft image but cannot be loaded, ahead of the
+    /// session that shows it.
+    #[test]
+    fn an_unreadable_session_leaves_media_another_session_shows_open() {
+        let server = TestServer::start();
+        let path = saved(&server, SVG.as_bytes());
+        let hash = path.rsplit('/').next().unwrap();
+        rusqlite::Connection::open(server.state_dir.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions (id, format_version, title, cwd, model, created_at, \
+                 updated_at, token_usage, metadata) SELECT randomblob(16), format_version, title, \
+                 cwd, model, created_at, updated_at + 1, token_usage, json_set(metadata, \
+                 '$.input_draft_images', json_array(json_object('type', 'media', 'media_type', \
+                 'image/svg+xml', 'sha256', ?1, 'bytes', 1))) FROM sessions",
+                [hash],
+            )
+            .unwrap();
+
+        let reply = server.send(Method::GET, &path, |request| {
+            request.bearer_auth(server.device_token())
+        });
+
+        assert_eq!(reply.status, StatusCode::OK, "{UNREADABLE_SESSION_CLOSED}");
+    }
+
+    #[test]
+    fn a_request_past_the_waiting_bound_answers_from_what_is_stored() {
+        let server = TestServer::start();
+        seeded(&server, HTML.as_bytes());
+        let unnamed = unnamed_svg(&server);
+        let writer = SessionWriter::shared(&server.state_dir);
+        let pause = writer.pause();
+        let _waiting = QUEUED_SAVES_ADMISSION
+            .try_acquire_many(QUEUED_SAVES_WAITERS as u32)
+            .unwrap();
+
+        let reply = server.send(Method::GET, &unnamed, |request| {
+            request.bearer_auth(server.device_token())
+        });
+
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert!(pause.passes().is_empty(), "{PAST_BOUND_WAITED}");
+    }
+
+    /// A stored SVG no session names.
+    fn unnamed_svg(server: &TestServer) -> String {
+        let hash = MediaStore::new(&server.state_dir)
+            .put(SVG.as_bytes())
+            .unwrap()
+            .sha256;
+        format!("{SELF_PREFIX}{PREFIX}{hash}")
+    }
+
+    /// What a running `code` call published, which no save names until the call ends.
+    struct Running {
+        session: SessionId,
+        live: LiveMedia,
+        path: String,
+    }
+
+    impl Running {
+        /// A saved session whose running call has shown its clients `output` of `bytes`.
+        fn start(
+            server: &TestServer,
+            bytes: &[u8],
+            output: impl FnOnce(StoredMedia) -> ToolOutput,
+        ) -> Self {
+            let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
+            let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
+            let session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+            SessionDatabase::open_state(&server.state_dir)
+                .unwrap()
+                .save(&session, None)
+                .unwrap();
+            let live = LiveMedia::new(server.state_dir.clone(), session.id);
+            live.observe(&envelope(AgentEvent::CodeProgress(Box::new(
+                CodeProgressEvent {
+                    id: CALL.into(),
+                    index: 0,
+                    call: CodeCall {
+                        status: CodeCallStatus::Success,
+                        hosted: Some(Box::new(HostedResult {
+                            output: Some(output(media)),
+                            ..HostedResult::default()
+                        })),
+                        ..CodeCall::default()
+                    },
+                },
+            ))));
+            Self {
+                session: session.id,
+                live,
+                path,
+            }
+        }
+
+        fn page(server: &TestServer) -> Self {
+            Self::start(server, HTML.as_bytes(), |media| ToolOutput::HtmlRender {
+                bytes: media.bytes,
+                media,
+                title: None,
+            })
+        }
+    }
+
+    fn envelope(event: AgentEvent) -> Envelope {
+        Envelope {
+            event,
+            subagent: None,
+            run_id: 0,
+            task: None,
+        }
+    }
+
+    enum Publisher {
+        Visible,
+        Hidden,
+        Deleted,
+    }
+
+    /// A page a snippet rendered reaches the session's clients while the snippet still runs:
+    /// the session's grant opens it then, for a caller that may see that session while it is
+    /// still saved.
+    #[test_case(Publisher::Visible, StatusCode::OK; "its_own_visible_session")]
+    #[test_case(Publisher::Hidden, StatusCode::NOT_FOUND; "a_session_the_caller_may_not_see")]
+    #[test_case(Publisher::Deleted, StatusCode::NOT_FOUND; "a_deleted_session")]
+    fn a_running_call_opens_the_page_it_rendered(publisher: Publisher, status: StatusCode) {
+        let (server, host) = TestServer::start_restricted();
+        let running = Running::page(&server);
+        let bystander = save(&server, ToolOutput::Plain(String::new().into()));
+        match publisher {
+            Publisher::Visible => host.show_only([running.session, bystander]),
+            Publisher::Hidden => host.show_only([bystander]),
+            Publisher::Deleted => {
+                host.show_only([running.session, bystander]);
+                SessionDatabase::open_state(&server.state_dir)
+                    .unwrap()
+                    .delete(running.session, None)
+                    .unwrap();
+            }
+        }
+
+        let reply = server.send(
+            Method::POST,
+            &format!("{}/{FRAME_TICKET}", running.path),
+            |request| request.bearer_auth(server.device_token()),
+        );
+
+        assert_eq!(reply.status, status, "{}", reply.body);
+        if status == StatusCode::OK {
+            let url: Value = serde_json::from_str(&reply.body).unwrap();
+            let page = server.send_without_origin(Method::GET, url["url"].as_str().unwrap(), |r| r);
+            assert_eq!(page.body, HTML);
+        }
+    }
+
+    #[test_case(AgentEvent::ToolDone(Box::new(ToolDoneEvent::success(CALL.into(), Arc::from("code"), String::new()))); "its_result_arrives")]
+    #[test_case(AgentEvent::Error { message: String::new() }; "its_run_ends")]
+    fn a_settled_calls_page_needs_its_saved_result(settled: AgentEvent) {
+        let server = TestServer::start();
+        let running = Running::page(&server);
+
+        running.live.observe(&envelope(settled));
+
+        let reply = server.send(
+            Method::POST,
+            &format!("{}/{FRAME_TICKET}", running.path),
+            |request| request.bearer_auth(server.device_token()),
+        );
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    /// Images and drawings a snippet showed load as files while it runs. A saved file is never a
+    /// page, even one of HTML.
+    #[test_case(PNG, "", StatusCode::OK; "an_image_as_its_bytes")]
+    #[test_case(HTML.as_bytes(), "", StatusCode::OK; "html_as_its_bytes")]
+    #[test_case(HTML.as_bytes(), FRAME_TICKET, StatusCode::NOT_FOUND; "html_never_as_a_page")]
+    fn a_running_calls_saved_file_opens_as_a_file(bytes: &[u8], route: &str, status: StatusCode) {
+        let server = TestServer::start();
+        let running = Running::start(&server, bytes, |media| ToolOutput::SavedImage {
+            path: SAVED_PATH.into(),
+            text: String::new(),
+            media: Some(media),
+            generated: None,
+        });
+        let (method, path) = if route.is_empty() {
+            (Method::GET, running.path.clone())
+        } else {
+            (Method::POST, format!("{}/{route}", running.path))
+        };
+
+        let reply = server.send(method, &path, |request| {
+            request.bearer_auth(server.device_token())
+        });
+
+        assert_eq!(reply.status, status);
+    }
+
+    /// A hash a visible session's call only names in its input is no reference to the file a
+    /// hidden session holds, while the call runs or once its result is saved. What the call
+    /// produced still loads.
+    #[test_case(false; "while_the_call_runs")]
+    #[test_case(true; "once_its_result_is_saved")]
+    fn a_hash_a_call_only_names_opens_nothing(saved: bool) {
+        let (server, host) = TestServer::start_restricted();
+        let store = MediaStore::new(&server.state_dir);
+        let secret = store.put(SECRET).unwrap();
+        save(
+            &server,
+            ToolOutput::SavedImage {
+                path: SAVED_PATH.into(),
+                text: String::new(),
+                media: Some(secret.clone()),
+                generated: None,
+            },
+        );
+        let produced = store.put(PNG).unwrap();
+        let call = CodeCall {
+            input: json!({ "sha256": secret.sha256 }),
+            status: CodeCallStatus::Success,
+            hosted: Some(Box::new(HostedResult {
+                output: Some(ToolOutput::SavedImage {
+                    path: SAVED_PATH.into(),
+                    text: String::new(),
+                    media: Some(produced.clone()),
+                    generated: None,
+                }),
+                ..HostedResult::default()
+            })),
+            ..CodeCall::default()
+        };
+        let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        let live = LiveMedia::new(server.state_dir.clone(), session.id);
+        if saved {
+            push(&mut session, call_turn(CALL, CODE_TOOL));
+            session.insert_tool_output(
+                CALL.into(),
+                ToolOutput::Code(CodeOutput {
+                    calls: vec![call],
+                    ..CodeOutput::default()
+                }),
+            );
+        } else {
+            live.observe(&envelope(AgentEvent::CodeProgress(Box::new(
+                CodeProgressEvent {
+                    id: CALL.into(),
+                    index: 0,
+                    call,
+                },
+            ))));
+        }
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+        host.show_only([session.id]);
+        let download = |media: &StoredMedia| {
+            server
+                .send(
+                    Method::GET,
+                    &format!(
+                        "{SELF_PREFIX}{PREFIX}{}?{SESSION_FIELD}={}",
+                        media.sha256, session.id
+                    ),
+                    |request| request.bearer_auth(server.device_token()),
+                )
+                .status
+        };
+
+        assert_eq!(download(&secret), StatusCode::NOT_FOUND);
+        assert_eq!(download(&produced), StatusCode::OK);
+    }
+
+    fn message(role: Role, content: ContentBlock) -> Message {
+        Message {
+            role,
+            content: vec![content],
+            ..Message::default()
+        }
+    }
+
+    /// A turn whose model called `tool` as `call` and got its result.
+    fn call_turn(call: &str, tool: &str) -> Vec<Message> {
+        vec![
+            message(
+                Role::User,
+                ContentBlock::Text {
+                    text: String::new(),
+                },
+            ),
+            message(
+                Role::Assistant,
+                ContentBlock::ToolUse {
+                    id: call.into(),
+                    name: tool.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                },
+            ),
+            message(
+                Role::User,
+                ContentBlock::ToolResult {
+                    tool_use_id: call.into(),
+                    content: String::new(),
+                    is_error: false,
+                    output_ref: None,
+                },
+            ),
+        ]
+    }
+
+    /// What a fresh ticket for the page at `path` and a download of it answer.
+    fn opened(server: &TestServer, path: &str) -> [StatusCode; 2] {
+        [
+            (Method::POST, format!("{path}/{FRAME_TICKET}")),
+            (Method::GET, path.to_owned()),
+        ]
+        .map(|(method, route)| {
+            server
+                .send(method, &route, |request| {
+                    request.bearer_auth(server.device_token())
+                })
+                .status
+        })
+    }
+
+    fn rendered(media: StoredMedia) -> ToolOutput {
+        ToolOutput::HtmlRender {
+            bytes: media.bytes,
+            media,
+            title: None,
+        }
+    }
+
+    /// Stores `messages` in `session` as a chain of their own.
+    fn push(session: &mut StoredSession, messages: Vec<Message>) {
+        History::new(messages)
+            .into_items()
+            .into_iter()
+            .for_each(|item| session.push_message(item));
+    }
+
+    /// A rewind keeps the turns it took back for its undo, and what they rendered stays theirs:
+    /// neither a fresh ticket nor a download opens it until the rewind is undone.
+    #[test]
+    fn a_rewound_turns_page_opens_again_only_once_the_rewind_is_undone() {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir)
+            .put(HTML.as_bytes())
+            .unwrap();
+        let path = html_render::url(&media);
+        let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        push(&mut session, call_turn(CALL, html_render::NAME));
+        session.insert_tool_output(CALL.into(), rendered(media));
+        let turn_head = session.messages().last().map(|item| item.id);
+        let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let mut save_at = |head, pending_revert| {
+            session.meta.history_head = head;
+            session.meta.pending_revert = pending_revert;
+            database.save(&session, None).unwrap();
+        };
+        save_at(turn_head, None);
+        assert_eq!(opened(&server, &path), [StatusCode::OK; 2]);
+
+        save_at(
+            None,
+            Some(PendingConversationRevert {
+                original_head: turn_head,
+                target_head: None,
+                file_status: None,
+            }),
+        );
+        assert_eq!(
+            opened(&server, &path),
+            [StatusCode::NOT_FOUND; 2],
+            "{REWOUND_PAGE_OPENED}"
+        );
+
+        save_at(turn_head, None);
+        assert_eq!(
+            opened(&server, &path),
+            [StatusCode::OK; 2],
+            "{UNDONE_REWIND_CLOSED}"
+        );
+    }
+
+    enum Seam {
+        OneBranchGuessed,
+        AbandonedBranchGuessed,
+        AbandonedBranchRecorded,
+    }
+
+    /// A session compacted before seams were recorded joins its transcript by store order. Over a
+    /// single branch that guess is the only one, and what the stretch before the summary rendered
+    /// opens. Where the item stored before the summary is the tip of a branch a rewind left, what
+    /// that branch rendered opens to neither a fresh ticket nor a download, unless compaction
+    /// recorded the seam.
+    #[test_case(Seam::OneBranchGuessed => [StatusCode::OK; 2]; "guessed_over_one_branch")]
+    #[test_case(Seam::AbandonedBranchGuessed => [StatusCode::NOT_FOUND; 2]; "guessed_over_an_abandoned_branch")]
+    #[test_case(Seam::AbandonedBranchRecorded => [StatusCode::OK; 2]; "recorded")]
+    fn a_page_behind_a_compaction_opens_across_a_recorded_seam_or_one_branch(
+        seam: Seam,
+    ) -> [StatusCode; 2] {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir)
+            .put(HTML.as_bytes())
+            .unwrap();
+        let path = html_render::url(&media);
+        let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        if !matches!(seam, Seam::OneBranchGuessed) {
+            push(&mut session, call_turn(TASK_CALL, TASK_TOOL));
+        }
+        let mut branch = History::new(call_turn(CALL, html_render::NAME)).into_items();
+        branch[0].parent_id = session.messages().first().map(|item| item.id);
+        branch
+            .into_iter()
+            .for_each(|item| session.push_message(item));
+        session.insert_tool_output(CALL.into(), rendered(media));
+        let branch_tip = session.messages().last().map(|item| item.id);
+        let mut compacted = History::new(vec![
+            message(
+                Role::User,
+                ContentBlock::Text {
+                    text: String::new(),
+                },
+            ),
+            Message {
+                is_compaction_summary: true,
+                ..message(
+                    Role::Assistant,
+                    ContentBlock::Text {
+                        text: String::new(),
+                    },
+                )
+            },
+        ])
+        .into_items();
+        if matches!(seam, Seam::AbandonedBranchRecorded) {
+            compacted[0].supersedes = branch_tip;
+        }
+        session.meta.history_head = compacted.last().map(|item| item.id);
+        compacted
+            .into_iter()
+            .for_each(|item| session.push_message(item));
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+
+        opened(&server, &path)
+    }
+
+    enum Child {
+        Launched,
+        CutOff,
+        ForkedBeforeLaunch,
+    }
+
+    /// A child's result opens only when a turn the session stands at launched the child and the
+    /// child's stored stream made the call. A child cut off before its stream was stored, and a
+    /// fork taken before a legacy child's launch that copied its stream, open it to neither a
+    /// fresh ticket nor a download, though the hidden session it came from shows it.
+    #[test_case(Child::Launched => [StatusCode::OK; 2]; "a_child_the_session_launched")]
+    #[test_case(Child::CutOff => [StatusCode::NOT_FOUND; 2]; "a_child_cut_off_before_its_stream_was_stored")]
+    #[test_case(Child::ForkedBeforeLaunch => [StatusCode::NOT_FOUND; 2]; "a_fork_before_a_legacy_childs_launch")]
+    fn a_childs_page_opens_only_from_a_launch_the_session_reaches(child: Child) -> [StatusCode; 2] {
+        let (server, host) = TestServer::start_restricted();
+        let media = MediaStore::new(&server.state_dir)
+            .put(HTML.as_bytes())
+            .unwrap();
+        let path = html_render::url(&media);
+        let cwd = server.state_dir.path().to_str().unwrap();
+        let mut source = StoredSession::new(MODEL, cwd);
+        push(&mut source, call_turn(TASK_CALL, TASK_TOOL));
+        let stream = History::new(call_turn(CHILD_CALL, html_render::NAME)).into_items();
+        source.set_subagent_history(TASK_CALL.into(), stream.clone(), None);
+        source.insert_tool_output(CHILD_CALL.into(), rendered(media.clone()));
+        let mut viewed = StoredSession::new(MODEL, cwd);
+        match child {
+            Child::Launched => {}
+            Child::CutOff => push(&mut viewed, call_turn(TASK_CALL, TASK_TOOL)),
+            Child::ForkedBeforeLaunch => {
+                push(&mut viewed, call_turn(CALL, html_render::NAME));
+                viewed.set_subagent_history(TASK_CALL.into(), stream, None);
+            }
+        }
+        viewed.insert_tool_output(CHILD_CALL.into(), rendered(media));
+        let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        database.save(&source, None).unwrap();
+        database.save(&viewed, None).unwrap();
+        host.show_only([match child {
+            Child::Launched => source.id,
+            Child::CutOff | Child::ForkedBeforeLaunch => viewed.id,
+        }]);
+
+        opened(&server, &path)
     }
 
     #[test]

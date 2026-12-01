@@ -96,8 +96,11 @@ test("a page the running turn renders opens beside the chat", async () => {
   expect(router.state.location.search).toMatchObject({ panel: "preview", artifact: REPORT_ID })
 })
 
-test("pages a load replays leave the panel closed", async () => {
-  const { router, show } = await mount(showing([page("1", FIRST)], false))
+test.each([
+  ["while it loads", [page("1", FIRST)]],
+  ["as it answers", []]
+])("pages a load replays %s leave the panel closed", async (_, loading) => {
+  const { router, show } = await mount(showing(loading, false))
   await show(showing([page("1", FIRST)], true))
   expect(router.state.location.search).not.toHaveProperty("panel")
 })

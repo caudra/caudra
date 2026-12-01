@@ -89,6 +89,7 @@ sha2 = { workspace = true }
 [dev-dependencies]
 caudra-mobile-transport = { workspace = true }
 caudra-relay = { workspace = true }
+rusqlite = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

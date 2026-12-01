@@ -3589,7 +3589,7 @@ impl SessionDatabase {
         &self.connection
     }
 
-    pub(crate) fn state_dir(&self) -> &StateDir {
+    pub fn state_dir(&self) -> &StateDir {
         &self.state_dir
     }
 

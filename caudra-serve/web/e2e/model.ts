@@ -192,6 +192,15 @@ export const ARTIFACTS_PROMPT = "Draft the release dashboard, then revise it."
 export const ARTIFACTS_REPLY = "The release dashboard has two versions."
 export const ARTIFACTS_TITLE = "Release dashboard"
 export const artifactPage = (version: number) => `<!doctype html><html><body><h1 id="version">Dashboard version ${version}</h1></body></html>`
+/** How long the snippet that renders the second version keeps running after it: until its
+ * `timeoutSec` stops it, since the guest's clock stands still. */
+export const ARTIFACTS_LIVE_SECONDS = 12
+const artifactCall = (version: number) => {
+  const render = `await render.html(${JSON.stringify(artifactPage(version))}, { title: ${JSON.stringify(ARTIFACTS_TITLE)} })`
+  return version === 1
+    ? { code: `return ${render}` }
+    : { code: `${render}\nwhile (true) {}`, timeoutSec: ARTIFACTS_LIVE_SECONDS }
+}
 export const SHEET_PROMPT = "Start the budget workbook, then raise the rent."
 export const SHEET_REPLY = "The budget workbook has the new rent."
 export const SHEET_BOOK = "budget.xlsx"
@@ -573,7 +582,7 @@ export const SCENARIOS: Scenario[] = [{
   ] },
   { prompt: ARTIFACTS_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
-    ...[1, 2].map((version) => ({ tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(artifactPage(version))}, { title: ${JSON.stringify(ARTIFACTS_TITLE)} })` } } })),
+    ...[1, 2].map((version) => ({ tool: { name: "code", arguments: artifactCall(version) } })),
     { text: ARTIFACTS_REPLY },
   ] },
   { prompt: SHEET_PROMPT, turns: [

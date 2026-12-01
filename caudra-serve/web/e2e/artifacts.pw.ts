@@ -6,12 +6,17 @@ import { promisify } from "node:util"
 
 import { ARTIFACTS_AUTO_OPEN_KEY } from "../src/media/auto-open-setting"
 import { startSession } from "./actions"
-import { ARTIFACTS_PROMPT, ARTIFACTS_REPLY, ARTIFACTS_TITLE, artifactPage } from "./model"
+import { ARTIFACTS_LIVE_SECONDS, ARTIFACTS_PROMPT, ARTIFACTS_REPLY, ARTIFACTS_TITLE, artifactPage } from "./model"
 
 const exec = promisify(execFile)
 const SAVED = "dashboard.html"
+const LIVE_MS = ARTIFACTS_LIVE_SECONDS * 1000
+const EXPECT_TIMEOUT_MS = 15_000
+const TEST_TIMEOUT_MS = 60_000 + LIVE_MS
+const LAST_CODE_CARD = '[data-testid="tool-card"][data-tool="code"]:not([data-nested])'
 
 test("a page the agent renders opens in Artifacts beside the chat, versioned and saved to the project", async ({ page }, info) => {
+  test.setTimeout(TEST_TIMEOUT_MS)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const root = join(runtime.project, `artifacts-${info.project.name}`)
   await mkdir(root)
@@ -22,16 +27,21 @@ test("a page the agent renders opens in Artifacts beside the chat, versioned and
   await startSession(page, root)
   await page.getByTestId("prompt").fill(ARTIFACTS_PROMPT)
   await page.getByTestId("send").click()
-  await expect(page.getByText(ARTIFACTS_REPLY, { exact: true })).toBeVisible()
+  const panel = page.getByTestId("media-panel")
+  const phone = info.project.name === "phone"
+  if (!phone) {
+    await expect(panel.locator("iframe").contentFrame().locator("#version")).toHaveText("Dashboard version 2", { timeout: LIVE_MS })
+    expect(await page.locator(LAST_CODE_CARD).last().getAttribute("data-status"), "the page opens while the snippet that rendered it still runs").toBe("running")
+  }
+  await expect(page.getByText(ARTIFACTS_REPLY, { exact: true })).toBeVisible({ timeout: LIVE_MS + EXPECT_TIMEOUT_MS })
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
 
-  if (info.project.name === "phone") {
-    await expect(page.getByTestId("media-panel")).toHaveCount(0)
+  if (phone) {
+    await expect(panel).toHaveCount(0)
     expect(page.url()).not.toMatch(/panel=preview/)
     return
   }
   await expect.poll(() => Object.fromEntries(new URL(page.url()).searchParams)).toMatchObject({ panel: "preview", artifact: `page:${ARTIFACTS_TITLE}` })
-  const panel = page.getByTestId("media-panel")
   await expect(panel.locator("iframe").contentFrame().locator("#version")).toHaveText("Dashboard version 2")
   const version = panel.getByRole("combobox", { name: "Version" })
   await expect(version).toHaveValue("1")

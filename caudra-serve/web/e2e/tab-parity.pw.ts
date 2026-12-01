@@ -7,6 +7,9 @@ import { expect, test, type Page, type TestInfo } from "@playwright/test"
 import {
   AFTER_COMPACT_PROMPT,
   AFTER_COMPACT_REPLY,
+  ARTIFACTS_LIVE_SECONDS,
+  ARTIFACTS_PROMPT,
+  ARTIFACTS_REPLY,
   ASK_ANSWER_PROMPT,
   ASK_ANSWER_REPLY,
   ASK_KEYS_PROMPT,
@@ -26,6 +29,7 @@ import {
 } from "./model"
 import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
+import { ARTIFACTS_AUTO_OPEN_KEY } from "../src/media/auto-open-setting"
 import { asideText, DEFERRED_QUESTION, EDIT_NOTE, NEXT, PUT_ASIDE, SHOW_ASIDE } from "../client/src/chat/ask-words"
 import { ACTION_LABELS, ROW_MENU_LABEL } from "../client/src/composer/lanes"
 
@@ -41,6 +45,7 @@ const STOP_NOTE = "Hold the deploy until the freeze ends."
 const NARROW_SIDEBAR_PX = 190
 const LAYOUT_SLACK_PX = 0.5
 const HELD_IN_TERMINAL = "Open in a terminal"
+const LAST_CODE_CARD = '[data-testid="tool-card"][data-tool="code"]:not([data-nested])'
 
 /** `text` as a terminal draws it, where moving the cursor stands in for spaces. */
 const drawn = (text: string) => text.replace(/\s/g, "")
@@ -288,6 +293,31 @@ test("a note written on a TUI tab's question reaches the agent with the answer",
   } finally {
     await tui.stop()
     await info.attach("ask-note-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
+  }
+})
+
+test("a page a TUI tab renders opens in the browser while its snippet still runs", async ({ page }, info) => {
+  test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
+  test.skip(info.project.name === "phone", "Artifacts opens beside the chat on desktop only")
+  test.setTimeout(120_000 + ARTIFACTS_LIVE_SECONDS * 1000)
+  await page.addInitScript((key) => localStorage.setItem(key, "on"), ARTIFACTS_AUTO_OPEN_KEY)
+  const tui = await openHeld(page, info, "artifacts", IMAGE_PROMPT)
+  try {
+    await expect(page.getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
+    await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+    await page.getByTestId("prompt").fill(ARTIFACTS_PROMPT)
+    await page.getByTestId("prompt").press("Enter")
+    for (const version of [1, 2]) {
+      await page.getByTestId("permission-card").locator('[data-kind="allow_once"]').click()
+      await expect(page.getByTestId("permission-card"), `render ${version} is allowed`).toHaveCount(0)
+    }
+    const frame = page.getByTestId("media-panel").locator("iframe").contentFrame()
+    await expect(frame.locator("#version")).toHaveText("Dashboard version 2", { timeout: ARTIFACTS_LIVE_SECONDS * 1000 })
+    expect(await page.locator(LAST_CODE_CARD).last().getAttribute("data-status"), "the page opens while the TUI's snippet still runs").toBe("running")
+    await expect(page.getByText(ARTIFACTS_REPLY, { exact: true })).toBeVisible({ timeout: ARTIFACTS_LIVE_SECONDS * 1000 + TUI_TIMEOUT })
+  } finally {
+    await tui.stop()
+    await info.attach("artifacts-tui", { body: tui.screen() + "\n" + tui.stderr(), contentType: "text/plain" })
   }
 })
 
