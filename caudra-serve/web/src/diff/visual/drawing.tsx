@@ -22,11 +22,11 @@ import { backgroundChanged, CHANGE_LABELS, CHANGES_LIST, DRAWING_CHANGES, DRAWIN
 import { visualPane } from "./pane"
 
 export const sideNote = (side: BinarySideName, note: string) => `${SIDE_LABELS[side]}: ${note}`
-export const elementName = ({ type, label }: ElementChange) => (label === null ? type : `${type} ${JSON.stringify(label)}`)
+const elementName = ({ type, label }: ElementChange) => (label === null ? type : `${type} ${JSON.stringify(label)}`)
 /** How long a comparison runs before its worker is ended. */
-export const COMPARE_DEADLINE_MS = 30_000
-export const COMPARED_TOO_LONG = `Comparing the drawings took longer than ${COMPARE_DEADLINE_MS / 1000} seconds.`
-export const NOT_COMPARED = "The drawings could not be compared."
+const COMPARE_DEADLINE_MS = 30_000
+const COMPARED_TOO_LONG = `Comparing the drawings took longer than ${COMPARE_DEADLINE_MS / 1000} seconds.`
+const NOT_COMPARED = "The drawings could not be compared."
 /** The scene units a mark reaches past the area it marks, so a straight line still shows one. */
 const MARK_PAD = 4
 /** The share of the view an element picked from the list fills once zoomed to. */
@@ -45,7 +45,7 @@ const FOCUSED = "ring-4 ring-ring/60"
 const OPTION = "h-7 px-2.5 text-xs pointer-coarse:min-h-11 pointer-coarse:px-3"
 const NOTE = "px-3 py-1 text-xs text-muted-foreground"
 
-export type DrawingMode = keyof typeof DRAWING_MODE_LABELS
+type DrawingMode = keyof typeof DRAWING_MODE_LABELS
 /** A drawing side: its file, the key its pictures are kept under, and the drawing opened to draw,
  * or why it does not draw. */
 export type DrawingSide = { text: string; key: string; drawing: DrawableDrawing | null; refused: string | null }
@@ -54,7 +54,7 @@ export type DrawingSide = { text: string; key: string; drawing: DrawableDrawing 
 type Pictured = { url: string } | { refused: string } | { empty: true } | { pending: true } | null
 type Mark = { index: number; kind: ChangeKind; area: Frame; ghost: boolean }
 
-export const drawingKind: VisualKind<DrawingSide, DrawingChanges> & { picture: typeof drawingPicture } = {
+export const drawingKind: VisualKind<DrawingSide, DrawingChanges> = {
   async load(source, side, signal) {
     const size = source.side(side)?.size
     const tooLarge = new Error(sideNote(side, notCompared(TOO_LARGE)))
@@ -73,7 +73,6 @@ export const drawingKind: VisualKind<DrawingSide, DrawingChanges> & { picture: t
     return (await workerAnswer<{ changes: DrawingChanges }>(worker, request, signal, COMPARE_DEADLINE_MS, COMPARED_TOO_LONG, NOT_COMPARED)).changes
   },
   View: DrawingView,
-  picture: drawingPicture,
 }
 
 export const DrawingDiff = visualPane(drawingKind)
@@ -95,12 +94,12 @@ export function zoomFor(area: Frame, frame: Frame): number {
 
 /** The marks of the view that lays the changes over the new side: removed elements ghosted where
  * they were, and the rest where they are. */
-export function overlayMarks({ changes }: DrawingChanges): Mark[] {
+function overlayMarks({ changes }: DrawingChanges): Mark[] {
   return changes.map(({ kind, old, new: next }, index) => ({ index, kind, area: (next ?? old)!, ghost: next === null }))
 }
 
 /** The marks on `side`'s own picture: the elements it has that the other side lacks or changed. */
-export function sideMarks({ changes }: DrawingChanges, side: BinarySideName): Mark[] {
+function sideMarks({ changes }: DrawingChanges, side: BinarySideName): Mark[] {
   return changes.flatMap(({ kind, old, new: next }, index) => {
     const area = side === "old" ? old : next
     return area ? [{ index, kind, area, ghost: false }] : []
@@ -109,7 +108,7 @@ export function sideMarks({ changes }: DrawingChanges, side: BinarySideName): Ma
 
 /** The modes a drawing's diff offers: the changes laid over the new side and the sides beside each
  * other always, and the sides laid over each other once both draw. */
-export function drawingModes(pictures: Sides<Pictured>): DrawingMode[] {
+function drawingModes(pictures: Sides<Pictured>): DrawingMode[] {
   const both = SIDES.every((side) => pictures[side] !== null && "url" in pictures[side])
   return ["changes", "2-up", ...(both ? (["swipe", "onion"] as const) : [])]
 }
@@ -139,7 +138,7 @@ function useSidePicture(side: DrawingSide | null, frame: Frame | null, theme: Pi
   useEffect(() => {
     if (key === null || url !== undefined || !side?.drawing || !options) return
     const controller = new AbortController()
-    drawingKind.picture(side.key, side.drawing, options, controller.signal).catch((error: unknown) => {
+    drawingPicture(side.key, side.drawing, options, controller.signal).catch((error: unknown) => {
       if (!controller.signal.aborted) setFailed({ key, error })
     })
     return () => controller.abort()
