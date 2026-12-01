@@ -508,7 +508,9 @@ pub enum LeaseOutcome {
     /// Lent in the tenure `tenure` of the hub's management of the node,
     /// which the node keeps only while that tenure lasts.
     Granted { grant: LeaseGrant, tenure: Locator },
-    /// `code` says why: `not_assigned`, `signed_out`, or `failed`.
+    /// `code` says why: `not_assigned`, `not_managed`, `not_leasable`,
+    /// `signed_out`, `failed`, or `busy`, which asks the node to try again
+    /// later.
     Refused { code: String },
 }
 

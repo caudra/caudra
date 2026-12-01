@@ -27,6 +27,7 @@ use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::private_file::PrivateFile;
 use serde::{Deserialize, Serialize};
 
+use super::hub_accounts::LEASE_BUSY;
 use crate::manage::Managers;
 
 /// The first version of the file.
@@ -45,6 +46,9 @@ pub(super) const TERMS_CHECKED_EVERY: Duration = Duration::from_secs(30);
 /// The code a request gets once what it asked for was withdrawn, or its
 /// link ended, before the hub answered.
 pub(crate) const LEASE_WITHDRAWN: &str = "withdrawn";
+/// What a request the hub was too busy to answer fails with, which a
+/// provider retries.
+const BUSY_STATUS: u16 = 503;
 const WINDOW_SCOPE_SEPARATOR: char = ' ';
 const REFRESH_THREAD: &str = "hub-accounts";
 
@@ -419,7 +423,8 @@ impl HubLeases {
     /// a lease is kept, and reaches whoever waits, only while the request
     /// is current, the link the same, the account still the node's, and
     /// the hub lent it in the tenure it manages the node in now and told
-    /// the account in. A refusal drops what the node held of the account.
+    /// the account in. A refusal drops what the node held of the account,
+    /// unless the hub was only busy.
     fn answered(&self, hub: &str, link: u64, request: &str, outcome: LeaseOutcome, now_ms: u64) {
         let tenure = match &outcome {
             LeaseOutcome::Granted { tenure, .. } => {
@@ -467,7 +472,9 @@ impl HubLeases {
                     withdrawn()
                 }
                 LeaseOutcome::Refused { code } => {
-                    leasing.held.remove(&key);
+                    if code != LEASE_BUSY {
+                        leasing.held.remove(&key);
+                    }
                     LeaseOutcome::Refused { code }
                 }
             };
@@ -745,6 +752,10 @@ impl HubCredentials for HubLeases {
         })?;
         match outcome {
             LeaseOutcome::Granted { grant, .. } => Ok(lease(grant)),
+            LeaseOutcome::Refused { code } if code == LEASE_BUSY => Err(AgentError::api(
+                BUSY_STATUS,
+                format!("hub {hub} is busy lending accounts, try again"),
+            )),
             LeaseOutcome::Refused { code } => Err(AgentError::api(
                 401,
                 format!("hub {hub} refused to lend {provider} account {account}: {code}"),
@@ -801,7 +812,7 @@ mod tests {
     use caudra_storage::accounts::AccountName;
     use tempfile::TempDir;
 
-    use super::{Asked, HubLeases, LEASE_TERM, LEASE_WITHDRAWN, millis, withdrawn};
+    use super::{Asked, HubLeases, LEASE_BUSY, LEASE_TERM, LEASE_WITHDRAWN, millis, withdrawn};
     use crate::manage::Managers;
     use crate::test_server::private_dir;
 
@@ -1062,6 +1073,21 @@ mod tests {
         assert!(node.leases.held_at(&key, ended).is_none());
         node.leases.renew(&node.hub, ended);
         assert!(node.leases.leasing().held.is_empty());
+    }
+
+    #[test]
+    fn a_busy_hub_leaves_the_held_lease() {
+        let node = Node::leased();
+        node.asking(WORK);
+
+        node.answered(
+            0,
+            LeaseOutcome::Refused {
+                code: LEASE_BUSY.to_owned(),
+            },
+        );
+
+        assert!(node.held());
     }
 
     #[test]

@@ -13,6 +13,7 @@ mod directory;
 mod headless;
 mod hub_accounts;
 mod hub_leases;
+mod lease_work;
 mod limits;
 mod linked;
 mod lists;
@@ -112,6 +113,7 @@ pub use headless::{
     NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub,
 };
 use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading};
+use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
@@ -429,6 +431,9 @@ pub(crate) struct LinkHub {
     store: StateDir,
     /// Which of the hub's accounts each node may use.
     hub_accounts: Arc<HubAccountsStore>,
+    /// The lease requests and quota readings the hub works on for its
+    /// nodes, and the lends they share.
+    lease_work: LeaseWork,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -476,6 +481,7 @@ impl LinkHub {
             moves: Mutex::default(),
             store: StateDir::from_path(root),
             hub_accounts,
+            lease_work: LeaseWork::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         })
@@ -838,10 +844,12 @@ impl LinkHub {
         }
     }
 
-    /// Keeps what node `id` read of the quota of a hub account it may use.
+    /// Keeps what node `id` read of the quota of a hub account it may use,
+    /// under `in_flight`, the place a bound let it in.
     fn note_quota_reading(
         self: &Arc<Self>,
         id: &str,
+        in_flight: InFlight,
         provider: String,
         account: String,
         observed_at_ms: u64,
@@ -849,6 +857,7 @@ impl LinkHub {
     ) {
         let (links, node) = (Arc::clone(self), id.to_owned());
         tokio::spawn(blocking(move || {
+            let _in_flight = in_flight;
             let Ok(account) = AccountName::new(account) else {
                 return;
             };
@@ -1355,6 +1364,7 @@ impl LinkHub {
         let mut control = link.link.control();
         let mut inventory = Inventory::default();
         let mut punching = Punching::default();
+        let link_work = LinkWork::default();
         loop {
             let message = tokio::select! {
                 message = control.recv() => message,
@@ -1427,9 +1437,21 @@ impl LinkHub {
                     account,
                     rejected,
                 }) => {
+                    let Some(in_flight) = self.lease_work.lease(&link_work) else {
+                        tracing::debug!(node = %id, "refused a lease request over the bound");
+                        let outcome = LeaseOutcome::Refused {
+                            code: hub_accounts::LEASE_BUSY.to_owned(),
+                        };
+                        if let Err(error) = control.send(Message::Lease { request, outcome }) {
+                            link.close(error.close_code());
+                            return;
+                        }
+                        continue;
+                    };
                     let (links, node, control) =
                         (Arc::clone(self), id.to_owned(), link.link.control());
                     tokio::spawn(async move {
+                        let _in_flight = in_flight;
                         let outcome = blocking(move || {
                             hub_accounts::lend(
                                 &links,
@@ -1455,7 +1477,19 @@ impl LinkHub {
                     observed_at_ms,
                     windows,
                 }) => {
-                    self.note_quota_reading(id, provider, account, observed_at_ms, windows);
+                    match self.lease_work.reading(&link_work) {
+                        Some(in_flight) => self.note_quota_reading(
+                            id,
+                            in_flight,
+                            provider,
+                            account,
+                            observed_at_ms,
+                            windows,
+                        ),
+                        None => {
+                            tracing::debug!(node = %id, "dropped a quota reading over the bound")
+                        }
+                    }
                     Ok(())
                 }
                 Ok(Message::PunchRequest { round, local }) => match seen {

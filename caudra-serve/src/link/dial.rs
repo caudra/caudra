@@ -281,7 +281,7 @@ impl LinkStore {
 impl HubPins for LinkStore {
     fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>, LinkError>> {
         let (pins, id) = (Arc::clone(&self.pins), id.to_owned());
-        async move { blocking(move || pins.pin(&id)).await? }.boxed()
+        async move { blocking(move || when_unlocked(|| pins.pin(&id))).await? }.boxed()
     }
 
     fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
@@ -295,18 +295,20 @@ impl LinkStore {
     async fn standing(&self, id: &str) -> Result<Option<(HubPin, Standing)>, LinkError> {
         let (pins, id) = (Arc::clone(&self.pins), id.to_owned());
         blocking(move || {
-            let Some(pin) = pins.pin(&id)? else {
-                return Ok(None);
-            };
-            let tenure = pins
-                .trust()?
-                .enrollment(&pin.identity.fingerprint().to_string(), now_ms())?
-                .map(|enrollment| enrollment.tenure().clone());
-            let standing = Standing {
-                management: pin.management,
-                tenure,
-            };
-            Ok(Some((pin, standing)))
+            when_unlocked(|| {
+                let Some(pin) = pins.pin(&id)? else {
+                    return Ok(None);
+                };
+                let tenure = pins
+                    .trust()?
+                    .enrollment(&pin.identity.fingerprint().to_string(), now_ms())?
+                    .map(|enrollment| enrollment.tenure().clone());
+                let standing = Standing {
+                    management: pin.management,
+                    tenure,
+                };
+                Ok(Some((pin, standing)))
+            })
         })
         .await?
     }
@@ -314,7 +316,7 @@ impl LinkStore {
     fn saving(&self, pin: HubPin) -> BoxFuture<'_, Result<(), LinkError>> {
         let pins = Arc::clone(&self.pins);
         async move {
-            blocking(move || pins.trust()?.save(&pin)).await??;
+            blocking(move || when_unlocked(|| pins.trust()?.save(&pin))).await??;
             self.pins_saved.send_replace(());
             Ok(())
         }

@@ -148,18 +148,27 @@ pub(crate) enum ManageRefusal {
     Unconfirmed(LinkError),
 }
 
+impl ManageRefusal {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::NotManaging => NOT_MANAGING_KIND,
+            Self::Unconfirmed(_) => UNCONFIRMED_KIND,
+        }
+    }
+}
+
 impl IntoResponse for ManageRefusal {
     fn into_response(self) -> Response {
-        let (status, kind) = match &self {
-            Self::NotManaging => (StatusCode::FORBIDDEN, NOT_MANAGING_KIND),
+        let status = match &self {
+            Self::NotManaging => StatusCode::FORBIDDEN,
             Self::Unconfirmed(error) => {
                 tracing::warn!(%error, "could not confirm which hub manages this node");
-                (StatusCode::SERVICE_UNAVAILABLE, UNCONFIRMED_KIND)
+                StatusCode::SERVICE_UNAVAILABLE
             }
         };
         (
             status,
-            Json(json!({ ERROR_FIELD: self.to_string(), KIND_FIELD: kind })),
+            Json(json!({ ERROR_FIELD: self.to_string(), KIND_FIELD: self.kind() })),
         )
             .into_response()
     }
@@ -414,6 +423,16 @@ mod tests {
             revoked_at: None,
             management: Management::Managing,
         }
+    }
+
+    /// A guard let in for a hub that has since handed management to
+    /// another, with the pins that say so.
+    pub(super) fn handed_over_guard() -> (TempDir, ManageGuard) {
+        let (directory, trust, guard) = guarded(&hub(MANAGING_HUB), &hub(OTHER_HUB));
+        trust
+            .set_management(OTHER_HUB, Management::Managing)
+            .unwrap();
+        (directory, guard)
     }
 
     /// A guard let in for `managing`, of pins that also pair `other`.

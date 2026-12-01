@@ -154,8 +154,9 @@ impl Phase {
     }
 }
 
-/// What the user has to do, as a page shows it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// What the user has to do, as a page shows it. No `Debug`, as a log line
+/// would print one: it holds the user code and the authorize URL.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ChallengeView {
     DeviceCode {
@@ -224,7 +225,7 @@ impl From<&LoginError> for Problem {
 }
 
 /// A login, as its owner reads it. Never the credential it brought back.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LoginView {
     pub id: String,
     pub provider: String,
@@ -260,10 +261,17 @@ struct Login {
 
 impl Login {
     fn state(&self) -> Phase {
-        if self.outcome().unsaved {
-            return Phase::Failed;
+        self.phase(&self.outcome())
+    }
+
+    /// Where the login stands with `outcome`: done only once the account
+    /// it brought back was saved, failed once it could not be.
+    fn phase(&self, outcome: &Outcome) -> Phase {
+        match Phase::from(self.pending.state()) {
+            _ if outcome.unsaved => Phase::Failed,
+            Phase::Done if outcome.account.is_none() => Phase::InProgress,
+            phase => phase,
         }
-        Phase::from(self.pending.state())
     }
 
     fn outcome(&self) -> Outcome {
@@ -278,7 +286,7 @@ impl Login {
         LoginView {
             id: id.to_owned(),
             provider: self.provider.clone(),
-            state: self.state(),
+            state: self.phase(&outcome),
             challenge: self.challenge.clone(),
             account: outcome.account,
             problem: outcome.problem,
@@ -632,6 +640,10 @@ fn attempt(
                 }
                 Err(refusal) => {
                     outcome.unsaved = true;
+                    outcome.problem = Some(Problem {
+                        kind: refusal.kind().to_owned(),
+                        error: refusal.to_string(),
+                    });
                     Some(refusal)
                 }
             }
@@ -665,10 +677,15 @@ mod tests {
     use serde_json::{Value, json};
     use test_case::test_case;
 
+    use tempfile::TempDir;
+
     use super::*;
+    use crate::manage::tests::handed_over_guard;
     use crate::test_server::{TestServer, self_path};
 
     const PROVIDER: &str = "anthropic";
+    const LOGIN_ID: &str = "login";
+    const NOT_MANAGING_KIND: &str = "not_managing";
     const API_KEY: &str = "sk-ant-canary-0451-secret";
     const KIND_FIELD: &str = "kind";
     const CANCELLED_STATE: &str = "cancelled";
@@ -907,5 +924,41 @@ mod tests {
         }
 
         assert_eq!(Phase::from(abandoned.pending.state()), Phase::Cancelled);
+    }
+
+    /// A login the provider finished reads in progress until its account
+    /// is saved, so its owner never reads done before the save.
+    #[test]
+    fn a_login_reads_done_only_once_its_account_is_saved() {
+        let login = api_key_login(owner());
+
+        login
+            .pending
+            .finish(LoginInput::ApiKey(API_KEY.to_owned()))
+            .unwrap();
+
+        assert_eq!(Phase::from(login.pending.state()), Phase::Done);
+        assert_eq!(login.state(), Phase::InProgress);
+    }
+
+    /// A save the node refuses, as once another hub manages it, fails the
+    /// login with the refusal's reason.
+    #[test]
+    fn a_refused_save_fails_the_login_and_says_why() {
+        let (_pins, guard) = handed_over_guard();
+        let state = TempDir::new().unwrap();
+        let login = api_key_login(owner());
+
+        let refused = attempt(
+            &login,
+            LoginInput::ApiKey(API_KEY.to_owned()),
+            &guard,
+            &StateDir::from_path(state.path().to_owned()),
+        );
+
+        assert!(refused.is_err());
+        let view = login.view(LOGIN_ID);
+        assert_eq!(view.state, Phase::Failed);
+        assert_eq!(view.problem.unwrap().kind, NOT_MANAGING_KIND);
     }
 }

@@ -13,7 +13,7 @@ use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use caudra_link::LinkError;
 use caudra_link::control::{
     HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, LeasedSecret,
@@ -32,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
 
+use super::lease_work::Lent;
 use super::{LinkHub, blocking};
+use crate::auth::Principal;
 use crate::routes::AppState;
 
 pub(crate) const HUB_ACCOUNTS_PATH: &str = "/api/nodes/{id}/hub-accounts";
@@ -70,6 +72,8 @@ pub(crate) const LEASE_NOT_MANAGED: &str = "not_managed";
 pub(crate) const LEASE_NOT_LEASABLE: &str = "not_leasable";
 pub(crate) const LEASE_SIGNED_OUT: &str = "signed_out";
 pub(crate) const LEASE_FAILED: &str = "failed";
+/// The hub works on as many lease requests as it takes now: ask again.
+pub(crate) const LEASE_BUSY: &str = "busy";
 /// A tenure, each as long as any other, which measures a list's message.
 const MEASURED_TENURE: Locator = Encoded([0; 16]);
 
@@ -511,12 +515,28 @@ pub(super) fn lend(
             return refused(code);
         }
     };
-    let lent = lend_from_vault(
-        &links.store,
-        provider,
-        &name,
-        rejected.map(LeasedSecret::expose),
-    );
+    let rejected = rejected.map(LeasedSecret::expose);
+    let lent = links
+        .lease_work
+        .lend(provider, name.as_str(), rejected, || match lend_from_vault(
+            &links.store,
+            provider,
+            &name,
+            rejected,
+        ) {
+            Ok(Some(lease)) => Lent::Lease(lease),
+            Ok(None) => Lent::SignedOut,
+            Err(error) => {
+                tracing::warn!(
+                    %provider,
+                    %account,
+                    kind = error.kind(),
+                    status = error.status(),
+                    "could not lend a hub account"
+                );
+                Lent::Failed
+            }
+        });
     if links.hub_accounts.generation(id) != generation {
         let code = match may_lend(links, id, provider, account) {
             Ok((_, still)) if still == tenure => None,
@@ -529,7 +549,7 @@ pub(super) fn lend(
         }
     }
     match lent {
-        Ok(Some(Lease::Access(tokens))) => LeaseOutcome::Granted {
+        Lent::Lease(Lease::Access(tokens)) => LeaseOutcome::Granted {
             grant: LeaseGrant::Access {
                 access: LeasedSecret::new(tokens.access),
                 expires_ms: tokens.expires,
@@ -537,25 +557,15 @@ pub(super) fn lend(
             },
             tenure,
         },
-        Ok(Some(Lease::ApiKey { key, host })) => LeaseOutcome::Granted {
+        Lent::Lease(Lease::ApiKey { key, host }) => LeaseOutcome::Granted {
             grant: LeaseGrant::ApiKey {
                 key: LeasedSecret::new(key),
                 host,
             },
             tenure,
         },
-        Ok(None) => refused(LEASE_SIGNED_OUT),
-        Err(error) => {
-            tracing::warn!(
-                node = %id,
-                %provider,
-                %account,
-                kind = error.kind(),
-                status = error.status(),
-                "could not lend a hub account"
-            );
-            refused(LEASE_FAILED)
-        }
+        Lent::SignedOut => refused(LEASE_SIGNED_OUT),
+        Lent::Failed => refused(LEASE_FAILED),
     }
 }
 
@@ -750,6 +760,7 @@ async fn read(State(state): State<Arc<AppState>>, UrlPath(id): UrlPath<String>) 
 /// and an account it lost takes its lease with it.
 async fn replace(
     State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -801,7 +812,12 @@ async fn replace(
                 .hub_accounts
                 .replace(&id, expected, tenure.as_ref(), assigned)?
                 .ok_or(Failure::Stale)?;
-            tracing::info!(node = %id, accounts = count, "changed which hub accounts a node may use");
+            tracing::info!(
+                acting = ?principal.acting(),
+                node = %id,
+                accounts = count,
+                "changed which hub accounts a node may use"
+            );
             listing(&links, &id)
         })
         .await,
