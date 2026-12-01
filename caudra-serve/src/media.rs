@@ -1691,6 +1691,75 @@ mod tests {
         assert_eq!(download(&produced), StatusCode::OK);
     }
 
+    fn message(role: Role, content: ContentBlock) -> Message {
+        Message {
+            role,
+            content: vec![content],
+            ..Message::default()
+        }
+    }
+
+    /// A turn whose model called `tool` as `call` and got its result.
+    fn call_turn(call: &str, tool: &str) -> Vec<Message> {
+        vec![
+            message(
+                Role::User,
+                ContentBlock::Text {
+                    text: String::new(),
+                },
+            ),
+            message(
+                Role::Assistant,
+                ContentBlock::ToolUse {
+                    id: call.into(),
+                    name: tool.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                },
+            ),
+            message(
+                Role::User,
+                ContentBlock::ToolResult {
+                    tool_use_id: call.into(),
+                    content: String::new(),
+                    is_error: false,
+                    output_ref: None,
+                },
+            ),
+        ]
+    }
+
+    /// What a fresh ticket for the page at `path` and a download of it answer.
+    fn opened(server: &TestServer, path: &str) -> [StatusCode; 2] {
+        [
+            (Method::POST, format!("{path}/{FRAME_TICKET}")),
+            (Method::GET, path.to_owned()),
+        ]
+        .map(|(method, route)| {
+            server
+                .send(method, &route, |request| {
+                    request.bearer_auth(server.device_token())
+                })
+                .status
+        })
+    }
+
+    fn rendered(media: StoredMedia) -> ToolOutput {
+        ToolOutput::HtmlRender {
+            bytes: media.bytes,
+            media,
+            title: None,
+        }
+    }
+
+    /// Stores `messages` in `session` as a chain of their own.
+    fn push(session: &mut StoredSession, messages: Vec<Message>) {
+        History::new(messages)
+            .into_items()
+            .into_iter()
+            .for_each(|item| session.push_message(item));
+    }
+
     /// A rewind keeps the turns it took back for its undo, and what they rendered stays theirs:
     /// neither a fresh ticket nor a download opens it until the rewind is undone.
     #[test]
@@ -1701,48 +1770,8 @@ mod tests {
             .unwrap();
         let path = html_render::url(&media);
         let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
-        let message = |role, content| Message {
-            role,
-            content: vec![content],
-            ..Message::default()
-        };
-        History::new(vec![
-            message(
-                Role::User,
-                ContentBlock::Text {
-                    text: String::new(),
-                },
-            ),
-            message(
-                Role::Assistant,
-                ContentBlock::ToolUse {
-                    id: CALL.into(),
-                    name: html_render::NAME.into(),
-                    input: json!({}),
-                    thought_signature: None,
-                },
-            ),
-            message(
-                Role::User,
-                ContentBlock::ToolResult {
-                    tool_use_id: CALL.into(),
-                    content: String::new(),
-                    is_error: false,
-                    output_ref: None,
-                },
-            ),
-        ])
-        .into_items()
-        .into_iter()
-        .for_each(|item| session.push_message(item));
-        session.insert_tool_output(
-            CALL.into(),
-            ToolOutput::HtmlRender {
-                bytes: media.bytes,
-                media,
-                title: None,
-            },
-        );
+        push(&mut session, call_turn(CALL, html_render::NAME));
+        session.insert_tool_output(CALL.into(), rendered(media));
         let turn_head = session.messages().last().map(|item| item.id);
         let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
         let mut save_at = |head, pending_revert| {
@@ -1750,21 +1779,8 @@ mod tests {
             session.meta.pending_revert = pending_revert;
             database.save(&session, None).unwrap();
         };
-        let opened = || {
-            [
-                (Method::POST, format!("{path}/{FRAME_TICKET}")),
-                (Method::GET, path.clone()),
-            ]
-            .map(|(method, route)| {
-                server
-                    .send(method, &route, |request| {
-                        request.bearer_auth(server.device_token())
-                    })
-                    .status
-            })
-        };
         save_at(turn_head, None);
-        assert_eq!(opened(), [StatusCode::OK; 2]);
+        assert_eq!(opened(&server, &path), [StatusCode::OK; 2]);
 
         save_at(
             None,
@@ -1775,13 +1791,68 @@ mod tests {
             }),
         );
         assert_eq!(
-            opened(),
+            opened(&server, &path),
             [StatusCode::NOT_FOUND; 2],
             "{REWOUND_PAGE_OPENED}"
         );
 
         save_at(turn_head, None);
-        assert_eq!(opened(), [StatusCode::OK; 2], "{UNDONE_REWIND_CLOSED}");
+        assert_eq!(
+            opened(&server, &path),
+            [StatusCode::OK; 2],
+            "{UNDONE_REWIND_CLOSED}"
+        );
+    }
+
+    /// A session compacted before seams were recorded joins its transcript by store order, and
+    /// the item stored before the summary may be the tip of a branch a rewind left. What that
+    /// branch rendered opens to neither a fresh ticket nor a download; a seam compaction
+    /// recorded opens it.
+    #[test_case(false => [StatusCode::NOT_FOUND; 2]; "across_a_seam_guessed_from_store_order")]
+    #[test_case(true => [StatusCode::OK; 2]; "across_a_recorded_seam")]
+    fn a_page_behind_a_compaction_opens_only_across_a_recorded_seam(
+        recorded: bool,
+    ) -> [StatusCode; 2] {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir)
+            .put(HTML.as_bytes())
+            .unwrap();
+        let path = html_render::url(&media);
+        let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        push(&mut session, call_turn(CALL, html_render::NAME));
+        session.insert_tool_output(CALL.into(), rendered(media));
+        let branch_tip = session.messages().last().map(|item| item.id);
+        let mut compacted = History::new(vec![
+            message(
+                Role::User,
+                ContentBlock::Text {
+                    text: String::new(),
+                },
+            ),
+            Message {
+                is_compaction_summary: true,
+                ..message(
+                    Role::Assistant,
+                    ContentBlock::Text {
+                        text: String::new(),
+                    },
+                )
+            },
+        ])
+        .into_items();
+        if recorded {
+            compacted[0].supersedes = branch_tip;
+        }
+        session.meta.history_head = compacted.last().map(|item| item.id);
+        compacted
+            .into_iter()
+            .for_each(|item| session.push_message(item));
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+
+        opened(&server, &path)
     }
 
     #[test]

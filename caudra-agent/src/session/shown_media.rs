@@ -8,8 +8,8 @@ use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use caudra_providers::{
-    DocumentSource, HistoryItem, HistoryItemKind, ImageSource, TokenUsage, resolve_history_head,
-    transcript_history_items,
+    DocumentSource, HistoryItem, HistoryItemKind, ImageSource, TokenUsage,
+    recorded_transcript_history_items, resolve_history_head,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -68,9 +68,10 @@ impl ShownMedia {
         self.files.extend(other.files);
     }
 
-    /// What the conversation the session stands at shows: its transcript, the subagent tasks
-    /// it did not leave behind, and the results of their calls. The turns a rewind, revert or
-    /// fork stepped away from stay stored for an undo and show nothing until it comes. A result
+    /// What the conversation the session stands at shows: its transcript across the seams
+    /// compaction recorded, the subagent tasks it did not leave behind, and the results of their
+    /// calls. The turns a rewind, revert or fork stepped away from stay stored for an undo and
+    /// show nothing until it comes, and a seam guessed from store order may lead to them. A result
     /// the open run saved before its turn was written belongs to no turn yet, and shows.
     fn of_session(session: &StoredSession) -> Self {
         let messages = session.messages();
@@ -79,7 +80,7 @@ impl ShownMedia {
             session.meta.history_head,
             session.meta.pending_revert.is_some(),
         );
-        let transcript = transcript_history_items(messages, head).unwrap_or_else(|error| {
+        let transcript = recorded_transcript_history_items(messages, head).unwrap_or_else(|error| {
             warn!(session_id = %session.id, %error, "showing no media of a conversation that cannot be read");
             Vec::new()
         });

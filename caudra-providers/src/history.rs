@@ -347,6 +347,32 @@ pub fn transcript_history_items(
     items: &[HistoryItem],
     head: Option<ItemId>,
 ) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
+    transcript(items, head, Seams::Reconstructed)
+}
+
+/// [`transcript_history_items`] across only the seams compaction recorded, never one rebuilt
+/// from store order, which may land on the tip of a branch a rewind or a fork left. What a
+/// session lets its readers open follows this walk.
+pub fn recorded_transcript_history_items(
+    items: &[HistoryItem],
+    head: Option<ItemId>,
+) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
+    transcript(items, head, Seams::Recorded)
+}
+
+/// Which seams a transcript crosses: only those compaction recorded, or also those rebuilt from
+/// store order for sessions compacted before seams were recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seams {
+    Recorded,
+    Reconstructed,
+}
+
+fn transcript(
+    items: &[HistoryItem],
+    head: Option<ItemId>,
+    seams: Seams,
+) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
     let index = validate_history_graph(items)?;
     let Some(head) = head else {
         return Ok(Vec::new());
@@ -367,7 +393,7 @@ pub fn transcript_history_items(
             current = item.parent_id;
         }
         segment.reverse();
-        resume = superseded_by(items, &index, &segment, &visited);
+        resume = superseded_by(items, &index, &segment, &visited, seams);
         segments.push((segment, reconstructed));
     }
 
@@ -396,10 +422,14 @@ fn superseded_by(
     index: &HashMap<ItemId, usize>,
     segment: &[HistoryItem],
     visited: &HashSet<ItemId>,
+    seams: Seams,
 ) -> Option<(ItemId, bool)> {
     let root = segment.first().filter(|root| root.parent_id.is_none())?;
     if let Some(id) = root.supersedes.filter(|id| index.contains_key(id)) {
         return Some((id, false));
+    }
+    if seams == Seams::Recorded {
+        return None;
     }
     // Not the immediate child: a summarizer that thinks first puts its
     // reasoning between the anchor and the summary. What marks the root is that
