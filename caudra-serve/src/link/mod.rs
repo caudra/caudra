@@ -48,7 +48,7 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    HubAccount, Inventory, InventorySession, LeaseOutcome, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS,
+    Inventory, InventorySession, LeaseOutcome, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS,
     MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
     StatusActivity, StatusShell, StatusSubagent,
 };
@@ -72,6 +72,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::{self, JoinSet};
+use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
@@ -110,7 +111,7 @@ pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
     NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub,
 };
-use hub_accounts::{Assignment, HubAccountsStore, NodeReading};
+use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
@@ -136,6 +137,9 @@ use registry::{NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
 
 const IDLE: &str = "idle";
+/// How often each link reads the hub's accounts again, so a key replaced or
+/// removed by another process withdraws what was lent of it.
+const VAULT_REREAD_EVERY: Duration = Duration::from_secs(15);
 const WORKING: &str = "working";
 const BLOCKED: &str = "blocked";
 const BLOCKED_ON_PERMISSION: &str = "blocked_on_permission";
@@ -423,7 +427,7 @@ pub(crate) struct LinkHub {
     /// saved.
     store: StateDir,
     /// Which of the hub's accounts each node may use.
-    hub_accounts: HubAccountsStore,
+    hub_accounts: Arc<HubAccountsStore>,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -442,7 +446,7 @@ impl LinkHub {
         let root = persistent.canonicalize().map_err(LinkError::Io)?;
         let identity = NodeIdentity::load_or_create(&root)?;
         let public = identity.public().clone();
-        let hub_accounts = HubAccountsStore::open(&root.join(SERVE_DIRECTORY))?;
+        let hub_accounts = Arc::new(HubAccountsStore::open(&root.join(SERVE_DIRECTORY))?);
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),
@@ -665,6 +669,9 @@ impl LinkHub {
                     .attach(&id, kind, epoch, &negotiated.peer, &link, carries)
                     .await
                 {
+                    if kind == NodeKind::Remote {
+                        self.unmanaged(&id, negotiated.peer.management).await;
+                    }
                     let seen = seen.filter(|_| {
                         carries == Carries::Channels
                             && kind == NodeKind::Remote
@@ -774,44 +781,55 @@ impl LinkHub {
 
     /// Tells the node at the other end of `link` which of the hub's
     /// accounts it may use, and again each time that changes, withdrawing
-    /// the lease of each account it lost first. Ends once the link refused a
-    /// message.
+    /// first the lease of each account it lost and of each key the hub
+    /// replaced. Reads the hub's accounts again every [`VAULT_REREAD_EVERY`]
+    /// too, as another process may change them. Ends once the link refused
+    /// a message.
     async fn tell_hub_accounts(self: &Arc<Self>, id: &str, link: &HubLink) {
         let mut changes = self.hub_accounts.changes();
-        let mut told: Option<Vec<HubAccount>> = None;
+        let mut rereads = time::interval(VAULT_REREAD_EVERY);
+        rereads.reset();
+        rereads.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut told: Option<Lending> = None;
         loop {
             changes.borrow_and_update();
             let (links, node) = (Arc::clone(self), id.to_owned());
             match blocking(move || hub_accounts::lent_to(&links, &node)).await {
-                Ok(Ok(listed)) if told.as_ref() != Some(&listed) => {
-                    let withdrawn = told.iter().flatten().filter(|held| {
-                        !listed.iter().any(|kept| {
-                            kept.provider == held.provider && kept.account == held.account
-                        })
+                Ok(Ok(lending)) if told.as_ref() != Some(&lending) => {
+                    let before = told.take().unwrap_or_default();
+                    let withdrawn = before.accounts.iter().filter(|held| {
+                        let key = (held.provider.clone(), held.account.clone());
+                        !lending.accounts.contains(held)
+                            || lending.keys.get(&key) != before.keys.get(&key)
                     });
                     let messages = withdrawn
                         .map(|held| Message::LeaseRevoked {
                             provider: held.provider.clone(),
                             account: held.account.clone(),
                         })
-                        .chain([Message::HubAccounts {
-                            accounts: listed.clone(),
-                        }]);
+                        .chain((before.accounts != lending.accounts).then(|| {
+                            Message::HubAccounts {
+                                accounts: lending.accounts.clone(),
+                            }
+                        }));
                     for message in messages {
                         if let Err(error) = link.link.control().send(message) {
                             link.close(error.close_code());
                             return;
                         }
                     }
-                    told = Some(listed);
+                    told = Some(lending);
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(_)) | Err(_) => {
                     tracing::warn!(node = %id, "could not read which hub accounts a node may use");
                 }
             }
-            if changes.changed().await.is_err() {
-                return;
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() {
+                    return;
+                },
+                _ = rereads.tick() => {}
             }
         }
     }
@@ -1615,6 +1633,7 @@ impl LinkHub {
             tracing::warn!(node = %id, %error, "could not save whether a node lets this hub manage it");
             return;
         }
+        self.unmanaged(id, management).await;
         let mut linked = self.linked();
         let Some(node) = linked.get_mut(id) else {
             return;
@@ -1624,6 +1643,23 @@ impl LinkHub {
         drop(linked);
         tracing::info!(node = %id, ?management, "a node changed whether this hub manages it");
         self.changed.notify_one();
+    }
+
+    /// Takes every hub account off node `id` once it no longer lets this
+    /// hub manage it, which withdraws each lease over its links. A node
+    /// that hands management back starts with none.
+    async fn unmanaged(&self, id: &str, management: Management) {
+        if management == Management::Managing {
+            return;
+        }
+        let (store, node) = (Arc::clone(&self.hub_accounts), id.to_owned());
+        let forgotten = blocking(move || store.forget(&node).map_err(|error| error.to_string()))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|forgotten| forgotten);
+        if let Err(error) = forgotten {
+            tracing::warn!(node = %id, %error, "could not take hub accounts off a node this hub no longer manages");
+        }
     }
 
     fn note_policy(&self, id: &str, instance: &Locator, policy: PolicyView) {

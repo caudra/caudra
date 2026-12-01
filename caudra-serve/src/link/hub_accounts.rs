@@ -4,8 +4,8 @@
 //! a lease in memory. `GET` and `PUT /api/nodes/{id}/hub-accounts` read and
 //! replace one node's list, against the revision it was read at.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -14,13 +14,13 @@ use axum::extract::{Path as UrlPath, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use caudra_link::LinkError;
 use caudra_link::control::{
     HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, LeasedSecret,
-    QuotaWindowReading,
+    MAX_CONTROL_MESSAGE, Message, QuotaWindowReading,
 };
+use caudra_link::{LinkError, Management};
 use caudra_providers::accounts::hub::{
-    HubAccountKind, Lease, VaultAccount, lend as lend_from_vault, vault,
+    HubAccountKind, Lease, VaultAccount, leasable, lend as lend_from_vault, vault,
 };
 use caudra_providers::accounts::login_flow::{LoginRequest, Subscription};
 use caudra_storage::accounts::AccountName;
@@ -56,7 +56,17 @@ const UNKNOWN_ACCOUNT: &str = "The hub stores no account by that name";
 const UNKNOWN_ACCOUNT_KIND: &str = "unknown_account";
 const UNREADABLE: &str = "The hub could not read its accounts; see the server's log";
 const UNREADABLE_KIND: &str = "unreadable";
+const NOT_MANAGED: &str = "This hub does not manage the node, so it lends it no accounts";
+const NOT_MANAGED_KIND: &str = "not_managed";
+const NOT_LEASABLE: &str =
+    "A Copilot account signs in with its GitHub token, which a hub never lends";
+const NOT_LEASABLE_KIND: &str = "not_leasable";
+const TOO_MANY: &str = "The list must fit in one link message. Assign fewer accounts";
+const TOO_MANY_KIND: &str = "too_many_accounts";
+const LIMIT_FIELD: &str = "limit_bytes";
 pub(crate) const LEASE_NOT_ASSIGNED: &str = "not_assigned";
+pub(crate) const LEASE_NOT_MANAGED: &str = "not_managed";
+pub(crate) const LEASE_NOT_LEASABLE: &str = "not_leasable";
 pub(crate) const LEASE_SIGNED_OUT: &str = "signed_out";
 pub(crate) const LEASE_FAILED: &str = "failed";
 
@@ -85,6 +95,9 @@ pub(crate) struct HubAccountsStore {
     /// What each node last read of each account's quota, in memory only:
     /// one reading per node, never summed across machines.
     readings: Mutex<BTreeMap<(String, Assignment), NodeReading>>,
+    /// Moves each time a node's accounts change or are taken off it, so a
+    /// lease authorized before the change is checked again before it goes.
+    generations: Mutex<HashMap<String, u64>>,
 }
 
 /// One node's latest reading of an account's quota.
@@ -114,7 +127,34 @@ impl HubAccountsStore {
             writing: Mutex::default(),
             changed: watch::Sender::new(0),
             readings: Mutex::default(),
+            generations: Mutex::default(),
         })
+    }
+
+    /// Where node `id`'s accounts stand: moves with each change to them.
+    pub(crate) fn generation(&self, id: &str) -> u64 {
+        self.generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn moved_on(&self, id: &str) {
+        *self
+            .generations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id.to_owned())
+            .or_default() += 1;
+    }
+
+    /// Wakes each link to read the hub's accounts again, as a change to a
+    /// stored key does.
+    #[cfg(test)]
+    pub(crate) fn vault_changed(&self) {
+        self.changed.send_modify(|_| {});
     }
 
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
@@ -211,6 +251,7 @@ impl HubAccountsStore {
             Some(())
         })?;
         if saved.is_some() {
+            self.moved_on(id);
             self.readings
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -219,8 +260,10 @@ impl HubAccountsStore {
         Ok(saved)
     }
 
-    /// Takes every account off node `id`, as a revoke does.
+    /// Takes every account off node `id`, as a revoke or the end of this
+    /// hub's management does.
     pub(crate) fn forget(&self, id: &str) -> Result<(), StoreError> {
+        self.moved_on(id);
         self.readings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -274,27 +317,97 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
     Ok(stored)
 }
 
-/// The accounts node `id` may use that the hub still stores, with how
-/// each signs in, as its links tell it.
-pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Vec<HubAccount>, Failure> {
+/// What the hub lends node `id`: the accounts it may use that the hub
+/// still stores and may lend, with how each signs in, and a digest of each
+/// key, which moves when the key is replaced.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Lending {
+    pub accounts: Vec<HubAccount>,
+    pub keys: BTreeMap<(String, String), String>,
+}
+
+/// What node `id` may use now, as its links tell it: nothing while this
+/// hub does not manage it.
+pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
+    if !managed(links, id)? {
+        return Ok(Lending::default());
+    }
     let (_, assigned) = links.hub_accounts.assigned(id)?;
     let stored = vault(&links.store)?;
-    Ok(assigned
-        .into_iter()
-        .filter_map(|held| {
-            let account = stored.iter().find(|account| {
-                account.provider == held.provider && account.account == held.account
-            })?;
-            Some(HubAccount {
-                provider: held.provider,
+    let mut lending = Lending::default();
+    for held in assigned.into_iter().filter(|held| leasable(&held.provider)) {
+        let Some(account) = stored
+            .iter()
+            .find(|account| account.provider == held.provider && account.account == held.account)
+        else {
+            continue;
+        };
+        if let Some(digest) = &account.key_digest {
+            lending.keys.insert(
+                (held.provider.clone(), held.account.to_string()),
+                digest.clone(),
+            );
+        }
+        lending.accounts.push(HubAccount {
+            provider: held.provider,
+            account: held.account.to_string(),
+            kind: wire_kind(account.kind),
+        });
+    }
+    Ok(lending)
+}
+
+fn wire_kind(kind: HubAccountKind) -> WireKind {
+    match kind {
+        HubAccountKind::Subscription => WireKind::Subscription,
+        HubAccountKind::ApiKey => WireKind::ApiKey,
+    }
+}
+
+/// Whether node `id` is paired, not revoked, and lets this hub manage it,
+/// as it last told.
+fn managed(links: &LinkHub, id: &str) -> Result<bool, Failure> {
+    Ok(links.pairing.registry.list()?.iter().any(|node| {
+        node.id == id && node.revoked_at.is_none() && node.management == Management::Managing
+    }))
+}
+
+/// Whether node `id`'s list of `assigned` fits in one control message, with
+/// each account told as the kind that takes the most room, so a change of
+/// kind never pushes it over.
+pub(super) fn fits(assigned: &[Assignment]) -> bool {
+    Message::HubAccounts {
+        accounts: assigned
+            .iter()
+            .map(|held| HubAccount {
+                provider: held.provider.clone(),
                 account: held.account.to_string(),
-                kind: match account.kind {
-                    HubAccountKind::Subscription => WireKind::Subscription,
-                    HubAccountKind::ApiKey => WireKind::ApiKey,
-                },
+                kind: WireKind::Subscription,
             })
-        })
-        .collect())
+            .collect(),
+    }
+    .encode()
+    .is_ok()
+}
+
+/// The name of an account node `id` may be lent now, or the code that
+/// refuses it.
+fn may_lend(
+    links: &LinkHub,
+    id: &str,
+    provider: &str,
+    account: &str,
+) -> Result<AccountName, &'static str> {
+    if !leasable(provider) {
+        return Err(LEASE_NOT_LEASABLE);
+    }
+    if !managed(links, id).unwrap_or(false) {
+        return Err(LEASE_NOT_MANAGED);
+    }
+    match AccountName::new(account) {
+        Ok(name) if links.hub_accounts.allows(id, provider, account) => Ok(name),
+        _ => Err(LEASE_NOT_ASSIGNED),
+    }
 }
 
 /// What the hub lends node `id` for `provider`'s `account`: refused unless
@@ -309,19 +422,27 @@ pub(super) fn lend(
     let refused = |code: &str| LeaseOutcome::Refused {
         code: code.to_owned(),
     };
-    let name = match AccountName::new(account) {
-        Ok(name) if links.hub_accounts.allows(id, provider, account) => name,
-        _ => {
-            tracing::warn!(node = %id, %provider, %account, "refused a lease for an account the node may not use");
-            return refused(LEASE_NOT_ASSIGNED);
+    let generation = links.hub_accounts.generation(id);
+    let name = match may_lend(links, id, provider, account) {
+        Ok(name) => name,
+        Err(code) => {
+            tracing::warn!(node = %id, %provider, %account, code, "refused a lease");
+            return refused(code);
         }
     };
-    match lend_from_vault(
+    let lent = lend_from_vault(
         &links.store,
         provider,
         &name,
         rejected.map(LeasedSecret::expose),
-    ) {
+    );
+    if links.hub_accounts.generation(id) != generation
+        && let Err(code) = may_lend(links, id, provider, account)
+    {
+        tracing::info!(node = %id, %provider, %account, code, "withheld a lease the node lost while it was made");
+        return refused(code);
+    }
+    match lent {
         Ok(Some(Lease::Access(tokens))) => LeaseOutcome::Granted {
             grant: LeaseGrant::Access {
                 access: LeasedSecret::new(tokens.access),
@@ -337,7 +458,14 @@ pub(super) fn lend(
         },
         Ok(None) => refused(LEASE_SIGNED_OUT),
         Err(error) => {
-            tracing::warn!(node = %id, %provider, %account, %error, "could not lend a hub account");
+            tracing::warn!(
+                node = %id,
+                %provider,
+                %account,
+                kind = error.kind(),
+                status = error.status(),
+                "could not lend a hub account"
+            );
             refused(LEASE_FAILED)
         }
     }
@@ -350,6 +478,8 @@ pub(crate) struct ListedAccount {
     pub provider: String,
     pub account: String,
     pub kind: HubAccountKind,
+    /// Whether the hub may lend it at all: never a Copilot account.
+    pub leasable: bool,
     /// The node may use it.
     pub assigned: bool,
     /// How many other nodes may use it.
@@ -363,6 +493,8 @@ pub(crate) struct ListedAccount {
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct HubAccountsReply {
     pub revision: String,
+    /// Whether this hub manages the node, without which it lends it nothing.
+    pub managed: bool,
     /// Every account the hub stores, and accounts the node was given that
     /// the hub no longer stores, which it cannot lease.
     pub accounts: Vec<ListedAccount>,
@@ -392,6 +524,7 @@ pub(crate) struct FleetAccount {
     pub provider: String,
     pub account: String,
     pub kind: HubAccountKind,
+    pub leasable: bool,
     pub nodes: Vec<String>,
     pub readings: Vec<NodeReading>,
 }
@@ -426,6 +559,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                         .map(|(node, _)| node.clone())
                         .collect(),
                     readings: readings.remove(&key).unwrap_or_default(),
+                    leasable: leasable(&account.provider),
                     provider: account.provider,
                     account: account.account.to_string(),
                     kind: account.kind,
@@ -460,6 +594,9 @@ pub(super) enum Failure {
     NoNode,
     Stale,
     UnknownAccount,
+    NotManaged,
+    NotLeasable,
+    TooMany,
     Unreadable(String),
 }
 
@@ -473,6 +610,21 @@ impl IntoResponse for Failure {
                 UNKNOWN_ACCOUNT,
                 UNKNOWN_ACCOUNT_KIND,
             ),
+            Self::NotManaged => refused(StatusCode::CONFLICT, NOT_MANAGED, NOT_MANAGED_KIND),
+            Self::NotLeasable => refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                NOT_LEASABLE,
+                NOT_LEASABLE_KIND,
+            ),
+            Self::TooMany => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": TOO_MANY,
+                    "kind": TOO_MANY_KIND,
+                    LIMIT_FIELD: MAX_CONTROL_MESSAGE,
+                })),
+            )
+                .into_response(),
             Self::Unreadable(error) => unreadable(&error),
         }
     }
@@ -538,6 +690,9 @@ async fn replace(
     answer(
         blocking(move || {
             known_node(&links, &id)?;
+            if !assigned.is_empty() && !managed(&links, &id)? {
+                return Err(Failure::NotManaged);
+            }
             let stored = vault(&links.store)?;
             if !assigned.iter().all(|wanted| {
                 stored.iter().any(|account| {
@@ -545,6 +700,12 @@ async fn replace(
                 })
             }) {
                 return Err(Failure::UnknownAccount);
+            }
+            if !assigned.iter().all(|wanted| leasable(&wanted.provider)) {
+                return Err(Failure::NotLeasable);
+            }
+            if !fits(&assigned) {
+                return Err(Failure::TooMany);
             }
             let count = assigned.len();
             links
@@ -612,6 +773,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
                 provider: held.provider.clone(),
                 account: held.account.to_string(),
                 kind: HubAccountKind::ApiKey,
+                leasable: leasable(&held.provider),
                 assigned: true,
                 shared_with: shared.get(held).copied().unwrap_or_default(),
                 usage: usage(held),
@@ -630,6 +792,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
         .map(str::to_owned);
     Ok(HubAccountsReply {
         revision: revision.to_string(),
+        managed: managed(links, id)?,
         accounts,
         warning,
     })
@@ -649,6 +812,7 @@ fn listed(
         provider: account.provider.clone(),
         account: account.account.to_string(),
         kind: account.kind,
+        leasable: leasable(&account.provider),
         assigned: assigned.contains(&key),
         shared_with: shared.get(&key).copied().unwrap_or_default(),
         usage: usage(&key),

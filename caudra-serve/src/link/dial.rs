@@ -135,14 +135,22 @@ impl LinkStore {
     pub fn open(persistent: &Path) -> Result<Self, LinkError> {
         let root = persistent.canonicalize()?;
         let identity = when_unlocked(|| NodeIdentity::load_or_create(&root))?;
-        let trust = HubTrust::open(&root)?;
+        let trust = Arc::new(HubTrust::open(&root)?);
         trust.list()?;
-        let hub_leases = Arc::new(HubLeases::open(&root)?);
+        let managers = Arc::clone(&trust) as Managers;
+        let hub_leases = Arc::new(HubLeases::open(
+            &root,
+            Box::new(move || {
+                Ok(managers
+                    .managing()?
+                    .map(|(hub, enrollment)| (hub, enrollment.tenure())))
+            }),
+        )?);
         Ok(Self {
             identity,
             root,
             pins: Arc::new(Pins {
-                trust: Arc::new(trust),
+                trust,
                 #[cfg(test)]
                 stall: OnceLock::new(),
             }),
@@ -902,6 +910,10 @@ impl Dialer {
         let mut reads = time::interval(PINS_READ_EVERY);
         loop {
             reads.tick().await;
+            let leases = Arc::clone(self.store.hub_leases());
+            if leases.keeps_any() {
+                let _ = blocking(move || leases.recheck_management()).await;
+            }
             match self.store.load_pin(id).await {
                 Ok(Some(pin)) if pin.authorize(now_ms()).is_ok() => {
                     if pin.management == told {

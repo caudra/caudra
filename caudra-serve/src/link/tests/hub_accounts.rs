@@ -6,6 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use caudra_link::control::{HubAccount, HubAccountKind as WireKind, Message as ControlMessage};
+use caudra_link::{HubTrust, Management};
 use caudra_providers::accounts::hub::{HubCredentials, Lease};
 
 use caudra_storage::accounts::{
@@ -18,10 +20,12 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
+use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
 use crate::instance::SERVE_DIRECTORY;
-use crate::link::hub_accounts::{HubAccountsStore, LEASE_NOT_ASSIGNED};
-use crate::link::hub_leases::HubLeases;
+use crate::link::hub_accounts::{
+    Assignment, HubAccountsStore, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGED, fits,
+};
+use crate::link::hub_leases::{HubLeases, Managing};
 use crate::test_server::Reply;
 
 const SUBSCRIPTION_PROVIDER: &str = "anthropic";
@@ -44,6 +48,20 @@ const FLEET_PATH: &str = "/api/hub-accounts";
 const READINGS_FIELD: &str = "readings";
 const WINDOW_KIND: &str = "five_hour";
 const USED_PERCENT: f32 = 42.0;
+const COPILOT: &str = "copilot";
+const ROTATED_KEY: &str = "sk-or-canary-rotated";
+const MANAGED_FIELD: &str = "managed";
+const LEASABLE_FIELD: &str = "leasable";
+const LIMIT_FIELD: &str = "limit_bytes";
+const NOT_MANAGED_KIND: &str = "not_managed";
+const NOT_LEASABLE_KIND: &str = "not_leasable";
+const TOO_MANY_KIND: &str = "too_many_accounts";
+const NEVER_SET: &str = "the node's pins stayed busy";
+const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
+const NEVER_ROTATED: &str = "the node never held the hub's new key";
+const NEVER_TOLD: &str = "the node never heard its whole list";
+/// An account name as long as a name may be, so few fill a message.
+const LONG_NAME_BYTES: usize = 60;
 
 fn path(id: &str) -> String {
     format!("/api/nodes/{id}/hub-accounts")
@@ -83,6 +101,53 @@ fn vault(rig: &Rig) {
             host: None,
         }),
     );
+}
+
+fn key(key: &str) -> StoredSecret {
+    StoredSecret::ApiKey(ProviderCredentials {
+        api_key: key.into(),
+        host: None,
+    })
+}
+
+/// Lets the hub manage the node, as `caudra link manage` does, and waits
+/// until the hub heard it.
+fn manage(rig: &Rig, node: &TestNode, open: &OpenLink) {
+    tell_management(rig, node, open, Management::Managing);
+}
+
+fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, management: Management) {
+    let pin = node.trust.list().unwrap().pop().unwrap();
+    eventually(NEVER_SET, || {
+        node.trust.set_management(&pin.id, management).is_ok()
+    });
+    open.link
+        .control()
+        .send(ControlMessage::Management { management })
+        .unwrap();
+    let managed = management == Management::Managing;
+    eventually(NEVER_MANAGED, || {
+        rig.node(&node.id())
+            .is_some_and(|listed| listed[MANAGED_FIELD] == managed)
+    });
+}
+
+/// A hub that manages a node it linked with.
+fn managed(node: TestNode) -> Linked {
+    let linked = Linked::start_with(node);
+    manage(&linked.rig, &linked.node, &linked.open);
+    linked
+}
+
+/// What the node's pins say of the hub that manages it, as its link store
+/// reads them.
+fn managing_of(linked: &Linked) -> Managing {
+    let root = linked.node.root().to_path_buf();
+    Box::new(move || {
+        Ok(HubTrust::open(&root)?
+            .managing_hub(now_ms())?
+            .map(|(hub, enrollment)| (hub, enrollment.tenure())))
+    })
 }
 
 fn read(rig: &Rig, id: &str) -> Reply {
@@ -130,7 +195,7 @@ fn work() -> Value {
 
 #[test]
 fn a_node_is_given_hub_accounts_by_name_and_never_their_secrets() {
-    let linked = Linked::start(Arc::default());
+    let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
 
     let listed = read(&linked.rig, &linked.id);
@@ -155,7 +220,7 @@ fn a_node_is_given_hub_accounts_by_name_and_never_their_secrets() {
 #[test_case(None, StatusCode::PRECONDITION_REQUIRED, "revision_required" ; "without_a_revision")]
 #[test_case(Some(STALE_REVISION), StatusCode::PRECONDITION_FAILED, "stale_revision" ; "at_a_stale_revision")]
 fn a_change_names_the_revision_it_read(revision: Option<&str>, status: StatusCode, kind: &str) {
-    let linked = Linked::start(Arc::default());
+    let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
 
     let refused = put(&linked.rig, &linked.id, revision, work());
@@ -167,7 +232,7 @@ fn a_change_names_the_revision_it_read(revision: Option<&str>, status: StatusCod
 
 #[test]
 fn only_an_account_the_hub_stores_can_be_given() {
-    let linked = Linked::start(Arc::default());
+    let linked = managed(TestNode::local(Arc::default()));
     let listed = read(&linked.rig, &linked.id);
 
     let refused = put(&linked.rig, &linked.id, Some(&etag(&listed)), work());
@@ -189,10 +254,11 @@ fn an_unknown_node_has_no_hub_accounts() {
 
 #[test]
 fn sharing_a_consumer_subscription_with_a_second_node_warns() {
-    let linked = Linked::start(Arc::default());
+    let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
     let second = TestNode::local(Arc::default());
-    let _open = second.pair(&linked.rig.invite()).unwrap();
+    let open = second.pair(&linked.rig.invite()).unwrap();
+    manage(&linked.rig, &second, &open);
     let first = read(&linked.rig, &linked.id);
     let given = put(&linked.rig, &linked.id, Some(&etag(&first)), work());
     let body: Value = serde_json::from_str(&given.body).unwrap();
@@ -219,7 +285,7 @@ fn work_name() -> AccountName {
 
 /// Gives the node `work` and waits until it holds the hub's lease.
 fn leased() -> Linked {
-    let linked = Linked::start_with(TestNode::local(Arc::default()).with_store());
+    let linked = managed(TestNode::local(Arc::default()).with_store());
     vault(&linked.rig);
     let listed = read(&linked.rig, &linked.id);
     put(&linked.rig, &linked.id, Some(&etag(&listed)), work());
@@ -373,7 +439,8 @@ fn a_nodes_quota_reading_shows_on_the_hub_as_its_own() {
 fn a_lease_of_another_nodes_account_is_refused() {
     let linked = leased();
     let other = TestNode::local(Arc::default());
-    let _open = other.pair(&linked.rig.invite()).unwrap();
+    let open = other.pair(&linked.rig.invite()).unwrap();
+    manage(&linked.rig, &other, &open);
     let listed = read(&linked.rig, &other.id());
     let spare = json!([{ "provider": KEY_PROVIDER, "account": SPARE }]);
     put(&linked.rig, &other.id(), Some(&etag(&listed)), spare);
@@ -400,7 +467,7 @@ fn a_node_restarted_with_its_hub_offline_lists_its_hub_accounts_unleased() {
     let linked = leased();
     let (root, hub) = (linked.node.root().to_path_buf(), hub_id(&linked));
 
-    let restarted = HubLeases::open(&root.canonicalize().unwrap()).unwrap();
+    let restarted = HubLeases::open(&root.canonicalize().unwrap(), managing_of(&linked)).unwrap();
 
     let assigned = restarted.assigned();
     assert_eq!(assigned.len(), 1);
@@ -419,7 +486,7 @@ fn a_node_restarted_with_its_hub_offline_lists_its_hub_accounts_unleased() {
 
 #[test]
 fn a_revoked_node_loses_its_hub_accounts() {
-    let linked = Linked::start(Arc::default());
+    let linked = managed(TestNode::local(Arc::default()));
     vault(&linked.rig);
     let listed = read(&linked.rig, &linked.id);
     put(&linked.rig, &linked.id, Some(&etag(&listed)), work());
@@ -438,4 +505,179 @@ fn a_revoked_node_loses_its_hub_accounts() {
         .assigned(&linked.id)
         .unwrap();
     assert!(kept.is_empty());
+}
+
+/// A hub may give its accounts only to a node that lets it manage it.
+#[test]
+fn a_node_the_hub_does_not_manage_is_given_no_hub_accounts() {
+    let linked = Linked::start(Arc::default());
+    vault(&linked.rig);
+    let listed = read(&linked.rig, &linked.id);
+    let body: Value = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(body[MANAGED_FIELD], false, "{body}");
+
+    let refused = put(&linked.rig, &linked.id, Some(&etag(&listed)), work());
+
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    let body: Value = serde_json::from_str(&refused.body).unwrap();
+    assert_eq!(body[KIND_FIELD], NOT_MANAGED_KIND);
+}
+
+/// Once the node no longer lets the hub manage it, the hub lends nothing
+/// more, takes the accounts off the node, and the node drops what it held.
+#[test]
+fn handing_management_away_withdraws_every_hub_account() {
+    let linked = leased();
+    let (leases, hub) = (leases(&linked), hub_id(&linked));
+
+    tell_management(
+        &linked.rig,
+        &linked.node,
+        &linked.open,
+        Management::OptedOut,
+    );
+
+    eventually(NEVER_WITHDRAWN, || {
+        leases
+            .held(&hub, SUBSCRIPTION_PROVIDER, &work_name())
+            .is_none()
+            && leases.assigned().is_empty()
+    });
+    let refused = leases
+        .lease(&hub, SUBSCRIPTION_PROVIDER, &work_name(), None)
+        .unwrap_err();
+    assert!(refused.to_string().contains(LEASE_NOT_MANAGED), "{refused}");
+    let listed = read(&linked.rig, &linked.id);
+    assert!(assigned(&listed).is_empty(), "{}", listed.body);
+}
+
+/// Caudra's Copilot provider signs every request with the GitHub token,
+/// so a hub never lends a Copilot account.
+#[test]
+fn a_copilot_account_is_never_given_to_a_node() {
+    let linked = managed(TestNode::local(Arc::default()));
+    store(&linked.rig, COPILOT, WORK, key(KEY));
+    let listed = read(&linked.rig, &linked.id);
+    let body: Value = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(body[ACCOUNTS_FIELD][0][LEASABLE_FIELD], false, "{body}");
+
+    let refused = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&listed)),
+        json!([{ "provider": COPILOT, "account": WORK }]),
+    );
+
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let body: Value = serde_json::from_str(&refused.body).unwrap();
+    assert_eq!(body[KIND_FIELD], NOT_LEASABLE_KIND);
+}
+
+/// A key replaced in the hub's store withdraws what the node held of the
+/// old one, and the node is lent the new one.
+#[test]
+fn a_replaced_key_withdraws_the_old_lease() {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    vault(&linked.rig);
+    let listed = read(&linked.rig, &linked.id);
+    put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&listed)),
+        json!([{ "provider": KEY_PROVIDER, "account": SPARE }]),
+    );
+    let (leases, hub, spare) = (
+        leases(&linked),
+        hub_id(&linked),
+        AccountName::new(SPARE).unwrap(),
+    );
+    let holds = |expected: &str| {
+        leases.held(&hub, KEY_PROVIDER, &spare)
+            == Some(Lease::ApiKey {
+                key: expected.into(),
+                host: None,
+            })
+    };
+    eventually(NEVER_LEASED, || holds(KEY));
+
+    store(&linked.rig, KEY_PROVIDER, SPARE, key(ROTATED_KEY));
+    linked
+        .rig
+        .hub
+        .server
+        .links()
+        .unwrap()
+        .hub_accounts
+        .vault_changed();
+
+    eventually(NEVER_ROTATED, || holds(ROTATED_KEY));
+}
+
+fn long_named(index: usize) -> AccountName {
+    let name = format!("a{index:0>width$}", width = LONG_NAME_BYTES - 1);
+    AccountName::new(name).unwrap()
+}
+
+/// A node's list must fit in one control message, or its link would close
+/// each time it opened: a list one account too long is refused, and the
+/// longest that fits reaches the node whole.
+#[test]
+fn a_nodes_list_is_bounded_by_one_control_message() {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    let assignments = |count: usize| -> Vec<Assignment> {
+        (0..count)
+            .map(|index| Assignment {
+                provider: KEY_PROVIDER.to_owned(),
+                account: long_named(index),
+            })
+            .collect()
+    };
+    let most = (1..).find(|count| !fits(&assignments(*count))).unwrap() - 1;
+    for index in 0..=most {
+        store(
+            &linked.rig,
+            KEY_PROVIDER,
+            long_named(index).as_str(),
+            key(KEY),
+        );
+    }
+    let as_json = |count: usize| serde_json::to_value(assignments(count)).unwrap();
+    let listed = read(&linked.rig, &linked.id);
+
+    let refused = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&listed)),
+        as_json(most + 1),
+    );
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    let body: Value = serde_json::from_str(&refused.body).unwrap();
+    assert_eq!(body[KIND_FIELD], TOO_MANY_KIND);
+    assert!(body[LIMIT_FIELD].as_u64().is_some(), "{body}");
+
+    let given = put(&linked.rig, &linked.id, Some(&etag(&listed)), as_json(most));
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    let leases = leases(&linked);
+    eventually(NEVER_TOLD, || leases.assigned().len() == most);
+    let encoded = ControlMessage::HubAccounts {
+        accounts: assignments(most)
+            .into_iter()
+            .map(|held| HubAccount {
+                provider: held.provider,
+                account: held.account.to_string(),
+                kind: WireKind::ApiKey,
+            })
+            .collect(),
+    };
+    assert!(encoded.encode().is_ok());
 }

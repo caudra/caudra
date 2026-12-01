@@ -39,7 +39,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::controls::LinkActivity;
 use super::dial::{Hub, LinkStore};
-use super::hub_leases::HubLeases;
+use super::hub_leases::{HubLeases, TERMS_CHECKED_EVERY};
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::moves::{Asked, Moves};
 use super::policy::{LiveNodePolicy, PolicySnapshot};
@@ -830,13 +830,21 @@ async fn hear(
     {
         return error;
     }
-    let _linked = leases.map(|leases| leases.linked(hub, link.control()));
+    let linked = leases.map(|leases| leases.linked(hub, link.control()));
+    let mut terms = time::interval(TERMS_CHECKED_EVERY);
+    terms.reset();
     let mut control = link.control();
     let mut asked_moves = JoinSet::new();
     loop {
         let heard = tokio::select! {
             heard = control.recv() => heard,
             Some(_) = asked_moves.join_next() => continue,
+            _ = terms.tick(), if linked.is_some() => {
+                if let Some(linked) = &linked {
+                    linked.renew();
+                }
+                continue;
+            }
         };
         match heard {
             Ok(Message::Addresses { addresses }) => {
@@ -915,8 +923,8 @@ async fn hear(
                 }
             }
             Ok(Message::Lease { request, outcome }) => {
-                if let Some(leases) = leases {
-                    leases.answered(&request.to_string(), outcome);
+                if let Some(linked) = &linked {
+                    linked.answered(&request.to_string(), outcome);
                 }
             }
             Ok(Message::LeaseRevoked { provider, account }) => {

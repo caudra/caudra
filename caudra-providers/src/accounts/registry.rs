@@ -18,9 +18,9 @@ use caudra_config::providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
-    AccountId, AccountIdentity, AccountName, AccountSelection, StoredAccount, StoredAccountHealth,
-    StoredSecret, list_account_providers, list_accounts, persist_account_selection,
-    read_account_selection, save_account_health,
+    AccountId, AccountIdentity, AccountName, AccountSelection, SavedSelection, StoredAccount,
+    StoredAccountHealth, StoredSecret, list_account_providers, list_accounts,
+    persist_saved_selection, read_saved_selection, save_account_health,
 };
 use caudra_storage::auth::now_millis;
 use tracing::warn;
@@ -82,8 +82,16 @@ pub(crate) struct AccountSlot {
     pub credential: Option<AccountCredential>,
     pub fallback: bool,
     pub configured: bool,
-    /// The hub's own name for a hub account, and how it signs in.
-    pub hub: Option<(AccountName, HubAccountKind)>,
+    /// The hub that lends a hub account, its own name for it, and how it
+    /// signs in.
+    pub hub: Option<HubSlot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HubSlot {
+    pub hub: String,
+    pub account: AccountName,
+    pub kind: HubAccountKind,
 }
 
 impl AccountSlot {
@@ -555,13 +563,32 @@ fn build_snapshot(
         .unwrap_or_default();
     let configured = definition.map_or(&[][..], |definition| definition.accounts.as_slice());
     let mut accounts = union(slug, &spec, configured, stored);
-    if let Some(lender) = hub_credentials() {
-        let assigned: Vec<HubAssignment> = lender
-            .assigned()
-            .into_iter()
-            .filter(|assignment| assignment.provider == slug)
-            .collect();
-        add_hub_slots(&mut accounts, slug, &assigned, |assignment| {
+    let lender = hub_credentials();
+    let assigned: Vec<HubAssignment> = lender
+        .as_ref()
+        .map(|lender| {
+            lender
+                .assigned()
+                .into_iter()
+                .filter(|assignment| assignment.provider == slug)
+                .collect()
+        })
+        .unwrap_or_default();
+    let overridden = OVERRIDES.read().unwrap().get(slug).cloned();
+    // An empty pool has nothing to pin, and offline model listing builds one
+    // per catalog provider, so it skips the database read.
+    let saved = match (&overridden, storage) {
+        (None, Some(dir)) if !accounts.is_empty() || !assigned.is_empty() => {
+            read_saved_selection(dir, slug)
+        }
+        _ => SavedSelection::default(),
+    };
+    if let Some(lender) = lender {
+        let own_pin = match &saved {
+            SavedSelection::Own(AccountSelection::Pinned(name)) => Some(name),
+            _ => None,
+        };
+        add_hub_slots(&mut accounts, slug, &assigned, own_pin, |assignment| {
             lender.held(&assignment.hub, slug, &assignment.account)
         });
     }
@@ -570,18 +597,9 @@ fn build_snapshot(
     let switching = definition
         .and_then(|definition| definition.switching.clone())
         .unwrap_or_default();
-    let (selection, overridden) = match OVERRIDES.read().unwrap().get(slug) {
-        Some(selection) => (selection.clone(), true),
-        // An empty pool has nothing to pin, and offline model listing builds one
-        // per catalog provider, so it skips the database read.
-        None => (
-            storage
-                .filter(|_| !accounts.is_empty())
-                .map_or(AccountSelection::Auto, |dir| {
-                    read_account_selection(dir, slug)
-                }),
-            false,
-        ),
+    let (selection, overridden) = match overridden {
+        Some(selection) => (selection, true),
+        None => (resolve(saved, &accounts), false),
     };
     Ok(PoolSnapshot {
         accounts,
@@ -597,6 +615,51 @@ fn build_snapshot(
         }),
         config_digest: config_digest(definition),
     })
+}
+
+/// The selection `saved` names in a pool of `accounts`: a pin of this
+/// machine's own account as it is, and a pin of a hub's account by the name
+/// its slot has now, automatic once the pool no longer lists it.
+fn resolve(saved: SavedSelection, accounts: &[AccountSlot]) -> AccountSelection {
+    match saved {
+        SavedSelection::Own(selection) => selection,
+        SavedSelection::Hub { hub, account } => accounts
+            .iter()
+            .find(|slot| {
+                slot.hub
+                    .as_ref()
+                    .is_some_and(|lent| lent.hub == hub && lent.account == account)
+            })
+            .map_or(AccountSelection::Auto, |slot| {
+                AccountSelection::Pinned(slot.name.clone())
+            }),
+    }
+}
+
+/// What to save for `selection` of `provider`'s pool: a pin of a hub
+/// account by its hub and the hub's own name, so a local account that later
+/// takes the name it shows never inherits the pin.
+fn saved_selection(provider: &str, selection: &AccountSelection) -> SavedSelection {
+    let AccountSelection::Pinned(name) = selection else {
+        return SavedSelection::Own(selection.clone());
+    };
+    slug_state(provider)
+        .ok()
+        .and_then(|state| {
+            state
+                .snapshot()
+                .accounts
+                .iter()
+                .find(|slot| &slot.name == name)
+                .and_then(|slot| slot.hub.clone())
+        })
+        .map_or_else(
+            || SavedSelection::Own(selection.clone()),
+            |lent| SavedSelection::Hub {
+                hub: lent.hub,
+                account: lent.account,
+            },
+        )
 }
 
 /// `(from, to)` for each stored account that left the pool under one name
@@ -800,13 +863,15 @@ fn push_implicit(
 }
 
 /// Adds a slot for each hub account in `assigned`, named after the hub's
-/// own name with [`HUB_SUFFIX`] and a number when that is taken, so it never
-/// takes another account's name and keeps its name across restarts. A slot
-/// signs in with the lease `held` finds, and has no credential without one.
+/// own name with [`HUB_SUFFIX`] and a number when that is taken, by another
+/// account or by `own_pin`, the name of this machine's pinned account, so it
+/// never takes another account's name or its pin. A slot signs in with the
+/// lease `held` finds, and has no credential without one.
 fn add_hub_slots(
     slots: &mut Vec<AccountSlot>,
     slug: &str,
     assigned: &[HubAssignment],
+    own_pin: Option<&AccountName>,
     held: impl Fn(&HubAssignment) -> Option<Lease>,
 ) {
     for assignment in assigned {
@@ -816,7 +881,7 @@ fn add_hub_slots(
                 _ => format!("{}{HUB_SUFFIX}-{number}", assignment.account),
             })
             .filter_map(|name| AccountName::new(name).ok())
-            .find(|name| slots.iter().all(|slot| &slot.name != name))
+            .find(|name| Some(name) != own_pin && slots.iter().all(|slot| &slot.name != name))
         else {
             warn!(provider = slug, account = %assignment.account, "left out a hub account with no free name");
             continue;
@@ -835,7 +900,11 @@ fn add_hub_slots(
             credential,
             fallback: false,
             configured: false,
-            hub: Some((assignment.account.clone(), assignment.kind)),
+            hub: Some(HubSlot {
+                hub: assignment.hub.clone(),
+                account: assignment.account.clone(),
+                kind: assignment.kind,
+            }),
         });
     }
 }
@@ -960,9 +1029,11 @@ pub fn select_account(
     provider: &str,
     selection: &AccountSelection,
 ) -> Result<(), AgentError> {
-    persist_account_selection(dir, provider, selection).map_err(|error| AgentError::Config {
-        message: format!("failed to save the {provider} account selection: {error}"),
-    })?;
+    persist_saved_selection(dir, provider, &saved_selection(provider, selection)).map_err(
+        |error| AgentError::Config {
+            message: format!("failed to save the {provider} account selection: {error}"),
+        },
+    )?;
     invalidate(Some(provider));
     Ok(())
 }
@@ -1125,7 +1196,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
             );
             AccountStatus {
                 name: slot.name.to_string(),
-                hub_account: slot.hub.as_ref().map(|(account, _)| account.to_string()),
+                hub_account: slot.hub.as_ref().map(|lent| lent.account.to_string()),
                 kind: account_kind(slot),
                 billing: slot.billing(),
                 fallback: slot.fallback,
@@ -1173,10 +1244,13 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
 }
 
 fn account_kind(slot: &AccountSlot) -> AccountKind {
-    match (slot.credential.as_ref(), &slot.hub) {
+    match (
+        slot.credential.as_ref(),
+        slot.hub.as_ref().map(|lent| lent.kind),
+    ) {
         (None, Some(_)) => AccountKind::HubUnreachable,
-        (Some(_), Some((_, HubAccountKind::Subscription))) => AccountKind::HubSubscription,
-        (Some(_), Some((_, HubAccountKind::ApiKey))) => AccountKind::HubKey,
+        (Some(_), Some(HubAccountKind::Subscription)) => AccountKind::HubSubscription,
+        (Some(_), Some(HubAccountKind::ApiKey)) => AccountKind::HubKey,
         (None, None) => AccountKind::SignedOut,
         (Some(credential), None) => match (&credential.secret, &credential.source) {
             (AccountSecret::OAuth(_), _) => AccountKind::Subscription,
@@ -1483,6 +1557,7 @@ mod tests {
             &mut slots,
             SLUG,
             &[assignment(WORK, HubAccountKind::ApiKey)],
+            None,
             lent_key,
         );
 
@@ -1512,6 +1587,7 @@ mod tests {
             &mut slots,
             SLUG,
             &[assignment(WORK, HubAccountKind::Subscription)],
+            None,
             |_| None,
         );
 
@@ -1534,6 +1610,7 @@ mod tests {
             &mut slots,
             SLUG,
             &[assignment(WORK, HubAccountKind::ApiKey)],
+            None,
             lent_key,
         );
 
@@ -1541,6 +1618,73 @@ mod tests {
 
         let kept: Vec<&str> = slots.iter().map(|slot| slot.name.as_str()).collect();
         assert_eq!(kept, expected);
+    }
+
+    /// A pin of a hub account is saved by its hub and the hub's own name,
+    /// so a local account that later takes the name the hub account showed
+    /// never inherits it: the pin moves with the hub account to its new
+    /// name.
+    #[test]
+    fn a_hub_pin_survives_a_colliding_local_name() {
+        let hub_pin = SavedSelection::Hub {
+            hub: HUB.to_owned(),
+            account: AccountName::new(WORK).unwrap(),
+        };
+        let pool = |local: &[&str]| {
+            let mut slots: Vec<AccountSlot> =
+                local.iter().map(|name| key_slot(name, OTHER_KEY)).collect();
+            add_hub_slots(
+                &mut slots,
+                SLUG,
+                &[assignment(WORK, HubAccountKind::ApiKey)],
+                None,
+                lent_key,
+            );
+            slots
+        };
+        let before = pool(&[PERSONAL]);
+        let pinned = before.last().unwrap().name.clone();
+        assert_eq!(pinned.as_str(), WORK_HUB);
+
+        let after = pool(&[PERSONAL, WORK_HUB]);
+
+        let AccountSelection::Pinned(now) = resolve(hub_pin, &after) else {
+            panic!("the hub pin read as automatic");
+        };
+        assert_eq!(now.as_str(), WORK_HUB_NUMBERED);
+        let slot = after.iter().find(|slot| slot.name == now).unwrap();
+        assert!(slot.hub.is_some());
+    }
+
+    /// A local pin keeps its name from a hub account, so the hub account
+    /// never takes the pin of a local account gone from the pool.
+    #[test]
+    fn a_hub_account_never_takes_a_local_pins_name() {
+        let mut slots = vec![key_slot(PERSONAL, KEY)];
+        let pinned = AccountName::new(WORK_HUB).unwrap();
+
+        add_hub_slots(
+            &mut slots,
+            SLUG,
+            &[assignment(WORK, HubAccountKind::ApiKey)],
+            Some(&pinned),
+            lent_key,
+        );
+
+        assert_eq!(slots.last().unwrap().name.as_str(), WORK_HUB_NUMBERED);
+    }
+
+    #[test]
+    fn a_hub_pin_reads_automatic_once_the_hub_account_is_gone() {
+        let hub_pin = SavedSelection::Hub {
+            hub: HUB.to_owned(),
+            account: AccountName::new(WORK).unwrap(),
+        };
+
+        assert_eq!(
+            resolve(hub_pin, &[key_slot(PERSONAL, KEY)]),
+            AccountSelection::Auto
+        );
     }
 
     #[test_case(PERSONAL, WORK ; "a_pin_on_the_account_follows_it")]

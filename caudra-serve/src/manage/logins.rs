@@ -9,8 +9,8 @@
 //! are swept, so a login's secrets never outlive it for long.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -30,7 +30,9 @@ use caudra_storage::StateDir;
 use http::StatusCode;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
 use tokio::task;
+use tokio::time::{self, Instant};
 
 use super::settings::{INVALID_BODY_KIND, refused};
 use super::{ManageGuard, ManageRefusal};
@@ -52,6 +54,8 @@ const KEEP_ENDED: Duration = Duration::from_secs(5 * 60);
 /// Longer than any provider's login lasts: a login still held past it was
 /// abandoned, and is cancelled and swept.
 const MAX_LOGIN_AGE: Duration = Duration::from_secs(30 * 60);
+/// How often held logins are swept, with or without requests.
+const SWEEP_EVERY: Duration = Duration::from_secs(30);
 const ANTHROPIC: &str = "anthropic";
 const OPENAI: &str = "openai";
 const XAI: &str = "xai";
@@ -293,57 +297,125 @@ impl Login {
     }
 }
 
+#[derive(Default)]
+struct Held {
+    logins: HashMap<String, Arc<Login>>,
+    /// Slots taken by logins whose provider work has begun, not held yet.
+    reserved: usize,
+    /// Whether a timer sweeps them, as it does while any is held.
+    sweeping: bool,
+}
+
+impl Held {
+    /// Drops every login the sweep at `now` expires, cancelling it first,
+    /// which drops the secrets it waits with.
+    fn sweep(&mut self, now: Instant) {
+        self.logins.retain(|_, login| {
+            let keep = !login.expired_at(now);
+            if !keep {
+                login.pending.cancel();
+            }
+            keep
+        });
+    }
+}
+
 /// The logins a node holds, by id.
 #[derive(Default)]
 pub(crate) struct Logins {
-    held: Mutex<HashMap<String, Arc<Login>>>,
+    held: Arc<Mutex<Held>>,
+}
+
+/// One of the node's [`MAX_LOGINS`] slots, taken before a login's provider
+/// work begins and given back unless a login is held in it.
+struct Reservation {
+    held: Weak<Mutex<Held>>,
+    taken: bool,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.upgrade().filter(|_| !self.taken) {
+            locked(&held).reserved -= 1;
+        }
+    }
+}
+
+fn locked(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
+    held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Logins {
-    /// Drops every login the sweep at `now` expires, cancelling it first,
-    /// which drops the secrets it waits with.
-    fn sweep(&self, now: Instant) {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, login| {
-                let keep = !login.expired_at(now);
-                if !keep {
-                    login.pending.cancel();
-                }
-                keep
-            });
-    }
-
     fn owned(&self, id: &str, owner: &Owner) -> Option<Arc<Login>> {
-        self.sweep(Instant::now());
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let mut held = locked(&self.held);
+        held.sweep(Instant::now());
+        held.logins
             .get(id)
             .filter(|login| login.owner == *owner)
             .cloned()
     }
 
-    fn hold(&self, login: Login) -> Option<(String, Arc<Login>)> {
-        self.sweep(Instant::now());
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.len() >= MAX_LOGINS {
-            login.pending.cancel();
+    /// Takes a slot for a login about to begin, `None` while every slot is
+    /// taken.
+    fn reserve(&self) -> Option<Reservation> {
+        let mut held = locked(&self.held);
+        held.sweep(Instant::now());
+        if held.logins.len() + held.reserved >= MAX_LOGINS {
             return None;
         }
-        let id = random_id().ok()?.to_string();
-        let login = Arc::new(login);
-        held.insert(id.clone(), Arc::clone(&login));
+        held.reserved += 1;
+        Some(Reservation {
+            held: Arc::downgrade(&self.held),
+            taken: false,
+        })
+    }
+
+    /// Holds `login` in the slot `reservation` took, and sweeps on a timer
+    /// from then on while any login is held.
+    fn hold(&self, mut reservation: Reservation, login: Login) -> Option<(String, Arc<Login>)> {
+        let mut held = locked(&self.held);
+        reservation.taken = true;
+        held.reserved -= 1;
+        let Ok(id) = random_id() else {
+            login.pending.cancel();
+            return None;
+        };
+        let (id, login) = (id.to_string(), Arc::new(login));
+        held.logins.insert(id.clone(), Arc::clone(&login));
+        if !held.sweeping
+            && let Ok(runtime) = Handle::try_current()
+        {
+            held.sweeping = true;
+            runtime.spawn(sweep_on_timer(Arc::downgrade(&self.held)));
+        }
         Some((id, login))
     }
 
     #[cfg(test)]
+    fn sweep(&self, now: Instant) {
+        locked(&self.held).sweep(now);
+    }
+
+    #[cfg(test)]
     fn len(&self) -> usize {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        locked(&self.held).logins.len()
+    }
+}
+
+/// Sweeps the logins every [`SWEEP_EVERY`] until none is held, so an
+/// abandoned one ends with no request to notice it.
+async fn sweep_on_timer(held: Weak<Mutex<Held>>) {
+    loop {
+        time::sleep(SWEEP_EVERY).await;
+        let Some(held) = held.upgrade() else {
+            return;
+        };
+        let mut held = locked(&held);
+        held.sweep(Instant::now());
+        if held.logins.is_empty() {
+            held.sweeping = false;
+            return;
+        }
     }
 }
 
@@ -356,6 +428,14 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
 
 fn unknown() -> Response {
     refused(StatusCode::NOT_FOUND, NO_LOGIN.to_owned(), NO_LOGIN_KIND)
+}
+
+fn too_many() -> Response {
+    refused(
+        StatusCode::TOO_MANY_REQUESTS,
+        TOO_MANY.to_owned(),
+        TOO_MANY_KIND,
+    )
 }
 
 fn panicked(error: &task::JoinError) -> Response {
@@ -430,6 +510,9 @@ async fn start(
         )
             .into_response();
     }
+    let Some(reservation) = state.accounts.logins.reserve() else {
+        return too_many();
+    };
     let options = LoginOptions {
         loopback: false,
         notice_accepted: asked.notice_accepted,
@@ -449,12 +532,8 @@ async fn start(
         outcome: Mutex::default(),
         ended: Mutex::default(),
     };
-    let Some((id, login)) = state.accounts.logins.hold(login) else {
-        return refused(
-            StatusCode::TOO_MANY_REQUESTS,
-            TOO_MANY.to_owned(),
-            TOO_MANY_KIND,
-        );
+    let Some((id, login)) = state.accounts.logins.hold(reservation, login) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     tracing::info!(provider = %login.provider, "a login began");
     if matches!(login.challenge, ChallengeView::DeviceCode { .. }) {
@@ -593,6 +672,7 @@ mod tests {
     const API_KEY: &str = "sk-ant-canary-0451-secret";
     const KIND_FIELD: &str = "kind";
     const CANCELLED_STATE: &str = "cancelled";
+    const DEVICE_PROVIDER: &str = "openai";
 
     fn login_path(id: &str) -> String {
         self_path(&LOGIN_PATH.replace("{id}", id))
@@ -754,11 +834,16 @@ mod tests {
         }
     }
 
+    fn held(logins: &Logins) -> Arc<Login> {
+        let reservation = logins.reserve().unwrap();
+        logins.hold(reservation, api_key_login(owner())).unwrap().1
+    }
+
     #[test]
     fn the_sweep_drops_ended_logins_once_read_and_abandoned_ones() {
         let logins = Logins::default();
-        let (_, ended) = logins.hold(api_key_login(owner())).unwrap();
-        logins.hold(api_key_login(owner())).unwrap();
+        let ended = held(&logins);
+        held(&logins);
         ended.pending.cancel();
         let now = Instant::now();
 
@@ -773,10 +858,54 @@ mod tests {
     #[test]
     fn a_node_holds_a_bounded_number_of_logins() {
         let logins = Logins::default();
+        held(&logins);
+        let reserved: Vec<Reservation> =
+            (1..MAX_LOGINS).map(|_| logins.reserve().unwrap()).collect();
+
+        assert!(logins.reserve().is_none());
+        drop(reserved);
+        assert!(logins.reserve().is_some());
+    }
+
+    /// A slot is taken before any provider work begins, so a device login
+    /// past the bound is refused without asking the provider for a code.
+    #[test]
+    fn a_begin_past_the_bound_is_refused_before_the_login_starts() {
+        let server = TestServer::start();
+        let token = server.device_token();
         for _ in 0..MAX_LOGINS {
-            assert!(logins.hold(api_key_login(owner())).is_some());
+            begin_key(&server, &token);
         }
 
-        assert!(logins.hold(api_key_login(owner())).is_none());
+        let reply = server.send(Method::POST, &self_path(LOGINS_PATH), |request| {
+            request
+                .bearer_auth(&token)
+                .json(&json!({ "provider": DEVICE_PROVIDER, "method": "device" }))
+        });
+
+        assert_eq!(
+            reply.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{}",
+            reply.body
+        );
+        let refused: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(refused[KIND_FIELD], TOO_MANY_KIND);
+    }
+
+    /// An abandoned login ends on the sweep's timer, with no request to
+    /// notice it.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_login_is_swept_with_no_request() {
+        let logins = Logins::default();
+        let abandoned = held(&logins);
+        task::yield_now().await;
+
+        time::advance(MAX_LOGIN_AGE + SWEEP_EVERY).await;
+        while logins.len() > 0 {
+            task::yield_now().await;
+        }
+
+        assert_eq!(Phase::from(abandoned.pending.state()), Phase::Cancelled);
     }
 }

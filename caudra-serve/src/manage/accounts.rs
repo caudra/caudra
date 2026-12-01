@@ -341,15 +341,21 @@ fn window(reading: &QuotaWindow, now_ms: u64) -> Window {
     }
 }
 
-/// Every signed-in subscription, as `(provider, account)`. Keys report no
-/// quota to ask for.
+/// Every signed-in subscription, a hub's included, whose reading the node
+/// tells that hub, as `(provider, account)`. Keys report no quota to ask
+/// for.
 fn subscriptions(pools: &[ProviderPool]) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
             pool.accounts
                 .iter()
-                .filter(|account| account.kind == AccountKind::Subscription)
+                .filter(|account| {
+                    matches!(
+                        account.kind,
+                        AccountKind::Subscription | AccountKind::HubSubscription
+                    )
+                })
                 .map(|account| (pool.provider.clone(), account.name.clone()))
         })
         .collect()
@@ -383,6 +389,7 @@ mod tests {
     const DISPLAY: &str = "Anthropic";
     const SUBSCRIPTION: &str = "work";
     const KEY: &str = "spare";
+    const HUB_SUBSCRIPTION: &str = "work-hub";
     const MASKED_KEY: &str = "sk-ant-...WXYZ";
     const ENV_VAR: &str = "ANTHROPIC_API_KEY";
     const EMAIL: &str = "ada@example.com";
@@ -581,6 +588,27 @@ mod tests {
         assert_eq!(
             was_asked.recv_timeout(WAIT).unwrap(),
             (PROVIDER.to_owned(), SUBSCRIPTION.to_owned())
+        );
+    }
+
+    #[test]
+    fn refresh_asks_for_a_hub_subscriptions_reading() {
+        let lent = account(
+            HUB_SUBSCRIPTION,
+            AccountKind::HubSubscription,
+            AccountTier::Healthy,
+        );
+        let (server, was_asked) = serving(vec![pool(AccountSelection::Auto, vec![lent])]);
+        let token = server.device_token();
+
+        let reply = server.send(Method::POST, &self_path(ACCOUNTS_REFRESH_PATH), |request| {
+            request.bearer_auth(&token)
+        });
+
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(
+            was_asked.recv_timeout(WAIT).unwrap(),
+            (PROVIDER.to_owned(), HUB_SUBSCRIPTION.to_owned())
         );
     }
 
