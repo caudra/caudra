@@ -4,17 +4,20 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use caudra_link::control::{HubAccount, HubAccountKind as WireKind, Message as ControlMessage};
 use caudra_link::{HubTrust, Management};
 use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{HubCredentials, Lease};
-use caudra_providers::accounts::{QuotaWindow, WindowKind};
-
+use caudra_providers::accounts::{
+    AccountCredential, AccountSecret, CredentialSource, QuotaWindow, WindowKind,
+};
+use caudra_storage::StateDir;
 use caudra_storage::accounts::{
     AccountId, AccountIdentity, AccountName, StoredAccount, StoredAccountHealth, StoredQuotaWindow,
-    StoredSecret, save_account,
+    StoredSecret, load_account, load_account_health, save_account,
 };
 use caudra_storage::auth::{OAuthTokens, ProviderCredentials};
 use http::header::{ETAG, IF_MATCH};
@@ -30,6 +33,7 @@ use crate::link::hub_leases::HubLeases;
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
 use crate::manage::accounts::{AccountSource, ProviderPool};
+use crate::test_logs::capture_logs;
 use crate::test_server::{Reply, TestServer};
 
 const SUBSCRIPTION_PROVIDER: &str = "anthropic";
@@ -58,6 +62,8 @@ const NEVER_READ_ITSELF: &str = "the hub never read its own account's quota";
 /// What a provider that refuses a read says, which the hub must never pass on.
 const PROVIDER_ANSWER: &str = "ada@example.com may not read sk-ant-oat-canary-access";
 const UNAUTHORIZED: u16 = 401;
+const REFRESHING_FIELD: &str = "refreshing";
+const DECOY_ACCESS: &str = "sk-ant-oat-canary-routed";
 const READINGS_FIELD: &str = "readings";
 const WINDOW_KIND: &str = "five_hour";
 const USED_PERCENT: f32 = 42.0;
@@ -729,8 +735,35 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
 }
 
 /// A provider that answers the hub's own read of a stored account's quota
-/// with `Ok` windows, `Ok(None)` for none, or `Err` with a status.
-struct ProviderQuota(Result<Option<Vec<QuotaWindow>>, u16>);
+/// with `Ok` windows, `Ok(None)` for none, or `Err` with a status, and
+/// keeps the credential each read was given. A gated one answers only once
+/// the test opens its gate.
+struct ProviderQuota {
+    answer: Result<Option<Vec<QuotaWindow>>, u16>,
+    asked: Mutex<Vec<AccountCredential>>,
+    gate: Mutex<Option<Receiver<()>>>,
+}
+
+impl ProviderQuota {
+    fn answering(answer: Result<Option<Vec<QuotaWindow>>, u16>) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            asked: Mutex::default(),
+            gate: Mutex::default(),
+        })
+    }
+
+    fn gated(answer: Result<Option<Vec<QuotaWindow>>, u16>) -> (Arc<Self>, Sender<()>) {
+        let (open, gate) = mpsc::channel();
+        let source = Self::answering(answer);
+        *source.gate.lock().unwrap() = Some(gate);
+        (source, open)
+    }
+
+    fn asked(&self) -> Vec<AccountCredential> {
+        self.asked.lock().unwrap().clone()
+    }
+}
 
 impl AccountSource for ProviderQuota {
     fn pools(&self) -> Vec<ProviderPool> {
@@ -741,12 +774,15 @@ impl AccountSource for ProviderQuota {
         Ok(())
     }
 
-    fn read_stored_quota(
+    fn read_vault_quota(
         &self,
-        _: &str,
-        _: &AccountName,
+        credential: &AccountCredential,
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
-        self.0
+        self.asked.lock().unwrap().push(credential.clone());
+        if let Some(gate) = self.gate.lock().unwrap().as_ref() {
+            gate.recv().unwrap();
+        }
+        self.answer
             .clone()
             .map_err(|status| AgentError::api(status, PROVIDER_ANSWER.to_owned()))
     }
@@ -761,6 +797,33 @@ fn five_hours_used() -> Vec<QuotaWindow> {
     }]
 }
 
+fn reading_hub(source: Arc<ProviderQuota>) -> Rig {
+    Rig::around(TestServer::start_with_access(Access {
+        accounts: Some(source),
+        ..Access::default()
+    }))
+}
+
+fn fleet(rig: &Rig) -> Value {
+    serde_json::from_str(&rig.send(Method::GET, FLEET_PATH, None).body).unwrap()
+}
+
+fn hub_reading(rig: &Rig, provider: &str) -> Value {
+    fleet(rig)[ACCOUNTS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["provider"] == provider)
+        .unwrap()[HUB_READING_FIELD]
+        .clone()
+}
+
+fn refresh_and_wait(rig: &Rig) {
+    let refreshed = rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    assert_eq!(refreshed.status, StatusCode::ACCEPTED, "{}", refreshed.body);
+    eventually(NEVER_READ_ITSELF, || fleet(rig)[REFRESHING_FIELD] == false);
+}
+
 #[test_case(Ok(Some(five_hours_used())), json!({"reading": false, "state": "read", "stale": false, "windows": [{"label": WindowKind::FiveHour.label(), "used_percent": USED_PERCENT}]}) ; "read")]
 #[test_case(Ok(None), json!({"reading": false, "state": "unsupported"}) ; "unsupported")]
 #[test_case(Err(UNAUTHORIZED), json!({"reading": false, "state": "failed", "reason": SIGN_IN_REFUSED}) ; "refused")]
@@ -768,37 +831,96 @@ fn a_refresh_reads_a_stored_subscription_with_no_node_linked(
     answer: Result<Option<Vec<QuotaWindow>>, u16>,
     expected: Value,
 ) {
-    let rig = Rig::around(TestServer::start_with_access(Access {
-        accounts: Some(Arc::new(ProviderQuota(answer))),
-        ..Access::default()
-    }));
+    let logs = capture_logs();
+    let rig = reading_hub(ProviderQuota::answering(answer));
     vault(&rig);
-    let hub_reading = |provider: &str| {
-        let fleet: Value =
-            serde_json::from_str(&rig.send(Method::GET, FLEET_PATH, None).body).unwrap();
-        fleet[ACCOUNTS_FIELD]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|account| account["provider"] == provider)
-            .unwrap()[HUB_READING_FIELD]
-            .clone()
-    };
-    assert_eq!(hub_reading(SUBSCRIPTION_PROVIDER)[STATE_FIELD], NOT_READ);
-    assert_eq!(hub_reading(KEY_PROVIDER), Value::Null);
+    assert_eq!(
+        hub_reading(&rig, SUBSCRIPTION_PROVIDER)[STATE_FIELD],
+        NOT_READ
+    );
+    assert_eq!(hub_reading(&rig, KEY_PROVIDER), Value::Null);
 
-    let refreshed = rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    refresh_and_wait(&rig);
 
-    assert_eq!(refreshed.status, StatusCode::ACCEPTED, "{}", refreshed.body);
-    eventually(NEVER_READ_ITSELF, || {
-        let reading = hub_reading(SUBSCRIPTION_PROVIDER);
-        reading[STATE_FIELD] != NOT_READ && reading["reading"] == false
-    });
-    let mut reading = hub_reading(SUBSCRIPTION_PROVIDER);
+    let mut reading = hub_reading(&rig, SUBSCRIPTION_PROVIDER);
     if let Some(read) = reading.as_object_mut() {
         read.remove("observed_at_ms");
     }
     assert_eq!(reading, expected);
     let body = rig.send(Method::GET, FLEET_PATH, None).body;
     assert!(!body.contains(PROVIDER_ANSWER), "{body}");
+    assert!(!logs.text().contains(PROVIDER_ANSWER), "{}", logs.text());
+}
+
+/// The hub reads the subscription its own store holds, never a same-named
+/// one in the store this process routes from, renews it there, and records
+/// nothing a pool or the persisted health would see.
+#[test]
+fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
+    let source = ProviderQuota::answering(Ok(Some(five_hours_used())));
+    let rig = reading_hub(Arc::clone(&source));
+    vault(&rig);
+    let routed = StateDir::resolve().unwrap();
+    let id = AccountId::new(SUBSCRIPTION_PROVIDER, work_name());
+    save_account(
+        &routed,
+        &id,
+        &StoredAccount {
+            secret: StoredSecret::OAuth(OAuthTokens {
+                access: DECOY_ACCESS.into(),
+                refresh: DECOY_ACCESS.into(),
+                expires: u64::MAX,
+                account_id: None,
+            }),
+            identity: AccountIdentity::default(),
+            created_at: CREATED_AT,
+        },
+    )
+    .unwrap();
+    let health = || {
+        (
+            load_account_health(&rig.hub.state_dir).unwrap(),
+            load_account_health(&routed).unwrap(),
+        )
+    };
+    let before = health();
+
+    refresh_and_wait(&rig);
+
+    let asked = source.asked();
+    let [credential] = asked.as_slice() else {
+        panic!("{} reads", asked.len());
+    };
+    let CredentialSource::StoredAt(store) = &credential.source else {
+        panic!("read from {:?}", credential.source);
+    };
+    let renewed_from = load_account(store, &id).unwrap().unwrap().secret;
+    for secret in [credential.secret.clone(), renewed_from.into()] {
+        assert!(
+            matches!(secret, AccountSecret::OAuth(tokens) if tokens.access == ACCESS),
+            "not the hub's own account"
+        );
+    }
+    assert_eq!(health(), before);
+}
+
+#[test]
+fn simultaneous_refreshes_share_one_scan_that_the_list_shows_until_it_ends() {
+    let (source, open) = ProviderQuota::gated(Ok(Some(five_hours_used())));
+    let rig = reading_hub(Arc::clone(&source));
+    vault(&rig);
+
+    let first = rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    eventually(NEVER_READ_ITSELF, || source.asked().len() == 1);
+    let second = rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    let during = fleet(&rig);
+    open.send(()).unwrap();
+
+    assert_eq!(
+        (first.status, second.status),
+        (StatusCode::ACCEPTED, StatusCode::ACCEPTED)
+    );
+    assert_eq!(during[REFRESHING_FIELD], true);
+    eventually(NEVER_READ_ITSELF, || fleet(&rig)[REFRESHING_FIELD] == false);
+    assert_eq!(source.asked().len(), 1);
 }

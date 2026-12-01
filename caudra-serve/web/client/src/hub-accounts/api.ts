@@ -76,7 +76,11 @@ const fleetAccountSchema = z.object({
   ...thresholds,
 })
 
-export const fleetReplySchema = z.object({ accounts: z.array(fleetAccountSchema) })
+export const fleetReplySchema = z.object({
+  accounts: z.array(fleetAccountSchema),
+  /** The hub is reading its subscriptions' quota, from before it lists them until the last provider answers. */
+  refreshing: z.boolean(),
+})
 
 const challengeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("device_code"), verification_uri: z.string(), user_code: z.string() }),
@@ -101,6 +105,7 @@ export type HubReading = z.infer<typeof hubReadingSchema>
 export type ListedHubAccount = z.infer<typeof listedSchema>
 export type HubAccountsReply = z.infer<typeof hubAccountsReplySchema>
 export type FleetHubAccount = z.infer<typeof fleetAccountSchema>
+export type FleetReply = z.infer<typeof fleetReplySchema>
 export type Login = z.infer<typeof loginSchema>
 export type LoginMethod = "subscription" | "api_key"
 export interface Assignment {
@@ -110,7 +115,7 @@ export interface Assignment {
 export type LoginAnswer = { pasted: string } | { api_key: string }
 
 export interface HubAccountsClient {
-  fleet: (signal?: AbortSignal) => Promise<FleetHubAccount[]>
+  fleet: (signal?: AbortSignal) => Promise<FleetReply>
   /** Asks the hub to read every subscription it stores. It answers before the providers do. */
   refreshFleet: () => Promise<void>
   read: (node: NodeId, signal?: AbortSignal) => Promise<HubAccountsReply>
@@ -126,7 +131,7 @@ export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccou
   const send = signedIn(fetch, storage)
   const post = (path: string, body: unknown) => send(path, { method: "POST", headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify(body) })
   return {
-    fleet: async (signal) => fleetReplySchema.parse(await (await send(FLEET_HUB_ACCOUNTS_PATH, { signal })).json()).accounts,
+    fleet: async (signal) => fleetReplySchema.parse(await (await send(FLEET_HUB_ACCOUNTS_PATH, { signal })).json()),
     refreshFleet: async () => { await send(FLEET_REFRESH_PATH, { method: "POST" }) },
     read: async (node, signal) => hubAccountsReplySchema.parse(await (await send(hubAccountsPath(node), { signal })).json()),
     write: async (node, revision, assigned) => {

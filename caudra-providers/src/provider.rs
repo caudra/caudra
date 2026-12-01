@@ -17,7 +17,7 @@ use caudra_storage::StateDir;
 use caudra_storage::thinking::{self, StoredThinking};
 
 use crate::accounts::{
-    AccountCredential, Failover, RoutedAccount, RoutedProvider, require_account,
+    AccountCredential, Failover, QuotaWindow, RoutedAccount, RoutedProvider, require_account,
 };
 use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelFamily, ModelInfo, ModelPurpose, TokenUsage};
@@ -44,7 +44,7 @@ use crate::providers::xai::{self, Xai};
 use crate::providers::zai::{self, Zai};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport,
-    RequestOptions, StreamResponse,
+    RequestOptions, StreamResponse, UsageLimit,
 };
 
 const STATIC_FALLBACK_NOTE: &str = "using static fallback";
@@ -541,6 +541,20 @@ pub trait Provider: Send + Sync {
     /// `Ok(None)` means the provider does not expose a programmatic usage endpoint.
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// The quota windows alone, with nothing [`Self::fetch_usage`] asks
+    /// beside them, such as the account's profile.
+    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<Vec<QuotaWindow>>, AgentError>> {
+        Box::pin(async {
+            Ok(self.fetch_usage().await?.map(|usage| {
+                usage
+                    .limits
+                    .iter()
+                    .filter_map(UsageLimit::quota_window)
+                    .collect()
+            }))
+        })
     }
 
     fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {

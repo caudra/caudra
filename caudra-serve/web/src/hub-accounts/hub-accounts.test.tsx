@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, jest, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -33,6 +33,7 @@ const FLEET: FleetHubAccount[] = [{
   provider: "anthropic", account: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS], ...THRESHOLDS,
   readings: [{ node: GPU, ...READING }, { node: NAS, ...READING, windows: [{ label: "5h", used_percent: 70 }] }],
 }]
+const fleetReply = (accounts: FleetHubAccount[], refreshing = false) => ({ accounts, refreshing })
 const LISTING: HubAccountsReply = {
   revision: "3",
   managed: true,
@@ -44,6 +45,11 @@ const LISTING: HubAccountsReply = {
 }
 const TOO_MANY = "The list must fit in one link message. Assign fewer accounts"
 const TOO_MANY_STATUS = 422
+const READING_POLL_MS = 1_000
+const MICROTASK_TURNS = 20
+const SERVER_ERROR = 500
+const LIST_FAILED = "The hub's accounts could not be read."
+const REFRESH_FAILED = "The hub could not start a read."
 const FAILED_READING = "The provider refused the account's sign-in. Sign in to it again on this server."
 
 interface Sent {
@@ -57,10 +63,13 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
 afterEach(() => {
+  jest.useRealTimers()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
 })
 
+/** Runs the promises a fetch answer starts, for tests whose timers are fake. */
+const drained = () => act(async () => { for (let turn = 0; turn < MICROTASK_TURNS; turn++) await Promise.resolve() })
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 
 const apiKeyLogin = (state: Login["state"], extra: Partial<Login> = {}): Login => ({
@@ -116,7 +125,7 @@ async function type(text: string) {
 }
 
 test("the vault lists each node's quota reading on its own line, never added up", async () => {
-  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json({ accounts: FLEET }) : undefined))
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply(FLEET)) : undefined))
 
   const readings = [...document.querySelectorAll('[data-testid="hub-account-reading"]')].map((reading) => reading.textContent)
   expect(readings).toHaveLength(2)
@@ -135,7 +144,7 @@ test("Refresh asks the hub to read its own subscriptions, with no node linked, a
       return new Response(null, { status: 202 })
     }
     if (path !== FLEET_HUB_ACCOUNTS_PATH) return undefined
-    return Response.json({ accounts: [own(refreshed ? { state: "read", reading: false, stale: false, ...READING } : { state: "not_read", reading: false })] })
+    return Response.json(fleetReply([own(refreshed ? { state: "read", reading: false, stale: false, ...READING } : { state: "not_read", reading: false })]))
   })
   expect(testId("hub-own-reading")?.textContent).toContain(HUB_READING_STATES.not_read)
 
@@ -151,15 +160,60 @@ test("Refresh asks the hub to read its own subscriptions, with no node linked, a
 
 test("a failed hub reading shows its reason", async () => {
   const failed: FleetHubAccount = { ...FLEET[0]!, hub_reading: { state: "failed", reading: false, reason: FAILED_READING } }
-  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json({ accounts: [failed] }) : undefined))
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([failed])) : undefined))
 
   expect(testId("hub-own-reading")?.textContent).toContain(FAILED_READING)
+})
+
+test("a failed read while the hub reads its quota stops reading the list and leaves Refresh to retry", async () => {
+  const reading: FleetHubAccount = { ...FLEET[0]!, hub_reading: { state: "not_read", reading: true } }
+  let reads = 0
+  let failing = false
+  await mount(<HubAccountsPage />, ({ path, method }) => {
+    if (path === FLEET_REFRESH_PATH && method === "POST") return new Response(null, { status: 202 })
+    if (path !== FLEET_HUB_ACCOUNTS_PATH) return undefined
+    reads++
+    if (failing) return Response.json({ error: LIST_FAILED }, { status: SERVER_ERROR })
+    return Response.json(reads === 1 ? fleetReply(FLEET) : fleetReply([reading], true))
+  })
+  jest.useFakeTimers()
+  await act(async () => testId("hub-accounts-refresh")!.click())
+  await drained()
+  expect((testId("hub-accounts-refresh") as HTMLButtonElement).disabled).toBe(true)
+  failing = true
+
+  await act(async () => jest.advanceTimersByTime(READING_POLL_MS))
+  await drained()
+  const failedAt = reads
+  expect(failedAt).toBe(3)
+  await act(async () => jest.advanceTimersByTime(READING_POLL_MS * 3))
+  await drained()
+
+  expect(testId("hub-accounts-failed")?.textContent).toBe(LIST_FAILED)
+  expect(reads).toBe(failedAt)
+  expect((testId("hub-accounts-refresh") as HTMLButtonElement).disabled).toBe(false)
+})
+
+test("a refused Refresh keeps its reason after the list is read again", async () => {
+  let reads = 0
+  await mount(<HubAccountsPage />, ({ path, method }) => {
+    if (path === FLEET_REFRESH_PATH && method === "POST") return Response.json({ error: REFRESH_FAILED }, { status: SERVER_ERROR })
+    if (path !== FLEET_HUB_ACCOUNTS_PATH) return undefined
+    reads++
+    return Response.json(fleetReply(FLEET))
+  })
+
+  await click("hub-accounts-refresh")
+
+  expect(reads).toBe(2)
+  expect(testId("hub-accounts-refresh-failed")?.textContent).toBe(REFRESH_FAILED)
+  expect(testId("hub-accounts-failed")).toBeNull()
 })
 
 test("an API key login sends the key once, keeps it out of storage, and lists the saved account", async () => {
   let listed = 0
   const { sent, stored } = await mount(<HubAccountsPage />, ({ path, method }) => {
-    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: listed++ === 0 ? [] : FLEET })
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply(listed++ === 0 ? [] : FLEET))
     if (path === LOGINS_PATH && method === "POST") return Response.json(apiKeyLogin("pending"), { status: 201 })
     if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { account: "work" }))
     return undefined
@@ -183,7 +237,7 @@ test("an API key login sends the key once, keeps it out of storage, and lists th
 
 test("a login with a provider notice begins only once the notice is accepted", async () => {
   const { sent } = await mount(<HubAccountsPage />, ({ path, body }) => {
-    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: [] })
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply([]))
     if (path !== LOGINS_PATH) return undefined
     if (!(body as { notice_accepted: boolean }).notice_accepted) return Response.json({ error: "notice", kind: "notice_required", notice: NOTICE }, { status: NOTICE_STATUS })
     return Response.json({ ...apiKeyLogin("pending"), challenge: { kind: "paste", authorize_url: "https://example.invalid/authorize" } }, { status: 201 })
@@ -201,7 +255,7 @@ test("a login with a provider notice begins only once the notice is accepted", a
 
 test("starting again cancels the login still waiting", async () => {
   const { sent } = await mount(<HubAccountsPage />, ({ path, method }) => {
-    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: [] })
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply([]))
     if (path === LOGINS_PATH) return Response.json(apiKeyLogin("pending"), { status: 201 })
     if (path === loginPath(LOGIN_ID) && method === "DELETE") return new Response(null, { status: 204 })
     return undefined
@@ -281,7 +335,7 @@ test("a list too large for the link shows the hub's reason", async () => {
 
 test("the vault marks a Copilot account as never lent", async () => {
   const copilot: FleetHubAccount = { provider: "copilot", account: "github", kind: "subscription", leasable: false, nodes: [], readings: [], ...THRESHOLDS }
-  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json({ accounts: [copilot] }) : undefined))
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([copilot])) : undefined))
 
   expect(testId("hub-account")?.textContent).toContain(NEVER_LENT_DETAIL)
 })

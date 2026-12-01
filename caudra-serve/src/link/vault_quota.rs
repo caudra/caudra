@@ -3,17 +3,18 @@
 //! to them. A read of the list only shows what was read: `POST
 //! /api/hub-accounts/refresh` asks the providers, and answers before they do.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_link::control::QuotaWindowReading;
 use caudra_providers::AgentError;
-use caudra_providers::accounts::{QUOTA_STALE, QuotaWindow};
+use caudra_providers::accounts::{AccountCredential, QUOTA_STALE, QuotaWindow};
+use caudra_storage::StateDir;
+use caudra_storage::accounts::{AccountId, load_account};
 use caudra_storage::auth::now_millis;
 use serde::Serialize;
-use tokio::task;
 
 use super::hub_accounts::Assignment;
 use crate::manage::accounts::AccountSource;
@@ -24,6 +25,7 @@ pub(crate) const SIGN_IN_REFUSED: &str =
     "The provider refused the account's sign-in. Sign in to it again on this server.";
 const UNREACHABLE: &str = "The provider could not be reached.";
 const UNREADABLE: &str = "This server could not read the quota. See its log.";
+const NOT_STORED: &str = "This server no longer stores the account.";
 /// What the log says of a failed read, which never quotes the provider's
 /// answer: it may echo a credential or an account's email.
 const NO_READING: &str = "no quota reading of a hub account";
@@ -124,41 +126,39 @@ impl VaultQuota {
         }
     }
 
-    /// Reads each of `subscriptions` off the workers, one after another,
-    /// unless a refresh is still under way, and forgets the readings of
-    /// accounts the vault no longer stores.
-    pub(crate) fn refresh(self: Arc<Self>, subscriptions: Vec<Assignment>) {
-        if self.refreshing.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        {
-            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            entries.retain(|account, _| subscriptions.contains(account));
-            for account in &subscriptions {
-                entries.entry(account.clone()).or_default().reading = true;
-            }
-        }
-        let refreshing = Refreshing(self);
-        task::spawn_blocking(move || {
-            for account in subscriptions {
-                let outcome = refreshing.0.read(&account);
-                let mut entries = refreshing
-                    .0
-                    .entries
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let entry = entries.entry(account).or_default();
-                entry.reading = false;
-                entry.last = Some(outcome);
-            }
-        });
+    /// Whether a refresh holds the claim, from before it lists the vault
+    /// until its last read ends.
+    pub(crate) fn refreshing(&self) -> bool {
+        self.refreshing.load(Ordering::Acquire)
     }
 
-    fn read(&self, account: &Assignment) -> Outcome {
-        match self
-            .source
-            .read_stored_quota(&account.provider, &account.account)
-        {
+    /// The one refresh that may run, or `None` while another holds it.
+    pub(crate) fn claim(self: &Arc<Self>) -> Option<Refresh> {
+        (!self.refreshing.swap(true, Ordering::AcqRel)).then(|| Refresh(Arc::clone(self)))
+    }
+
+    fn read(&self, store: &StateDir, account: &Assignment) -> Outcome {
+        let id = AccountId::new(&account.provider, account.account.clone());
+        let credential = match load_account(store, &id) {
+            Ok(Some(stored)) => AccountCredential::stored_at(store.clone(), id, stored),
+            Ok(None) => {
+                return Outcome::Failed {
+                    reason: NOT_STORED.to_owned(),
+                };
+            }
+            Err(error) => {
+                tracing::warn!(
+                    provider = %account.provider,
+                    account = %account.account,
+                    %error,
+                    "{NO_READING}"
+                );
+                return Outcome::Failed {
+                    reason: UNREADABLE.to_owned(),
+                };
+            }
+        };
+        match self.source.read_vault_quota(&credential) {
             Ok(Some(windows)) if !windows.is_empty() => Outcome::Read {
                 observed_at_ms: now_millis(),
                 windows,
@@ -180,11 +180,42 @@ impl VaultQuota {
     }
 }
 
-/// Lets the next refresh start once this one ends, however it ends, and
-/// clears what a refresh that ended early left marked as reading.
-struct Refreshing(Arc<VaultQuota>);
+/// The claim of the one refresh under way. Dropping it, however the refresh
+/// ends, lets the next one start and clears what it left marked as reading.
+pub(crate) struct Refresh(Arc<VaultQuota>);
 
-impl Drop for Refreshing {
+impl Refresh {
+    /// Reads each of `subscriptions` as the account store at `store` holds
+    /// it, one after another, and forgets the readings of accounts it no
+    /// longer stores. Blocks until the providers answer.
+    pub(crate) fn run(self, store: &StateDir, subscriptions: Vec<Assignment>) {
+        {
+            let kept: BTreeSet<&Assignment> = subscriptions.iter().collect();
+            let mut entries = self
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            entries.retain(|account, _| kept.contains(account));
+            for account in &subscriptions {
+                entries.entry(account.clone()).or_default().reading = true;
+            }
+        }
+        for account in subscriptions {
+            let outcome = self.0.read(store, &account);
+            let mut entries = self
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = entries.entry(account).or_default();
+            entry.reading = false;
+            entry.last = Some(outcome);
+        }
+    }
+}
+
+impl Drop for Refresh {
     fn drop(&mut self) {
         for entry in self
             .0

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { Refused } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
-import { noticeOf, type Assignment, type FleetHubAccount, type HubAccountsReply, type Login, type LoginAnswer, type LoginMethod } from "@/hub-accounts/api"
+import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type Login, type LoginAnswer, type LoginMethod } from "@/hub-accounts/api"
 import { useApp } from "@/store"
 
 const STALE_STATUS = 412
@@ -16,40 +16,44 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
 const keyOf = (account: Assignment) => `${account.provider}/${account.account}`
 
 /** Every account the hub stores, the nodes that may use each, and what each node and the hub itself last read of
- * its quota. `refresh` asks the hub to read its subscriptions, and the list is read again until no read is under way. */
+ * its quota. `refresh` asks the hub to read its subscriptions, and the list is read again while the hub reads. A
+ * failed read of the list stops that until the next `refresh`, and `refreshFailure` is what `refresh` itself
+ * last failed with, which no later read of the list clears. */
 export function useFleetHubAccounts(pollMs = READING_POLL_MS) {
   const client = useApp((state) => state.hubAccountsClient)
-  const [accounts, setAccounts] = useState<FleetHubAccount[] | null>(null)
+  const [reply, setReply] = useState<FleetReply | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
+  const [refreshFailure, setRefreshFailure] = useState<string | null>(null)
   const [asking, setAsking] = useState(false)
   const [generation, setGeneration] = useState(0)
   useEffect(() => {
     const cancel = new AbortController()
     client.fleet(cancel.signal).then(
-      (read) => { if (!cancel.signal.aborted) { setAccounts(read); setFailure(null) } },
+      (read) => { if (!cancel.signal.aborted) { setReply(read); setFailure(null) } },
       (error: unknown) => { if (!cancel.signal.aborted) setFailure(messageOf(error)) },
     )
     return () => cancel.abort()
   }, [client, generation])
   const reload = useCallback(() => setGeneration((current) => current + 1), [])
-  const reading = accounts?.some((account) => account.hub_reading?.reading) ?? false
+  const polling = reply !== null && failure === null && (reply.refreshing || reply.accounts.some((account) => account.hub_reading?.reading))
   useEffect(() => {
-    if (!reading) return
+    if (!polling) return
     const timer = setTimeout(reload, pollMs)
     return () => clearTimeout(timer)
-  }, [reading, accounts, reload, pollMs])
+  }, [polling, reply, reload, pollMs])
   const refresh = async () => {
     setAsking(true)
+    setRefreshFailure(null)
     try {
       await client.refreshFleet()
     } catch (error) {
-      setFailure(messageOf(error))
+      setRefreshFailure(messageOf(error))
     } finally {
       setAsking(false)
       reload()
     }
   }
-  return { accounts, failure, reload, refresh, busy: asking || reading }
+  return { accounts: reply?.accounts ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
 }
 
 export type AssignmentView = { state: "loading" } | { state: "failed"; message: string } | { state: "ready"; reply: HubAccountsReply }

@@ -14,11 +14,11 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_config::providers::{ProvidersConfig, resolve_display_name};
 use caudra_providers::accounts::{
-    AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow, fetch_account_usage,
-    fetch_stored_account_usage, listed_providers, pool_status,
+    AccountCredential, AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow,
+    fetch_account_usage, fetch_quota, listed_providers, pool_status,
 };
 use caudra_providers::{AgentError, Timeouts};
-use caudra_storage::accounts::{AccountName, AccountSelection};
+use caudra_storage::accounts::AccountSelection;
 use caudra_storage::auth::now_millis;
 use futures_lite::future;
 use http::StatusCode;
@@ -50,13 +50,12 @@ pub(crate) trait AccountSource: Send + Sync {
     /// Asks the provider for the account's quota and records what it
     /// reports. Blocks until the provider answers.
     fn read_quota(&self, provider: &str, account: &str) -> Result<(), AgentError>;
-    /// Asks the provider for the quota of the account this machine's
-    /// account store holds, `None` when the provider reports none. Blocks
-    /// until the provider answers.
-    fn read_stored_quota(
+    /// Asks the provider for the quota of `credential` alone, outside every
+    /// pool, `None` when the provider reports none. Blocks until the
+    /// provider answers.
+    fn read_vault_quota(
         &self,
-        provider: &str,
-        account: &AccountName,
+        credential: &AccountCredential,
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError>;
 }
 
@@ -96,16 +95,11 @@ impl AccountSource for Registry {
         future::block_on(fetch_account_usage(provider, account, Timeouts::default())).map(drop)
     }
 
-    fn read_stored_quota(
+    fn read_vault_quota(
         &self,
-        provider: &str,
-        account: &AccountName,
+        credential: &AccountCredential,
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
-        future::block_on(fetch_stored_account_usage(
-            provider,
-            account,
-            Timeouts::default(),
-        ))
+        future::block_on(fetch_quota(credential, Timeouts::default()))
     }
 }
 
@@ -467,10 +461,9 @@ mod tests {
             Ok(())
         }
 
-        fn read_stored_quota(
+        fn read_vault_quota(
             &self,
-            _: &str,
-            _: &AccountName,
+            _: &AccountCredential,
         ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
             Ok(None)
         }
@@ -661,10 +654,9 @@ mod tests {
             ))
         }
 
-        fn read_stored_quota(
+        fn read_vault_quota(
             &self,
-            _: &str,
-            _: &AccountName,
+            _: &AccountCredential,
         ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
             Ok(None)
         }

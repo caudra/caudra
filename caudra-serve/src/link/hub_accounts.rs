@@ -33,6 +33,7 @@ use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
+use tokio::task;
 
 use super::lease_work::Lent;
 use super::vault_quota::HubReading;
@@ -661,6 +662,9 @@ pub(crate) struct FleetAccount {
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct FleetReply {
     pub accounts: Vec<FleetAccount>,
+    /// The hub is reading its subscriptions' quota, from before it lists
+    /// them until the last provider answers.
+    pub refreshing: bool,
 }
 
 /// `GET /api/hub-accounts`: every account the hub stores, which nodes may
@@ -701,7 +705,10 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                 }
             })
             .collect();
-        Ok(FleetReply { accounts })
+        Ok(FleetReply {
+            accounts,
+            refreshing: quota.refreshing(),
+        })
     })
     .await;
     match answered {
@@ -713,6 +720,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
 
 /// `POST /api/hub-accounts/refresh`: asks the provider of every
 /// subscription the hub stores for its quota, and answers before they do.
+/// A request while a refresh runs joins it.
 async fn refresh_fleet(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
@@ -721,6 +729,10 @@ async fn refresh_fleet(
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
     };
+    let Some(refresh) = state.vault_quota.claim() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let store = links.store.clone();
     let subscriptions = match blocking(move || vault(&links.store)).await {
         Ok(Ok(stored)) => stored
             .into_iter()
@@ -738,7 +750,7 @@ async fn refresh_fleet(
         accounts = subscriptions.len(),
         "asked for the hub's own quota readings"
     );
-    Arc::clone(&state.vault_quota).refresh(subscriptions);
+    task::spawn_blocking(move || refresh.run(&store, subscriptions));
     StatusCode::ACCEPTED.into_response()
 }
 

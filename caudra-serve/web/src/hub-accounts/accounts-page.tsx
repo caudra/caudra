@@ -103,7 +103,7 @@ function FleetAccountCard({ account, label }: { account: FleetHubAccount; label:
 
 /** The hub's vault: every account it stores, which nodes borrow each, and what the hub and each node read of its quota. */
 export function HubAccountsPage() {
-  const { accounts, failure, refresh, reload, busy } = useFleetHubAccounts()
+  const { accounts, failure, refreshFailure, refresh, reload, busy } = useFleetHubAccounts()
   const label = useNodeLabel()
   const providers = [...new Set(accounts?.map((account) => account.provider))]
   return (
@@ -122,6 +122,7 @@ export function HubAccountsPage() {
           </>
         }
       />
+      {refreshFailure && <Notice tone="danger" role="alert" data-testid="hub-accounts-refresh-failed">{refreshFailure}</Notice>}
       {failure && <Notice tone="danger" role="alert" data-testid="hub-accounts-failed">{failure}</Notice>}
       {accounts === null && !failure && <p role="status" className="text-muted-foreground">{LOADING_HUB_ACCOUNTS}</p>}
       {accounts?.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_HUB_ACCOUNTS}</EmptyState>}

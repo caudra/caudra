@@ -1,5 +1,6 @@
 use std::fmt;
 
+use caudra_storage::StateDir;
 use caudra_storage::accounts::{
     AccountId, AccountIdentity, AccountName, StoredAccount, StoredSecret,
 };
@@ -45,6 +46,9 @@ impl From<StoredSecret> for AccountSecret {
 pub enum CredentialSource {
     /// `auth/accounts/<provider>/<name>.json`.
     Stored,
+    /// The same file in the account store at this root rather than this
+    /// process's own, as a hub reads its vault. Never pooled.
+    StoredAt(StateDir),
     /// The named environment variable.
     Env(String),
     /// The provider-level `api_key` in `providers.toml`.
@@ -65,7 +69,7 @@ pub enum SourceKind {
 impl CredentialSource {
     pub fn kind(&self) -> SourceKind {
         match self {
-            Self::Stored => SourceKind::Stored,
+            Self::Stored | Self::StoredAt(_) => SourceKind::Stored,
             Self::Env(_) => SourceKind::Env,
             Self::Config => SourceKind::Config,
             Self::Hub { .. } => SourceKind::Hub,
@@ -90,6 +94,15 @@ impl AccountCredential {
             secret: account.secret.into(),
             source: CredentialSource::Stored,
             identity: account.identity,
+        }
+    }
+
+    /// `account` as the account store at `store` holds it, which refreshes
+    /// and re-reads its tokens there.
+    pub fn stored_at(store: StateDir, id: AccountId, account: StoredAccount) -> Self {
+        Self {
+            source: CredentialSource::StoredAt(store),
+            ..Self::stored(id, account)
         }
     }
 
