@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
 import {
   CheckIcon,
   CodeIcon,
@@ -13,7 +13,7 @@ import {
 import { usePanel } from "#web/router"
 import { FollowOutput } from "#web/chat/follow-output"
 import { useMediaTarget } from "./context"
-import { frameTicket, mediaError, mediaRequest } from "./client"
+import { frameTicket, mediaError, mediaRequest, UNAVAILABLE } from "./client"
 import { CLEARED_ARTIFACT_CHOICE } from "@/media/artifacts"
 import { previewLink, type HtmlMedia } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
@@ -80,6 +80,11 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
       })
     return () => controller.abort()
   }, [hash, generation, node, instance])
+  const askAgainIfUnavailable = useEffectEvent(() => {
+    if (state.status === "failed" && state.message === UNAVAILABLE) setGeneration((value) => value + 1)
+  })
+  // A page a running call shows is stored once the call settles, which hands this view a new item.
+  useEffect(() => askAgainIfUnavailable(), [item])
   useEffect(() => {
     const change = () => {
       const entered = document.fullscreenElement === box.current
