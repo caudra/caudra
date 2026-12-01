@@ -141,9 +141,11 @@ export type FleetReply = z.infer<typeof fleetReplySchema>
 export type Login = z.infer<typeof loginSchema>
 export type LoginMethod = z.infer<typeof methodSchema>
 export type LoginChoice = z.infer<typeof choiceSchema>
+/** `keyless` assigns a custom provider's definition alone, which a key stored later under the same name never replaces. */
 export interface Assignment {
   provider: string
   account: string
+  keyless?: true
 }
 export type LoginAnswer = { pasted: string } | { api_key: string }
 export type RefusedProvider = z.infer<typeof refusedSchema>

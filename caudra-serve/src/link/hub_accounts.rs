@@ -88,10 +88,30 @@ pub(crate) const LEASE_BUSY: &str = "busy";
 const MEASURED_TENURE: Locator = Encoded([0; 16]);
 
 /// One account a node may use, by the hub's provider and account name.
+/// `keyless` names a custom provider's definition alone, which lends no
+/// credential, so a key stored under the same name later never takes its
+/// place.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Assignment {
     pub provider: String,
     pub account: AccountName,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keyless: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+impl Assignment {
+    /// What assigning `account` names.
+    pub(crate) fn of(account: &VaultAccount) -> Self {
+        Self {
+            provider: account.provider.clone(),
+            account: account.account.clone(),
+            keyless: account.kind == HubAccountKind::Keyless,
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -214,12 +234,13 @@ impl HubAccountsStore {
         self.changed.subscribe()
     }
 
-    /// Whether node `id` may use `provider`'s `account` in `tenure`.
+    /// Whether node `id` may be lent `provider`'s `account` in `tenure`,
+    /// which no keyless assignment allows.
     pub(crate) fn allows(&self, id: &str, tenure: &Locator, provider: &str, account: &str) -> bool {
         self.assigned(id, Some(tenure)).is_ok_and(|(_, assigned)| {
-            assigned
-                .iter()
-                .any(|held| held.provider == provider && held.account.as_str() == account)
+            assigned.iter().any(|held| {
+                !held.keyless && held.provider == provider && held.account.as_str() == account
+            })
         })
     }
 
@@ -448,9 +469,7 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
     };
     for held in assigned {
         let Some(account) = stored.iter().find(|account| {
-            unlendable(account, &exports).is_none()
-                && account.provider == held.provider
-                && account.account == held.account
+            unlendable(account, &exports).is_none() && Assignment::of(account) == held
         }) else {
             continue;
         };
@@ -769,10 +788,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
         let accounts = vault(&links.store)?
             .into_iter()
             .map(|account| {
-                let key = Assignment {
-                    provider: account.provider.clone(),
-                    account: account.account.clone(),
-                };
+                let key = Assignment::of(&account);
                 let unlendable = unlendable(&account, &exports);
                 FleetAccount {
                     nodes: assigned
@@ -825,10 +841,7 @@ async fn refresh_fleet(
         Ok(Ok(stored)) => stored
             .into_iter()
             .filter(|account| account.kind == HubAccountKind::Subscription)
-            .map(|account| Assignment {
-                provider: account.provider,
-                account: account.account,
-            })
+            .map(|account| Assignment::of(&account))
             .collect::<Vec<_>>(),
         Ok(Err(error)) => return Failure::from(error).into_response(),
         Err(error) => return unreadable(&error),
@@ -963,9 +976,7 @@ async fn replace(
             for wanted in &assigned {
                 let account = stored
                     .iter()
-                    .find(|account| {
-                        account.provider == wanted.provider && account.account == wanted.account
-                    })
+                    .find(|account| Assignment::of(account) == *wanted)
                     .ok_or(Failure::UnknownAccount)?;
                 if let Some(reason) = unlendable(account, &exports) {
                     return Err(Failure::NotLeasable(reason));
@@ -1033,14 +1044,18 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
         assigned
             .iter()
             .filter(|held| {
-                !stored.iter().any(|account| {
-                    account.provider == held.provider && account.account == held.account
-                })
+                !stored
+                    .iter()
+                    .any(|account| Assignment::of(account) == **held)
             })
             .map(|held| ListedAccount {
                 provider: held.provider.clone(),
                 account: held.account.to_string(),
-                kind: HubAccountKind::ApiKey,
+                kind: if held.keyless {
+                    HubAccountKind::Keyless
+                } else {
+                    HubAccountKind::ApiKey
+                },
                 leasable: true,
                 unlendable: None,
                 assigned: true,
@@ -1086,10 +1101,7 @@ fn listed(
     config: &ProvidersConfig,
     exports: &Exports,
 ) -> ListedAccount {
-    let key = Assignment {
-        provider: account.provider.clone(),
-        account: account.account.clone(),
-    };
+    let key = Assignment::of(account);
     let unlendable = unlendable(account, exports);
     ListedAccount {
         provider: account.provider.clone(),

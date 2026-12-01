@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { Refused } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
-import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-accounts/api"
+import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type ListedHubAccount, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-accounts/api"
 import { useApp } from "@/store"
 
 const STALE_STATUS = 412
@@ -17,7 +17,9 @@ export const KEY_NOT_SAVED = "The provider was added, but its key was not saved.
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const unpaired = (error: unknown) => error instanceof Refused && error.status === NOT_FOUND_STATUS && (error.details as { kind?: unknown } | undefined)?.kind === UNKNOWN_NODE_KIND
-const keyOf = (account: Assignment) => `${account.provider}/${account.account}`
+type Assignable = Pick<ListedHubAccount, "provider" | "account" | "kind">
+const assignmentOf = ({ provider, account, kind }: Assignable): Assignment => (kind === "keyless" ? { provider, account, keyless: true } : { provider, account })
+const keyOf = (account: Assignable) => `${account.kind === "keyless" ? "keyless" : "account"}:${account.provider}/${account.account}`
 
 /** Every account the hub stores, the nodes that may use each, and what each node and the hub itself last read of
  * its quota. `refresh` asks the hub to read its subscriptions, and the list is read again while the hub reads. A
@@ -93,7 +95,7 @@ export function useNodeHubAccounts(node: NodeId) {
   const accounts = view.state === "ready" ? view.reply.accounts : []
   const chosen = edited ?? new Set(accounts.filter((account) => account.assigned).map(keyOf))
 
-  const toggle = (account: Assignment, on: boolean) => {
+  const toggle = (account: Assignable, on: boolean) => {
     const next = new Set(chosen)
     if (on) next.add(keyOf(account))
     else next.delete(keyOf(account))
@@ -106,7 +108,7 @@ export function useNodeHubAccounts(node: NodeId) {
     setSaving(true)
     setFailure(null)
     try {
-      const assigned = accounts.filter((account) => edited.has(keyOf(account))).map(({ provider, account }) => ({ provider, account }))
+      const assigned = accounts.filter((account) => edited.has(keyOf(account))).map(assignmentOf)
       const reply = await client.write(node, view.reply.revision, assigned)
       setView({ state: "ready", reply })
       setEdited(null)
@@ -118,7 +120,7 @@ export function useNodeHubAccounts(node: NodeId) {
     }
   }
 
-  return { view, chosen: (account: Assignment) => chosen.has(keyOf(account)), edited: edited !== null, failure, notice, saving, toggle, save, reload }
+  return { view, chosen: (account: Assignable) => chosen.has(keyOf(account)), edited: edited !== null, failure, notice, saving, toggle, save, reload }
 }
 
 /** Every provider the hub may sign in to, read while `open`, null until read. */

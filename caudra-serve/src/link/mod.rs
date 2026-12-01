@@ -885,9 +885,15 @@ impl LinkHub {
                 observed_at_ms,
                 windows,
             };
-            links
-                .hub_accounts
-                .note_reading(&node, Assignment { provider, account }, reading);
+            links.hub_accounts.note_reading(
+                &node,
+                Assignment {
+                    provider,
+                    account,
+                    keyless: false,
+                },
+                reading,
+            );
         }));
     }
 

@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use caudra_config::providers::PROVIDERS_FILE;
 use caudra_link::control::{
-    HubAccount, HubAccountKind as WireKind, Message as ControlMessage, REFUSED_BASE_URL,
-    REFUSED_TAKEN,
+    HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, Message as ControlMessage,
+    REFUSED_BASE_URL, REFUSED_TAKEN,
 };
 use caudra_link::{HubTrust, Management};
 use caudra_providers::AgentError;
@@ -37,7 +37,7 @@ use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
 use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::hub_accounts::{
-    Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits, lent_to, managed_in,
+    Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits, lend, lent_to, managed_in,
 };
 use crate::link::hub_leases::HubLeases;
 use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
@@ -126,6 +126,9 @@ const SECRET_REASONS: [(&str, &str); 3] = [
     ("querygw", REFUSED_BASE_URL),
 ];
 const UNLENDABLE_FIELD: &str = "unlendable";
+const KEYLESS_TEST: &str =
+    "link::tests::hub_accounts::a_key_added_later_never_rides_on_a_keyless_assignment";
+const API_KEY_KIND: &str = "api_key";
 /// An account name as long as a name may be, so few fill a message.
 const LONG_NAME_BYTES: usize = 60;
 
@@ -782,6 +785,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
             .map(|index| Assignment {
                 provider: KEY_PROVIDER.to_owned(),
                 account: long_named(index),
+                keyless: false,
             })
             .collect()
     };
@@ -1101,13 +1105,91 @@ fn a_hub_shows_which_custom_provider_a_node_refused() {
         &linked.rig,
         &linked.id,
         Some(&etag(&before)),
-        json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT }]),
+        keyless_default(),
     );
     assert_eq!(given.status, StatusCode::OK, "{}", given.body);
     eventually(NEVER_REFUSED, || {
         let body: Value = serde_json::from_str(&read(&linked.rig, &linked.id).body).unwrap();
         body[REFUSED_FIELD] == json!([{ "slug": DEFINED, "code": REFUSED_TAKEN }])
     });
+    println!("{OWN_CONFIG_DONE}");
+}
+
+fn keyless_default() -> Value {
+    json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT, "keyless": true }])
+}
+
+/// A key stored later under the name of a keyless provider's one account
+/// never takes the keyless assignment's place: the hub lends it only once
+/// the key's account is assigned itself.
+#[test]
+fn a_key_added_later_never_rides_on_a_keyless_assignment() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(KEYLESS_TEST, &[]);
+        return;
+    }
+    let linked = managed(TestNode::local(Arc::default()));
+    let added = add_provider(&linked.rig, DEFINED_URL);
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let before = read(&linked.rig, &linked.id);
+    let given = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&before)),
+        keyless_default(),
+    );
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    store(&linked.rig, DEFINED, KEYLESS_ACCOUNT, key(KEY));
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+
+    let before_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None);
+    let listed = read(&linked.rig, &linked.id);
+    let keyed = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&listed)),
+        json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT }]),
+    );
+    let after_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None);
+
+    assert_eq!(
+        before_assigned,
+        LeaseOutcome::Refused {
+            code: LEASE_NOT_ASSIGNED.to_owned()
+        }
+    );
+    let listed: Value = serde_json::from_str(&listed.body).unwrap();
+    let mut rows: Vec<(String, bool)> = listed[ACCOUNTS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|account| account["provider"] == DEFINED)
+        .map(|account| {
+            (
+                account["kind"].as_str().unwrap().to_owned(),
+                account["assigned"] == true,
+            )
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            (API_KEY_KIND.to_owned(), false),
+            (KEYLESS_KIND.to_owned(), true)
+        ]
+    );
+    assert_eq!(keyed.status, StatusCode::OK, "{}", keyed.body);
+    assert!(
+        matches!(
+            after_assigned,
+            LeaseOutcome::Granted {
+                grant: LeaseGrant::ApiKey { .. },
+                ..
+            }
+        ),
+        "{after_assigned:?}"
+    );
     println!("{OWN_CONFIG_DONE}");
 }
 
@@ -1153,6 +1235,7 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
         .map(|(slug, _)| Assignment {
             provider: (*slug).to_owned(),
             account: work_name(),
+            keyless: false,
         })
         .collect();
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());

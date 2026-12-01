@@ -56,7 +56,7 @@ export function NodeHubAccounts({ node }: { node: NodeId }) {
             const shared = sharedWith(account.shared_with)
             const chosen = form.chosen(account)
             return (
-              <li key={`${account.provider}/${account.account}`} className="flex flex-col gap-1 py-1">
+              <li key={`${account.kind}:${account.provider}/${account.account}`} className="flex flex-col gap-1 py-1">
                 <label className="flex min-h-11 flex-wrap items-center gap-2">
                   <input
                     type="checkbox"

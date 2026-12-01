@@ -299,6 +299,22 @@ test("a node's assignment saves the checked accounts against the revision read, 
   expect(document.querySelector<HTMLInputElement>('input[data-account="anthropic/work"]')?.checked).toBe(true)
 })
 
+test("a keyless account saves as keyless, apart from a key stored under the same name", async () => {
+  const listing: HubAccountsReply = {
+    ...LISTING,
+    accounts: [
+      { provider: "ninfer", account: "default", kind: "keyless", leasable: true, assigned: true, shared_with: 0, ...THRESHOLDS },
+      { provider: "ninfer", account: "default", kind: "api_key", leasable: true, assigned: false, shared_with: 0, ...THRESHOLDS },
+    ],
+  }
+  const { sent } = await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json(listing) : undefined))
+
+  await act(async () => document.querySelectorAll<HTMLInputElement>('input[data-account="ninfer/default"]')[1]!.click())
+  await click("save-hub-accounts")
+
+  expect(sent[0]?.body).toEqual({ assigned: [{ provider: "ninfer", account: "default", keyless: true }, { provider: "ninfer", account: "default" }] })
+})
+
 test("an assignment saved over another change says to reload", async () => {
   await mount(<NodeHubAccounts node={GPU} />, ({ path, method }) => {
     if (path !== hubAccountsPath(GPU)) return undefined
