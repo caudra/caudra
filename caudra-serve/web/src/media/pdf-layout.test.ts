@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { AUTO_THUMBNAILS_HEIGHT, anchorAt, anchoredAt, mostShown, showsThumbnails, type Pages, type ThumbnailChoice } from "./pdf-layout"
+import { AUTO_THUMBNAILS_HEIGHT, AUTO_THUMBNAILS_WIDTH, anchorAt, anchoredAt, mostShown, showsThumbnails, type Pages, type ThumbnailChoice } from "./pdf-layout"
 
 const GAP = 16
 
@@ -29,12 +29,15 @@ test("the view keeps its place in a page that grows above it", () => {
   expect((restored - after.top(1)) / (after.bottom(1) - after.top(1))).toBeCloseTo((at - before.top(1)) / 500)
 })
 
-test.each<[string, ThumbnailChoice, number, number, boolean]>([
-  ["opens on its own for pages in a tall view", "auto", 2, AUTO_THUMBNAILS_HEIGHT, true],
-  ["stays shut for a single page", "auto", 1, AUTO_THUMBNAILS_HEIGHT, false],
-  ["stays shut in a short view", "auto", 2, AUTO_THUMBNAILS_HEIGHT - 1, false],
-  ["stays open once opened", "open", 1, 0, true],
-  ["stays shut once closed", "closed", 2, AUTO_THUMBNAILS_HEIGHT, false]
-])("the thumbnail strip %s", (_case, choice, pages, height, shown) => {
-  expect(showsThumbnails(choice, pages, height)).toBe(shown)
+const ROOM = { width: AUTO_THUMBNAILS_WIDTH, height: AUTO_THUMBNAILS_HEIGHT }
+
+test.each<[string, ThumbnailChoice, number, { width: number; height: number }, boolean]>([
+  ["opens on its own for pages in a large view", "auto", 2, ROOM, true],
+  ["stays shut for a single page", "auto", 1, ROOM, false],
+  ["stays shut in a short view", "auto", 2, { ...ROOM, height: AUTO_THUMBNAILS_HEIGHT - 1 }, false],
+  ["stays shut in a narrow view", "auto", 2, { ...ROOM, width: AUTO_THUMBNAILS_WIDTH - 1 }, false],
+  ["stays open once opened", "open", 1, { width: 0, height: 0 }, true],
+  ["stays shut once closed", "closed", 2, ROOM, false]
+])("the thumbnail strip %s", (_case, choice, pages, room, shown) => {
+  expect(showsThumbnails(choice, pages, room)).toBe(shown)
 })

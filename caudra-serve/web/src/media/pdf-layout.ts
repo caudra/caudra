@@ -1,6 +1,9 @@
 /** The least height of the pages' view that fits about three thumbnails, from which the strip
  * opens on its own. */
 export const AUTO_THUMBNAILS_HEIGHT = 480
+/** The least width of the room the strip and the pages share from which the strip opens on its
+ * own, so the pages keep most of it. */
+export const AUTO_THUMBNAILS_WIDTH = 640
 export const THUMBNAIL_CHOICES = ["auto", "open", "closed"] as const
 /** Whether the thumbnail strip shows: as the viewer's height and the PDF's pages call for, until
  * this browser opens or closes it. */
@@ -64,8 +67,9 @@ export function reveal(scroller: HTMLElement, element: Element, margin?: number)
   scroller.scrollTop += margin !== undefined || box.top < top ? box.top - top - (margin ?? 0) : box.bottom - top - scroller.clientHeight
 }
 
-/** Whether the thumbnail strip shows under `choice`, for a PDF of `pages` pages in a view `height`
- * pixels tall. */
-export function showsThumbnails(choice: ThumbnailChoice, pages: number, height: number): boolean {
-  return choice === "auto" ? pages > 1 && height >= AUTO_THUMBNAILS_HEIGHT : choice === "open"
+/** Whether the thumbnail strip shows under `choice`, for a PDF of `pages` pages in a `room` the
+ * strip shares with the pages. */
+export function showsThumbnails(choice: ThumbnailChoice, pages: number, room: { width: number; height: number }): boolean {
+  if (choice !== "auto") return choice === "open"
+  return pages > 1 && room.height >= AUTO_THUMBNAILS_HEIGHT && room.width >= AUTO_THUMBNAILS_WIDTH
 }

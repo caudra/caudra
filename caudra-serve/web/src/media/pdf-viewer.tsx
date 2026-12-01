@@ -330,7 +330,8 @@ export default function PdfViewer({
   const setPage = onPage ?? setOwnPage
   const [zoom, setZoom] = useState(1)
   const [width, setWidth] = useState(600)
-  const [height, setHeight] = useState(0)
+  /** The size of the room the thumbnail strip and the pages share. */
+  const [room, setRoom] = useState({ width: 0, height: 0 })
   /** Each page's height to its width, once the page has loaded. */
   const [ratios, setRatios] = useState<ReadonlyMap<number, number>>(new Map())
   const [finding, setFinding] = useState(false)
@@ -340,6 +341,7 @@ export default function PdfViewer({
   const [match, setMatch] = useState(0)
   /** Counts each step to a match, so the view goes to it even when it was the match before. */
   const [revision, setRevision] = useState(0)
+  const body = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const findInput = useRef<HTMLInputElement>(null)
   const findButton = useRef<HTMLButtonElement>(null)
@@ -352,7 +354,7 @@ export default function PdfViewer({
   /** Where the view's top edge sits, which it keeps while pages change size. */
   const anchor = useRef<Anchor | null>(null)
   const thumbnailChoice = thumbnailSetting.use()
-  const thumbnails = showsThumbnails(thumbnailChoice, document?.numPages ?? 0, height)
+  const thumbnails = showsThumbnails(thumbnailChoice, document?.numPages ?? 0, room)
   const pageWidth = Math.min(width, 1000) * zoom
   const estimate = ratios.get(1) ?? A4_RATIO
   const term = finding ? query.trim() : ""
@@ -434,12 +436,15 @@ export default function PdfViewer({
     }
   }, [url, version, data, sourceError, reloads])
   useEffect(() => {
-    if (!stage.current) return
-    const observer = new ResizeObserver(([entry]) => {
-      setWidth(Math.max(120, entry.contentRect.width - 32))
-      setHeight(entry.target.clientHeight)
+    if (!stage.current || !body.current) return
+    const observer = new ResizeObserver((entries) => {
+      for (const { target, contentRect } of entries) {
+        if (target === stage.current) setWidth(Math.max(120, contentRect.width - 32))
+        else setRoom({ width: target.clientWidth, height: target.clientHeight })
+      }
     })
     observer.observe(stage.current)
+    observer.observe(body.current)
     return () => observer.disconnect()
   }, [document])
   useLayoutEffect(() => {
@@ -689,7 +694,7 @@ export default function PdfViewer({
           Loading PDF…
         </p>
       )}
-      <div className="pdf-body">
+      <div ref={body} className="pdf-body">
         {document && thumbnails && (
           <nav className="pdf-thumbnails" aria-label="PDF pages">
             {Array.from({ length: document.numPages }, (_, index) => (
