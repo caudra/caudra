@@ -483,6 +483,7 @@ fn commission_mail(
         cause: None,
         chain: commission.chain.clone(),
         commission: Some(tag),
+        thread: None,
     }
 }
 
@@ -2145,6 +2146,7 @@ mod tests {
                     cause: None,
                     chain: None,
                     commission: None,
+                    thread: None,
                 }
             };
             forged.sender.handle = Some(ASSIGNEE.into());

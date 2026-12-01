@@ -162,6 +162,20 @@ CREATE TABLE workflow_run_events (
     };
 }
 
+/// Undoes schema 64.
+#[cfg(test)]
+macro_rules! mail_requests_downgrade {
+    () => {
+        concat!(
+            "DROP INDEX messages_thread; ALTER TABLE messages DROP COLUMN sender_principal; \
+             ALTER TABLE messages DROP COLUMN skipped; \
+             ALTER TABLE messages DROP COLUMN parent_seq; \
+             ALTER TABLE messages DROP COLUMN root_seq; DROP TABLE mail_requests;",
+            crate::mail_ingress::idempotency_table_v58!()
+        )
+    };
+}
+
 /// Undoes schema 63.
 #[cfg(test)]
 macro_rules! browser_profiles_downgrade {
@@ -228,9 +242,10 @@ macro_rules! workflows_downgrade {
         )
     };
 }
-/// Undoes schemas 63 to 60.
+/// Undoes schemas 64 to 60.
 #[cfg(test)]
 pub(crate) const WORKFLOWS_DOWNGRADE: &str = concat!(
+    mail_requests_downgrade!(),
     browser_profiles_downgrade!(),
     memory_downgrade!(),
     turn_invocations_downgrade!(),
@@ -312,12 +327,13 @@ macro_rules! tool_call_record_downgrade {
     };
 }
 
-/// Undoes schemas 63 to 52, for the tests here and in the modules below that
+/// Undoes schemas 64 to 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
     () => {
         concat!(
+            mail_requests_downgrade!(),
             browser_profiles_downgrade!(),
             memory_downgrade!(),
             turn_invocations_downgrade!(),
@@ -390,7 +406,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 63;
+const SCHEMA_VERSION: i64 = 64;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1316,6 +1332,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 63,
         sql: crate::browser_profiles::TABLES,
     },
+    Migration {
+        from: 63,
+        to: 64,
+        sql: "",
+    },
 ];
 
 /// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
@@ -1691,7 +1712,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}{CALL_AND_TURN_RECORDS}{}{}{SESSIONS_LISTING_INDEX}{}{}{TURN_INVOCATIONS}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1724,7 +1745,8 @@ fn full_schema() -> String {
         MESSAGING_SCHEMA.concat(),
         crate::worktree_origins::TABLE,
         MEMORY_SCHEMA.concat(),
-        crate::browser_profiles::TABLES
+        crate::browser_profiles::TABLES,
+        MAIL_REQUESTS_SCHEMA.concat()
     )
 }
 
@@ -1741,6 +1763,14 @@ const MESSAGING_SCHEMA: [&str; 10] = [
     crate::mail_events::TABLES,
     crate::commission_spans::TABLE,
 ];
+
+/// What schema 64 adds: retry keys, which replace schema 58's request ids,
+/// and topic threads.
+const MAIL_REQUESTS_SCHEMA: [&str; 2] = [
+    crate::messages::requests::TABLE,
+    crate::messages::THREAD_COLUMNS,
+];
+const DROP_MAIL_IDEMPOTENCY: &str = "DROP TABLE mail_idempotency;";
 
 /// What schema 62 adds for memory, in order: learning run outcomes, dreams,
 /// the topic index, summary watermarks, and hub sync.
@@ -7124,9 +7154,16 @@ fn migrate_to_current(
             for sql in MESSAGING_SCHEMA {
                 transaction.execute_batch(sql)?;
             }
+            transaction.execute_batch(crate::mail_ingress::IDEMPOTENCY_TABLE_V58)?;
         }
         if step.to == 62 {
             for sql in MEMORY_MIGRATION {
+                transaction.execute_batch(sql)?;
+            }
+        }
+        if step.to == 64 {
+            transaction.execute_batch(DROP_MAIL_IDEMPOTENCY)?;
+            for sql in MAIL_REQUESTS_SCHEMA {
                 transaction.execute_batch(sql)?;
             }
         }
@@ -8961,6 +8998,7 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const WORKTREE_ORIGINS_DOWNGRADE: &str = concat!(
+        mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -8968,9 +9006,16 @@ mod tests {
         worktree_origins_downgrade!()
     );
     const WORKTREE_ORIGINS_PREVIOUS_SCHEMA: i64 = 58;
-    const BROWSER_PROFILES_DOWNGRADE: &str = browser_profiles_downgrade!();
+    const MAIL_REQUESTS_DOWNGRADE: &str = mail_requests_downgrade!();
+    const MAIL_REQUESTS_PREVIOUS_SCHEMA: i64 = 63;
+    const BROWSER_PROFILES_DOWNGRADE: &str =
+        concat!(mail_requests_downgrade!(), browser_profiles_downgrade!());
     const BROWSER_PROFILES_PREVIOUS_SCHEMA: i64 = 62;
-    const MEMORY_DOWNGRADE: &str = concat!(browser_profiles_downgrade!(), memory_downgrade!());
+    const MEMORY_DOWNGRADE: &str = concat!(
+        mail_requests_downgrade!(),
+        browser_profiles_downgrade!(),
+        memory_downgrade!()
+    );
     const MEMORY_PREVIOUS_SCHEMA: i64 = 61;
     const BACKFILLED_THROUGH: &str =
         "a line built before schema 62 must know the entries written by then";
@@ -8979,6 +9024,7 @@ mod tests {
         "an entry stored before schema 62 must load with its body and no provenance";
     const OLD_RUN_KEPT: &str = "a run stored before schema 62 must load with empty counts";
     const MESSAGING_DOWNGRADE: &str = concat!(
+        mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -8994,6 +9040,7 @@ mod tests {
     const JOURNAL_CURRENT: &str = "current";
     const JOURNAL_STALE: &str = "stale";
     const BOARD_DOWNGRADE: &str = concat!(
+        mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -9005,6 +9052,7 @@ mod tests {
     );
     const BOARD_PREVIOUS_SCHEMA: i64 = 54;
     const COMMIT_ORIGINS_DOWNGRADE: &str = concat!(
+        mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -9017,6 +9065,7 @@ mod tests {
     );
     const COMMIT_ORIGINS_PREVIOUS_SCHEMA: i64 = 53;
     const TOOL_CALL_RECORD_DOWNGRADE: &str = concat!(
+        mail_requests_downgrade!(),
         browser_profiles_downgrade!(),
         memory_downgrade!(),
         turn_invocations_downgrade!(),
@@ -16932,6 +16981,32 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn mail_requests_migration_matches_a_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(MAIL_REQUESTS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", MAIL_REQUESTS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test]
     fn browser_profiles_migration_adds_the_tables_and_backs_up_the_old_schema() {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -17040,6 +17115,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                mail_requests_downgrade!(),
                 browser_profiles_downgrade!(),
                 memory_downgrade!(),
                 turn_invocations_downgrade!(),
@@ -17394,6 +17470,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         database
             .connection
             .execute_batch(concat!(
+                mail_requests_downgrade!(),
                 browser_profiles_downgrade!(),
                 memory_downgrade!(),
                 turn_invocations_downgrade!()
@@ -18184,6 +18261,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(&MAIL_REQUESTS_SCHEMA.concat(), "")
                     .replace(&MEMORY_SCHEMA.concat(), "")
                     .replace(crate::browser_profiles::TABLES, "")
                     .replace(TURN_INVOCATIONS, "")
@@ -18317,6 +18395,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(&MAIL_REQUESTS_SCHEMA.concat(), "")
                     .replace(&MEMORY_SCHEMA.concat(), "")
                     .replace(crate::browser_profiles::TABLES, "")
                     .replace(TURN_INVOCATIONS, "")

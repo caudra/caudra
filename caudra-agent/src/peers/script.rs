@@ -110,7 +110,7 @@ pub(super) mod tests {
         command: MailCommand,
     ) -> Result<PublishReceipt, String> {
         match hub.command(hub.hub().clone(), command).await {
-            CommandAnswer::Receipt { receipt } => Ok(receipt),
+            CommandAnswer::Receipt { receipt, .. } => Ok(receipt),
             CommandAnswer::Refused { reason } => Err(reason),
             answer => panic!("{NOT_A_RECEIPT}: {answer:?}"),
         }
@@ -121,6 +121,7 @@ pub(super) mod tests {
             from: label.into(),
             to: to.into(),
             text: text.into(),
+            key: None,
         }
     }
 
@@ -129,6 +130,7 @@ pub(super) mod tests {
             from: label.into(),
             topic: topic.into(),
             text: text.into(),
+            key: None,
         }
     }
 

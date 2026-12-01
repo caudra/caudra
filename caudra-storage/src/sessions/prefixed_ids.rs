@@ -1268,6 +1268,7 @@ mod tests {
         connection.execute_batch(&full_schema()).unwrap();
         connection
             .execute_batch(concat!(
+                mail_requests_downgrade!(),
                 browser_profiles_downgrade!(),
                 memory_downgrade!(),
                 turn_invocations_downgrade!(),

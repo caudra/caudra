@@ -22,7 +22,7 @@ import {
   type Unlisted,
 } from "@/inbox/api"
 import { InboxList, NEEDS_APPROVAL } from "#web/inbox/inbox-panel"
-import { COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_OFF, NO_PAUSED_WORK, SECTIONS, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
+import { COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_OFF, NO_PAUSED_WORK, SECTIONS, threadContext, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
 import { GUIDANCE_QUEUED } from "#web/watch/commission-guide"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
@@ -36,6 +36,7 @@ const TOKEN = 11
 const REVISION = "0123456789abcdef"
 const TEXT = "Build 1042 failed"
 const MACHINE = "laptop"
+const THREAD_TOPIC = "ci.failures"
 const ITEM = '[data-testid="inbox-item"]'
 const COMMISSION_ITEM = '[data-testid="commission-item"]'
 const COMMISSION_ID = "com_01m74j70wseejvse8rx38arjz7"
@@ -241,6 +242,21 @@ test.each([
   await act(() => store.getState().refreshInbox())
 
   expect(document.querySelector(ITEM)?.querySelector('[data-testid="inbox-reason"]')?.textContent).toBe(reason)
+})
+
+test("a held thread reply names its thread, and reviewing it decides nothing", async () => {
+  const reply: InboxItem = { ...HELD, sender: { ...HELD.sender!, thread_topic: THREAD_TOPIC } }
+  const hub = fakeHub({ [INBOX_PATH]: page([reply]) })
+  const store = hubStore(hub.fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  expect(byTestId("inbox-thread")?.textContent).toBe(threadContext(reply.sender!)!)
+
+  await click(byTestId("review-held"))
+
+  expect(byTestId("held-thread")?.textContent).toContain(THREAD_TOPIC)
+  expect(hub.asked.filter((asked) => asked.method !== "GET")).toEqual([])
+  expect(store.getState().inboxListing).toMatchObject({ kind: "listed", items: [reply] })
 })
 
 test("approving a held message sends the review's token and revision, then says so after the item leaves", async () => {

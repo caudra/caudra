@@ -33,7 +33,7 @@ use crate::components::document_view::{DocumentMouse, DocumentView, MAX_ROWS, Pa
 use crate::components::key_freshness::{self, KeyFreshness};
 use crate::components::keybindings::key;
 use crate::components::modal::{FooterHits, FooterLine, Modal};
-use crate::components::peer_card::{ON_MACHINE, external_sender, screening_line};
+use crate::components::peer_card::{ON_MACHINE, external_sender, reply_count, screening_line};
 use crate::components::{Overlay, field_styles, hover_style, input_text_style};
 use crate::pointer;
 use crate::repaint::Cadence;
@@ -108,6 +108,10 @@ const MESSAGES_NOUN: &str = "messages";
 const RECIPIENT_PREFIX: &str = "  ";
 const OLDER_HINT: &str = "Older messages are stored. Press o to load them.";
 const START_HINT: &str = "Start of this channel's stored messages.";
+const THREAD_START_HINT: &str = "Start of this thread.";
+const THREAD_HEADER: &str = "Thread: its first message and every reply";
+const OPEN_THREAD_LABEL: &str = " Open thread";
+const CLOSE_THREAD_LABEL: &str = " Back to topic";
 const LEFT_OUT_HINT: &str = "Earlier stored messages are left out of this view.";
 const HINT_ROWS: usize = 1;
 const GAP_ROWS: usize = 1;
@@ -145,7 +149,7 @@ const POLICIES: [InboundPolicy; 4] = [
     InboundPolicy::Hold,
     InboundPolicy::Refuse,
 ];
-const BINDINGS: [(Command, KeyCode, KeyModifiers, &str, &str); 15] = [
+const BINDINGS: [(Command, KeyCode, KeyModifiers, &str, &str); 17] = [
     (
         Command::Sessions,
         KeyCode::Char('1'),
@@ -215,6 +219,20 @@ const BINDINGS: [(Command, KeyCode, KeyModifiers, &str, &str); 15] = [
         KeyModifiers::NONE,
         "o",
         " Older",
+    ),
+    (
+        Command::Thread,
+        KeyCode::Char('t'),
+        KeyModifiers::NONE,
+        "t",
+        " Next thread",
+    ),
+    (
+        Command::PreviousThread,
+        KeyCode::Char('T'),
+        KeyModifiers::NONE,
+        "T",
+        " Previous thread",
     ),
     (
         Command::Subscribe,
@@ -308,6 +326,9 @@ impl SubscriptionChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageRequest {
     pub channel: MessageChannel,
+    /// The first message of the topic thread read instead of the whole
+    /// channel.
+    pub thread: Option<i64>,
     pub before: Option<i64>,
 }
 
@@ -323,6 +344,8 @@ enum Command {
     CopyTarget,
     Policy,
     Older,
+    Thread,
+    PreviousThread,
     Subscribe,
     Approve,
     Reject,
@@ -490,6 +513,14 @@ struct History {
     channels_error: Option<String>,
     page_error: Option<(PageRequest, String)>,
     topics_only: bool,
+    /// The first message of the topic thread the reader shows instead of
+    /// its channel.
+    thread: Option<i64>,
+    /// The thread starter `t` marked, which Enter opens.
+    picked: Option<i64>,
+    /// The topic page and reader an open thread replaced, which Esc brings
+    /// back.
+    topic: Option<(LoadedPage, Reader)>,
 }
 
 impl History {
@@ -535,9 +566,19 @@ impl ChannelRow {
 
 struct LoadedPage {
     channel: MessageChannel,
+    thread: Option<i64>,
     messages: BTreeMap<i64, ChannelMessage>,
     older: Option<i64>,
     capped: bool,
+    /// The shown messages that start threads with replies, oldest first.
+    starters: Vec<ThreadStarter>,
+}
+
+/// Where a thread's first message sits in the reader's text.
+struct ThreadStarter {
+    seq: i64,
+    line: usize,
+    row: usize,
 }
 
 impl LoadedPage {
@@ -588,18 +629,34 @@ impl LoadedPage {
                 break;
             }
             remaining -= rows;
-            blocks.push(block);
+            let starts = self.thread.is_none() && message.replies > 0;
+            blocks.push((starts.then_some(message.seq), block));
         }
         let hint = if self.capped {
             LEFT_OUT_HINT
         } else if self.older.is_some() {
             OLDER_HINT
+        } else if self.thread.is_some() {
+            THREAD_START_HINT
         } else {
             START_HINT
         };
-        blocks.push(hint.to_owned());
+        blocks.push((None, hint.to_owned()));
         blocks.reverse();
-        blocks.join("\n\n")
+        self.starters.clear();
+        let (mut line, mut row) = (0, 0);
+        for (seq, block) in &blocks {
+            if let Some(seq) = *seq {
+                self.starters.push(ThreadStarter { seq, line, row });
+            }
+            line += block.split('\n').count() + GAP_ROWS;
+            row += painted_rows(block) + GAP_ROWS;
+        }
+        blocks
+            .into_iter()
+            .map(|(_, block)| block)
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 }
 
@@ -1172,6 +1229,7 @@ impl PeerManager {
     fn newest_page(&self) -> Option<PageRequest> {
         self.selected_channel().map(|channel| PageRequest {
             channel,
+            thread: self.history.thread,
             before: None,
         })
     }
@@ -1186,6 +1244,7 @@ impl PeerManager {
             .filter(|page| !page.capped && self.history.request.is_none())?;
         Some(PageRequest {
             channel: page.channel.clone(),
+            thread: page.thread,
             before: Some(page.older?),
         })
     }
@@ -1205,13 +1264,104 @@ impl PeerManager {
         }
     }
 
-    /// Forgets the loaded messages and any page asked for.
+    /// Forgets the loaded messages, the thread they were of, and any page
+    /// asked for.
     fn clear_page(&mut self) {
         self.history.page = None;
         self.history.request = None;
         self.history.refresh = false;
         self.history.page_error = None;
+        self.history.thread = None;
+        self.history.picked = None;
+        self.history.topic = None;
         self.message_reader = Reader::default();
+    }
+
+    /// Marks the next `older` or newer thread starter shown and scrolls the
+    /// reader to it. It moves on from the marked one while that is on
+    /// screen, else starts from the screen's last or first row, and wraps
+    /// around past either end.
+    fn pick_thread(&mut self, older: bool) {
+        let Some(page) = self
+            .history
+            .page
+            .as_ref()
+            .filter(|page| page.thread.is_none())
+        else {
+            return;
+        };
+        let starters = &page.starters;
+        let visible = self.message_reader.document.visible();
+        let marked = starters.iter().position(|starter| {
+            Some(starter.seq) == self.history.picked && visible.contains(&starter.row)
+        });
+        let next = match (marked, older) {
+            (Some(index), true) => index.checked_sub(1),
+            (Some(index), false) => Some(index + 1).filter(|next| *next < starters.len()),
+            (None, true) => starters
+                .iter()
+                .rposition(|starter| starter.row < visible.end),
+            (None, false) => starters
+                .iter()
+                .position(|starter| starter.row >= visible.start),
+        };
+        let wrapped = if older {
+            starters.len().checked_sub(1)
+        } else {
+            Some(0)
+        };
+        let Some(next) = next.or(wrapped).and_then(|index| starters.get(index)) else {
+            return;
+        };
+        self.history.picked = Some(next.seq);
+        self.browser_mut().pane = Pane::Detail;
+        if let Some(row) = self.show_pick() {
+            self.message_reader.document.reveal(row);
+        }
+        self.invalidate_layout();
+    }
+
+    /// Highlights the marked thread starter and answers its row, or forgets
+    /// it once the reader no longer shows it.
+    fn show_pick(&mut self) -> Option<usize> {
+        let starter = self.history.page.as_ref().and_then(|page| {
+            page.starters
+                .iter()
+                .find(|starter| Some(starter.seq) == self.history.picked)
+                .map(|starter| (starter.line, starter.row))
+        });
+        if starter.is_none() {
+            self.history.picked = None;
+        }
+        self.message_reader.highlight(starter.map(|(line, _)| line));
+        starter.map(|(_, row)| row)
+    }
+
+    /// Shows the thread `root` starts in place of its topic, keeping the
+    /// topic's loaded pages and where the reader was, or the topic again as
+    /// it was left with that thread marked.
+    fn show_thread(&mut self, root: i64, open: bool) {
+        let topic = if open {
+            let reader = mem::take(&mut self.message_reader);
+            self.history.page.take().map(|page| (page, reader))
+        } else {
+            self.history.topic.take()
+        };
+        self.clear_page();
+        if open {
+            self.history.thread = Some(root);
+            self.history.topic = topic;
+        } else {
+            self.history.picked = Some(root);
+            if let Some((page, reader)) = topic {
+                self.history.page = Some(page);
+                self.message_reader = reader;
+                self.show_pick();
+            }
+        }
+        self.history.request = self.newest_page();
+        self.feedback = None;
+        self.invalidate_layout();
     }
 
     fn load_selected(&mut self) {
@@ -1239,7 +1389,7 @@ impl PeerManager {
             .collect();
         let rows = self.message_reader.document.rows();
         let (page, first) = match &mut self.history.page {
-            Some(page) if page.channel == request.channel => {
+            Some(page) if page.channel == request.channel && page.thread == request.thread => {
                 if !page.merge(request.before.is_some(), incoming, before) {
                     return;
                 }
@@ -1248,9 +1398,11 @@ impl PeerManager {
             slot => (
                 slot.insert(LoadedPage {
                     channel: request.channel.clone(),
+                    thread: request.thread,
                     messages: incoming,
                     older: before,
                     capped: false,
+                    starters: Vec::new(),
                 }),
                 true,
             ),
@@ -1265,6 +1417,9 @@ impl PeerManager {
                 let added = self.message_reader.document.rows() - rows;
                 self.message_reader.document.insert_above(added);
             }
+        }
+        if let Some(row) = self.show_pick().filter(|_| first) {
+            self.message_reader.document.reveal(row);
         }
     }
 
@@ -1665,9 +1820,13 @@ impl PeerManager {
         {
             return PeerManagerAction::Consumed;
         }
+        let modifiers = match event.code {
+            KeyCode::Char(key) if key.is_uppercase() => event.modifiers - KeyModifiers::SHIFT,
+            _ => event.modifiers,
+        };
         if let Some((command, _, _, _, _)) = BINDINGS
             .iter()
-            .find(|(_, code, modifiers, _, _)| *code == event.code && *modifiers == event.modifiers)
+            .find(|(_, code, bound, _, _)| *code == event.code && *bound == modifiers)
         {
             return self.command(command.clone());
         }
@@ -1929,6 +2088,9 @@ impl PeerManager {
                     self.invalidate_layout();
                 }
             }
+            Command::Thread if self.history_visible() => self.pick_thread(true),
+            Command::PreviousThread if self.history_visible() => self.pick_thread(false),
+            Command::Thread | Command::PreviousThread => {}
             Command::Subscribe => {
                 if let Some(change) = self.subscription_toggle() {
                     self.freshness.barrier();
@@ -1954,7 +2116,9 @@ impl PeerManager {
                 }
             }
             Command::Back => {
-                if self.browser().pane == Pane::Detail {
+                if let Some(root) = self.history.thread.filter(|_| self.history_visible()) {
+                    self.show_thread(root, false);
+                } else if self.browser().pane == Pane::Detail {
                     self.browser_mut().pane = Pane::List;
                     self.invalidate_layout();
                 } else if !self.browser().filter.is_empty() {
@@ -1978,6 +2142,10 @@ impl PeerManager {
         {
             return PeerManagerAction::Consumed;
         }
+        if let Some(root) = self.opens_thread() {
+            self.show_thread(root, true);
+            return PeerManagerAction::Consumed;
+        }
         self.browser_mut().pane = Pane::Detail;
         if self.active != PeerView::Held {
             self.invalidate_layout();
@@ -1996,6 +2164,21 @@ impl PeerManager {
         self.freshness.barrier();
         self.invalidate_layout();
         PeerManagerAction::Review(summary.message_id)
+    }
+
+    /// The thread Enter opens: the one `t` marked, while the reader has focus.
+    fn opens_thread(&self) -> Option<i64> {
+        self.history
+            .picked
+            .filter(|_| self.history_visible() && self.message_browser.pane == Pane::Detail)
+    }
+
+    /// Whether `t` has a thread starter to mark.
+    fn offers_threads(&self) -> bool {
+        self.history
+            .page
+            .as_ref()
+            .is_some_and(|page| page.thread.is_none() && !page.starters.is_empty())
     }
 
     fn review_current(&self) -> bool {
@@ -2632,9 +2815,13 @@ impl PeerManager {
             return;
         }
         if self.active == PeerView::Messages {
-            let header = self
-                .selected_row()
-                .map(|row| format!("{}\n{}", row.name, row.detail));
+            let header = self.selected_row().map(|row| {
+                let detail = match self.history.thread {
+                    Some(_) => THREAD_HEADER,
+                    None => &row.detail,
+                };
+                format!("{}\n{detail}", row.name)
+            });
             if let Some(header) = &header {
                 let rows = wrapped_height(header, area.width)
                     .min(area.height.saturating_sub(MIN_BODY_ROWS));
@@ -2895,6 +3082,9 @@ impl PeerManager {
                 if self.older_page().is_some() {
                     commands.push(Command::Older);
                 }
+                if self.offers_threads() {
+                    commands.push(Command::Thread);
+                }
                 commands.push(Command::Refresh);
             }
         }
@@ -2983,6 +3173,10 @@ impl PeerManager {
                     .map_or(*description, |change| change_label(&change))
                     .to_owned(),
                 Command::Activate if self.active == PeerView::Held => " Review".to_owned(),
+                Command::Activate if self.opens_thread().is_some() => OPEN_THREAD_LABEL.to_owned(),
+                Command::Back if self.history.thread.is_some() && self.history_visible() => {
+                    CLOSE_THREAD_LABEL.to_owned()
+                }
                 Command::Focus if self.panel.is_some() => NEXT_LABEL.to_owned(),
                 Command::Subscribe => self
                     .subscription_toggle()
@@ -3137,8 +3331,12 @@ fn message_block(message: &ChannelMessage) -> String {
     if message.own {
         sender = format!("{sender} ({THIS_SESSION})");
     }
+    let replies = match message.replies {
+        0 => String::new(),
+        replies => format!("{SEPARATOR}{}", reply_count(replies)),
+    };
     let mut block = format!(
-        "{sender}{SEPARATOR}{}{SEPARATOR}{}\n{}",
+        "{sender}{SEPARATOR}{}{SEPARATOR}{}{replies}\n{}",
         local_time(message.sent_ms),
         literal(&message.audience.to_string(), false),
         literal(&message.text, true)
@@ -3388,13 +3586,13 @@ mod tests {
         GROUPS_HINT, GROUPS_LABEL, HISTORY_FAILED, HISTORY_POLL, HISTORY_STATUS, LEFT_OUT_HINT,
         LIST_SEPARATOR, LOADING_HISTORY, LoadedPage, MAX_LITERAL_COLS, MAX_ROWS, NAME_IN_USE,
         NAME_LABEL, NO_LONGER_HELD, NO_MATCHES, NO_NAME, NO_PEERS, NO_REPLY_TARGET,
-        NO_TOPIC_HISTORY, NO_TOPICS, NOT_LOADED, NOT_RECEIVING, OLDER_HINT, ON, POLICY_SAVED, Pane,
-        PanelFocus, PeerManager, PeerManagerAction, PeerView, QUEUED, RECEIVING, REJECTED,
-        RETRY_HINT, Reader, ReviewPanel, SENDER_LABEL, SEPARATOR, SETUP_READY, STALE_REVIEW,
-        START_HINT, SUBSCRIBE_LABEL, SUBSCRIBED, SessionPanel, SubscriptionChange, TOPICS_LABEL,
-        TOPICS_SCOPE, UNSUBSCRIBE_LABEL, VIA, WHEEL_STEP, change_label, channel_key,
-        handle_address, held_identity, literal, message_block, paint_literal, painted_rows,
-        policy_rank,
+        NO_TOPIC_HISTORY, NO_TOPICS, NOT_LOADED, NOT_RECEIVING, OLDER_HINT, ON, POLICY_SAVED,
+        PageRequest, Pane, PanelFocus, PeerManager, PeerManagerAction, PeerView, QUEUED, RECEIVING,
+        REJECTED, RETRY_HINT, Reader, ReviewPanel, SENDER_LABEL, SEPARATOR, SETUP_READY,
+        STALE_REVIEW, START_HINT, SUBSCRIBE_LABEL, SUBSCRIBED, SessionPanel, SubscriptionChange,
+        THREAD_START_HINT, TOPICS_LABEL, TOPICS_SCOPE, UNSUBSCRIBE_LABEL, VIA, WHEEL_STEP,
+        change_label, channel_key, handle_address, held_identity, literal, message_block,
+        paint_literal, painted_rows, policy_rank, reply_count,
     };
     use crate::components::peer_card::ON_MACHINE;
     use crate::components::{Overlay, buffer_text};
@@ -3438,6 +3636,8 @@ mod tests {
     const DIRECT_PARTY: &str = "5f0c9b1e-direct-party-session";
     const NEWEST_TEXT: &str = "quiet-silver-harbor";
     const OLDER_TEXT: &str = "early-copper-meadow";
+    const REPLY_TEXT: &str = "late-violet-ridge";
+    const THREAD_MARKED: &str = "t marks the thread starter";
     const NEWER_SEQ: i64 = 64;
     const NEWEST_SEQ: i64 = 42;
     const OLDER_SEQ: i64 = 17;
@@ -3520,6 +3720,7 @@ mod tests {
             own: false,
             sent_ms: SENT_MS,
             text: text.to_owned(),
+            replies: 0,
             recipients: vec![RecipientStatus {
                 name: None,
                 handle: None,
@@ -4547,6 +4748,8 @@ mod tests {
     ) {
         let mut page = LoadedPage {
             channel: topic(),
+            thread: None,
+            starters: Vec::new(),
             messages: [
                 message(OLDER_SEQ, OLDER_TEXT),
                 message(NEWEST_SEQ, NEWEST_TEXT),
@@ -4599,6 +4802,147 @@ mod tests {
         assert!(text.starts_with(START_HINT));
         assert!(!text.contains(OLDER_TEXT) && !text.contains(OLDER_HINT));
         assert!(!manager.footer_commands().contains(&Command::Older));
+    }
+
+    /// `code` pressed and let go, so the next press is fresh.
+    fn tap(manager: &mut PeerManager, code: KeyCode) {
+        let press = press(code);
+        manager.handle_key(press);
+        manager.handle_key(KeyEvent {
+            kind: KeyEventKind::Release,
+            ..press
+        });
+    }
+
+    #[test]
+    fn a_marked_thread_starter_opens_its_thread_and_esc_returns_to_the_topic() {
+        let mut manager = browsing(vec![summary(topic())]);
+        let newest = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        let starter = ChannelMessage {
+            replies: 2,
+            ..message(NEWEST_SEQ, NEWEST_TEXT)
+        };
+        manager.set_page(
+            newest.clone(),
+            Ok(ChannelPage {
+                channel: topic(),
+                messages: vec![starter.clone(), message(OLDER_SEQ, OLDER_TEXT)],
+                before: None,
+            }),
+        );
+        assert!(manager.footer_commands().contains(&Command::Thread));
+        tap(&mut manager, KeyCode::Char('t'));
+        let line = manager.message_reader.highlight.expect(THREAD_MARKED);
+        let heading = manager.message_reader.text.split('\n').nth(line);
+        assert!(heading.is_some_and(|heading| heading.ends_with(&reply_count(2))));
+        tap(&mut manager, KeyCode::Enter);
+        let thread = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        assert_eq!(
+            thread,
+            PageRequest {
+                thread: Some(NEWEST_SEQ),
+                ..newest.clone()
+            }
+        );
+        manager.set_page(
+            thread.clone(),
+            Ok(ChannelPage {
+                channel: topic(),
+                messages: vec![message(NEWER_SEQ, REPLY_TEXT), starter],
+                before: None,
+            }),
+        );
+        let text = &manager.message_reader.text;
+        assert!(text.starts_with(THREAD_START_HINT) && text.contains(REPLY_TEXT));
+        assert!(!text.contains(OLDER_TEXT));
+        assert!(!manager.footer_commands().contains(&Command::Thread));
+        refresh(&mut manager);
+        assert_eq!(manager.wanted_page(), Some(&thread));
+        tap(&mut manager, KeyCode::Esc);
+        assert_eq!(manager.wanted_page(), Some(&newest));
+        assert_eq!(manager.history.picked, Some(NEWEST_SEQ));
+        assert!(manager.message_reader.text.contains(OLDER_TEXT));
+        assert_eq!(manager.message_reader.highlight, Some(line));
+    }
+
+    #[test]
+    fn t_and_shift_t_cycle_the_thread_starters_on_screen_both_ways() {
+        let mut manager = browsing(vec![summary(topic())]);
+        let newest = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        let starters = [NEWEST_SEQ, OLDER_SEQ].map(|seq| ChannelMessage {
+            replies: 1,
+            ..message(seq, NEWEST_TEXT)
+        });
+        manager.set_page(
+            newest,
+            Ok(ChannelPage {
+                channel: topic(),
+                messages: starters.to_vec(),
+                before: None,
+            }),
+        );
+        draw(&mut manager, WIDE, HEIGHT);
+
+        let marked = ['t', 't', 'T', 'T'].map(|key| {
+            tap(&mut manager, KeyCode::Char(key));
+            manager.history.picked
+        });
+
+        let (newest, older) = (Some(NEWEST_SEQ), Some(OLDER_SEQ));
+        assert_eq!(marked, [newest, older, newest, older]);
+    }
+
+    #[test]
+    fn esc_from_a_thread_keeps_older_topic_pages_and_the_reader_position() {
+        let lines = (0..MANY_ROWS)
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let starter = ChannelMessage {
+            replies: 1,
+            ..message(NEWEST_SEQ, &lines)
+        };
+        let newest_page = ChannelPage {
+            channel: topic(),
+            messages: vec![starter.clone()],
+            before: Some(NEWEST_SEQ),
+        };
+        let mut manager = browsing(vec![summary(topic())]);
+        let newest = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        manager.set_page(newest.clone(), Ok(newest_page.clone()));
+        manager.handle_key(press(KeyCode::Tab));
+        draw(&mut manager, WIDE, HEIGHT);
+        manager.handle_key(press(KeyCode::Char('o')));
+        let older = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        manager.set_page(
+            older,
+            Ok(page(
+                topic(),
+                message(OLDER_SEQ, OLDER_TEXT),
+                Some(OLDER_SEQ),
+            )),
+        );
+        tap(&mut manager, KeyCode::Char('t'));
+        draw(&mut manager, WIDE, HEIGHT);
+        let before = shown(&manager);
+        tap(&mut manager, KeyCode::Enter);
+        let thread = manager.wanted_page().cloned().expect(PAGE_WANTED);
+        manager.set_page(
+            thread,
+            Ok(ChannelPage {
+                channel: topic(),
+                messages: vec![message(NEWER_SEQ, REPLY_TEXT), starter],
+                before: None,
+            }),
+        );
+        draw(&mut manager, WIDE, HEIGHT);
+
+        tap(&mut manager, KeyCode::Esc);
+        manager.set_page(newest, Ok(newest_page));
+
+        draw(&mut manager, WIDE, HEIGHT);
+        assert!(manager.message_reader.text.contains(OLDER_TEXT));
+        assert_eq!(shown(&manager), before);
     }
 
     #[test]
@@ -5181,7 +5525,10 @@ mod tests {
 
         use caudra_agent::{
             AgentMode,
-            peers::{MAX_HISTORY_PAGE, PeerDecision, PeerDescriptor, PeerHost, PeerSession},
+            peers::{
+                MAX_HISTORY_PAGE, PeerDecision, PeerDescriptor, PeerHost, PeerSession,
+                RequestIdentity,
+            },
         };
         use caudra_config::InboundPolicy;
         use caudra_storage::{id::SessionId, sessions::PermissionMode};
@@ -5231,7 +5578,8 @@ mod tests {
                 .find(|peer| peer.session_id == receiver.session_id())
                 .unwrap()
                 .target;
-            smol::block_on(sender.send(target, BODY, None, REQUEST)).unwrap();
+            smol::block_on(sender.send(target, BODY, None, RequestIdentity::Call(REQUEST.into())))
+                .unwrap();
             (directory, host, receiver, sender)
         }
 

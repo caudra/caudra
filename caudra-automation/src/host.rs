@@ -113,6 +113,9 @@ pub enum ActionRequest {
     Publish {
         topic: String,
         text: String,
+        /// The message to reply to in its thread on `topic`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
     },
     Broadcast {
         text: String,

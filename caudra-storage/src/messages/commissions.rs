@@ -754,7 +754,7 @@ impl Commissions<'_> {
             return Ok(Requested::Replayed(commission));
         }
         check_open(&transaction, &new.assignee)?;
-        let (seq, _) = insert_message(&transaction, &new.request)?;
+        let (seq, ..) = insert_message(&transaction, &new.request, None, 0)?;
         let group: i64 = transaction.query_row(
             "SELECT id FROM work_groups WHERE name = ?1 AND internal = 1",
             [COMMISSION_GROUP],
@@ -1956,6 +1956,7 @@ mod tests {
                     text: text.into(),
                     reply_to: None,
                     created_ms: NOW_MS,
+                    thread: None,
                 },
                 deadline_ms: None,
                 held_mail: needs_approval.then(|| HELD_MAIL.into()),

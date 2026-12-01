@@ -106,6 +106,8 @@ path = "caudra-agent/src/peers/mail.rs"
 const = "MAIL_VERSION"
 # v3 separates admission from durable settlement, and lets the hub ask a node to
 # review and decide held mail for its owner; unknown versions close the channel.
+# v4 carries a caller's retry key on sends, publications and script commands,
+# and marks an answer the hub replayed from the first request under that key.
 kind = "protocol"
 
 [[tracked]]

@@ -199,10 +199,19 @@ pub struct MessageDetail {
     pub sender_cwd: Option<Untrusted>,
     pub text: Untrusted,
     pub reply_to: Option<String>,
+    /// The topic thread the message replies in.
+    pub thread: Option<MessageThread>,
     pub admission: Admission,
     pub delivery: Delivery,
     /// Whether this automation took the message instead of the model.
     pub consumed: bool,
+}
+
+/// The keys of a thread reply's first message and of the message it answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageThread {
+    pub root: String,
+    pub parent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -467,6 +476,7 @@ mod tests {
     const GROUP: &str = "ci";
     const WORK: &str = "triage-42";
     const MESSAGE_ID: &str = "message-1";
+    const ROOT_MESSAGE_ID: &str = "message-0";
     const SENDER: &str = "librarian";
     const AUTOMATION: &str = "ci-triage";
     const TOPIC: &str = "ci/failures";
@@ -610,6 +620,10 @@ mod tests {
             sender_cwd: Some(Untrusted::text(CWD)),
             text: Untrusted::text(TEXT),
             reply_to: Some(MESSAGE_ID.to_owned()),
+            thread: Some(MessageThread {
+                root: ROOT_MESSAGE_ID.to_owned(),
+                parent: MESSAGE_ID.to_owned(),
+            }),
             admission: Admission::Held,
             delivery: Delivery::CatchUp,
             consumed: true,
@@ -732,6 +746,7 @@ mod tests {
         "sender_cwd": { UNTRUSTED_TAG: CWD },
         "text": { UNTRUSTED_TAG: TEXT },
         "reply_to": MESSAGE_ID,
+        "thread": {"root": ROOT_MESSAGE_ID, "parent": MESSAGE_ID},
         "admission": "held",
         "delivery": "catch_up",
         "consumed": true,

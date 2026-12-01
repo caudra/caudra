@@ -128,7 +128,7 @@ const OPT_BODY: &str = "body";
 const OPT_TIMEOUT: &str = "timeout";
 const MESSAGE_OPTIONS: [&str; 3] = [OPT_ATTACH, OPT_DELIVERY, OPT_EXPIRES];
 const GOAL_OPTIONS: [&str; 3] = [OPT_CONTINUATION_LIMIT, OPT_REPLACE, OPT_EXPIRES];
-const SEND_OPTIONS: [&str; 1] = [OPT_REPLY_TO];
+const REPLY_OPTIONS: [&str; 1] = [OPT_REPLY_TO];
 const HTTP_OPTIONS: [&str; 10] = [
     OPT_METHOD,
     OPT_URL,
@@ -1276,20 +1276,15 @@ impl Shared {
             FN_REPLY => ActionRequest::Reply {
                 text: self.text(first, FN_REPLY)?.text,
             },
-            FN_SEND => {
-                let mut options = Options::read(FN_SEND, third, &SEND_OPTIONS)?;
-                ActionRequest::Send(SendRequest {
-                    to: self.text(first, FN_SEND)?.text,
-                    text: self.text(second, FN_SEND)?.text,
-                    reply_to: options
-                        .take(OPT_REPLY_TO)
-                        .map(|value| self.text(&value, OPT_REPLY_TO).map(|text| text.text))
-                        .transpose()?,
-                })
-            }
+            FN_SEND => ActionRequest::Send(SendRequest {
+                to: self.text(first, FN_SEND)?.text,
+                text: self.text(second, FN_SEND)?.text,
+                reply_to: self.reply_to(FN_SEND, third)?,
+            }),
             FN_PUBLISH => ActionRequest::Publish {
                 topic: self.text(first, FN_PUBLISH)?.text,
                 text: self.text(second, FN_PUBLISH)?.text,
+                reply_to: self.reply_to(FN_PUBLISH, third)?,
             },
             FN_BROADCAST => ActionRequest::Broadcast {
                 text: self.text(first, FN_BROADCAST)?.text,
@@ -1353,6 +1348,14 @@ impl Shared {
                 type_name(other)
             ))),
         }
+    }
+
+    /// The `reply_to` message name in `function`'s options, if any.
+    fn reply_to(&self, function: &str, options: &Value) -> Checked<Option<String>> {
+        Options::read(function, options, &REPLY_OPTIONS)?
+            .take(OPT_REPLY_TO)
+            .map(|value| self.text(&value, OPT_REPLY_TO).map(|text| text.text))
+            .transpose()
     }
 
     /// Text that becomes this session's instructions, which must be trusted.
