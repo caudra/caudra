@@ -8,6 +8,7 @@
 
 pub(crate) mod accounts;
 pub(crate) mod limits;
+pub(crate) mod logins;
 pub(crate) mod settings;
 
 use std::sync::Arc;
@@ -32,9 +33,13 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 6] = [
+const OPERATIONS: [&str; 10] = [
     accounts::READ_OPERATION,
     accounts::REFRESH_OPERATION,
+    logins::BEGIN_OPERATION,
+    logins::READ_OPERATION,
+    logins::FINISH_OPERATION,
+    logins::CANCEL_OPERATION,
     settings::READ_OPERATION,
     settings::WRITE_OPERATION,
     limits::READ_OPERATION,
@@ -44,7 +49,7 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 8] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 12] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (
         Method::GET,
@@ -55,6 +60,14 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 8] = [
         Method::POST,
         accounts::ACCOUNTS_REFRESH_PATH,
         accounts::REFRESH_OPERATION,
+    ),
+    (Method::POST, logins::LOGINS_PATH, logins::BEGIN_OPERATION),
+    (Method::GET, logins::LOGIN_PATH, logins::READ_OPERATION),
+    (Method::DELETE, logins::LOGIN_PATH, logins::CANCEL_OPERATION),
+    (
+        Method::POST,
+        logins::LOGIN_FINISH_PATH,
+        logins::FINISH_OPERATION,
     ),
     (Method::GET, settings::SCHEMA_PATH, settings::READ_OPERATION),
     (
@@ -80,6 +93,9 @@ const UNCONFIRMED_KIND: &str = "management_unconfirmed";
 pub(crate) const LOCK_UNAVAILABLE_KIND: &str = "config_lock_unavailable";
 const ERROR_FIELD: &str = "error";
 const KIND_FIELD: &str = "kind";
+/// A route segment that names any one segment, such as a login's id.
+const PARAMETER_START: char = '{';
+const PATH_SEPARATOR: char = '/';
 
 /// The node's pins of its hubs, which name the hub that manages it.
 /// Every call reads them, so async code calls it off the runtime's
@@ -199,6 +215,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
     Router::new()
         .route(CAPABILITIES_PATH, get(capabilities))
         .merge(accounts::routes())
+        .merge(logins::routes())
         .merge(settings::routes())
         .merge(limits::routes())
         .route_layer(middleware::from_fn(
@@ -212,11 +229,29 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
 /// prefix, asks of the node, as the hub's audit log names it. Never the
 /// path itself, which the caller chose.
 pub(crate) fn operation(method: &Method, path: &str) -> &'static str {
-    let path = path.trim_start_matches('/');
     ROUTE_OPERATIONS
         .iter()
-        .find(|(routed, route, _)| routed == method && route.trim_start_matches('/') == path)
+        .find(|(routed, route, _)| routed == method && routes_to(route, path))
         .map_or(UNKNOWN_OPERATION, |(_, _, operation)| operation)
+}
+
+/// Whether `route`, whose `{…}` segments take any one segment, answers `path`.
+fn routes_to(route: &str, path: &str) -> bool {
+    let mut route = route
+        .trim_start_matches(PATH_SEPARATOR)
+        .split(PATH_SEPARATOR);
+    let mut path = path
+        .trim_start_matches(PATH_SEPARATOR)
+        .split(PATH_SEPARATOR);
+    loop {
+        match (route.next(), path.next()) {
+            (None, None) => return true,
+            (Some(routed), Some(asked))
+                if routed == asked
+                    || (routed.starts_with(PARAMETER_START) && !asked.is_empty()) => {}
+            _ => return false,
+        }
+    }
 }
 
 /// Whether `key` names a key the write `operation` changes, so the hub's
@@ -290,9 +325,13 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 6] = [
+    const OPERATIONS: [&str; 10] = [
         "accounts.read",
         "accounts.refresh",
+        "logins.begin",
+        "logins.read",
+        "logins.finish",
+        "logins.cancel",
         "settings.read",
         "settings.write",
         "limits.read",
@@ -352,6 +391,9 @@ mod tests {
     #[test_case(Method::PATCH, "manage/settings", "settings.write" ; "settings_write")]
     #[test_case(Method::GET, "manage/settings/schema", "settings.read" ; "settings_schema")]
     #[test_case(Method::PATCH, "manage/limits", "limits.write" ; "limits_write")]
+    #[test_case(Method::POST, "manage/logins/abc/finish", "logins.finish" ; "login_finish")]
+    #[test_case(Method::DELETE, "manage/logins/abc", "logins.cancel" ; "login_cancel")]
+    #[test_case(Method::POST, "manage/logins//finish", UNKNOWN ; "an_empty_login_id")]
     #[test_case(Method::GET, "manage/accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
     #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]
     fn the_audit_names_only_known_operations(method: Method, path: &str, expected: &str) {

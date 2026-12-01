@@ -1,0 +1,782 @@
+//! `manage/logins`: provider logins run on the node from a browser, with no
+//! terminal. `POST manage/logins` begins one and answers its challenge,
+//! `POST manage/logins/{id}/finish` takes the pasted redirect or the API key,
+//! `GET manage/logins/{id}` says where it stands, and `DELETE` cancels it.
+//! A device code login waits for the provider in the background from the
+//! moment it begins. Each login answers only whoever began it, and the node
+//! saves the credential it brings back as one more stored account, while
+//! the hub that asked still manages the node. Ended and abandoned logins
+//! are swept, so a login's secrets never outlive it for long.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use caudra_link::Acting;
+use caudra_link::identity::random_id;
+use caudra_providers::accounts::login_flow::{
+    Challenge, FinishedLogin, LoginError, LoginErrorKind, LoginInput, LoginOptions, LoginRequest,
+    LoginState, PendingLogin, Subscription, XaiMethod, begin,
+};
+use caudra_providers::accounts::save_login;
+use caudra_providers::copilot_auth::{CopilotAccount, EnterpriseHost};
+use caudra_providers::provider::credential_spec;
+use caudra_storage::StateDir;
+use http::StatusCode;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use tokio::task;
+
+use super::settings::{INVALID_BODY_KIND, refused};
+use super::{ManageGuard, ManageRefusal};
+use crate::auth::Principal;
+use crate::node::NodeState;
+
+pub(crate) const LOGINS_PATH: &str = "/manage/logins";
+pub(crate) const LOGIN_PATH: &str = "/manage/logins/{id}";
+pub(crate) const LOGIN_FINISH_PATH: &str = "/manage/logins/{id}/finish";
+/// The operations [`super::Capabilities`] lists for these routes.
+pub(super) const BEGIN_OPERATION: &str = "logins.begin";
+pub(super) const READ_OPERATION: &str = "logins.read";
+pub(super) const FINISH_OPERATION: &str = "logins.finish";
+pub(super) const CANCEL_OPERATION: &str = "logins.cancel";
+/// The most logins one node holds at once, ended ones included until swept.
+const MAX_LOGINS: usize = 8;
+/// How long an ended login still answers its owner, which reads how it ended.
+const KEEP_ENDED: Duration = Duration::from_secs(5 * 60);
+/// Longer than any provider's login lasts: a login still held past it was
+/// abandoned, and is cancelled and swept.
+const MAX_LOGIN_AGE: Duration = Duration::from_secs(30 * 60);
+const ANTHROPIC: &str = "anthropic";
+const OPENAI: &str = "openai";
+const XAI: &str = "xai";
+const COPILOT: &str = "copilot";
+const COPILOT_ENTERPRISE: &str = "copilot-enterprise";
+const NO_LOGIN: &str = "No login with this id is waiting here";
+const NO_LOGIN_KIND: &str = "unknown_login";
+const TOO_MANY: &str = "Too many logins are open on this node. Finish or cancel one first";
+const TOO_MANY_KIND: &str = "too_many_logins";
+const UNSUPPORTED: &str = "This provider has no login of that kind";
+const UNSUPPORTED_KIND: &str = "unsupported_login";
+const NOTICE_REQUIRED: &str = "Read the provider's notice and accept it to begin this login";
+const NOTICE_REQUIRED_KIND: &str = "notice_required";
+const NO_HOST: &str = "A GitHub Enterprise login needs the enterprise host name";
+const INVALID_BEGIN: &str = "Send {\"provider\": ..., \"method\": \"subscription\" | \"device\" | \"browser\" | \"api_key\"}";
+const INVALID_FINISH: &str = "Send {\"pasted\": ...} or {\"api_key\": ...}";
+const NOT_SAVED: &str = "The node could not save the account the login signed in to";
+const NOT_SAVED_KIND: &str = "save_failed";
+const LOGIN_PANICKED: &str = "a login did not finish";
+
+/// Who began a login: the hub across a link and whom it acted for, or the
+/// command line or device on the hub's own node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Owner {
+    hub: Option<String>,
+    acting: Option<Acting>,
+}
+
+impl Owner {
+    fn of(principal: &Principal) -> Self {
+        Self {
+            hub: match principal {
+                Principal::Hub(caller) => Some(caller.hub.clone()),
+                Principal::Cli | Principal::Device(_) => None,
+            },
+            acting: principal.acting(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Method {
+    Subscription,
+    Device,
+    Browser,
+    ApiKey,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Begin {
+    provider: String,
+    method: Method,
+    #[serde(default)]
+    notice_accepted: bool,
+    /// The GitHub Enterprise host a `copilot-enterprise` login signs in at.
+    #[serde(default)]
+    host: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Finish {
+    Pasted(String),
+    ApiKey(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Phase {
+    Pending,
+    InProgress,
+    Done,
+    Cancelled,
+    Expired,
+    Failed,
+}
+
+impl From<LoginState> for Phase {
+    fn from(state: LoginState) -> Self {
+        match state {
+            LoginState::Pending => Self::Pending,
+            LoginState::InProgress => Self::InProgress,
+            LoginState::Done => Self::Done,
+            LoginState::Cancelled => Self::Cancelled,
+            LoginState::Expired => Self::Expired,
+            LoginState::Failed => Self::Failed,
+        }
+    }
+}
+
+impl Phase {
+    fn ended(self) -> bool {
+        !matches!(self, Self::Pending | Self::InProgress)
+    }
+}
+
+/// What the user has to do, as a page shows it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ChallengeView {
+    DeviceCode {
+        verification_uri: String,
+        user_code: String,
+        expires_at: Option<Timestamp>,
+    },
+    Paste {
+        authorize_url: String,
+        expires_at: Option<Timestamp>,
+    },
+    ApiKey {
+        env_hint: String,
+        expires_at: Option<Timestamp>,
+    },
+}
+
+impl From<&Challenge> for ChallengeView {
+    fn from(challenge: &Challenge) -> Self {
+        match challenge {
+            Challenge::DeviceCode {
+                verification_uri,
+                user_code,
+                expires_at,
+                ..
+            } => Self::DeviceCode {
+                verification_uri: verification_uri.clone(),
+                user_code: user_code.clone(),
+                expires_at: timestamp(*expires_at),
+            },
+            Challenge::Paste {
+                authorize_url,
+                expires_at,
+                ..
+            } => Self::Paste {
+                authorize_url: authorize_url.clone(),
+                expires_at: timestamp(*expires_at),
+            },
+            Challenge::ApiKey {
+                env_hint,
+                expires_at,
+            } => Self::ApiKey {
+                env_hint: env_hint.clone(),
+                expires_at: timestamp(*expires_at),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Problem {
+    pub kind: String,
+    pub error: String,
+}
+
+impl From<&LoginError> for Problem {
+    fn from(error: &LoginError) -> Self {
+        Self {
+            kind: serde_json::to_value(error.kind())
+                .ok()
+                .and_then(|kind| kind.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            error: error.to_string(),
+        }
+    }
+}
+
+/// A login, as its owner reads it. Never the credential it brought back.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LoginView {
+    pub id: String,
+    pub provider: String,
+    pub state: Phase,
+    pub challenge: ChallengeView,
+    /// The account the login was saved as, once it is done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Why the last answer did not complete it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<Problem>,
+}
+
+/// How a login's last attempt went.
+#[derive(Clone, Default)]
+struct Outcome {
+    account: Option<String>,
+    problem: Option<Problem>,
+    /// The login could not be saved, so it ended failed whatever the
+    /// provider said.
+    unsaved: bool,
+}
+
+struct Login {
+    owner: Owner,
+    provider: String,
+    pending: PendingLogin,
+    challenge: ChallengeView,
+    begun: Instant,
+    outcome: Mutex<Outcome>,
+    ended: Mutex<Option<Instant>>,
+}
+
+impl Login {
+    fn state(&self) -> Phase {
+        if self.outcome().unsaved {
+            return Phase::Failed;
+        }
+        Phase::from(self.pending.state())
+    }
+
+    fn outcome(&self) -> Outcome {
+        self.outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn view(&self, id: &str) -> LoginView {
+        let outcome = self.outcome();
+        LoginView {
+            id: id.to_owned(),
+            provider: self.provider.clone(),
+            state: self.state(),
+            challenge: self.challenge.clone(),
+            account: outcome.account,
+            problem: outcome.problem,
+        }
+    }
+
+    /// Whether the sweep at `now` drops it: ended for longer than an owner
+    /// waits to read how, or abandoned.
+    fn expired_at(&self, now: Instant) -> bool {
+        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        if ended.is_none() && self.state().ended() {
+            *ended = Some(now);
+        }
+        ended.is_some_and(|ended| now.saturating_duration_since(ended) >= KEEP_ENDED)
+            || now.saturating_duration_since(self.begun) >= MAX_LOGIN_AGE
+    }
+}
+
+/// The logins a node holds, by id.
+#[derive(Default)]
+pub(crate) struct Logins {
+    held: Mutex<HashMap<String, Arc<Login>>>,
+}
+
+impl Logins {
+    /// Drops every login the sweep at `now` expires, cancelling it first,
+    /// which drops the secrets it waits with.
+    fn sweep(&self, now: Instant) {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, login| {
+                let keep = !login.expired_at(now);
+                if !keep {
+                    login.pending.cancel();
+                }
+                keep
+            });
+    }
+
+    fn owned(&self, id: &str, owner: &Owner) -> Option<Arc<Login>> {
+        self.sweep(Instant::now());
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .filter(|login| login.owner == *owner)
+            .cloned()
+    }
+
+    fn hold(&self, login: Login) -> Option<(String, Arc<Login>)> {
+        self.sweep(Instant::now());
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.len() >= MAX_LOGINS {
+            login.pending.cancel();
+            return None;
+        }
+        let id = random_id().ok()?.to_string();
+        let login = Arc::new(login);
+        held.insert(id.clone(), Arc::clone(&login));
+        Some((id, login))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+pub(super) fn routes() -> Router<Arc<NodeState>> {
+    Router::new()
+        .route(LOGINS_PATH, post(start))
+        .route(LOGIN_PATH, get(read).delete(cancel))
+        .route(LOGIN_FINISH_PATH, post(finish))
+}
+
+fn unknown() -> Response {
+    refused(StatusCode::NOT_FOUND, NO_LOGIN.to_owned(), NO_LOGIN_KIND)
+}
+
+fn panicked(error: &task::JoinError) -> Response {
+    tracing::error!(%error, "{LOGIN_PANICKED}");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+/// The login `begin` asks for, or why there is none.
+fn request(begin: &Begin) -> Result<LoginRequest, &'static str> {
+    let subscription = match (begin.method, begin.provider.as_str()) {
+        (Method::ApiKey, provider) => {
+            return credential_spec(provider)
+                .map(|_| LoginRequest::ApiKey {
+                    provider: provider.to_owned(),
+                })
+                .map_err(|_| UNSUPPORTED);
+        }
+        (Method::Subscription, ANTHROPIC) => Subscription::Anthropic,
+        (Method::Subscription | Method::Device, OPENAI) => Subscription::OpenAi,
+        (Method::Subscription | Method::Device, XAI) => Subscription::Xai(XaiMethod::Device),
+        (Method::Browser, XAI) => Subscription::Xai(XaiMethod::Browser),
+        (Method::Subscription | Method::Device, COPILOT) => {
+            Subscription::Copilot(CopilotAccount::Public)
+        }
+        (Method::Subscription | Method::Device, COPILOT_ENTERPRISE) => {
+            let host = begin
+                .host
+                .as_deref()
+                .and_then(|host| EnterpriseHost::parse(host).ok())
+                .ok_or(NO_HOST)?;
+            Subscription::Copilot(CopilotAccount::Enterprise(host))
+        }
+        _ => return Err(UNSUPPORTED),
+    };
+    Ok(LoginRequest::Subscription(subscription))
+}
+
+/// `POST manage/logins`: begins a login and answers its challenge. A login
+/// with a notice is refused until the request says the user accepted it,
+/// with the notice to show.
+async fn start(
+    State(state): State<Arc<NodeState>>,
+    Extension(principal): Extension<Principal>,
+    Extension(guard): Extension<ManageGuard>,
+    body: Bytes,
+) -> Response {
+    let Ok(asked) = serde_json::from_slice::<Begin>(&body) else {
+        return refused(
+            StatusCode::BAD_REQUEST,
+            INVALID_BEGIN.to_owned(),
+            INVALID_BODY_KIND,
+        );
+    };
+    let request = match request(&asked) {
+        Ok(request) => request,
+        Err(why) => {
+            return refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                why.to_owned(),
+                UNSUPPORTED_KIND,
+            );
+        }
+    };
+    if let Some(notice) = request.notice().filter(|_| !asked.notice_accepted) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": NOTICE_REQUIRED,
+                "kind": NOTICE_REQUIRED_KIND,
+                "notice": notice,
+            })),
+        )
+            .into_response();
+    }
+    let options = LoginOptions {
+        loopback: false,
+        notice_accepted: asked.notice_accepted,
+    };
+    let provider = request.provider().to_owned();
+    let pending = match task::spawn_blocking(move || begin(request, &options)).await {
+        Ok(Ok(pending)) => pending,
+        Ok(Err(error)) => return login_refusal(&error),
+        Err(error) => return panicked(&error),
+    };
+    let login = Login {
+        owner: Owner::of(&principal),
+        provider,
+        challenge: ChallengeView::from(pending.challenge()),
+        pending,
+        begun: Instant::now(),
+        outcome: Mutex::default(),
+        ended: Mutex::default(),
+    };
+    let Some((id, login)) = state.accounts.logins.hold(login) else {
+        return refused(
+            StatusCode::TOO_MANY_REQUESTS,
+            TOO_MANY.to_owned(),
+            TOO_MANY_KIND,
+        );
+    };
+    tracing::info!(provider = %login.provider, "a login began");
+    if matches!(login.challenge, ChallengeView::DeviceCode { .. }) {
+        let (waiting, state_dir) = (Arc::clone(&login), state.state_dir.clone());
+        task::spawn_blocking(move || attempt(&waiting, LoginInput::Wait, &guard, &state_dir));
+    }
+    (StatusCode::CREATED, Json(login.view(&id))).into_response()
+}
+
+async fn read(
+    State(state): State<Arc<NodeState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.accounts.logins.owned(&id, &Owner::of(&principal)) {
+        Some(login) => Json(login.view(&id)).into_response(),
+        None => unknown(),
+    }
+}
+
+/// `POST manage/logins/{id}/finish`: completes a paste or API key login,
+/// answering once the provider did. An answer the user can correct leaves
+/// the login pending, with what was wrong.
+async fn finish(
+    State(state): State<Arc<NodeState>>,
+    Extension(principal): Extension<Principal>,
+    Extension(guard): Extension<ManageGuard>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Ok(answer) = serde_json::from_slice::<Finish>(&body) else {
+        return refused(
+            StatusCode::BAD_REQUEST,
+            INVALID_FINISH.to_owned(),
+            INVALID_BODY_KIND,
+        );
+    };
+    let Some(login) = state.accounts.logins.owned(&id, &Owner::of(&principal)) else {
+        return unknown();
+    };
+    let input = match answer {
+        Finish::Pasted(pasted) => LoginInput::Pasted(pasted),
+        Finish::ApiKey(key) => LoginInput::ApiKey(key),
+    };
+    let state_dir = state.state_dir.clone();
+    let finishing = Arc::clone(&login);
+    match task::spawn_blocking(move || attempt(&finishing, input, &guard, &state_dir)).await {
+        Ok(Ok(())) => Json(login.view(&id)).into_response(),
+        Ok(Err(refusal)) => refusal.into_response(),
+        Err(error) => panicked(&error),
+    }
+}
+
+/// `DELETE manage/logins/{id}`: ends the login, dropping what it waits with.
+async fn cancel(
+    State(state): State<Arc<NodeState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.accounts.logins.owned(&id, &Owner::of(&principal)) {
+        Some(login) => {
+            login.pending.cancel();
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => unknown(),
+    }
+}
+
+/// Answers `login` with `input` and saves what it brings back while the
+/// hub `guard` let in still manages the node. What went wrong is kept for
+/// the owner to read.
+fn attempt(
+    login: &Login,
+    input: LoginInput,
+    guard: &ManageGuard,
+    state_dir: &StateDir,
+) -> Result<(), ManageRefusal> {
+    let finished = login.pending.finish(input);
+    let mut outcome = Outcome::default();
+    let refusal = match finished {
+        Ok(FinishedLogin { credential, .. }) => {
+            match guard.commit(|| save_login(state_dir, &login.provider, credential, None)) {
+                Ok(Ok(saved)) => {
+                    tracing::info!(provider = %login.provider, "a login saved an account");
+                    outcome.account = Some(saved.id.name.to_string());
+                    None
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(provider = %login.provider, kind = error.kind(), "{NOT_SAVED}");
+                    outcome.unsaved = true;
+                    outcome.problem = Some(Problem {
+                        kind: NOT_SAVED_KIND.to_owned(),
+                        error: NOT_SAVED.to_owned(),
+                    });
+                    None
+                }
+                Err(refusal) => {
+                    outcome.unsaved = true;
+                    Some(refusal)
+                }
+            }
+        }
+        Err(error) => {
+            tracing::info!(provider = %login.provider, kind = %error.kind(), "a login attempt failed");
+            outcome.problem = Some(Problem::from(&error));
+            None
+        }
+    };
+    *login.outcome.lock().unwrap_or_else(PoisonError::into_inner) = outcome;
+    refusal.map_or(Ok(()), Err)
+}
+
+fn login_refusal(error: &LoginError) -> Response {
+    let status = match error.kind() {
+        LoginErrorKind::Network => StatusCode::BAD_GATEWAY,
+        LoginErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    (status, Json(Problem::from(error))).into_response()
+}
+
+fn timestamp(time: SystemTime) -> Option<Timestamp> {
+    Timestamp::try_from(time).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use http::Method;
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::*;
+    use crate::test_server::{TestServer, self_path};
+
+    const PROVIDER: &str = "anthropic";
+    const API_KEY: &str = "sk-ant-canary-0451-secret";
+    const KIND_FIELD: &str = "kind";
+    const CANCELLED_STATE: &str = "cancelled";
+
+    fn login_path(id: &str) -> String {
+        self_path(&LOGIN_PATH.replace("{id}", id))
+    }
+
+    fn finish_path(id: &str) -> String {
+        self_path(&LOGIN_FINISH_PATH.replace("{id}", id))
+    }
+
+    fn begin_key(server: &TestServer, token: &str) -> LoginView {
+        let reply = server.send(Method::POST, &self_path(LOGINS_PATH), |request| {
+            request
+                .bearer_auth(token)
+                .json(&json!({ "provider": PROVIDER, "method": "api_key" }))
+        });
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
+    #[test]
+    fn an_api_key_login_saves_an_account_and_never_answers_the_key() {
+        let server = TestServer::start();
+        let token = server.device_token();
+        let begun = begin_key(&server, &token);
+        assert!(matches!(begun.challenge, ChallengeView::ApiKey { .. }));
+
+        let reply = server.send(Method::POST, &finish_path(&begun.id), |request| {
+            request
+                .bearer_auth(&token)
+                .json(&json!({ "api_key": API_KEY }))
+        });
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert!(!reply.body.contains(API_KEY), "{}", reply.body);
+        let done: LoginView = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(done.state, Phase::Done);
+        assert!(done.account.is_some());
+    }
+
+    #[test]
+    fn a_login_answers_only_whoever_began_it() {
+        let server = TestServer::start();
+        let (owner, stranger) = (server.device_token(), server.device_token());
+        let begun = begin_key(&server, &owner);
+
+        for (method, path) in [
+            (Method::GET, login_path(&begun.id)),
+            (Method::DELETE, login_path(&begun.id)),
+            (Method::POST, finish_path(&begun.id)),
+        ] {
+            let reply = server.send(method, &path, |request| {
+                request
+                    .bearer_auth(&stranger)
+                    .json(&json!({ "api_key": API_KEY }))
+            });
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+        }
+        let reply = server.send(Method::GET, &login_path(&begun.id), |request| {
+            request.bearer_auth(&owner)
+        });
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+
+    #[test]
+    fn a_cancelled_login_reads_cancelled() {
+        let server = TestServer::start();
+        let token = server.device_token();
+        let begun = begin_key(&server, &token);
+
+        let cancelled = server.send(Method::DELETE, &login_path(&begun.id), |request| {
+            request.bearer_auth(&token)
+        });
+        let read = server.send(Method::GET, &login_path(&begun.id), |request| {
+            request.bearer_auth(&token)
+        });
+
+        assert_eq!(cancelled.status, StatusCode::NO_CONTENT);
+        let read: Value = serde_json::from_str(&read.body).unwrap();
+        assert_eq!(read["state"], CANCELLED_STATE);
+    }
+
+    #[test]
+    fn a_retryable_answer_keeps_the_login_pending_and_says_why() {
+        let server = TestServer::start();
+        let token = server.device_token();
+        let begun = begin_key(&server, &token);
+
+        let reply = server.send(Method::POST, &finish_path(&begun.id), |request| {
+            request.bearer_auth(&token).json(&json!({ "api_key": " " }))
+        });
+
+        let view: LoginView = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(view.state, Phase::Pending);
+        assert_eq!(view.problem.unwrap().kind, "empty_api_key");
+    }
+
+    #[test]
+    fn an_anthropic_login_needs_its_notice_accepted() {
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        let reply = server.send(Method::POST, &self_path(LOGINS_PATH), |request| {
+            request
+                .bearer_auth(&token)
+                .json(&json!({ "provider": PROVIDER, "method": "subscription" }))
+        });
+
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        let refused: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(refused[KIND_FIELD], NOTICE_REQUIRED_KIND);
+        assert!(refused["notice"].as_str().is_some());
+    }
+
+    #[test_case("no-such-provider", "api_key" ; "unknown_provider")]
+    #[test_case("openrouter", "subscription" ; "no_subscription_login")]
+    fn a_login_no_provider_offers_is_refused(provider: &str, method: &str) {
+        let server = TestServer::start();
+        let token = server.device_token();
+
+        let reply = server.send(Method::POST, &self_path(LOGINS_PATH), |request| {
+            request
+                .bearer_auth(&token)
+                .json(&json!({ "provider": provider, "method": method }))
+        });
+
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        let refused: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(refused[KIND_FIELD], UNSUPPORTED_KIND);
+    }
+
+    fn api_key_login(owner: Owner) -> Login {
+        let pending = begin(
+            LoginRequest::ApiKey {
+                provider: PROVIDER.to_owned(),
+            },
+            &LoginOptions::default(),
+        )
+        .unwrap();
+        Login {
+            owner,
+            provider: PROVIDER.to_owned(),
+            challenge: ChallengeView::from(pending.challenge()),
+            pending,
+            begun: Instant::now(),
+            outcome: Mutex::default(),
+            ended: Mutex::default(),
+        }
+    }
+
+    fn owner() -> Owner {
+        Owner {
+            hub: None,
+            acting: Some(Acting::Cli),
+        }
+    }
+
+    #[test]
+    fn the_sweep_drops_ended_logins_once_read_and_abandoned_ones() {
+        let logins = Logins::default();
+        let (_, ended) = logins.hold(api_key_login(owner())).unwrap();
+        logins.hold(api_key_login(owner())).unwrap();
+        ended.pending.cancel();
+        let now = Instant::now();
+
+        logins.sweep(now);
+        assert_eq!(logins.len(), 2);
+        logins.sweep(now + KEEP_ENDED);
+        assert_eq!(logins.len(), 1);
+        logins.sweep(now + MAX_LOGIN_AGE);
+        assert_eq!(logins.len(), 0);
+    }
+
+    #[test]
+    fn a_node_holds_a_bounded_number_of_logins() {
+        let logins = Logins::default();
+        for _ in 0..MAX_LOGINS {
+            assert!(logins.hold(api_key_login(owner())).is_some());
+        }
+
+        assert!(logins.hold(api_key_login(owner())).is_none());
+    }
+}

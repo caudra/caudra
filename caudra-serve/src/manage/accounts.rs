@@ -27,6 +27,7 @@ use serde::Serialize;
 use tokio::task;
 
 use super::ManageGuard;
+use super::logins::Logins;
 use crate::Access;
 use crate::node::NodeState;
 
@@ -106,6 +107,7 @@ pub(crate) fn registry() -> Arc<dyn AccountSource> {
 pub(crate) struct Accounts {
     source: Arc<dyn AccountSource>,
     refreshing: AtomicBool,
+    pub logins: Logins,
 }
 
 impl Accounts {
@@ -113,6 +115,7 @@ impl Accounts {
         Self {
             source,
             refreshing: AtomicBool::new(false),
+            logins: Logins::default(),
         }
     }
 
