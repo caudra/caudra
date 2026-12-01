@@ -5,7 +5,8 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
-import { NodeHubAccounts } from "#web/hub-accounts/node-assignment"
+import { NodeHubAccounts, NOT_MANAGED_NOTICE } from "#web/hub-accounts/node-assignment"
+import { NEVER_LENT_DETAIL } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
 import { FLEET_HUB_ACCOUNTS_PATH, hubAccountsPath, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
@@ -28,16 +29,20 @@ const STALE_STATUS = 412
 const NOTICE_STATUS = 409
 const READING = { observed_at_ms: Date.now(), windows: [{ label: "5h", used_percent: 40 }] }
 const FLEET: FleetHubAccount[] = [{
-  provider: "anthropic", account: "work", kind: "subscription", nodes: [GPU, NAS],
+  provider: "anthropic", account: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS],
   readings: [{ node: GPU, ...READING }, { node: NAS, ...READING, windows: [{ label: "5h", used_percent: 70 }] }],
 }]
 const LISTING: HubAccountsReply = {
   revision: "3",
+  managed: true,
   accounts: [
-    { provider: "anthropic", account: "work", kind: "subscription", assigned: false, shared_with: 1 },
-    { provider: "openai", account: "key", kind: "api_key", assigned: true, shared_with: 0, usage: { node: GPU, ...READING } },
+    { provider: "anthropic", account: "work", kind: "subscription", leasable: true, assigned: false, shared_with: 1 },
+    { provider: "openai", account: "key", kind: "api_key", leasable: true, assigned: true, shared_with: 0, usage: { node: GPU, ...READING } },
+    { provider: "copilot", account: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0 },
   ],
 }
+const TOO_MANY = "The list must fit in one link message. Assign fewer accounts"
+const TOO_MANY_STATUS = 422
 
 interface Sent {
   path: string
@@ -182,7 +187,7 @@ test("a node's assignment saves the checked accounts against the revision read, 
     if (path !== hubAccountsPath(GPU)) return undefined
     if (method === "GET") return Response.json(LISTING)
     const assigned = (body as { assigned: { provider: string; account: string }[] }).assigned
-    return Response.json({ revision: "4", accounts: LISTING.accounts.map((account) => ({ ...account, assigned: assigned.some((held) => held.account === account.account) })), warning: WARNING })
+    return Response.json({ revision: "4", managed: true, accounts: LISTING.accounts.map((account) => ({ ...account, assigned: assigned.some((held) => held.account === account.account) })), warning: WARNING })
   })
   expect(testId("node-hub-accounts-warning")).toBeNull()
 
@@ -209,4 +214,42 @@ test("an assignment saved over another change says to reload", async () => {
   await click("save-hub-accounts")
 
   expect(testId("node-hub-accounts-failure")?.textContent).toBe(STALE_ASSIGNMENT)
+})
+
+const checkbox = (account: string) => document.querySelector<HTMLInputElement>(`input[data-account="${account}"]`)!
+
+test("a Copilot account is listed but never offered to a node", async () => {
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json(LISTING) : undefined))
+
+  expect(checkbox("copilot/github").disabled).toBe(true)
+  expect(checkbox("anthropic/work").disabled).toBe(false)
+  expect(testId("node-hub-accounts")?.textContent).toContain(NEVER_LENT_DETAIL)
+})
+
+test("a node this server does not manage says so and offers nothing new", async () => {
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json({ ...LISTING, managed: false }) : undefined))
+
+  expect(testId("node-hub-accounts-unmanaged")?.textContent).toBe(NOT_MANAGED_NOTICE)
+  expect(checkbox("anthropic/work").disabled).toBe(true)
+  expect(checkbox("openai/key").disabled).toBe(false)
+})
+
+test("a list too large for the link shows the hub's reason", async () => {
+  await mount(<NodeHubAccounts node={GPU} />, ({ path, method }) => {
+    if (path !== hubAccountsPath(GPU)) return undefined
+    if (method === "GET") return Response.json(LISTING)
+    return Response.json({ error: TOO_MANY, kind: "too_many_accounts", limit_bytes: 65536 }, { status: TOO_MANY_STATUS })
+  })
+
+  await act(async () => checkbox("anthropic/work").click())
+  await click("save-hub-accounts")
+
+  expect(testId("node-hub-accounts-failure")?.textContent).toBe(TOO_MANY)
+})
+
+test("the vault marks a Copilot account as never lent", async () => {
+  const copilot: FleetHubAccount = { provider: "copilot", account: "github", kind: "subscription", leasable: false, nodes: [], readings: [] }
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json({ accounts: [copilot] }) : undefined))
+
+  expect(testId("hub-account")?.textContent).toContain(NEVER_LENT_DETAIL)
 })

@@ -34,6 +34,8 @@ const listedSchema = z.object({
   provider: z.string(),
   account: z.string(),
   kind: kindSchema,
+  /** Whether the hub may lend it at all: never a Copilot account. */
+  leasable: z.boolean(),
   /** The node may use it. */
   assigned: z.boolean(),
   /** How many other nodes may use it. */
@@ -43,6 +45,8 @@ const listedSchema = z.object({
 
 export const hubAccountsReplySchema = z.object({
   revision: z.string(),
+  /** Whether this hub manages the node, without which it lends it nothing. */
+  managed: z.boolean(),
   accounts: z.array(listedSchema),
   /** The provider's notice, while a consumer subscription this node uses signs in on another machine too. */
   warning: z.string().optional(),
@@ -52,6 +56,7 @@ const fleetAccountSchema = z.object({
   provider: z.string(),
   account: z.string(),
   kind: kindSchema,
+  leasable: z.boolean(),
   nodes: z.array(z.string()),
   readings: z.array(readingSchema),
 })

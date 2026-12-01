@@ -57,9 +57,10 @@ test("a node's Accounts page chooses the hub accounts it may borrow, against the
   let revision = REVISION
   const listing = () => ({
     revision: String(revision),
+    managed: true,
     accounts: [
-      { provider: "anthropic", account: "work", kind: "subscription", assigned: assigned.some((held) => held.account === "work"), shared_with: 1 },
-      { provider: "openai", account: "key", kind: "api_key", assigned: assigned.some((held) => held.account === "key"), shared_with: 0 },
+      { provider: "anthropic", account: "work", kind: "subscription", leasable: true, assigned: assigned.some((held) => held.account === "work"), shared_with: 1 },
+      { provider: "openai", account: "key", kind: "api_key", leasable: true, assigned: assigned.some((held) => held.account === "key"), shared_with: 0 },
     ],
     ...(assigned.some((held) => held.account === "work") ? { warning: WARNING } : {}),
   })

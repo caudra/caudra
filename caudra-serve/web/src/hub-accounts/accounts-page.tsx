@@ -10,7 +10,7 @@ import { PageHeader } from "#web/fleet/layout"
 import { HubLoginDialog } from "#web/hub-accounts/login-dialog"
 import { useFleetHubAccounts } from "@/headless/use-hub-accounts"
 import type { FleetHubAccount, QuotaReading } from "@/hub-accounts/api"
-import { HUB_ACCOUNTS, KIND_LABELS, NO_READING, providerName, readingAgeOf, readingLines } from "@/hub-accounts/text"
+import { HUB_ACCOUNTS, KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, providerName, readingAgeOf, readingLines } from "@/hub-accounts/text"
 import { listedNodes, useApp } from "@/store"
 
 export const HUB_ACCOUNTS_DETAIL =
@@ -39,9 +39,15 @@ export function ReadingLines({ reading, label }: { reading: QuotaReading; label?
 }
 
 function FleetAccountCard({ account, label }: { account: FleetHubAccount; label: (node: string) => string }) {
-  const lent = account.nodes.length === 0 ? LENT_TO_NONE : `Lent to ${account.nodes.map(label).join(", ")}`
+  const lent = !account.leasable ? NEVER_LENT_DETAIL : account.nodes.length === 0 ? LENT_TO_NONE : `Lent to ${account.nodes.map(label).join(", ")}`
+  const pills = (
+    <>
+      <StatusPill size="sm" label={KIND_LABELS[account.kind]} />
+      {!account.leasable && <StatusPill size="sm" label={NEVER_LENT} />}
+    </>
+  )
   return (
-    <ListCard icon={KeyRoundIcon} title={account.account} pills={<StatusPill size="sm" label={KIND_LABELS[account.kind]} />} meta={lent} data-testid="hub-account">
+    <ListCard icon={KeyRoundIcon} title={account.account} pills={pills} meta={lent} data-testid="hub-account">
       <div className="mt-2 flex flex-col gap-2">
         {account.readings.length === 0 ? <p className="text-xs text-muted-foreground">{NO_READING}</p> : account.readings.map((reading) => <ReadingLines key={reading.node} reading={reading} label={label(reading.node)} />)}
       </div>

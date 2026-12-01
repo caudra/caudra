@@ -19,6 +19,8 @@ export const LOGIN_ENDED: Record<Exclude<Login["state"], "pending" | "in_progres
   failed: "The login failed.",
 }
 export const NO_READING = "No node has read its quota yet."
+export const NEVER_LENT = "Never lent"
+export const NEVER_LENT_DETAIL = "A Copilot account signs in with its GitHub token, which a hub never lends."
 
 export function providerName(provider: string): string {
   return LOGIN_PROVIDERS.find((listed) => listed.provider === provider)?.name ?? provider
