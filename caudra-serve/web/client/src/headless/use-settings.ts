@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react"
 import type { NodeId } from "@/lib/node"
 import type { NodeInstance } from "@/nodes/api"
 import { READ_OPERATION, SCHEMA_VERSION, type SettingsClient, type SettingsReply, type SettingsSchema } from "@/settings/api"
-import { pendingEdits, saveFailure, savedNotice, type Draft, type Drafts, type SaveFailure } from "@/settings/form"
+import { pendingEdits, saveFailure, savedNotice, unsentDrafts, type Draft, type Drafts, type SaveFailure } from "@/settings/form"
 import { useApp } from "@/store"
 
 export const UNSUPPORTED_SCHEMA = "This node describes its settings in a newer way than this page reads. Update Caudra on the hub."
@@ -15,8 +15,17 @@ export type SettingsView =
   | { state: "failed"; message: string }
   | { state: "ready"; schema: SettingsSchema; reply: SettingsReply }
 
+/** The settings as one of the node's projects leaves them, read only to show where each value comes from. */
+export type ProjectView =
+  | { root: string; state: "loading" }
+  | { root: string; state: "failed"; message: string }
+  | { root: string; state: "ready"; reply: SettingsReply }
+
 export interface SettingsForm {
   view: SettingsView
+  /** The project whose file counts for provenance, null for none. */
+  project: ProjectView | null
+  chooseProject: (root: string | null) => void
   drafts: Drafts
   /** Why a draft does not fit its key, by key, from the page's own checks or the node's. */
   problems: Readonly<Record<string, string>>
@@ -29,6 +38,8 @@ export interface SettingsForm {
   /** Reads the node's settings again and drops every draft. */
   reload: () => void
 }
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 /** Reads what a node serves of its settings, and whether it serves them at all. */
 async function readSettings(client: SettingsClient, node: NodeId, signal: AbortSignal): Promise<SettingsView> {
@@ -44,22 +55,42 @@ async function readSettings(client: SettingsClient, node: NodeId, signal: AbortS
 export function useNodeSettings(node: NodeId, instances: readonly NodeInstance[]): SettingsForm {
   const client = useApp((state) => state.settingsClient)
   const [view, setView] = useState<SettingsView>({ state: "loading" })
+  const [projectRoot, setProjectRoot] = useState<string | null>(null)
+  const [project, setProject] = useState<ProjectView | null>(null)
   const [drafts, setDrafts] = useState<Drafts>({})
   const [problems, setProblems] = useState<Readonly<Record<string, string>>>({})
   const [failure, setFailure] = useState<SaveFailure | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [generation, setGeneration] = useState(0)
+  const [saves, setSaves] = useState(0)
 
   useEffect(() => {
     const cancel = new AbortController()
     setView({ state: "loading" })
     readSettings(client, node, cancel.signal).then(
       (read) => { if (!cancel.signal.aborted) setView(read) },
-      (error: unknown) => { if (!cancel.signal.aborted) setView({ state: "failed", message: error instanceof Error ? error.message : String(error) }) },
+      (error: unknown) => { if (!cancel.signal.aborted) setView({ state: "failed", message: messageOf(error) }) },
     )
     return () => cancel.abort()
   }, [client, node, generation])
+
+  useEffect(() => setProjectRoot(null), [node])
+
+  useEffect(() => {
+    if (projectRoot === null) {
+      setProject(null)
+      return
+    }
+    const root = projectRoot
+    const cancel = new AbortController()
+    setProject({ root, state: "loading" })
+    client.read(node, root, cancel.signal).then(
+      (reply) => { if (!cancel.signal.aborted) setProject({ root, state: "ready", reply }) },
+      (error: unknown) => { if (!cancel.signal.aborted) setProject({ root, state: "failed", message: messageOf(error) }) },
+    )
+    return () => cancel.abort()
+  }, [client, node, projectRoot, generation, saves])
 
   const reload = useCallback(() => {
     setDrafts({})
@@ -79,7 +110,8 @@ export function useNodeSettings(node: NodeId, instances: readonly NodeInstance[]
 
   const save = useCallback(async () => {
     if (view.state !== "ready") return
-    const { edits, problems: found } = pendingEdits(view.schema, drafts)
+    const submitted = drafts
+    const { edits, problems: found } = pendingEdits(view.schema, submitted)
     setProblems(found)
     setFailure(null)
     if (Object.keys(found).length > 0 || edits.length === 0) return
@@ -87,8 +119,10 @@ export function useNodeSettings(node: NodeId, instances: readonly NodeInstance[]
     try {
       const written = await client.write(node, view.reply.revision, edits)
       setNotice(savedNotice(written, instances))
-      setDrafts({})
-      setView({ ...view, reply: await client.read(node) })
+      setDrafts((current) => unsentDrafts(current, submitted))
+      const reply = await client.read(node)
+      setView((current) => (current.state === "ready" ? { ...current, reply } : current))
+      setSaves((current) => current + 1)
     } catch (error) {
       const refused = saveFailure(error, edits)
       setFailure(refused)
@@ -98,5 +132,5 @@ export function useNodeSettings(node: NodeId, instances: readonly NodeInstance[]
     }
   }, [client, node, view, drafts, instances])
 
-  return { view, drafts, problems, failure, notice, saving, edit, save, reload }
+  return { view, project, chooseProject: setProjectRoot, drafts, problems, failure, notice, saving, edit, save, reload }
 }

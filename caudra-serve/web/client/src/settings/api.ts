@@ -43,8 +43,10 @@ const fieldSchema = z.object({
   min: z.number().nullable(),
   max: z.number().nullable(),
   choices: z.array(z.string()),
-  /** The environment variable that overrides the key. */
+  /** The environment variable that sets the key in a node's processes. */
   env: z.string().nullable(),
+  /** Whether `env` wins over the files, else it only stands in for a key the global file leaves unset. */
+  env_overrides: z.boolean(),
   description: z.string(),
   secret: z.boolean(),
   scope: z.enum(["global", "project", "both"]),
@@ -55,8 +57,8 @@ const tableSchema = z.object({ path: z.array(z.string()), docs: z.string(), fiel
 const sectionSchema = z.object({ id: z.string(), title: z.string(), tables: z.array(tableSchema) })
 export const settingsSchemaSchema = z.object({ version: z.number(), sections: z.array(sectionSchema) })
 
-/** What a file holds for a key: a value, a secret's reference as written, a secret that is set, or TOML
- * of a shape the key's kind cannot hold. */
+/** What a file holds for a key: a value, a secret's reference as written, a secret that is set or a value of a
+ * shape the key does not take, or a table key's TOML. */
 export const storedSchema = z.discriminatedUnion("state", [
   z.object({ state: z.literal("value"), value: settingValueSchema }),
   z.object({ state: z.literal("reference"), reference: z.string() }),
@@ -74,6 +76,8 @@ const envelopeSchema = z.object({
   locked_by: z.string().nullable(),
   revision: z.string(),
   applies: appliesSchema,
+  /** The key's variable is set in the node's process to text the process ignores. */
+  env_invalid: z.boolean(),
   /** What the project asked about sets. */
   project: storedSchema.optional(),
 })

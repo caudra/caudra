@@ -12,7 +12,9 @@ import { useNodeSettings, type SettingsForm } from "@/headless/use-settings"
 import type { NodeId } from "@/lib/node"
 import type { NodeInstance } from "@/nodes/api"
 import type { Envelope, SettingField, SettingsSection, Source } from "@/settings/api"
-import { APPLIES_TEXT, initialInput, overrideNote, secretState, type Draft, type Input as DraftInput } from "@/settings/form"
+import { APPLIES_TEXT, ignoredNote, initialInput, NO_PROJECT, overrideNote, secretState, type Draft, type Input as DraftInput } from "@/settings/form"
+import { useApp } from "@/store"
+import { projectsOf } from "@/store/projects"
 
 export const LOADING_SETTINGS = "Loading settings…"
 export const SETTINGS_UNSUPPORTED = "This node's Caudra does not serve its settings to the hub. Update Caudra on the node to change them here."
@@ -25,6 +27,9 @@ export const REPLACE = "Replace"
 export const CLEAR = "Clear"
 export const RESETS_ON_SAVE = "Resets to the default when you save."
 export const SETTINGS_DETAIL = "The global caudra.toml on this node, the file /settings edits in its terminal UI."
+export const READING_PROJECT = "Reading the project's settings…"
+/** What the project picker holds while no project is chosen, which no project root can be. */
+const NO_PROJECT_VALUE = "none"
 const SOURCE_LABELS: Record<Source, string> = { default: "Default", global: "Global", project: "Project", env: "Environment", cli: "Command line" }
 const SECTION_LINK =
   "flex min-h-8 shrink-0 items-center rounded-md px-2.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:bg-accent aria-[current=page]:font-medium aria-[current=page]:text-foreground"
@@ -56,6 +61,7 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
       return (
         <section aria-label="Settings" className="flex flex-col gap-4" data-testid="node-settings">
           <p className="text-sm text-muted-foreground">{SETTINGS_DETAIL}</p>
+          <ProjectPicker node={node} form={form} />
           <nav aria-label="Settings sections" className="flex flex-wrap gap-1">
             {view.schema.sections.map((listed) => (
               <Link key={listed.id} to="/nodes/$node/settings/$section" params={{ node, section: listed.id }} className={SECTION_LINK} data-testid={`settings-section-${listed.id}`}>
@@ -64,11 +70,35 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
             ))}
           </nav>
           <SaveBar form={form} />
-          {shown ? <SectionForm key={shown.id} section={shown} form={form} settings={view.reply.settings} /> : section !== undefined && <p role="status" className="text-muted-foreground">{NO_SUCH_SECTION}</p>}
+          {shown ? <SectionForm key={shown.id} section={shown} form={form} settings={form.project?.state === "ready" ? form.project.reply.settings : view.reply.settings} /> : section !== undefined && <p role="status" className="text-muted-foreground">{NO_SUCH_SECTION}</p>}
         </section>
       )
     }
   }
+}
+
+/** A project of the node whose `.caudra/caudra.toml` counts when the page says where each value comes from. */
+function ProjectPicker({ node, form }: { node: NodeId; form: SettingsForm }) {
+  const projects = useApp((state) => projectsOf(state, node)) ?? []
+  const { project } = form
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm text-muted-foreground" id="settings-project-label">Project</span>
+        <Select value={project?.root ?? NO_PROJECT_VALUE} onValueChange={(root) => form.chooseProject(root === NO_PROJECT_VALUE ? null : root)}>
+          <SelectTrigger size="sm" aria-labelledby="settings-project-label" className="min-w-48 pointer-coarse:min-h-11" data-testid="settings-project">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={NO_PROJECT_VALUE}>{NO_PROJECT}</SelectItem>
+            {projects.map((listed) => <SelectItem key={listed.id} value={listed.root}>{listed.name}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        {project?.state === "loading" && <span role="status" className="text-xs text-muted-foreground">{READING_PROJECT}</span>}
+      </div>
+      {project?.state === "failed" && <Notice tone="danger" data-testid="settings-project-failed">{project.message}</Notice>}
+    </div>
+  )
 }
 
 /** Saving and its outcome: one write of every change, a conflict that asks to reload, and what the change needs. */
@@ -119,6 +149,7 @@ function SectionForm({ section, form, settings }: { section: SettingsSection; fo
 function FieldRow({ field, envelope, draft, problem, edit }: { field: SettingField; envelope: Envelope | undefined; draft: Draft | undefined; problem: string | undefined; edit: (draft: Draft | null) => void }) {
   const id = useId()
   const override = overrideNote(field, envelope)
+  const ignored = ignoredNote(field, envelope)
   const input = draft?.op === "set" ? draft.input : initialInput(field, envelope)
   const set = (next: DraftInput) => edit({ op: "set", input: next })
   const resettable = draft?.op !== "unset" && (envelope?.stored !== null || draft !== undefined)
@@ -148,6 +179,7 @@ function FieldRow({ field, envelope, draft, problem, edit }: { field: SettingFie
       )}
       {problem && <p role="alert" className="text-xs text-destructive" data-testid="settings-problem">{problem}</p>}
       {override && <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="settings-override">{override}</p>}
+      {ignored && <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="settings-ignored">{ignored}</p>}
       <p className="text-xs text-muted-foreground" data-testid="settings-applies">{APPLIES_TEXT[field.applies]}</p>
     </div>
   )
@@ -204,7 +236,7 @@ function ListControl({ id, field, items, set }: { id: string; field: SettingFiel
   return (
     <div className="flex flex-col gap-1.5">
       {items.map((item, index) => (
-        <div key={`${index}-${item}`} className="flex items-center gap-1.5">
+        <div key={index} className="flex items-center gap-1.5">
           <Input aria-label={`Item ${index + 1}`} value={item} onChange={(event) => set(items.map((listed, at) => (at === index ? event.target.value : listed)))} />
           <Button size="icon-sm" variant="ghost" aria-label={`Remove item ${index + 1}`} className="pointer-coarse:size-11" onClick={() => set(items.filter((_, at) => at !== index))}>
             <XIcon />

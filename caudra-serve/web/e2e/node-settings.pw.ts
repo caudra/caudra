@@ -1,21 +1,29 @@
 import { expect, test, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { readFile } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { SECRET_SET, STALE } from "../client/src/settings/form"
+import { NO_PROJECT, SECRET_SET, SECRET_UNSET, STALE } from "../client/src/settings/form"
+import { startSession } from "./actions"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
 const USER_AGENT = "web.user_agent"
+const PRIVATE_HOSTS = "web.allow_private_hosts"
+const THEME = "ui.theme"
+const PROJECT_THEME = "light"
+const EXA_KEY = "websearch.exa.api_key"
 const FIRST_SECTION = "/nodes/self/settings/web"
+const WEBSEARCH_SECTION = "/nodes/self/settings/websearch"
+const UI_SECTION = "/nodes/self/settings/ui"
 const GLOBAL = "Global"
 const DEFAULT = "Default"
+const PROJECT = "Project"
 const SCHEMA = "/api/n/self/manage/settings/schema"
 const SETTINGS = "/api/n/self/manage/settings"
-const SECRET_KEY = "web.token"
+const CONFIG_VERSION = 9
 const CANARY = "sk-e2e-canary-0123456789"
-const REVISION = "r1"
 const path = (page: Page) => new URL(page.url()).pathname
 const field = (page: Page, key: string) => page.getByRole("main").getByTestId(`settings-field-${key}`)
 
@@ -77,31 +85,20 @@ test("a save over another editor's change is refused, and Reload shows theirs", 
   await resetUserAgent(page)
 })
 
-test("a secret is never shown: it reads as set, and a replacement goes only to the node", async ({ page }) => {
-  const schema = {
-    version: 1,
-    sections: [{
-      id: "web", title: "Web", tables: [{
-        path: ["web"], docs: "configuration#web", fields: [{
-          key: SECRET_KEY, name: "token", kind: "text", default: null, default_text: null, min: null, max: null, choices: [], env: null,
-          description: "", secret: true, scope: "global", applies: "new_session",
-        }],
-      }],
-    }],
-  }
-  const envelope = { stored: { state: "hidden" }, effective: { state: "hidden" }, source: "global", locked_by: null, revision: REVISION, applies: "new_session" }
-  const written: unknown[] = []
-  await page.route((url) => url.pathname === SCHEMA, (route) => route.fulfill({ json: schema }))
-  await page.route((url) => url.pathname === SETTINGS, (route) => {
-    if (route.request().method() !== "PATCH") return route.fulfill({ json: { revision: REVISION, project: null, settings: { [SECRET_KEY]: envelope } } })
-    written.push({ ifMatch: route.request().headers()["if-match"], body: route.request().postDataJSON() })
-    return route.fulfill({ json: { revision: REVISION, changed: [{ key: SECRET_KEY, applies: "new_session" }] } })
+test("a web search key is never shown: it goes only to the node's file, and reads back as set", async ({ page }) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const global = join(runtime.env.XDG_CONFIG_HOME, runtime.env.CAUDRA_NAMESPACE, "caudra.toml")
+  const answers: string[] = []
+  const sent: unknown[] = []
+  page.on("request", (request) => { if (new URL(request.url()).pathname === SETTINGS && request.method() === "PATCH") sent.push(request.postDataJSON()) })
+  page.on("response", async (response) => {
+    if ([SETTINGS, SCHEMA].includes(new URL(response.url()).pathname)) answers.push(await response.text())
   })
   await signIn(page)
-  await page.goto(FIRST_SECTION)
+  await page.goto(WEBSEARCH_SECTION)
 
-  const row = field(page, SECRET_KEY)
-  await expect(row.getByTestId("settings-secret-state")).toHaveText(SECRET_SET)
+  const row = field(page, EXA_KEY)
+  await expect(row.getByTestId("settings-secret-state")).toHaveText(SECRET_UNSET)
   await expect(row.getByTestId("settings-reset")).toHaveCount(0)
   await row.getByTestId("settings-secret-replace").click()
   const input = row.getByTestId("settings-secret-input")
@@ -111,6 +108,71 @@ test("a secret is never shown: it reads as set, and a replacement goes only to t
   await page.getByTestId("settings-save").click()
 
   await expect(row.getByTestId("settings-secret-state")).toHaveText(SECRET_SET)
-  expect(written).toEqual([{ ifMatch: `"${REVISION}"`, body: { edits: [{ op: "set", key: SECRET_KEY, value: CANARY }] } }])
+  await expect(row.getByTestId("settings-source")).toHaveText(GLOBAL)
+  expect(sent).toEqual([{ edits: [{ op: "set", key: EXA_KEY, value: CANARY }] }])
+  expect(await readFile(global, "utf8")).toContain(CANARY)
+  await page.reload()
+  await expect(row.getByTestId("settings-secret-state")).toHaveText(SECRET_SET)
   await expect(page.getByRole("main")).not.toContainText(CANARY)
+
+  await row.getByTestId("settings-secret-clear").click()
+  await page.getByTestId("settings-save").click()
+  await expect(row.getByTestId("settings-secret-state")).toHaveText(SECRET_UNSET)
+  expect(await readFile(global, "utf8")).not.toContain(CANARY)
+  expect(answers.length).toBeGreaterThan(0)
+  for (const answer of answers) expect(answer).not.toContain(CANARY)
+})
+
+test("a save keeps an edit made while it was on its way, and a list item keeps focus while typed", async ({ page }) => {
+  let release = () => {}
+  const held = new Promise<void>((resolve) => { release = resolve })
+  await page.route((url) => url.pathname === SETTINGS, async (route) => {
+    if (route.request().method() === "PATCH") await held
+    await route.fallback()
+  })
+  await signIn(page)
+  await page.goto(FIRST_SECTION)
+
+  await field(page, USER_AGENT).getByRole("textbox").fill("sent/1")
+  await page.getByTestId("settings-save").click()
+  const hosts = field(page, PRIVATE_HOSTS)
+  await hosts.getByPlaceholder("Add an item").fill("a")
+  await hosts.getByRole("button", { name: "Add item", exact: true }).click()
+  const item = hosts.getByRole("textbox", { name: "Item 1", exact: true })
+  await item.click()
+  await item.pressSequentially(".example")
+  await expect(item).toBeFocused()
+  await expect(item).toHaveValue("a.example")
+  release()
+
+  await expect(field(page, USER_AGENT).getByTestId("settings-source")).toHaveText(GLOBAL)
+  await expect(item).toHaveValue("a.example")
+  await expect(page.getByTestId("settings-save")).toContainText("1")
+  await page.getByTestId("settings-discard").click()
+  await expect(hosts.getByRole("textbox", { name: "Item 1", exact: true })).toHaveCount(0)
+
+  await page.unroute((url) => url.pathname === SETTINGS)
+  await resetUserAgent(page)
+})
+
+test("a chosen project shows the values its file sets, and No project the global ones", async ({ page }, info) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const name = `settings-project-${info.project.name}`
+  const root = join(runtime.project, name)
+  await mkdir(join(root, ".caudra"), { recursive: true })
+  await writeFile(join(root, ".caudra", "caudra.toml"), `version = ${CONFIG_VERSION}\n[ui]\ntheme = "${PROJECT_THEME}"\n`)
+  await signIn(page)
+  await startSession(page, root)
+  await page.goto(UI_SECTION)
+
+  const source = field(page, THEME).getByTestId("settings-source")
+  await expect(source).not.toHaveText(PROJECT)
+  await page.getByTestId("settings-project").click()
+  await page.getByRole("option", { name, exact: true }).click()
+  await expect(source).toHaveText(PROJECT)
+  await expect(field(page, THEME).getByRole("textbox")).toHaveValue(PROJECT_THEME)
+
+  await page.getByTestId("settings-project").click()
+  await page.getByRole("option", { name: NO_PROJECT, exact: true }).click()
+  await expect(source).not.toHaveText(PROJECT)
 })

@@ -18,6 +18,7 @@ export const belowMin = (min: number) => `Enter a number no lower than ${min}.`
 export const aboveMax = (max: number) => `Enter a number no higher than ${max}.`
 export const SECRET_SET = "Set"
 export const SECRET_UNSET = "Not set"
+export const NO_PROJECT = "No project"
 export const STALE = "These settings changed on the node since this page read them, so nothing was saved. Reload them and make the change again."
 export const APPLIES_TEXT: Record<Applies, string> = {
   now: "Applies at once",
@@ -118,9 +119,12 @@ export function secretState(envelope: Envelope | undefined): string {
 
 /** Why the value in force is not the one this page edits, null when it is. */
 export function overrideNote(field: SettingField, envelope: Envelope | undefined): string | null {
+  const variable = field.env ?? "An environment variable"
   switch (envelope?.source) {
     case "env":
-      return `${field.env ?? "An environment variable"} overrides this in the node's server process. Saving changes the global caudra.toml, which applies where the variable is not set.`
+      return field.env_overrides
+        ? `${variable} overrides this in the node's server process. Saving changes the global caudra.toml, which applies where the variable is not set.`
+        : `${variable} sets this in the node's server process while the global caudra.toml leaves it unset. A value saved here replaces it.`
     case "project":
       return "The project sets this, which wins over the global caudra.toml in that project."
     case "cli":
@@ -128,6 +132,17 @@ export function overrideNote(field: SettingField, envelope: Envelope | undefined
     default:
       return null
   }
+}
+
+/** Why the node's server process ignores the key's variable, null when it does not. */
+export function ignoredNote(field: SettingField, envelope: Envelope | undefined): string | null {
+  if (!envelope?.env_invalid) return null
+  return `${field.env ?? "The key's environment variable"} is set in the node's server process to something this key does not take, so the process ignores it.`
+}
+
+/** The drafts left once a save of `submitted` went through: each one changed while the save was on its way. */
+export function unsentDrafts(current: Drafts, submitted: Drafts): Drafts {
+  return Object.fromEntries(Object.entries(current).filter(([key, draft]) => submitted[key] !== draft))
 }
 
 /** Why the node refused a save, with each refused key's reason. */

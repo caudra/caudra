@@ -8,6 +8,7 @@ import {
   belowMin,
   DUPLICATE_ITEM,
   EMPTY_SECRET,
+  ignoredNote,
   initialInput,
   NOT_A_CHOICE,
   NOT_A_DECIMAL,
@@ -22,6 +23,8 @@ import {
   SECRET_UNSET,
   secretState,
   STALE,
+  unsentDrafts,
+  type Draft,
   type Input,
 } from "@/settings/form"
 
@@ -38,12 +41,12 @@ const WRONG_KIND = "This key takes a whole number."
 function field(changes: Partial<SettingField>): SettingField {
   return {
     key: "ui.key", name: "key", kind: "text", default: null, default_text: null, min: null, max: null, choices: [], env: null,
-    description: "", secret: false, scope: "both", applies: "now", ...changes,
+    env_overrides: true, description: "", secret: false, scope: "both", applies: "now", ...changes,
   }
 }
 
 function envelope(changes: Partial<Envelope>): Envelope {
-  return { stored: null, effective: null, source: "default", locked_by: null, revision: REVISION, applies: "now", ...changes }
+  return { stored: null, effective: null, source: "default", locked_by: null, revision: REVISION, applies: "now", env_invalid: false, ...changes }
 }
 
 const NUMBER = field({ key: "storage.max", kind: "integer", min: MIN, max: MAX })
@@ -116,6 +119,22 @@ describe("secretState", () => {
 test("an override by the environment names the variable, and the global file's own value needs no note", () => {
   expect(overrideNote(SWITCH, envelope({ source: "env" }))).toContain(VARIABLE)
   expect(overrideNote(SWITCH, envelope({ source: "global" }))).toBeNull()
+})
+
+test("a variable the process ignores is named, and one it reads needs no note", () => {
+  expect(ignoredNote(SWITCH, envelope({ env_invalid: true }))).toContain(VARIABLE)
+  expect(ignoredNote(SWITCH, envelope({ source: "env" }))).toBeNull()
+})
+
+test("a save keeps each draft changed while it was on its way", () => {
+  const sent: Draft = { op: "set", input: false }
+  const retyped: Draft = { op: "set", input: "12" }
+  const added: Draft = { op: "unset" }
+  const submitted = { [SWITCH.key]: sent, [NUMBER.key]: { op: "set", input: "1" } as Draft }
+
+  const left = unsentDrafts({ [SWITCH.key]: sent, [NUMBER.key]: retyped, [CHOICE.key]: added }, submitted)
+
+  expect(left).toEqual({ [NUMBER.key]: retyped, [CHOICE.key]: added })
 })
 
 test("pending edits follow the schema, reset what is unset, and hold back what does not fit", () => {
