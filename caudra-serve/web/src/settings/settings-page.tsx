@@ -1,7 +1,6 @@
 import { useEffect, useId, useState, type ReactNode } from "react"
 import { Link, useNavigate } from "@tanstack/react-router"
-import { LockIcon, MessageSquarePlusIcon, PlusIcon, PowerIcon, RotateCcwIcon, SettingsIcon, XIcon, type LucideIcon } from "lucide-react"
-import { cn } from "cn"
+import { LockIcon, MessageSquarePlusIcon, PlusIcon, RotateCcwIcon, RotateCwIcon, SettingsIcon, XIcon, type LucideIcon } from "lucide-react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
@@ -21,8 +20,10 @@ import type { NodeId } from "@/lib/node"
 import type { NodeInstance } from "@/nodes/api"
 import type { Applies, Envelope, SettingField, SettingsSection, SettingsTable, Stored } from "@/settings/api"
 import {
+  APPLIES_LABELS,
   APPLIES_TEXT,
   codeSpans,
+  compactControl,
   fieldLabel,
   GLOBAL_ONLY,
   GLOBAL_ONLY_DETAIL,
@@ -38,6 +39,7 @@ import {
   SOURCE_DETAIL,
   SOURCE_LABELS,
   storedText,
+  summaryOf,
   tableTitle,
   type Draft,
   type Input as DraftInput,
@@ -62,10 +64,12 @@ export const SECTIONS = "Settings sections"
 export const PROJECT = "Project"
 export const CHANGED = "Changed"
 export const DEFAULT_IS = "Default"
+export const MORE = "More"
+export const LESS = "Less"
 export const unsaved = (count: number) => `${count} unsaved ${count === 1 ? "change" : "changes"}`
 /** What the project picker holds while no project is chosen, which no project root can be. */
 const NO_PROJECT_VALUE = "none"
-const APPLIES_ICONS: Record<Exclude<Applies, "now">, LucideIcon> = { new_session: MessageSquarePlusIcon, restart: PowerIcon }
+const APPLIES_ICONS: Record<Exclude<Applies, "now">, LucideIcon> = { new_session: MessageSquarePlusIcon, restart: RotateCwIcon }
 const SECTION_LINK =
   "flex min-h-8 items-center rounded-md px-2.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:bg-accent aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const NOTE = "text-xs text-amber-700 dark:text-amber-400"
@@ -248,24 +252,52 @@ function TableCard({ table, form, settings, project }: Omit<SectionProps, "secti
   )
 }
 
-/** A key's description, with the code it names set as code. */
+/** `text` with the code it names set as code. */
+function WithCode({ text }: { text: string }) {
+  return codeSpans(text).map((span, index) => (span.code ? <code key={index} className="rounded bg-muted px-1 py-px text-[0.8125rem] text-foreground">{span.text}</code> : span.text))
+}
+
+/** A key's description: its first sentence, and the rest once asked for. */
 function Description({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  const { summary, rest } = summaryOf(text)
   return (
-    <p className="text-sm text-pretty text-muted-foreground">
-      {codeSpans(text).map((span, index) => (span.code ? <code key={index} className="rounded bg-muted px-1 py-px text-[0.8125rem] text-foreground">{span.text}</code> : span.text))}
+    <p className="text-sm text-pretty text-muted-foreground" data-testid="settings-description">
+      <WithCode text={open || rest === "" ? text : summary} />
+      {rest !== "" && (
+        <>
+          {" "}
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="rounded-sm font-medium text-foreground underline-offset-2 hover:underline pointer-coarse:py-2" data-testid="settings-description-more">
+            {open ? LESS : MORE}
+          </button>
+        </>
+      )}
     </p>
   )
 }
 
 /** A short mark whose meaning a tooltip gives. */
-function Hint({ children, detail, ...props }: { children: ReactNode; detail: string; "data-testid"?: string; "aria-label"?: string }) {
+function Hint({ children, detail }: { children: ReactNode; detail: string }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span tabIndex={0} role={props["aria-label"] ? "img" : undefined} className="inline-flex rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring" {...props}>{children}</span>
+        <span tabIndex={0} className="inline-flex rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">{children}</span>
       </TooltipTrigger>
       <TooltipContent className="max-w-64">{detail}</TooltipContent>
     </Tooltip>
+  )
+}
+
+/** When a change to a key applies, where that is later than at once. */
+function AppliesBadge({ applies }: { applies: Exclude<Applies, "now"> }) {
+  const Icon = APPLIES_ICONS[applies]
+  return (
+    <Hint detail={APPLIES_TEXT[applies]}>
+      <Badge variant="outline" className="text-muted-foreground" data-testid="settings-applies">
+        <Icon aria-hidden />
+        {APPLIES_LABELS[applies]}
+      </Badge>
+    </Hint>
   )
 }
 
@@ -280,42 +312,62 @@ interface FieldRowProps {
   edit: (draft: Draft | null) => void
 }
 
-/** One key: its name and the file's spelling of it, where its value in force comes from, when a change applies,
- * its control, and a reset to its default. */
+/** One key: its name, the file's spelling of it and its default, where its value in force comes from, when a change
+ * applies, its control, and a reset to its default. A small control sits beside the name where the row is wide, and
+ * a changed key is marked at its edge. */
 function FieldRow({ field, envelope, projectSets, projectChosen, draft, problem, edit }: FieldRowProps) {
   const id = useId()
+  const labelId = `${id}-label`
   const override = overrideNote(field, envelope)
   const ignored = ignoredNote(field, envelope)
   const input = draft?.op === "set" ? draft.input : initialInput(field, envelope)
   const set = (next: DraftInput) => edit({ op: "set", input: next })
   const resettable = draft?.op !== "unset" && (envelope?.stored !== null || draft !== undefined)
   const locked = envelope?.locked_by ?? null
-  const label = fieldLabel(field)
-  const inline = field.kind === "bool" && !field.secret && draft?.op !== "unset"
-  const AppliesIcon = field.applies === "now" ? null : APPLIES_ICONS[field.applies]
+  const compact = compactControl(field) && draft?.op !== "unset"
+  const applies = field.applies === "now" ? null : field.applies
   const fallback = shownDefault(field)
+  const control = field.secret ? (
+    <SecretControl id={id} envelope={envelope} draft={draft} edit={edit} />
+  ) : draft?.op === "unset" ? (
+    <p className="text-sm text-muted-foreground" data-testid="settings-resets">
+      {RESETS_ON_SAVE}{" "}
+      <Button size="xs" variant="link" onClick={() => edit(null)}>{UNDO}</Button>
+    </p>
+  ) : (
+    <ValueControl id={id} labelId={labelId} field={field} input={input} invalid={problem !== undefined} disabled={locked !== null} set={set} />
+  )
+  const reset = resettable && !field.secret && locked === null ? (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button size="icon-sm" variant="ghost" aria-label={RESET} className="shrink-0 text-muted-foreground pointer-coarse:size-11" onClick={() => edit({ op: "unset" })} data-testid="settings-reset">
+          <RotateCcwIcon />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{RESET}</TooltipContent>
+    </Tooltip>
+  ) : null
   return (
-    <div className="flex flex-col gap-2 py-3 first:pt-1 last:pb-0" data-testid={`settings-field-${field.key}`}>
-      <div className="flex items-start gap-3">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Label htmlFor={id} className="text-sm font-medium">{label}</Label>
-            {envelope && (
+    <div className="group/field relative @container/field flex flex-col gap-2 py-3 first:pt-1 last:pb-0" data-testid={`settings-field-${field.key}`} data-changed={draft ? "" : undefined}>
+      {draft && <span aria-hidden className="absolute inset-y-3 -left-3 w-0.5 rounded-full bg-primary group-first/field:top-1 group-last/field:bottom-0" />}
+      <div className="grid gap-x-6 gap-y-2 @lg/field:grid-cols-[minmax(0,1fr)_auto]">
+        <div className="flex min-w-0 flex-col gap-1">
+          <Label id={labelId} htmlFor={id} className="text-sm font-medium">
+            {fieldLabel(field)}
+            {draft && <span className="sr-only">({CHANGED})</span>}
+          </Label>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+            <code>{field.key}</code>
+            {fallback !== null && <span>{DEFAULT_IS}: <code>{fallback}</code></span>}
+            {envelope && envelope.source !== "default" && (
               <Hint detail={SOURCE_DETAIL[envelope.source]}>
-                <Badge variant={envelope.source === "default" ? "ghost" : "outline"} className={cn(envelope.source === "default" && "text-muted-foreground")} data-testid="settings-source">
-                  {SOURCE_LABELS[envelope.source]}
-                </Badge>
+                <Badge variant="outline" data-testid="settings-source">{SOURCE_LABELS[envelope.source]}</Badge>
               </Hint>
             )}
-            {draft && <Badge variant="secondary">{CHANGED}</Badge>}
-            {AppliesIcon && (
-              <Hint detail={APPLIES_TEXT[field.applies]} aria-label={APPLIES_TEXT[field.applies]} data-testid="settings-applies">
-                <AppliesIcon aria-hidden className="size-3.5 text-muted-foreground" />
-              </Hint>
-            )}
+            {applies && <AppliesBadge applies={applies} />}
             {projectChosen && field.scope === "global" && (
               <Hint detail={GLOBAL_ONLY_DETAIL}>
-                <Badge variant="ghost" className="text-muted-foreground">{GLOBAL_ONLY}</Badge>
+                <Badge variant="outline" className="text-muted-foreground">{GLOBAL_ONLY}</Badge>
               </Hint>
             )}
             {locked && (
@@ -325,35 +377,20 @@ function FieldRow({ field, envelope, projectSets, projectChosen, draft, problem,
               </Badge>
             )}
           </div>
-          <p className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
-            <code>{field.key}</code>
-            {fallback !== null && <span>{DEFAULT_IS}: <code>{fallback}</code></span>}
-          </p>
+          {field.description && <Description text={field.description} />}
         </div>
-        {inline && <Switch id={id} aria-label={label} checked={input === true} disabled={locked !== null} onCheckedChange={set} className="mt-1" />}
-        {resettable && !field.secret && locked === null ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button size="icon-sm" variant="ghost" aria-label={RESET} className="-mt-0.5 shrink-0 text-muted-foreground pointer-coarse:size-11" onClick={() => edit({ op: "unset" })} data-testid="settings-reset">
-                <RotateCcwIcon />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{RESET}</TooltipContent>
-          </Tooltip>
-        ) : (
-          <span aria-hidden className="size-7 shrink-0 pointer-coarse:size-11" />
+        {compact && (
+          <div className="flex items-center gap-1 @lg/field:col-start-2 @lg/field:row-start-1 @lg/field:justify-end @lg/field:self-start">
+            {control}
+            {reset ?? <span aria-hidden className="size-7 shrink-0 max-@lg/field:hidden pointer-coarse:size-11" />}
+          </div>
         )}
       </div>
-      {field.description && <Description text={field.description} />}
-      {field.secret ? (
-        <SecretControl id={id} envelope={envelope} draft={draft} edit={edit} />
-      ) : draft?.op === "unset" ? (
-        <p className="text-sm text-muted-foreground" data-testid="settings-resets">
-          {RESETS_ON_SAVE}{" "}
-          <Button size="xs" variant="link" onClick={() => edit(null)}>{UNDO}</Button>
-        </p>
-      ) : (
-        !inline && <ValueControl id={id} field={field} input={input} invalid={problem !== undefined} disabled={locked !== null} set={set} />
+      {!compact && (
+        <div className="flex items-start gap-1">
+          <div className="min-w-0 flex-1">{control}</div>
+          {reset}
+        </div>
       )}
       {problem && <p role="alert" className="text-xs text-destructive" data-testid="settings-problem">{problem}</p>}
       {projectSets && (
@@ -370,6 +407,8 @@ function FieldRow({ field, envelope, projectSets, projectChosen, draft, problem,
 
 interface ValueControlProps {
   id: string
+  /** The key's name, which names a control made of several. */
+  labelId: string
   field: SettingField
   input: DraftInput
   invalid: boolean
@@ -377,7 +416,7 @@ interface ValueControlProps {
   set: (input: DraftInput) => void
 }
 
-function ValueControl({ id, field, input, invalid, disabled, set }: ValueControlProps) {
+function ValueControl({ id, labelId, field, input, invalid, disabled, set }: ValueControlProps) {
   switch (field.kind) {
     case "bool":
       return <Switch id={id} checked={input === true} disabled={disabled} onCheckedChange={set} />
@@ -385,11 +424,11 @@ function ValueControl({ id, field, input, invalid, disabled, set }: ValueControl
     case "float":
       return (
         <Input id={id} type="number" inputMode={field.kind === "integer" ? "numeric" : "decimal"} step={field.kind === "integer" ? 1 : "any"} min={field.min ?? undefined} max={field.max ?? undefined}
-          aria-invalid={invalid} disabled={disabled} value={String(input)} onChange={(event) => set(event.target.value)} className="max-w-40" />
+          aria-invalid={invalid} disabled={disabled} value={String(input)} onChange={(event) => set(event.target.value)} className="w-32 pointer-coarse:min-h-11" />
       )
     case "choice":
       return segmented(field) ? (
-        <ToggleGroup id={id} type="single" variant="outline" size="sm" spacing={0} disabled={disabled} value={String(input)} onValueChange={(chosen) => { if (chosen) set(chosen) }} aria-invalid={invalid} className="flex-wrap">
+        <ToggleGroup id={id} aria-labelledby={labelId} type="single" variant="outline" size="sm" spacing={0} disabled={disabled} value={String(input)} onValueChange={(chosen) => { if (chosen) set(chosen) }} aria-invalid={invalid} className="flex-wrap">
           {field.choices.map((choice) => <ToggleGroupItem key={choice} value={choice} className="px-3 text-muted-foreground data-[state=on]:bg-primary data-[state=on]:text-primary-foreground pointer-coarse:min-h-11">{choice}</ToggleGroupItem>)}
         </ToggleGroup>
       ) : (
@@ -403,18 +442,18 @@ function ValueControl({ id, field, input, invalid, disabled, set }: ValueControl
         </Select>
       )
     case "list":
-      return <ListControl id={id} field={field} items={Array.isArray(input) ? input : []} disabled={disabled} set={set} />
+      return <ListControl id={id} labelId={labelId} field={field} items={Array.isArray(input) ? input : []} disabled={disabled} set={set} />
     case "text":
       return <Input id={id} aria-invalid={invalid} disabled={disabled} value={String(input)} onChange={(event) => set(event.target.value)} className="max-w-md" />
   }
 }
 
 /** A list: a box for each choice when the key names its choices, else its items with a way to add and remove one. */
-function ListControl({ id, field, items, disabled, set }: { id: string; field: SettingField; items: string[]; disabled: boolean; set: (items: string[]) => void }) {
+function ListControl({ id, labelId, field, items, disabled, set }: { id: string; labelId: string; field: SettingField; items: string[]; disabled: boolean; set: (items: string[]) => void }) {
   const [adding, setAdding] = useState("")
   if (field.choices.length > 0) {
     return (
-      <div id={id} role="group" className="grid grid-cols-[repeat(auto-fill,minmax(9rem,1fr))] gap-x-4 gap-y-1">
+      <div id={id} role="group" aria-labelledby={labelId} className="grid grid-cols-[repeat(auto-fill,minmax(9rem,1fr))] gap-x-4 gap-y-1">
         {field.choices.map((choice) => (
           <label key={choice} className="flex min-h-8 items-center gap-2 text-sm pointer-coarse:min-h-11">
             <Checkbox

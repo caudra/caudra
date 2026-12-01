@@ -28,6 +28,8 @@ import {
   segmented,
   shownDefault,
   storedText,
+  summaryOf,
+  changesNothing,
   STALE,
   unsentDrafts,
   type Draft,
@@ -238,4 +240,25 @@ test.each<[string, string, { text: string; code: boolean }[]]>([
 
 test.each<[string | null, string | null]>([["[]", null], ["", null], [null, null], ["auto", "auto"]])("the default %p shows as %p", (text, shown) => {
   expect(shownDefault(field({ default_text: text }))).toBe(shown)
+})
+
+test.each<[string, string, string]>([
+  ["One sentence only.", "One sentence only.", ""],
+  ["Pick auto or off. Auto reads `TERM`. Off never does.", "Pick auto or off.", "Auto reads `TERM`. Off never does."],
+  ["Reads `a. B` first. Then more.", "Reads `a. B` first.", "Then more."],
+  ["Splits nothing inside `code. Like` this", "Splits nothing inside `code. Like` this", ""],
+])("the description %p shows %p first", (text, summary, rest) => {
+  expect(summaryOf(text)).toEqual({ summary, rest })
+})
+
+test.each<[Draft, boolean]>([
+  [{ op: "set", input: true }, true],
+  [{ op: "set", input: false }, false],
+  [{ op: "unset" }, false],
+])("a switch drafted as %p changes nothing: %p", (draft, same) => {
+  expect(changesNothing(field({ kind: "bool" }), envelope({ effective: { state: "value", value: true } }), draft)).toBe(same)
+})
+
+test("a secret's replacement always changes it", () => {
+  expect(changesNothing(field({ secret: true }), undefined, { op: "set", input: "" })).toBe(false)
 })

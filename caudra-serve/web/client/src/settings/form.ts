@@ -25,6 +25,8 @@ export const APPLIES_TEXT: Record<Applies, string> = {
   new_session: "Applies to new sessions. A running terminal session picks it up after /reload",
   restart: "Applies after a restart",
 }
+/** What a key's badge says of when a change to it applies. A change that applies at once needs no badge. */
+export const APPLIES_LABELS: Record<Exclude<Applies, "now">, string> = { new_session: "New sessions", restart: "Restart" }
 export const SOURCE_LABELS: Record<Source, string> = { default: "Default", global: "Global", project: "Project", env: "Environment", cli: "Command line" }
 export const SOURCE_DETAIL: Record<Source, string> = {
   default: "No file sets this key, so its default is in force.",
@@ -42,6 +44,8 @@ const SEGMENTED_CHOICE_CHARACTERS = 28
 const SEGMENTED_CHOICES = 4
 const TOP_LEVEL = "Top level"
 const CODE_MARK = "`"
+/** The end of a sentence: a full stop, then space and a capital letter or code. */
+const SENTENCE_END = /\.\s+(?=[A-Z`])/g
 /** The default an empty list states, which the page leaves out. */
 const EMPTY_LIST = "[]"
 export const ON = "On"
@@ -64,6 +68,22 @@ export function segmented(field: SettingField): boolean {
 export function shownDefault(field: SettingField): string | null {
   const text = field.default_text
   return text === null || text === "" || text === EMPTY_LIST ? null : text
+}
+
+/** Whether `field`'s control is small enough to sit beside its name: a switch, a number, or one choice. */
+export function compactControl(field: SettingField): boolean {
+  if (field.secret) return false
+  return field.kind === "bool" || field.kind === "integer" || field.kind === "float" || field.kind === "choice"
+}
+
+/** A key's description as its first sentence and the rest, which the page shows on request. The rest is empty when
+ * the description is one sentence. A full stop inside code ends no sentence. */
+export function summaryOf(text: string): { summary: string; rest: string } {
+  for (const end of text.matchAll(SENTENCE_END)) {
+    const summary = text.slice(0, end.index + 1)
+    if (summary.split(CODE_MARK).length % 2 === 1) return { summary, rest: text.slice(end.index + end[0].length) }
+  }
+  return { summary: text, rest: "" }
 }
 
 /** `text` split at its backticks, which mark code in a key's description as in the configuration reference. Text
@@ -116,6 +136,15 @@ export function initialInput(field: SettingField, envelope: Envelope | undefined
     default:
       return field.secret || shown === null || Array.isArray(shown) ? "" : String(shown)
   }
+}
+
+/** Whether `draft` leaves `field` as the page read it, so it changes nothing. Replacing a secret always changes it. */
+export function changesNothing(field: SettingField, envelope: Envelope | undefined, draft: Draft): boolean {
+  if (draft.op !== "set" || field.secret) return false
+  const initial = initialInput(field, envelope)
+  const typed = draft.input
+  if (Array.isArray(initial) && Array.isArray(typed)) return initial.length === typed.length && initial.every((item, index) => item === typed[index])
+  return initial === typed
 }
 
 /** The value `input` spells for `field`, or why it does not fit. No message repeats the value. */

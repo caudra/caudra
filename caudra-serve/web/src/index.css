@@ -189,7 +189,7 @@ button, [role="button"] { touch-action: manipulation; }
 :root:not(.dark) .terminal-prediction { background: var(--background); color: var(--foreground); }
 .xterm[data-pointer] .xterm-screen,
 .xterm[data-pointer] .xterm-screen * { cursor: var(--terminal-pointer) !important; }
-:where(a, button, summary, [role="button"], [role="tab"], [role="treeitem"], [role="option"], [role="combobox"], [role="separator"], [tabindex]):focus-visible {
+:where(a, button, summary, [role="button"], [role="tab"], [role="treeitem"], [role="option"], [role="combobox"], [role="separator"], [tabindex]:not([tabindex="-1"])):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }

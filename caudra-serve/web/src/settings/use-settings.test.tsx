@@ -41,7 +41,7 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 
 /** The settings form of the server's own node, whose write waits for `written` to resolve, and whose project at
  * `PROJECT` answers `project`. */
-async function mount({ written = Promise.resolve(), project = 200 } = {}) {
+async function mount({ written = Promise.resolve(), project = 200, patches = [] as string[] } = {}) {
   const current: { form: SettingsForm | null } = { form: null }
   const store = createAppStore({
     fetch: async (requested, init) => {
@@ -52,6 +52,7 @@ async function mount({ written = Promise.resolve(), project = 200 } = {}) {
       }
       if (requested !== settingsPath(SELF_NODE)) return new Promise<Response>(() => undefined)
       if (init?.method !== "PATCH") return Response.json(reply(null))
+      patches.push(String(init.body))
       await written
       return Response.json({ revision: SAVED_REVISION, changed: [{ key: AGENT, applies: "now" }] })
     },
@@ -124,4 +125,16 @@ test("a project the node will not read says why, and the global settings stay", 
 
   expect(form().project).toEqual({ root: PROJECT, state: "failed", message: OUTSIDE })
   expect(form().view.state).toBe("ready")
+})
+
+test("a key edited back to the value the page read leaves no change to save", async () => {
+  const patches: string[] = []
+  const form = await mount({ patches })
+
+  act(() => form().edit(AGENT, { op: "set", input: "typed" }))
+  act(() => form().edit(AGENT, { op: "set", input: "" }))
+  await act(() => form().save())
+
+  expect(form().drafts).toEqual({})
+  expect(patches).toEqual([])
 })
