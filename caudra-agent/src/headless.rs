@@ -5856,6 +5856,7 @@ mod tests {
     use crate::session::control::{CancelTarget, Controller};
     use crate::session::live_media::{Served, publishers};
     use crate::session::scheduler::{DELIVERY_NOTICE_AFTER, Recovered, STOP_FAILED_REFUSAL};
+    use crate::session::shown_media::saved_session_shows;
     use crate::session::turn::refreshed_environment;
     use crate::tools::TODOWRITE_TOOL_NAME;
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
@@ -7186,10 +7187,13 @@ mod tests {
         assert!(!page_granted(&tmp));
         store.writer.flushed().recv().unwrap().unwrap();
         assert!(
-            SessionDatabase::open(&StateDir::from_path(tmp.path().to_path_buf()))
-                .unwrap()
-                .references_html_render(&LIVE_PAGE.parse().unwrap())
-                .unwrap(),
+            saved_session_shows(
+                &SessionDatabase::open(&StateDir::from_path(tmp.path().to_path_buf())).unwrap(),
+                store.session.id,
+                &LIVE_PAGE.parse().unwrap(),
+                Served::Page,
+            )
+            .unwrap(),
             "the save queued before the grant went names the page"
         );
     }

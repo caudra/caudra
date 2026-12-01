@@ -348,7 +348,6 @@ mod runtime_pool;
 mod source_code_rename;
 
 pub use checkpointer::{CheckpointStall, take_checkpoint_stall};
-pub use media_payloads::rendered_pages;
 pub use runtime_pool::RuntimeDatabase;
 pub use source_code_rename::SOURCE_CODE_TOOL_RENAMES;
 
@@ -3534,7 +3533,7 @@ impl SessionDatabase {
         &self.connection
     }
 
-    pub(crate) fn state_dir(&self) -> &StateDir {
+    pub fn state_dir(&self) -> &StateDir {
         &self.state_dir
     }
 

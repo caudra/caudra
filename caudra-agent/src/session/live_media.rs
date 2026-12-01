@@ -2,16 +2,15 @@
 //! call settles. A server serving stored files asks here for what its stored sessions do not name
 //! yet, so a page a snippet rendered opens while the snippet still runs.
 
-use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard};
 
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
-use caudra_storage::media::{MediaHash, referenced_media};
-use caudra_storage::sessions::rendered_pages;
+use caudra_storage::media::MediaHash;
 
 use crate::automation::frontend::run_end;
 use crate::code::output::CodeCall;
+use crate::session::shown_media::ShownMedia;
 use crate::types::{AgentEvent, Envelope};
 
 /// What a running call published, in the forms the media routes serve.
@@ -30,17 +29,7 @@ struct Grant {
     dir: StateDir,
     session: SessionId,
     call: String,
-    pages: HashSet<MediaHash>,
-    files: HashSet<MediaHash>,
-}
-
-impl Grant {
-    fn holds(&self, hash: &MediaHash, served: Served) -> bool {
-        match served {
-            Served::Page => self.pages.contains(hash),
-            Served::File => self.files.contains(hash),
-        }
-    }
+    media: ShownMedia,
 }
 
 fn grants() -> MutexGuard<'static, Vec<Grant>> {
@@ -51,7 +40,7 @@ fn grants() -> MutexGuard<'static, Vec<Grant>> {
 pub fn publishers(dir: &StateDir, hash: &MediaHash, served: Served) -> Vec<SessionId> {
     grants()
         .iter()
-        .filter(|grant| grant.dir == *dir && grant.holds(hash, served))
+        .filter(|grant| grant.dir == *dir && grant.media.holds(hash, served))
         .map(|grant| grant.session)
         .collect()
 }
@@ -92,6 +81,8 @@ impl LiveMedia {
         grants().retain(|grant| !self.owns(grant));
     }
 
+    /// Grants the media the tool `call` reached produced, and never a hash the snippet only
+    /// named in the call's input.
     fn publish(&self, id: &str, call: &CodeCall) {
         let Some(output) = call
             .hosted
@@ -100,33 +91,21 @@ impl LiveMedia {
         else {
             return;
         };
-        let Ok(text) = serde_json::to_string(call) else {
+        let media = ShownMedia::of_output(output);
+        if media.is_empty() {
             return;
-        };
-        let mut files = HashSet::new();
-        referenced_media(&text, &mut files);
-        if files.is_empty() {
-            return;
-        }
-        let mut pages = HashSet::new();
-        if let Ok(output) = serde_json::to_value(output) {
-            rendered_pages(&output, &mut pages);
         }
         let mut grants = grants();
         match grants
             .iter_mut()
             .find(|grant| self.owns(grant) && grant.call == id)
         {
-            Some(grant) => {
-                grant.pages.extend(pages);
-                grant.files.extend(files);
-            }
+            Some(grant) => grant.media.extend(media),
             None => grants.push(Grant {
                 dir: self.dir.clone(),
                 session: self.session,
                 call: id.to_owned(),
-                pages,
-                files,
+                media,
             }),
         }
     }
@@ -212,8 +191,8 @@ mod tests {
 
     #[test_case(PAGE, Served::Page, true; "a_page_as_a_page")]
     #[test_case(PAGE, Served::File, true; "a_page_as_its_bytes")]
-    #[test_case(FILE, Served::File, true; "a_named_file_as_its_bytes")]
-    #[test_case(FILE, Served::Page, false; "a_named_file_never_as_a_page")]
+    #[test_case(FILE, Served::File, false; "a_hash_only_its_input_names_never_as_bytes")]
+    #[test_case(FILE, Served::Page, false; "a_hash_only_its_input_names_never_as_a_page")]
     fn a_running_call_grants_what_it_published(published: &str, served: Served, granted: bool) {
         let tmp = TempDir::new().unwrap();
         let dir = state_dir(&tmp);

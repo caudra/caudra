@@ -14,6 +14,7 @@ use axum::{Extension, Json, Router};
 use caudra_agent::code::sheet::{SheetError, within_bound};
 use caudra_agent::session::live_media::{self, Served};
 use caudra_agent::session::persist::SessionWriter;
+use caudra_agent::session::shown_media::{saved_session_shows, saved_sessions_show};
 use caudra_browser::render::FRAME_CSP;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -576,16 +577,11 @@ fn referenced(
     {
         return Ok(true);
     }
-    match delivery {
-        Delivery::Html => database.references_html_render_where(hash, |id| visible.contains(id)),
-        Delivery::Download | Delivery::Play | Delivery::Svg => {
-            let shown = shown_in.filter(|session| visible.contains(*session));
-            match shown.map(|session| database.references_media_in_session(hash, session)) {
-                Some(Ok(true)) => Ok(true),
-                Some(Err(error)) => Err(error),
-                _ => database.references_media_where(hash, |id| visible.contains(id)),
-            }
-        }
+    let shown = shown_in.filter(|session| visible.contains(*session));
+    match shown.map(|session| saved_session_shows(database, session, hash, served)) {
+        Some(Ok(true)) => Ok(true),
+        Some(Err(error)) => Err(error),
+        _ => saved_sessions_show(database, hash, served, |id| visible.contains(id)),
     }
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
@@ -738,6 +734,7 @@ mod tests {
     const VIDEO: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom";
     const AUDIO: &[u8] = b"OggS\0\x02\0\0\0\0\0\0\0\0";
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    const SECRET: &[u8] = b"a file only a hidden session holds";
     const VIDEO_TYPE: &str = "video/mp4";
     const AUDIO_TYPE: &str = "audio/ogg";
     const FRAME_TICKET: &str = "frame-ticket";
@@ -1492,6 +1489,80 @@ mod tests {
         });
 
         assert_eq!(reply.status, status);
+    }
+
+    /// A hash a visible session's call only names in its input is no reference to the file a
+    /// hidden session holds, while the call runs or once its result is saved. What the call
+    /// produced still loads.
+    #[test_case(false; "while_the_call_runs")]
+    #[test_case(true; "once_its_result_is_saved")]
+    fn a_hash_a_call_only_names_opens_nothing(saved: bool) {
+        let (server, host) = TestServer::start_restricted();
+        let store = MediaStore::new(&server.state_dir);
+        let secret = store.put(SECRET).unwrap();
+        save(
+            &server,
+            ToolOutput::SavedImage {
+                path: SAVED_PATH.into(),
+                text: String::new(),
+                media: Some(secret.clone()),
+                generated: None,
+            },
+        );
+        let produced = store.put(PNG).unwrap();
+        let call = CodeCall {
+            input: json!({ "sha256": secret.sha256 }),
+            status: CodeCallStatus::Success,
+            hosted: Some(Box::new(HostedResult {
+                output: Some(ToolOutput::SavedImage {
+                    path: SAVED_PATH.into(),
+                    text: String::new(),
+                    media: Some(produced.clone()),
+                    generated: None,
+                }),
+                ..HostedResult::default()
+            })),
+            ..CodeCall::default()
+        };
+        let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        let live = LiveMedia::new(server.state_dir.clone(), session.id);
+        if saved {
+            session.insert_tool_output(
+                CALL.into(),
+                ToolOutput::Code(CodeOutput {
+                    calls: vec![call],
+                    ..CodeOutput::default()
+                }),
+            );
+        } else {
+            live.observe(&envelope(AgentEvent::CodeProgress(Box::new(
+                CodeProgressEvent {
+                    id: CALL.into(),
+                    index: 0,
+                    call,
+                },
+            ))));
+        }
+        SessionDatabase::open_state(&server.state_dir)
+            .unwrap()
+            .save(&session, None)
+            .unwrap();
+        host.show_only([session.id]);
+        let download = |media: &StoredMedia| {
+            server
+                .send(
+                    Method::GET,
+                    &format!(
+                        "{SELF_PREFIX}{PREFIX}{}?{SESSION_FIELD}={}",
+                        media.sha256, session.id
+                    ),
+                    |request| request.bearer_auth(server.device_token()),
+                )
+                .status
+        };
+
+        assert_eq!(download(&secret), StatusCode::NOT_FOUND);
+        assert_eq!(download(&produced), StatusCode::OK);
     }
 
     #[test]
