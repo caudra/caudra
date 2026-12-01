@@ -25,8 +25,8 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::code::typst::engine::{self, TypstError};
 use caudra_agent::code::typst::output::traced_value;
-use caudra_typst::packages::UNIVERSE_NAMESPACE;
 use caudra_files::fs::confined::Root;
+use caudra_typst::packages::UNIVERSE_NAMESPACE;
 use caudra_typst::templates::{Catalog, Plan, Source, Summary, TemplateError};
 use caudra_typst::{
     CompileError, Compiled, Diagnostic, Hint, MAX_OUTPUT_BYTES, OutputOptions, Severity, main_path,
@@ -209,9 +209,8 @@ impl Drop for Pending<'_> {
         let mut runs = self.previews.runs();
         runs.live.remove(&self.id);
         let oldest = runs.live.first().copied();
-        runs.newest.retain(|_, newest| {
-            newest.running || oldest.is_some_and(|oldest| oldest < newest.id)
-        });
+        runs.newest
+            .retain(|_, newest| newest.running || oldest.is_some_and(|oldest| oldest < newest.id));
     }
 }
 
@@ -363,16 +362,19 @@ pub(super) async fn plan_document(
     Path(id): Path<String>,
     Query(query): Query<PlanQuery>,
 ) -> Result<Json<DocumentPlan>, ApiError> {
-    run(state, id, Access::Read, move |root, _| {
-        match document_plan(root, &query) {
+    run(
+        state,
+        id,
+        Access::Read,
+        move |root, _| match document_plan(root, &query) {
             Ok((_, planned)) => Ok(Json(planned)),
             Err(TemplateError::Exists(paths)) => Err(ApiError::new(
                 StatusCode::CONFLICT,
                 format!("{ALREADY_THERE} {}", paths.join(", ")),
             )),
             Err(error) => Err(template_refused(error)),
-        }
-    })
+        },
+    )
     .await
 }
 

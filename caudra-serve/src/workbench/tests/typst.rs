@@ -342,7 +342,12 @@ fn a_document_whose_template_changed_since_its_plan_was_shown_is_refused() {
 
     let reply = start(&fixture, DOCUMENT, LETTER, BUILTIN, &[DOCUMENT]);
 
-    assert_eq!(reply.status, StatusCode::PRECONDITION_FAILED, "{}", reply.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        reply.body
+    );
     let refusal: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(
         refusal,
