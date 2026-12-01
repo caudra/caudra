@@ -33,6 +33,20 @@ use self::world::ProjectWorld;
 /// The Typst release this crate compiles with.
 pub const TYPST_VERSION: &str = "0.15.1";
 
+/// The `typst` skill, frontmatter included, that teaches writing documents for this release.
+pub const SKILL: &str = include_str!("../skill/SKILL.md");
+
+/// The skill's template pages, each by the name that follows `typst/` in its address.
+pub const SKILL_PAGES: &[(&str, &str)] = &[
+    ("report", include_str!("../skill/pages/report.md")),
+    ("letter", include_str!("../skill/pages/letter.md")),
+    ("invoice", include_str!("../skill/pages/invoice.md")),
+    ("cv", include_str!("../skill/pages/cv.md")),
+    ("slides", include_str!("../skill/pages/slides.md")),
+    ("paper", include_str!("../skill/pages/paper.md")),
+    ("math", include_str!("../skill/pages/math.md")),
+];
+
 /// One compilation: the project, its main file, and what to produce.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {

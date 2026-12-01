@@ -249,6 +249,9 @@ pub const DEFAULT_SKILL_AUTOMATION_DEV: bool = true;
 /// On by default: questions about Caudra itself are common, the catalog entry
 /// is one line, and the pages load a section at a time only when asked for.
 pub const DEFAULT_SKILL_DOCS: bool = true;
+/// On by default: the `typst` module of `code` is always there, and the skill
+/// is how the model learns Typst rather than writing LaTeX habits into it.
+pub const DEFAULT_SKILL_TYPST: bool = true;
 /// Off for now: pstack is an opinionated third-party workflow, and turning it
 /// on also adds its `/pstack:` commands, task profiles and `code` calls.
 pub const DEFAULT_SKILL_PSTACK: bool = false;
@@ -261,13 +264,15 @@ pub const DEFAULT_SKILL_EMIL: bool = false;
 const SKILL_PLUGIN_DEV_FIELD: &str = "plugin_dev";
 const SKILL_AUTOMATION_DEV_FIELD: &str = "automation_dev";
 const SKILL_DOCS_FIELD: &str = "docs";
+const SKILL_TYPST_FIELD: &str = "typst";
 const SKILL_PSTACK_FIELD: &str = "pstack";
 const SKILL_MATTPOCOCK_FIELD: &str = "mattpocock";
 const SKILL_EMIL_FIELD: &str = "emil";
-const SKILL_FIELDS: [&str; 6] = [
+const SKILL_FIELDS: [&str; 7] = [
     SKILL_PLUGIN_DEV_FIELD,
     SKILL_AUTOMATION_DEV_FIELD,
     SKILL_DOCS_FIELD,
+    SKILL_TYPST_FIELD,
     SKILL_PSTACK_FIELD,
     SKILL_MATTPOCOCK_FIELD,
     SKILL_EMIL_FIELD,
@@ -377,6 +382,16 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the builtin caudra-docs skill: this build's user documentation, loaded one page or section at a time.",
+    },
+    ConfigField {
+        name: SKILL_TYPST_FIELD,
+        ty: "boolean",
+        default: ConfigValue::Bool(DEFAULT_SKILL_TYPST),
+        min: None,
+        max: None,
+        env: None,
+        choices: &[],
+        description: "Offer the builtin typst skill: Typst syntax, fixes for common errors, and templates for reports, letters, invoices, CVs, slides, papers and math.",
     },
     ConfigField {
         name: SKILL_PSTACK_FIELD,
@@ -1396,6 +1411,7 @@ impl RawConfig {
             automation_dev: self
                 .skill_flag(SKILL_AUTOMATION_DEV_FIELD, DEFAULT_SKILL_AUTOMATION_DEV)?,
             docs: self.skill_flag(SKILL_DOCS_FIELD, DEFAULT_SKILL_DOCS)?,
+            typst: self.skill_flag(SKILL_TYPST_FIELD, DEFAULT_SKILL_TYPST)?,
             pstack: self.skill_flag(SKILL_PSTACK_FIELD, DEFAULT_SKILL_PSTACK)?,
             mattpocock: self.skill_flag(SKILL_MATTPOCOCK_FIELD, DEFAULT_SKILL_MATTPOCOCK)?,
             emil: self.skill_flag(SKILL_EMIL_FIELD, DEFAULT_SKILL_EMIL)?,
@@ -3495,6 +3511,7 @@ pub struct BuiltinSkills {
     pub plugin_dev: bool,
     pub automation_dev: bool,
     pub docs: bool,
+    pub typst: bool,
     pub pstack: bool,
     pub mattpocock: bool,
     pub emil: bool,
@@ -3506,6 +3523,7 @@ impl Default for BuiltinSkills {
             plugin_dev: DEFAULT_SKILL_PLUGIN_DEV,
             automation_dev: DEFAULT_SKILL_AUTOMATION_DEV,
             docs: DEFAULT_SKILL_DOCS,
+            typst: DEFAULT_SKILL_TYPST,
             pstack: DEFAULT_SKILL_PSTACK,
             mattpocock: DEFAULT_SKILL_MATTPOCOCK,
             emil: DEFAULT_SKILL_EMIL,
@@ -8706,12 +8724,13 @@ allow = [\"list_issues\"]
     #[test_case("plugin_dev = true", BuiltinSkills { plugin_dev: true, ..BuiltinSkills::default() } ; "plugin_dev_alone")]
     #[test_case("automation_dev = false", BuiltinSkills { automation_dev: false, ..BuiltinSkills::default() } ; "automation_dev_alone")]
     #[test_case("docs = false", BuiltinSkills { docs: false, ..BuiltinSkills::default() } ; "docs_alone")]
+    #[test_case("typst = false", BuiltinSkills { typst: false, ..BuiltinSkills::default() } ; "typst_alone")]
     #[test_case("pstack = true", BuiltinSkills { pstack: true, ..BuiltinSkills::default() } ; "pstack_alone")]
     #[test_case("mattpocock = true", BuiltinSkills { mattpocock: true, ..BuiltinSkills::default() } ; "mattpocock_alone")]
     #[test_case("emil = true", BuiltinSkills { emil: true, ..BuiltinSkills::default() } ; "emil_alone")]
     #[test_case(
-        "plugin_dev = true\nautomation_dev = false\ndocs = false\npstack = true\nmattpocock = true\nemil = true",
-        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, pstack: true, mattpocock: true, emil: true } ;
+        "plugin_dev = true\nautomation_dev = false\ndocs = false\ntypst = false\npstack = true\nmattpocock = true\nemil = true",
+        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, typst: false, pstack: true, mattpocock: true, emil: true } ;
         "all"
     )]
     fn skill_flags_are_read_independently(options: &str, expected: BuiltinSkills) {
@@ -8727,9 +8746,10 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn automation_dev_skill_is_offered_by_default() {
+    fn automation_dev_and_typst_skills_are_offered_by_default() {
         let config = RawConfig::default().into_config(false).unwrap();
         assert!(config.agent.builtin_skills.automation_dev);
+        assert!(config.agent.builtin_skills.typst);
     }
 
     #[test_case("automation_dev = \"no\"", "expected a boolean" ; "wrong_type")]

@@ -1,0 +1,208 @@
+//! The `typst` builtin skill: how to write Typst documents for the release `caudra-typst`
+//! compiles, with template pages the `skill` tool loads as `typst/<page>`.
+
+use caudra_typst::{SKILL, SKILL_PAGES};
+
+use crate::tools::native::skill::{BuiltinSkill, parse_frontmatter};
+
+const NAME_FIELD: &str = "name";
+const DESCRIPTION_FIELD: &str = "description";
+const FALLBACK_NAME: &str = "typst";
+const PAGE_PREFIX: char = '/';
+
+/// The frontmatter names the skill, so `SKILL.md` is the single source for how it is listed.
+pub fn typst_skill() -> BuiltinSkill {
+    let (frontmatter, body) = parse_frontmatter(SKILL);
+    let name = frontmatter
+        .get(NAME_FIELD)
+        .cloned()
+        .unwrap_or_else(|| FALLBACK_NAME.to_owned());
+    let addresses = SKILL_PAGES
+        .iter()
+        .map(|(page, _)| format!("`{name}{PAGE_PREFIX}{page}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let skill_name = name.clone();
+    BuiltinSkill {
+        description: frontmatter
+            .get(DESCRIPTION_FIELD)
+            .cloned()
+            .unwrap_or_default(),
+        resolve: Box::new(move |_| (body.clone(), None)),
+        pages: Some(Box::new(move |address, _| {
+            address
+                .strip_prefix(PAGE_PREFIX)
+                .and_then(|wanted| SKILL_PAGES.iter().find(|(page, _)| *page == wanted))
+                .map(|(_, text)| (*text).to_owned())
+                .ok_or_else(|| {
+                    format!("`{skill_name}{address}` is not a page of this skill. Its pages are {addresses}.")
+                })
+        })),
+        name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::{fs, iter};
+
+    use caudra_typst::{Now, OutputOptions, PackageDirs, Request, compile};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::code::tool_module::TYPST_DOC;
+    use crate::tools::native::skill::SkillServe;
+
+    const SKILL_FILE: &str = "SKILL.md";
+    const HELP_PAGE: &str = "help(\"typst\")";
+    const MAIN: &str = "main.typ";
+    const TYPST_FENCES: [&str; 2] = ["```typ", "```typst-fragment"];
+    const CLOSING_FENCE: &str = "```";
+    const HEADING: &str = "# Typst";
+    const ADDRESS_START: &str = "`typst/";
+    const NO_BLOCKS: &str = "holds no Typst block to compile";
+    const NOT_A_PAGE: &str = "/not-a-page";
+    const REPORT_ADDRESS: &str = "`typst/report`";
+    const NEW_YEAR_2026: i64 = 1_767_225_600;
+
+    fn page(name: &str) -> &'static str {
+        SKILL_PAGES
+            .iter()
+            .find(|(page, _)| *page == name)
+            .map(|(_, text)| *text)
+            .unwrap()
+    }
+
+    /// The fenced blocks tagged `typ` or `typst-fragment`, each a document on its own.
+    fn typst_blocks(text: &str) -> Vec<String> {
+        let mut blocks = Vec::new();
+        let mut open: Option<Vec<&str>> = None;
+        for line in text.lines() {
+            match open.as_mut() {
+                Some(lines) if line.trim_end() == CLOSING_FENCE => {
+                    blocks.push(lines.join("\n"));
+                    open = None;
+                }
+                Some(lines) => lines.push(line),
+                None if TYPST_FENCES.contains(&line.trim_end()) => open = Some(Vec::new()),
+                None => {}
+            }
+        }
+        blocks
+    }
+
+    /// Every failure as `<file> block <index>: <diagnostics>`, compiled with the embedded fonts
+    /// only, so a block that needs a system font fails here as it would on another machine.
+    fn failures(file: &str, blocks: &[String]) -> Vec<String> {
+        let project = TempDir::new().unwrap();
+        let root = project.path().join("project");
+        fs::create_dir(&root).unwrap();
+        blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| {
+                fs::write(root.join(MAIN), block).unwrap();
+                let request = Request {
+                    root: root.clone(),
+                    main: MAIN.to_owned(),
+                    inputs: BTreeMap::new(),
+                    now: Now {
+                        unix_seconds: NEW_YEAR_2026,
+                        local_offset_seconds: 0,
+                    },
+                    output: OutputOptions::default(),
+                    packages: PackageDirs {
+                        cache: project.path().join("cache"),
+                        data: None,
+                    },
+                    system_fonts: false,
+                };
+                match compile(&request) {
+                    Ok(compiled) if compiled.diagnostics.is_empty() => None,
+                    Ok(compiled) => {
+                        Some(format!("{file} block {index}: {:#?}", compiled.diagnostics))
+                    }
+                    Err(refused) => Some(format!("{file} block {index}: {refused}")),
+                }
+            })
+            .collect()
+    }
+
+    fn help_texts() -> impl Iterator<Item = &'static str> {
+        iter::once(TYPST_DOC.page).chain(TYPST_DOC.members.iter().map(|member| member.page))
+    }
+
+    #[test_case(SKILL_FILE, SKILL ; "skill")]
+    #[test_case("pages/report.md", page("report") ; "report")]
+    #[test_case("pages/letter.md", page("letter") ; "letter")]
+    #[test_case("pages/invoice.md", page("invoice") ; "invoice")]
+    #[test_case("pages/cv.md", page("cv") ; "cv")]
+    #[test_case("pages/slides.md", page("slides") ; "slides")]
+    #[test_case("pages/paper.md", page("paper") ; "paper")]
+    #[test_case("pages/math.md", page("math") ; "math")]
+    fn every_typst_block_compiles_without_diagnostics(file: &str, text: &str) {
+        let blocks = typst_blocks(text);
+        assert!(!blocks.is_empty(), "{file} {NO_BLOCKS}");
+        let failed = failures(file, &blocks);
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn every_typst_block_in_the_help_page_compiles_without_diagnostics() {
+        let blocks: Vec<String> = help_texts().flat_map(typst_blocks).collect();
+        let failed = failures(HELP_PAGE, &blocks);
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn the_help_page_names_the_skill() {
+        let skill = typst_skill();
+        let named = format!("`{}` skill", skill.name);
+        assert!(
+            TYPST_DOC.page.contains(&named),
+            "{HELP_PAGE} must name {named}"
+        );
+    }
+
+    #[test]
+    fn the_skill_is_named_and_described_by_its_frontmatter() {
+        let skill = typst_skill();
+        assert_eq!(skill.name, FALLBACK_NAME);
+        assert!(!skill.description.is_empty());
+        let (body, reference) = (skill.resolve)(&SkillServe::unrestricted());
+        assert!(reference.is_none());
+        assert!(body.starts_with(HEADING), "{body}");
+    }
+
+    #[test]
+    fn the_skill_names_every_page_and_every_named_page_loads() {
+        let skill = typst_skill();
+        let pages = skill.pages.as_ref().unwrap();
+        let serve = SkillServe::unrestricted();
+        let named: Vec<&str> = iter::once(SKILL)
+            .chain(SKILL_PAGES.iter().map(|(_, text)| *text))
+            .flat_map(|text| text.split(ADDRESS_START).skip(1))
+            .filter_map(|rest| rest.split_once('`').map(|(page, _)| page))
+            .collect();
+        let unnamed: Vec<&str> = SKILL_PAGES
+            .iter()
+            .map(|(page, _)| *page)
+            .filter(|page| !named.contains(page))
+            .collect();
+        assert!(unnamed.is_empty(), "{SKILL_FILE} never names {unnamed:?}");
+        for page in named {
+            let loaded = pages(&format!("{PAGE_PREFIX}{page}"), &serve);
+            assert!(loaded.is_ok(), "{loaded:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_page_lists_the_pages() {
+        let skill = typst_skill();
+        let error =
+            (skill.pages.as_ref().unwrap())(NOT_A_PAGE, &SkillServe::unrestricted()).unwrap_err();
+        assert!(error.contains(REPORT_ADDRESS), "{error}");
+    }
+}

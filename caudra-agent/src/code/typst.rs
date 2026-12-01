@@ -3,5 +3,6 @@
 
 pub mod engine;
 pub mod output;
+pub mod skill;
 
 pub use output::{TypstAction, TypstOutput};

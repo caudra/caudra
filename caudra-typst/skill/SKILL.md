@@ -1,13 +1,13 @@
 ---
 name: typst
-description: Write Typst documents and compile them to PDF, PNG, or SVG with the built-in `typst` module of the code tool. Use for reports, letters, invoices, CVs, slides, papers, any PDF or typesetting work, and converting LaTeX or Markdown to PDF. Load before the first `typst.compile`.
+description: Write Typst 0.15.1 documents and compile them to PDF, PNG or SVG with the `typst` module of the code tool. Use for reports, letters, invoices, CVs, slides, papers, any PDF or typesetting work, and converting LaTeX or Markdown to PDF. Load before writing the first `.typ` file.
 ---
 
 # Typst
 
-Typst 0.15.1 is built into Caudra. Typst is not LaTeX: there are no backslash commands, no preamble, no packages needed for tables, figures, bibliographies, or math, and compile errors are precise. Most mistakes come from writing LaTeX habits into Typst, so read the sections on modes, math, and common mistakes before writing.
+Caudra compiles Typst 0.15.1 on this machine. Typst is not LaTeX: it has no backslash commands and no preamble, and tables, figures, bibliographies and math need no package. Most mistakes are LaTeX habits written into Typst, so read the sections on modes, math and common mistakes before writing.
 
-Complete, compilable templates are separate pages. Load one with the skill tool and adapt it rather than starting from nothing:
+Each template below is a complete document that compiles as it is. Load one with the skill tool and adapt it:
 
 | Page | Contents |
 |---|---|
@@ -21,32 +21,39 @@ Complete, compilable templates are separate pages. Load one with the skill tool 
 
 ## Workflow
 
+The calls are in the `typst` module of the `code` tool, and `help("typst")` lists every option.
+
 1. Write the main `.typ` file, and any data or image files it uses, with the file tools.
-2. Run `typst.check` and fix every error and warning. Warnings matter: an unknown font is only a warning and silently falls back to another font.
-3. Run `typst.compile` to write the output.
-4. Run `typst.preview` and look at the pages. Check for overflowing text, a table wider than the page, unexpected blank pages, content spilling onto an extra page, and cramped or uneven spacing.
-5. Edit and repeat until the result looks right.
+2. Call `typst.check` and fix every error and every warning. An unknown font is only a warning, and the text falls back to another font.
+3. Call `typst.preview` and look at the pages. Look for text running off the page or into other text, a table wider than the page, blank pages, content pushed onto an extra page, and cramped or uneven spacing.
+4. Call `typst.compile` to write the PDF, or PNG or SVG pages.
+5. Edit and repeat until the pages look right.
 
 ```js
-const diagnostics = await typst.check("report.typ");
-// { errors: [...], warnings: [...] }, each with file, line, column, message, hints
+const checked = await typst.check("report.typ");
+// { pages: 6, warnings: [], errors: [] }
+// each diagnostic is { file, line, column, message, hints }
+if (checked.errors.length || checked.warnings.length) return checked;
 
-const result = await typst.compile("report.typ", { format: "pdf" });
+await typst.preview("report.typ", { pages: "1-3" });
+// { pages: 6, shown: [1, 2, 3], warnings: [], errors: [] }, then the three pages as images
+
+await typst.compile("report.typ");
 // { out: "report.pdf", pages: 6, warnings: [], errors: [] }
-
 await typst.compile("report.typ", { format: "png", pages: "1", ppi: 200, out: "cover.png" });
+// { out: ["cover.png"], pages: 6, warnings: [], errors: [] }
+await typst.compile("slides.typ", { format: "svg", out: "slides/{0p}.svg" });
 await typst.compile("invoice.typ", { inputs: { client: "Bluefin" }, standard: "pdf/a-2b" });
-
-await typst.preview("report.typ", { pages: "1-3" });  // shows the pages to you
 ```
 
-- `out` defaults to the source path with the format's extension. The result's `out` says where the file went.
-- `pages` takes ranges such as `"1-3,5"`.
-- `inputs` is a map of strings, read in the document as `sys.inputs.at("client", default: "...")`.
-- `standard` selects a PDF standard such as `"pdf/a-2b"` or `"pdf/ua-1"`. PDF/UA needs `#set document(title: ...)` and alt text on every image (`image("x.png", alt: "...")`).
-- Paths in a document are relative to that file. A path starting with `/` is relative to the project root. Files outside the project root cannot be read. Use forward slashes on every platform.
-- Bundled fonts: New Computer Modern (the default text font), New Computer Modern Math (the default math font), Libertinus Serif, and DejaVu Sans Mono (the default for raw text). System fonts and fonts in the project's `fonts/` directory also work. Name a font only if `typst.check` reports no "unknown font family" warning for it.
-- Packages from Typst Universe (`#import "@preview/name:1.2.3"`) download after the user grants permission. Prefer built-in features: tables, figures, bibliographies, math, slides, and layouts need no package.
+- A document with errors writes nothing, and `out` is `null`.
+- PNG and SVG write one file per page. With more than one page, `out` needs `{p}` or `{0p}` where the page number goes.
+- `preview` shows at most 8 pages per call. Pass `pages` to look at the rest.
+- `inputs` holds strings, which the document reads as `sys.inputs.at("client", default: "...")`.
+- PDF/UA (`standard: "pdf/ua-1"`) needs `#set document(title: ...)` and alt text on every image: `image("x.png", alt: "...")`.
+- Paths in a document are relative to the file that names them, and a path starting with `/` starts at the project root. Use forward slashes on every platform.
+- Built-in fonts: New Computer Modern for text, New Computer Modern Math for math, Libertinus Serif, and DejaVu Sans Mono for raw text. System fonts and fonts in the project's `fonts/` folder work too. Name another font only if `typst.check` gives no "unknown font family" warning for it.
+- Importing a Typst Universe package (`#import "@preview/name:1.2.3"`) asks the user before the first download. Tables, figures, bibliographies, math, slides and page layouts need no package, so prefer the built-in features.
 
 ## The three modes
 

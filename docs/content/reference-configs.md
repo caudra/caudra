@@ -1774,6 +1774,11 @@ version = 8
 # Type: boolean.
 # docs = true
 
+# Offer the builtin typst skill: Typst syntax, fixes for common errors, and
+# templates for reports, letters, invoices, CVs, slides, papers and math.
+# Type: boolean.
+# typst = true
+
 # Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:`
 # commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles,
 # and its scripts as `pstack` calls in `code`.
