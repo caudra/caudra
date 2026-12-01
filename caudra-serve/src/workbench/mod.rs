@@ -55,6 +55,7 @@ pub(crate) use git::RemoteRef;
 pub(crate) use merges::Merges;
 #[cfg(test)]
 pub(crate) use streams::PROTOCOL;
+pub(crate) use typst::TYPST_HEAD_HEADER;
 
 pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
 pub(crate) const SVG_FRAME_PATH: &str = "/worktrees/{id}/svg-frame";

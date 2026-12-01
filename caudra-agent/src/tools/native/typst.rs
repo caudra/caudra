@@ -723,6 +723,7 @@ impl TypstCall {
             pdf_standards: self.options.standards.clone(),
             max_pages: (self.action == TypstAction::Preview).then_some(MAX_PREVIEW_PAGES),
             layout_only: self.action == TypstAction::Check,
+            max_bytes: None,
         };
         let mut request = engine::request(target.root.clone(), target.main.clone(), output)
             .map_err(|error| {

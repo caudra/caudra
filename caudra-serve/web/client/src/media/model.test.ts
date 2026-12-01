@@ -52,6 +52,16 @@ test("a drawing call shows the drawing version it read or left, named for its fi
   ])
 })
 
+test("a typst preview shows each page image it rendered, named for its file and page", () => {
+  const png = { type: "media" as const, media_type: "image/png", ...MEDIA }
+  const svg = { type: "media" as const, media_type: "image/svg+xml", ...MEDIA }
+  const output = { action: "preview" as const, path: "/project/report.typ", pages: 5, shown: [2, 5], previews: [png, svg], errors: 0, warnings: 0, text: "" }
+  expect(outputMedia({ Typst: output })).toEqual([
+    { kind: "image", title: "report.typ, page 2", source: png },
+    { kind: "svg", title: "report.typ, page 5", source: svg }
+  ])
+})
+
 test.each([
   [{ filename: "books/Budget.XLSX" }, "sheet"],
   [{ contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }, "sheet"],

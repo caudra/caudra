@@ -144,11 +144,15 @@ export function DrawingBody({ value, scope }: BodyProps<OutputOf<"Drawing">>) {
   )
 }
 
-/** A Typst document as a `typst` call compiled, checked or previewed it: the files a compilation
- * wrote, then the call's note with its diagnostics. The card's header counts pages or errors. */
+/** A Typst document as a `typst` call compiled, checked or previewed it: the page images a preview
+ * rendered, the files a compilation wrote, then the call's note with its diagnostics. The card's
+ * header counts pages or errors. */
 export function TypstBody({ value }: BodyProps<OutputOf<"Typst">>) {
   return (
     <>
+      {outputMedia({ Typst: value }).map((item) => (
+        <MediaRow key={item.title} item={item} />
+      ))}
       {value.written?.map((path) => <FileLink key={path} path={path} />)}
       <Text text={value.text} />
     </>

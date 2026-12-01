@@ -1,27 +1,49 @@
 use std::fs;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use http::header::CONTENT_TYPE;
 use http::{Method, StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::super::typst::{NOT_DOWNLOADED, NOT_TYPST};
+use super::super::typst::{NOT_DOWNLOADED, NOT_TYPST, TYPST_HEAD_HEADER};
 use super::{FILE, Fixture};
 
 const DOCUMENT: &str = "report.typ";
 const NESTED_DOCUMENT: &str = "chapters/intro.typ";
+const CHAPTER: &str = "chapter.typ";
 const COMPILES: &str = "= Report\n\nThe preview shows this.\n";
+const INCLUDES_A_CHAPTER: &str = "= Report\n\n#include \"chapter.typ\"\n";
 const FAILS_ON_LINE_3: &str = "= Report\n\n#nowhere-defined\n";
+const CALLS_A_BROKEN_FUNCTION: &str = "#import \"chapter.typ\": broken\n= Report\n#broken()\n";
+const BROKEN_FUNCTION: &str = "#let broken() = nowhere-defined\n";
 const NEEDS_A_PACKAGE: &str = "#import \"@preview/caudra-never-published:0.1.0\": *\n";
 const MISSING_PACKAGE: &str = "@preview/caudra-never-published:0.1.0";
 const PDF_MAGIC: &[u8] = b"%PDF";
+const OCTET_STREAM: &str = "application/octet-stream";
 const UNKNOWN_VARIABLE: &str = "unknown variable";
 
-fn preview(fixture: &Fixture, path: &str) -> Value {
-    let reply = fixture.get(&format!("typst?path={path}"));
-    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    serde_json::from_str(&reply.body).unwrap()
+/// A preview's JSON head, and the PDF's bytes after it.
+fn preview(fixture: &Fixture, path: &str) -> (Value, Vec<u8>) {
+    let mut reply = fixture.server.send_raw(
+        Some(fixture.server.origin()),
+        Method::GET,
+        &fixture.url(&format!("typst?path={path}")),
+        |request| request.bearer_auth(&fixture.token),
+    );
+    assert_eq!(
+        reply.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(reply.headers[CONTENT_TYPE], OCTET_STREAM);
+    let head_length: usize = reply.headers[TYPST_HEAD_HEADER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let pdf = reply.body.split_off(head_length);
+    (serde_json::from_slice(&reply.body).unwrap(), pdf)
 }
 
 #[test_case(DOCUMENT ; "at_the_root")]
@@ -32,13 +54,37 @@ fn a_document_compiles_to_a_pdf_that_stays_out_of_the_worktree(path: &str) {
     fs::create_dir_all(source.parent().unwrap()).unwrap();
     fs::write(&source, COMPILES).unwrap();
 
-    let reply = preview(&fixture, path);
+    let (head, pdf) = preview(&fixture, path);
 
-    let pdf = STANDARD.decode(reply["pdf"].as_str().unwrap()).unwrap();
     assert!(pdf.starts_with(PDF_MAGIC));
-    assert_eq!(reply["pages"], 1);
-    assert_eq!(reply["diagnostics"], Value::Array(Vec::new()));
+    assert_eq!(head["pages"], 1);
+    assert_eq!(head["diagnostics"], Value::Array(Vec::new()));
     assert!(!source.with_extension("pdf").exists());
+}
+
+#[test]
+fn a_preview_names_every_project_file_the_document_read() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(DOCUMENT), INCLUDES_A_CHAPTER).unwrap();
+    fs::write(fixture.root.path().join(CHAPTER), COMPILES).unwrap();
+
+    let (head, pdf) = preview(&fixture, DOCUMENT);
+
+    assert!(pdf.starts_with(PDF_MAGIC));
+    assert_eq!(head["files"], json!([CHAPTER, DOCUMENT]));
+}
+
+#[test]
+fn an_error_in_an_imported_file_traces_back_to_the_call() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(DOCUMENT), CALLS_A_BROKEN_FUNCTION).unwrap();
+    fs::write(fixture.root.path().join(CHAPTER), BROKEN_FUNCTION).unwrap();
+
+    let (head, _) = preview(&fixture, DOCUMENT);
+
+    let diagnostic = &head["diagnostics"][0];
+    assert_eq!(diagnostic["file"], CHAPTER, "{diagnostic}");
+    assert_eq!(diagnostic["trace"], json!([format!("{DOCUMENT}:3")]));
 }
 
 #[test]
@@ -46,9 +92,9 @@ fn a_document_with_an_error_answers_where_it_is_without_a_pdf() {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join(DOCUMENT), FAILS_ON_LINE_3).unwrap();
 
-    let reply = preview(&fixture, DOCUMENT);
+    let (reply, pdf) = preview(&fixture, DOCUMENT);
 
-    assert_eq!(reply["pdf"], Value::Null);
+    assert!(pdf.is_empty());
     let diagnostic = &reply["diagnostics"][0];
     assert_eq!(diagnostic["severity"], "error");
     assert_eq!(diagnostic["file"], DOCUMENT);
@@ -71,9 +117,9 @@ fn a_package_missing_from_the_cache_is_named_and_never_downloaded() {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join(DOCUMENT), NEEDS_A_PACKAGE).unwrap();
 
-    let reply = preview(&fixture, DOCUMENT);
+    let (reply, pdf) = preview(&fixture, DOCUMENT);
 
-    assert_eq!(reply["pdf"], Value::Null);
+    assert!(pdf.is_empty());
     let hints: Vec<&str> = reply["diagnostics"]
         .as_array()
         .unwrap()

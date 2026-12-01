@@ -20,6 +20,8 @@ const UNKNOWN_FONT: &str = "unknown font family: caudra-no-such-font";
 /// 2024-01-01T23:30:00Z, which is already January 2nd an hour east of UTC.
 const LATE_ON_NEW_YEARS_DAY: i64 = 1_704_151_800;
 const ONE_HOUR_EAST: i32 = 3600;
+/// Fewer bytes than any document's output.
+const TINY_OUTPUT: usize = 16;
 
 struct Project {
     directory: TempDir,
@@ -349,6 +351,8 @@ fn an_accessible_standard_refuses_a_page_selection() {
 #[test_case(OutputOptions { format: Format::Png, ppi: Some(MAX_PPI * 2.0), ..OutputOptions::default() }, CompileError::Ppi(MAX_PPI * 2.0) ; "a_resolution_past_the_limit")]
 #[test_case(OutputOptions { format: Format::Png, ppi: Some(0.0), ..OutputOptions::default() }, CompileError::Ppi(0.0) ; "no_resolution")]
 #[test_case(OutputOptions { pages: pages(3, 2), ..OutputOptions::default() }, CompileError::PageRange { first: 3, last: 2 } ; "a_backward_page_range")]
+#[test_case(OutputOptions { max_bytes: Some(TINY_OUTPUT), ..OutputOptions::default() }, CompileError::OutputTooLarge { limit: TINY_OUTPUT } ; "a_pdf_past_the_bytes_asked_for")]
+#[test_case(OutputOptions { format: Format::Png, max_bytes: Some(TINY_OUTPUT), ..OutputOptions::default() }, CompileError::OutputTooLarge { limit: TINY_OUTPUT } ; "images_past_the_bytes_asked_for")]
 fn a_request_past_the_bounds_is_refused(output: OutputOptions, refusal: CompileError) {
     assert_eq!(Project::new(HELLO).compile(output), Err(refusal));
 }

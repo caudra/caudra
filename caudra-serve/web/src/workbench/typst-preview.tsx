@@ -1,8 +1,8 @@
-import { lazy, Suspense, useEffect, useReducer, useRef } from "react"
+import { lazy, Suspense, useEffect, useReducer, useState } from "react"
 
 import { errorMessage } from "@/lib/error-message"
 import { WorkbenchError } from "@/workbench/client"
-import { NO_PREVIEW, SUPERSEDED_REASON, typstPreviewed, type TypstDiagnostic, type TypstPreview } from "@/workbench/typst"
+import { editorPlace, includedChanged, inWorktree, NO_PREVIEW, SUPERSEDED_REASON, typstPreviewed, type TypstDiagnostic, type TypstPreview } from "@/workbench/typst"
 import type { HostedWorkbench } from "./editors"
 
 const PdfViewer = lazy(() => import("#web/media/pdf-viewer"))
@@ -13,28 +13,47 @@ const KEPT_PDF = "Showing the last version that compiled."
 const NO_PDF = "No PDF yet. The document has not compiled."
 const PREVIEW_LABEL = "Typst preview"
 const PROBLEMS_LABEL = "Typst problems"
+const VIA = "Via"
 
 /** The preview of the `.typ` file at `path` while `shown`: compiled again, after a short wait,
- * whenever `version`, the hash of the file on disk, changes. */
-export function useTypstPreview(client: HostedWorkbench["client"], path: string, version: string | undefined, shown: boolean): TypstPreview {
+ * whenever `version`, the hash of the file on disk, changes, or a change in `workbench`'s
+ * latest batch touches another file the last compile read. Each compile stops the one before. */
+export function useTypstPreview({ client, workbench: { batch } }: Pick<HostedWorkbench, "client" | "workbench">, path: string, version: string | undefined, shown: boolean): TypstPreview {
   const [preview, dispatch] = useReducer(typstPreviewed, NO_PREVIEW)
-  const latest = useRef(0)
+  const [included, setIncluded] = useState(batch.sequence)
+  if (included !== batch.sequence && includedChanged(preview.files, path, batch)) setIncluded(batch.sequence)
   useEffect(() => {
     if (!shown || version === undefined) return
+    const controller = new AbortController()
     const timer = setTimeout(() => {
-      const run = ++latest.current
       dispatch({ type: "started" })
-      client.typst(path).then(
-        reply => { if (run === latest.current) dispatch({ type: "compiled", reply }) },
+      client.typst(path, controller.signal).then(
+        reply => { if (!controller.signal.aborted) dispatch({ type: "compiled", reply }) },
         (error: unknown) => {
-          if (run !== latest.current) return
+          if (controller.signal.aborted) return
           dispatch(error instanceof WorkbenchError && error.reason === SUPERSEDED_REASON ? { type: "superseded" } : { type: "failed", message: errorMessage(error) })
         },
       )
     }, COMPILE_DELAY_MS)
-    return () => clearTimeout(timer)
-  }, [client, path, version, shown])
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [client, path, version, included, shown])
   return preview
+}
+
+/** Opens through `open` where `diagnostic`, from a compile that read `files`, points, its Typst
+ * column turned into the editor's with the file's text on disk, which an open tab already holds.
+ * Does nothing for a place outside the worktree. */
+export function typstReveal({ client, workbench }: Pick<HostedWorkbench, "client" | "workbench">, files: string[], diagnostic: TypstDiagnostic, open: (file: string, line: number, column: number) => void) {
+  if (!inWorktree(diagnostic, files)) return
+  const { file, line, column } = diagnostic
+  const snapshot = Object.hasOwn(workbench.documents, file) ? workbench.documents[file].snapshot : null
+  const text = snapshot?.kind === "text"
+    ? Promise.resolve(snapshot.contents)
+    : client.read(file).then(read => read.status === 304 || read.binary ? null : new TextDecoder().decode(read.bytes), () => null)
+  void text.then(saved => open(file, line, saved === null ? column ?? 1 : editorPlace(saved)(line, column ?? 1).character + 1))
 }
 
 function place(diagnostic: TypstDiagnostic) {
@@ -56,10 +75,11 @@ export function TypstPreviewPane({ path, preview, reveal }: { path: string; prev
       {preview.diagnostics.map((diagnostic, index) => {
         const at = place(diagnostic)
         return <li key={index}>
-          <button className="w-full px-3 py-1 text-left hover:bg-muted disabled:hover:bg-transparent" disabled={diagnostic.line === null} onClick={() => reveal(diagnostic)} title={diagnostic.hints.join("\n") || undefined}>
+          <button className="w-full px-3 py-1 text-left hover:bg-muted disabled:hover:bg-transparent" disabled={!inWorktree(diagnostic, preview.files)} onClick={() => reveal(diagnostic)} title={diagnostic.hints.join("\n") || undefined}>
             <span className={diagnostic.severity === "error" ? "text-destructive" : "text-amber-600 dark:text-amber-400"}>{diagnostic.severity}</span>
             {at && <span className="text-muted-foreground"> {at}</span>}
             <span>: {diagnostic.message}</span>
+            {diagnostic.trace.length > 0 && <span className="block text-muted-foreground">{VIA} {diagnostic.trace.join(", ")}</span>}
             {diagnostic.hints.map(hint => <span key={hint} className="block text-muted-foreground">Hint: {hint}</span>)}
           </button>
         </li>

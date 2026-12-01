@@ -6,7 +6,7 @@ import {
   type CommitOrigins, type CommitRequest, type CompareQuery, type DiffQuery, type MergePreviewQuery, type MergeRequest, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
   type FileDiff, type GitOperation, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type Stream, type TagRequest, type UploadCheck, type WorkbenchEvent,
 } from "./schema"
-import { typstPreviewSchema } from "./typst"
+import { TYPST_HEAD_HEADER, typstReply } from "./typst"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { downloadTicketSchema } from "@/media/schema"
 import { instancePath } from "@/nodes/routing"
@@ -173,8 +173,12 @@ export function workbenchClient(id: string, options: Options) {
     previewUrl: (filePath: string, version: string) => path("preview", { path: filePath, [VERSION_FIELD]: version }),
     /** The SHA-256 of `filePath` at `version`, refused with 412 once the file has left it. */
     hash: (filePath: string, version: string) => get(versionHashSchema, "hash", { path: filePath, [VERSION_FIELD]: version }),
-    /** The `.typ` file `filePath` compiled to a PDF for a preview, which the server never writes. */
-    typst: (filePath: string) => get(typstPreviewSchema, "typst", { path: filePath }),
+    /** The `.typ` file `filePath` compiled to a PDF for a preview, which the server never writes.
+     * Aborting `signal` stops the compile. */
+    async typst(filePath: string, signal?: AbortSignal) {
+      const response = await request(path("typst", { path: filePath }), { signal })
+      return typstReply(new Uint8Array(await response.arrayBuffer()), response.headers.get(TYPST_HEAD_HEADER))
+    },
     /** A request on this worktree's node as this device, which throws the server's refusal. */
     send: request,
     url: path,

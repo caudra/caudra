@@ -116,10 +116,8 @@ pub enum CompileError {
         "page {page} is {pixels} pixels at this resolution, over the {MAX_PIXELS_PER_PAGE}-pixel limit. Lower the ppi"
     )]
     PageTooLarge { page: usize, pixels: u64 },
-    #[error(
-        "the output is over the {MAX_OUTPUT_BYTES}-byte limit. Select fewer pages or lower the ppi"
-    )]
-    OutputTooLarge,
+    #[error("the output is over the {limit}-byte limit. Select fewer pages or lower the ppi")]
+    OutputTooLarge { limit: usize },
     #[error("page {page} could not be encoded as PNG: {why}")]
     Png { page: usize, why: String },
 }

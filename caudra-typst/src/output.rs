@@ -73,6 +73,9 @@ pub struct OutputOptions {
     /// check does.
     #[serde(default)]
     pub layout_only: bool,
+    /// The most bytes the output may hold, never above [`MAX_OUTPUT_BYTES`]; that limit when none.
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
 }
 
 /// [`OutputOptions`] checked and in Typst's terms.
@@ -81,6 +84,7 @@ pub(crate) struct Export {
     pages: Option<PageRanges>,
     max_pages: usize,
     pub(crate) layout_only: bool,
+    max_bytes: usize,
     pixel_per_pt: f64,
     standards: PdfStandards,
 }
@@ -127,6 +131,9 @@ impl OutputOptions {
             pages,
             max_pages: self.max_pages.unwrap_or(usize::MAX),
             layout_only: self.layout_only,
+            max_bytes: self
+                .max_bytes
+                .map_or(MAX_OUTPUT_BYTES, |limit| limit.min(MAX_OUTPUT_BYTES)),
             pixel_per_pt: f64::from(ppi) / POINTS_PER_INCH,
             standards,
         })
@@ -142,7 +149,9 @@ pub(crate) fn export(
 ) -> Result<Result<Exported, EcoVec<SourceDiagnostic>>, CompileError> {
     if export.format == Format::Pdf {
         return match pdf(document, export, now) {
-            Ok(pdf) if pdf.len() > MAX_OUTPUT_BYTES => Err(CompileError::OutputTooLarge),
+            Ok(pdf) if pdf.len() > export.max_bytes => Err(CompileError::OutputTooLarge {
+                limit: export.max_bytes,
+            }),
             Ok(pdf) => Ok(Ok((Vec::new(), vec![pdf]))),
             Err(errors) => Ok(Err(errors)),
         };
@@ -173,8 +182,10 @@ pub(crate) fn export(
             _ => typst_svg::svg(page, &SvgOptions::default()).into_bytes(),
         };
         total += file.len();
-        if total > MAX_OUTPUT_BYTES {
-            return Err(CompileError::OutputTooLarge);
+        if total > export.max_bytes {
+            return Err(CompileError::OutputTooLarge {
+                limit: export.max_bytes,
+            });
         }
         files.push(file);
     }

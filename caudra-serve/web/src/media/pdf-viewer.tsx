@@ -57,6 +57,11 @@ export type DrawnPage = { canvas: HTMLCanvasElement; view: PageView }
 /** A loaded PDF as the viewer's owner reaches it: how many pages it has, and any of them drawn. */
 export type LoadedPdf = { pages: number; draw: (page: number) => Promise<DrawnPage> }
 
+/** A copy of `data`'s bytes, which pdf.js may take from this thread. */
+function pdfBytes(data: string | Uint8Array<ArrayBuffer>) {
+  return typeof data === "string" ? fromBase64(data) : data.slice()
+}
+
 async function drawPage(pdf: PDFDocumentProxy, number: number): Promise<DrawnPage> {
   const page = await pdf.getPage(number)
   const view = page.getViewport({ scale: editScale(page.getViewport({ scale: 1 })) })
@@ -203,8 +208,8 @@ function PdfThumbnail({
   )
 }
 
-/** Shows `item`, or the PDF whose bytes `data` holds in base64. A worktree file is read in
- * ranges of one version: the one its source names, after which `changed` hears when the file
+/** Shows `item`, or the PDF whose bytes `data` holds, as they are or in base64. A worktree file
+ * is read in ranges of one version: the one its source names, after which `changed` hears when the file
  * has left it, or else the one a probe finds, read again once the file has left it. An owner
  * that keeps the page shown passes it as `page` and hears each move through `onPage`, draws
  * `marks` over it, adds `actions` to the toolbar, and reaches the PDF through `onLoad`. With
@@ -221,7 +226,7 @@ export default function PdfViewer({
   keepPage = false
 }: {
   item: PdfMedia
-  data?: string
+  data?: string | Uint8Array<ArrayBuffer>
   changed?: () => void
   page?: number
   onPage?: (page: number) => void
@@ -277,7 +282,7 @@ export default function PdfViewer({
     void (async () => {
       const token = localStorage.getItem(DEVICE_TOKEN)
       const bytes = data
-        ? { data: fromBase64(data) }
+        ? { data: pdfBytes(data) }
         : {
             url: await rangedUrl(source!, controller.signal, worktree(), node, instance),
             httpHeaders: token ? { Authorization: `Bearer ${token}` } : {},
@@ -432,7 +437,7 @@ export default function PdfViewer({
           disabled={(!url && !data) || downloading}
           onClick={() => {
             const name = item.title.endsWith(".pdf") ? item.title : `${item.title}.pdf`
-            if (data) return downloadBlob(new Blob([fromBase64(data)], { type: PDF_TYPE }), name)
+            if (data) return downloadBlob(new Blob([pdfBytes(data)], { type: PDF_TYPE }), name)
             if (!url || !source) return
             setDownloading(true)
             void (

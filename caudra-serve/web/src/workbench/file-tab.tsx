@@ -17,7 +17,7 @@ import { CHANGED_ON_DISK, dirty, snapshot } from "@/workbench/model"
 import { useOpenInTab } from "./open"
 import { useFileChanges } from "./use-file-changes"
 import { isTypst, typstProblems } from "@/workbench/typst"
-import { TypstPreviewPane, useTypstPreview } from "./typst-preview"
+import { TypstPreviewPane, typstReveal, useTypstPreview } from "./typst-preview"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
@@ -103,7 +103,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const saved = document?.snapshot?.kind === "text" ? document.snapshot.hash : undefined
   const previewHidden = useApp(state => state.typstPreviewHidden[id] ?? false)
   const previewShown = isTypst(path) && saved !== undefined && !previewHidden
-  const preview = useTypstPreview(client, path, saved, previewShown && shown)
+  const preview = useTypstPreview({ client, workbench }, path, saved, previewShown && shown)
   const draft = document !== null && !dirty(document) ? document.draft : null
   const typstMarks = useMemo(() => previewShown && draft !== null ? { source: TYPST_SOURCE, items: typstProblems(preview.diagnostics, path, draft) } : undefined, [previewShown, draft, preview.diagnostics, path])
   const editing = document?.snapshot?.kind === "text" && <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} problems={typstMarks} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>
@@ -145,7 +145,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
         : <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />)
         : previewShown ? <div className="flex min-h-0 flex-1 flex-col md:flex-row">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">{editing}</div>
-          <TypstPreviewPane path={path} preview={preview} reveal={diagnostic => { if (diagnostic.file !== null && diagnostic.line !== null) open.file(tab, diagnostic.file, { line: diagnostic.line, column: diagnostic.column ?? 1, keep: true, side: false }) }} />
+          <TypstPreviewPane path={path} preview={preview} reveal={diagnostic => typstReveal({ client, workbench }, preview.files, diagnostic, (file, line, column) => open.file(tab, file, { line, column, keep: true, side: false }))} />
         </div> : editing}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
