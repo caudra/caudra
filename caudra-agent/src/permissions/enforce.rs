@@ -201,6 +201,19 @@ impl PermissionError {
     }
 }
 
+/// How the rules stand on a request, weighed without asking anyone.
+#[derive(Debug)]
+pub enum UnaskedStanding {
+    /// The rules, the mode or the default let it run.
+    Allows,
+    /// A rule, or the request itself, asks about every call.
+    Asks,
+    /// Nothing settles it, so enforcing it would ask.
+    Unsettled,
+    /// The rules, the default or the remote policy refuse it.
+    Denies(PermissionError),
+}
+
 pub(super) struct RequestCoverage {
     pub(super) covered: Vec<Option<ResourceCoverage>>,
     pub(super) must_prompt: bool,
@@ -650,6 +663,23 @@ impl PermissionManager {
         identity: Option<(PermissionSubject, PermissionExecutorKind)>,
         include_builtin_allows: bool,
     ) -> bool {
+        matches!(
+            self.standing_unasked(tool, intent, input, identity, include_builtin_allows),
+            UnaskedStanding::Allows
+        )
+    }
+
+    /// How the current rules stand on `tool` running `intent`, as
+    /// [`Self::enforce_with_intent`] weighs them before it would prompt.
+    /// Nothing is prompted or recorded, and Auto never screens the call.
+    pub fn standing_unasked(
+        &self,
+        tool: &ToolKey,
+        intent: &PermissionIntent,
+        input: &Value,
+        identity: Option<(PermissionSubject, PermissionExecutorKind)>,
+        include_builtin_allows: bool,
+    ) -> UnaskedStanding {
         let scopes = &intent.scopes;
         let (cwd, revision) = {
             let revision = self
@@ -677,7 +707,7 @@ impl PermissionManager {
             ),
         };
         if request.resources.is_empty() && !is_unscoped_tool(tool) {
-            return false;
+            return UnaskedStanding::Unsettled;
         }
         let context = EvaluationContext {
             revision,
@@ -695,8 +725,18 @@ impl PermissionManager {
         if scopes.plan_scoped {
             contain_authority_to_the_plan(&mut request);
         }
-        self.current_policy(&request, &context)
-            .is_ok_and(|policy| policy.automatic)
+        match self.current_policy(&request, &context) {
+            Err(error) => UnaskedStanding::Denies(PermissionError::with_guidance(
+                &tool.to_string(),
+                &scopes.scopes.join("; "),
+                error.to_string(),
+            )),
+            Ok(policy) if policy.automatic => UnaskedStanding::Allows,
+            Ok(policy) if policy.coverage.must_prompt || context.force_prompt => {
+                UnaskedStanding::Asks
+            }
+            Ok(_) => UnaskedStanding::Unsettled,
+        }
     }
 
     pub async fn enforce_active_plan(

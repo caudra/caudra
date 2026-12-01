@@ -5,10 +5,12 @@
 //! output too. Other files a document reads ask as file reads, each by the file a link leads to,
 //! after each compilation and before anything they hold reaches the model or a file, or a package
 //! download is asked. A package missing from the cache asks to download it from Typst Universe,
-//! then the document compiles again; a read-only session downloads none. An output path with a
-//! page placeholder names its files once the document compiled, and asks to write those then. A
-//! compilation with errors writes nothing. Written files and preview pages go into the media
-//! store, and preview pages reach the model as images after the call's result.
+//! then the document compiles again. Once allowed, the call downloads the packages those import
+//! without asking again, unless a rule asks about or denies them. A read-only session downloads
+//! none. An output path with a page placeholder names its files once the document compiled, and
+//! asks to write those then. A compilation with errors writes nothing. Written files and preview
+//! pages go into the media store, and preview pages reach the model as images after the call's
+//! result.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -21,7 +23,7 @@ use caudra_config::ToolKey;
 use caudra_files::fs::read::save;
 use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
-use caudra_typst::packages::{self, UNIVERSE_NAMESPACE, archive_url};
+use caudra_typst::packages::{self, DownloadError, PackageDirs, UNIVERSE_NAMESPACE, archive_url};
 use caudra_typst::{
     Compiled, Diagnostic, Format, Hint, OutputOptions, PackageId, PageRange, PdfStandard, Severity,
     main_path,
@@ -41,7 +43,7 @@ use crate::code::typst::output::{
 use crate::code::typst::{TypstAction, TypstOutput};
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResource, PermissionResourceAccess,
-    PermissionResourceKind, PermissionRisk, filesystem_permission_resource,
+    PermissionResourceKind, PermissionRisk, UnaskedStanding, filesystem_permission_resource,
 };
 use crate::tools::image_bytes::prepare_bytes;
 use crate::tools::registry::{
@@ -69,6 +71,7 @@ const STANDARD_FIELD: &str = "standard";
 const SHOWN_FIELD: &str = "shown";
 const ERRORS_FIELD: &str = "errors";
 const WARNINGS_FIELD: &str = "warnings";
+const DOWNLOADED_FIELD: &str = "downloaded";
 /// What `{p}` in an output path stands for: the page number.
 const PAGE_PLACEHOLDER: &str = "{p}";
 /// What `{0p}` in an output path stands for: the page number, padded with zeros to the width of
@@ -114,6 +117,17 @@ const READ_REFUSED: &str = "reading the files the document uses was refused";
 const WRITE_REFUSED: &str = "writing the output was refused";
 const NO_DOWNLOADS: &str = "is not in Caudra's package cache, and typst downloads no package in read-only or plan mode. A call outside those modes downloads it.";
 const NOT_DOWNLOADED: &str = "was not downloaded";
+const DOWNLOADED: &str = "Downloaded from Typst Universe:";
+
+/// Fetches a package into the cache of the directories given.
+type Download = fn(&PackageId, &PackageDirs) -> Result<(), DownloadError>;
+
+/// What a permission check does when no rule settles it.
+#[derive(Clone, Copy, PartialEq)]
+enum WhenUnsettled {
+    Ask,
+    Allow,
+}
 
 pub struct TypstTool;
 
@@ -542,12 +556,14 @@ fn download_intent(packages: &[PackageId]) -> PermissionIntent {
 }
 
 /// Asks for `intent` while the call runs, as dispatch asks before it runs, refusing the call when
-/// the rules or the user do.
+/// the rules or the user do. With [`WhenUnsettled::Allow`], the user is asked only when a rule
+/// asks about `intent`.
 async fn ask(
     ctx: &ToolContext,
     intent: PermissionIntent,
     input: &Value,
     refused: &str,
+    unsettled: WhenUnsettled,
 ) -> Result<(), ToolError> {
     let denied = |why: &str| ToolError::new(ToolFailure::Denied, format!("{refused}: {why}"));
     if let Some(refusal) = ctx.outside_read_roots(&intent) {
@@ -567,6 +583,19 @@ async fn ask(
         Some(hosted) => intent.with_action(hosted.called_as.clone()),
         None => intent,
     };
+    if unsettled == WhenUnsettled::Allow {
+        match ctx.permissions.standing_unasked(
+            &ToolKey::native(NAME),
+            &intent,
+            input,
+            identity.clone(),
+            builtin_allows,
+        ) {
+            UnaskedStanding::Denies(error) => return Err(denied(&error.to_string())),
+            UnaskedStanding::Asks => {}
+            UnaskedStanding::Allows | UnaskedStanding::Unsettled => return Ok(()),
+        }
+    }
     ctx.permissions
         .enforce_with_intent(
             &ToolKey::native(NAME),
@@ -666,7 +695,7 @@ impl ToolInvocation for TypstCall {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            match self.run(ctx).await {
+            match self.run(ctx, packages::download).await {
                 Ok((output, value)) => {
                     if let Some(hosted) = &ctx.hosted {
                         hosted.offer(value);
@@ -681,12 +710,16 @@ impl ToolInvocation for TypstCall {
 }
 
 impl TypstCall {
-    async fn run(&self, ctx: &ToolContext) -> Result<(TypstOutput, Value), ToolError> {
+    async fn run(
+        &self,
+        ctx: &ToolContext,
+        download: Download,
+    ) -> Result<(TypstOutput, Value), ToolError> {
         let target = self.target(ctx).await?.clone();
         let store = crate::media::store_for(ctx.tool_output_store.as_deref())
             .ok_or_else(|| ToolError::new(ToolFailure::Other, NO_STATE))?;
         editors::saved_before(ctx, &self.raw_path, target.source.clone(), None).await;
-        let (compiled, read) = self.compile(ctx, &target).await?;
+        let (compiled, read, downloaded) = self.compile(ctx, &target, download).await?;
         let outputs = match (&target.out, compiled.succeeded()) {
             (Some(template), true) => {
                 let (template, format, source) =
@@ -703,19 +736,32 @@ impl TypstCall {
         let cwd = ctx.permissions.project_cwd();
         let action = self.action;
         let format = self.options.format;
-        smol::unblock(move || finish(action, format, &target, compiled, &outputs, &store, &cwd))
-            .await
+        let (mut output, mut value) = smol::unblock(move || {
+            finish(action, format, &target, compiled, &outputs, &store, &cwd)
+        })
+        .await?;
+        if !downloaded.is_empty() {
+            let named: Vec<String> = downloaded.iter().map(ToString::to_string).collect();
+            output
+                .text
+                .push_str(&format!("\n{DOWNLOADED} {}.", named.join(", ")));
+            value[DOWNLOADED_FIELD] = json!(named);
+        }
+        Ok((output, value))
     }
 
     /// Compiles the document, asking to read the files each compilation used before anything
     /// else, then downloading the Universe packages it misses once the rules or the user allow
-    /// it, and compiling again. A download that fails, or one past the limits, ends the rounds
-    /// with an error beside the document's own. Gives the files read, each as a link leads.
+    /// it, and compiling again. Allowing the first download allows the packages it imports in
+    /// later rounds, unless a rule asks about or denies them. A download that fails, or one past
+    /// the limits, ends the rounds with an error beside the document's own. Gives the files read,
+    /// each as a link leads, and the packages downloaded.
     async fn compile(
         &self,
         ctx: &ToolContext,
         target: &Target,
-    ) -> Result<(Compiled, Vec<PathBuf>), ToolError> {
+        download: Download,
+    ) -> Result<(Compiled, Vec<PathBuf>, Vec<PackageId>), ToolError> {
         let output = OutputOptions {
             format: self.options.format,
             pages: self.options.pages.clone(),
@@ -751,11 +797,11 @@ impl TypstCall {
                 .cloned()
                 .collect();
             if missing.is_empty() {
-                return Ok((compiled, read));
+                return Ok((compiled, read, downloaded));
             }
             if !installs {
                 hint_missing(&mut compiled, &missing, NO_DOWNLOADS);
-                return Ok((compiled, read));
+                return Ok((compiled, read, downloaded));
             }
             if rounds == MAX_PACKAGE_ROUNDS {
                 hint_missing(
@@ -765,7 +811,7 @@ impl TypstCall {
                         "{NOT_DOWNLOADED}: the document still missed packages after {MAX_PACKAGE_ROUNDS} rounds of downloads, each for the packages the ones before it import."
                     ),
                 );
-                return Ok((compiled, read));
+                return Ok((compiled, read, downloaded));
             }
             if downloaded.len() + missing.len() > MAX_PACKAGE_DOWNLOADS {
                 hint_missing(
@@ -775,29 +821,33 @@ impl TypstCall {
                         "{NOT_DOWNLOADED}: one call downloads at most {MAX_PACKAGE_DOWNLOADS} packages, and the document needs more."
                     ),
                 );
-                return Ok((compiled, read));
+                return Ok((compiled, read, downloaded));
             }
+            let unsettled = match downloaded.is_empty() {
+                true => WhenUnsettled::Ask,
+                false => WhenUnsettled::Allow,
+            };
             ask(
                 ctx,
                 download_intent(&missing),
                 &self.input,
                 DOWNLOAD_REFUSED,
+                unsettled,
             )
             .await?;
-            for package in &missing {
+            for package in missing {
                 if ctx.cancel.is_cancelled() {
                     return Err(engine_error(TypstError::Cancelled));
                 }
-                let (package, dirs) = (package.clone(), request.packages.clone());
-                if let Err(error) = smol::unblock(move || packages::download(&package, &dirs)).await
-                {
+                let (fetched, dirs) = (package.clone(), request.packages.clone());
+                if let Err(error) = smol::unblock(move || download(&fetched, &dirs)).await {
                     compiled
                         .diagnostics
                         .push(error_diagnostic(error.to_string()));
-                    return Ok((compiled, read));
+                    return Ok((compiled, read, downloaded));
                 }
+                downloaded.push(package);
             }
-            downloaded.extend(missing);
             rounds += 1;
         }
     }
@@ -829,7 +879,7 @@ impl TypstCall {
             .map(|path| (path.as_path(), PermissionResourceAccess::Read))
             .collect();
         let intent = filesystem_intent(&accesses, &ctx.permissions.project_cwd());
-        ask(ctx, intent, &self.input, READ_REFUSED).await?;
+        ask(ctx, intent, &self.input, READ_REFUSED, WhenUnsettled::Ask).await?;
         read.extend(unasked);
         Ok(())
     }
@@ -857,7 +907,7 @@ impl TypstCall {
             .map(|path| (path.as_path(), PermissionResourceAccess::Write))
             .collect();
         let intent = filesystem_intent(&accesses, &ctx.permissions.project_cwd());
-        ask(ctx, intent, &self.input, WRITE_REFUSED).await?;
+        ask(ctx, intent, &self.input, WRITE_REFUSED, WhenUnsettled::Ask).await?;
         let keys: Vec<LockKey> = outputs.iter().cloned().map(LockKey::Local).collect();
         let claimed = ctx
             .cancel
@@ -1230,6 +1280,11 @@ mod tests {
     const OXIFMT: &str = "@preview/oxifmt:1.0.0";
     const CACHED_BEFORE: &str = "the test's package cache must start without the package";
     const ASKED_AGAIN: &str = "a call that finds the package cached must ask nothing";
+    const OUTER_SUFFIX: &str = "-outer";
+    const INNER_SUFFIX: &str = "-inner";
+    const FAKE_VERSION: &str = "0.1.0";
+    const MANIFEST: &str = "typst.toml";
+    const LIBRARY: &str = "lib.typ";
     /// More pages than a preview shows, and than PNG or SVG output renders at once.
     const MANY_PAGES: usize = 70;
 
@@ -1251,12 +1306,15 @@ mod tests {
         }
 
         /// A project whose permission prompts go out on the returned channel, for the test to
-        /// answer through the context's permissions.
-        fn asking(main: &str) -> (Self, Receiver<Envelope>) {
+        /// answer through the context's permissions, under the configured `rules`.
+        fn asking(main: &str, rules: Vec<PermissionRule>) -> (Self, Receiver<Envelope>) {
             let (tx, events) = flume::unbounded();
             let project = Self::with(main, |root| {
                 let permissions = Arc::new(PermissionManager::new_nonpersistent(
-                    PermissionsConfig::default(),
+                    PermissionsConfig {
+                        rules,
+                        ..PermissionsConfig::default()
+                    },
                     root.to_owned(),
                     Arc::default(),
                 ));
@@ -1283,7 +1341,11 @@ mod tests {
         }
 
         fn call(&self, input: Value) -> Result<(TypstOutput, Value), ToolError> {
-            smol::block_on(TypstCall::parse(&input).unwrap().run(&self.ctx))
+            smol::block_on(
+                TypstCall::parse(&input)
+                    .unwrap()
+                    .run(&self.ctx, packages::download),
+            )
         }
 
         /// Runs `input` as dispatch runs a snippet's module call, permissions and all.
@@ -1471,12 +1533,16 @@ mod tests {
         }
     }
 
-    fn deny(scope: &str) -> Vec<PermissionRule> {
+    fn rule(scope: &str, effect: Effect) -> Vec<PermissionRule> {
         vec![PermissionRule {
             tool: ToolKey::native(NAME),
             scope: Some(scope.to_owned()),
-            effect: Effect::Deny,
+            effect,
         }]
+    }
+
+    fn deny(scope: &str) -> Vec<PermissionRule> {
+        rule(scope, Effect::Deny)
     }
 
     fn refused_as(error: ToolError, failure: ToolFailure, message: &str) {
@@ -1598,16 +1664,18 @@ mod tests {
 
     type Called = Result<(TypstOutput, Value), ToolError>;
 
-    /// Runs `input`, allowing once every download it asks for, and gives the URLs each prompt
-    /// named with what the call gave.
-    async fn allowing(
+    /// Runs `input`, fetching packages through `download` and giving every prompt `answer`, and
+    /// gives the URLs each prompt named with what the call gave.
+    async fn answering(
         project: &Project,
         events: &Receiver<Envelope>,
         input: Value,
+        answer: PermissionAnswer,
+        download: Download,
     ) -> (Vec<Vec<String>>, Called) {
         let call = TypstCall::parse(&input).unwrap();
         let ctx = project.ctx.clone();
-        let mut running = smol::spawn(async move { call.run(&ctx).await });
+        let mut running = smol::spawn(async move { call.run(&ctx, download).await });
         let mut asked = Vec::new();
         loop {
             let prompt = future::or(
@@ -1625,12 +1693,7 @@ mod tests {
             .await;
             match prompt {
                 Ok(request) => {
-                    assert!(
-                        project
-                            .ctx
-                            .permissions
-                            .answer(&request.id, PermissionAnswer::AllowOnce)
-                    );
+                    assert!(project.ctx.permissions.answer(&request.id, answer.clone()));
                     asked.push(request.scopes);
                 }
                 Err(called) => return (asked, *called),
@@ -1638,31 +1701,169 @@ mod tests {
         }
     }
 
+    /// A package source for the tests that needs no network: `<prefix>-outer` imports
+    /// `<prefix>-inner` of the same version, which imports nothing.
+    fn fake_download(package: &PackageId, dirs: &PackageDirs) -> Result<(), DownloadError> {
+        let (name, version) = (package.0.name.as_str(), package.0.version.to_string());
+        let library = match name.strip_suffix(OUTER_SUFFIX) {
+            Some(prefix) => format!(
+                "#import \"@{UNIVERSE_NAMESPACE}/{prefix}{INNER_SUFFIX}:{version}\": inner\n#let outer = inner"
+            ),
+            None => "#let inner = [Inner]".to_owned(),
+        };
+        let folder = dirs
+            .cache
+            .join(UNIVERSE_NAMESPACE)
+            .join(name)
+            .join(&version);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join(MANIFEST),
+            format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nentrypoint = \"{LIBRARY}\"\n"),
+        )
+        .unwrap();
+        fs::write(folder.join(LIBRARY), library).unwrap();
+        Ok(())
+    }
+
+    /// The outer and inner packages of [`fake_download`] under `prefix`, which each test names
+    /// on its own, since the tests of one run share the package cache.
+    fn fake_packages(prefix: &str) -> [PackageId; 2] {
+        [OUTER_SUFFIX, INNER_SUFFIX].map(|suffix| {
+            format!("@{UNIVERSE_NAMESPACE}/{prefix}{suffix}:{FAKE_VERSION}")
+                .parse()
+                .unwrap()
+        })
+    }
+
+    /// A project whose main file uses the outer package of `packages`, prompting under `rules`.
+    fn using_outer(
+        packages: &[PackageId; 2],
+        rules: Vec<PermissionRule>,
+    ) -> (Project, Receiver<Envelope>) {
+        Project::asking(
+            &format!("#import \"{}\": outer\n#outer", packages[0]),
+            rules,
+        )
+    }
+
+    fn cached(package: &PackageId) -> bool {
+        engine::package_dirs()
+            .unwrap()
+            .find(&package.0)
+            .unwrap()
+            .is_some()
+    }
+
+    #[test]
+    fn allowing_a_package_allows_the_packages_it_imports_in_the_same_call() {
+        let packages = fake_packages("caudra-test-one-prompt");
+        let (project, events) = using_outer(&packages, Vec::new());
+        let input = json!({"action": "check", "path": MAIN});
+        let (asked, called) = smol::block_on(answering(
+            &project,
+            &events,
+            input,
+            PermissionAnswer::AllowOnce,
+            fake_download,
+        ));
+        assert_eq!(asked, [[archive_url(&packages[0])]]);
+        let (output, value) = called.unwrap();
+        let named = packages.map(|package| package.to_string());
+        assert_eq!(value[ERRORS_FIELD], json!([]));
+        assert_eq!(value[DOWNLOADED_FIELD], json!(named));
+        assert!(
+            output
+                .text
+                .ends_with(&format!("{DOWNLOADED} {}.", named.join(", "))),
+            "{}",
+            output.text
+        );
+    }
+
+    #[test]
+    fn a_denied_download_stops_the_call() {
+        let packages = fake_packages("caudra-test-denied");
+        let (project, events) = using_outer(&packages, Vec::new());
+        let input = json!({"action": "check", "path": MAIN});
+        let (asked, called) = smol::block_on(answering(
+            &project,
+            &events,
+            input,
+            PermissionAnswer::Deny,
+            fake_download,
+        ));
+        assert_eq!(asked, [[archive_url(&packages[0])]]);
+        refused_as(called.unwrap_err(), ToolFailure::Denied, DOWNLOAD_REFUSED);
+        assert!(!packages.iter().any(cached));
+    }
+
+    /// A rule on an imported package's archive still holds once the user allowed the package
+    /// importing it: a deny refuses the call without asking, and an ask asks.
+    #[test_case(Effect::Deny, "caudra-test-deny-rule", false ; "denied")]
+    #[test_case(Effect::Ask, "caudra-test-ask-rule", true ; "asked_about")]
+    fn a_rule_on_an_imported_package_still_holds(effect: Effect, prefix: &str, asks: bool) {
+        let packages = fake_packages(prefix);
+        let (project, events) = using_outer(&packages, rule(&archive_url(&packages[1]), effect));
+        let input = json!({"action": "check", "path": MAIN});
+        let (asked, called) = smol::block_on(answering(
+            &project,
+            &events,
+            input,
+            PermissionAnswer::AllowOnce,
+            fake_download,
+        ));
+        let prompts: Vec<&PackageId> = match asks {
+            true => packages.iter().collect(),
+            false => vec![&packages[0]],
+        };
+        let expected: Vec<Vec<String>> = prompts
+            .into_iter()
+            .map(|package| vec![archive_url(package)])
+            .collect();
+        assert_eq!(asked, expected);
+        match asks {
+            true => assert_eq!(called.unwrap().1[ERRORS_FIELD], json!([])),
+            false => {
+                refused_as(called.unwrap_err(), ToolFailure::Denied, DOWNLOAD_REFUSED);
+                assert!(!cached(&packages[1]));
+            }
+        }
+    }
+
     /// The test binary's own package cache, which nextest makes anew for each run, starts without
-    /// the packages. The first call asks to download CeTZ, then the package CeTZ imports, and
-    /// runs CeTZ's wasm plugin. A second call finds both cached and asks nothing.
+    /// the packages. The first call asks once, to download CeTZ, also downloads the package CeTZ
+    /// imports, and runs CeTZ's wasm plugin. A second call finds both cached and asks nothing.
     #[test]
     #[ignore = "downloads @preview/cetz:0.5.3 from Typst Universe"]
     fn a_universe_package_downloads_once_allowed_and_later_calls_ask_nothing() {
-        let (project, events) = Project::asking(&package_block());
+        let (project, events) = Project::asking(&package_block(), Vec::new());
         let [cetz, oxifmt]: [PackageId; 2] = [CETZ, OXIFMT].map(|package| package.parse().unwrap());
-        let dirs = engine::package_dirs().unwrap();
         for package in [&cetz, &oxifmt] {
-            assert!(dirs.find(&package.0).unwrap().is_none(), "{CACHED_BEFORE}");
+            assert!(!cached(package), "{CACHED_BEFORE}");
         }
         let input = json!({"action": "compile", "path": MAIN});
+        let allowing = |input| {
+            answering(
+                &project,
+                &events,
+                input,
+                PermissionAnswer::AllowOnce,
+                packages::download,
+            )
+        };
         smol::block_on(async {
-            let (asked, called) = allowing(&project, &events, input.clone()).await;
-            assert_eq!(asked, [[archive_url(&cetz)], [archive_url(&oxifmt)]]);
+            let (asked, called) = allowing(input.clone()).await;
+            assert_eq!(asked, [[archive_url(&cetz)]]);
             assert_eq!(
                 called.unwrap().1,
-                json!({"out": PDF, "pages": 1, "errors": [], "warnings": []})
+                json!({"out": PDF, "pages": 1, "errors": [], "warnings": [], "downloaded": [CETZ, OXIFMT]})
             );
             for package in [&cetz, &oxifmt] {
-                assert!(dirs.find(&package.0).unwrap().is_some(), "{package}");
+                assert!(cached(package), "{package}");
             }
             fs::remove_file(project.root.join(PDF)).unwrap();
-            let (asked, called) = allowing(&project, &events, input).await;
+            let (asked, called) = allowing(input).await;
             assert!(asked.is_empty(), "{ASKED_AGAIN}: {asked:?}");
             assert_eq!(called.unwrap().1[ERRORS_FIELD], json!([]));
             assert!(

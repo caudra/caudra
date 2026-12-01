@@ -55,7 +55,7 @@ await typst.compile("invoice.typ", { inputs: { client: "Bluefin" }, standard: "p
 - PDF/UA (`standard: "pdf/ua-1"`) needs `#set document(title: ...)` and alt text on every image: `image("x.png", alt: "...")`.
 - Paths in a document are relative to the file that names them, and a path starting with `/` starts at the project root. Use forward slashes on every platform.
 - Built-in fonts: New Computer Modern for text, New Computer Modern Math for math, Libertinus Serif, and DejaVu Sans Mono for raw text. Fonts installed on the system or for the user, and fonts in the project's `fonts/` folder, work too. Name another font only if `typst.check` gives no "unknown font family" warning for it.
-- Importing a Typst Universe package (`#import "@preview/name:1.2.3"`) asks the user before the first download. In read-only or plan mode nothing is downloaded, and a package not yet cached is an error. Tables, figures, bibliographies, math, slides and page layouts need no package, so prefer the built-in features.
+- Importing a Typst Universe package (`#import "@preview/name:1.2.3"`) asks the user once before the first download, and also fetches the packages it imports. In read-only or plan mode nothing is downloaded, and a package not yet cached is an error. Tables, figures, bibliographies, math, slides and page layouts need no package, so prefer the built-in features.
 
 ## The three modes
 
@@ -347,7 +347,7 @@ For diagrams such as flowcharts, with shapes, labels and arrows placed by coordi
 
 Coordinates are in centimeters, with y pointing up. `name` names a shape, and `"draft.east"` or `"done.north"` is a point on its edge.
 
-CeTZ is a Typst Universe package, not part of Caudra. The first `typst` call that imports it asks the user twice, once to download CeTZ and once for the package CeTZ imports. Later calls read both from Caudra's cache without asking. Until it is cached, it is not available offline or in read-only or plan mode. For a table or a figure with only lines and text, the built-in `table`, `grid`, `rect` and `line` need no download.
+CeTZ is a Typst Universe package, not part of Caudra. The first `typst` call that imports it asks the user once to download CeTZ, and also fetches the package CeTZ imports. Later calls read both from Caudra's cache without asking. Until it is cached, it is not available offline or in read-only or plan mode. For a table or a figure with only lines and text, the built-in `table`, `grid`, `rect` and `line` need no download.
 
 ## Math
 
