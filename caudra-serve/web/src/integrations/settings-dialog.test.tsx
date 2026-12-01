@@ -1,6 +1,6 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
-import IntegrationsSettings, { ADD_CONNECTION, CONNECTION_PILLS, ConnectForm, DISCONNECT_WARNING, NOT_CONNECTED, SECURE_CONTEXT_REQUIRED, tokenHelpUrl } from "./settings-dialog"
+import IntegrationsSettings, { ADD_CONNECTION, CHECKING, CONNECTION_PILLS, ConnectForm, DISCONNECT_WARNING, NOT_CONNECTED, SECURE_CONTEXT_REQUIRED, tokenHelpUrl } from "./settings-dialog"
 import { cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount } from "./testing"
 import type { Connection } from "@/integrations/schema"
 
@@ -136,7 +136,8 @@ test("each service shows its connections with their state, and its form only onc
   setSecure(true)
   const other = { ...DESCRIPTOR, id: "other", name: "Other" }
   let connections: Connection[] = [{ ...CONNECTION, status: "unreachable", detail: "No answer." }]
-  await mount(<IntegrationsSettings />, async (_path, init) => {
+  await mount(<IntegrationsSettings />, async (path, init) => {
+    if (path.endsWith("/probe")) return Response.json(connections[0])
     if (init?.method === "POST") {
       connections = [...connections, { ...CONNECTION, id: "other-connection", integration: other.id }]
       return Response.json(connections[1])
@@ -197,4 +198,29 @@ test("CLI names and token links come from the descriptor and selected host", asy
   expect(tokenHelpUrl(descriptor.token_url, "")).toBeNull()
   expect(tokenHelpUrl(descriptor.token_url, `user@${HOST}`)).toBeNull()
   expect(tokenHelpUrl(descriptor.token_url, `${HOST}/wrong`)).toBeNull()
+})
+
+test("opening the page rechecks every connection at once, shows them checking, and reads the list once after", async () => {
+  const second = { ...CONNECTION, id: "second", host: "second.example.test" }
+  const answers: (() => void)[] = []
+  const paths: string[] = []
+  await mount(<IntegrationsSettings />, async (path, init) => {
+    paths.push(`${init?.method ?? "GET"} ${path}`)
+    if (path.endsWith("/probe")) {
+      await new Promise<void>(resolve => answers.push(resolve))
+      return Response.json(CONNECTION)
+    }
+    return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION, second] })
+  })
+  const rows = () => [...document.querySelectorAll('[data-testid="integration-connection"]')].map(row => row.textContent ?? "")
+  const lists = () => paths.filter(path => path === "GET /api/integrations").length
+  expect(paths.filter(path => path.endsWith("/probe"))).toEqual([`POST /api/integrations/connections/${CONNECTION.id}/probe`, `POST /api/integrations/connections/${second.id}/probe`])
+  expect(rows().every(row => row.includes(CHECKING))).toBe(true)
+  const listed = lists()
+  await act(async () => { answers[0]!() })
+  expect(rows().every(row => row.includes(CHECKING))).toBe(true)
+  expect(lists()).toBe(listed)
+  await act(async () => { answers[1]!() })
+  expect(rows().some(row => row.includes(CHECKING))).toBe(false)
+  expect(lists()).toBe(listed + 1)
 })

@@ -1,16 +1,17 @@
 import { useId, useState, type FormEvent } from "react"
-import { CircleCheckIcon, CircleDashedIcon, CloudOffIcon, GlobeIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, UnplugIcon, type LucideIcon } from "lucide-react"
+import { CircleCheckIcon, CircleDashedIcon, CloudOffIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, UnplugIcon, type LucideIcon } from "lucide-react"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
-import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
-import { Notice } from "#web/components/surfaces/notice"
+import { RowMenu } from "#web/components/surfaces/list-card"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
+import { HelpButton, type HelpTopic } from "#web/docs/help-button"
+import { cn } from "cn"
 import { useApp } from "@/store"
 import { ExternalLink, IntegrationFailure } from "./parts"
 import { integrationIcon } from "./registry"
 import type { Connection, Descriptor } from "@/integrations/schema"
-import { useIntegrations } from "./use-integrations"
+import { useIntegrations, useRecheckOnOpen } from "./use-integrations"
 import { normalizeHost } from "@/integrations/connection"
 
 export const DISCONNECT_WARNING = "Caudra deletes the saved connection and its credentials. To use this service again, connect again."
@@ -18,6 +19,7 @@ export const SECURE_CONTEXT_REQUIRED = "Use HTTPS, localhost, or a Tailscale add
 export const ADD_CONNECTION = "Add connection"
 export const NOT_CONNECTED = "Not connected"
 export const CHECKING = "Checking…"
+const NETWORK = "credentials and the network"
 export const CONNECTION_PILLS: Record<Connection["status"], { tone: PillTone; icon: LucideIcon; label: string }> = {
   connected: { tone: "ok", icon: CircleCheckIcon, label: "Connected" },
   unauthorized: { tone: "error", icon: KeyRoundIcon, label: "Not authorized" },
@@ -89,7 +91,7 @@ export function ConnectForm({ descriptor, onDone }: { descriptor: Descriptor; on
         <Input id={`${id}-${field.id}`} name={`field:${field.id}`} type={field.secret ? "password" : "text"} placeholder={field.placeholder} required disabled={busy} autoComplete="off" className={CONTROL} />
       </div>)}
       {tokenUrl && <ExternalLink url={tokenUrl}>Create a token</ExternalLink>}
-      {refused && <p className="text-sm text-muted-foreground">{SECURE_CONTEXT_REQUIRED}</p>}
+      {refused && <p className="flex items-start gap-1 text-sm text-muted-foreground">{SECURE_CONTEXT_REQUIRED}<HelpButton topic="integrations-network" label={NETWORK} className="-mt-1 shrink-0" /></p>}
     </>}
     {error !== null && <IntegrationFailure error={error} />}
     <div className="flex gap-2">
@@ -99,62 +101,73 @@ export function ConnectForm({ descriptor, onDone }: { descriptor: Descriptor; on
   </form>
 }
 
-function ConnectionRow({ connection }: { connection: Connection }) {
+/** Services whose own part of the integrations docs a help button opens. */
+const SERVICE_HELP: Partial<Record<string, HelpTopic>> = { gitlab: "gitlab", gitea: "gitea", forgejo: "gitea", codeberg: "gitea" }
+
+/** One saved connection as a row of its service's list: its host and account, its state, and any problem inline. */
+function ConnectionRow({ connection, checking }: { connection: Connection; checking: boolean }) {
   const client = useApp(state => state.integrationsClient)
   const refresh = useApp(state => state.refreshIntegrations)
-  const [busy, setBusy] = useState(false)
+  const [running, setRunning] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [disconnecting, setDisconnecting] = useState(false)
+  const busy = running || checking
   const { tone, icon, label } = CONNECTION_PILLS[connection.status]
   const failing = connection.status === "unauthorized" || connection.status === "unreachable"
   const run = async (operation: () => Promise<unknown>) => {
-    setBusy(true)
+    setRunning(true)
     setError(null)
     try { await operation(); await refresh() }
     catch (error) { setError(error) }
-    finally { setBusy(false) }
+    finally { setRunning(false) }
   }
   const recheck = () => { void run(() => client.probe(connection.id)) }
-  return <ListCard
-    icon={GlobeIcon}
-    title={connection.host}
-    pills={<StatusPill size="sm" tone={tone} icon={icon} spin={busy} label={busy ? CHECKING : label} />}
-    meta={connection.account && <span>{connection.account.login}</span>}
-    menu={<RowMenu label={`Actions for ${connection.host}`} actions={[
-      { label: "Recheck", icon: RefreshCwIcon, onSelect: recheck, disabled: busy },
-      { label: "Disconnect…", icon: UnplugIcon, onSelect: () => setDisconnecting(true), destructive: true, disabled: busy, movesFocus: true },
-    ]} />}
-  >
-    {(failing || connection.detail) && <div className="mt-2"><Notice tone={failing ? "warning" : "info"}>
-      {connection.detail && <p>{connection.detail}</p>}
-      {failing && <Button size="xs" variant="outline" className="self-start pointer-coarse:min-h-11" disabled={busy} onClick={recheck}><RefreshCwIcon />Recheck</Button>}
-    </Notice></div>}
-    {error !== null && <div className="mt-2"><IntegrationFailure error={error} /></div>}
+  return <li className="flex flex-col gap-1.5 px-3 py-2.5" data-testid="integration-connection">
+    <div className="flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1">
+      <span className="min-w-0 truncate font-medium">{connection.host}</span>
+      {connection.account && <span className="min-w-0 truncate text-sm text-muted-foreground">{connection.account.login}</span>}
+      <span className="ml-auto flex items-center gap-1">
+        <StatusPill size="sm" tone={busy ? "muted" : tone} icon={busy ? RefreshCwIcon : icon} spin={busy} label={busy ? CHECKING : label} />
+        <RowMenu label={`Actions for ${connection.host}`} actions={[
+          { label: "Recheck", icon: RefreshCwIcon, onSelect: recheck, disabled: busy },
+          { label: "Disconnect…", icon: UnplugIcon, onSelect: () => setDisconnecting(true), destructive: true, disabled: busy, movesFocus: true },
+        ]} />
+      </span>
+    </div>
+    {!busy && (failing || connection.detail) && <div className={cn("flex flex-wrap items-center gap-2 text-sm", failing ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground")}>
+      {connection.detail && <p className="min-w-0 flex-1">{connection.detail}</p>}
+      {failing && <Button size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={recheck}><RefreshCwIcon />Recheck</Button>}
+    </div>}
+    {error !== null && <IntegrationFailure error={error} />}
     <ConfirmAction open={disconnecting} onOpenChange={setDisconnecting} title={`Disconnect ${connection.host}?`} detail={DISCONNECT_WARNING} confirm="Disconnect" onConfirm={() => { void run(() => client.disconnect(connection.id)) }} />
-  </ListCard>
+  </li>
 }
 
-function ServiceCard({ descriptor, connections }: { descriptor: Descriptor; connections: Connection[] }) {
+/** A service as one surface: its name and help, its connections as rows, and the form that adds one once asked. */
+function ServiceGroup({ descriptor, connections, checking }: { descriptor: Descriptor; connections: Connection[]; checking: ReadonlySet<string> }) {
   const [adding, setAdding] = useState(false)
   const Icon = integrationIcon(descriptor.id)
-  return <section aria-label={descriptor.name} className="flex flex-col gap-3 rounded-xl border p-3">
-    <div className="flex min-h-8 flex-wrap items-center gap-2">
-      <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"><Icon className="size-4" /></span>
+  const help = SERVICE_HELP[descriptor.id]
+  return <section aria-label={descriptor.name} className="overflow-hidden rounded-xl border bg-card">
+    <div className="flex min-h-12 flex-wrap items-center gap-2 px-3 py-2">
+      <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
       <h2 className="font-medium">{descriptor.name}</h2>
-      {connections.length === 0 && <StatusPill size="sm" label={NOT_CONNECTED} />}
-      {!adding && <Button size="sm" variant="outline" className="ml-auto pointer-coarse:min-h-11 pointer-coarse:min-w-11" title={ADD_CONNECTION} onClick={() => setAdding(true)}><PlusIcon /><span className="max-sm:sr-only">{ADD_CONNECTION}</span></Button>}
+      {help && <HelpButton topic={help} label={descriptor.name} className="pointer-coarse:size-11" />}
+      {connections.length === 0 && <span className="text-sm text-muted-foreground">{NOT_CONNECTED}</span>}
+      {!adding && <Button size="sm" variant="ghost" className="ml-auto pointer-coarse:min-h-11 pointer-coarse:min-w-11" title={ADD_CONNECTION} onClick={() => setAdding(true)}><PlusIcon /><span className="max-sm:sr-only">{ADD_CONNECTION}</span></Button>}
     </div>
-    {connections.length > 0 && <ul className="flex flex-col gap-2">{connections.map(connection => <ConnectionRow key={connection.id} connection={connection} />)}</ul>}
-    {adding && <div className="animate-in fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none"><ConnectForm descriptor={descriptor} onDone={() => setAdding(false)} /></div>}
+    {connections.length > 0 && <ul className="divide-y border-t">{connections.map(connection => <ConnectionRow key={connection.id} connection={connection} checking={checking.has(connection.id)} />)}</ul>}
+    {adding && <div className="animate-in border-t bg-muted/30 p-3 fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none"><ConnectForm descriptor={descriptor} onDone={() => setAdding(false)} /></div>}
   </section>
 }
 
-/** Every service the server knows, with its connections and a form to add one. */
+/** Every service the server knows, with its connections and a form to add one. Opening it rechecks every connection. */
 export default function IntegrationsSettings() {
   const { data, error, refresh } = useIntegrations()
+  const checking = useRecheckOnOpen(data?.connections)
   return <div className="flex flex-col gap-3">
     {error && <><IntegrationFailure error={error} /><Button variant="outline" className="self-start" onClick={() => { void refresh() }}>Retry</Button></>}
     {!data && !error && <p role="status" className="text-muted-foreground">Loading integrations…</p>}
-    {data?.integrations.map(descriptor => <ServiceCard key={descriptor.id} descriptor={descriptor} connections={data.connections.filter(connection => connection.integration === descriptor.id)} />)}
+    {data?.integrations.map(descriptor => <ServiceGroup key={descriptor.id} descriptor={descriptor} connections={data.connections.filter(connection => connection.integration === descriptor.id)} checking={checking} />)}
   </div>
 }

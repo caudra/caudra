@@ -30,7 +30,7 @@ Open **Settings** > **Integrations**, or run **Integrations** from the command p
 - **Codeberg.** Paste an access token made the same way. Codeberg always connects to `codeberg.org`, so the form asks for no host.
 - **Jira.** Enter your site, such as `your-team.atlassian.net`, the email of your Atlassian account, and an API token. **Create a token** opens Atlassian's API token page.
 
-Caudra checks the credentials before it saves the connection. For Gitea and Forgejo it also checks which product the server runs, and refuses a Forgejo server connected as Gitea, or the reverse. A host has one connection, so connecting it again with the same service replaces it. To connect a host as another service, disconnect it first. In a connection's **⋯** menu, **Recheck** tests it, and **Disconnect** deletes it and its credentials. When a check fails, the connection says why and offers **Recheck** beside the reason.
+Caudra checks the credentials before it saves the connection. For Gitea and Forgejo it also checks which product the server runs, and refuses a Forgejo server connected as Gitea, or the reverse. A host has one connection, so connecting it again with the same service replaces it. To connect a host as another service, disconnect it first. Opening the integrations page checks every connection again, and each shows **Checking…** until it answers. In a connection's **⋯** menu, **Recheck** tests it, and **Disconnect** deletes it and its credentials. When a check fails, the connection says why and offers **Recheck** beside the reason.
 
 ## Pull requests
 
