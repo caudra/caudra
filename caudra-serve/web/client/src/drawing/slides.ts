@@ -36,6 +36,19 @@ export function slideElements(elements: readonly Fields[], slide: Slide): Fields
   return elements.filter((element) => !element.isDeleted && (element.id === slide.id || overlaps(turnedBox(element), slide.box)))
 }
 
+/** The elements `slide`'s picture shows: its frame, the shapes the frame holds, the shapes no frame
+ * holds whose area overlaps it, and the labels bound to any of those. A shape another frame holds is
+ * clipped at that frame's edge, so it never shows on this slide, whatever its area, and neither does
+ * another frame. */
+export function shownOnSlide(elements: readonly Fields[], slide: Slide): Fields[] {
+  const shown = new Set(
+    slideElements(elements, slide)
+      .filter((element) => element.id === slide.id || element.frameId === slide.id || (!element.frameId && !element.containerId && !FRAMES.has(kindOf(element))))
+      .map(({ id }) => id)
+  )
+  return elements.filter((element) => !element.isDeleted && (shown.has(element.id) || (element.containerId != null && shown.has(element.containerId))))
+}
+
 /** The text of a drawing file that holds what `slide` shows of the parsed drawing file `file`, with
  * its background and only the images those elements show, so a slide passes the limits on its own. */
 export function slideFile(file: Fields, slide: Slide): string {

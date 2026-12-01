@@ -6,7 +6,7 @@ import { NearRoot, useNear } from "#web/chat/near"
 import { useResolvedTheme } from "#web/components/theme"
 import { turns } from "#web/lib/turns"
 import { isFields, type Fields } from "@/drawing/restore"
-import { slideElements, slidesOf, type Slide } from "@/drawing/slides"
+import { shownOnSlide, slidesOf, type Slide } from "@/drawing/slides"
 import { NotDrawn, pictureKey, slideCamera, slidePicture, usePicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
 import { ADD_SLIDE, BUSY, LEAVE_PRESENTING, NEXT_SLIDE, notDrawn, PRESENTING, PREVIOUS_SLIDE, slidePosition, SLIDES, slideTitle } from "./drawing-words"
 
@@ -103,7 +103,7 @@ export function DrawingPresent({
           {SLIDES}
         </button>
         {addSlide && (
-          <button type="button" className="media-action text-white" onClick={() => addSlide(slide, title, slideElements(file.elements as Fields[], slide).flatMap(({ id }) => (typeof id === "string" ? [id] : [])))}>
+          <button type="button" className="media-action text-white" onClick={() => addSlide(slide, title, shownOnSlide(file.elements as Fields[], slide).flatMap(({ id }) => (typeof id === "string" ? [id] : [])))}>
             <AtSignIcon className="size-4" />
             {ADD_SLIDE}
           </button>
