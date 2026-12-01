@@ -63,6 +63,7 @@ jobs:
               - "caudra-automation/skill/**"
               - "caudra-automation/tests/examples/**"
               - "caudra-typst/skill/**"
+              - "caudra-typst/templates/**"
               - "decisions/questions/**"
               - "caudra-serve/web/**"
               - "caudra-serve/src/placeholder/**"

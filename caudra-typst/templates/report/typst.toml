@@ -1,0 +1,14 @@
+[package]
+name = "report"
+version = "0.1.0"
+entrypoint = "template/main.typ"
+authors = ["Caudra"]
+license = "Apache-2.0"
+description = "A multi-page report: title page, table of contents, numbered headings, a figure, a table, an equation, footnotes and a bibliography."
+keywords = ["report"]
+categories = ["report"]
+compiler = "0.15.1"
+
+[template]
+path = "template"
+entrypoint = "main.typ"

@@ -8,6 +8,7 @@ mod diagnostics;
 mod fonts;
 mod output;
 pub mod packages;
+pub mod templates;
 mod world;
 
 use std::collections::BTreeMap;

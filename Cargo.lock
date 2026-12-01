@@ -2072,7 +2072,9 @@ version = "0.2.0-preview.17"
 dependencies = [
  "caudra-config",
  "caudra-files",
+ "caudra-storage",
  "flate2",
+ "include_dir",
  "jiff",
  "reqwest",
  "serde",
@@ -2080,6 +2082,7 @@ dependencies = [
  "tempfile",
  "test-case",
  "thiserror 2.0.21",
+ "toml 1.1.8+spec-1.1.0",
  "tracing",
  "typst",
  "typst-assets",

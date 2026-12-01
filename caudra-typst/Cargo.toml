@@ -11,12 +11,15 @@ rust-version.workspace = true
 [dependencies]
 caudra-config = { workspace = true }
 caudra-files = { workspace = true }
+caudra-storage = { workspace = true }
 flate2 = { workspace = true }
+include_dir = { workspace = true }
 jiff = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 tar = { workspace = true }
 thiserror = { workspace = true }
+toml = { workspace = true }
 tracing = { workspace = true }
 typst = { workspace = true }
 typst-kit = { workspace = true, features = ["scan-fonts", "system-packages"] }
