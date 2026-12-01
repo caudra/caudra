@@ -38,13 +38,15 @@ import { fromDrop } from "./uploads/items"
 import { TREE_ROW, useFileDrop } from "./uploads/use-drop"
 import type { Status } from "./source-control/model"
 import { Action, Chevron, ChevronSpace, Indent, ON_HOVER, ROW, Section, StatusLetter, TREE_START, treeMove, useRowHeight } from "./source-control/parts"
+import { PinnedFolder, StickyBand, STICKY_ROW, useStickyRows } from "./sticky-band"
 import { keyOf, worktreeRefOf } from "./use-worktree"
 import { useVirtualRows } from "./virtual-rows"
 import { copy, counted } from "#web/lib/clipboard"
 
 const MENU_NOTE = "max-w-52 text-xs font-normal text-muted-foreground"
 /** What has a menu of its own, which a press on it opens instead of the tree's. */
-const OWN_MENU = `${TREE_ROW}, [role="menu"]`
+const OWN_MENU = `${TREE_ROW}, ${STICKY_ROW}, [role="menu"]`
+const DROP_SHOWN = "data-[drop=inside]:bg-primary/5 data-[drop=target]:bg-primary/10 data-[drop=target]:ring-1 data-[drop=target]:ring-primary data-[drop=target]:ring-inset"
 const OUTSIDE_SESSION = "Add to chat works only for files in the session's directory."
 const UNSAVED = "Save or close unsaved tabs before renaming or deleting."
 const UNSAVED_DELETE = "Save or close unsaved tabs before deleting."
@@ -97,6 +99,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const [notesShown, setNotesShown] = useNotesFilesShown()
   const rows = useMemo(() => projectTree(children, expanded, order ?? "name", notesShown), [children, expanded, order, notesShown])
   const keys = useMemo(() => rows.map(row => row.path), [rows])
+  const depths = useMemo(() => rows.map(row => row.depth), [rows])
   const decoration = useMemo(() => statusDecorations(workbench.status), [workbench.status])
   const drafted = Object.values(workbench.documents).filter(document => dirty(document) || document.saving).map(document => document.path).join("\n")
   const scroll = useRef<HTMLDivElement>(null)
@@ -104,6 +107,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
   const [action, setAction] = useState<ActionDialog | null>(null)
   const { virtualizer, shown: virtualItems, height } = useVirtualRows(scroll, keys, rowHeight, OVERSCAN)
   useEffect(() => virtualizer.measure(), [virtualizer, rowHeight])
+  const sticky = useStickyRows({ scroll, depths, rowHeight })
   const [active, setActive] = useState<string | null>(null)
   const [selection, setSelection] = useState<Selection>(NO_SELECTION)
   const select = (path: string, how: Pick) => setSelection(previous => pick(previous, keys, path, how))
@@ -127,7 +131,8 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     if (index >= 0) {
       if (active !== target.path) setActive(target.path)
       if (pick(selection, keys, target.path, "only") !== selection) select(target.path, "only")
-      virtualizer.scrollToIndex(index, { align: target.align })
+      if (target.align === "auto") sticky.reveal(index)
+      else virtualizer.scrollToIndex(index, { align: target.align })
       revealing.current = null
     } else if (["", ...ancestors(target.path)].every(folder => Object.hasOwn(children, folder) && (!folder || expanded.has(folder)))) revealing.current = null
   })
@@ -137,7 +142,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     if (!rows[target]) return
     setActive(rows[target].path)
     if (how) select(rows[target].path, how)
-    virtualizer.scrollToIndex(target)
+    sticky.reveal(target)
     requestAnimationFrame(() => scroll.current?.querySelector<HTMLButtonElement>(`[data-row="${target}"]`)?.focus())
   }
   const toggle = (row: TreeRow) => {
@@ -148,6 +153,11 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       return next
     })
     if (!row.expanded) void loadChildren(row.path)
+  }
+  /** Scrolls the row pinned in `slot` back to that place and focuses it. */
+  const revealPinned = (index: number, slot: number) => {
+    sticky.pin(index, slot)
+    focusRow(index)
   }
   const hasDrafts = (path: string) => drafted.split("\n").some(draft => draft && within(path, draft))
   const create = (parent: string, directory: boolean) => setAction({ title: directory ? "New folder" : "New file", description: `Enter a path relative to this ${section ? "folder" : "worktree"}.`, initial: parent, action: "Create", run: async path => {
@@ -298,6 +308,16 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
           <Button size="xs" variant="outline" onClick={() => uploads.pick("", false)}>Upload files</Button>
         </div>
       </div>}
+      <StickyBand placement={sticky.placement} rowHeight={rowHeight}>
+        {(index, slot) => {
+          const row = rows[index]!
+          const status = decoration.get(row.path)
+          return <PinnedFolder path={row.path} label={row.label} depth={row.depth} start={TREE_START} data-folder data-drop={dropShown(dropping.target, row.path)}
+            className={cn(selection.paths.has(row.path) && "bg-primary/10", DROP_SHOWN)} trailing={status && <StatusLetter status={status} />}
+            menu={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}
+            onReveal={() => revealPinned(index, slot)} onFold={() => { toggle(row); revealPinned(index, slot) }} />
+        }}
+      </StickyBand>
       <div role="tree" aria-multiselectable aria-label={section ? `${section.title} files` : "Worktree files"} tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
         className={cn(HOLD_FOR_MENU, "select-none")} style={{ height, position: "relative" }}>
         {virtualItems.map(item => {
@@ -370,7 +390,7 @@ const FileRow = memo(function FileRow({ row, index, top, height, status, tabbabl
   const { choose, keep, focusRow, rowCount, selectAll, narrow, remove, toggle, setMenu } = actions
   return <LazyContextMenu content={<ContextMenuContent className="w-52"><MenuItems row={row} kind="context" actions={actions} /></ContextMenuContent>}>
     <div role="none" data-tree-row data-path={row.path} data-folder={row.kind === "directory" || undefined} data-collapsed={(row.kind === "directory" && !row.expanded) || undefined} data-ignored={row.ignored || undefined} data-drop={drop}
-      className={cn(ROW, "absolute left-0 w-full", selected ? "bg-primary/10" : current && "bg-accent/50", "data-[drop=inside]:bg-primary/5 data-[drop=target]:bg-primary/10 data-[drop=target]:ring-1 data-[drop=target]:ring-primary data-[drop=target]:ring-inset")} style={{ top, height }}>
+      className={cn(ROW, "absolute left-0 w-full", selected ? "bg-primary/10" : current && "bg-accent/50", DROP_SHOWN)} style={{ top, height }}>
       <Indent depth={row.depth} start={TREE_START} />
       <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
         tabIndex={tabbable ? 0 : -1} aria-current={current ? "true" : undefined} aria-selected={selected} aria-description={row.ignored ? IGNORED : undefined}
