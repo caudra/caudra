@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use smol::Timer;
 use tracing::warn;
 
+use super::hub::{NO_AGENT, NOT_ATTESTED};
 use super::ledger::{LedgerFailure, UNEXPECTED_ANSWER, picked};
 use super::mail::{MailFrame, fit_list};
 use super::observe::FinishedCommission;
@@ -153,6 +154,11 @@ impl CommissionTag {
         self.id == newer.id
             && self.report == Some(ReportKind::Progress)
             && newer.report == Some(ReportKind::Progress)
+    }
+
+    /// Whether it is the hub's outcome mail for a finished commission.
+    pub(super) fn is_outcome(&self) -> bool {
+        self.outcome.is_some_and(CommissionState::is_finished)
     }
 
     /// How the commission finished, when this is the hub's outcome mail. The hub fails a
@@ -383,6 +389,25 @@ impl OwnedCommission {
     }
 }
 
+/// Why [`PeerSession::awaited_commission`] read nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommissionRead {
+    /// The hub could not answer, or did not know this session yet, as before a restarted
+    /// session registered again: a later read may get through.
+    Lost(String),
+    /// The hub refused the read, as for a commission it does not know or this session's agent
+    /// is no party to, or cannot serve it, as when it keeps no history or its storage failed.
+    Refused(String),
+}
+
+impl CommissionRead {
+    pub fn into_reason(self) -> String {
+        match self {
+            Self::Lost(reason) | Self::Refused(reason) => reason,
+        }
+    }
+}
+
 fn commission_of(answer: CommissionAnswer) -> Option<Commission> {
     match answer {
         CommissionAnswer::Commission { commission } => Some(*commission),
@@ -455,6 +480,14 @@ impl PeerSession {
     }
 
     pub async fn commission(&self, id: CommissionId) -> Result<Commission, String> {
+        self.awaited_commission(id)
+            .await
+            .map_err(CommissionRead::into_reason)
+    }
+
+    /// Commission `id` for a wait that outlasts the hub link, telling a read a later one may
+    /// get past from a refusal.
+    pub async fn awaited_commission(&self, id: CommissionId) -> Result<Commission, CommissionRead> {
         self.shown_commission(id)
             .await
             .map(|(commission, _)| commission)
@@ -464,14 +497,23 @@ impl PeerSession {
     pub async fn shown_commission(
         &self,
         id: CommissionId,
-    ) -> Result<(Commission, Vec<CommissionNote>), String> {
+    ) -> Result<(Commission, Vec<CommissionNote>), CommissionRead> {
         let showing = self
             .ledger()
             .commission(CommissionOp::Show { commission: id });
-        picked(showing.await, |answer| match answer {
-            CommissionAnswer::Shown { commission, notes } => Some((*commission, notes)),
-            _ => None,
-        })
+        match showing.await {
+            Ok(CommissionAnswer::Shown { commission, notes }) => Ok((*commission, notes)),
+            Ok(_) => Err(CommissionRead::Refused(UNEXPECTED_ANSWER.into())),
+            Err(LedgerFailure::Unavailable { reason }) => Err(CommissionRead::Lost(reason)),
+            Err(LedgerFailure::Refused { reason })
+                if [NO_AGENT, NOT_ATTESTED].contains(&reason.as_str()) =>
+            {
+                Err(CommissionRead::Lost(reason))
+            }
+            Err(LedgerFailure::Refused { reason } | LedgerFailure::Failed { reason }) => {
+                Err(CommissionRead::Refused(reason))
+            }
+        }
     }
 
     /// The commissions this session's agent requested or is assigned, most
@@ -680,7 +722,10 @@ impl PeerSession {
         token: &str,
         answer: Result<CommissionAnswer, LedgerFailure>,
     ) -> Result<Commission, String> {
-        if !matches!(answer, Err(LedgerFailure::Unavailable { .. })) {
+        if !matches!(
+            answer,
+            Err(LedgerFailure::Unavailable { .. } | LedgerFailure::Failed { .. })
+        ) {
             let mut state = lock(&self.0.state);
             if let Some(owned) = state.work.commission.take_if(|owned| owned.token == token) {
                 self.0.drop_guidance(&mut state, owned.id);
@@ -724,7 +769,9 @@ impl PeerSession {
                 owned.lease_until_ms = until_ms;
                 return true;
             }
-            Err(LedgerFailure::Unavailable { reason }) if wall_ms() < owned.lease_until_ms => {
+            Err(LedgerFailure::Unavailable { reason } | LedgerFailure::Failed { reason })
+                if wall_ms() < owned.lease_until_ms =>
+            {
                 warn!(%reason, %id, "renewing a commission lease failed");
                 return true;
             }

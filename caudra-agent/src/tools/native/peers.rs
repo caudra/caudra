@@ -17,7 +17,7 @@ use crate::{
     PeerOutput, ToolOutput,
     peers::{
         MAX_HISTORY_PAGE, MAX_OUTCOME_BYTES, PeerSession, RequestIdentity, WorkOutcome,
-        commission::MAX_LISTED_COMMISSIONS,
+        commission::{CommissionRead, MAX_LISTED_COMMISSIONS},
         topics::{parse_pattern, parse_topic},
     },
     permissions::{PermissionResource, PermissionResourceKind, PermissionRisk},
@@ -414,6 +414,14 @@ impl PublishCall {
             Some(topic) => format!("{TOPIC_SCOPE_PREFIX}{topic}"),
             None => BROADCAST_SCOPE.into(),
         }
+    }
+}
+
+/// Tells the module call `ctx` serves, if any, that the hub could not answer it or did not know
+/// this session yet, so its caller may try again.
+fn lost(ctx: &ToolContext) {
+    if let Some(hosted) = &ctx.hosted {
+        hosted.mark_lost();
     }
 }
 
@@ -1089,7 +1097,11 @@ impl CommissionCall {
         if !self.reads() && ctx.mode.is_read_only() {
             return Err(ToolError::new(ToolFailure::Denied, READ_ONLY_COMMISSION));
         }
-        let peer = session(ctx)?;
+        let peer = session(ctx).inspect_err(|error| {
+            if error.failure == ToolFailure::NotFound && ctx.session_id.is_some() {
+                lost(ctx);
+            }
+        })?;
         let single = |commission| PeerOutput::Commission {
             commission: Box::new(commission),
             receipt: None,
@@ -1125,16 +1137,20 @@ impl CommissionCall {
                 .commissions(MAX_LISTED_COMMISSIONS)
                 .await
                 .map(|commissions| PeerOutput::Commissions { commissions }),
-            Self::Show(id) => {
-                peer.shown_commission(id)
-                    .await
-                    .map(|(commission, notes)| PeerOutput::Commission {
-                        commission: Box::new(commission),
-                        receipt: None,
-                        notes,
-                        alias: None,
-                    })
-            }
+            Self::Show(id) => match peer.shown_commission(id).await {
+                Ok((commission, notes)) => Ok(PeerOutput::Commission {
+                    commission: Box::new(commission),
+                    receipt: None,
+                    notes,
+                    alias: None,
+                }),
+                Err(read) => {
+                    if matches!(read, CommissionRead::Lost(_)) {
+                        lost(ctx);
+                    }
+                    Err(read.into_reason())
+                }
+            },
             Self::Accept(id) => peer.accept_commission(id).await.map(single),
             Self::Decline(id, reason) => peer.decline_commission(id, &reason).await.map(single),
             Self::Progress(id, kind, note) => {

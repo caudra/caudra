@@ -759,6 +759,9 @@ struct SessionInner {
     route: Route,
     /// The persistent agent this registration runs as.
     agent: Option<AgentId>,
+    /// Notified as the hub's outcome mail for a commission this session's agent requested
+    /// arrives.
+    commission_finished: Event,
     state: Mutex<SessionState>,
     /// Declared after `state`, so its history clone closes before the last
     /// host drop joins the history writer.
@@ -2451,7 +2454,7 @@ impl PeerHost {
             this: Weak::clone(this),
             host: self.0.clone(),
             agent,
-
+            commission_finished: Event::new(),
             state: Mutex::new(SessionState {
                 canonical_cwd: descriptor.cwd.canonicalize().ok(),
                 floor,
@@ -2578,6 +2581,15 @@ impl PeerHost {
             _reporting: reporting,
         });
         drop(replaced);
+        self.0.changed.notify(usize::MAX);
+    }
+
+    /// The link this host sends through, for a test that takes it away and gives it back.
+    #[cfg(test)]
+    pub(crate) fn mail_link(&self) -> Option<Arc<dyn MailLink>> {
+        lock(&self.0.mail)
+            .as_ref()
+            .map(|attached| Arc::clone(&attached.link))
     }
 
     /// Stops sending through `link`, unless another link replaced it.
@@ -2585,7 +2597,10 @@ impl PeerHost {
         let detached = lock(&self.0.mail).take_if(|attached| {
             Arc::as_ptr(&attached.link).cast::<()>() == Arc::as_ptr(link).cast::<()>()
         });
-        drop(detached);
+        if detached.is_some() {
+            drop(detached);
+            self.0.changed.notify(usize::MAX);
+        }
     }
 
     /// The first frame a mail channel for this host sends.
@@ -2747,6 +2762,12 @@ impl PeerSession {
     /// [`PeerHost::notified`] does.
     pub fn notified(&self) -> impl Future<Output = ()> + Send + 'static {
         self.0.host.changed.listen()
+    }
+
+    /// Resolves once the hub's outcome mail for any commission this session's agent requested
+    /// reaches this registration.
+    pub fn commission_finished(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.0.commission_finished.listen()
     }
 
     /// Holds the writer of the history of the in-process hub this session's
@@ -4956,11 +4977,19 @@ impl SessionInner {
             state.admit_screened(&mut item, judgement);
         }
         let receipt = item.receipt();
+        let finished = item
+            .delivery
+            .commission
+            .as_ref()
+            .is_some_and(CommissionTag::is_outcome);
         state.report_state(&item);
         state.bytes += bytes;
         state.inbox.push_back(item);
         state.offer(state.inbox.len() - 1);
         self.host.changed.notify(usize::MAX);
+        if finished {
+            self.commission_finished.notify(usize::MAX);
+        }
         Ok(Some(receipt))
     }
 

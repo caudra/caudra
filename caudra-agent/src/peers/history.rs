@@ -20,7 +20,7 @@ use super::wall_ms;
 const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const WRITER_THREAD: &str = "caudra-message-history";
 const UNAVAILABLE: &str = "Message history is unavailable";
-const STOPPED: &str = "The message history writer stopped";
+pub(super) const STOPPED: &str = "The message history writer stopped";
 
 type Job = Box<dyn FnOnce(&mut MessageLog) + Send>;
 

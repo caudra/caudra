@@ -39,7 +39,7 @@ use super::frame::NativeError;
 use super::unproject::FromWire;
 use crate::agent::GoalVerdict;
 use crate::agent::aside::Suggestion;
-use crate::code::output::{CodeCallStatus, CodeOutcome};
+use crate::code::output::{CodeCallStatus, CodeOutcome, Unobserved};
 use crate::editable_queue::QueueItemId;
 use crate::learning::LearnedNotice;
 use crate::mcp::output::{McpHelper, McpInteraction};
@@ -190,6 +190,7 @@ carried!(
     SnapshotSpan,
     CodeCallStatus,
     CodeOutcome,
+    Unobserved,
     McpHelper,
     McpInteraction,
     AutomationEvent,

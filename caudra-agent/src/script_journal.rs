@@ -70,6 +70,41 @@ impl StoredJournal {
         Ok((Self { database, run_id }, journal))
     }
 
+    /// [`JournalSink::settled`], with the references its call showed the run's agent.
+    pub fn settled_reading(
+        &mut self,
+        call: CallId,
+        settlement: &Settlement,
+        read: Vec<String>,
+    ) -> Result<(), SessionError> {
+        self.database.settle_script_call(
+            &self.run_id,
+            call.0,
+            &ScriptSettlement {
+                seq: settlement.seq,
+                ok: settlement.ok,
+                result: settlement.result.clone(),
+                at_unix_micros: settlement.at_unix_micros,
+                read,
+            },
+        )
+    }
+
+    /// The references the run's settled calls recorded as shown, in the order they settled.
+    pub fn read(&self) -> Result<Vec<String>, SessionError> {
+        let mut settled: Vec<ScriptSettlement> = self
+            .database
+            .load_script_calls(&self.run_id)?
+            .into_iter()
+            .filter_map(|call| call.settlement)
+            .collect();
+        settled.sort_by_key(|settlement| settlement.seq);
+        Ok(settled
+            .into_iter()
+            .flat_map(|settlement| settlement.read)
+            .collect())
+    }
+
     /// [`JournalSink::finish`], keeping `end_store` as the store the run
     /// ended on, which the next run of its conversation starts from.
     pub fn finish_with_store(
@@ -102,23 +137,21 @@ impl JournalSink for StoredJournal {
                 name: entry.name.clone(),
                 request: entry.request.clone(),
                 replay_safe: entry.replay_safe,
+                charged: entry.charged,
+                handle: None,
                 settlement: None,
             })
             .collect();
         self.database.issue_script_calls(&self.run_id, &calls)
     }
 
+    fn started(&mut self, call: CallId, handle: &str) -> Result<(), SessionError> {
+        self.database
+            .start_script_call(&self.run_id, call.0, handle)
+    }
+
     fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), SessionError> {
-        self.database.settle_script_call(
-            &self.run_id,
-            call.0,
-            &ScriptSettlement {
-                seq: settlement.seq,
-                ok: settlement.ok,
-                result: settlement.result.clone(),
-                at_unix_micros: settlement.at_unix_micros,
-            },
-        )
+        self.settled_reading(call, settlement, Vec::new())
     }
 
     fn finish(&mut self, ending: &Ending) -> Result<(), SessionError> {
@@ -162,14 +195,16 @@ fn entry(call: ScriptCall) -> Entry {
         name: call.name,
         request: call.request,
         replay_safe: call.replay_safe,
-        state: match call.settlement {
-            None => CallState::Issued,
-            Some(settlement) => CallState::Settled(Settlement {
+        charged: call.charged,
+        state: match (call.settlement, call.handle) {
+            (Some(settlement), _) => CallState::Settled(Settlement {
                 seq: settlement.seq,
                 ok: settlement.ok,
                 result: settlement.result,
                 at_unix_micros: settlement.at_unix_micros,
             }),
+            (None, Some(handle)) => CallState::Started { handle },
+            (None, None) => CallState::Issued,
         },
     }
 }
@@ -182,7 +217,8 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use workcell_js_runtime::{
-        DurableRun, HostCall, Image, Limits, Runtime, State, Stop, source_digest,
+        CallClass, CallPolicy, DurableRun, HostCall, Image, Limits, Refusal, Runtime, State, Stop,
+        source_digest,
     };
 
     use super::*;
@@ -198,6 +234,8 @@ mod tests {
     const MICROS_PER_SECOND: u64 = 1_000_000;
     const RESUMED_AT_SECONDS: u64 = 100;
     const NO_SYNC_CALLS: &str = "the test prelude makes no synchronous calls";
+    const INTERRUPTED: &str = "interrupted";
+    const HANDLE: &str = r#"{"job":1}"#;
     const PRELUDE: &str = r#""use strict";
 (() => {
   const call = globalThis.__call;
@@ -216,6 +254,24 @@ return { a, b, now: Date.now() };
         let runtime = smol::block_on(Runtime::shared()).expect("compile the JavaScript guest");
         Image::prepare(&runtime, PRELUDE, Limits::default()).expect("prepare the prelude")
     });
+
+    /// Every call may be made again on a resume.
+    struct ReplayAll;
+
+    impl CallPolicy for ReplayAll {
+        fn classify(&self, _call: &HostCall) -> CallClass {
+            CallClass {
+                replay_safe: true,
+                ..CallClass::default()
+            }
+        }
+
+        fn refusal(&self, refusal: Refusal) -> String {
+            match refusal {
+                Refusal::Interrupted | Refusal::OverBudget { .. } => INTERRUPTED.to_owned(),
+            }
+        }
+    }
 
     fn at(seconds: u64) -> u64 {
         START_UNIX_MS * MICROS_PER_MILLI + seconds * MICROS_PER_SECOND
@@ -240,7 +296,8 @@ return { a, b, now: Date.now() };
             deadline_unix_ms: None,
             fingerprint: IMAGE.fingerprint().digest(),
             source: source_digest(SOURCE),
-            store: None,
+            inputs: None,
+            call_budget: None,
         }
     }
 
@@ -254,7 +311,7 @@ return { a, b, now: Date.now() };
             journal,
             refuse_sync,
             sink,
-            |_: &HostCall| true,
+            ReplayAll,
             at(RESUMED_AT_SECONDS),
         )
         .expect("open");
@@ -293,6 +350,38 @@ return { a, b, now: Date.now() };
             .settle(call.id, Ok(&answer(call)), at(seconds))
             .expect("settle");
         (step.dispatch, step.state)
+    }
+
+    #[test]
+    fn a_started_call_is_reattached_from_the_database_with_its_handle() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        let mut session = StoredSession::new(MODEL, CWD);
+        session.save(&state_dir).unwrap();
+
+        let (mut crashed, dispatch) = begin(&state_dir, RUN_ID, session.id);
+        let [first] = &dispatch[..] else {
+            panic!("expected one call to dispatch, got {dispatch:?}");
+        };
+        crashed
+            .started(first.id, HANDLE.to_owned())
+            .expect("started");
+        drop(crashed);
+
+        let database = SessionDatabase::open(&state_dir).unwrap();
+        let (sink, journal) = StoredJournal::resume(database, RUN_ID.to_owned()).unwrap();
+        let (_resumed, step) = DurableRun::open(
+            &IMAGE,
+            SOURCE,
+            journal,
+            refuse_sync,
+            sink,
+            ReplayAll,
+            at(RESUMED_AT_SECONDS),
+        )
+        .expect("open");
+        assert!(step.dispatch.is_empty());
+        assert_eq!(step.reattach, [(first.clone(), HANDLE.to_owned())]);
     }
 
     #[test]

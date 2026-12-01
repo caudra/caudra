@@ -205,7 +205,7 @@ fn answered<T>(decided: Result<Result<T, WorkRefusal>, String>) -> Result<T, Led
         Ok(Err(refusal)) => Err(LedgerFailure::Refused {
             reason: refusal.to_string(),
         }),
-        Err(reason) => Err(LedgerFailure::Unavailable { reason }),
+        Err(reason) => Err(LedgerFailure::Failed { reason }),
     }
 }
 
@@ -481,7 +481,7 @@ impl<S: MailStore> Router<S> {
     pub(super) fn ledger(&self) -> Result<&HubHistory, LedgerFailure> {
         self.history
             .as_ref()
-            .ok_or_else(|| LedgerFailure::unavailable(NO_HUB_HISTORY))
+            .ok_or_else(|| LedgerFailure::failed(NO_HUB_HISTORY))
     }
 }
 
@@ -641,7 +641,7 @@ impl<S: MailStore> MailConnection<S> {
         let session = recipient_session(&target);
         let admission = match (placed, router.ledger()) {
             (Err(answer), _) => *answer,
-            (Ok(_), Err(failure)) => Admission::Answer(SendReceipt::new(
+            (Ok(_), Err(failure)) => Admission::Failed(SendReceipt::new(
                 STATUS_UNAVAILABLE,
                 &message_id,
                 Some(&failure.reason()),
@@ -660,7 +660,7 @@ impl<S: MailStore> MailConnection<S> {
                     Ok(_) => {
                         lock(&router.state).route(&target, delivery, stamp, now, &router.options)
                     }
-                    Err(error) => Admission::Answer(SendReceipt::new(
+                    Err(error) => Admission::Failed(SendReceipt::new(
                         STATUS_UNAVAILABLE,
                         &message_id,
                         Some(&format!("{NOT_RECORDED}: {error}")),

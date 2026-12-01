@@ -328,6 +328,8 @@ Each group counts as one of a publication's `max_fanout` destinations. A group h
 
 A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents call `messaging.commission(target, text)` and the other `messaging.*_commission` calls from the [`code`](/docs/code/#modules) tool, which run the [`commission`](/docs/tools/#reached-from-code) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it.
 
+With `{ wait: true }`, `messaging.commission` returns once the commission finishes, with the commission as `messaging.show_commission` returns it. Reading that outcome asks for no permission, and [content screening](/docs/permissions/#screening-received-messages) checks it as it checks `messaging.show_commission`. When a [`withTimeout()`](/docs/code/#run-time) runs out or the run is stopped, only the wait ends, and the commission goes on. When Caudra stops during the wait, the [resumed run](/docs/code/#runs-that-caudra-stopped) waits on the same commission and does not request it again. When Caudra stops before it records the request's answer, the resumed call throws an `Error` with the code `interrupted` and sends nothing.
+
 The assignee accepts or declines the request. Once it accepts, its session holds the commission until it completes or fails it, and the commission is in progress while a session works on it. A request to a persistent agent whose inbound policy is `hold` first waits at the hub for your approval, and your rejection declines it. An optional deadline fails the commission once it passes. The requester, or you, can cancel an unfinished commission. The hub holds at most 1,000 unfinished commissions, and at most 100 for one assignee.
 
 [`caudra commissions`](/docs/cli/#caudra-commissions), the web UI's [inbox](#the-inbox-in-the-web-ui), and the phone's inbox let you approve, reject, guide, and cancel commissions as the hub's owner. The same actions are on the hub's API, with the credential of the rest of the [API](/docs/serve/#api):
@@ -345,6 +347,12 @@ A missing or blank `reason` gets `400` with `reason_required`, an unknown commis
 The requester also reaches its commissions through the [`task_control`](/docs/tools/#task_control) tool. Its `list` adds a separate commissions section with the commissions the session's agent requested, newest first. When the hub cannot answer, the section gives the reason and the local task list still answers. A commission's `com_` id works with `status`, `cancel`, and `guide`, which ask and refuse exactly as `messaging.show_commission`, `messaging.cancel_commission`, and `messaging.guide_commission` do. `background` answers that a commission always runs in the background.
 
 The outcome and reports go to the requester's messaging name. A session that holds none when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub. The hub generates it from the session id, as it generates other names, and pins it to the session's machine. The tool's answer names it, and the session answers to it from then on. The hub forgets a generated name 30 days after its session was last seen, unless mail still waits for it.
+
+### Repeated requests
+
+Each request has a key. By default it names the `code` call that made the request, and a snippet can pass its own with `{ key }`. When the requester sends a key again with the same target, text, and deadline, the hub creates no new commission. It answers with the first commission and the receipt of its request. The same key with a different request fails. If the hub recorded the request but stopped before it mailed it, the repeat mails it, and the assignee never gets it twice.
+
+The hub keeps a key as long as it keeps the commission, then for its 50,000 most recently pruned commissions. It mails a recorded request on a repeat only within 30 days of the request. A key belongs to the requesting agent, so a session that comes back to the hub as a different agent makes a new commission.
 
 ### Reports and the outcome
 

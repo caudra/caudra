@@ -21,9 +21,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use url::Url;
 use workcell_js_runtime::{
-    CallId, Category, Checker, DurableRun, Ending, Entry, HostCall, Image, Journal, JournalSink,
-    Limits, Location, Phase, Runtime, Settlement, SourceMap, StartRecord, State, Stop, Surface,
-    Termination, source_digest,
+    CallClass, CallId, CallPolicy, Category, Checker, DurableRun, Ending, Entry, HostCall, Image,
+    Journal, JournalSink, Limits, Location, Phase, Refusal as CallRefusal, Runtime, Settlement,
+    SourceMap, StartRecord, State, Stop, Surface, Termination, source_digest,
 };
 
 use crate::args::type_declaration;
@@ -167,6 +167,8 @@ const PAYLOAD_CONFLICT: &str = "http() takes json or body, not both";
 const METHOD_REQUIRED: &str = "http() needs a method: GET, POST, PUT, PATCH or DELETE";
 const LINE_BREAK_IN_HEADER: &str = "header names and values cannot hold line breaks";
 const UNKNOWN_CALL: &str = "the guest made a call the engine does not know";
+const INTERRUPTED: &str = "interrupted before it finished and may have partially run";
+const OVER_BUDGET: &str = "past the host calls this firing may make";
 
 /// Bounds on one firing. The automation's own limits are the host's, asked through `admit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,6 +377,9 @@ struct Options(Map<String, Value>);
 /// Discards the journal, for dry runs and smoke runs.
 pub struct Discard;
 
+/// No automation call is made again on a resume.
+struct Calls;
+
 /// Runs one firing's host calls on the caller's thread.
 struct Driver<'a> {
     host: &'a dyn AutomationHost,
@@ -507,10 +512,27 @@ impl From<BrokenToken> for Refusal {
     }
 }
 
+impl CallPolicy for Calls {
+    fn classify(&self, _call: &HostCall) -> CallClass {
+        CallClass::default()
+    }
+
+    fn refusal(&self, refusal: CallRefusal) -> String {
+        match refusal {
+            CallRefusal::Interrupted => INTERRUPTED.to_owned(),
+            CallRefusal::OverBudget { .. } => OVER_BUDGET.to_owned(),
+        }
+    }
+}
+
 impl JournalSink for Discard {
     type Error = Infallible;
 
     fn issued(&mut self, _: &[(CallId, Entry)]) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn started(&mut self, _: CallId, _: &str) -> Result<(), Infallible> {
         Ok(())
     }
 
@@ -617,7 +639,8 @@ impl Program {
             deadline_unix_ms: None,
             fingerprint: self.image.fingerprint().digest(),
             source: source_digest(&self.javascript),
-            store: None,
+            inputs: None,
+            call_budget: None,
         }
     }
 }
@@ -732,7 +755,7 @@ pub fn run_firing<S: JournalSink + 'static>(
         journal,
         move |name: &str, args: &str| session.call(name, args),
         sink,
-        |_: &HostCall| false,
+        Calls,
         unix_micros(host.now_ms()),
     );
     let mut driver = Driver {

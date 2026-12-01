@@ -6,17 +6,20 @@ mod commissions;
 mod groups;
 pub(crate) mod requests;
 
-pub(crate) use commissions::TABLE as COMMISSIONS_TABLE;
+pub(crate) use commissions::{
+    ANSWER_SCHEMA as COMMISSION_ANSWER_SCHEMA, TABLE as COMMISSIONS_TABLE,
+};
 pub use commissions::{
-    Approval, Approved, Claimed, Commission, CommissionError, CommissionLive, CommissionNote,
-    CommissionPage, CommissionQuery, CommissionState, Commissions, DEADLINE_EXCEEDED,
-    GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD, INTERRUPT_UNREAD, LONG_GUIDANCE,
-    LONG_REPORT, ListedCommission, MAX_COMMISSION_PAGE, MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS,
-    MAX_GUIDANCE, MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_KEY_BYTES, MAX_OPEN_COMMISSIONS,
-    MAX_OPEN_PER_ASSIGNEE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REASON_BYTES, MAX_REPORT_BYTES,
+    Approval, COMMISSION_RETENTION_MS, Claimed, Commission, CommissionError, CommissionLive,
+    CommissionNote, CommissionPage, CommissionQuery, CommissionState, Commissions,
+    DEADLINE_EXCEEDED, GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD, INTERRUPT_UNREAD,
+    KeptRequest, LONG_GUIDANCE, LONG_REPORT, ListedCommission, MAX_COMMISSION_PAGE,
+    MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS, MAX_GUIDANCE, MAX_GUIDANCE_BYTES,
+    MAX_GUIDANCE_PER_MINUTE, MAX_KEY_BYTES, MAX_OPEN_COMMISSIONS, MAX_OPEN_PER_ASSIGNEE,
+    MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_PRUNED_KEYS, MAX_REASON_BYTES, MAX_REPORT_BYTES,
     MAX_REPORTS, MAX_REPORTS_PER_MINUTE, MAX_RESULT_BYTES, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE,
     NewCommission, NewGuidance, NewReport, NoteKind, Placement, REPORTS_EXHAUSTED,
-    REPORTS_TOO_FAST, ReportKind, Requested,
+    REPORTS_TOO_FAST, Replay, ReportKind, Requested, request_digest,
 };
 pub use groups::{
     Assignment, DEFAULT_CONCURRENCY, DEFAULT_MAX_ATTEMPTS, GroupChange, GroupPolicy, LEASE_MS,
@@ -67,6 +70,9 @@ const THREAD_JOINS: &str = "LEFT JOIN messages thread_root \
     LEFT JOIN messages thread_parent ON thread_parent.seq = m.parent_seq";
 /// How many columns [`MESSAGE_COLUMNS`] names.
 const MESSAGE_COLUMN_COUNT: usize = 27;
+/// Every column of `deliveries`, in the order [`delivery_record`] reads them.
+const DELIVERY_COLUMNS: &str =
+    "seq, recipient_session, recipient_name, recipient_handle, status, reason, updated_ms";
 /// Topics arrive as one JSON array rather than a parameter each, so a pattern
 /// may match more topics than SQLite allows parameters. A topic page lists
 /// thread roots only.
@@ -460,22 +466,7 @@ impl MessageLog {
         if inserted && let Some(thread) = &message.thread {
             check_thread(&transaction, thread, message.audience.topic())?;
         }
-        for recipient in recipients {
-            transaction.execute(
-                "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
-                    status, updated_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (seq, recipient_session) DO NOTHING",
-                params![
-                    seq,
-                    recipient.session,
-                    recipient.name,
-                    recipient.handle,
-                    PENDING,
-                    created
-                ],
-            )?;
-        }
+        insert_deliveries(&transaction, seq, recipients, created)?;
         let work = match message.audience.topic() {
             Some(topic) if inserted => {
                 append_topic_event(&transaction, seq, topic, message)?;
@@ -822,23 +813,12 @@ impl MessageLog {
         if seqs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut statement = self.database.connection().prepare(
-            "SELECT seq, recipient_session, recipient_name, recipient_handle, status, reason,
-                updated_ms
+        let mut statement = self.database.connection().prepare(&format!(
+            "SELECT {DELIVERY_COLUMNS}
              FROM deliveries WHERE seq IN (SELECT value FROM json_each(?1))
-             ORDER BY seq DESC, recipient_name, recipient_session",
-        )?;
-        let deliveries = statement.query_map([json_list(seqs, "seqs")?], |row| {
-            Ok(DeliveryRecord {
-                seq: row.get(0)?,
-                recipient_session: row.get(1)?,
-                recipient_name: row.get(2)?,
-                recipient_handle: row.get(3)?,
-                status: row.get(4)?,
-                reason: row.get(5)?,
-                updated_ms: row_u64(row, 6)?,
-            })
-        })?;
+             ORDER BY seq DESC, recipient_name, recipient_session"
+        ))?;
+        let deliveries = statement.query_map([json_list(seqs, "seqs")?], delivery_record)?;
         Ok(deliveries.collect::<Result<_, _>>()?)
     }
 
@@ -980,6 +960,44 @@ fn check_thread(
         return Err(MessageLogError::ThreadFull);
     }
     Ok(())
+}
+
+/// Adds a pending delivery of message `seq` for each of `recipients` that lacks one.
+fn insert_deliveries(
+    connection: &Connection,
+    seq: i64,
+    recipients: &[MessageRecipient],
+    created: i64,
+) -> Result<(), MessageLogError> {
+    for recipient in recipients {
+        connection.execute(
+            "INSERT INTO deliveries (seq, recipient_session, recipient_name, recipient_handle,
+                status, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (seq, recipient_session) DO NOTHING",
+            params![
+                seq,
+                recipient.session,
+                recipient.name,
+                recipient.handle,
+                PENDING,
+                created
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn delivery_record(row: &Row<'_>) -> rusqlite::Result<DeliveryRecord> {
+    Ok(DeliveryRecord {
+        seq: row.get(0)?,
+        recipient_session: row.get(1)?,
+        recipient_name: row.get(2)?,
+        recipient_handle: row.get(3)?,
+        status: row.get(4)?,
+        reason: row.get(5)?,
+        updated_ms: row_u64(row, 6)?,
+    })
 }
 
 /// Appends the `topic` event of the message recorded as `seq`, with the

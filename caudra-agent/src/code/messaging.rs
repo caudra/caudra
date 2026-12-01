@@ -3,15 +3,25 @@
 //! exactly as the model calling that tool would. A snippet gets the same domain answer the model
 //! reads, never a route, token or frame.
 
-use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared};
+use std::time::Duration;
+
+use async_io::Timer;
+use caudra_storage::id::CommissionId;
+use futures_lite::{FutureExt, future};
+use serde_json::{Value, json};
+
+use super::module::{DurablePlan, HostModule, MemberDoc, ModuleDoc, Prepared, ToolRead};
 use super::names::MESSAGING_MODULE;
-use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
+use super::runner::{ErrorCode, ScriptCall, ScriptError, ScriptErrorKind};
 use super::tool_module::{no_member, tool_call};
 use super::types::{Fallback, Param, Type};
-use crate::tools::ToolContext;
+use crate::peers::PeerSession;
+use crate::peers::commission::CommissionRead;
 use crate::tools::native::peers::{
     self, COMMISSION_NAME, LIST_NAME, PUBLISH_NAME, READ_NAME, SEND_NAME, TOOL_NAMES, WORK_NAME,
 };
+use crate::tools::registry::BoxFuture;
+use crate::tools::{ToolContext, ToolFailure};
 
 const SESSIONS: &str = "sessions";
 const SEND: &str = "send";
@@ -44,6 +54,15 @@ const GUIDE_ACTION: &str = "guide";
 const CANCEL_ACTION: &str = "cancel";
 const REPORT_KINDS: &[&str] = &[PROGRESS_ACTION, "question", "blocked"];
 const UNAVAILABLE_PREFIX: &str = "messaging is unavailable: ";
+const WAIT: &str = "wait";
+const KEY_FIELD: &str = "key";
+const ACTION_FIELD: &str = "action";
+const COMMISSION_FIELD: &str = "commission";
+const ID_POINTER: &str = "/commission/id";
+/// How often a wait reads its commission again, for an outcome mailed to another process.
+const WAIT_BACKSTOP: Duration = Duration::from_secs(30);
+const UNREADABLE_HANDLE: &str = "the commission to wait on is not named by a commission id";
+const WAIT_CANCELLED: &str = "the wait was stopped; the commission goes on";
 const DISABLED: &str = "messaging is unavailable: the profile or `disabled_tools` turns off the `messaging` tool group";
 const MEMBER_DISABLED: &str = "is unavailable: the profile or `disabled_tools` turns off";
 const TARGET: Param = Param::required(
@@ -331,10 +350,10 @@ Example: `const { sessions } = await messaging.sessions()`, then `await messagin
                 TARGET,
                 TEXT,
                 Param::optional(
-                    "key",
+                    KEY_FIELD,
                     Type::Str,
                     Fallback::Null,
-                    "An idempotency key: the same key and request return the first commission.",
+                    "An idempotency key: the same key and request return the first commission. Defaults to a key of this call in this run.",
                 ),
                 Param::optional(
                     "deadline",
@@ -342,11 +361,18 @@ Example: `const { sessions } = await messaging.sessions()`, then `await messagin
                     Fallback::Null,
                     "An RFC 3339 time after which the commission fails.",
                 ),
+                Param::optional(
+                    WAIT,
+                    Type::Bool,
+                    Fallback::Null,
+                    "`true` answers once the commission finishes, as `show_commission` would.",
+                ),
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: true,
-            page: "Asks the agent `target` names for the work `text` describes, as durable mail. Returns `{ commission, receipt }`; `commission.id` names it in later calls. Its outcome arrives as a message, and as a `commission_finished` automation event.",
+            page: "Asks the agent `target` names for the work `text` describes, as durable mail. Returns `{ commission, receipt }`; `commission.id` names it in later calls. Its outcome arrives as a message, and as a `commission_finished` automation event. After a restart, a request whose answer Caudra had not recorded rejects with code `interrupted` and is never sent again. Check `commissions()` before you ask again.\n\
+With `wait: true` the call returns once the commission finishes, as `show_commission` returns it. A resumed run waits on the commission it started. `withTimeout()` bounds only the wait, from the resume on a resumed run, and the commission goes on when it times out or the run stops.",
         },
         MemberDoc {
             name: COMMISSIONS,
@@ -516,10 +542,117 @@ impl HostModule for MessagingModule {
                     ),
                 )))
             }
+            Some(method) if method.member == COMMISSION => commission(call),
             Some(method) => tool_call(&DOC, method.member, method.tool, method.action, &call),
             None => no_member(&DOC, &call),
         }
     }
+
+    /// Reads the commission as the requester until it finishes, waking on its outcome mail, a
+    /// change of the hub link, and every [`WAIT_BACKSTOP`] for an outcome another process
+    /// received. Each read goes through the session's current registration, so a read the hub
+    /// could not answer, or one before this session registered again after a restart, is tried
+    /// again; only a refusal ends the wait.
+    fn wait(
+        &self,
+        ctx: &ToolContext,
+        _call: &ScriptCall,
+        handle: Value,
+    ) -> BoxFuture<'static, Result<ToolRead, ScriptError>> {
+        let id = handle
+            .get(COMMISSION_FIELD)
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse::<CommissionId>().ok());
+        let session = match (peers::session(ctx), ctx.session_id.as_ref()) {
+            (Ok(peer), _) => Ok(peer.session_id()),
+            (Err(error), Some(id)) if error.failure == ToolFailure::NotFound => Ok(id.id()),
+            (Err(error), _) => Err(error.message),
+        };
+        let cancel = ctx.cancel.clone();
+        let cancelled = |_| {
+            ScriptError::new(ScriptErrorKind::Runtime, WAIT_CANCELLED)
+                .with_code(ErrorCode::Cancelled)
+        };
+        Box::pin(async move {
+            let id = id.ok_or_else(|| {
+                ScriptError::new(ScriptErrorKind::Runtime, UNREADABLE_HANDLE)
+                    .with_code(ErrorCode::InvalidInput)
+            })?;
+            let session = session.map_err(|message| {
+                ScriptError::new(
+                    ScriptErrorKind::Runtime,
+                    format!("{UNAVAILABLE_PREFIX}{message}"),
+                )
+                .with_code(ErrorCode::Unavailable)
+            })?;
+            loop {
+                let woken = match PeerSession::lookup(session) {
+                    Some(peer) => {
+                        let mailed = peer.commission_finished();
+                        let linked = peer.notified();
+                        let read = cancel
+                            .race(peer.awaited_commission(id))
+                            .await
+                            .map_err(cancelled)?;
+                        match read {
+                            Ok(commission) if commission.state.is_finished() => {
+                                return Ok(ToolRead {
+                                    tool: COMMISSION_NAME,
+                                    input: json!({ ACTION_FIELD: SHOW_ACTION, COMMISSION_FIELD: id.to_string() }),
+                                });
+                            }
+                            Ok(_) | Err(CommissionRead::Lost(_)) => {}
+                            Err(CommissionRead::Refused(reason)) => {
+                                return Err(ScriptError::new(ScriptErrorKind::Runtime, reason));
+                            }
+                        }
+                        future::or(mailed, linked).boxed()
+                    }
+                    None => future::pending::<()>().boxed(),
+                };
+                let woken = future::or(woken, async {
+                    Timer::after(WAIT_BACKSTOP).await;
+                });
+                cancel.race(woken).await.map_err(cancelled)?;
+            }
+        })
+    }
+}
+
+/// `commission`: its peer tool's request, keyed by the call's key unless the snippet names one,
+/// so the hub makes at most one commission of a call. With `wait: true`, the same request is the
+/// start of a durable call whose handle is the commission's id.
+fn commission(call: ScriptCall) -> Prepared {
+    let mut plan = match tool_call(
+        &DOC,
+        COMMISSION,
+        COMMISSION_NAME,
+        Some(REQUEST_ACTION),
+        &call,
+    ) {
+        Prepared::Tool(plan) => plan,
+        refused => return refused,
+    };
+    if let Value::Object(input) = &mut plan.input {
+        input.remove(WAIT);
+        if let Some(key) = &call.key {
+            input.entry(KEY_FIELD).or_insert_with(|| json!(key));
+        }
+    }
+    match plan.row.input.get(WAIT) == Some(&Value::Bool(true)) {
+        true => Prepared::Durable(Box::new(DurablePlan {
+            call,
+            start: *plan,
+            handle: commission_handle,
+        })),
+        false => Prepared::Tool(plan),
+    }
+}
+
+/// The commission a request answered, `{ commission: id }`.
+fn commission_handle(answer: &Value) -> Option<Value> {
+    let id = answer.pointer(ID_POINTER)?;
+    Some(json!({ COMMISSION_FIELD: id }))
 }
 
 #[cfg(all(test, unix))]
@@ -527,24 +660,36 @@ mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use caudra_config::decisions::FeatureMode;
-    use caudra_config::{Feature, FeatureFlags, PermissionsConfig, ToolKey};
+    use caudra_config::{
+        Effect, Feature, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
+    };
     use caudra_providers::PeerAudience;
+    use caudra_storage::StateDir;
     use caudra_storage::id::{CommissionId, SessionId};
+    use caudra_storage::sessions::SessionDatabase;
     use futures_lite::future;
-    use serde_json::{Value, json};
+    use serde_json::{Map, Value, json};
     use tempfile::{Builder, TempDir};
     use test_case::test_case;
 
     use super::*;
+    use crate::StoredSession;
     use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened};
-    use crate::code::gateway::Gateway;
+    use crate::cancel::{CancelToken, CancelTrigger};
+    use crate::code::gateway::{Gateway, LOST_READ_BACKOFF_FIRST, RESUMED_SUFFIX};
     use crate::code::hosted::hosted_module;
-    use crate::code::runner::{ScriptErrorKind, ScriptHost, ScriptInvocation, ScriptReply};
+    use crate::code::js::JsRunner;
+    use crate::code::runner::{
+        ReplLease, ReplSlot, RunRecord, ScriptErrorKind, ScriptHost, ScriptInvocation,
+        ScriptOutput, ScriptReply, ScriptResume, ScriptRun, ScriptRunner, Started,
+    };
     use crate::decisions::{Flag, Withholding};
+    use crate::peers::mail::MailLink;
     use crate::peers::screening_testing::{CLEAN, FLAGGED, Reply, screening};
     use crate::peers::{PeerHost, PeerSession, RequestIdentity};
     use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
@@ -579,6 +724,24 @@ mod tests {
         "a snippet must get only the preview screening saw, never the whole answer";
     const WHOLE_ANSWER: &str = "a commission list within its limits is screened whole";
     const INTERNAL_FIELDS: [&str; 3] = ["requester_route", "mail_row", "work"];
+    const STATE_DIRECTORY: &str = "state";
+    const MODEL: &str = "test/model";
+    const CODE_CALL: &str = "code-call";
+    const DECLINED: &str = "declined";
+    const TIMEOUT: &str = "timeout";
+    const WAIT_TIMEOUT_SECONDS: f64 = 0.2;
+    const NO_PROMPT_ON_RESUME: &str = "a resumed wait must not ask again";
+    const CALL_KEY: &str = "scr_run:3";
+    /// The id of a snippet's first host call.
+    const FIRST_CALL: u32 = 0;
+    const CALL_KEYED: &str = "a commission must be keyed by the call that requested it";
+    const NOT_CANCELLED: &str = "the run was not cancelled";
+    const UNKNOWN_TOOL: &str = "no_such_tool";
+    const SETTLED_AT_ONCE: &str = "a read that was not lost must not wait again";
+    /// Long enough for a second try after the first pause, too short for a third.
+    const BACKOFF_TIMEOUT_SECONDS: f64 = 0.6;
+    const MOST_BACKED_OFF_WAITS: usize = 3;
+    const CANCELLED_AT_WAIT: usize = 3;
 
     /// Fails when `text`, a JSON answer, has a key the requester keeps to itself.
     fn assert_no_internal_fields(text: &str) {
@@ -589,6 +752,7 @@ mod tests {
 
     struct Fixture {
         directory: TempDir,
+        host: PeerHost,
         requester: PeerSession,
         assignee: PeerSession,
     }
@@ -604,11 +768,13 @@ mod tests {
             Self {
                 requester: host.named(&cwd, REQUESTER).await,
                 assignee: host.named(&cwd, ASSIGNEE).await,
+                host,
                 directory,
             }
         }
 
-        /// The requester's context in `mode`, its prompts on the returned channel.
+        /// The requester's context in `mode`, its prompts on the returned channel, whose agent
+        /// read every reference.
         fn ctx(
             &self,
             mode: &AgentMode,
@@ -619,8 +785,45 @@ mod tests {
             Arc<PermissionManager>,
             flume::Receiver<Envelope>,
         ) {
-            let permissions = Arc::new(PermissionManager::new_nonpersistent(
+            let (ctx, permissions, events) = self.restarted(mode, permission_mode, features);
+            ctx.code
+                .mark_read(DOC.read_first().map(|member| DOC.qualified(member)));
+            (ctx, permissions, events)
+        }
+
+        /// [`Self::ctx`] as a restarted process has it, before its agent read any reference.
+        fn restarted(
+            &self,
+            mode: &AgentMode,
+            permission_mode: PermissionMode,
+            features: FeatureFlags,
+        ) -> (
+            ToolContext,
+            Arc<PermissionManager>,
+            flume::Receiver<Envelope>,
+        ) {
+            self.restarted_under(
                 PermissionsConfig::default(),
+                mode,
+                permission_mode,
+                features,
+            )
+        }
+
+        /// [`Self::restarted`] under the rules `config` sets.
+        fn restarted_under(
+            &self,
+            config: PermissionsConfig,
+            mode: &AgentMode,
+            permission_mode: PermissionMode,
+            features: FeatureFlags,
+        ) -> (
+            ToolContext,
+            Arc<PermissionManager>,
+            flume::Receiver<Envelope>,
+        ) {
+            let permissions = Arc::new(PermissionManager::new_nonpersistent(
+                config,
                 self.directory.path().to_owned(),
                 Arc::default(),
             ));
@@ -629,8 +832,6 @@ mod tests {
             let mut ctx = stub_ctx_asking(mode, Arc::clone(&permissions), &EventSender::new(tx, 0));
             ctx.config.features = features;
             ctx.session_id = Some(self.requester.session_id().into());
-            ctx.code
-                .mark_read(DOC.read_first().map(|member| DOC.qualified(member)));
             let registry = Arc::new(ToolRegistry::new());
             native::register(&registry, features).unwrap();
             ctx.registry = registry;
@@ -655,15 +856,255 @@ mod tests {
         }
     }
 
+    /// A snippet that commissions the assignee and waits for the outcome, returning the code
+    /// of what it throws instead.
+    fn waiting_snippet() -> String {
+        format!(
+            "try {{ return await messaging.commission({ASSIGNEE_TARGET:?}, {TEXT:?}, {{ wait: true }}); }} catch (error) {{ return (error as HostError).code; }}"
+        )
+    }
+
+    /// A `commission` call as a module's wait receives it.
+    fn waited_call() -> ScriptCall {
+        ScriptCall {
+            namespace: Some(MESSAGING_MODULE.to_owned()),
+            name: COMMISSION.to_owned(),
+            args: Vec::new(),
+            kwargs: Map::new(),
+            timeout: None,
+            key: None,
+        }
+    }
+
+    /// [`waiting_snippet`] without the wait.
+    fn requesting_snippet() -> String {
+        format!(
+            "try {{ return await messaging.commission({ASSIGNEE_TARGET:?}, {TEXT:?}); }} catch (error) {{ return (error as HostError).code; }}"
+        )
+    }
+
+    impl Fixture {
+        /// A saved session under the requester's id, where its runs keep their journals.
+        fn state(&self) -> StateDir {
+            let state = StateDir::from_path(self.directory.path().join(STATE_DIRECTORY));
+            let mut session = StoredSession::new(MODEL, &self.directory.path().to_string_lossy());
+            session.id = self.requester.session_id();
+            session.save(&state).unwrap();
+            state
+        }
+
+        /// The newest commission the requester's agent requested.
+        async fn newest_commission(&self) -> CommissionId {
+            self.requester.commissions(1).await.unwrap()[0].id
+        }
+
+        /// A commission the requester asked the assignee for under `key`.
+        async fn request(&self, key: &str) -> CommissionId {
+            self.requester
+                .request_commission(ASSIGNEE_TARGET, TEXT, key, None)
+                .await
+                .unwrap()
+                .commission
+                .id
+        }
+
+        /// How many commissions the requester's agent requested.
+        async fn requested(&self) -> usize {
+            self.requester.commissions(u32::MAX).await.unwrap().len()
+        }
+    }
+
+    /// Runs `code` on the JavaScript runtime through `host`, journaled in `state` when given.
+    async fn run_code(
+        host: Arc<dyn ScriptHost>,
+        cancel: CancelToken,
+        state: Option<&StateDir>,
+        session: SessionId,
+        code: &str,
+    ) -> Option<ScriptOutput> {
+        let slot = ReplSlot::shared(false);
+        let record = state.map(|state| RunRecord {
+            state_dir: state.clone(),
+            session_id: session,
+            tool_use_id: CODE_CALL.to_owned(),
+            conversation: vec![CODE_CALL.to_owned()],
+        });
+        JsRunner::default()
+            .run(ScriptRun {
+                code: code.to_owned(),
+                host,
+                state: ReplLease::acquire(&slot).await,
+                cancel,
+                reset: false,
+                timeout: None,
+                record,
+            })
+            .await
+            .output
+    }
+
+    /// The gateway, except that a durable call's start also hands its handle to the test. With
+    /// `crash`, the run never learns the handle and the call never answers, as a crash right
+    /// after the start's effect leaves it, and any other call hands the test its answer instead
+    /// of the run.
+    struct Tapped {
+        gateway: Gateway,
+        handles: flume::Sender<Value>,
+        crash: bool,
+    }
+
+    impl ScriptHost for Tapped {
+        fn call(&self, call: ScriptCall) -> ScriptInvocation {
+            let (handles, crash) = (self.handles.clone(), self.crash);
+            let start = match self.gateway.call(call) {
+                ScriptInvocation::Durable(start) => start,
+                ScriptInvocation::Deferred(reply) if crash => {
+                    return ScriptInvocation::Deferred(Box::pin(async move {
+                        let _ = handles.send(reply.await.expect("the call answers"));
+                        future::pending().await
+                    }));
+                }
+                answered => return answered,
+            };
+            ScriptInvocation::Durable(Box::new(move |reported| {
+                let started = start(Started::new(move |handle| {
+                    let _ = handles.send(handle.clone());
+                    if !crash {
+                        reported.report(handle);
+                    }
+                }));
+                match crash {
+                    true => Box::pin(async move {
+                        let _ = started.await;
+                        future::pending().await
+                    }),
+                    false => started,
+                }
+            }))
+        }
+
+        fn declarations(&self) -> String {
+            self.gateway.declarations()
+        }
+
+        fn namespaces(&self) -> Vec<String> {
+            self.gateway.namespaces()
+        }
+
+        fn javascript_call(
+            &self,
+            namespace: Option<&str>,
+            name: &str,
+            args: Vec<Value>,
+        ) -> ScriptCall {
+            self.gateway.javascript_call(namespace, name, args)
+        }
+
+        fn replay_safe(&self, call: &ScriptCall) -> bool {
+            self.gateway.replay_safe(call)
+        }
+
+        fn read(&self) -> Vec<String> {
+            self.gateway.read()
+        }
+    }
+
+    /// The requester's gateway in build mode without prompts, tapped as [`Tapped`] says: the
+    /// host, and the handles its durable calls' starts return.
+    fn tapped(
+        fixture: &Fixture,
+        cancel: CancelToken,
+        crash: bool,
+    ) -> (Arc<Tapped>, flume::Receiver<Value>) {
+        let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+        ctx.cancel = cancel;
+        tapped_in(ctx, crash)
+    }
+
+    /// [`tapped`] on `ctx`.
+    fn tapped_in(ctx: ToolContext, crash: bool) -> (Arc<Tapped>, flume::Receiver<Value>) {
+        let gateway = Gateway::new(
+            ctx.clone(),
+            vec![Arc::new(MessagingModule::for_session(&ctx))],
+        );
+        let (handles, reported) = flume::unbounded();
+        let host = Tapped {
+            gateway,
+            handles,
+            crash,
+        };
+        (Arc::new(host), reported)
+    }
+
+    fn commission_of(handle: &Value) -> CommissionId {
+        handle[COMMISSION_FIELD].as_str().unwrap().parse().unwrap()
+    }
+
+    /// Runs `code` in `state` until its commission request was answered, then drops the run as a
+    /// crash would: the run's id, and the handle the start returned or the request's answer.
+    async fn crash_after_request(
+        fixture: &Fixture,
+        state: &StateDir,
+        code: &str,
+    ) -> (String, Value) {
+        let (host, reported) = tapped(fixture, CancelToken::none(), true);
+        let session = fixture.requester.session_id();
+        let crashed = future::or(
+            async {
+                run_code(host, CancelToken::none(), Some(state), session, code).await;
+                None
+            },
+            async { reported.recv_async().await.ok() },
+        )
+        .await
+        .expect("the request was answered");
+        let database = SessionDatabase::open(state).unwrap();
+        let [run] = database
+            .running_script_runs(session)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        (run.run_id, crashed)
+    }
+
+    /// Resumes `run_id` of `code` with `gateway`, failing should it ask anything.
+    async fn resume_run(
+        gateway: &Gateway,
+        events: flume::Receiver<Envelope>,
+        state: &StateDir,
+        run_id: String,
+        code: String,
+    ) -> ScriptOutput {
+        let resumed = JsRunner::default().resume(ScriptResume {
+            state_dir: state.clone(),
+            run_id,
+            code,
+            host: Arc::new(gateway.clone()),
+            cancel: gateway.cancel(),
+        });
+        let asked = async {
+            while let Ok(envelope) = events.recv_async().await {
+                if matches!(envelope.event, AgentEvent::PermissionRequest(_)) {
+                    panic!("{NO_PROMPT_ON_RESUME}: {:?}", envelope.event);
+                }
+            }
+            future::pending().await
+        };
+        future::or(resumed, asked)
+            .await
+            .output
+            .expect("not cancelled")
+    }
+
     fn messaging() -> FeatureFlags {
         FeatureFlags::NONE.with(Feature::AgentMessaging)
     }
 
     async fn invoke(gateway: &Gateway, member: &str, args: Vec<Value>) -> ScriptReply {
-        match gateway.call(gateway.javascript_call(Some(MESSAGING_MODULE), member, args)) {
-            ScriptInvocation::Ready(reply) => reply,
-            ScriptInvocation::Deferred(future) => future.await,
-        }
+        gateway
+            .call(gateway.javascript_call(Some(MESSAGING_MODULE), member, args))
+            .reply()
+            .await
     }
 
     /// Every member a module documents is a call of a peer tool, and every peer tool has one.
@@ -724,6 +1165,8 @@ mod tests {
             name: member.to_owned(),
             args: positional,
             kwargs: options.as_object().cloned().unwrap_or_default(),
+            timeout: None,
+            key: None,
         };
         let module = MessagingModule {
             unavailable: None,
@@ -1157,6 +1600,533 @@ mod tests {
                     .try_iter()
                     .any(|event| matches!(event.event, AgentEvent::PermissionRequest(_)))
             );
+        });
+    }
+    /// The call returns the finished commission once the assignee declines it, woken by the
+    /// outcome mail, and its handle was journaled before its settlement.
+    #[test]
+    fn a_waiting_commission_returns_its_outcome() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let state = fixture.state();
+            let (host, reported) = tapped(&fixture, CancelToken::none(), false);
+            let session = fixture.requester.session_id();
+            let snippet = waiting_snippet();
+            let (output, run_id) = future::zip(
+                run_code(host, CancelToken::none(), Some(&state), session, &snippet),
+                async {
+                    let id = commission_of(&reported.recv_async().await.unwrap());
+                    let database = SessionDatabase::open(&state).unwrap();
+                    let [run] = database
+                        .running_script_runs(session)
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+                    fixture
+                        .assignee
+                        .decline_commission(id, REASON)
+                        .await
+                        .unwrap();
+                    run.run_id
+                },
+            )
+            .await;
+            let result = output.expect("not cancelled").result;
+            assert_eq!(result["commission"]["state"], DECLINED, "{result}");
+            assert_eq!(result["commission"]["reason"], REASON, "{result}");
+            let database = SessionDatabase::open(&state).unwrap();
+            let [call] = database
+                .load_script_calls(&run_id)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let id = &result["commission"]["id"];
+            assert_eq!(
+                call.handle,
+                Some(json!({ COMMISSION_FIELD: id }).to_string())
+            );
+            assert!(call.settlement.is_some_and(|settlement| settlement.ok));
+            assert_eq!(fixture.requested().await, 1);
+        });
+    }
+
+    /// A resume of a run whose commission had started waits on that commission alone: it asks
+    /// nothing, starts no other, marks the row resumed and returns the screened outcome.
+    #[test]
+    fn a_resumed_wait_reattaches_and_returns_the_screened_outcome() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let state = fixture.state();
+            let (run_id, handle) = crash_after_request(&fixture, &state, &waiting_snippet()).await;
+            SessionDatabase::open(&state)
+                .unwrap()
+                .start_script_call(&run_id, 0, &handle.to_string())
+                .unwrap();
+            fixture
+                .assignee
+                .decline_commission(commission_of(&handle), REASON)
+                .await
+                .unwrap();
+
+            let (ctx, permissions, events) =
+                fixture.restarted(&AgentMode::Build, PermissionMode::Ask, messaging());
+            let (decisions, _) =
+                screening(fixture.directory.path(), Some(FeatureMode::Advise), FLAGGED);
+            permissions.set_decisions(Some(decisions));
+            let gateway = Gateway::new(
+                ctx.clone(),
+                vec![Arc::new(MessagingModule::for_session(&ctx))],
+            );
+            let output = resume_run(&gateway, events, &state, run_id, waiting_snippet()).await;
+            assert_eq!(
+                output.result["commission"]["state"], DECLINED,
+                "{:?}",
+                output.result
+            );
+            assert_eq!(output.result["caution"], CONTENT_CAUTION);
+            let [row] = gateway.finish().try_into().unwrap();
+            assert!(
+                row.title
+                    .as_deref()
+                    .is_some_and(|title| title.ends_with(RESUMED_SUFFIX)),
+                "{row:?}"
+            );
+            assert_eq!(fixture.requested().await, 1);
+        });
+    }
+
+    /// The read that ends a resumed wait asks nothing, but a rule denying its tool still refuses
+    /// it.
+    #[test]
+    fn a_deny_rule_refuses_the_read_ending_a_resumed_wait() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let state = fixture.state();
+            let (run_id, handle) = crash_after_request(&fixture, &state, &waiting_snippet()).await;
+            SessionDatabase::open(&state)
+                .unwrap()
+                .start_script_call(&run_id, 0, &handle.to_string())
+                .unwrap();
+            fixture
+                .assignee
+                .decline_commission(commission_of(&handle), REASON)
+                .await
+                .unwrap();
+
+            let config = PermissionsConfig {
+                rules: vec![PermissionRule {
+                    tool: ToolKey::native(COMMISSION_NAME),
+                    scope: None,
+                    effect: Effect::Deny,
+                }],
+                ..PermissionsConfig::default()
+            };
+            let (ctx, _, events) = fixture.restarted_under(
+                config,
+                &AgentMode::Build,
+                PermissionMode::Ask,
+                messaging(),
+            );
+            let gateway = Gateway::new(
+                ctx.clone(),
+                vec![Arc::new(MessagingModule::for_session(&ctx))],
+            );
+            let output = resume_run(&gateway, events, &state, run_id, waiting_snippet()).await;
+            assert_eq!(output.result, json!(ErrorCode::Denied.as_str()));
+        });
+    }
+
+    /// A crash after the commission was requested but before the run journaled its handle or
+    /// answer fails closed: the resume never requests again, and the call rejects as interrupted.
+    #[test_case(waiting_snippet() ; "waiting")]
+    #[test_case(requesting_snippet() ; "not_waiting")]
+    fn a_crash_before_the_request_is_journaled_rejects_as_interrupted(snippet: String) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let state = fixture.state();
+            let (run_id, answer) = crash_after_request(&fixture, &state, &snippet).await;
+            let id: CommissionId = answer
+                .pointer(ID_POINTER)
+                .or_else(|| answer.get(COMMISSION_FIELD))
+                .and_then(Value::as_str)
+                .unwrap()
+                .parse()
+                .unwrap();
+            let key = fixture.requester.commission(id).await.unwrap().key;
+            assert_eq!(key, format!("{run_id}:{FIRST_CALL}"), "{CALL_KEYED}");
+
+            let (ctx, _, events) =
+                fixture.restarted(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let gateway = Gateway::new(
+                ctx.clone(),
+                vec![Arc::new(MessagingModule::for_session(&ctx))],
+            );
+            let output = resume_run(&gateway, events, &state, run_id.clone(), snippet).await;
+            assert_eq!(output.result, json!(ErrorCode::Interrupted.as_str()));
+            let [call] = SessionDatabase::open(&state)
+                .unwrap()
+                .load_script_calls(&run_id)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(call.handle, None);
+            assert_eq!(fixture.requested().await, 1);
+        });
+    }
+
+    /// `help("messaging")` settled before a crash counts as read on resume, so the first live
+    /// call of a member it showed runs instead of meeting the read-first gate.
+    #[test]
+    fn help_settled_before_a_crash_lets_a_live_member_call_run() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let state = fixture.state();
+            let snippet = format!(
+                "await help({MESSAGING_MODULE:?});\ntry {{ await messaging.commission({ASSIGNEE_TARGET:?}, {TEXT:?}, {{ wait: true }}); }} catch {{}}\ntry {{ await messaging.publish({TEXT:?}, {{ topic: {TOPIC_NAME:?} }}); return null; }} catch (error) {{ return (error as HostError).code; }}"
+            );
+            let (ctx, ..) = fixture.restarted(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (host, reported) = tapped_in(ctx, true);
+            let session = fixture.requester.session_id();
+            future::or(
+                async {
+                    run_code(host, CancelToken::none(), Some(&state), session, &snippet).await;
+                },
+                async {
+                    reported.recv_async().await.unwrap();
+                },
+            )
+            .await;
+            let [run] = SessionDatabase::open(&state)
+                .unwrap()
+                .running_script_runs(session)
+                .unwrap()
+                .try_into()
+                .unwrap();
+
+            let (ctx, _, events) =
+                fixture.restarted(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let gateway = Gateway::new(
+                ctx.clone(),
+                vec![Arc::new(MessagingModule::for_session(&ctx))],
+            );
+            let output = resume_run(&gateway, events, &state, run.run_id, snippet).await;
+            assert_eq!(output.result, Value::Null, "{output:?}");
+        });
+    }
+
+    /// A resumed wait whose member the profile turned off since rejects with the module's
+    /// reason, not as a call that is not durable.
+    #[test]
+    fn a_resumed_wait_on_a_disabled_member_rejects_with_its_reason() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            ctx.tool_filter = ToolFilter::All.excluding(&[COMMISSION_NAME]);
+            let gateway = Gateway::new(
+                ctx.clone(),
+                vec![Arc::new(MessagingModule::for_session(&ctx))],
+            );
+            let call = gateway.javascript_call(
+                Some(MESSAGING_MODULE),
+                COMMISSION,
+                vec![json!(ASSIGNEE_TARGET), json!(TEXT), json!({ WAIT: true })],
+            );
+            let handle = json!({ COMMISSION_FIELD: CommissionId::generate().to_string() });
+            let error = gateway.reattach(call, handle).reply().await.unwrap_err();
+            assert_eq!(
+                error.message,
+                format!("{MESSAGING_MODULE}.{COMMISSION} {MEMBER_DISABLED} `{COMMISSION_NAME}`")
+            );
+        });
+    }
+
+    /// A wait that finds no hub link reads again once the link is back, and returns the outcome.
+    #[test]
+    fn a_wait_outlasts_a_lost_hub_link() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = fixture
+                .requester
+                .request_commission(ASSIGNEE_TARGET, TEXT, KEY, None)
+                .await
+                .unwrap()
+                .commission
+                .id;
+            let link = fixture.host.mail_link().expect("linked to the hub");
+            fixture.host.detach_mail(&link);
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let waiting = MessagingModule::for_session(&ctx).wait(
+                &ctx,
+                &waited_call(),
+                json!({ COMMISSION_FIELD: id.to_string() }),
+            );
+            let (read, ()) = future::zip(waiting, async {
+                fixture.host.attach_mail(link);
+                fixture
+                    .assignee
+                    .decline_commission(id, REASON)
+                    .await
+                    .unwrap();
+            })
+            .await;
+            assert_eq!(read.unwrap().input[COMMISSION_FIELD], id.to_string());
+        });
+    }
+
+    /// The messaging module, except that the hub link drops as its first wait ends, so the read
+    /// that follows fails as lost, and comes back as the next wait starts.
+    struct Unlinking {
+        module: MessagingModule,
+        host: PeerHost,
+        link: Arc<dyn MailLink>,
+        waits: AtomicUsize,
+    }
+
+    impl HostModule for Unlinking {
+        fn doc(&self) -> &'static ModuleDoc {
+            self.module.doc()
+        }
+
+        fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
+            self.module.prepare(ctx, call)
+        }
+
+        fn wait(
+            &self,
+            ctx: &ToolContext,
+            call: &ScriptCall,
+            handle: Value,
+        ) -> BoxFuture<'static, Result<ToolRead, ScriptError>> {
+            let (host, link) = (self.host.clone(), Arc::clone(&self.link));
+            let waiting = self.module.wait(ctx, call, handle);
+            match self.waits.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(async move {
+                    let read = waiting.await;
+                    host.detach_mail(&link);
+                    read
+                }),
+                _ => Box::pin(async move {
+                    let (read, ()) = future::zip(waiting, async { host.attach_mail(link) }).await;
+                    read
+                }),
+            }
+        }
+    }
+
+    /// A read ending a wait that the hub could not answer waits again, and returns the outcome
+    /// once the link is back.
+    #[test]
+    fn a_lost_outcome_read_waits_again() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.request(KEY).await;
+            fixture
+                .assignee
+                .decline_commission(id, REASON)
+                .await
+                .unwrap();
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let module = Arc::new(Unlinking {
+                module: MessagingModule::for_session(&ctx),
+                host: fixture.host.clone(),
+                link: fixture.host.mail_link().expect("linked to the hub"),
+                waits: AtomicUsize::new(0),
+            });
+            let gateway = Gateway::new(ctx, vec![module.clone()]);
+            let answer = reattached(&gateway, id, None).await.unwrap();
+            assert_eq!(answer["commission"]["state"], DECLINED, "{answer}");
+            assert_eq!(module.waits.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    /// Waits again on commission `id` through `gateway`, as a resume does, for at most
+    /// `timeout` seconds.
+    async fn reattached(gateway: &Gateway, id: CommissionId, timeout: Option<f64>) -> ScriptReply {
+        let mut call = gateway.javascript_call(
+            Some(MESSAGING_MODULE),
+            COMMISSION,
+            vec![json!(ASSIGNEE_TARGET), json!(TEXT), json!({ WAIT: true })],
+        );
+        call.timeout = timeout.map(Duration::from_secs_f64);
+        let handle = json!({ COMMISSION_FIELD: id.to_string() });
+        gateway.reattach(call, handle).reply().await
+    }
+
+    /// The messaging module, except that its wait names a read of `tool` at once, and cancels
+    /// the run on the wait `cancel_at` counts to.
+    struct Rereading {
+        module: MessagingModule,
+        tool: &'static str,
+        waits: AtomicUsize,
+        cancel_at: Option<usize>,
+        trigger: Mutex<Option<CancelTrigger>>,
+    }
+
+    impl Rereading {
+        fn new(ctx: &ToolContext, tool: &'static str, cancel_at: Option<usize>) -> Self {
+            Self {
+                module: MessagingModule::for_session(ctx),
+                tool,
+                waits: AtomicUsize::new(0),
+                cancel_at,
+                trigger: Mutex::default(),
+            }
+        }
+    }
+
+    impl HostModule for Rereading {
+        fn doc(&self) -> &'static ModuleDoc {
+            self.module.doc()
+        }
+
+        fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
+            self.module.prepare(ctx, call)
+        }
+
+        fn wait(
+            &self,
+            ctx: &ToolContext,
+            _call: &ScriptCall,
+            handle: Value,
+        ) -> BoxFuture<'static, Result<ToolRead, ScriptError>> {
+            let waits = self.waits.fetch_add(1, Ordering::SeqCst) + 1;
+            if Some(waits) == self.cancel_at {
+                drop(self.trigger.lock().unwrap().take());
+            }
+            let read = match ctx.cancel.is_cancelled() {
+                true => Err(ScriptError::new(ScriptErrorKind::Runtime, WAIT_CANCELLED)
+                    .with_code(ErrorCode::Cancelled)),
+                false => Ok(ToolRead {
+                    tool: self.tool,
+                    input: json!({ ACTION_FIELD: SHOW_ACTION, COMMISSION_FIELD: handle[COMMISSION_FIELD] }),
+                }),
+            };
+            Box::pin(future::ready(read))
+        }
+    }
+
+    /// An outcome read that failed for any reason but a lost hub settles the call at once.
+    #[test_case(UNKNOWN_TOOL, true, ErrorCode::NotFound ; "an_unknown_tool")]
+    #[test_case(COMMISSION_NAME, false, ErrorCode::Other ; "a_commission_the_hub_does_not_know")]
+    fn an_outcome_read_that_was_not_lost_settles_at_once(
+        tool: &'static str,
+        known: bool,
+        expected: ErrorCode,
+    ) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = match known {
+                true => fixture.request(KEY).await,
+                false => CommissionId::generate(),
+            };
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let module = Arc::new(Rereading::new(&ctx, tool, None));
+            let gateway = Gateway::new(ctx, vec![module.clone()]);
+            let error = reattached(&gateway, id, None).await.unwrap_err();
+            assert_eq!(error.code, Some(expected), "{error:?}");
+            assert_eq!(module.waits.load(Ordering::SeqCst), 1, "{SETTLED_AT_ONCE}");
+        });
+    }
+
+    /// Outcome reads the hub keeps losing pause between tries, and stop at the call's deadline
+    /// or when the run is cancelled.
+    #[test_case(Some(BACKOFF_TIMEOUT_SECONDS), None, ErrorCode::Timeout ; "at_the_deadline")]
+    #[test_case(None, Some(CANCELLED_AT_WAIT), ErrorCode::Cancelled ; "on_a_cancel")]
+    fn lost_outcome_reads_back_off(
+        timeout: Option<f64>,
+        cancel_at: Option<usize>,
+        expected: ErrorCode,
+    ) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = fixture.request(KEY).await;
+            let link = fixture.host.mail_link().expect("linked to the hub");
+            fixture.host.detach_mail(&link);
+            let (trigger, cancel) = CancelToken::new();
+            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            ctx.cancel = cancel;
+            let module = Arc::new(Rereading::new(&ctx, COMMISSION_NAME, cancel_at));
+            *module.trigger.lock().unwrap() = Some(trigger);
+            let gateway = Gateway::new(ctx, vec![module.clone()]);
+            let started = Instant::now();
+            let error = reattached(&gateway, id, timeout).await.unwrap_err();
+            assert_eq!(error.code, Some(expected), "{error:?}");
+            let waits = module.waits.load(Ordering::SeqCst);
+            assert!((1..=MOST_BACKED_OFF_WAITS).contains(&waits), "{waits}");
+            let paused: Duration = (1..waits)
+                .map(|tried| LOST_READ_BACKOFF_FIRST * (1 << (tried - 1)))
+                .sum();
+            assert!(started.elapsed() >= paused, "{waits} waits without pausing");
+        });
+    }
+
+    /// A commission is keyed by its call unless the snippet names a key.
+    #[test_case(json!({}), CALL_KEY ; "the_call_key_by_default")]
+    #[test_case(json!({ KEY_FIELD: KEY }), KEY ; "a_named_key_wins")]
+    fn a_commission_is_keyed_by_its_call(options: Value, expected: &str) {
+        let call = ScriptCall {
+            namespace: Some(MESSAGING_MODULE.to_owned()),
+            name: COMMISSION.to_owned(),
+            args: vec![json!(ASSIGNEE_TARGET), json!(TEXT)],
+            kwargs: options.as_object().cloned().unwrap_or_default(),
+            timeout: None,
+            key: Some(CALL_KEY.to_owned()),
+        };
+        let module = MessagingModule {
+            unavailable: None,
+            disabled: Vec::new(),
+        };
+        let Prepared::Tool(plan) = module.prepare(&stub_ctx(&AgentMode::Build), call) else {
+            panic!("{NOT_A_TOOL_CALL}");
+        };
+        assert_eq!(plan.input[KEY_FIELD], expected);
+    }
+
+    /// `withTimeout()` ends only the wait: the commission it started stays requested.
+    #[test]
+    fn a_timeout_ends_the_wait_and_keeps_the_commission() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let gateway = fixture.gateway(&AgentMode::Build, PermissionMode::Yolo);
+            let snippet = format!(
+                "try {{ await withTimeout({WAIT_TIMEOUT_SECONDS}, () => messaging.commission({ASSIGNEE_TARGET:?}, {TEXT:?}, {{ wait: true }})); return null; }} catch (error) {{ return (error as HostError).code; }}"
+            );
+            let session = fixture.requester.session_id();
+            let output = run_code(
+                Arc::new(gateway),
+                CancelToken::none(),
+                None,
+                session,
+                &snippet,
+            )
+            .await
+            .expect("not cancelled");
+            assert_eq!(output.result, json!(TIMEOUT));
+            let id = fixture.newest_commission().await;
+            let commission = fixture.requester.commission(id).await.unwrap();
+            assert_eq!(json!(commission.state), REQUESTED);
+        });
+    }
+
+    /// Cancelling the run while it waits ends the run and leaves the commission to go on.
+    #[test]
+    fn cancelling_a_waiting_run_keeps_the_commission() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let (trigger, cancel) = CancelToken::new();
+            let (host, reported) = tapped(&fixture, cancel.clone(), false);
+            let session = fixture.requester.session_id();
+            let snippet = waiting_snippet();
+            let (output, id) =
+                future::zip(run_code(host, cancel, None, session, &snippet), async {
+                    let id = commission_of(&reported.recv_async().await.unwrap());
+                    trigger.cancel();
+                    id
+                })
+                .await;
+            assert!(output.is_none(), "{NOT_CANCELLED}: {output:?}");
+            let commission = fixture.requester.commission(id).await.unwrap();
+            assert_eq!(json!(commission.state), REQUESTED);
         });
     }
 }

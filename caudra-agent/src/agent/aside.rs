@@ -45,10 +45,10 @@ pub use session::{
     CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, REFINE_HEADER, REFINE_PROMPT,
     SUMMARY_HEADER, SUMMARY_PROMPT, SessionAsides, catch_up_question, reads_a_prompt,
 };
+pub use source::{AsideReply, AsideSource, answer_aside};
 pub use suggestion::{
     SUGGEST_HEADER, SuggestForm, SuggestQuestion, SuggestedAnswer, Suggestion, repair_question,
 };
-pub use source::{AsideReply, AsideSource, answer_aside};
 pub use thread::{AsideThread, ConversationMark, final_answer, message_text};
 
 /// What a side question may call. Each call is also held to calls whose own
@@ -332,8 +332,8 @@ mod tests {
     use crate::cancel::{CancelMap, CancelToken};
     use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
     use crate::code::runner::{
-        RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptRun,
-        ScriptRunner, ScriptStatus, install,
+        RunFuture, ScriptCall, ScriptOutcome, ScriptOutput, ScriptRun, ScriptRunner, ScriptStatus,
+        install,
     };
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
     use crate::context::{ContextKey, ContextStore};
@@ -573,11 +573,10 @@ mod tests {
                         name: method.to_owned(),
                         args: Vec::new(),
                         kwargs: Map::new(),
+                        timeout: None,
+                        key: None,
                     });
-                    reply = match invocation {
-                        ScriptInvocation::Ready(reply) => reply,
-                        ScriptInvocation::Deferred(future) => future.await,
-                    };
+                    reply = invocation.reply().await;
                 }
                 ScriptOutcome {
                     output: Some(ScriptOutput {

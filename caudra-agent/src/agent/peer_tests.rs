@@ -36,7 +36,7 @@ mod peer_tests {
     use crate::code::names::MESSAGING_MODULE;
     use crate::code::output::{CodeCallStatus, CodeOutput};
     use crate::code::runner::{
-        RunFuture, ScriptCall, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptRun,
+        RunFuture, ScriptCall, ScriptOutcome, ScriptOutput, ScriptRun,
         ScriptRunner, ScriptStatus, install,
     };
     use crate::peers::RequestIdentity;
@@ -106,12 +106,11 @@ mod peer_tests {
                 name: self.member.to_owned(),
                 args: self.args.clone(),
                 kwargs: Default::default(),
+                timeout: None,
+                key: None,
             };
             Box::pin(async move {
-                let reply = match run.host.call(call) {
-                    ScriptInvocation::Ready(reply) => reply,
-                    ScriptInvocation::Deferred(future) => future.await,
-                };
+                let reply = run.host.call(call).reply().await;
                 ScriptOutcome {
                     output: Some(ScriptOutput {
                         result: reply.unwrap_or_else(|error| Value::from(error.message)),

@@ -1166,6 +1166,7 @@ dependencies = [
  "caudra-terminal-host",
  "caudra-workspace",
  "color-eyre",
+ "criterion",
  "event-listener",
  "fastrand",
  "flume",

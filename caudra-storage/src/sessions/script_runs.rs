@@ -30,12 +30,17 @@ pub const MAX_SCRIPT_CALLS: usize = 16_384;
 pub const MAX_SCRIPT_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 256;
 const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
+/// The handle bound the runtime enforces.
+pub const MAX_SCRIPT_HANDLE_BYTES: usize = 4 * 1024;
 pub const SCRIPT_CALL_ALREADY_SETTLED: &str = "script call already settled";
-pub const SCRIPT_CALL_SETTLED_AT_ISSUE: &str = "a script call must be issued before it settles";
+pub const SCRIPT_CALL_ALREADY_STARTED: &str = "script call already started or settled";
+pub const SCRIPT_CALL_SETTLED_AT_ISSUE: &str =
+    "a script call must be issued before it starts or settles";
 const RUN_COLUMNS: &str = "run_id, session_id, surface, owner, start, status, detail, created_at, \
      updated_at, tool_use_id";
 const RUN_COLUMN_COUNT: usize = 10;
-const CALL_COLUMNS: &str = "call_id, name, request, replay_safe, seq, ok, result, at_us";
+const CALL_COLUMNS: &str =
+    "call_id, name, request, replay_safe, charged, handle, seq, ok, result, at_us, read";
 
 macro_rules! surfaces {
     (v59) => {
@@ -180,6 +185,42 @@ DROP TABLE script_runs_",
 }
 pub(crate) use rebuild_runs;
 
+/// Schema 65: whether a call counts against its run's budget, the handle of a
+/// durable call that started, and the references a settled call's run had
+/// been shown by then beyond its start. The table is rebuilt because its stored
+/// `bytes` must count the handle, and `ALTER TABLE` cannot change a generated
+/// column. A fresh database runs this too, so both read back the same.
+pub(crate) const CALL_STATE_COLUMNS: &str = r#"
+DROP INDEX script_calls_by_seq;
+ALTER TABLE script_calls RENAME TO script_calls_v63;
+CREATE TABLE script_calls (
+    run_id      TEXT NOT NULL REFERENCES script_runs(run_id) ON DELETE CASCADE,
+    call_id     INTEGER NOT NULL CHECK(call_id >= 0),
+    name        TEXT NOT NULL,
+    request     TEXT NOT NULL,
+    replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0, 1)),
+    charged     INTEGER NOT NULL DEFAULT 0 CHECK(charged IN (0, 1)),
+    handle      TEXT CHECK(handle IS NULL OR json_valid(handle)),
+    read        TEXT CHECK(read IS NULL OR json_valid(read)),
+    seq         INTEGER CHECK(seq >= 0),
+    ok          INTEGER CHECK(ok IN (0, 1)),
+    result      TEXT,
+    at_us       INTEGER,
+    bytes       INTEGER NOT NULL GENERATED ALWAYS AS (
+        length(CAST(name AS BLOB)) + length(CAST(request AS BLOB))
+        + coalesce(length(CAST(handle AS BLOB)), 0) + coalesce(length(CAST(read AS BLOB)), 0)
+        + coalesce(length(CAST(result AS BLOB)), 0)
+    ) STORED,
+    PRIMARY KEY(run_id, call_id),
+    CHECK((seq IS NULL) = (ok IS NULL) AND (seq IS NULL) = (result IS NULL)
+        AND (seq IS NULL) = (at_us IS NULL))
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX script_calls_by_seq ON script_calls(run_id, seq) WHERE seq IS NOT NULL;
+INSERT INTO script_calls (run_id, call_id, name, request, replay_safe, seq, ok, result, at_us)
+SELECT run_id, call_id, name, request, replay_safe, seq, ok, result, at_us FROM script_calls_v63;
+DROP TABLE script_calls_v63;
+"#;
+
 /// Undoes [`STORE_COLUMNS`] for tests that seed a schema before 48.
 #[cfg(test)]
 pub(crate) const DROP_STORE_COLUMNS: &str = "
@@ -276,6 +317,10 @@ pub struct ScriptCall {
     pub name: String,
     pub request: String,
     pub replay_safe: bool,
+    /// Whether the call counts against its run's budget.
+    pub charged: bool,
+    /// The JSON handle a durable call's start returned.
+    pub handle: Option<String>,
     pub settlement: Option<ScriptSettlement>,
 }
 
@@ -285,6 +330,9 @@ pub struct ScriptSettlement {
     pub ok: bool,
     pub result: String,
     pub at_unix_micros: u64,
+    /// The references the run's agent had been shown by the time the call
+    /// settled that the run did not start with and no earlier call recorded.
+    pub read: Vec<String>,
 }
 
 impl SessionDatabase {
@@ -321,7 +369,7 @@ impl SessionDatabase {
         calls: &[ScriptCall],
     ) -> Result<(), SessionError> {
         for call in calls {
-            if call.settlement.is_some() {
+            if call.settlement.is_some() || call.handle.is_some() {
                 return Err(refused(
                     io::ErrorKind::InvalidInput,
                     SCRIPT_CALL_SETTLED_AT_ISSUE,
@@ -334,8 +382,8 @@ impl SessionDatabase {
             Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
         {
             let mut insert = transaction.prepare(
-                "INSERT INTO script_calls (run_id, call_id, name, request, replay_safe) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO script_calls (run_id, call_id, name, request, replay_safe, charged) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for call in calls {
                 insert.execute(params![
@@ -343,12 +391,35 @@ impl SessionDatabase {
                     call.call_id,
                     call.name,
                     call.request,
-                    call.replay_safe
+                    call.replay_safe,
+                    call.charged
                 ])?;
             }
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Records the handle a durable call's start returned, before the run
+    /// waits on it. Only an issued call that has neither started nor settled
+    /// takes one.
+    pub fn start_script_call(
+        &self,
+        run_id: &str,
+        call_id: u32,
+        handle: &str,
+    ) -> Result<(), SessionError> {
+        SessionDatabase::validate_len("script call handle", handle.len(), MAX_SCRIPT_HANDLE_BYTES)?;
+        SessionDatabase::validate_payload_json("script call handle", handle)?;
+        let changed = self.connection().execute(
+            "UPDATE script_calls SET handle = ?3 \
+             WHERE run_id = ?1 AND call_id = ?2 AND seq IS NULL AND handle IS NULL",
+            params![run_id, call_id, handle],
+        )?;
+        match changed {
+            1 => Ok(()),
+            _ => Err(self.unchanged_call(run_id, call_id, SCRIPT_CALL_ALREADY_STARTED)),
+        }
     }
 
     /// Records one settlement before the run applies it.
@@ -363,8 +434,12 @@ impl SessionDatabase {
             settlement.result.len(),
             MAX_RESULT_BYTES,
         )?;
+        let read = match settlement.read.is_empty() {
+            true => None,
+            false => Some(serde_json::to_string(&settlement.read).map_err(StorageError::from)?),
+        };
         let changed = self.connection().execute(
-            "UPDATE script_calls SET seq = ?3, ok = ?4, result = ?5, at_us = ?6 \
+            "UPDATE script_calls SET seq = ?3, ok = ?4, result = ?5, at_us = ?6, read = ?7 \
              WHERE run_id = ?1 AND call_id = ?2 AND seq IS NULL",
             params![
                 run_id,
@@ -373,11 +448,18 @@ impl SessionDatabase {
                 settlement.ok,
                 settlement.result,
                 to_i64(settlement.at_unix_micros, "script call time")?,
+                read,
             ],
         )?;
-        if changed == 1 {
-            return Ok(());
+        match changed {
+            1 => Ok(()),
+            _ => Err(self.unchanged_call(run_id, call_id, SCRIPT_CALL_ALREADY_SETTLED)),
         }
+    }
+
+    /// Why an update of call `call_id` changed nothing: `refusal` when the
+    /// call exists, and not found otherwise.
+    fn unchanged_call(&self, run_id: &str, call_id: u32, refusal: &'static str) -> SessionError {
         let exists = self
             .connection()
             .query_row(
@@ -385,13 +467,12 @@ impl SessionDatabase {
                 params![run_id, call_id],
                 |_| Ok(()),
             )
-            .optional()?
-            .is_some();
-        Err(if exists {
-            refused(io::ErrorKind::AlreadyExists, SCRIPT_CALL_ALREADY_SETTLED)
-        } else {
-            StorageError::NotFound(format!("script call {run_id}#{call_id}")).into()
-        })
+            .optional();
+        match exists {
+            Ok(Some(())) => refused(io::ErrorKind::AlreadyExists, refusal),
+            Ok(None) => StorageError::NotFound(format!("script call {run_id}#{call_id}")).into(),
+            Err(error) => error.into(),
+        }
     }
 
     /// Records how a run ended, with the store it ended on when it keeps one,
@@ -651,14 +732,19 @@ fn read_run(row: &Row<'_>) -> Result<ScriptRunRow, SessionError> {
 }
 
 fn read_call(row: &Row<'_>) -> Result<ScriptCall, SessionError> {
-    let seq: Option<u32> = row.get(4)?;
+    let seq: Option<u32> = row.get(6)?;
     let settlement = match seq {
         None => None,
         Some(seq) => Some(ScriptSettlement {
             seq,
-            ok: row.get(5)?,
-            result: row.get(6)?,
-            at_unix_micros: from_i64(row.get(7)?, "script_calls.at_us")?,
+            ok: row.get(7)?,
+            result: row.get(8)?,
+            at_unix_micros: from_i64(row.get(9)?, "script_calls.at_us")?,
+            read: row
+                .get::<_, Option<String>>(10)?
+                .map(|read| serde_json::from_str(&read).map_err(StorageError::from))
+                .transpose()?
+                .unwrap_or_default(),
         }),
     };
     Ok(ScriptCall {
@@ -666,6 +752,8 @@ fn read_call(row: &Row<'_>) -> Result<ScriptCall, SessionError> {
         name: row.get(1)?,
         request: row.get(2)?,
         replay_safe: row.get(3)?,
+        charged: row.get(4)?,
+        handle: row.get(5)?,
         settlement,
     })
 }
@@ -706,6 +794,9 @@ mod tests {
     const DROPPED_STORE: &str = r#"{"a":3}"#;
     const REPORT: &str = "the resumed run returned 1";
     const OWED_WHILE_RUNNING: &str = "a running run's report is not listed yet";
+    const HANDLE: &str = r#"{"commission":"c-1"}"#;
+    const READ_MARK: &str = "messaging.commission";
+    const OTHER_READ_MARK: &str = "messaging.publish";
 
     type TestSession = Session<Value, Value, Value>;
 
@@ -735,6 +826,8 @@ mod tests {
             name: NAME.to_owned(),
             request: REQUEST.to_owned(),
             replay_safe: call_id.is_multiple_of(2),
+            charged: !call_id.is_multiple_of(3),
+            handle: None,
             settlement: None,
         }
     }
@@ -745,6 +838,7 @@ mod tests {
             ok: true,
             result: RESULT.to_owned(),
             at_unix_micros: AT_UNIX_MICROS,
+            read: Vec::new(),
         }
     }
 
@@ -755,8 +849,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_journal_loads_as_it_was_issued_and_settled() {
+    #[test_case(&[] ; "marking_nothing_read")]
+    #[test_case(&[READ_MARK, OTHER_READ_MARK] ; "marking_references_read")]
+    fn a_journal_loads_as_it_was_issued_and_settled(read: &[&str]) {
         let (_temp, _state, database, session_id) = open();
         database
             .insert_script_run(&run(session_id, RUN_ID, None))
@@ -764,12 +859,14 @@ mod tests {
         database
             .issue_script_calls(RUN_ID, &[call(0), call(1)])
             .unwrap();
-        database
-            .settle_script_call(RUN_ID, 1, &settlement(0))
-            .unwrap();
+        let settlement = ScriptSettlement {
+            read: read.iter().map(|&mark| mark.to_owned()).collect(),
+            ..settlement(0)
+        };
+        database.settle_script_call(RUN_ID, 1, &settlement).unwrap();
 
         let mut settled = call(1);
-        settled.settlement = Some(settlement(0));
+        settled.settlement = Some(settlement);
         assert_eq!(
             database.load_script_calls(RUN_ID).unwrap(),
             [call(0), settled]
@@ -778,6 +875,78 @@ mod tests {
         assert_eq!(stored.status, ScriptRunStatus::Running);
         assert_eq!(stored.start, START);
         assert_eq!(database.running_script_runs(session_id).unwrap(), [stored]);
+    }
+
+    #[test]
+    fn a_started_call_keeps_its_handle_and_charge_through_its_settlement() {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database
+            .issue_script_calls(RUN_ID, &[call(0), call(1)])
+            .unwrap();
+        let before = database.session_facts(None).unwrap()[0].logical_bytes;
+        database.start_script_call(RUN_ID, 0, HANDLE).unwrap();
+        database.start_script_call(RUN_ID, 1, HANDLE).unwrap();
+        database
+            .settle_script_call(RUN_ID, 1, &settlement(0))
+            .unwrap();
+
+        let started = ScriptCall {
+            handle: Some(HANDLE.to_owned()),
+            ..call(0)
+        };
+        let settled = ScriptCall {
+            handle: Some(HANDLE.to_owned()),
+            settlement: Some(settlement(0)),
+            ..call(1)
+        };
+        assert_eq!(
+            database.load_script_calls(RUN_ID).unwrap(),
+            [started, settled]
+        );
+        let after = database.session_facts(None).unwrap()[0].logical_bytes;
+        assert_eq!(after - before, (2 * HANDLE.len() + RESULT.len()) as u64);
+    }
+
+    #[test_case(0, Some(io::ErrorKind::AlreadyExists); "started_twice")]
+    #[test_case(1, Some(io::ErrorKind::AlreadyExists); "already_settled")]
+    #[test_case(7, None; "unknown_call")]
+    fn a_call_starts_once_before_it_settles(call_id: u32, kind: Option<io::ErrorKind>) {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database
+            .issue_script_calls(RUN_ID, &[call(0), call(1)])
+            .unwrap();
+        database.start_script_call(RUN_ID, 0, HANDLE).unwrap();
+        database
+            .settle_script_call(RUN_ID, 1, &settlement(0))
+            .unwrap();
+        let error = database
+            .start_script_call(RUN_ID, call_id, HANDLE)
+            .unwrap_err();
+        assert_eq!(io_kind(&error), kind);
+        if kind.is_none() {
+            assert!(matches!(
+                error,
+                SessionError::Storage(StorageError::NotFound(_))
+            ));
+        }
+    }
+
+    #[test_case(&format!("\"{}\"", "x".repeat(MAX_SCRIPT_HANDLE_BYTES)); "past_the_bound")]
+    #[test_case("{"; "not_json")]
+    fn a_handle_that_could_not_load_is_refused(handle: &str) {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database.issue_script_calls(RUN_ID, &[call(0)]).unwrap();
+        assert!(database.start_script_call(RUN_ID, 0, handle).is_err());
+        assert_eq!(database.load_script_calls(RUN_ID).unwrap(), [call(0)]);
     }
 
     #[test_case(0, 1, Some(io::ErrorKind::AlreadyExists); "settled_twice")]

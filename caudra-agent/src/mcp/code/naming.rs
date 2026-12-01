@@ -6,14 +6,30 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use serde_json::{Value, json};
+
 use super::view::{ServerView, ToolView};
 use crate::code::names::is_reserved;
 
 const PLACEHOLDER: char = '_';
+pub const BINDING_SERVER: &str = "server";
+const BINDING_METHODS: &str = "methods";
 const RESERVED_MARK: char = '_';
 const FIRST_DUPLICATE: usize = 2;
 const MIN_SUGGESTION_DISTANCE: usize = 2;
 const SUGGESTION_LENGTH_DIVISOR: usize = 3;
+
+/// The namespace `name`, a namespace or a server's configured name, had in `started`: bindings
+/// as [`Names::binding`] gives them.
+pub fn started_namespace(started: &BTreeMap<String, Value>, name: &str) -> Option<String> {
+    if started.contains_key(name) {
+        return Some(name.to_owned());
+    }
+    started
+        .iter()
+        .find(|(_, binding)| binding[BINDING_SERVER] == name)
+        .map(|(namespace, _)| namespace.clone())
+}
 
 /// The identifier form of `raw`: invalid characters become `_`, and a leading digit or an empty
 /// name is prefixed with `_`. A method may be a keyword, as `github.delete` reads.
@@ -114,6 +130,12 @@ impl Names {
             .map(|(namespace, entry)| (namespace.as_str(), entry.server.as_str()))
     }
 
+    /// What `namespace` names: its server, and the raw tool each method calls.
+    pub fn binding(&self, namespace: &str) -> Option<Value> {
+        let entry = self.by_namespace.get(namespace)?;
+        Some(json!({ BINDING_SERVER: entry.server, BINDING_METHODS: entry.methods }))
+    }
+
     /// `(method, raw tool)` pairs of one namespace in method order.
     pub fn methods(&self, namespace: &str) -> impl Iterator<Item = (&str, &str)> {
         self.by_namespace
@@ -166,7 +188,10 @@ fn unique(base: String, taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// The nearest candidate, first in order on a tie, when it is close enough to be a typo.
-fn closest<'a>(name: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub(crate) fn closest<'a>(
+    name: &str,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
     let limit = (name.chars().count() / SUGGESTION_LENGTH_DIVISOR).max(MIN_SUGGESTION_DISTANCE);
     candidates
         .map(|candidate| (edit_distance(name, candidate), candidate))

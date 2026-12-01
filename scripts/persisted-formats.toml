@@ -108,6 +108,8 @@ const = "MAIL_VERSION"
 # review and decide held mail for its owner; unknown versions close the channel.
 # v4 carries a caller's retry key on sends, publications and script commands,
 # and marks an answer the hub replayed from the first request under that key.
+# v5 adds the `failed` ledger failure, for a hub that keeps no history or whose
+# storage failed, which an older node cannot decode.
 kind = "protocol"
 
 [[tracked]]

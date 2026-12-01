@@ -83,8 +83,13 @@ workspace-hack.workspace = true
 rustix = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true }
+
+[[bench]]
+name = "code_corpus"
+harness = false
 
 # The workspace lints, except `unsafe_code`, which they forbid and this crate needs.
 [lints.clippy]
