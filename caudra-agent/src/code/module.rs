@@ -437,6 +437,7 @@ mod tests {
         "messaging.complete_work",
         "messaging.retry_work",
         "messaging.fail_work",
+        "messaging.commission",
         "messaging.accept_commission",
         "messaging.decline_commission",
         "messaging.report_commission",
@@ -487,10 +488,9 @@ mod tests {
         assert_eq!(member.signature(), expected);
     }
 
-    /// A call may be made again after a restart only when it changes nothing and bills nothing,
-    /// or when its call key makes the repeat land on what the first did.
+    /// A call may be made again after a restart only when it changes nothing and bills nothing.
     #[test]
-    fn only_calls_that_change_nothing_or_repeat_the_first_are_replay_safe() {
+    fn only_calls_that_change_nothing_are_replay_safe() {
         let unsafe_calls: Vec<String> = MODULE_DOCS
             .iter()
             .copied()

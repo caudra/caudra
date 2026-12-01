@@ -84,8 +84,9 @@ pub(super) const RESUMED_SUFFIX: &str = ", resumed";
 const NO_HANDLE: &str = "started work but its answer names nothing to wait on";
 const NOT_DURABLE: &str =
     "this call started work Caudra could wait on before it stopped, and now starts none";
-/// A durable call's start is made again when a crash came before its handle was journaled.
-const DURABLE_NOT_REPLAY_SAFE: &str = "a durable call's start must be replay-safe";
+/// A durable call's start is never made again: one a crash stopped before its handle was journaled
+/// rejects as interrupted on resume.
+const DURABLE_REPLAY_SAFE: &str = "a durable call's start must not be replay-safe";
 /// How long a call past its `withTimeout()` has to stop once cancelled, before it settles anyway.
 const TIMEOUT_GRACE: Duration = Duration::from_secs(1);
 const NO_RUNNER: &str =
@@ -1502,7 +1503,7 @@ impl ScriptHost for Gateway {
                 }))
             }
             Prepared::Durable(plan) => {
-                debug_assert!(self.replay_safe(&plan.call), "{DURABLE_NOT_REPLAY_SAFE}");
+                debug_assert!(!self.replay_safe(&plan.call), "{DURABLE_REPLAY_SAFE}");
                 let gateway = self.clone();
                 let module = Arc::clone(module);
                 ScriptInvocation::Durable(Box::new(move |reported| {
