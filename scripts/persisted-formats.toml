@@ -33,6 +33,13 @@ const = "HUBS_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "serve-hub-accounts"
+path = "caudra-serve/src/link/hub_accounts.rs"
+const = "HUB_ACCOUNTS_VERSION"
+# v1 lists which of the hub's accounts each node may lease, with no secrets.
+kind = "record"
+
+[[tracked]]
 name = "serve-nodes"
 path = "caudra-serve/src/link/registry.rs"
 const = "NODES_VERSION"

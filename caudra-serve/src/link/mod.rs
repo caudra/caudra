@@ -11,6 +11,7 @@ mod controls;
 mod dial;
 mod directory;
 mod headless;
+mod hub_accounts;
 mod limits;
 mod linked;
 mod lists;
@@ -106,6 +107,7 @@ pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
     NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub,
 };
+use hub_accounts::HubAccountsStore;
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
@@ -417,6 +419,8 @@ pub(crate) struct LinkHub {
     /// Where the server's own sessions, and those of the processes sharing its state, are
     /// saved.
     store: StateDir,
+    /// Which of the hub's accounts each node may use.
+    hub_accounts: HubAccountsStore,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -435,6 +439,7 @@ impl LinkHub {
         let root = persistent.canonicalize().map_err(LinkError::Io)?;
         let identity = NodeIdentity::load_or_create(&root)?;
         let public = identity.public().clone();
+        let hub_accounts = HubAccountsStore::open(&root.join(SERVE_DIRECTORY))?;
         let pairing = Arc::new(Pairing {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),
@@ -462,6 +467,7 @@ impl LinkHub {
             inbox: watch::channel(0).0,
             moves: Mutex::default(),
             store: StateDir::from_path(root),
+            hub_accounts,
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         })
@@ -899,6 +905,9 @@ impl LinkHub {
             self.note_presence(id, None, true);
             drop(linked);
             self.drop_memory_node(id);
+            if let Err(error) = self.hub_accounts.forget(id) {
+                tracing::warn!(node = %id, %error, "could not take a revoked node's hub accounts away");
+            }
             self.changed.notify_one();
         }
         revoked

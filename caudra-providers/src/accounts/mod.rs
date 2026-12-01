@@ -5,6 +5,7 @@
 pub mod across;
 pub mod credential;
 mod health;
+pub mod hub;
 mod keepalive;
 pub mod login;
 pub mod login_flow;

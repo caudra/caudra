@@ -2378,6 +2378,7 @@ mod agents;
 mod connect;
 mod directory;
 mod headless;
+mod hub_accounts;
 mod limits;
 #[cfg(unix)]
 mod mail;

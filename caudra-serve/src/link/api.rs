@@ -21,7 +21,7 @@ use url::{Url, form_urlencoded};
 
 #[cfg(test)]
 use super::registry::node_id;
-use super::{LinkHub, NodeKind, memory_api};
+use super::{LinkHub, NodeKind, hub_accounts, memory_api};
 use crate::Peer;
 use crate::access::Scope;
 use crate::auth::Principal;
@@ -164,9 +164,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(INVITATIONS_PATH, post(invite))
         .route(NODE_PATH, patch(change).delete(revoke))
         .merge(memory_api::routes())
+        .merge(hub_accounts::routes())
 }
 
-fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {
+pub(super) fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {
     state.nodes.links().map_err(|unavailable| {
         Box::new((StatusCode::SERVICE_UNAVAILABLE, format!("{unavailable}\n")).into_response())
     })
