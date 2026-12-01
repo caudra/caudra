@@ -1717,7 +1717,7 @@ test("Present shows a drawing's frames as slides in number order, moved by keys,
     await page.keyboard.press("Escape")
     await expect(present).toHaveCount(0)
   }, ADDED_SLIDE)
-  expect(slide.texts).toEqual([selectionBlock(path, [INTRO_BOX, CROSSING_ARROW, INTRO, GOALS_SPILL])])
+  expect(slide.texts, "the slide lists what it shows, not the bar Goals holds and clips").toEqual([selectionBlock(path, [INTRO_BOX, CROSSING_ARROW, INTRO])])
   expect(aspect(slide.pictures[0]), "the slide's picture, clipped to its frame").toBeCloseTo(1, 1)
   expect(await readFile(path, "utf8")).toBe(text)
   expect(errors).toEqual([])

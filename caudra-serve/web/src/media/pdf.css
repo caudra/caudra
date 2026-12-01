@@ -10,12 +10,26 @@
   min-height: 0;
 }
 .pdf-stage {
+  position: relative;
   flex: 1;
   min-width: 0;
   overflow: auto;
+  overflow-anchor: none;
   padding: 1rem;
   background: var(--muted);
   overscroll-behavior: contain;
+  outline: none;
+}
+.pdf-stage:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ring);
+}
+.pdf-slot {
+  margin: 0 auto;
+  background: white;
+  box-shadow: 0 1px 8px #0002;
+}
+.pdf-slot + .pdf-slot {
+  margin-top: 1rem;
 }
 .pdf-page {
   position: relative;
@@ -23,6 +37,8 @@
   flex-shrink: 0;
   background: white;
   color: black;
+}
+.pdf-thumbnail .pdf-page {
   box-shadow: 0 1px 8px #0002;
 }
 .pdf-page canvas {
@@ -35,6 +51,7 @@
   pointer-events: none;
 }
 .pdf-thumbnails {
+  position: relative;
   flex-shrink: 0;
   width: 116px;
   overflow-y: auto;
@@ -77,9 +94,14 @@
     padding: 0;
     overflow: visible;
   }
+  .pdf-stage .pdf-slot:not([data-current]) {
+    display: none;
+  }
+  .pdf-stage .pdf-slot,
   .pdf-stage .pdf-page {
     width: 100% !important;
     height: auto !important;
+    margin: 0;
     box-shadow: none;
   }
   .pdf-stage .textLayer {

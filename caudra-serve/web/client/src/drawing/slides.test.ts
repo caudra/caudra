@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 
 import { byteLength } from "@/composer/draft"
 import { drawingFileOf, openDrawing, readOnlyReasons } from "./scene"
-import { slideElements, slideFile, slidesOf } from "./slides"
+import { shownOnSlide, slideElements, slideFile, slidesOf } from "./slides"
 
 const SIDE = 100
 /** As many shapes as one slide draws, and twice as many are too much work to draw. */
@@ -55,6 +55,25 @@ describe("slideElements", () => {
     const upright = box("upright", SIDE + 5, -SIDE / 2, { width: 10, height: 2 * SIDE })
     const elements = [frame("f", "1", 0, 0), upright, { ...upright, id: "turned", angle: Math.PI / 2 }]
     expect(ids(slideElements(elements, slidesOf(elements)[0]))).toEqual(["f", "turned"])
+  })
+})
+
+describe("shownOnSlide", () => {
+  test("a slide shows its frame, what the frame holds, free shapes and arrows over it, and their labels, but not another frame or what it holds and clips", () => {
+    const elements = [
+      frame("f", "1", 0, 0),
+      frame("other", "2", -SIDE, 0),
+      box("held", 10, 10, { frameId: "f" }),
+      { id: "heldLabel", type: "text", x: 12, y: 12, width: 5, height: 5, containerId: "held" },
+      box("free", 50, 50),
+      { id: "arrow", type: "arrow", x: 50, y: 50, width: 3 * SIDE, height: 0, frameId: null },
+      box("spill", -20, 20, { width: 50, frameId: "other" }),
+      { id: "spillLabel", type: "text", x: 5, y: 22, width: 5, height: 5, containerId: "spill" },
+      box("gone", 20, 20, { frameId: "f", isDeleted: true }),
+    ]
+    const [slide] = slidesOf(elements)
+    expect(ids(slideElements(elements, slide)), "the picture still prices everything over the frame").toContain("spill")
+    expect(ids(shownOnSlide(elements, slide))).toEqual(["f", "held", "heldLabel", "free", "arrow"])
   })
 })
 

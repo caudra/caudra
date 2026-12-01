@@ -159,8 +159,8 @@ test("a PDF's notes keep their place on a turned, cropped page, show from the li
   const pdfRow = tree.getByRole("treeitem", { name: PDF_ROW })
   const viewer = page.getByTestId("pdf-viewer").filter({ visible: true })
   const pageNumber = viewer.getByRole("spinbutton", { name: "Page number" })
-  const shown = viewer.getByTestId("pdf-page")
-  const marks = viewer.getByTestId("pdf-marks")
+  const shown = viewer.locator('[data-testid="pdf-page"][data-current]')
+  const marks = shown.getByTestId("pdf-marks")
   const note = page.getByRole("textbox", { name: "Note 1", exact: true })
   const stale = page.getByRole("status").filter({ hasText: PDF_CHANGED })
 
@@ -190,6 +190,7 @@ test("a PDF's notes keep their place on a turned, cropped page, show from the li
   await expect(note).toHaveValue(NOTE_TEXT)
   await expect(shown.locator(".textLayer")).toContainText(FIRST_HEADING)
   await expect(marks).toHaveCount(0)
+  await expect(viewer.locator('[data-page="2"]').getByTestId("pdf-marks"), "a note's marks show on its page while another is current").toHaveCount(1)
   const show = page.getByRole("button", { name: "Show note 1", exact: true })
   await show.hover()
   await show.focus()
