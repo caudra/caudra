@@ -3,7 +3,7 @@
 //! its unsent prompts. A hash a call's input or a tool's free-form answer names is no reference,
 //! so no session gets another session's file by naming its hash.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -18,6 +18,7 @@ use caudra_storage::sessions::{SessionDatabase, SessionError};
 use tracing::warn;
 
 use crate::session::live_media::{self, Served};
+use crate::tools::native::batch::child_parent;
 use crate::types::ToolOutput;
 use crate::{StoredSession, history_tool_call_ids};
 
@@ -69,10 +70,11 @@ impl ShownMedia {
     }
 
     /// What the conversation the session stands at shows: its transcript across the seams
-    /// compaction recorded, the subagent tasks it did not leave behind, and the results of their
-    /// calls. The turns a rewind, revert or fork stepped away from stay stored for an undo and
-    /// show nothing until it comes, and a seam guessed from store order may lead to them. A result
-    /// the open run saved before its turn was written belongs to no turn yet, and shows.
+    /// compaction recorded, the subagent streams a call it reaches launched, and the results of
+    /// the calls those reach. The turns a rewind, revert or fork stepped away from stay stored
+    /// for an undo and show nothing until it comes, and a seam guessed from store order may lead
+    /// to them. A result no reached call owns shows nothing: a run's results are its own until
+    /// it stores its transcript, and [`live_media`] grants them while it runs.
     fn of_session(session: &StoredSession) -> Self {
         let messages = session.messages();
         let head = resolve_history_head(
@@ -84,33 +86,39 @@ impl ShownMedia {
             warn!(session_id = %session.id, %error, "showing no media of a conversation that cannot be read");
             Vec::new()
         });
-        let mut left = history_tool_call_ids(messages);
-        for call in history_tool_call_ids(&transcript) {
-            left.remove(&call);
-        }
-        let left_tasks: HashSet<String> = session
-            .subagents()
-            .iter()
-            .filter(|task| {
-                iter::once(&task.tool_use_id)
-                    .chain(&task.parent_tool_use_id)
-                    .chain(&task.root_tool_use_id)
-                    .any(|call| left.contains(call))
-            })
-            .flat_map(|task| iter::once(&task.tool_use_id).chain(&task.parent_tool_use_id))
-            .cloned()
-            .collect();
         let mut shown = Self::default();
         shown.items(&transcript);
-        for (task, items) in session.subagent_messages() {
-            if left.contains(task) || left_tasks.contains(task) {
-                left.extend(history_tool_call_ids(items));
-            } else {
+        let mut reached = history_tool_call_ids(&transcript);
+        let launched_by: HashMap<&str, &str> = session
+            .subagents()
+            .iter()
+            .filter_map(|task| {
+                Some((
+                    task.tool_use_id.as_str(),
+                    task.parent_tool_use_id.as_deref()?,
+                ))
+            })
+            .collect();
+        let mut unreached: Vec<_> = session.subagent_messages().iter().collect();
+        loop {
+            let (launched, rest): (Vec<_>, Vec<_>) =
+                unreached.into_iter().partition(|(stream, _)| {
+                    ran_within(stream, &reached)
+                        || launched_by
+                            .get(stream.as_str())
+                            .is_some_and(|call| ran_within(call, &reached))
+                });
+            if launched.is_empty() {
+                break;
+            }
+            for (_, items) in launched {
+                reached.extend(history_tool_call_ids(items));
                 shown.items(items);
             }
+            unreached = rest;
         }
         for (call, output) in session.tool_outputs() {
-            if !left.contains(call) {
+            if ran_within(call, &reached) {
                 shown.output(output);
             }
         }
@@ -261,6 +269,11 @@ pub fn saved_sessions_show(
         }
     }
     Ok(false)
+}
+
+/// Whether `call` is one of `calls` or a call one of them ran, at any depth.
+fn ran_within(call: &str, calls: &HashSet<String>) -> bool {
+    iter::successors(Some(call), |call| child_parent(call)).any(|call| calls.contains(call))
 }
 
 fn remember(kept: Remembered) {

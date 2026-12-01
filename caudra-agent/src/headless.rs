@@ -1044,7 +1044,8 @@ impl SessionStore {
     }
 
     /// Merges what the run left in `history` and the subagents' histories,
-    /// and covers it with a barrier. Saves submitted during the run carry
+    /// and covers it with a barrier. The run's results are its turns' from
+    /// here, so their live grants go. Saves submitted during the run carry
     /// no transcript: storage holds a run only once this barrier answers,
     /// which is what an ACP replay's [`SavedRun`] fence promises.
     fn stage_turn(
@@ -1054,7 +1055,9 @@ impl SessionStore {
         permissions: &PermissionManager,
     ) -> Result<Barrier, SessionError> {
         self.stage(history, None, model_spec, permissions)?;
-        Ok(self.barrier())
+        let barrier = self.barrier();
+        self.live_media.stored();
+        Ok(barrier)
     }
 
     /// Merges what the run left in `history` and the subagents' histories
@@ -1384,7 +1387,8 @@ impl SessionStore {
     /// waiting for the write: its failure reaches the next barrier. The error
     /// returned here is one the save could not even be queued for. The media a
     /// running call shows the session's clients is granted to them before they
-    /// see it, and a settled call's grant goes once its result's save is queued.
+    /// see it, and a settled call's grant gives way to its result's once the
+    /// result's save is queued.
     fn record_event(&mut self, envelope: &Envelope) -> Result<(), SessionError> {
         let recorded = self.record(envelope);
         self.live_media.observe(envelope);
@@ -7160,8 +7164,10 @@ mod tests {
         .is_empty()
     }
 
+    /// A settled call's result stays granted past the end of its run, until the save of the
+    /// transcript whose turn owns it is queued, which then shows it.
     #[test]
-    fn a_settled_calls_saved_result_stands_in_for_its_live_grant() {
+    fn a_settled_calls_result_is_granted_until_its_turn_is_stored() {
         let tmp = TempDir::new().unwrap();
         let mut store = store_in(&tmp);
         rendered_live(&mut store);
@@ -7174,18 +7180,53 @@ mod tests {
             calls: vec![live_page_call()],
             ..CodeOutput::default()
         });
+        for event in [
+            AgentEvent::ToolDone(Box::new(done)),
+            AgentEvent::Error {
+                message: String::new(),
+            },
+        ] {
+            store
+                .record_event(&Envelope {
+                    event,
+                    subagent: None,
+                    run_id: 0,
+                    task: None,
+                })
+                .unwrap();
+        }
+        assert!(
+            page_granted(&tmp),
+            "a settled call's result is granted until its turn is stored"
+        );
 
+        let history = History::new(vec![
+            Message::user(PROMPT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    LIVE_CALL,
+                    "code",
+                    serde_json::json!({}),
+                )],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: LIVE_CALL.into(),
+                    content: String::new(),
+                    is_error: false,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            },
+        ]);
         store
-            .record_event(&Envelope {
-                event: AgentEvent::ToolDone(Box::new(done)),
-                subagent: None,
-                run_id: 0,
-                task: None,
-            })
+            .record_turn(&history, MODEL_SPEC.into(), &permission_manager())
             .unwrap();
 
         assert!(!page_granted(&tmp));
-        store.writer.flushed().recv().unwrap().unwrap();
         assert!(
             saved_session_shows(
                 &SessionDatabase::open(&StateDir::from_path(tmp.path().to_path_buf())).unwrap(),
@@ -7194,7 +7235,7 @@ mod tests {
                 Served::Page,
             )
             .unwrap(),
-            "the save queued before the grant went names the page"
+            "the stored turn shows the page"
         );
     }
 

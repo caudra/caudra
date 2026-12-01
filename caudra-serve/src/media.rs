@@ -781,6 +781,10 @@ mod tests {
     const PLAY_TICKET: &str = "play-ticket";
     const MODEL: &str = "test/model";
     const CALL: &str = "media-call";
+    const TASK_CALL: &str = "task-call";
+    const CHILD_CALL: &str = "child-call";
+    const TASK_TOOL: &str = "task";
+    const CODE_TOOL: &str = "code";
     const SAVED_PATH: &str = "saved.bin";
     const FIXTURE_BYTES: &[u8] = b"hello";
     const FIXTURE_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -852,8 +856,10 @@ mod tests {
         path.replacen(SELF_PREFIX, SELF_FRAME_PREFIX, 1)
     }
 
+    /// Saves a session whose one turn's call `CALL` produced `output`.
     fn save(server: &TestServer, output: ToolOutput) -> SessionId {
         let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+        push(&mut session, call_turn(CALL, html_render::NAME));
         session.insert_tool_output(CALL.into(), output);
         SessionDatabase::open_state(&server.state_dir)
             .unwrap()
@@ -1354,6 +1360,7 @@ mod tests {
             .unwrap()
             .save(&session, None)
             .unwrap();
+        push(&mut session, call_turn(CALL, html_render::NAME));
         session.insert_tool_output(
             CALL.into(),
             ToolOutput::HtmlRender {
@@ -1653,6 +1660,7 @@ mod tests {
         let mut session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
         let live = LiveMedia::new(server.state_dir.clone(), session.id);
         if saved {
+            push(&mut session, call_turn(CALL, CODE_TOOL));
             session.insert_tool_output(
                 CALL.into(),
                 ToolOutput::Code(CodeOutput {
@@ -1851,6 +1859,52 @@ mod tests {
             .unwrap()
             .save(&session, None)
             .unwrap();
+
+        opened(&server, &path)
+    }
+
+    enum Child {
+        Launched,
+        CutOff,
+        ForkedBeforeLaunch,
+    }
+
+    /// A child's result opens only when a turn the session stands at launched the child and the
+    /// child's stored stream made the call. A child cut off before its stream was stored, and a
+    /// fork taken before a legacy child's launch that copied its stream, open it to neither a
+    /// fresh ticket nor a download, though the hidden session it came from shows it.
+    #[test_case(Child::Launched => [StatusCode::OK; 2]; "a_child_the_session_launched")]
+    #[test_case(Child::CutOff => [StatusCode::NOT_FOUND; 2]; "a_child_cut_off_before_its_stream_was_stored")]
+    #[test_case(Child::ForkedBeforeLaunch => [StatusCode::NOT_FOUND; 2]; "a_fork_before_a_legacy_childs_launch")]
+    fn a_childs_page_opens_only_from_a_launch_the_session_reaches(child: Child) -> [StatusCode; 2] {
+        let (server, host) = TestServer::start_restricted();
+        let media = MediaStore::new(&server.state_dir)
+            .put(HTML.as_bytes())
+            .unwrap();
+        let path = html_render::url(&media);
+        let cwd = server.state_dir.path().to_str().unwrap();
+        let mut source = StoredSession::new(MODEL, cwd);
+        push(&mut source, call_turn(TASK_CALL, TASK_TOOL));
+        let stream = History::new(call_turn(CHILD_CALL, html_render::NAME)).into_items();
+        source.set_subagent_history(TASK_CALL.into(), stream.clone(), None);
+        source.insert_tool_output(CHILD_CALL.into(), rendered(media.clone()));
+        let mut viewed = StoredSession::new(MODEL, cwd);
+        match child {
+            Child::Launched => {}
+            Child::CutOff => push(&mut viewed, call_turn(TASK_CALL, TASK_TOOL)),
+            Child::ForkedBeforeLaunch => {
+                push(&mut viewed, call_turn(CALL, html_render::NAME));
+                viewed.set_subagent_history(TASK_CALL.into(), stream, None);
+            }
+        }
+        viewed.insert_tool_output(CHILD_CALL.into(), rendered(media));
+        let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        database.save(&source, None).unwrap();
+        database.save(&viewed, None).unwrap();
+        host.show_only([match child {
+            Child::Launched => source.id,
+            Child::CutOff | Child::ForkedBeforeLaunch => viewed.id,
+        }]);
 
         opened(&server, &path)
     }

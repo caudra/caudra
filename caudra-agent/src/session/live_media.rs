@@ -1,6 +1,7 @@
 //! Media a running `code` call has shown its session's clients, which no save names until the
-//! call settles. A server serving stored files asks here for what its stored sessions do not name
-//! yet, so a page a snippet rendered opens while the snippet still runs.
+//! call settles, and the media of the results a run settled, which no stored turn owns until the
+//! run stores its transcript. A server serving stored files asks here for what its stored
+//! sessions do not show yet, so a page a snippet rendered opens while the snippet still runs.
 
 use std::iter;
 use std::sync::{Mutex, MutexGuard};
@@ -32,6 +33,7 @@ struct Grant {
     session: SessionId,
     call: String,
     media: ShownMedia,
+    settled: bool,
 }
 
 fn grants() -> MutexGuard<'static, Vec<Grant>> {
@@ -47,9 +49,10 @@ pub fn publishers(dir: &StateDir, hash: &MediaHash, served: Served) -> Vec<Sessi
         .collect()
 }
 
-/// The grants of one session, which last while it runs here: a call's go when its result is
-/// saved or it is abandoned, and all of them when the run ends, the conversation moves, or the
-/// session closes.
+/// The grants of one session, which last while it runs here. A running call's grant gives way
+/// to its result's when it settles and goes when it is abandoned or the run ends; a result's
+/// goes once the run's transcript, whose turns own it, is queued for its save. All of them go
+/// when the conversation moves or the session closes.
 pub struct LiveMedia {
     dir: StateDir,
     session: SessionId,
@@ -66,14 +69,17 @@ impl LiveMedia {
     pub fn observe(&self, envelope: &Envelope) {
         match &envelope.event {
             AgentEvent::CodeProgress(progress) => self.publish(&progress.id, &progress.call),
-            AgentEvent::ToolDone(done) => self.settle(&done.id),
+            AgentEvent::ToolDone(done) => {
+                self.settle(&done.id);
+                self.grant(&done.id, ShownMedia::of_output(&done.output), true);
+            }
             AgentEvent::ToolAbandoned { id, .. } => self.settle(id),
             event
                 if envelope.subagent.is_none()
                     && envelope.task.is_none()
                     && run_end(event).is_some() =>
             {
-                self.clear();
+                grants().retain(|grant| !(self.owns(grant) && !grant.settled));
             }
             _ => {}
         }
@@ -81,6 +87,12 @@ impl LiveMedia {
 
     pub fn clear(&self) {
         grants().retain(|grant| !self.owns(grant));
+    }
+
+    /// Drops the grants of settled results once the save of the transcript whose turns own them
+    /// is queued.
+    pub fn stored(&self) {
+        grants().retain(|grant| !(self.owns(grant) && grant.settled));
     }
 
     /// Grants the media the tool `call` reached produced, and never a hash the snippet only
@@ -93,14 +105,17 @@ impl LiveMedia {
         else {
             return;
         };
-        let media = ShownMedia::of_output(output);
+        self.grant(id, ShownMedia::of_output(output), false);
+    }
+
+    fn grant(&self, id: &str, media: ShownMedia, settled: bool) {
         if media.is_empty() {
             return;
         }
         let mut grants = grants();
         match grants
             .iter_mut()
-            .find(|grant| self.owns(grant) && grant.call == id)
+            .find(|grant| self.owns(grant) && grant.call == id && grant.settled == settled)
         {
             Some(grant) => grant.media.extend(media),
             None => grants.push(Grant {
@@ -108,12 +123,13 @@ impl LiveMedia {
                 session: self.session,
                 call: id.to_owned(),
                 media,
+                settled,
             }),
         }
     }
 
     /// Drops the grants of call `id` and of every call a batch `id` ran, whose results its own
-    /// result saves.
+    /// result holds.
     fn settle(&self, id: &str) {
         grants().retain(|grant| !(self.owns(grant) && ran_within(&grant.call, id)));
     }
@@ -169,9 +185,8 @@ mod tests {
         }
     }
 
-    /// A `code` call `id` whose hosted tool rendered `PAGE` from an input naming `FILE`.
-    fn rendered(id: &str) -> Envelope {
-        let output = ToolOutput::HtmlRender {
+    fn page() -> ToolOutput {
+        ToolOutput::HtmlRender {
             media: StoredMedia {
                 sha256: hash(PAGE),
                 bytes: 1,
@@ -180,7 +195,12 @@ mod tests {
             },
             title: None,
             bytes: 1,
-        };
+        }
+    }
+
+    /// A `code` call `id` whose hosted tool rendered `PAGE` from an input naming `FILE`.
+    fn rendered(id: &str) -> Envelope {
+        let output = page();
         envelope(AgentEvent::CodeProgress(Box::new(CodeProgressEvent {
             id: id.to_owned(),
             index: 0,
@@ -270,6 +290,28 @@ mod tests {
             publishers(&dir, &hash(PAGE), Served::Page).is_empty(),
             "{SETTLED}"
         );
+    }
+
+    /// A result the run settled is granted past the run's end, until the save of the transcript
+    /// whose turns own it is queued.
+    #[test]
+    fn a_settled_result_is_granted_until_its_transcript_is_stored() {
+        let tmp = TempDir::new().unwrap();
+        let dir = state_dir(&tmp);
+        let session = SessionId::generate();
+        let live = LiveMedia::new(dir.clone(), session);
+        let mut done = ToolDoneEvent::success(CALL.into(), Arc::from("render"), "done");
+        done.output = page();
+
+        live.observe(&envelope(AgentEvent::ToolDone(Box::new(done))));
+        live.observe(&envelope(AgentEvent::Error {
+            message: "failed".into(),
+        }));
+        let after_the_run = publishers(&dir, &hash(PAGE), Served::Page);
+        live.stored();
+
+        assert_eq!(after_the_run, vec![session]);
+        assert!(publishers(&dir, &hash(PAGE), Served::Page).is_empty());
     }
 
     #[test]
