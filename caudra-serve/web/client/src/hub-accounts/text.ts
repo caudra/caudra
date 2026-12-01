@@ -15,7 +15,7 @@ const PROVIDER_NAMES: Record<string, string> = {
 export const METHOD_LABELS: Record<LoginMethod, string> = { subscription: "Subscription", device: "Device code", browser: "Browser", api_key: "API key" }
 export const KEY_OPTIONAL = "Key optional"
 export const SOURCE_LABELS: Record<LoginChoice["source"], string> = { built_in: "Built-in", custom: "Custom", catalog: "Catalog" }
-export const KIND_LABELS: Record<HubAccountKind, string> = { subscription: "Subscription", api_key: "API key" }
+export const KIND_LABELS: Record<HubAccountKind, string> = { subscription: "Subscription", api_key: "API key", keyless: "No key" }
 export const LOGIN_ENDED: Record<Exclude<Login["state"], "pending" | "in_progress" | "done">, string> = {
   cancelled: "The login was cancelled.",
   expired: "The login expired before it finished.",
@@ -33,6 +33,56 @@ export const HUB_READING_STATES: Record<Exclude<HubReading["state"], "read" | "f
 export const READING_NOW = "Reading…"
 export const NEVER_LENT = "Never lent"
 export const NEVER_LENT_DETAIL = "A Copilot account signs in with its GitHub token, which a hub never lends."
+
+/** The protocols a custom provider speaks, as providers.toml spells them. */
+export const PROTOCOL_LABELS: Record<string, string> = {
+  openai: "OpenAI Chat Completions",
+  "openai-responses": "OpenAI Responses",
+  anthropic: "Anthropic Messages",
+  google: "Google Gemini",
+}
+export const sendsTo = (baseUrl: string) => `Sends to ${baseUrl}`
+/** The most custom providers a node takes from the hub, as the hub's link bounds them. */
+const MAX_HUB_PROVIDERS = 8
+const REFUSALS: Record<string, string> = {
+  slug_taken: "the node has a provider of its own under this name",
+  unsupported_version: "the node runs a Caudra that reads another shape of provider",
+  invalid_slug: "its name is not a valid provider name",
+  invalid_name: "its name is empty or too long",
+  unknown_protocol: "the node does not know its protocol",
+  invalid_base_url: "its base URL is not one the node accepts",
+  invalid_models: "it declares too many models, or a model name that is too long",
+  too_many_providers: `the node takes at most ${MAX_HUB_PROVIDERS} custom providers from this server`,
+}
+/** Why the node refused one of the hub's custom providers, for the node's accounts page. */
+export const refusedBecause = (provider: string, code: string) => `The node refused ${provider}: ${REFUSALS[code] ?? code}.`
+
+export const BASE_URL_EMPTY = "Enter the address the provider's API answers at."
+export const BASE_URL_SCHEME = "Use an http:// or https:// address."
+export const BASE_URL_SECRET = "Leave the user name, password, query, and fragment out of the address. Give a key in the API key field."
+const MAX_MODEL_COUNT = 32
+
+/** Why `url` cannot be a custom provider's base URL, or null when it may be one. The hub checks it again. */
+export function baseUrlProblem(url: string): string | null {
+  const given = url.trim()
+  if (given === "") return BASE_URL_EMPTY
+  let parsed: URL
+  try {
+    parsed = new URL(given)
+  } catch {
+    return BASE_URL_SCHEME
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return BASE_URL_SCHEME
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "" || given.endsWith("?") || given.endsWith("#")) return BASE_URL_SECRET
+  return null
+}
+
+/** The model names in `text`, split at commas, spaces, and line breaks. */
+export function parsedModels(text: string): string[] {
+  return [...new Set(text.split(/[\s,]+/).filter(Boolean))]
+}
+
+export const tooManyModels = (models: readonly string[]) => (models.length > MAX_MODEL_COUNT ? `Declare at most ${MAX_MODEL_COUNT} models, or none to ask the endpoint.` : null)
 
 export function providerName(provider: string): string {
   return PROVIDER_NAMES[provider] ?? provider

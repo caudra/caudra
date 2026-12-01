@@ -5,7 +5,7 @@
 //! replace one node's list, against the revision it was read at.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,12 +18,13 @@ use axum::{Extension, Json, Router};
 use caudra_config::providers::ProvidersConfig;
 use caudra_link::LinkError;
 use caudra_link::control::{
-    HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, LeasedSecret,
-    MAX_CONTROL_MESSAGE, Message, QuotaWindowReading,
+    HUB_PROVIDER_VERSION, HubAccount, HubAccountKind as WireKind, HubProvider, LeaseGrant,
+    LeaseOutcome, LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_PROVIDERS, Message,
+    QuotaWindowReading, RefusedProvider,
 };
 use caudra_link::identity::{Encoded, Locator};
 use caudra_providers::accounts::hub::{
-    HubAccountKind, Lease, VaultAccount, leasable, lend as lend_from_vault, vault,
+    HubAccountKind, Lease, VaultAccount, custom_provider, leasable, lend as lend_from_vault, vault,
 };
 use caudra_providers::accounts::login_flow::{LoginRequest, Subscription};
 use caudra_storage::accounts::AccountName;
@@ -35,6 +36,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::task;
 
+use super::hub_providers::{self, HUB_PROVIDERS_PATH};
 use super::lease_work::Lent;
 use super::vault_quota::HubReading;
 use super::{LinkHub, blocking};
@@ -120,6 +122,8 @@ pub(crate) struct HubAccountsStore {
     /// Moves each time a node's accounts change or are taken off it, so a
     /// lease authorized before the change is checked again before it goes.
     generations: Mutex<HashMap<String, u64>>,
+    /// The hub's custom providers each node last refused.
+    refusals: Mutex<HashMap<String, Vec<RefusedProvider>>>,
 }
 
 /// One node's latest reading of an account's quota.
@@ -150,7 +154,29 @@ impl HubAccountsStore {
             changed: watch::Sender::new(0),
             readings: Mutex::default(),
             generations: Mutex::default(),
+            refusals: Mutex::default(),
         })
+    }
+
+    /// Keeps which of the hub's custom providers node `id` refused last,
+    /// in memory only.
+    pub(crate) fn note_refused(&self, id: &str, mut refused: Vec<RefusedProvider>) {
+        refused.truncate(MAX_HUB_PROVIDERS);
+        let mut refusals = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
+        if refused.is_empty() {
+            refusals.remove(id);
+        } else {
+            refusals.insert(id.to_owned(), refused);
+        }
+    }
+
+    fn refused(&self, id: &str) -> Vec<RefusedProvider> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Where node `id`'s accounts stand: moves with each change to them.
@@ -398,6 +424,8 @@ pub(super) struct Lending {
     pub tenure: Option<Locator>,
     pub accounts: Vec<HubAccount>,
     pub keys: BTreeMap<(String, String), String>,
+    /// The hub's own custom providers `accounts` belong to.
+    pub providers: Vec<HubProvider>,
 }
 
 /// What node `id` may use now, as its links tell it: nothing while this
@@ -431,6 +459,7 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
             kind: wire_kind(account.kind),
         });
     }
+    lending.providers = definitions(&lending.accounts);
     Ok(lending)
 }
 
@@ -438,7 +467,30 @@ fn wire_kind(kind: HubAccountKind) -> WireKind {
     match kind {
         HubAccountKind::Subscription => WireKind::Subscription,
         HubAccountKind::ApiKey => WireKind::ApiKey,
+        HubAccountKind::Keyless => WireKind::Keyless,
     }
+}
+
+/// The definition of each of the hub's own custom providers that one of
+/// `accounts` belongs to, which a node needs to use it.
+fn definitions(accounts: &[HubAccount]) -> Vec<HubProvider> {
+    let config = ProvidersConfig::load();
+    let slugs: BTreeSet<&str> = accounts
+        .iter()
+        .map(|account| account.provider.as_str())
+        .collect();
+    slugs
+        .into_iter()
+        .filter_map(|slug| custom_provider(&config, slug))
+        .map(|defined| HubProvider {
+            version: HUB_PROVIDER_VERSION,
+            name: defined.name,
+            protocol: defined.protocol.as_str().to_owned(),
+            base_url: defined.base_url,
+            models: defined.models,
+            slug: defined.slug,
+        })
+        .collect()
 }
 
 /// The tenure in which each paired node lets this hub manage it, as it
@@ -463,19 +515,23 @@ pub(super) fn managed_in(links: &LinkHub, id: &str) -> Result<Option<Locator>, L
 /// each account told as the kind that takes the most room, so a change of
 /// kind never pushes it over.
 pub(super) fn fits(assigned: &[Assignment]) -> bool {
-    Message::HubAccounts {
-        tenure: Some(MEASURED_TENURE),
-        accounts: assigned
-            .iter()
-            .map(|held| HubAccount {
-                provider: held.provider.clone(),
-                account: held.account.to_string(),
-                kind: WireKind::Subscription,
-            })
-            .collect(),
-    }
-    .encode()
-    .is_ok()
+    let accounts: Vec<HubAccount> = assigned
+        .iter()
+        .map(|held| HubAccount {
+            provider: held.provider.clone(),
+            account: held.account.to_string(),
+            kind: WireKind::Subscription,
+        })
+        .collect();
+    let providers = definitions(&accounts);
+    providers.len() <= MAX_HUB_PROVIDERS
+        && Message::HubAccounts {
+            tenure: Some(MEASURED_TENURE),
+            accounts,
+            providers,
+        }
+        .encode()
+        .is_ok()
 }
 
 /// The name of an account node `id` may be lent now, with the tenure of
@@ -590,6 +646,9 @@ pub(crate) struct ListedAccount {
     pub usage: Option<NodeReading>,
     #[serde(flatten)]
     pub thresholds: Thresholds,
+    /// Where a custom provider of the hub's sends its requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -605,6 +664,9 @@ pub(crate) struct HubAccountsReply {
     /// more than one machine, while one of the node's does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// The hub's custom providers the node last refused, with why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedProvider>,
 }
 
 #[derive(Deserialize)]
@@ -618,6 +680,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(HUB_ACCOUNTS_PATH, get(read).put(replace))
         .route(FLEET_ACCOUNTS_PATH, get(fleet))
         .route(FLEET_REFRESH_PATH, post(refresh_fleet))
+        .route(HUB_PROVIDERS_PATH, post(hub_providers::add))
 }
 
 /// The share of quota left below which the hub's switching prefers another
@@ -656,6 +719,8 @@ pub(crate) struct FleetAccount {
     pub hub_reading: Option<HubReading>,
     #[serde(flatten)]
     pub thresholds: Thresholds,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -698,6 +763,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                     hub_reading: (account.kind == HubAccountKind::Subscription)
                         .then(|| quota.reading(&key, now_ms)),
                     thresholds: thresholds(&config, &account.provider),
+                    base_url: base_url(&config, &account.provider),
                     leasable: leasable(&account.provider),
                     provider: account.provider,
                     account: account.account.to_string(),
@@ -925,15 +991,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
     };
     let mut accounts: Vec<ListedAccount> = stored
         .iter()
-        .map(|account| {
-            listed(
-                account,
-                &assigned,
-                &shared,
-                usage,
-                thresholds(&config, &account.provider),
-            )
-        })
+        .map(|account| listed(account, &assigned, &shared, usage, &config))
         .collect();
     accounts.extend(
         assigned
@@ -952,6 +1010,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
                 shared_with: shared.get(held).copied().unwrap_or_default(),
                 usage: usage(held),
                 thresholds: thresholds(&config, &held.provider),
+                base_url: base_url(&config, &held.provider),
             }),
     );
     let warning = accounts
@@ -970,6 +1029,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
         managed: tenures.contains_key(id),
         accounts,
         warning,
+        refused: links.hub_accounts.refused(id),
     })
 }
 
@@ -978,7 +1038,7 @@ fn listed(
     assigned: &[Assignment],
     shared: &BTreeMap<Assignment, usize>,
     usage: impl Fn(&Assignment) -> Option<NodeReading>,
-    thresholds: Thresholds,
+    config: &ProvidersConfig,
 ) -> ListedAccount {
     let key = Assignment {
         provider: account.provider.clone(),
@@ -992,6 +1052,13 @@ fn listed(
         assigned: assigned.contains(&key),
         shared_with: shared.get(&key).copied().unwrap_or_default(),
         usage: usage(&key),
-        thresholds,
+        thresholds: thresholds(config, &account.provider),
+        base_url: base_url(config, &account.provider),
     }
+}
+
+/// Where requests to `provider` go when it is one of the hub's own custom
+/// providers.
+fn base_url(config: &ProvidersConfig, provider: &str) -> Option<String> {
+    custom_provider(config, provider).map(|defined| defined.base_url)
 }

@@ -378,6 +378,9 @@ pub(crate) fn credential_spec_in(slug: &str, data: &Current) -> Result<Credentia
             ..CredentialSpec::default()
         });
     }
+    if config.is_hub_defined(slug) {
+        return Ok(CredentialSpec::default());
+    }
     if let Some(definition) = definition.filter(|_| custom::base_kind(slug).is_some()) {
         return Ok(CredentialSpec {
             env_vars: definition.api_key_env.iter().cloned().collect(),

@@ -15,6 +15,7 @@
   "node-settings": "serve#node-settings",
   "hub-sign-in": "accounts#accounts-from-a-hub",
   "hub-sign-in-enterprise": "providers#copilot-enterprise",
+  "hub-custom-provider": "serve#custom-providers",
   "integrations": "integrations#connect-a-service",
   "github": "integrations#github",
   "gitlab": "integrations#gitlab",

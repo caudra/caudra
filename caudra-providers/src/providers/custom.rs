@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use flume::Sender;
@@ -46,6 +47,25 @@ fn protocol_kind(protocol: Protocol) -> ProviderKind {
 /// omits the `opencode` slugs and would let them shadow the builtin.
 fn is_builtin_slug(slug: &str) -> bool {
     ManifestRegistry::get(slug).is_some()
+}
+
+/// `slug`'s entry in `config` when it is a custom provider of this
+/// machine's own: one no built-in, dynamic, or hub-defined provider answers
+/// to, with a protocol and a base URL.
+pub(crate) fn own_definition<'a>(
+    slug: &str,
+    config: &'a ProvidersConfig,
+) -> Option<&'a ProviderDef> {
+    if is_builtin_slug(slug)
+        || ProviderKind::from_str(slug).is_ok()
+        || super::dynamic::display_name(slug).is_some()
+        || config.is_hub_defined(slug)
+    {
+        return None;
+    }
+    config
+        .get(slug)
+        .filter(|definition| definition.protocol.is_some() && definition.base_url.is_some())
 }
 
 pub fn base_kind(slug: &str) -> Option<ProviderKind> {

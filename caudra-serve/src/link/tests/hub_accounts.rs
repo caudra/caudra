@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use caudra_link::control::{HubAccount, HubAccountKind as WireKind, Message as ControlMessage};
+use caudra_link::control::{
+    HubAccount, HubAccountKind as WireKind, Message as ControlMessage, REFUSED_BASE_URL,
+    REFUSED_TAKEN,
+};
 use caudra_link::{HubTrust, Management};
 use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{HubCredentials, Lease};
@@ -30,6 +33,7 @@ use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::hub_accounts::{Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits};
 use crate::link::hub_leases::HubLeases;
+use crate::link::hub_providers::HUB_PROVIDERS_PATH;
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
 use crate::manage::accounts::{AccountSource, ProviderPool};
@@ -79,6 +83,15 @@ const NEVER_SET: &str = "the node's pins stayed busy";
 const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
 const NEVER_ROTATED: &str = "the node never held the hub's new key";
 const NEVER_TOLD: &str = "the node never heard its whole list";
+const DEFINED: &str = "ninfer";
+const DEFINED_PROTOCOL: &str = "openai";
+const DEFINED_URL: &str = "https://ninfer.example.com/v1";
+const UNSAFE_URL: &str = "https://ninfer.example.com/v1?key=sk";
+const KEYLESS_KIND: &str = "keyless";
+const KEYLESS_ACCOUNT: &str = "default";
+const BASE_URL_FIELD: &str = "base_url";
+const REFUSED_FIELD: &str = "refused";
+const NEVER_REFUSED: &str = "the hub never showed the node's refusal";
 /// An account name as long as a name may be, so few fill a message.
 const LONG_NAME_BYTES: usize = 60;
 
@@ -730,6 +743,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
                 kind: WireKind::ApiKey,
             })
             .collect(),
+        providers: Vec::new(),
     };
     assert!(encoded.encode().is_ok());
 }
@@ -923,4 +937,56 @@ fn simultaneous_refreshes_share_one_scan_that_the_list_shows_until_it_ends() {
     assert_eq!(during[REFRESHING_FIELD], true);
     eventually(NEVER_READ_ITSELF, || fleet(&rig)[REFRESHING_FIELD] == false);
     assert_eq!(source.asked().len(), 1);
+}
+
+fn add_provider(rig: &Rig, base_url: &str) -> Reply {
+    rig.send(
+        Method::POST,
+        HUB_PROVIDERS_PATH,
+        Some(json!({ "name": DEFINED, "protocol": DEFINED_PROTOCOL, "base_url": base_url })),
+    )
+}
+
+fn fleet_account(rig: &Rig, provider: &str) -> Value {
+    fleet(rig)[ACCOUNTS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["provider"] == provider)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// A keyless custom provider the hub adds lists as one account a node may
+/// use, with where it sends. This node shares the hub's `providers.toml`,
+/// so a provider of its own already answers to the slug: it refuses the
+/// definition, and the hub's page shows why.
+#[test]
+fn a_hub_shows_which_custom_provider_a_node_refused() {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+
+    let added = add_provider(&linked.rig, DEFINED_URL);
+    let again = add_provider(&linked.rig, DEFINED_URL);
+    let unsafe_url = add_provider(&linked.rig, UNSAFE_URL);
+
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(unsafe_url.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = serde_json::from_str(&unsafe_url.body).unwrap();
+    assert_eq!(body[KIND_FIELD], REFUSED_BASE_URL);
+    let listed = fleet_account(&linked.rig, DEFINED);
+    assert_eq!(listed["kind"], KEYLESS_KIND);
+    assert_eq!(listed[BASE_URL_FIELD], DEFINED_URL);
+    let before = read(&linked.rig, &linked.id);
+    let given = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&before)),
+        json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT }]),
+    );
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    eventually(NEVER_REFUSED, || {
+        let body: Value = serde_json::from_str(&read(&linked.rig, &linked.id).body).unwrap();
+        body[REFUSED_FIELD] == json!([{ "slug": DEFINED, "code": REFUSED_TAKEN }])
+    });
 }

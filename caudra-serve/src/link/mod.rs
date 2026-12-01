@@ -13,6 +13,7 @@ mod directory;
 mod headless;
 mod hub_accounts;
 mod hub_leases;
+mod hub_providers;
 mod lease_work;
 mod limits;
 mod linked;
@@ -818,12 +819,17 @@ impl LinkHub {
                         })
                         .chain(
                             (before.accounts != lending.accounts
-                                || before.tenure != lending.tenure)
+                                || before.tenure != lending.tenure
+                                || before.providers != lending.providers)
                                 .then(|| Message::HubAccounts {
                                     tenure: lending.tenure.clone(),
                                     accounts: lending.accounts.clone(),
+                                    providers: lending.providers.clone(),
                                 }),
                         );
+                    if lending.providers.is_empty() {
+                        self.hub_accounts.note_refused(id, Vec::new());
+                    }
                     for message in messages {
                         if let Err(error) = link.link.control().send(message) {
                             link.close(error.close_code());
@@ -1471,6 +1477,10 @@ impl LinkHub {
                             tracing::debug!(%error, "could not answer a lease request");
                         }
                     });
+                    Ok(())
+                }
+                Ok(Message::HubProvidersRefused { refused }) => {
+                    self.hub_accounts.note_refused(id, refused);
                     Ok(())
                 }
                 Ok(Message::QuotaReading {

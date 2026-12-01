@@ -4,9 +4,14 @@
 //! [`HubCredentials`] its link client installs, and only the hub ever
 //! refreshes a token.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use caudra_config::providers::{
+    Protocol, ProvidersConfig, builtin_provider, custom_provider_def, replace_hub_defined,
+};
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
     AccountId, AccountName, StoredAccountHealth, StoredSecret, list_account_providers,
@@ -17,10 +22,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::credential::AccountSecret;
+use super::registry::KEYLESS_ACCOUNT;
 use crate::AgentError;
+use crate::model_data::current;
+use crate::provider::ProviderKind;
 use crate::providers::copilot::auth::CopilotIdentity;
 use crate::providers::oauth::{RefreshReason, refresh_from_storage};
 use crate::providers::{anthropic, openai, xai};
+use crate::providers::{custom, dynamic};
 
 type Refresh = fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>;
 
@@ -34,6 +43,9 @@ const NOT_LEASABLE: &str =
 pub enum HubAccountKind {
     Subscription,
     ApiKey,
+    /// A custom provider of the hub's that runs with no key, which needs no
+    /// lease.
+    Keyless,
 }
 
 /// One account the hub stores, without its secret.
@@ -52,6 +64,75 @@ pub struct VaultAccount {
 /// Copilot token to lend in its place, so a Copilot account stays on the hub.
 pub fn leasable(provider: &str) -> bool {
     CopilotIdentity::from_slug(provider).is_none()
+}
+
+/// A custom provider of the hub's own, as a node it lends the provider's
+/// accounts to builds them: everything but a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomProvider {
+    pub slug: String,
+    pub name: String,
+    pub protocol: Protocol,
+    pub base_url: String,
+    /// The models it declares, none when the node asks the endpoint.
+    pub models: Vec<String>,
+}
+
+/// `provider` as one of the custom providers `config` defines, `None` for
+/// one Caudra or the catalog knows, or one a hub defined.
+pub fn custom_provider(config: &ProvidersConfig, provider: &str) -> Option<CustomProvider> {
+    let definition = custom::own_definition(provider, config)?;
+    Some(CustomProvider {
+        slug: provider.to_owned(),
+        name: definition
+            .display_name
+            .clone()
+            .unwrap_or_else(|| provider.to_owned()),
+        protocol: definition.protocol?,
+        base_url: definition.base_url.clone()?,
+        models: definition
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect(),
+    })
+}
+
+/// Whether this machine answers to `slug` without a hub: a built-in, a
+/// catalog provider, or one its own `providers.toml` names.
+pub fn names_own_provider(slug: &str) -> bool {
+    let config = ProvidersConfig::load();
+    ProviderKind::from_str(slug).is_ok()
+        || dynamic::display_name(slug).is_some()
+        || builtin_provider(slug).is_some()
+        || current().catalog.provider(slug).is_some()
+        || (config.get(slug).is_some() && !config.is_hub_defined(slug))
+}
+
+/// Makes `defined` the providers the managing hub defines, in this
+/// process's memory only, and rebuilds the pools of every provider that
+/// came or went. Each signs in only with what the hub lends, never with a
+/// key of this machine's.
+pub fn define_hub_providers(defined: Vec<CustomProvider>) {
+    let defined: BTreeMap<_, _> = defined
+        .into_iter()
+        .map(|provider| {
+            let definition = custom_provider_def(
+                &provider.slug,
+                provider.name,
+                provider.protocol,
+                provider.base_url,
+                provider.models,
+                false,
+            );
+            (provider.slug, definition)
+        })
+        .collect();
+    let slugs: Vec<String> = defined.keys().cloned().collect();
+    let before = replace_hub_defined(defined);
+    for slug in slugs.iter().chain(before.keys()) {
+        super::registry::invalidate(Some(slug));
+    }
 }
 
 /// One of a hub's accounts this node may use, as the node keeps it: by the
@@ -137,11 +218,35 @@ pub(crate) fn hub_credentials() -> Option<Arc<dyn HubCredentials>> {
         .clone()
 }
 
-/// Every account stored in `dir`, by provider then name. A Copilot token
-/// signs in to a subscription just as a login does.
+/// Every account stored in `dir`, by provider then name, and the one
+/// account of each of this machine's own custom providers that runs with
+/// no key. A Copilot token signs in to a subscription just as a login does.
 pub fn vault(dir: &StateDir) -> Result<Vec<VaultAccount>, AgentError> {
     let mut listed = Vec::new();
-    for provider in list_account_providers(dir)? {
+    let stored = list_account_providers(dir)?;
+    let config = ProvidersConfig::load();
+    let mut keyless: Vec<&String> = config
+        .providers
+        .iter()
+        .filter(|(slug, definition)| {
+            definition.api_key.is_none()
+                && definition.api_key_env.is_none()
+                && definition.accounts.is_empty()
+                && !stored.contains(slug)
+                && custom::own_definition(slug, &config).is_some()
+        })
+        .map(|(slug, _)| slug)
+        .collect();
+    keyless.sort();
+    if let Ok(account) = AccountName::new(KEYLESS_ACCOUNT) {
+        listed.extend(keyless.into_iter().map(|provider| VaultAccount {
+            provider: provider.clone(),
+            account: account.clone(),
+            kind: HubAccountKind::Keyless,
+            key_digest: None,
+        }));
+    }
+    for provider in stored {
         for (account, stored) in list_accounts(dir, &provider)? {
             let (kind, key_digest) = match &stored.secret {
                 StoredSecret::OAuth(_) => (HubAccountKind::Subscription, None),

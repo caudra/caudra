@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { Refused } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
-import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type Login, type LoginAnswer, type LoginChoice, type LoginMethod } from "@/hub-accounts/api"
+import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-accounts/api"
 import { useApp } from "@/store"
 
 const STALE_STATUS = 412
@@ -13,6 +13,7 @@ const READING_POLL_MS = 1_000
 const WAITING: readonly Login["state"][] = ["pending", "in_progress"]
 export const STALE_ASSIGNMENT = "The hub's accounts for this node changed since this page read them, so nothing was saved. Reload them and choose again."
 export const ASSIGNMENT_SAVED = "Saved. The node uses the accounts checked here from now on."
+export const KEY_NOT_SAVED = "The provider was added, but its key was not saved. Sign in to it with the key."
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const unpaired = (error: unknown) => error instanceof Refused && error.status === NOT_FOUND_STATUS && (error.details as { kind?: unknown } | undefined)?.kind === UNKNOWN_NODE_KIND
@@ -213,4 +214,31 @@ export function useHubLogin(pollMs = LOGIN_POLL_MS) {
   useEffect(() => cancel, [cancel])
 
   return { shown, answering, begin, askHost, answer, restart }
+}
+
+/** Adds a custom provider to the hub, then stores `key` for it as an ordinary account when one is given. `add`
+ * answers the provider's slug once both are done, and null when either failed, with `failure` saying why. */
+export function useAddProvider() {
+  const client = useApp((state) => state.hubAccountsClient)
+  const [saving, setSaving] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
+  const add = async (provider: Omit<NewProvider, "keyed">, key: string): Promise<string | null> => {
+    setSaving(true)
+    setFailure(null)
+    try {
+      const slug = await client.addProvider({ ...provider, keyed: key !== "" })
+      if (key === "") return slug
+      const login = await client.begin(slug, "api_key", false)
+      const finished = await client.finish(login.id, { api_key: key })
+      if (finished.state === "done") return slug
+      setFailure(finished.problem?.error ?? KEY_NOT_SAVED)
+      return null
+    } catch (error) {
+      setFailure(messageOf(error))
+      return null
+    } finally {
+      setSaving(false)
+    }
+  }
+  return { add, saving, failure }
 }

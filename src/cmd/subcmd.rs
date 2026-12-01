@@ -27,8 +27,9 @@ use caudra_config::decisions::{
 };
 use caudra_config::providers::{
     Protocol, ProviderDef, ProvidersConfig, ProvidersFile, all_builtins, builtin_provider,
-    custom_provider_slug, resolve_api_key_env, resolve_base_url, resolve_default_model,
-    resolve_display_name, resolve_login_url, slugify,
+    custom_api_key_env, custom_provider_def, custom_provider_slug, resolve_api_key_env,
+    resolve_base_url, resolve_default_model, resolve_display_name, resolve_login_url,
+    save_custom_provider, slugify,
 };
 use caudra_config::{
     AgentConfig, Config, DefaultEffect, ModelPolicy, PermissionsConfig, ProfileToolPolicy, ToolKey,
@@ -935,25 +936,19 @@ fn login_custom(storage: &StateDir) -> Result<()> {
         bail!("base URL cannot be empty");
     }
 
-    let display_name = format!("Custom ({slug})");
-    let api_key_env = format!("{}_API_KEY", slug.to_uppercase().replace('-', "_"));
+    let api_key_env = custom_api_key_env(&slug);
 
     let api_key = accounts::read_key("  API key (or Enter to skip): ")?;
 
-    let mut config = ProvidersFile::load()?;
-    let provider_def = ProviderDef {
-        display_name: Some(display_name),
-        protocol: Some(protocol),
-        base_url: Some(base_url.clone()),
-        api_key_env: Some(api_key_env.clone()),
-        discover_models: true,
-        ..Default::default()
-    };
-
-    config
-        .upsert(slug.clone(), provider_def)
-        .context("update providers.toml")?;
-    config.save().context("save providers.toml")?;
+    let provider_def = custom_provider_def(
+        &slug,
+        format!("Custom ({slug})"),
+        protocol,
+        base_url.clone(),
+        Vec::new(),
+        true,
+    );
+    save_custom_provider(slug.clone(), provider_def).context("save providers.toml")?;
 
     let has_key = !api_key.is_empty();
     if has_key {

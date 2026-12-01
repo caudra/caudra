@@ -10,10 +10,11 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
 import { HubLoginDialog } from "#web/hub-accounts/login-dialog"
+import { AddProviderDialog } from "#web/hub-accounts/provider-dialog"
 import type { Thresholds } from "@/accounts/usage"
 import { useFleetHubAccounts } from "@/headless/use-hub-accounts"
 import type { FleetHubAccount, HubReading, QuotaReading } from "@/hub-accounts/api"
-import { HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, STALE, STALE_DETAIL } from "@/hub-accounts/text"
+import { HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL } from "@/hub-accounts/text"
 import { listedNodes, useApp } from "@/store"
 
 export const HUB_ACCOUNTS_DETAIL =
@@ -88,8 +89,14 @@ function FleetAccountCard({ account, label }: { account: FleetHubAccount; label:
     </>
   )
   const nodeReadings = account.readings.length > 0 || account.nodes.length > 0
+  const meta = (
+    <>
+      <span>{lent}</span>
+      {account.base_url && <span className="break-all" data-testid="hub-account-base-url">· {sendsTo(account.base_url)}</span>}
+    </>
+  )
   return (
-    <ListCard icon={KeyRoundIcon} title={account.account} pills={pills} meta={lent} data-testid="hub-account">
+    <ListCard icon={KeyRoundIcon} title={account.account} pills={pills} meta={meta} data-testid="hub-account">
       {(account.hub_reading || nodeReadings) && (
         <div className="mt-3 flex flex-col gap-3">
           {account.hub_reading && <HubOwnReading reading={account.hub_reading} account={account.account} thresholds={account} />}
@@ -118,6 +125,7 @@ export function HubAccountsPage() {
               <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
               <span className="max-sm:sr-only">{REFRESH}</span>
             </Button>
+            <AddProviderDialog onAdded={reload} />
             <HubLoginDialog onSigned={reload} />
           </>
         }

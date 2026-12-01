@@ -8,9 +8,9 @@ import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
 import { NodeHubAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-accounts/node-assignment"
 import { HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
-import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
+import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
-import { ENTERPRISE_HOST_PUBLIC } from "@/hub-accounts/text"
+import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo } from "@/hub-accounts/text"
 import { nodeIdSchema } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
@@ -392,4 +392,47 @@ test("a GitHub Enterprise login asks for its host, refuses public GitHub, and se
 
   expect(sent.map(({ path, body }) => [path, body])).toEqual([[LOGINS_PATH, { provider: "copilot-enterprise", method: "subscription", notice_accepted: false, host: ENTERPRISE_HOST }]])
   expect(testId("login-user-code")).not.toBeNull()
+})
+
+const CUSTOM_URL = "https://ninfer.example.com/v1"
+
+test("a custom provider is added with its key saved as an account, after the form refuses a URL that would carry a secret", async () => {
+  const { sent } = await mount(<HubAccountsPage />, ({ path }) => {
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply([]))
+    if (path === HUB_PROVIDERS_PATH) return Response.json({ provider: "ninfer" }, { status: 201 })
+    if (path === LOGINS_PATH) return Response.json({ ...apiKeyLogin("pending"), provider: "ninfer" }, { status: 201 })
+    if (path === loginFinishPath(LOGIN_ID)) return Response.json({ ...apiKeyLogin("done"), provider: "ninfer", account: "default" })
+    return undefined
+  })
+  await click("hub-add-provider")
+  const form = () => testId("hub-provider-form")!.querySelector("form")!
+
+  await type("Ninfer", "provider-name")
+  await type(`${CUSTOM_URL}?key=sk`, "provider-base-url")
+  await act(async () => form().requestSubmit())
+  expect(testId("hub-provider-form")?.textContent).toContain(BASE_URL_SECRET)
+  expect(sent).toEqual([])
+
+  await type(CUSTOM_URL, "provider-base-url")
+  await type("large, small", "provider-models")
+  await type(API_KEY, "provider-key")
+  await act(async () => form().requestSubmit())
+  await settled()
+
+  expect(sent.map(({ path, body }) => [path, body])).toEqual([
+    [HUB_PROVIDERS_PATH, { name: "Ninfer", protocol: "openai", base_url: CUSTOM_URL, models: ["large", "small"], keyed: true }],
+    [LOGINS_PATH, { provider: "ninfer", method: "api_key", notice_accepted: false }],
+    [loginFinishPath(LOGIN_ID), { api_key: API_KEY }],
+  ])
+  expect(testId("hub-provider-form")).toBeNull()
+})
+
+test("an account of a custom provider shows where it sends, and the node's page says why the node refused it", async () => {
+  const custom = { provider: "ninfer", account: "default", kind: "keyless", leasable: true, ...THRESHOLDS, base_url: CUSTOM_URL } as const
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU)
+    ? Response.json({ ...LISTING, accounts: [{ ...custom, assigned: true, shared_with: 0 }], refused: [{ slug: "ninfer", code: "slug_taken" }] })
+    : undefined))
+
+  expect(testId("node-hub-account-base-url")?.textContent).toBe(sendsTo(CUSTOM_URL))
+  expect(testId("node-hub-provider-refused")?.textContent).toBe(refusedBecause("ninfer", "slug_taken"))
 })

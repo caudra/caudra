@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -28,6 +28,9 @@ use crate::toml_document::{merge_item, to_table};
 use crate::{ConfigField, ConfigValue};
 
 mod accounts;
+mod hub_defined;
+
+pub use hub_defined::replace_hub_defined;
 
 pub use accounts::{
     AccountDef, AccountsConfigError, DEFAULT_PREFER_BELOW, DEFAULT_SWITCH_BELOW,
@@ -646,6 +649,51 @@ pub fn custom_provider_slug(name: &str) -> Result<String, ProviderSlugError> {
     }
 }
 
+/// The variable a keyed custom provider reads its key from: `<SLUG>_API_KEY`.
+pub fn custom_api_key_env(slug: &str) -> String {
+    format!("{}_API_KEY", slug.to_uppercase().replace('-', "_"))
+}
+
+/// A new custom provider as `caudra auth login` and a hub's Accounts page
+/// add it: `models` declared, or discovered from the endpoint when it lists
+/// none. A `keyed` one reads [`custom_api_key_env`] too, and any other runs
+/// with no key.
+pub fn custom_provider_def(
+    slug: &str,
+    display_name: String,
+    protocol: Protocol,
+    base_url: String,
+    models: Vec<String>,
+    keyed: bool,
+) -> ProviderDef {
+    ProviderDef {
+        display_name: Some(display_name),
+        protocol: Some(protocol),
+        base_url: Some(base_url),
+        api_key_env: keyed.then(|| custom_api_key_env(slug)),
+        discover_models: models.is_empty(),
+        models: models
+            .into_iter()
+            .map(|id| ModelDef {
+                id,
+                fields: ModelFields::default(),
+            })
+            .collect(),
+        ..ProviderDef::default()
+    }
+}
+
+/// Writes `definition` to the global `providers.toml` as the top-level
+/// `[<slug>]` table, keeping the rest of the file as written.
+pub fn save_custom_provider(
+    slug: String,
+    definition: ProviderDef,
+) -> Result<(), ProvidersFileError> {
+    let mut file = ProvidersFile::load()?;
+    file.upsert(slug, definition)?;
+    file.save()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Protocol {
@@ -653,6 +701,18 @@ pub enum Protocol {
     OpenaiResponses,
     Anthropic,
     Google,
+}
+
+impl Protocol {
+    /// How `providers.toml` spells it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::OpenaiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
+            Self::Google => "google",
+        }
+    }
 }
 
 impl FromStr for Protocol {
@@ -1102,6 +1162,9 @@ pub struct ProvidersConfig {
     pub switching: Option<GlobalSwitchingDef>,
     #[serde(flatten, deserialize_with = "deserialize_providers")]
     pub providers: HashMap<String, ProviderDef>,
+    /// The slugs of `providers` the managing hub defined, never the file.
+    #[serde(skip)]
+    hub_defined: BTreeSet<String>,
 }
 
 fn deserialize_providers<'de, D>(deserializer: D) -> Result<HashMap<String, ProviderDef>, D::Error>
@@ -1150,13 +1213,16 @@ impl ProvidersConfig {
     /// expanded. An edit that breaks the file keeps the last version that
     /// parsed in this process. Before one did, it hard-exits, so a typo in a
     /// purpose or pricing surfaces immediately instead of silently dropping
-    /// every provider and starting caudra with an empty registry.
+    /// every provider and starting caudra with an empty registry. The
+    /// providers the managing hub defined fill the slugs the file leaves free.
     pub fn load() -> Self {
         let path = providers_file_path(paths::config_dir_path());
-        Self::load_from(&path, &LAST_GOOD).unwrap_or_else(|error| {
+        let mut config = Self::load_from(&path, &LAST_GOOD).unwrap_or_else(|error| {
             eprintln!("error: invalid {}: {error}", path.display());
             process::exit(BAD_CONFIG_EXIT_CODE);
-        })
+        });
+        hub_defined::merge_into(&mut config);
+        config
     }
 
     /// Why `providers.toml` as it is now does not parse, which [`Self::load`]
@@ -1215,6 +1281,12 @@ impl ProvidersConfig {
 
     pub fn get(&self, slug: &str) -> Option<&ProviderDef> {
         self.providers.get(slug)
+    }
+
+    /// Whether `slug` is a provider the managing hub defined, which signs
+    /// in only with what the hub lends.
+    pub fn is_hub_defined(&self, slug: &str) -> bool {
+        self.hub_defined.contains(slug)
     }
 
     /// Whether `slug` has an entry that declares or changes a provider, as

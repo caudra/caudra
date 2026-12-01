@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { ENTERPRISE_HOST_EMPTY, ENTERPRISE_HOST_INSECURE, ENTERPRISE_HOST_MALFORMED, ENTERPRISE_HOST_PUBLIC, enterpriseHostProblem, readingAgeOf, resetsAt, sharedWith } from "@/hub-accounts/text"
+import { BASE_URL_EMPTY, BASE_URL_SCHEME, BASE_URL_SECRET, baseUrlProblem, ENTERPRISE_HOST_EMPTY, ENTERPRISE_HOST_INSECURE, ENTERPRISE_HOST_MALFORMED, ENTERPRISE_HOST_PUBLIC, enterpriseHostProblem, parsedModels, readingAgeOf, resetsAt, sharedWith } from "@/hub-accounts/text"
 
 const NOW = Date.parse("2026-11-30T12:00:00Z")
 const HOUR_MS = 3_600_000
@@ -30,4 +30,20 @@ test.each([
   ["api.github.com", ENTERPRISE_HOST_PUBLIC],
 ])("the enterprise host %p reads as %p", (host, problem) => {
   expect(enterpriseHostProblem(host)).toBe(problem)
+})
+
+test.each([
+  ["https://llm.example.com/v1", null],
+  ["http://localhost:8080/v1", null],
+  ["", BASE_URL_EMPTY],
+  ["llm.example.com", BASE_URL_SCHEME],
+  ["file:///etc/passwd", BASE_URL_SCHEME],
+  ["https://user:sk@llm.example.com/v1", BASE_URL_SECRET],
+  ["https://llm.example.com/v1?key=sk", BASE_URL_SECRET],
+])("the base URL %p reads as %p", (url, problem) => {
+  expect(baseUrlProblem(url)).toBe(problem)
+})
+
+test("models split at commas, spaces, and line breaks, once each", () => {
+  expect(parsedModels("large, small\nlarge  tiny")).toEqual(["large", "small", "tiny"])
 })

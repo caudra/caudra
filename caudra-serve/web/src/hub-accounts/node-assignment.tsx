@@ -7,7 +7,7 @@ import { Button } from "#web/components/ui/button"
 import { HelpButton } from "#web/docs/help-button"
 import { ReadingLines } from "#web/hub-accounts/accounts-page"
 import { useNodeHubAccounts } from "@/headless/use-hub-accounts"
-import { KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, providerName, sharedWith } from "@/hub-accounts/text"
+import { KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, providerName, refusedBecause, sendsTo, sharedWith } from "@/hub-accounts/text"
 import type { NodeId } from "@/lib/node"
 
 export const HUB_ACCOUNTS_SECTION = "Hub accounts"
@@ -44,7 +44,7 @@ export function NodeHubAccounts({ node }: { node: NodeId }) {
     event.preventDefault()
     void form.save()
   }
-  const { accounts, managed, warning } = view.reply
+  const { accounts, managed, warning, refused } = view.reply
   return (
     <DetailSection title={HUB_ACCOUNTS_SECTION} help={{ topic: "hub-accounts" }}>
       <form className="flex flex-col gap-3 text-sm" onSubmit={submit} data-testid="node-hub-accounts">
@@ -70,12 +70,14 @@ export function NodeHubAccounts({ node }: { node: NodeId }) {
                   {!account.leasable && <StatusPill size="sm" label={NEVER_LENT} />}
                   {shared && <span className="text-xs text-muted-foreground">{shared}</span>}
                 </label>
+                {account.base_url && <p className="pl-6 text-xs break-all text-muted-foreground" data-testid="node-hub-account-base-url">{sendsTo(account.base_url)}</p>}
                 {!account.leasable && <p className="pl-6 text-xs text-muted-foreground">{NEVER_LENT_DETAIL}</p>}
                 {account.usage && <div className="pl-6"><ReadingLines reading={account.usage} label={THIS_NODE} account={account.account} thresholds={account} /></div>}
               </li>
             )
           })}
         </ul>
+        {refused?.map((refusal) => <Notice key={refusal.slug} tone="warning" data-testid="node-hub-provider-refused">{refusedBecause(refusal.slug, refusal.code)}</Notice>)}
         {warning && <Notice tone="warning" data-testid="node-hub-accounts-warning"><span className="whitespace-pre-wrap">{warning}</span></Notice>}
         {form.failure && <Notice tone="danger" role="alert" data-testid="node-hub-accounts-failure">{form.failure}</Notice>}
         {form.notice && <p role="status" className="text-muted-foreground" data-testid="node-hub-accounts-saved">{form.notice}</p>}

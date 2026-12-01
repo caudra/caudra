@@ -45,7 +45,7 @@ use crate::types::ProviderUsage;
 const SNAPSHOT_REFRESH: Duration = Duration::from_secs(5);
 const CONFIG_ACCOUNT: &str = "config";
 const ENV_ACCOUNT: &str = "env";
-const KEYLESS_ACCOUNT: &str = "default";
+pub(crate) const KEYLESS_ACCOUNT: &str = "default";
 const KEYLESS_ALTERNATE: &str = "local";
 const ENV_KEY_SEPARATOR: char = ',';
 const OVERRIDE_SEPARATOR: char = ':';
@@ -562,7 +562,11 @@ fn build_snapshot(
         })
         .unwrap_or_default();
     let configured = definition.map_or(&[][..], |definition| definition.accounts.as_slice());
-    let mut accounts = union(slug, &spec, configured, stored);
+    let mut accounts = if config.is_hub_defined(slug) {
+        Vec::new()
+    } else {
+        union(slug, &spec, configured, stored)
+    };
     let lender = hub_credentials();
     let assigned: Vec<HubAssignment> = lender
         .as_ref()
@@ -886,9 +890,15 @@ fn add_hub_slots(
             warn!(provider = slug, account = %assignment.account, "left out a hub account with no free name");
             continue;
         };
-        let credential = held(assignment).map(|lease| AccountCredential {
+        let secret = match assignment.kind {
+            HubAccountKind::Keyless => Some(AccountSecret::Keyless),
+            HubAccountKind::Subscription | HubAccountKind::ApiKey => {
+                held(assignment).map(AccountSecret::from)
+            }
+        };
+        let credential = secret.map(|secret| AccountCredential {
             id: AccountId::new(slug, name.clone()),
-            secret: lease.into(),
+            secret,
             source: CredentialSource::Hub {
                 hub: assignment.hub.clone(),
                 account: assignment.account.clone(),
@@ -1252,6 +1262,7 @@ fn account_kind(slot: &AccountSlot) -> AccountKind {
         (None, Some(_)) => AccountKind::HubUnreachable,
         (Some(_), Some(HubAccountKind::Subscription)) => AccountKind::HubSubscription,
         (Some(_), Some(HubAccountKind::ApiKey)) => AccountKind::HubKey,
+        (Some(_), Some(HubAccountKind::Keyless)) => AccountKind::Keyless,
         (None, None) => AccountKind::SignedOut,
         (Some(credential), None) => match (&credential.secret, &credential.source) {
             (AccountSecret::OAuth(_), _) => AccountKind::Subscription,
@@ -1631,6 +1642,24 @@ mod tests {
             vec![(PERSONAL.into(), true), (WORK_HUB.into(), false)]
         );
         assert_eq!(account_kind(&slots[1]), AccountKind::HubUnreachable);
+    }
+
+    /// A keyless provider the hub defined needs nothing lent, so its
+    /// account signs in while the hub is unreachable too.
+    #[test]
+    fn a_keyless_hub_account_signs_in_with_no_lease() {
+        let mut slots = Vec::new();
+
+        add_hub_slots(
+            &mut slots,
+            SLUG,
+            &[assignment(WORK, HubAccountKind::Keyless)],
+            None,
+            |_| None,
+        );
+
+        assert_eq!(names(&slots), vec![(WORK_HUB.into(), true)]);
+        assert_eq!(account_kind(&slots[0]), AccountKind::Keyless);
     }
 
     #[test_case(None, &[PERSONAL, WORK_HUB] ; "every_source_by_default")]

@@ -9,13 +9,15 @@ export const LOGINS_PATH = `${nodePrefix(SELF_NODE)}/manage/logins`
 const NOTICE_STATUS = 409
 export const FLEET_HUB_ACCOUNTS_PATH = "/api/hub-accounts"
 export const FLEET_REFRESH_PATH = "/api/hub-accounts/refresh"
+export const HUB_PROVIDERS_PATH = "/api/hub-accounts/providers"
 
 export const hubAccountsPath = (node: NodeId) => `/api/nodes/${node}/hub-accounts`
 export const LOGIN_CHOICES_PATH = `${LOGINS_PATH}/choices`
 export const loginPath = (id: string) => `${LOGINS_PATH}/${id}`
 export const loginFinishPath = (id: string) => `${loginPath(id)}/finish`
 
-const kindSchema = z.enum(["subscription", "api_key"])
+/** `keyless`: one of the hub's custom providers that takes no key, which a node uses with no lease. */
+const kindSchema = z.enum(["subscription", "api_key", "keyless"])
 
 const windowSchema = z.object({
   label: z.string(),
@@ -55,7 +57,12 @@ const listedSchema = z.object({
   shared_with: z.number(),
   usage: readingSchema.optional(),
   ...thresholds,
+  /** Where one of the hub's custom providers sends its requests. */
+  base_url: z.string().optional(),
 })
+
+/** A custom provider of the hub's that the node refused, and the code that says why. */
+const refusedSchema = z.object({ slug: z.string(), code: z.string() })
 
 export const hubAccountsReplySchema = z.object({
   revision: z.string(),
@@ -64,6 +71,8 @@ export const hubAccountsReplySchema = z.object({
   accounts: z.array(listedSchema),
   /** The provider's notice, while a consumer subscription this node uses signs in on another machine too. */
   warning: z.string().optional(),
+  /** The hub's custom providers the node last refused. */
+  refused: z.array(refusedSchema).optional(),
 })
 
 const fleetAccountSchema = z.object({
@@ -75,6 +84,7 @@ const fleetAccountSchema = z.object({
   readings: z.array(readingSchema),
   hub_reading: hubReadingSchema.optional(),
   ...thresholds,
+  base_url: z.string().optional(),
 })
 
 export const fleetReplySchema = z.object({
@@ -105,6 +115,8 @@ const choiceSchema = z.object({
 
 export const loginChoicesSchema = z.object({ providers: z.array(choiceSchema) })
 
+const addedSchema = z.object({ provider: z.string() })
+
 export const loginSchema = z.object({
   id: z.string(),
   provider: z.string(),
@@ -131,6 +143,15 @@ export interface Assignment {
   account: string
 }
 export type LoginAnswer = { pasted: string } | { api_key: string }
+export type RefusedProvider = z.infer<typeof refusedSchema>
+/** A custom provider to add to the hub. With no `models`, nodes ask the endpoint. `keyed` when a key follows. */
+export interface NewProvider {
+  name: string
+  protocol: string
+  base_url: string
+  models: string[]
+  keyed: boolean
+}
 
 export interface HubAccountsClient {
   fleet: (signal?: AbortSignal) => Promise<FleetReply>
@@ -145,6 +166,8 @@ export interface HubAccountsClient {
   login: (id: string) => Promise<Login>
   finish: (id: string, answer: LoginAnswer) => Promise<Login>
   cancel: (id: string) => Promise<void>
+  /** Saves a custom provider in the hub's providers.toml and answers its slug. */
+  addProvider: (provider: NewProvider) => Promise<string>
 }
 
 export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccountsClient {
@@ -167,6 +190,7 @@ export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccou
     login: async (id) => loginSchema.parse(await (await send(loginPath(id))).json()),
     finish: async (id, answer) => loginSchema.parse(await (await post(loginFinishPath(id), answer)).json()),
     cancel: async (id) => { await send(loginPath(id), { method: "DELETE" }) },
+    addProvider: async (provider) => addedSchema.parse(await (await post(HUB_PROVIDERS_PATH, provider)).json()).provider,
   }
 }
 
