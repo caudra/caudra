@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{self, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::code::sheet::{SheetError, within_bound};
+use caudra_agent::session::live_media::{self, Served};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_browser::render::FRAME_CSP;
 use caudra_storage::StateDir;
@@ -546,7 +547,9 @@ async fn open(
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
-/// Whether a session the caller may see now names `hash` in a form `delivery` serves.
+/// Whether a session the caller may see now names `hash` in a form `delivery` serves, in its
+/// record or in what a call it is running here has shown its clients. A session no longer
+/// saved, deleted, holds no grant.
 fn referenced(
     state: &NodeState,
     database: &SessionDatabase,
@@ -559,6 +562,20 @@ fn referenced(
         .session_visibility()
         .snapshot(&state.state_dir)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let served = match delivery {
+        Delivery::Html => Served::Page,
+        Delivery::Download | Delivery::Play | Delivery::Svg => Served::File,
+    };
+    let granted = live_media::publishers(&state.state_dir, hash, served)
+        .into_iter()
+        .filter(|session| visible.contains(*session));
+    if !database
+        .saved_among(granted)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .is_empty()
+    {
+        return Ok(true);
+    }
     match delivery {
         Delivery::Html => database.references_html_render_where(hash, |id| visible.contains(id)),
         Delivery::Download | Delivery::Play | Delivery::Svg => {
@@ -681,12 +698,15 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use caudra_agent::code::output::{CodeCall, CodeOutput, HostedResult};
+    use caudra_agent::code::output::{
+        CodeCall, CodeCallStatus, CodeOutput, CodeProgressEvent, HostedResult,
+    };
+    use caudra_agent::session::live_media::LiveMedia;
     use caudra_agent::session::persist::SessionWriter;
     use caudra_agent::tools::native::html_render;
-    use caudra_agent::{StoredSession, ToolOutput};
+    use caudra_agent::{AgentEvent, Envelope, StoredSession, ToolDoneEvent, ToolOutput};
     use caudra_storage::id::SessionId;
-    use caudra_storage::media::{MediaHash, MediaStore};
+    use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
     use caudra_storage::sessions::{SessionDatabase, SessionLease};
     use flume::Selector;
     use http::header::{
@@ -1327,6 +1347,149 @@ mod tests {
             answered_first.unwrap_or_else(|| reply.recv().unwrap())
         });
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+
+    /// What a running `code` call published, which no save names until the call ends.
+    struct Running {
+        session: SessionId,
+        live: LiveMedia,
+        path: String,
+    }
+
+    impl Running {
+        /// A saved session whose running call has shown its clients `output` of `bytes`.
+        fn start(
+            server: &TestServer,
+            bytes: &[u8],
+            output: impl FnOnce(StoredMedia) -> ToolOutput,
+        ) -> Self {
+            let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
+            let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
+            let session = StoredSession::new(MODEL, server.state_dir.path().to_str().unwrap());
+            SessionDatabase::open_state(&server.state_dir)
+                .unwrap()
+                .save(&session, None)
+                .unwrap();
+            let live = LiveMedia::new(server.state_dir.clone(), session.id);
+            live.observe(&envelope(AgentEvent::CodeProgress(Box::new(
+                CodeProgressEvent {
+                    id: CALL.into(),
+                    index: 0,
+                    call: CodeCall {
+                        status: CodeCallStatus::Success,
+                        hosted: Some(Box::new(HostedResult {
+                            output: Some(output(media)),
+                            ..HostedResult::default()
+                        })),
+                        ..CodeCall::default()
+                    },
+                },
+            ))));
+            Self {
+                session: session.id,
+                live,
+                path,
+            }
+        }
+
+        fn page(server: &TestServer) -> Self {
+            Self::start(server, HTML.as_bytes(), |media| ToolOutput::HtmlRender {
+                bytes: media.bytes,
+                media,
+                title: None,
+            })
+        }
+    }
+
+    fn envelope(event: AgentEvent) -> Envelope {
+        Envelope {
+            event,
+            subagent: None,
+            run_id: 0,
+            task: None,
+        }
+    }
+
+    enum Publisher {
+        Visible,
+        Hidden,
+        Deleted,
+    }
+
+    /// A page a snippet rendered reaches the session's clients while the snippet still runs:
+    /// the session's grant opens it then, for a caller that may see that session while it is
+    /// still saved.
+    #[test_case(Publisher::Visible, StatusCode::OK; "its_own_visible_session")]
+    #[test_case(Publisher::Hidden, StatusCode::NOT_FOUND; "a_session_the_caller_may_not_see")]
+    #[test_case(Publisher::Deleted, StatusCode::NOT_FOUND; "a_deleted_session")]
+    fn a_running_call_opens_the_page_it_rendered(publisher: Publisher, status: StatusCode) {
+        let (server, host) = TestServer::start_restricted();
+        let running = Running::page(&server);
+        let bystander = save(&server, ToolOutput::Plain(String::new().into()));
+        match publisher {
+            Publisher::Visible => host.show_only([running.session, bystander]),
+            Publisher::Hidden => host.show_only([bystander]),
+            Publisher::Deleted => {
+                host.show_only([running.session, bystander]);
+                SessionDatabase::open_state(&server.state_dir)
+                    .unwrap()
+                    .delete(running.session, None)
+                    .unwrap();
+            }
+        }
+
+        let reply = server.send(
+            Method::POST,
+            &format!("{}/{FRAME_TICKET}", running.path),
+            |request| request.bearer_auth(server.device_token()),
+        );
+
+        assert_eq!(reply.status, status, "{}", reply.body);
+        if status == StatusCode::OK {
+            let url: Value = serde_json::from_str(&reply.body).unwrap();
+            let page = server.send_without_origin(Method::GET, url["url"].as_str().unwrap(), |r| r);
+            assert_eq!(page.body, HTML);
+        }
+    }
+
+    #[test_case(AgentEvent::ToolDone(Box::new(ToolDoneEvent::success(CALL.into(), Arc::from("code"), String::new()))); "its_result_arrives")]
+    #[test_case(AgentEvent::Error { message: String::new() }; "its_run_ends")]
+    fn a_settled_calls_page_needs_its_saved_result(settled: AgentEvent) {
+        let server = TestServer::start();
+        let running = Running::page(&server);
+
+        running.live.observe(&envelope(settled));
+
+        let reply = server.send(
+            Method::POST,
+            &format!("{}/{FRAME_TICKET}", running.path),
+            |request| request.bearer_auth(server.device_token()),
+        );
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    }
+
+    /// Images and drawings a snippet showed load as files while it runs, never as pages.
+    #[test_case("", StatusCode::OK; "as_its_bytes")]
+    #[test_case(FRAME_TICKET, StatusCode::NOT_FOUND; "never_as_a_page")]
+    fn a_running_calls_image_opens_as_a_file(route: &str, status: StatusCode) {
+        let server = TestServer::start();
+        let running = Running::start(&server, PNG, |media| ToolOutput::SavedImage {
+            path: SAVED_PATH.into(),
+            text: String::new(),
+            media: Some(media),
+            generated: None,
+        });
+        let (method, path) = if route.is_empty() {
+            (Method::GET, running.path.clone())
+        } else {
+            (Method::POST, format!("{}/{route}", running.path))
+        };
+
+        let reply = server.send(method, &path, |request| {
+            request.bearer_auth(server.device_token())
+        });
+
+        assert_eq!(reply.status, status);
     }
 
     #[test]

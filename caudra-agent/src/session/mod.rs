@@ -7,6 +7,7 @@ pub mod control;
 pub mod events;
 pub mod goal;
 pub mod hooks;
+pub mod live_media;
 pub mod peer_steward;
 pub mod persist;
 pub mod query;

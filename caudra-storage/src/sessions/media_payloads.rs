@@ -799,22 +799,33 @@ fn session_references_media(
 }
 
 fn rendered_media(output: &Value, hash: &MediaHash) -> bool {
-    output
+    let mut pages = HashSet::new();
+    rendered_pages(output, &mut pages);
+    pages.contains(hash)
+}
+
+/// Every page the tool output `output` renders, its nested calls' included: what the HTML frame
+/// serves of it.
+pub fn rendered_pages(output: &Value, into: &mut HashSet<MediaHash>) {
+    if let Some(Ok(hash)) = output
         .pointer("/HtmlRender/media/sha256")
         .and_then(Value::as_str)
-        == Some(hash.as_str())
-        || NESTED_OUTPUTS.iter().any(|(entries, nested)| {
-            output
-                .pointer(entries)
-                .and_then(Value::as_array)
-                .is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry
-                            .pointer(nested)
-                            .is_some_and(|output| rendered_media(output, hash))
-                    })
-                })
-        })
+        .map(str::parse)
+    {
+        into.insert(hash);
+    }
+    for (entries, nested) in NESTED_OUTPUTS {
+        for entry in output
+            .pointer(entries)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(output) = entry.pointer(nested) {
+                rendered_pages(output, into);
+            }
+        }
+    }
 }
 
 /// Deletes each `<backup>.media` whose backup is gone, or counts them in a

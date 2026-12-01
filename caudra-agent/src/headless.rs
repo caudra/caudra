@@ -104,6 +104,7 @@ use crate::session::control::{
 };
 use crate::session::goal as goal_admission;
 use crate::session::hooks::{HookRelay, SessionHooks};
+use crate::session::live_media::LiveMedia;
 use crate::session::peer_steward::PeerSlot;
 use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, Spend, WarmingWrite,
@@ -326,6 +327,8 @@ struct SessionStore {
     turn: OpenTurn,
     /// Where every save says whether the session stands in a revert.
     revert_pending: Option<Arc<RevertPending>>,
+    /// What the session's running calls showed its clients before a save names it.
+    live_media: LiveMedia,
 }
 
 /// The session's permission mode, the mode it is in and runs in, and its peer's controls, as
@@ -527,6 +530,7 @@ impl SessionStore {
         let persisted_subagent_history = subagent_history.snapshot();
         Self {
             writer: SessionWriter::shared(&dir),
+            live_media: LiveMedia::new(dir.clone(), session.id),
             dir,
             lease,
             database: database.map(|database| Arc::new(StdMutex::new(database))),
@@ -1203,6 +1207,7 @@ impl SessionStore {
         pending: Option<PendingConversationRevert>,
         saving: Saving<'_>,
     ) -> Result<History, SessionError> {
+        self.live_media.clear();
         let history = history.with_rewrite_generation(rewrite_generation);
         let previous = (
             self.session.clone(),
@@ -1377,8 +1382,16 @@ impl SessionStore {
 
     /// Takes what `envelope` changes in the session and submits it, without
     /// waiting for the write: its failure reaches the next barrier. The error
-    /// returned here is one the save could not even be queued for.
+    /// returned here is one the save could not even be queued for. The media a
+    /// running call shows the session's clients is granted to them before they
+    /// see it, and a settled call's grant goes once its result's save is queued.
     fn record_event(&mut self, envelope: &Envelope) -> Result<(), SessionError> {
+        let recorded = self.record(envelope);
+        self.live_media.observe(envelope);
+        recorded
+    }
+
+    fn record(&mut self, envelope: &Envelope) -> Result<(), SessionError> {
         self.write_goal_log();
         self.record_ledgers(&envelope.event);
         let folded = self.fold_usage(envelope);
@@ -5797,6 +5810,7 @@ mod tests {
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotStopper};
     use caudra_storage::background::{JobKind, JobOwner};
     use caudra_storage::engine_decisions::StoredDecisionAnchor;
+    use caudra_storage::media::StoredMedia;
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::permission_state::mutation::{
         PermissionMutation, PermissionRecordIdentity, prepare_mutation,
@@ -5835,8 +5849,12 @@ mod tests {
     use crate::remote_project_context::tests::AssetService;
     use crate::restart::{RestoredInterruption, RestoredWork, StopCause};
 
+    use crate::code::output::{
+        CodeCall, CodeCallStatus, CodeOutput, CodeProgressEvent, HostedResult,
+    };
     use crate::session::changes::ChangeServiceFactory;
     use crate::session::control::{CancelTarget, Controller};
+    use crate::session::live_media::{Served, publishers};
     use crate::session::scheduler::{DELIVERY_NOTICE_AFTER, Recovered, STOP_FAILED_REFUSAL};
     use crate::session::turn::refreshed_environment;
     use crate::tools::TODOWRITE_TOOL_NAME;
@@ -7090,6 +7108,111 @@ mod tests {
                 && subagent.root_tool_use_id.as_deref() == Some("batch-call")
                 && subagent.outcome == StoredSubagentOutcome::Done
         }));
+    }
+
+    const LIVE_PAGE: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+    const LIVE_CALL: &str = "live-code";
+
+    /// A `code` call whose snippet rendered `LIVE_PAGE`, as the run shows it live and as its
+    /// result saves it.
+    fn live_page_call() -> CodeCall {
+        CodeCall {
+            status: CodeCallStatus::Success,
+            hosted: Some(Box::new(HostedResult {
+                output: Some(ToolOutput::HtmlRender {
+                    media: StoredMedia {
+                        sha256: LIVE_PAGE.parse().unwrap(),
+                        bytes: 1,
+                        width: None,
+                        height: None,
+                    },
+                    title: None,
+                    bytes: 1,
+                }),
+                ..HostedResult::default()
+            })),
+            ..CodeCall::default()
+        }
+    }
+
+    fn rendered_live(store: &mut SessionStore) {
+        store
+            .record_event(&Envelope {
+                event: AgentEvent::CodeProgress(Box::new(CodeProgressEvent {
+                    id: LIVE_CALL.into(),
+                    index: 0,
+                    call: live_page_call(),
+                })),
+                subagent: None,
+                run_id: 0,
+                task: None,
+            })
+            .unwrap();
+    }
+
+    fn page_granted(tmp: &TempDir) -> bool {
+        !publishers(
+            &StateDir::from_path(tmp.path().to_path_buf()),
+            &LIVE_PAGE.parse().unwrap(),
+            Served::Page,
+        )
+        .is_empty()
+    }
+
+    #[test]
+    fn a_settled_calls_saved_result_stands_in_for_its_live_grant() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        rendered_live(&mut store);
+        assert!(
+            page_granted(&tmp),
+            "a page a running call rendered is granted"
+        );
+        let mut done = ToolDoneEvent::success(LIVE_CALL.into(), Arc::from("code"), "");
+        done.output = ToolOutput::Code(CodeOutput {
+            calls: vec![live_page_call()],
+            ..CodeOutput::default()
+        });
+
+        store
+            .record_event(&Envelope {
+                event: AgentEvent::ToolDone(Box::new(done)),
+                subagent: None,
+                run_id: 0,
+                task: None,
+            })
+            .unwrap();
+
+        assert!(!page_granted(&tmp));
+        store.writer.flushed().recv().unwrap().unwrap();
+        assert!(
+            SessionDatabase::open(&StateDir::from_path(tmp.path().to_path_buf()))
+                .unwrap()
+                .references_html_render(&LIVE_PAGE.parse().unwrap())
+                .unwrap(),
+            "the save queued before the grant went names the page"
+        );
+    }
+
+    #[test]
+    fn moving_the_conversation_drops_its_live_grants() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        rendered_live(&mut store);
+        let permissions = permission_manager();
+
+        smol::block_on(store.restore(
+            History::default(),
+            0,
+            None,
+            Saving {
+                model_spec: MODEL_SPEC.into(),
+                permissions: &permissions,
+            },
+        ))
+        .unwrap();
+
+        assert!(!page_granted(&tmp));
     }
 
     #[test]

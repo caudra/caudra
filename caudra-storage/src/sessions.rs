@@ -68,8 +68,8 @@ pub use database::{
     SessionCursor, SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation,
     SessionStorageStats, StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
     WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
-    eager_load_limit, persistent_session_titles, set_eager_load_limit, take_checkpoint_stall,
-    take_sync_time,
+    eager_load_limit, persistent_session_titles, rendered_pages, set_eager_load_limit,
+    take_checkpoint_stall, take_sync_time,
 };
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
