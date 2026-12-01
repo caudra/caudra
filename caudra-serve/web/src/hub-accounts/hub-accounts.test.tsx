@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
-import { NodeHubAccounts, NOT_MANAGED_NOTICE } from "#web/hub-accounts/node-assignment"
+import { NodeHubAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-accounts/node-assignment"
 import { HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
 import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, hubAccountsPath, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login } from "@/hub-accounts/api"
@@ -48,6 +48,7 @@ const TOO_MANY_STATUS = 422
 const READING_POLL_MS = 1_000
 const MICROTASK_TURNS = 20
 const SERVER_ERROR = 500
+const NOT_FOUND_STATUS = 404
 const LIST_FAILED = "The hub's accounts could not be read."
 const REFRESH_FAILED = "The hub could not start a read."
 const FAILED_READING = "The provider refused the account's sign-in. Sign in to it again on this server."
@@ -318,6 +319,13 @@ test("a node this server does not manage says so and offers nothing new", async 
   expect(testId("node-hub-accounts-unmanaged")?.textContent).toBe(NOT_MANAGED_NOTICE)
   expect(checkbox("anthropic/work").disabled).toBe(true)
   expect(checkbox("openai/key").disabled).toBe(false)
+})
+
+test("a node this server has no pairing with says why it borrows nothing, with no error", async () => {
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json({ error: "No node with this id is paired with this server", kind: "unknown_node" }, { status: NOT_FOUND_STATUS }) : undefined))
+
+  expect(testId("node-hub-accounts-unpaired")?.textContent).toContain(NOT_PAIRED_NOTICE)
+  expect(testId("node-hub-accounts-failed")).toBeNull()
 })
 
 test("a list too large for the link shows the hub's reason", async () => {

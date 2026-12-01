@@ -4,6 +4,7 @@ import { DetailSection } from "#web/components/surfaces/details"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
+import { HelpButton } from "#web/docs/help-button"
 import { ReadingLines } from "#web/hub-accounts/accounts-page"
 import { useNodeHubAccounts } from "@/headless/use-hub-accounts"
 import { KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, providerName, sharedWith } from "@/hub-accounts/text"
@@ -17,12 +18,21 @@ export const SAVE_ASSIGNMENT = "Save"
 export const RELOAD_ASSIGNMENT = "Reload"
 const THIS_NODE = "This node"
 export const NOT_MANAGED_NOTICE = "This server does not manage the node, so it lends it no accounts. Run caudra link manage on the node to hand it to this one."
+export const NOT_PAIRED_NOTICE = "Only a node paired with this server can borrow its accounts."
 
 /** Which of the hub's accounts a paired node may borrow. */
 export function NodeHubAccounts({ node }: { node: NodeId }) {
   const form = useNodeHubAccounts(node)
   const { view } = form
   if (view.state === "loading") return <p role="status" className="text-sm text-muted-foreground">{LOADING_ASSIGNMENT}</p>
+  if (view.state === "unpaired") {
+    return (
+      <p className="flex items-center gap-1 text-sm text-muted-foreground" data-testid="node-hub-accounts-unpaired">
+        {NOT_PAIRED_NOTICE}
+        <HelpButton topic="pair-node" label={HUB_ACCOUNTS_SECTION} />
+      </p>
+    )
+  }
   if (view.state === "failed") {
     return (
       <Notice tone="danger" data-testid="node-hub-accounts-failed" action={<Button size="sm" variant="outline" onClick={form.reload}>{RELOAD_ASSIGNMENT}</Button>}>
@@ -39,7 +49,7 @@ export function NodeHubAccounts({ node }: { node: NodeId }) {
     <DetailSection title={HUB_ACCOUNTS_SECTION} help={{ topic: "hub-accounts" }}>
       <form className="flex flex-col gap-3 text-sm" onSubmit={submit} data-testid="node-hub-accounts">
         <p className="text-muted-foreground">{ASSIGNMENT_DETAIL}</p>
-        {!managed && <Notice tone="warning" data-testid="node-hub-accounts-unmanaged">{NOT_MANAGED_NOTICE}</Notice>}
+        {!managed && <p className="text-muted-foreground" data-testid="node-hub-accounts-unmanaged">{NOT_MANAGED_NOTICE}</p>}
         {accounts.length === 0 && <p className="text-muted-foreground">{NO_ACCOUNTS_TO_LEND}</p>}
         <ul className="flex flex-col gap-1">
           {accounts.map((account) => {

@@ -6,6 +6,8 @@ import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type
 import { useApp } from "@/store"
 
 const STALE_STATUS = 412
+const NOT_FOUND_STATUS = 404
+const UNKNOWN_NODE_KIND = "unknown_node"
 const LOGIN_POLL_MS = 2_000
 const READING_POLL_MS = 1_000
 const WAITING: readonly Login["state"][] = ["pending", "in_progress"]
@@ -13,6 +15,7 @@ export const STALE_ASSIGNMENT = "The hub's accounts for this node changed since 
 export const ASSIGNMENT_SAVED = "Saved. The node uses the accounts checked here from now on."
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
+const unpaired = (error: unknown) => error instanceof Refused && error.status === NOT_FOUND_STATUS && (error.details as { kind?: unknown } | undefined)?.kind === UNKNOWN_NODE_KIND
 const keyOf = (account: Assignment) => `${account.provider}/${account.account}`
 
 /** Every account the hub stores, the nodes that may use each, and what each node and the hub itself last read of
@@ -56,7 +59,8 @@ export function useFleetHubAccounts(pollMs = READING_POLL_MS) {
   return { accounts: reply?.accounts ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
 }
 
-export type AssignmentView = { state: "loading" } | { state: "failed"; message: string } | { state: "ready"; reply: HubAccountsReply }
+/** `unpaired` when the hub has no pairing with the node, which then can borrow none of its accounts. */
+export type AssignmentView = { state: "loading" } | { state: "unpaired" } | { state: "failed"; message: string } | { state: "ready"; reply: HubAccountsReply }
 
 /** Which of the hub's accounts `node` may use. A save replaces the list against the revision the page read. */
 export function useNodeHubAccounts(node: NodeId) {
@@ -73,7 +77,7 @@ export function useNodeHubAccounts(node: NodeId) {
     setView({ state: "loading" })
     client.read(node, cancel.signal).then(
       (reply) => { if (!cancel.signal.aborted) setView({ state: "ready", reply }) },
-      (error: unknown) => { if (!cancel.signal.aborted) setView({ state: "failed", message: messageOf(error) }) },
+      (error: unknown) => { if (!cancel.signal.aborted) setView(unpaired(error) ? { state: "unpaired" } : { state: "failed", message: messageOf(error) }) },
     )
     return () => cancel.abort()
   }, [client, node, generation])
