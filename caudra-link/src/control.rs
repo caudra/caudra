@@ -441,6 +441,85 @@ impl<'de> Deserialize<'de> for PunchKey {
     }
 }
 
+/// A credential a hub lends, which no `Debug` output shows.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LeasedSecret(String);
+
+impl LeasedSecret {
+    pub fn new(secret: impl Into<String>) -> Self {
+        Self(secret.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for LeasedSecret {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("LeasedSecret")
+    }
+}
+
+/// How one of a hub's accounts signs in, which is all a node learns of it
+/// before it holds a lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubAccountKind {
+    Subscription,
+    ApiKey,
+}
+
+/// One of a hub's accounts that a node may use, by name only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubAccount {
+    pub provider: String,
+    pub account: String,
+    pub kind: HubAccountKind,
+}
+
+/// What a hub lends a node for one of its accounts: a subscription's
+/// access token without the refresh token that renews it, or an API key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LeaseGrant {
+    Access {
+        access: LeasedSecret,
+        /// Unix milliseconds.
+        expires_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+    },
+    ApiKey {
+        key: LeasedSecret,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum LeaseOutcome {
+    Granted {
+        grant: LeaseGrant,
+    },
+    /// `code` says why: `not_assigned`, `signed_out`, or `failed`.
+    Refused {
+        code: String,
+    },
+}
+
+/// One quota window as a node read it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindowReading {
+    pub label: String,
+    pub used_percent: f32,
+    /// Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
@@ -568,6 +647,40 @@ pub enum Message {
     /// time its pin of the hub changes that after the hello.
     Management {
         management: Management,
+    },
+    /// The hub's accounts the node may use, told when a link opens and each
+    /// time the list changes. A lease for an account the list no longer
+    /// names ends with it.
+    HubAccounts {
+        accounts: Vec<HubAccount>,
+    },
+    /// Asks the hub to lend one of its accounts. `rejected` is the access
+    /// token the provider refused, which the hub renews only while it is
+    /// still the current one.
+    LeaseRequest {
+        request: Locator,
+        provider: String,
+        account: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejected: Option<LeasedSecret>,
+    },
+    /// The hub's answer to the [`Message::LeaseRequest`] named `request`.
+    Lease {
+        request: Locator,
+        outcome: LeaseOutcome,
+    },
+    /// Withdraws what the hub lent for one of its accounts.
+    LeaseRevoked {
+        provider: String,
+        account: String,
+    },
+    /// What the node last read of a hub account's quota.
+    QuotaReading {
+        provider: String,
+        account: String,
+        /// Unix milliseconds.
+        observed_at_ms: u64,
+        windows: Vec<QuotaWindowReading>,
     },
 }
 

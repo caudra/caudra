@@ -45,6 +45,7 @@ use url::{Host, Url};
 use super::channels::serve_control;
 use super::channels::{Served, admit_from_hub, serve_link};
 use super::controls::{LinkActivity, LinkPath, LinkPhase, Opened};
+use super::hub_leases::HubLeases;
 use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::policy::LiveNodePolicy;
@@ -92,6 +93,8 @@ pub struct LinkStore {
     /// Told each time a pin is saved, as when a hub tells its addresses.
     pins_saved: watch::Sender<()>,
     direct_offers: DirectOffers,
+    /// The hub accounts this node may use, and what its hubs lend it.
+    hub_leases: Arc<HubLeases>,
     /// Counts each probe that no target took a link at.
     #[cfg(test)]
     failed_probes: watch::Sender<usize>,
@@ -134,6 +137,7 @@ impl LinkStore {
         let identity = when_unlocked(|| NodeIdentity::load_or_create(&root))?;
         let trust = HubTrust::open(&root)?;
         trust.list()?;
+        let hub_leases = Arc::new(HubLeases::open(&root)?);
         Ok(Self {
             identity,
             root,
@@ -147,6 +151,7 @@ impl LinkStore {
             first_probe: FIRST_PROBE,
             pins_saved: watch::Sender::new(()),
             direct_offers: DirectOffers::new(),
+            hub_leases,
             #[cfg(test)]
             failed_probes: watch::Sender::new(0),
         })
@@ -173,6 +178,11 @@ impl LinkStore {
     /// Where each hub's direct endpoint takes connections, as its link told.
     pub(super) fn direct_offers(&self) -> &DirectOffers {
         &self.direct_offers
+    }
+
+    /// The hub accounts this node may use, and what its hubs lend it.
+    pub(crate) fn hub_leases(&self) -> &Arc<HubLeases> {
+        &self.hub_leases
     }
 
     /// The store with QUIC dialing alone for `head_start` before TCP joins.

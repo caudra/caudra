@@ -422,9 +422,19 @@ struct TestNode {
     projects: Arc<Projects>,
     runtime: Runtime,
     state: TempDir,
+    /// The node's link store, which keeps what its hubs lend, when it
+    /// serves its hub through one.
+    store: Option<Arc<LinkStore>>,
 }
 
 impl TestNode {
+    /// The node serving its hub through a link store of its own, as
+    /// `caudra node` does, so it hears the accounts its hub lends.
+    fn with_store(mut self) -> Self {
+        self.store = Some(Arc::new(LinkStore::open(self.root()).unwrap()));
+        self
+    }
+
     /// A node whose own projects, files and terminals it serves, with
     /// `agent` as its ACP host.
     fn local(agent: Arc<Agent>) -> Self {
@@ -520,6 +530,7 @@ impl TestNode {
                 .build()
                 .unwrap(),
             state,
+            store: None,
         }
     }
 
@@ -639,8 +650,9 @@ impl TestNode {
                 releases: None,
             },
         };
+        let store = self.store.clone();
         self.runtime
-            .spawn(async move { serve_link(link, &hub, served, None, None, None).await });
+            .spawn(async move { serve_link(link, &hub, served, None, None, store).await });
         Ok(OpenLink { driven, link: told })
     }
 
@@ -1895,11 +1907,12 @@ fn link_addresses_omit_loopback_for_remote_nodes(url: &str, kind: NodeKind, adve
 }
 
 /// The next control message the hub sends a node besides the devices
-/// signed in to it, which it tells as a link opens.
+/// signed in to it and the hub accounts it may use, which it tells as a
+/// link opens.
 async fn told(control: &mut Control) -> caudra_link::Result<ControlMessage> {
     loop {
         match control.recv().await {
-            Ok(ControlMessage::SignedIn { .. }) => {}
+            Ok(ControlMessage::SignedIn { .. } | ControlMessage::HubAccounts { .. }) => {}
             heard => return heard,
         }
     }

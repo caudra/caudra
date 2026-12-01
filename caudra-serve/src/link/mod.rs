@@ -12,6 +12,7 @@ mod dial;
 mod directory;
 mod headless;
 mod hub_accounts;
+mod hub_leases;
 mod limits;
 mod linked;
 mod lists;
@@ -47,8 +48,9 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
-    PUNCH_FEATURE, Policy, ProcessKind, PunchKey, StatusActivity, StatusShell, StatusSubagent,
+    HubAccount, Inventory, InventorySession, LeaseOutcome, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS,
+    MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
+    StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -60,6 +62,7 @@ use caudra_link::{
     WIRE_VERSION,
 };
 use caudra_storage::StateDir;
+use caudra_storage::accounts::AccountName;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneShell, PaneState, PaneSubagent};
@@ -107,7 +110,7 @@ pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
     NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub,
 };
-use hub_accounts::HubAccountsStore;
+use hub_accounts::{Assignment, HubAccountsStore, NodeReading};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
 pub(crate) use linked::{HUB_HEADER_PREFIX, PROTOCOL_HEADER};
@@ -682,6 +685,7 @@ impl LinkHub {
                         }, if carries == Carries::Channels && negotiated.peer.features.contains(ADDRESSES_FEATURE) => {}
                         () = self.offer_direct(&link), if carries == Carries::Channels && kind == NodeKind::Remote && negotiated.peer.features.contains(DIRECT_FEATURE) => {}
                         () = self.tell_signed_in(&link), if carries == Carries::Channels => {}
+                        () = self.tell_hub_accounts(&id, &link), if carries == Carries::Channels && kind == NodeKind::Remote => {}
                     }
                 }
                 Some(instance)
@@ -766,6 +770,81 @@ impl LinkHub {
                 return;
             }
         }
+    }
+
+    /// Tells the node at the other end of `link` which of the hub's
+    /// accounts it may use, and again each time that changes, withdrawing
+    /// the lease of each account it lost first. Ends once the link refused a
+    /// message.
+    async fn tell_hub_accounts(self: &Arc<Self>, id: &str, link: &HubLink) {
+        let mut changes = self.hub_accounts.changes();
+        let mut told: Option<Vec<HubAccount>> = None;
+        loop {
+            changes.borrow_and_update();
+            let (links, node) = (Arc::clone(self), id.to_owned());
+            match blocking(move || hub_accounts::lent_to(&links, &node)).await {
+                Ok(Ok(listed)) if told.as_ref() != Some(&listed) => {
+                    let withdrawn = told.iter().flatten().filter(|held| {
+                        !listed.iter().any(|kept| {
+                            kept.provider == held.provider && kept.account == held.account
+                        })
+                    });
+                    let messages = withdrawn
+                        .map(|held| Message::LeaseRevoked {
+                            provider: held.provider.clone(),
+                            account: held.account.clone(),
+                        })
+                        .chain([Message::HubAccounts {
+                            accounts: listed.clone(),
+                        }]);
+                    for message in messages {
+                        if let Err(error) = link.link.control().send(message) {
+                            link.close(error.close_code());
+                            return;
+                        }
+                    }
+                    told = Some(listed);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(_) => {
+                    tracing::warn!(node = %id, "could not read which hub accounts a node may use");
+                }
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Keeps what node `id` read of the quota of a hub account it may use.
+    fn note_quota_reading(
+        self: &Arc<Self>,
+        id: &str,
+        provider: String,
+        account: String,
+        observed_at_ms: u64,
+        windows: Vec<QuotaWindowReading>,
+    ) {
+        let (links, node) = (Arc::clone(self), id.to_owned());
+        tokio::spawn(blocking(move || {
+            let Ok(account) = AccountName::new(account) else {
+                return;
+            };
+            if !links
+                .hub_accounts
+                .allows(&node, &provider, account.as_str())
+            {
+                return;
+            }
+            let reading = NodeReading {
+                node: node.clone(),
+                observed_at_ms,
+                windows,
+            };
+            links
+                .hub_accounts
+                .note_reading(&node, Assignment { provider, account }, reading);
+        }));
     }
 
     /// Offers the node at the other end of `link` punch round `round` and
@@ -1304,6 +1383,43 @@ impl LinkHub {
                 }
                 Ok(Message::Management { management }) => {
                     self.note_management(id, management).await;
+                    Ok(())
+                }
+                Ok(Message::LeaseRequest {
+                    request,
+                    provider,
+                    account,
+                    rejected,
+                }) => {
+                    let (links, node, control) =
+                        (Arc::clone(self), id.to_owned(), link.link.control());
+                    tokio::spawn(async move {
+                        let outcome = blocking(move || {
+                            hub_accounts::lend(
+                                &links,
+                                &node,
+                                &provider,
+                                &account,
+                                rejected.as_ref(),
+                            )
+                        })
+                        .await
+                        .unwrap_or_else(|_| LeaseOutcome::Refused {
+                            code: hub_accounts::LEASE_FAILED.to_owned(),
+                        });
+                        if let Err(error) = control.send(Message::Lease { request, outcome }) {
+                            tracing::debug!(%error, "could not answer a lease request");
+                        }
+                    });
+                    Ok(())
+                }
+                Ok(Message::QuotaReading {
+                    provider,
+                    account,
+                    observed_at_ms,
+                    windows,
+                }) => {
+                    self.note_quota_reading(id, provider, account, observed_at_ms, windows);
                     Ok(())
                 }
                 Ok(Message::PunchRequest { round, local }) => match seen {

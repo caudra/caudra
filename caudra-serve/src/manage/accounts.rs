@@ -180,6 +180,10 @@ pub(crate) struct ProviderAccounts {
 #[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
 pub(crate) struct Account {
     pub name: String,
+    /// The hub's own name for an account the hub lends, which the page
+    /// shows as `work (hub)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_account: Option<String>,
     pub kind: Kind,
     pub state: AccountState,
     pub pinned: bool,
@@ -214,6 +218,8 @@ pub(crate) enum AccountState {
     Low,
     Spent,
     SignedOut,
+    /// A hub account with no lease while its hub is unreachable.
+    HubUnreachable,
 }
 
 #[derive(Debug, Serialize)]
@@ -290,20 +296,25 @@ fn listing(pools: Vec<ProviderPool>, now_ms: u64) -> AccountsList {
 
 fn listed(account: &AccountStatus, pinned: Option<&str>, now_ms: u64) -> Account {
     let kind = match account.kind {
-        AccountKind::Subscription => Kind::Subscription,
-        AccountKind::StoredKey | AccountKind::EnvKey | AccountKind::ConfigKey => Kind::ApiKey,
+        AccountKind::Subscription | AccountKind::HubSubscription => Kind::Subscription,
+        AccountKind::StoredKey
+        | AccountKind::EnvKey
+        | AccountKind::ConfigKey
+        | AccountKind::HubKey => Kind::ApiKey,
         AccountKind::Keyless => Kind::Keyless,
-        AccountKind::SignedOut => Kind::SignedOut,
+        AccountKind::SignedOut | AccountKind::HubUnreachable => Kind::SignedOut,
     };
-    let state = match (kind, account.tier) {
-        (Kind::SignedOut, _) => AccountState::SignedOut,
-        (_, AccountTier::Healthy) => AccountState::Healthy,
-        (_, AccountTier::Low) => AccountState::Low,
-        (_, AccountTier::Spent) => AccountState::Spent,
+    let state = match (account.kind, kind, account.tier) {
+        (AccountKind::HubUnreachable, ..) => AccountState::HubUnreachable,
+        (_, Kind::SignedOut, _) => AccountState::SignedOut,
+        (.., AccountTier::Healthy) => AccountState::Healthy,
+        (.., AccountTier::Low) => AccountState::Low,
+        (.., AccountTier::Spent) => AccountState::Spent,
     };
     let observed = (account.observed_at > 0).then_some(account.observed_at);
     Account {
         name: account.name.clone(),
+        hub_account: account.hub_account.clone(),
         kind,
         state,
         pinned: pinned == Some(account.name.as_str()),
@@ -433,6 +444,7 @@ mod tests {
     fn account(name: &str, kind: AccountKind, tier: AccountTier) -> AccountStatus {
         AccountStatus {
             name: name.to_owned(),
+            hub_account: None,
             kind,
             billing: match kind {
                 AccountKind::Subscription => Billing::Subscription,
@@ -659,6 +671,7 @@ mod tests {
                 prefer_below: PREFER_BELOW,
                 accounts: vec![Account {
                     name: SUBSCRIPTION.to_owned(),
+                    hub_account: None,
                     kind: Kind::Subscription,
                     state: AccountState::Healthy,
                     pinned: true,

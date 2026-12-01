@@ -40,6 +40,14 @@ const = "HUB_ACCOUNTS_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "link-hub-accounts"
+path = "caudra-serve/src/link/hub_leases.rs"
+const = "HUB_LEASES_VERSION"
+# v1 is the node's copy of the hub accounts each paired hub lets it use,
+# names only, so they stay listed while the hub is unreachable.
+kind = "record"
+
+[[tracked]]
 name = "serve-nodes"
 path = "caudra-serve/src/link/registry.rs"
 const = "NODES_VERSION"

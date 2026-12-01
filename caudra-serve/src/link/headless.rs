@@ -17,6 +17,7 @@ use caudra_config::link_limits::LimitsError;
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{HubPin, Invitation, LinkError, Management, TrustState};
+use caudra_providers::accounts::hub::{HubCredentials, install_hub_credentials};
 use caudra_storage::StateDir;
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
@@ -473,6 +474,7 @@ impl LinkedProcess {
                 .clone()
                 .map(|host| Arc::new(host) as Arc<dyn Releases>),
         };
+        install_hub_credentials(Arc::clone(store.hub_leases()) as Arc<dyn HubCredentials>);
         let dialer = Arc::new(Dialer {
             hello: Hello {
                 label: label.or_else(host_label),

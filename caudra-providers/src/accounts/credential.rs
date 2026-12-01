@@ -1,6 +1,8 @@
 use std::fmt;
 
-use caudra_storage::accounts::{AccountId, AccountIdentity, StoredAccount, StoredSecret};
+use caudra_storage::accounts::{
+    AccountId, AccountIdentity, AccountName, StoredAccount, StoredSecret,
+};
 use caudra_storage::auth::OAuthTokens;
 use sha2::{Digest, Sha256};
 
@@ -47,6 +49,28 @@ pub enum CredentialSource {
     Env(String),
     /// The provider-level `api_key` in `providers.toml`.
     Config,
+    /// What hub `hub` lends for its account `account`, held in memory only.
+    Hub { hub: String, account: AccountName },
+}
+
+/// Which kinds of credential source a pool takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    Stored,
+    Env,
+    Config,
+    Hub,
+}
+
+impl CredentialSource {
+    pub fn kind(&self) -> SourceKind {
+        match self {
+            Self::Stored => SourceKind::Stored,
+            Self::Env(_) => SourceKind::Env,
+            Self::Config => SourceKind::Config,
+            Self::Hub { .. } => SourceKind::Hub,
+        }
+    }
 }
 
 /// Everything a provider instance needs to sign requests as one account. A

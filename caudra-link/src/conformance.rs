@@ -38,9 +38,10 @@ use crate::{
     WIRE_VERSION,
     clock::{Clock, SystemClock},
     control::{
-        Counter, Heartbeat, Hello, Holder, Inventory, InventorySession, LIVENESS_TIMEOUT,
-        LOCAL_CONTROL_SERVICE, MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue,
-        MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, StatusActivity,
+        Counter, Heartbeat, Hello, Holder, HubAccount, HubAccountKind, Inventory, InventorySession,
+        LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeasedSecret,
+        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, MoveOutcome, MoveWhen,
+        NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading, StatusActivity,
         StatusShell, StatusSubagent, read_json, write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
@@ -101,6 +102,12 @@ const INVENTORY_TITLE: &str = "Fix the flaky test";
 const INVENTORY_PROMPT: &str = "why does the test fail";
 const HOLDER_EPOCH: Counter = Counter(42);
 const IDLE_STATE: &str = "idle";
+const LEASED_PROVIDER: &str = "anthropic";
+const LEASED_ACCOUNT: &str = "work";
+const LEASED_ACCESS: &str = "sk-ant-oat-leased-canary";
+const LEASED_KEY: &str = "sk-leased-key-canary";
+const LEASED_WINDOW: &str = "5h";
+const LEASED_USED_PERCENT: f32 = 42.0;
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
 const ENDED_UNADVISED: &str = "an unadvised end must wait for the close advisory";
@@ -1263,6 +1270,93 @@ fn an_inventory_keeps_a_prompt_out_of_the_title(title: &str, prompt: Option<&str
             ..session
         })
     );
+}
+
+fn hub_account_messages() -> Vec<(Message, &'static str)> {
+    let request = random_id().unwrap();
+    vec![
+        (
+            Message::HubAccounts {
+                accounts: vec![HubAccount {
+                    provider: LEASED_PROVIDER.into(),
+                    account: LEASED_ACCOUNT.into(),
+                    kind: HubAccountKind::Subscription,
+                }],
+            },
+            "hub_accounts",
+        ),
+        (
+            Message::LeaseRequest {
+                request: request.clone(),
+                provider: LEASED_PROVIDER.into(),
+                account: LEASED_ACCOUNT.into(),
+                rejected: Some(LeasedSecret::new(LEASED_ACCESS)),
+            },
+            "lease_request",
+        ),
+        (
+            Message::Lease {
+                request: request.clone(),
+                outcome: LeaseOutcome::Granted {
+                    grant: LeaseGrant::Access {
+                        access: LeasedSecret::new(LEASED_ACCESS),
+                        expires_ms: NOW_MS,
+                        account_id: None,
+                    },
+                },
+            },
+            "lease",
+        ),
+        (
+            Message::Lease {
+                request,
+                outcome: LeaseOutcome::Granted {
+                    grant: LeaseGrant::ApiKey {
+                        key: LeasedSecret::new(LEASED_KEY),
+                        host: None,
+                    },
+                },
+            },
+            "lease",
+        ),
+        (
+            Message::LeaseRevoked {
+                provider: LEASED_PROVIDER.into(),
+                account: LEASED_ACCOUNT.into(),
+            },
+            "lease_revoked",
+        ),
+        (
+            Message::QuotaReading {
+                provider: LEASED_PROVIDER.into(),
+                account: LEASED_ACCOUNT.into(),
+                observed_at_ms: NOW_MS,
+                windows: vec![QuotaWindowReading {
+                    label: LEASED_WINDOW.into(),
+                    used_percent: LEASED_USED_PERCENT,
+                    resets_at_ms: Some(NOW_MS),
+                }],
+            },
+            "quota_reading",
+        ),
+    ]
+}
+
+/// Each hub account message round-trips under its own type, and no debug
+/// output, as a log line prints one, shows a leased credential.
+#[test]
+fn hub_account_messages_round_trip_and_never_print_a_secret() {
+    for (message, kind) in hub_account_messages() {
+        let encoded = message.encode().unwrap();
+
+        let wire: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(wire["type"], kind);
+        assert_eq!(Message::decode(&encoded).unwrap(), message);
+        let printed = format!("{message:?}");
+        for secret in [LEASED_ACCESS, LEASED_KEY] {
+            assert!(!printed.contains(secret), "{printed}");
+        }
+    }
 }
 
 #[test]

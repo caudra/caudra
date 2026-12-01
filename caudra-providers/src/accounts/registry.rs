@@ -18,15 +18,16 @@ use caudra_config::providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
-    AccountId, AccountIdentity, AccountName, AccountSelection, StoredAccount, StoredSecret,
-    list_account_providers, list_accounts, persist_account_selection, read_account_selection,
-    save_account_health,
+    AccountId, AccountIdentity, AccountName, AccountSelection, StoredAccount, StoredAccountHealth,
+    StoredSecret, list_account_providers, list_accounts, persist_account_selection,
+    read_account_selection, save_account_health,
 };
 use caudra_storage::auth::now_millis;
 use tracing::warn;
 
-use super::credential::{AccountCredential, AccountSecret, CredentialSource};
+use super::credential::{AccountCredential, AccountSecret, CredentialSource, SourceKind};
 use super::health::{HealthBook, QuotaSource};
+use super::hub::{HubAccountKind, HubAssignment, Lease, hub_credentials};
 use super::policy::{Strategy, Thresholds, Unusable};
 use super::quota::{QuotaWindow, WindowKind};
 use super::route::{AccountTier, SelectionMode};
@@ -49,6 +50,11 @@ const KEYLESS_ALTERNATE: &str = "local";
 const ENV_KEY_SEPARATOR: char = ',';
 const OVERRIDE_SEPARATOR: char = ':';
 const OVERRIDE_LIST_SEPARATOR: char = ',';
+/// What a hub account's pool name ends with, so it never takes a local
+/// account's name.
+const HUB_SUFFIX: &str = "-hub";
+/// How many numbered pool names a hub account tries before it is left out.
+const MAX_HUB_NAME_TRIES: usize = 16;
 
 #[cfg(test)]
 pub(crate) type ProviderFactory = Arc<
@@ -68,13 +74,16 @@ pub enum AccountOverrideError {
 }
 
 /// One account of a pool. `credential` is `None` for an account that is
-/// listed but signed out.
+/// listed but signed out, or a hub account with no lease while its hub is
+/// unreachable.
 #[derive(Clone, Debug)]
 pub(crate) struct AccountSlot {
     pub name: AccountName,
     pub credential: Option<AccountCredential>,
     pub fallback: bool,
     pub configured: bool,
+    /// The hub's own name for a hub account, and how it signs in.
+    pub hub: Option<(AccountName, HubAccountKind)>,
 }
 
 impl AccountSlot {
@@ -207,10 +216,12 @@ impl SlugState {
         for (from, to) in renamed(&previous, &fresh) {
             self.follow(&from, &to);
         }
-        self.instances
-            .lock()
-            .unwrap()
-            .retain(|(name, ..), _| fresh.position(name).is_some());
+        self.instances.lock().unwrap().retain(|(name, ..), _| {
+            fresh
+                .accounts
+                .iter()
+                .any(|slot| slot.name.as_str() == name && slot.credential.is_some())
+        });
         previous.fingerprints() != fresh.fingerprints()
     }
 
@@ -279,11 +290,12 @@ impl SlugState {
         }
     }
 
-    pub(crate) fn persist_health(
-        &self,
-        row: Option<caudra_storage::accounts::StoredAccountHealth>,
-    ) {
-        let (Some(row), Some(storage)) = (row, self.storage.clone()) else {
+    pub(crate) fn persist_health(&self, row: Option<StoredAccountHealth>) {
+        let Some(row) = row else {
+            return;
+        };
+        self.report_to_hub(&row);
+        let Some(storage) = self.storage.clone() else {
             return;
         };
         if !self.shares_health() {
@@ -295,6 +307,22 @@ impl SlugState {
             }
         }))
         .detach();
+    }
+
+    /// Tells the hub that lends the account what this node read of its
+    /// quota, so the hub sees every node's reading.
+    fn report_to_hub(&self, row: &StoredAccountHealth) {
+        let snapshot = self.snapshot();
+        let Some(CredentialSource::Hub { hub, account }) = snapshot
+            .position(&row.account)
+            .and_then(|index| snapshot.accounts[index].credential.as_ref())
+            .map(|credential| &credential.source)
+        else {
+            return;
+        };
+        if let Some(lender) = hub_credentials() {
+            lender.report_quota(hub, &self.slug, account, row);
+        }
     }
 
     pub(crate) fn instance(
@@ -387,6 +415,15 @@ static POOLS: LazyLock<Mutex<HashMap<String, Arc<SlugState>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static OVERRIDES: LazyLock<RwLock<HashMap<String, AccountSelection>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+/// The kinds of credential source every pool takes, every kind when `None`.
+static ALLOWED_SOURCES: RwLock<Option<Vec<SourceKind>>> = RwLock::new(None);
+
+/// Narrows every pool to accounts from `sources`, or opens it to every
+/// source again with `None`.
+pub fn set_allowed_sources(sources: Option<Vec<SourceKind>>) {
+    *ALLOWED_SOURCES.write().unwrap() = sources;
+    invalidate(None);
+}
 
 /// Unit tests never read or write the developer's real state directory.
 fn registry_storage() -> Option<StateDir> {
@@ -446,12 +483,22 @@ pub fn listed_providers() -> Vec<String> {
         .map(|(slug, _)| slug)
         .collect();
     configured.sort();
+    let lent: Vec<String> = hub_credentials()
+        .map(|lender| {
+            lender
+                .assigned()
+                .into_iter()
+                .map(|assignment| assignment.provider)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut providers = Vec::new();
     for provider in config
         .provider_order()
         .iter()
         .chain(&stored)
         .chain(configured)
+        .chain(&lent)
     {
         if !providers.contains(provider) {
             providers.push(provider.clone());
@@ -507,7 +554,19 @@ fn build_snapshot(
         })
         .unwrap_or_default();
     let configured = definition.map_or(&[][..], |definition| definition.accounts.as_slice());
-    let accounts = union(slug, &spec, configured, stored);
+    let mut accounts = union(slug, &spec, configured, stored);
+    if let Some(lender) = hub_credentials() {
+        let assigned: Vec<HubAssignment> = lender
+            .assigned()
+            .into_iter()
+            .filter(|assignment| assignment.provider == slug)
+            .collect();
+        add_hub_slots(&mut accounts, slug, &assigned, |assignment| {
+            lender.held(&assignment.hub, slug, &assignment.account)
+        });
+    }
+    let allowed = ALLOWED_SOURCES.read().unwrap().clone();
+    accounts.retain(|slot| takes_source(slot, allowed.as_deref()));
     let switching = definition
         .and_then(|definition| definition.switching.clone())
         .unwrap_or_default();
@@ -647,6 +706,7 @@ fn union(
             warn!(provider = slug, account = %name, "`fallback` only applies to API-key accounts; ignoring it");
         }
         slots.push(AccountSlot {
+            hub: None,
             fallback: definition.fallback,
             name,
             credential,
@@ -655,6 +715,7 @@ fn union(
     }
     for (name, account) in stored {
         slots.push(AccountSlot {
+            hub: None,
             credential: Some(stored_credential(slug, (name.clone(), account))),
             name,
             fallback: false,
@@ -700,6 +761,7 @@ fn union(
             .and_then(|name| AccountName::new(name).ok());
         if let Some(name) = name {
             slots.push(AccountSlot {
+                hub: None,
                 credential: Some(AccountCredential {
                     id: AccountId::new(slug, name.clone()),
                     secret: AccountSecret::Keyless,
@@ -729,11 +791,67 @@ fn push_implicit(
         return;
     }
     slots.push(AccountSlot {
+        hub: None,
         credential: Some(api_key_credential(slug, &name, key, source)),
         name,
         fallback: false,
         configured: false,
     });
+}
+
+/// Adds a slot for each hub account in `assigned`, named after the hub's
+/// own name with [`HUB_SUFFIX`] and a number when that is taken, so it never
+/// takes another account's name and keeps its name across restarts. A slot
+/// signs in with the lease `held` finds, and has no credential without one.
+fn add_hub_slots(
+    slots: &mut Vec<AccountSlot>,
+    slug: &str,
+    assigned: &[HubAssignment],
+    held: impl Fn(&HubAssignment) -> Option<Lease>,
+) {
+    for assignment in assigned {
+        let Some(name) = (1..=MAX_HUB_NAME_TRIES)
+            .map(|number| match number {
+                1 => format!("{}{HUB_SUFFIX}", assignment.account),
+                _ => format!("{}{HUB_SUFFIX}-{number}", assignment.account),
+            })
+            .filter_map(|name| AccountName::new(name).ok())
+            .find(|name| slots.iter().all(|slot| &slot.name != name))
+        else {
+            warn!(provider = slug, account = %assignment.account, "left out a hub account with no free name");
+            continue;
+        };
+        let credential = held(assignment).map(|lease| AccountCredential {
+            id: AccountId::new(slug, name.clone()),
+            secret: lease.into(),
+            source: CredentialSource::Hub {
+                hub: assignment.hub.clone(),
+                account: assignment.account.clone(),
+            },
+            identity: AccountIdentity::default(),
+        });
+        slots.push(AccountSlot {
+            name,
+            credential,
+            fallback: false,
+            configured: false,
+            hub: Some((assignment.account.clone(), assignment.kind)),
+        });
+    }
+}
+
+/// Whether a pool that takes only `allowed` sources, or every source
+/// when `None`, keeps `slot`. A signed-out local account names no source.
+fn takes_source(slot: &AccountSlot, allowed: Option<&[SourceKind]>) -> bool {
+    let source = match (&slot.credential, &slot.hub) {
+        (Some(credential), _) => Some(credential.source.kind()),
+        (None, Some(_)) => Some(SourceKind::Hub),
+        (None, None) => None,
+    };
+    match (source, allowed) {
+        (Some(source), Some(allowed)) => allowed.contains(&source),
+        _ => true,
+    }
 }
 
 fn env_keys(var: &str) -> Vec<String> {
@@ -933,12 +1051,21 @@ pub enum AccountKind {
     ConfigKey,
     Keyless,
     SignedOut,
+    /// A hub's subscription, signed in with what the hub lent.
+    HubSubscription,
+    /// A hub's API key, as the hub lent it.
+    HubKey,
+    /// A hub account with no lease while its hub is unreachable.
+    HubUnreachable,
 }
 
 /// One account as `/accounts` and `caudra auth status` list it.
 #[derive(Debug, Clone)]
 pub struct AccountStatus {
     pub name: String,
+    /// The hub's own name for an account a hub lends, which listings show
+    /// as `work (hub)`.
+    pub hub_account: Option<String>,
     pub kind: AccountKind,
     pub billing: Billing,
     pub fallback: bool,
@@ -998,6 +1125,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
             );
             AccountStatus {
                 name: slot.name.to_string(),
+                hub_account: slot.hub.as_ref().map(|(account, _)| account.to_string()),
                 kind: account_kind(slot),
                 billing: slot.billing(),
                 fallback: slot.fallback,
@@ -1016,7 +1144,9 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
                     .as_ref()
                     .and_then(|credential| match &credential.source {
                         CredentialSource::Env(var) => Some(var.clone()),
-                        CredentialSource::Stored | CredentialSource::Config => None,
+                        CredentialSource::Stored
+                        | CredentialSource::Config
+                        | CredentialSource::Hub { .. } => None,
                     }),
                 windows: health.windows,
                 observed_at: health.observed_at,
@@ -1043,14 +1173,18 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
 }
 
 fn account_kind(slot: &AccountSlot) -> AccountKind {
-    match slot.credential.as_ref() {
-        None => AccountKind::SignedOut,
-        Some(credential) => match (&credential.secret, &credential.source) {
+    match (slot.credential.as_ref(), &slot.hub) {
+        (None, Some(_)) => AccountKind::HubUnreachable,
+        (Some(_), Some((_, HubAccountKind::Subscription))) => AccountKind::HubSubscription,
+        (Some(_), Some((_, HubAccountKind::ApiKey))) => AccountKind::HubKey,
+        (None, None) => AccountKind::SignedOut,
+        (Some(credential), None) => match (&credential.secret, &credential.source) {
             (AccountSecret::OAuth(_), _) => AccountKind::Subscription,
             (AccountSecret::Keyless, _) => AccountKind::Keyless,
             (AccountSecret::ApiKey { .. }, CredentialSource::Stored) => AccountKind::StoredKey,
             (AccountSecret::ApiKey { .. }, CredentialSource::Env(_)) => AccountKind::EnvKey,
             (AccountSecret::ApiKey { .. }, CredentialSource::Config) => AccountKind::ConfigKey,
+            (AccountSecret::ApiKey { .. }, CredentialSource::Hub { .. }) => AccountKind::HubKey,
         },
     }
 }
@@ -1096,6 +1230,7 @@ pub(crate) mod test_support {
 
     pub(crate) fn slot(credential: AccountCredential, fallback: bool) -> AccountSlot {
         AccountSlot {
+            hub: None,
             name: credential.id.name.clone(),
             credential: Some(credential),
             fallback,
@@ -1135,6 +1270,9 @@ mod tests {
     const BOB: &str = "bob";
     const KEY: &str = "sk-1";
     const OTHER_KEY: &str = "sk-2";
+    const HUB: &str = "hub-node-id";
+    const WORK_HUB: &str = "work-hub";
+    const WORK_HUB_NUMBERED: &str = "work-hub-2";
 
     fn spec(env_vars: &[&str], keyless: bool, config_key: Option<&str>) -> CredentialSpec {
         CredentialSpec {
@@ -1317,6 +1455,92 @@ mod tests {
             .map(|(from, to)| ((*from).to_owned(), (*to).to_owned()))
             .collect();
         assert_eq!(renamed(&pool(before), &pool(after)), expected);
+    }
+
+    fn assignment(account: &str, kind: HubAccountKind) -> HubAssignment {
+        HubAssignment {
+            hub: HUB.to_owned(),
+            provider: SLUG.to_owned(),
+            account: AccountName::new(account).unwrap(),
+            kind,
+        }
+    }
+
+    fn lent_key(_: &HubAssignment) -> Option<Lease> {
+        Some(Lease::ApiKey {
+            key: KEY.to_owned(),
+            host: None,
+        })
+    }
+
+    /// A hub account joins the pool under a name of its own, numbered past
+    /// any account that holds it, and names the hub's account to show.
+    #[test]
+    fn a_hub_account_never_takes_a_local_name() {
+        let mut slots = vec![key_slot(WORK, KEY), key_slot(WORK_HUB, OTHER_KEY)];
+
+        add_hub_slots(
+            &mut slots,
+            SLUG,
+            &[assignment(WORK, HubAccountKind::ApiKey)],
+            lent_key,
+        );
+
+        let added = slots.last().unwrap();
+        assert_eq!(added.name.as_str(), WORK_HUB_NUMBERED);
+        assert_eq!(account_kind(added), AccountKind::HubKey);
+        assert_eq!(
+            added
+                .credential
+                .as_ref()
+                .map(|credential| &credential.source),
+            Some(&CredentialSource::Hub {
+                hub: HUB.to_owned(),
+                account: AccountName::new(WORK).unwrap(),
+            })
+        );
+    }
+
+    /// While the hub is unreachable and nothing is held, the account stays
+    /// listed with no credential, so routing passes over it to the local
+    /// accounts.
+    #[test]
+    fn a_hub_account_with_no_lease_reads_unreachable() {
+        let mut slots = vec![key_slot(PERSONAL, KEY)];
+
+        add_hub_slots(
+            &mut slots,
+            SLUG,
+            &[assignment(WORK, HubAccountKind::Subscription)],
+            |_| None,
+        );
+
+        assert_eq!(
+            names(&slots),
+            vec![(PERSONAL.into(), true), (WORK_HUB.into(), false)]
+        );
+        assert_eq!(account_kind(&slots[1]), AccountKind::HubUnreachable);
+    }
+
+    #[test_case(None, &[PERSONAL, WORK_HUB] ; "every_source_by_default")]
+    #[test_case(Some(vec![SourceKind::Hub]), &[WORK_HUB] ; "hub_only")]
+    #[test_case(Some(vec![SourceKind::Stored]), &[PERSONAL] ; "local_only")]
+    fn a_pool_takes_only_the_sources_it_allows(
+        allowed: Option<Vec<SourceKind>>,
+        expected: &[&str],
+    ) {
+        let mut slots = vec![key_slot(PERSONAL, KEY)];
+        add_hub_slots(
+            &mut slots,
+            SLUG,
+            &[assignment(WORK, HubAccountKind::ApiKey)],
+            lent_key,
+        );
+
+        slots.retain(|slot| takes_source(slot, allowed.as_deref()));
+
+        let kept: Vec<&str> = slots.iter().map(|slot| slot.name.as_str()).collect();
+        assert_eq!(kept, expected);
     }
 
     #[test_case(PERSONAL, WORK ; "a_pin_on_the_account_follows_it")]
