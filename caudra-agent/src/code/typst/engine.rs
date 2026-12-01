@@ -4,22 +4,25 @@
 //! compilation, and Typst's caches with it.
 //!
 //! A compilation that misses packages names them in [`Compiled::missing_packages`]. The caller
-//! asks whether to download them, fetches each with [`download`], and compiles again.
+//! asks whether to download them, fetches each with [`caudra_typst::packages::download`], and
+//! compiles again.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::mem;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Once;
 use std::time::Duration;
 
-use caudra_typst::packages::{self, DownloadError};
 use caudra_typst::{
     CompileError, Compiled, MAX_IMAGE_PAGES, MAX_OUTPUT_BYTES, Now, OutputOptions, PackageDirs,
-    PackageId, Request,
+    Request,
 };
+use rayon::ThreadPoolBuilder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tracing::debug;
 
 use crate::engine::frame::{Layout, MAGIC_START};
 use crate::engine::{self, EngineError, EngineProcess, Limits, MEBIBYTE, Slots, Spec, process};
@@ -37,6 +40,19 @@ const MAX_ENGINES: usize = 2;
 /// rule and parsing depth limits needed in a debug build, which overflowed at half of that. It
 /// counts toward the memory cap.
 const STACK_BYTES: usize = 16 * 1024 * 1024;
+/// The threads Typst lays pages out on, each with a stack of [`STACK_BYTES`], since layout
+/// recurses as deep there as on the job's own thread.
+const LAYOUT_THREADS: usize = 2;
+const LAYOUT_THREAD: &str = "typst-layout";
+/// What the system's font search reads to find fonts the user installed: their home folder and
+/// the folders below it that fontconfig and the platform keep fonts in.
+const FONT_ENVIRONMENT: &[&str] = &[
+    "HOME",
+    "USERPROFILE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "FONTCONFIG_FILE",
+];
 const MAGIC: [u8; 4] = [MAGIC_START, b'T', b'Y', b'P'];
 /// The largest JSON head a frame carries: a request with its inputs, or a result with its
 /// diagnostics.
@@ -47,6 +63,7 @@ const PANICKED: &str = "the Typst engine failed on this document";
 const UNEXPECTED_PARTS: &str = "the Typst engine takes no parts with a request";
 
 static SLOTS: Slots = Slots::new(MAX_ENGINES);
+static LAYOUT_POOL: Once = Once::new();
 
 /// Why a compilation gave no result.
 #[derive(Clone, Debug, Error, PartialEq, Serialize, Deserialize)]
@@ -93,6 +110,7 @@ impl EngineProcess for Typst {
         thread: JOB_THREAD,
         limits: LIMITS,
         stack_bytes: STACK_BYTES,
+        environment: FONT_ENVIRONMENT,
         slots: &SLOTS,
         frame: Layout {
             magic: MAGIC,
@@ -107,6 +125,16 @@ impl EngineProcess for Typst {
         if !parts.is_empty() {
             return Err(TypstError::EngineFailed(UNEXPECTED_PARTS.to_owned()));
         }
+        LAYOUT_POOL.call_once(|| {
+            let built = ThreadPoolBuilder::new()
+                .num_threads(LAYOUT_THREADS)
+                .stack_size(STACK_BYTES)
+                .thread_name(|index| format!("{LAYOUT_THREAD}-{index}"))
+                .build_global();
+            if let Err(error) = built {
+                debug!(%error, "the Typst layout threads kept the pool already built");
+            }
+        });
         let mut compiled = caudra_typst::compile(&request)?;
         let output = mem::take(&mut compiled.output);
         Ok((compiled, output))
@@ -209,21 +237,12 @@ pub fn request(root: PathBuf, main: String, output: OutputOptions) -> io::Result
     })
 }
 
-/// The directories compilations read packages from: Caudra's cache, which [`download`] fills,
-/// and Typst's data directory.
+/// The directories compilations read packages from: Caudra's cache, which
+/// [`caudra_typst::packages::download`] fills, and Typst's data directory.
 pub fn package_dirs() -> io::Result<PackageDirs> {
     Ok(PackageDirs::standard(
         &caudra_storage::paths::cache_dir_path()?,
     ))
-}
-
-/// Downloads `packages`, as a compilation of a request with `dirs` missed them, into `dirs`'
-/// cache, one after another, stopping at the first that fails. Blocks, so async callers run it
-/// off their runtime.
-pub fn download(packages: &[PackageId], dirs: &PackageDirs) -> Result<(), DownloadError> {
-    packages
-        .iter()
-        .try_for_each(|package| packages::download(package, dirs))
 }
 
 /// Runs the engine to its end when this process was started as one, with its exit code: first

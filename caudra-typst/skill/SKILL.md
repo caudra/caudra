@@ -32,7 +32,7 @@ The calls are in the `typst` module of the `code` tool, and `help("typst")` list
 ```js
 const checked = await typst.check("report.typ");
 // { pages: 6, warnings: [], errors: [] }
-// each diagnostic is { file, line, column, message, hints }
+// each diagnostic is { file, line, column, message, hints, trace }
 if (checked.errors.length || checked.warnings.length) return checked;
 
 await typst.preview("report.typ", { pages: "1-3" });
@@ -47,13 +47,15 @@ await typst.compile("invoice.typ", { inputs: { client: "Bluefin" }, standard: "p
 ```
 
 - A document with errors writes nothing, and `out` is `null`.
+- `trace` lists up to 4 `file:line` places an error passed through. For an error in an included chapter or a package, it names the line of your file that led there.
+- `check` makes no PDF or images, so it is quicker than `compile` or `preview`.
 - PNG and SVG write one file per page. With more than one page, `out` needs `{p}` or `{0p}` where the page number goes.
-- `preview` shows at most 8 pages per call. Pass `pages` to look at the rest.
+- `preview` shows at most 8 pages per call: the first 8 of the pages asked for. Pass `pages` to look at the rest. One `code` run shows at most 20 images, so preview long documents over several runs.
 - `inputs` holds strings, which the document reads as `sys.inputs.at("client", default: "...")`.
 - PDF/UA (`standard: "pdf/ua-1"`) needs `#set document(title: ...)` and alt text on every image: `image("x.png", alt: "...")`.
 - Paths in a document are relative to the file that names them, and a path starting with `/` starts at the project root. Use forward slashes on every platform.
-- Built-in fonts: New Computer Modern for text, New Computer Modern Math for math, Libertinus Serif, and DejaVu Sans Mono for raw text. System fonts and fonts in the project's `fonts/` folder work too. Name another font only if `typst.check` gives no "unknown font family" warning for it.
-- Importing a Typst Universe package (`#import "@preview/name:1.2.3"`) asks the user before the first download. Tables, figures, bibliographies, math, slides and page layouts need no package, so prefer the built-in features.
+- Built-in fonts: New Computer Modern for text, New Computer Modern Math for math, Libertinus Serif, and DejaVu Sans Mono for raw text. Fonts installed on the system or for the user, and fonts in the project's `fonts/` folder, work too. Name another font only if `typst.check` gives no "unknown font family" warning for it.
+- Importing a Typst Universe package (`#import "@preview/name:1.2.3"`) asks the user before the first download. In read-only or plan mode nothing is downloaded, and a package not yet cached is an error. Tables, figures, bibliographies, math, slides and page layouts need no package, so prefer the built-in features.
 
 ## The three modes
 

@@ -45,6 +45,16 @@ pub(crate) fn store(root: &Root, system: bool) -> FontStore {
     store
 }
 
+/// The file of the first embedded font of `family`, for tests of other crates. Debug builds
+/// only.
+#[cfg(debug_assertions)]
+pub fn embedded_font_file(family: &str) -> Option<Vec<u8>> {
+    EMBEDDED
+        .iter()
+        .find(|font| font.info().family == family)
+        .map(|font| font.data().as_slice().to_vec())
+}
+
 fn with_info(font: Font) -> (Font, typst::text::FontInfo) {
     let info = font.info().clone();
     (font, info)

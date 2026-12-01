@@ -152,6 +152,7 @@ mod tests {
     #[test]
     fn every_typst_block_in_the_help_page_compiles_without_diagnostics() {
         let blocks: Vec<String> = help_texts().flat_map(typst_blocks).collect();
+        assert!(!blocks.is_empty(), "{HELP_PAGE} {NO_BLOCKS}");
         let failed = failures(HELP_PAGE, &blocks);
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }

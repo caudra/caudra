@@ -393,3 +393,45 @@ fn a_main_file_that_is_not_in_the_project_fails(main: &str) {
         Err(error) => assert!(matches!(error, CompileError::Main(..)), "{error}"),
     }
 }
+
+#[test]
+fn a_layout_only_compilation_counts_pages_and_produces_nothing() {
+    let project = Project::new("One\n#pagebreak()\nTwo\n#nonexistent\n");
+    let compiled = project
+        .compile(OutputOptions {
+            layout_only: true,
+            ..OutputOptions::default()
+        })
+        .unwrap();
+    assert!(compiled.output.is_empty());
+    assert_eq!(errors(&compiled), [UNKNOWN_VARIABLE]);
+    let laid_out = Project::new("One\n#pagebreak()\nTwo\n")
+        .compile(OutputOptions {
+            layout_only: true,
+            ..OutputOptions::default()
+        })
+        .unwrap();
+    assert_eq!((laid_out.page_count, laid_out.output.len()), (2, 0));
+}
+
+#[test]
+fn only_the_first_pages_of_a_selection_render_up_to_the_most_asked_for() {
+    let main = format!("#for _ in range({MAX_IMAGE_PAGES}) {{ pagebreak() }}\n");
+    let compiled = Project::new(&main)
+        .compile(OutputOptions {
+            format: Format::Svg,
+            pages: pages(3, 0),
+            max_pages: Some(2),
+            ..OutputOptions::default()
+        })
+        .unwrap();
+    assert_eq!(compiled.page_count, MAX_IMAGE_PAGES + 1);
+    assert_eq!(compiled.pages, [3, 4]);
+    assert_eq!(compiled.output.len(), 2);
+}
+
+#[test_case("/project", "/project/docs/report.typ", "docs/report.typ" ; "below_the_root")]
+#[test_case("/project", "/project/report.typ", "report.typ" ; "at_the_root")]
+fn the_main_path_is_relative_to_the_root(root: &str, source: &str, main: &str) {
+    assert_eq!(main_path(Path::new(root), Path::new(source)), main);
+}

@@ -4,7 +4,7 @@
 //! debug log, and kills the engine at its deadline.
 
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::process::ExitStatusExt;
@@ -34,6 +34,8 @@ const ORPHAN_GRACE: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const CPU_GRACE_SECONDS: u64 = 2;
 const ORPHANED_EXIT: i32 = 124;
+/// How often a job waiting for a place checks whether it was stopped.
+const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(target_os = "linux")]
 const OWN_EXECUTABLE: &str = "/proc/self/exe";
 /// Whether an engine starts from the path of this binary, which an upgrade can remove, rather than
@@ -97,15 +99,24 @@ impl Slots {
         }
     }
 
-    /// A place once one is free, refused as [`EngineError::Busy`] when none is within `wait`.
-    pub fn take(&self, wait: Duration) -> Result<Slot<'_>, EngineError> {
-        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut running, _) = self
-            .ended
-            .wait_timeout_while(running, wait, |running| *running >= self.max)
-            .unwrap_or_else(PoisonError::into_inner);
-        if *running >= self.max {
-            return Err(EngineError::Busy);
+    /// A place once one is free, refused as [`EngineError::Busy`] when none is within `wait`, or
+    /// as [`EngineError::Cancelled`] once `stop` answers true.
+    pub fn take(&self, wait: Duration, stop: &dyn Fn() -> bool) -> Result<Slot<'_>, EngineError> {
+        let deadline = Instant::now() + wait;
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        while *running >= self.max {
+            if stop() {
+                return Err(EngineError::Cancelled);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(EngineError::Busy);
+            }
+            running = self
+                .ended
+                .wait_timeout(running, left.min(STOP_CHECK_INTERVAL))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
         *running += 1;
         Ok(Slot(self))
@@ -287,7 +298,10 @@ pub fn placed<E: EngineProcess>(
 ) -> Response<E> {
     let limits = &E::SPEC.limits;
     let head = request::<E>(limits, job)?;
-    let _slot = slots.take(limits.time)?;
+    let _slot = slots.take(limits.time, stop)?;
+    if stop() {
+        return Err(EngineError::Cancelled.into());
+    }
     exchange::<E>(command, limits, &head, parts, stop)
 }
 
@@ -459,10 +473,11 @@ fn own_command<E: EngineProcess>() -> Result<Command, EngineError> {
     Ok(engine_command::<E>(executable()?))
 }
 
-/// The command that starts the engine of `E` in the `caudra` binary at `binary`.
+/// The command that starts the engine of `E` in the `caudra` binary at `binary`, with the
+/// variables of this process's environment that `E`'s spec keeps.
 pub fn engine_command<E: EngineProcess>(binary: impl AsRef<OsStr>) -> Command {
     let mut command = command(binary);
-    command.arg(E::SPEC.command);
+    command.arg(E::SPEC.command).envs(kept_environment::<E>());
     command
 }
 
@@ -486,6 +501,14 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
             .filter_map(|name| Some((name, env::var_os(name)?))),
     );
     command
+}
+
+/// The variables of this process's environment that `E`'s spec has its engine keep, those set.
+fn kept_environment<E: EngineProcess>() -> impl Iterator<Item = (&'static str, OsString)> {
+    E::SPEC
+        .environment
+        .iter()
+        .filter_map(|name| Some((*name, env::var_os(name)?)))
 }
 
 #[cfg(target_os = "linux")]
@@ -514,6 +537,11 @@ mod tests {
     const BINARY: &str = "caudra";
     const MISSING_INTERPRETER: &str = "#!/nonexistent/interpreter\n";
     const MAX_ENGINES: usize = 2;
+    const STOP_AFTER: Duration = Duration::from_millis(100);
+    const LONG_WAIT: Duration = Duration::from_secs(600);
+    /// How long a job stopped while it waits may take to end: far less than [`LONG_WAIT`], even
+    /// on a busy machine.
+    const PROMPTLY: Duration = Duration::from_secs(10);
 
     /// A start that finds nothing at the engine's path asks for a restart. A file there that
     /// fails to start answers `NotFound` too, as execve(2) does for a missing script or ELF
@@ -539,15 +567,39 @@ mod tests {
         );
     }
 
+    fn never() -> bool {
+        false
+    }
+
     #[test]
     fn a_job_waits_for_a_free_engine_no_longer_than_it_may() {
         let slots = Slots::new(MAX_ENGINES);
         let taken: Vec<Slot> = (0..MAX_ENGINES)
-            .map(|_| slots.take(Duration::ZERO).unwrap())
+            .map(|_| slots.take(Duration::ZERO, &never).unwrap())
             .collect();
-        assert_eq!(slots.take(Duration::ZERO).err(), Some(EngineError::Busy));
+        assert_eq!(
+            slots.take(Duration::ZERO, &never).err(),
+            Some(EngineError::Busy)
+        );
         drop(taken);
-        slots.take(Duration::ZERO).unwrap();
+        slots.take(Duration::ZERO, &never).unwrap();
+    }
+
+    /// A job stopped while every place is taken stops waiting at once, long before the time it
+    /// may wait.
+    #[test]
+    fn a_job_stopped_while_it_waits_for_a_place_ends_promptly() {
+        let slots = Slots::new(MAX_ENGINES);
+        let _taken: Vec<Slot> = (0..MAX_ENGINES)
+            .map(|_| slots.take(Duration::ZERO, &never).unwrap())
+            .collect();
+        let started = Instant::now();
+        let stopped = || started.elapsed() >= STOP_AFTER;
+        assert_eq!(
+            slots.take(LONG_WAIT, &stopped).err(),
+            Some(EngineError::Cancelled)
+        );
+        assert!(started.elapsed() < PROMPTLY, "{:?}", started.elapsed());
     }
 
     #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
@@ -568,6 +620,7 @@ mod tests {
                 memory: 1024 * MEBIBYTE,
             },
             stack_bytes: STACK_BYTES,
+            environment: &[],
             slots: &SLOTS,
             frame: Layout {
                 magic: [MAGIC_START, b'T', b'S', b'T'],

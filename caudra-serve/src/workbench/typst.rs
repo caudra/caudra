@@ -7,7 +7,7 @@
 //! a hint saying that the agent's `typst.compile`, which asks first, fetches it.
 
 use std::collections::HashMap;
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
@@ -18,7 +18,7 @@ use base64::engine::general_purpose::STANDARD;
 use caudra_agent::code::typst::engine::{self, TypstError};
 use caudra_agent::code::typst::output::diagnostic_value;
 use caudra_typst::packages::UNIVERSE_NAMESPACE;
-use caudra_typst::{Compiled, Diagnostic, Hint, OutputOptions, Severity};
+use caudra_typst::{Compiled, Diagnostic, Hint, OutputOptions, Severity, main_path};
 use http::StatusCode;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -107,16 +107,7 @@ pub(super) async fn preview(
         Ok((root.path().to_path_buf(), source))
     })
     .await?;
-    let main = source
-        .strip_prefix(&root)
-        .unwrap_or(&source)
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => part.to_str(),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/");
+    let main = main_path(&root, &source);
     spawn_blocking(move || {
         let request = engine::request(root, main, OutputOptions::default()).map_err(|error| {
             ApiError::new(

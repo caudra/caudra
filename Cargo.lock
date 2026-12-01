@@ -1207,6 +1207,7 @@ dependencies = [
  "notify 9.0.0-rc.6",
  "open",
  "quick-xml 0.42.0",
+ "rayon",
  "regex",
  "reqwest",
  "rustix",

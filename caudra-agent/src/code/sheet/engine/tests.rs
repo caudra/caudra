@@ -412,7 +412,7 @@ fn a_job_given_other_workbooks_than_it_takes_is_refused(job: Job, count: usize) 
 fn a_stopped_job_ends_at_once_and_frees_its_place() {
     let slots = Slots::new(MAX_ENGINES);
     let _others: Vec<Slot> = (1..MAX_ENGINES)
-        .map(|_| slots.take(Duration::ZERO).unwrap())
+        .map(|_| slots.take(Duration::ZERO, &never).unwrap())
         .collect();
     let endless = endless(&created());
     let started = Instant::now();
@@ -421,7 +421,7 @@ fn a_stopped_job_ends_at_once_and_frees_its_place() {
         Some(SheetError::Cancelled)
     );
     assert!(started.elapsed() < PROMPTLY, "{:?}", started.elapsed());
-    slots.take(Duration::ZERO).unwrap();
+    slots.take(Duration::ZERO, &never).unwrap();
 }
 
 /// With every place this binary's engines wait for taken, an engine for tests still spends its
@@ -429,7 +429,7 @@ fn a_stopped_job_ends_at_once_and_frees_its_place() {
 #[test]
 fn an_engine_for_tests_takes_no_place() {
     let _taken: Vec<Slot> = (0..MAX_ENGINES)
-        .map(|_| SLOTS.take(Duration::ZERO).unwrap())
+        .map(|_| SLOTS.take(Duration::ZERO, &never).unwrap())
         .collect();
     assert_eq!(
         Engine::Entry(SHORT).open(&slow(&created())).err(),

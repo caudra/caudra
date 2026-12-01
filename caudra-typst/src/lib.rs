@@ -11,7 +11,7 @@ pub mod packages;
 mod world;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, Zoned};
@@ -21,6 +21,8 @@ use typst::diag::Warned;
 use typst_layout::PagedDocument;
 
 pub use diagnostics::{Diagnostic, Hint, Location, Position, Severity, TraceEntry};
+#[cfg(debug_assertions)]
+pub use fonts::embedded_font_file;
 pub use output::{
     DEFAULT_PPI, Format, MAX_IMAGE_PAGES, MAX_OUTPUT_BYTES, MAX_PIXELS_PER_PAGE, MAX_PPI, MIN_PPI,
     OutputOptions, PageRange, PdfStandard,
@@ -82,7 +84,7 @@ pub struct Compiled {
     /// PDF.
     pub pages: Vec<usize>,
     /// One PDF, or one PNG or SVG per page in [`Self::pages`]; empty when the document did not
-    /// compile.
+    /// compile, or the request asked for its layout only.
     #[serde(skip)]
     pub output: Vec<Vec<u8>>,
     /// The project files the compilation asked for, relative to the root, sorted; missing ones
@@ -174,13 +176,15 @@ pub fn compile(request: &Request) -> Result<Compiled, CompileError> {
     match document {
         Ok(document) => {
             compiled.page_count = document.pages().len();
-            match output::export(&document, &output, &request.now) {
-                Ok(Ok((pages, bytes))) => {
-                    compiled.pages = pages;
-                    compiled.output = bytes;
+            if !output.layout_only {
+                match output::export(&document, &output, &request.now) {
+                    Ok(Ok((pages, bytes))) => {
+                        compiled.pages = pages;
+                        compiled.output = bytes;
+                    }
+                    Ok(Err(export_errors)) => errors.extend(export_errors),
+                    Err(refused) => return Err(refused),
                 }
-                Ok(Err(export_errors)) => errors.extend(export_errors),
-                Err(refused) => return Err(refused),
             }
         }
         Err(compile_errors) => errors.extend(compile_errors),
@@ -194,6 +198,21 @@ pub fn compile(request: &Request) -> Result<Compiled, CompileError> {
     compiled.files = files;
     compiled.missing_packages = missing_packages;
     Ok(compiled)
+}
+
+/// The main file at `source` as a [`Request::main`] for a project at `root`: its path below
+/// `root`, with `/` between its parts.
+pub fn main_path(root: &Path, source: &Path) -> String {
+    source
+        .strip_prefix(root)
+        .unwrap_or(source)
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 #[cfg(test)]

@@ -629,9 +629,9 @@ pub static TYPST_DOC: ModuleDoc = ModuleDoc {
     namespace: TYPST_MODULE,
     summary: "`typst`: PDF documents written in Typst; reports, letters, invoices, CVs, papers, LaTeX, compiling, page previews",
     page: "typst: Typst 0.15.1 documents in the project, compiled on this machine. Load the `typst` skill before writing a document: it has the syntax, templates and fixes for common errors. Write the `.typ` file with the file tools, then `typst.check` it, `typst.compile` it, and `typst.preview` the pages to check the layout.\n\
-Every call compiles the whole document in a separate process that gets 60 seconds and 2 GiB of memory. A document reads files only inside the project directory, or inside the main file's folder when that file is outside the project. Paths in a document are relative to the file that names them, and a path starting with `/` starts at that root. Fonts: New Computer Modern, New Computer Modern Math, Libertinus Serif and DejaVu Sans Mono are built in, and system fonts and fonts in the project's `fonts/` folder work too.\n\
-`check` and `preview` need the same permission as file reads, and `compile` the same as a file write for its output. Reading other files the document uses asks as a file read does when the rules do not allow it. Importing a Typst Universe package (`#import \"@preview/name:1.0.0\"`) that is not in Caudra's cache asks permission to download it from packages.typst.org. A cached package needs no permission.\n\
-Every call returns `errors` and `warnings`, each `{ file, line, column, message, hints }`, with `file` relative to the root and `null` when Typst gives no place. A document with errors compiles to nothing: fix every error, then call again. Treat warnings as errors to fix: an unknown font is only a warning, and the text falls back to another font.\n\
+Every call compiles the whole document in a separate process that gets 60 seconds and 2 GiB of memory. A document reads files only inside the project directory, or inside the main file's folder when that file is outside the project. Paths in a document are relative to the file that names them, and a path starting with `/` starts at that root. Fonts: New Computer Modern, New Computer Modern Math, Libertinus Serif and DejaVu Sans Mono are built in. Fonts installed on the system or for the user, and fonts in the project's `fonts/` folder, work too.\n\
+Every call needs the same permission as a file read of the main file, and `compile` also the same as a file write for its output. An output with `{p}` or `{0p}` asks for each page's file after compiling, since the page count is known only then. Reading other files the document uses asks as a file read does when the rules do not allow it, before any download. Importing a Typst Universe package (`#import \"@preview/name:1.0.0\"`) that is not in Caudra's cache asks permission to download it from packages.typst.org, at most 16 packages a call. A cached package needs no permission. In read-only or plan mode nothing is downloaded, and a missing package is an error.\n\
+Every call returns `errors` and `warnings`, each `{ file, line, column, message, hints, trace }`, with `file` relative to the root and `null` when Typst gives no place. `trace` lists up to 4 `file:line` places the error passed through, such as the line of the main file that includes a chapter or calls a package. A document with errors compiles to nothing: fix every error, then call again. Treat warnings as errors to fix: an unknown font is only a warning, and the text falls back to another font.\n\
 Typst 0.15 changed names that older examples use:\n\
 - Math symbols: `sect` is `inter`, `angle.l` and `angle.r` are `chevron.l` and `chevron.r`, `hbar` is `planck`, and `pm` is `plus.minus`.\n\
 - An email address in markup reads as a reference to a label: write `jane\\@example.com`.\n\
@@ -640,6 +640,11 @@ Typst 0.15 changed names that older examples use:\n\
 - A reference prints its own supplement, so write `@fig:x`, not `Figure @fig:x`.\n\
 - The `.decode` functions are gone: pass bytes, as in `json(bytes(text))`.\n\
 - `pattern` is `tiling`, and shapes use `curve`; `path` is the type of file paths.\n\
+```typ\n\
+#set math.equation(numbering: \"(1)\")\n\
+Mail jane\\@example.com and pay \\$100, as @eq:sets shows.\n\
+$ A inter B, chevron.l x chevron.r, planck, a plus.minus b, x^(2n) $ <eq:sets>\n\
+```\n\
 Example: `const done = await typst.compile(\"docs/report.typ\")`, then `if (done.errors.length) return done.errors`, then `await typst.preview(\"docs/report.typ\", { pages: \"1-2\" })`.",
     members: &[
         MemberDoc {
@@ -684,7 +689,7 @@ Example: `const done = await typst.compile(\"docs/report.typ\")`, then `if (done
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Compiles the document without writing anything. Returns `{ pages, warnings, errors }`.",
+            page: "Compiles and lays out the document but makes no PDF or images and writes nothing, so it is quicker than `compile` or `preview`. Returns `{ pages, warnings, errors }`.",
         },
         MemberDoc {
             name: "preview",
@@ -702,7 +707,7 @@ Example: `const done = await typst.compile(\"docs/report.typ\")`, then `if (done
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Renders pages as PNG images and shows them to you after the `code` result, in page order, writing nothing. Shows at most 8 pages a call: the first 8 when `pages` is left out. Returns `{ pages, shown, warnings, errors }`: `shown` lists the page numbers of the images. Needs a model that reads images. Look for text running off the page or into other text, tables wider than the page, blank pages, and content pushed onto an extra page.",
+            page: "Renders pages as PNG images and shows them to you after the `code` result, in page order, writing nothing. Shows at most 8 pages a call: the first 8 when `pages` is left out. Returns `{ pages, shown, warnings, errors }`: `shown` lists the page numbers of the images. A `code` run shows at most 20 images: past that, only the latest 20, and the result says how many it left out. Needs a model that reads images. Look for text running off the page or into other text, tables wider than the page, blank pages, and content pushed onto an extra page.",
         },
     ],
 };

@@ -141,7 +141,7 @@ impl FileLoader for ProjectFiles {
         match id.root() {
             VirtualRoot::Project => read(&self.project, id.vpath()),
             VirtualRoot::Package(spec) => {
-                let Some(directory) = self.packages.find(spec) else {
+                let Some(directory) = self.packages.find(spec).map_err(FileError::Package)? else {
                     if spec.namespace == UNIVERSE_NAMESPACE {
                         self.missing
                             .lock()

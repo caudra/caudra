@@ -73,6 +73,7 @@ impl EngineProcess for Sheets {
         thread: JOB_THREAD,
         limits: LIMITS,
         stack_bytes: STACK_BYTES,
+        environment: &[],
         slots: &SLOTS,
         frame: Layout {
             magic: MAGIC,

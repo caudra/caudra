@@ -13,7 +13,10 @@ use caudra_typst::Diagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-const PAGE_NOUN: (&str, &str) = ("page", "pages");
+pub(crate) const PAGE_NOUN: (&str, &str) = ("page", "pages");
+/// The places of a diagnostic's trace a call reports: the outermost, nearest the main file.
+const MAX_TRACE_ENTRIES: usize = 4;
+const TRACE_FIELD: &str = "trace";
 pub(crate) const ERROR_NOUN: (&str, &str) = ("error", "errors");
 pub(crate) const WARNING_NOUN: (&str, &str) = ("warning", "warnings");
 
@@ -110,6 +113,28 @@ pub fn diagnostic_value(diagnostic: &Diagnostic) -> Value {
     Value::Object(value)
 }
 
+/// [`diagnostic_value`] with `trace`: the `file:line` places the calls, show rules and imports
+/// that led to the diagnostic passed through, as [`trace`] gives them.
+pub fn traced_value(diagnostic: &Diagnostic) -> Value {
+    let mut value = diagnostic_value(diagnostic);
+    value[TRACE_FIELD] = json!(trace(diagnostic));
+    value
+}
+
+/// Each place a diagnostic's trace passed through as `file:line`, innermost first as Typst
+/// gives them, a place repeated in a row once, and only the outermost [`MAX_TRACE_ENTRIES`], so
+/// an error in an included file or a package still names where the main file called it.
+pub(crate) fn trace(diagnostic: &Diagnostic) -> Vec<String> {
+    let mut places: Vec<String> = diagnostic
+        .trace
+        .iter()
+        .filter_map(|entry| entry.location.as_ref())
+        .map(|at| format!("{}:{}", at.file, at.start.line))
+        .collect();
+    places.dedup();
+    places.split_off(places.len().saturating_sub(MAX_TRACE_ENTRIES))
+}
+
 /// `count` with the singular or plural of `noun`, such as `1 page` or `3 pages`.
 pub(crate) fn counted(count: usize, (one, many): (&str, &str)) -> String {
     match count {
@@ -120,6 +145,7 @@ pub(crate) fn counted(count: usize, (one, many): (&str, &str)) -> String {
 
 #[cfg(test)]
 mod tests {
+    use caudra_typst::{Location, Position, Severity, TraceEntry};
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -160,6 +186,34 @@ mod tests {
     #[test_case(json!({"action": "preview", "shown": [1, 2]}), "2 of 6 pages" ; "a_preview")]
     fn a_card_header_counts_pages_or_errors(fields: Value, annotation: &str) {
         assert_eq!(output(fields).annotation(), annotation);
+    }
+
+    fn traced(places: &[(&str, usize)]) -> Diagnostic {
+        let at = |file: &str, line: usize| Location {
+            file: file.to_owned(),
+            start: Position { line, column: 1 },
+            end: Position { line, column: 2 },
+        };
+        Diagnostic {
+            severity: Severity::Error,
+            location: None,
+            message: String::new(),
+            hints: Vec::new(),
+            trace: places
+                .iter()
+                .map(|&(file, line)| TraceEntry {
+                    message: String::new(),
+                    location: Some(at(file, line)),
+                })
+                .collect(),
+        }
+    }
+
+    #[test_case(&[("chapter.typ", 3), ("main.typ", 2)], &["chapter.typ:3", "main.typ:2"] ; "every_place")]
+    #[test_case(&[("lib.typ", 4), ("lib.typ", 4), ("main.typ", 9)], &["lib.typ:4", "main.typ:9"] ; "a_repeated_place_once")]
+    #[test_case(&[("a.typ", 1), ("b.typ", 2), ("c.typ", 3), ("d.typ", 4), ("main.typ", 5)], &["b.typ:2", "c.typ:3", "d.typ:4", "main.typ:5"] ; "the_outermost_places")]
+    fn a_trace_names_where_the_main_file_called(places: &[(&str, usize)], expected: &[&str]) {
+        assert_eq!(trace(&traced(places)), expected);
     }
 
     #[test_case(TypstAction::Compile, true ; "compile")]

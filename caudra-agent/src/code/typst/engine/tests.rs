@@ -1,8 +1,9 @@
+use std::env;
 use std::fs;
 use std::process::Command;
 use std::time::Instant;
 
-use caudra_typst::{Format, Severity};
+use caudra_typst::{Format, Severity, embedded_font_file};
 use tempfile::TempDir;
 use test_case::test_case;
 
@@ -24,6 +25,17 @@ const ENDLESS: &str =
 /// An array of a billion integers: past [`SMALL`] the moment Typst allocates it.
 const HUGE: &str = "#let huge = range(1000000000)\n#huge.len()\n";
 const UNKNOWN_VARIABLE: &str = "unknown variable: nonexistent";
+/// Blocks nested past Typst's layout depth limit, which pages lay out on the layout threads.
+const DEEP: &str = "#let deep(n) = if n == 0 [x] else { deep(n - 1) }\n#let nest(n) = if n == 0 { context deep(75) } else { block(nest(n - 1)) }\n#nest(70)\n#let nested = [x]\n#for _ in range(200) { nested = block(nested) }\n#nested\n";
+const LAYOUT_DEPTH_EXCEEDED: &str = "maximum layout depth exceeded";
+/// A built-in family, and a name of the same length no system has, which a copy of its font
+/// takes.
+const BUILT_IN_FAMILY: &str = "DejaVu Sans Mono";
+const USER_FAMILY: &str = "Caudra Sans Mono";
+const USER_FONT: &str = "#set text(font: \"Caudra Sans Mono\")\nHi\n";
+/// Where fontconfig and fontdb look for a user's fonts below their home folder.
+const USER_FONTS: &str = ".local/share/fonts";
+const HOME: &str = "HOME";
 const SHORT: Limits = Limits {
     time: Duration::from_secs(1),
     memory: LIMITS.memory,
@@ -169,4 +181,90 @@ fn a_compilation_in_process_gives_what_the_engine_process_gives() {
     own.output.clear();
     child.output.clear();
     assert_eq!(own, child);
+}
+
+/// Pages lay out on Typst's own threads, which get the job's stack, so a document nested past
+/// Typst's limits fails with Typst's error rather than ending the engine.
+#[test]
+fn a_document_nested_past_the_layout_limit_fails_with_typst_s_error() {
+    let project = Project::new(DEEP);
+    let compiled = Engine::Entry(LIMITS)
+        .compile(project.request(Format::Pdf), &never)
+        .unwrap();
+    assert!(
+        compiled
+            .diagnostics
+            .iter()
+            .any(|error| error.message == LAYOUT_DEPTH_EXCEEDED),
+        "{:?}",
+        compiled.diagnostics
+    );
+}
+
+#[test]
+fn the_engine_keeps_what_the_font_search_reads_of_the_environment() {
+    let command = process::engine_command::<Typst>(ENGINE_NAME);
+    let kept: Vec<_> = command.get_envs().collect();
+    for name in FONT_ENVIRONMENT {
+        let value = env::var_os(name);
+        assert_eq!(
+            kept.iter()
+                .find(|(kept, _)| kept == name)
+                .and_then(|(_, value)| value.map(ToOwned::to_owned)),
+            value,
+            "{name}"
+        );
+    }
+}
+
+/// `the_engine_keeps_what_the_font_search_reads_of_the_environment` checks the engine gets the
+/// home folder; this checks a font installed below it is found.
+#[cfg(target_os = "linux")]
+#[test_case(true ; "installed")]
+#[test_case(false ; "not_installed")]
+fn a_font_the_user_installed_is_found(installed: bool) {
+    let project = Project::new(USER_FONT);
+    let home = project.directory.path().join("home");
+    let fonts = home.join(USER_FONTS);
+    fs::create_dir_all(&fonts).unwrap();
+    if installed {
+        let renamed = renamed(&embedded_font_file(BUILT_IN_FAMILY).unwrap());
+        fs::write(fonts.join("caudra.ttf"), renamed).unwrap();
+    }
+    let mut command = entry_command();
+    command.env(HOME, &home);
+    let mut request = project.request(Format::Pdf);
+    request.system_fonts = true;
+    let (compiled, _) = process::run::<Typst>(command, &LIMITS, request, &[], &never).unwrap();
+    assert_eq!(
+        compiled.diagnostics.is_empty(),
+        installed,
+        "{:?}",
+        compiled.diagnostics
+    );
+}
+
+/// `font` with every [`BUILT_IN_FAMILY`] in its names, in ASCII and in UTF-16, made
+/// [`USER_FAMILY`].
+fn renamed(font: &[u8]) -> Vec<u8> {
+    let utf16 =
+        |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+    let mut renamed = font.to_vec();
+    for (from, to) in [
+        (
+            BUILT_IN_FAMILY.as_bytes().to_vec(),
+            USER_FAMILY.as_bytes().to_vec(),
+        ),
+        (utf16(BUILT_IN_FAMILY), utf16(USER_FAMILY)),
+    ] {
+        let mut at = 0;
+        while let Some(found) = renamed[at..]
+            .windows(from.len())
+            .position(|window| window == from)
+        {
+            renamed[at + found..at + found + to.len()].copy_from_slice(&to);
+            at += found + to.len();
+        }
+    }
+    renamed
 }

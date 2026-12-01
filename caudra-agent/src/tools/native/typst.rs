@@ -1,34 +1,43 @@
 //! `typst`: Typst documents a `code` snippet compiles, checks and previews through the `typst`
 //! module, each compilation in the Typst engine's child process.
 //!
-//! `check` and `preview` ask as a file read of the main file would, and `compile` as a file write
-//! of its output. Other files a document reads ask as file reads only when the rules do not allow
-//! them already, and before anything they hold reaches the model or a file. A package missing from
-//! the cache asks to download it from Typst Universe, then the document compiles again. A
+//! Every call asks as a file read of the main file would, and `compile` as a file write of its
+//! output too. Other files a document reads ask as file reads, each by the file a link leads to,
+//! after each compilation and before anything they hold reaches the model or a file, or a package
+//! download is asked. A package missing from the cache asks to download it from Typst Universe,
+//! then the document compiles again; a read-only session downloads none. An output path with a
+//! page placeholder names its files once the document compiled, and asks to write those then. A
 //! compilation with errors writes nothing. Written files and preview pages go into the media
 //! store, and preview pages reach the model as images after the call's result.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use caudra_config::ToolKey;
 use caudra_files::fs::read::save;
 use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
-use caudra_typst::packages::{UNIVERSE_NAMESPACE, archive_url};
+use caudra_typst::packages::{self, UNIVERSE_NAMESPACE, archive_url};
 use caudra_typst::{
-    Compiled, Diagnostic, Format, OutputOptions, PackageId, PageRange, PdfStandard, Severity,
+    Compiled, Diagnostic, Format, Hint, OutputOptions, PackageId, PageRange, PdfStandard, Severity,
+    main_path,
 };
+use caudra_workspace::RecordScope;
+use futures_lite::future;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use smol::Timer;
 
 use crate::code::editors;
 use crate::code::typst::engine::{self, TypstError};
-use crate::code::typst::output::{ERROR_NOUN, WARNING_NOUN, counted, diagnostic_value};
+use crate::code::typst::output::{
+    ERROR_NOUN, PAGE_NOUN, WARNING_NOUN, counted, trace, traced_value,
+};
 use crate::code::typst::{TypstAction, TypstOutput};
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResource, PermissionResourceAccess,
@@ -40,7 +49,9 @@ use crate::tools::registry::{
     PermissionScopes, PlanModeAccess, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure,
     ToolInvocation, TrustedToolSource,
 };
-use crate::tools::{DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path};
+use crate::tools::{
+    DescriptionContext, LockKey, PathGuards, ToolAudience, ToolContext, relative_path, resolve_path,
+};
 use crate::types::ToolOutput;
 
 pub const NAME: &str = "typst";
@@ -77,6 +88,11 @@ const DEFAULT_PREVIEW_PPI: f32 = 96.0;
 pub const MAX_PREVIEW_PAGES: usize = 8;
 /// The rounds of downloads one call makes, each for the packages the packages before it import.
 const MAX_PACKAGE_ROUNDS: usize = 8;
+/// The packages one call downloads, over all its rounds.
+const MAX_PACKAGE_DOWNLOADS: usize = 16;
+/// How long a compilation whose output names pages waits for other calls to finish with the files
+/// it writes, which no call knew before it compiled.
+const OUTPUT_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// The diagnostics a call's text lists before it counts the rest.
 const MAX_LISTED_DIAGNOSTICS: usize = 10;
 /// The written files a call's text names before it counts the rest.
@@ -84,6 +100,10 @@ const MAX_NAMED_FILES: usize = 3;
 const NO_STATE: &str = "the state directory is unavailable, so typst cannot keep its output";
 const NO_VISION: &str = "typst.preview shows pages as images, and this session's model does not take images. Use typst.check for errors, or typst.compile with format \"png\" to write the pages";
 const SOURCE_AS_OUTPUT: &str = "out names the main file itself, which the output would replace";
+const OUTPUT_IS_INPUT: &str = "the output would replace a file the document reads";
+const OUTPUTS_COLLIDE: &str = "two pages would be written to the same file";
+const OUTPUT_BUSY: &str = "other calls kept using the output's files";
+const WRITTEN_BEFORE: &str = "Written before it failed:";
 const NEEDS_PAGE_PLACEHOLDER: &str = "pages, so out needs {p} where the page number goes, such as \"pages/{p}.png\". Nothing was written";
 const NOTHING_WRITTEN: &str = "Nothing was written.";
 const WRITE_FAILED: &str = "writing the output failed";
@@ -91,6 +111,9 @@ const STORE_FAILED: &str = "keeping a version in the media store failed";
 const NO_REQUEST: &str = "the Typst request could not be prepared";
 const DOWNLOAD_REFUSED: &str = "downloading Typst packages was refused";
 const READ_REFUSED: &str = "reading the files the document uses was refused";
+const WRITE_REFUSED: &str = "writing the output was refused";
+const NO_DOWNLOADS: &str = "is not in Caudra's package cache, and typst downloads no package in read-only or plan mode. A call outside those modes downloads it.";
+const NOT_DOWNLOADED: &str = "was not downloaded";
 
 pub struct TypstTool;
 
@@ -255,16 +278,33 @@ impl TypstCall {
         let Some(target) = self.target.get() else {
             return Vec::new();
         };
-        match (writes, self.action.writes()) {
-            (true, true) => target
-                .out
-                .iter()
-                .filter(|out| !has_placeholder(out))
-                .cloned()
-                .collect(),
-            (false, _) => vec![target.source.clone()],
-            (true, false) => Vec::new(),
+        match writes {
+            true => target.known_out().cloned().into_iter().collect(),
+            false => vec![target.source.clone()],
         }
+    }
+
+    /// Whether this call may download packages: never in a read-only or planning session.
+    fn installs_packages(ctx: &ToolContext) -> bool {
+        !(ctx.policy().is_read_only()
+            || ctx.tool_filter.admits_only_reads()
+            || ctx.mode.is_planning())
+    }
+}
+
+impl Target {
+    /// The output path when it names one file before the document compiles.
+    fn known_out(&self) -> Option<&PathBuf> {
+        self.out.as_ref().filter(|out| !has_placeholder(out))
+    }
+
+    /// The deepest folder an output path with a page placeholder writes below.
+    fn out_folder(&self) -> Option<&Path> {
+        let template = self.out.as_deref().filter(|out| has_placeholder(out))?;
+        template
+            .ancestors()
+            .skip(1)
+            .find(|folder| !has_placeholder(folder))
     }
 }
 
@@ -378,16 +418,7 @@ fn locate(
         true => cwd.to_path_buf(),
         false => source.parent().unwrap_or(cwd).to_path_buf(),
     };
-    let main = source
-        .strip_prefix(&root)
-        .unwrap_or(&source)
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/");
+    let main = main_path(&root, &source);
     let out = match (writes, out) {
         (false, _) => None,
         (true, Some(out)) => Some(resolve(out)?),
@@ -451,27 +482,34 @@ fn output_paths(
         .collect())
 }
 
+/// Asks for each path with its access, as the file tools ask: a write is a high risk.
 fn filesystem_intent(
-    paths: &[PathBuf],
-    access: PermissionResourceAccess,
+    accesses: &[(&Path, PermissionResourceAccess)],
     cwd: &Path,
 ) -> PermissionIntent {
-    let resources = paths
+    let resources = accesses
         .iter()
-        .map(|path| {
+        .map(|(path, access)| {
             filesystem_permission_resource(PermissionResourceKind::File, path, access.clone(), cwd)
         })
         .collect();
+    let risk = match accesses
+        .iter()
+        .any(|(_, access)| *access == PermissionResourceAccess::Write)
+    {
+        true => PermissionRisk::High,
+        false => PermissionRisk::Low,
+    };
     PermissionIntent::new(
         PermissionScopes {
-            scopes: paths
+            scopes: accesses
                 .iter()
-                .map(|path| path.display().to_string())
+                .map(|(path, _)| path.display().to_string())
                 .collect(),
             ..PermissionScopes::default()
         },
         resources,
-        PermissionRisk::Low,
+        risk,
     )
     .with_authority(PermissionAuthorityProfile::Filesystem {
         input_pointers: Vec::new(),
@@ -572,6 +610,15 @@ impl ToolInvocation for TypstCall {
         self.targets(false)
     }
 
+    /// An output path with a page placeholder is recorded as the folder its pages go below, since
+    /// the files it names are known only once the document compiled.
+    fn record_scope(&self, ctx: &ToolContext, root: &Path) -> Option<RecordScope> {
+        match self.target.get().and_then(Target::out_folder) {
+            Some(folder) => RecordScope::of_files(&[folder.to_path_buf()], root),
+            None => RecordScope::of_files(&self.mutation_targets(ctx), root),
+        }
+    }
+
     fn plan_mode_access(&self) -> PlanModeAccess {
         match self.action.writes() {
             true => PlanModeAccess::Refused,
@@ -586,21 +633,9 @@ impl ToolInvocation for TypstCall {
         }
     }
 
-    fn permission_scopes<'a>(
-        &'a self,
-        _ctx: &'a ToolContext,
-    ) -> BoxFuture<'a, Option<PermissionScopes>> {
-        Box::pin(std::future::ready(self.target.get().map(|target| {
-            let path = match &target.out {
-                Some(out) => out,
-                None => &target.source,
-            };
-            PermissionScopes::single(path.display().to_string())
-        })))
-    }
-
-    /// `check` and `preview` ask to read the main file. `compile` asks as a file write of its
-    /// output does, through the scopes, so the rules that hold a file tool's writes hold it too.
+    /// Every call asks to read the main file, and `compile` to write its output when the output
+    /// names one file, as the file tools ask, so the rules that hold their reads and writes hold
+    /// it too. Pages written through a placeholder ask once the document compiled.
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -613,12 +648,17 @@ impl ToolInvocation for TypstCall {
                 return Err(ToolError::new(ToolFailure::InvalidInput, NO_VISION));
             }
             let target = self.target(ctx).await?;
-            if self.action.writes() {
-                return Ok(None);
-            }
+            let accesses: Vec<(&Path, PermissionResourceAccess)> =
+                [(target.source.as_path(), PermissionResourceAccess::Read)]
+                    .into_iter()
+                    .chain(
+                        target
+                            .known_out()
+                            .map(|out| (out.as_path(), PermissionResourceAccess::Write)),
+                    )
+                    .collect();
             Ok(Some(filesystem_intent(
-                std::slice::from_ref(&target.source),
-                PermissionResourceAccess::Read,
+                &accesses,
                 &ctx.permissions.project_cwd(),
             )))
         })
@@ -646,45 +686,61 @@ impl TypstCall {
         let store = crate::media::store_for(ctx.tool_output_store.as_deref())
             .ok_or_else(|| ToolError::new(ToolFailure::Other, NO_STATE))?;
         editors::saved_before(ctx, &self.raw_path, target.source.clone(), None).await;
-        let compiled = self.compile(ctx, &target).await?;
+        let (compiled, read) = self.compile(ctx, &target).await?;
+        let outputs = match (&target.out, compiled.succeeded()) {
+            (Some(template), true) => {
+                let (template, format, source) =
+                    (template.clone(), self.options.format, target.source.clone());
+                let (pages, page_count) = (compiled.pages.clone(), compiled.page_count);
+                smol::unblock(move || {
+                    concrete_outputs(&template, format, &pages, page_count, &source, &read)
+                })
+                .await?
+            }
+            _ => Vec::new(),
+        };
+        let _guards = self.claim_outputs(ctx, &target, &outputs).await?;
         let cwd = ctx.permissions.project_cwd();
-        let used: Vec<PathBuf> = compiled
-            .files
-            .iter()
-            .map(|file| target.root.join(file))
-            .filter(|path| *path != target.source && path.is_file())
-            .collect();
-        if !used.is_empty() {
-            let intent = filesystem_intent(&used, PermissionResourceAccess::Read, &cwd);
-            ask(ctx, intent, &self.input, READ_REFUSED).await?;
-        }
         let action = self.action;
-        let options_format = self.options.format;
-        smol::unblock(move || finish(action, options_format, &target, compiled, &store, &cwd)).await
+        let format = self.options.format;
+        smol::unblock(move || finish(action, format, &target, compiled, &outputs, &store, &cwd))
+            .await
     }
 
-    /// Compiles the document, downloading the Universe packages it misses once the rules or the
-    /// user allow it, then compiling again.
-    async fn compile(&self, ctx: &ToolContext, target: &Target) -> Result<Compiled, ToolError> {
+    /// Compiles the document, asking to read the files each compilation used before anything
+    /// else, then downloading the Universe packages it misses once the rules or the user allow
+    /// it, and compiling again. A download that fails, or one past the limits, ends the rounds
+    /// with an error beside the document's own. Gives the files read, each as a link leads.
+    async fn compile(
+        &self,
+        ctx: &ToolContext,
+        target: &Target,
+    ) -> Result<(Compiled, Vec<PathBuf>), ToolError> {
         let output = OutputOptions {
             format: self.options.format,
             pages: self.options.pages.clone(),
             ppi: self.options.ppi,
             pdf_standards: self.options.standards.clone(),
+            max_pages: (self.action == TypstAction::Preview).then_some(MAX_PREVIEW_PAGES),
+            layout_only: self.action == TypstAction::Check,
         };
         let mut request = engine::request(target.root.clone(), target.main.clone(), output)
             .map_err(|error| {
                 ToolError::new(ToolFailure::Other, format!("{NO_REQUEST}: {error}"))
             })?;
         request.inputs = self.options.inputs.clone();
+        let installs = Self::installs_packages(ctx);
+        let mut read: Vec<PathBuf> = Vec::new();
         let mut downloaded: Vec<PackageId> = Vec::new();
         let mut rounds = 0;
         loop {
             let cancel = ctx.cancel.clone();
             let job = request.clone();
-            let compiled = smol::unblock(move || engine::compile(job, &|| cancel.is_cancelled()))
-                .await
-                .map_err(engine_error)?;
+            let mut compiled =
+                smol::unblock(move || engine::compile(job, &|| cancel.is_cancelled()))
+                    .await
+                    .map_err(engine_error)?;
+            self.ask_reads(ctx, target, &compiled, &mut read).await?;
             let missing: Vec<PackageId> = compiled
                 .missing_packages
                 .iter()
@@ -693,8 +749,32 @@ impl TypstCall {
                 })
                 .cloned()
                 .collect();
-            if missing.is_empty() || rounds == MAX_PACKAGE_ROUNDS {
-                return Ok(compiled);
+            if missing.is_empty() {
+                return Ok((compiled, read));
+            }
+            if !installs {
+                hint_missing(&mut compiled, &missing, NO_DOWNLOADS);
+                return Ok((compiled, read));
+            }
+            if rounds == MAX_PACKAGE_ROUNDS {
+                hint_missing(
+                    &mut compiled,
+                    &missing,
+                    &format!(
+                        "{NOT_DOWNLOADED}: the document still missed packages after {MAX_PACKAGE_ROUNDS} rounds of downloads, each for the packages the ones before it import."
+                    ),
+                );
+                return Ok((compiled, read));
+            }
+            if downloaded.len() + missing.len() > MAX_PACKAGE_DOWNLOADS {
+                hint_missing(
+                    &mut compiled,
+                    &missing,
+                    &format!(
+                        "{NOT_DOWNLOADED}: one call downloads at most {MAX_PACKAGE_DOWNLOADS} packages, and the document needs more."
+                    ),
+                );
+                return Ok((compiled, read));
             }
             ask(
                 ctx,
@@ -703,22 +783,197 @@ impl TypstCall {
                 DOWNLOAD_REFUSED,
             )
             .await?;
-            let (fetch, dirs) = (missing.clone(), request.packages.clone());
-            smol::unblock(move || engine::download(&fetch, &dirs))
-                .await
-                .map_err(|error| ToolError::new(ToolFailure::Other, error.to_string()))?;
+            for package in &missing {
+                if ctx.cancel.is_cancelled() {
+                    return Err(engine_error(TypstError::Cancelled));
+                }
+                let (package, dirs) = (package.clone(), request.packages.clone());
+                if let Err(error) = smol::unblock(move || packages::download(&package, &dirs)).await
+                {
+                    compiled
+                        .diagnostics
+                        .push(error_diagnostic(error.to_string()));
+                    return Ok((compiled, read));
+                }
+            }
             downloaded.extend(missing);
             rounds += 1;
         }
     }
+
+    /// Asks to read the files `compiled` used that no earlier compilation of this call did, each
+    /// as the file a link leads to, so a rule on the file holds whatever name the document uses.
+    async fn ask_reads(
+        &self,
+        ctx: &ToolContext,
+        target: &Target,
+        compiled: &Compiled,
+        read: &mut Vec<PathBuf>,
+    ) -> Result<(), ToolError> {
+        let (root, files, source) = (
+            target.root.clone(),
+            compiled.files.clone(),
+            target.source.clone(),
+        );
+        let used = smol::unblock(move || used_files(&root, &files, &source)).await;
+        let unasked: Vec<PathBuf> = used
+            .into_iter()
+            .filter(|path| !read.contains(path))
+            .collect();
+        if unasked.is_empty() {
+            return Ok(());
+        }
+        let accesses: Vec<(&Path, PermissionResourceAccess)> = unasked
+            .iter()
+            .map(|path| (path.as_path(), PermissionResourceAccess::Read))
+            .collect();
+        let intent = filesystem_intent(&accesses, &ctx.permissions.project_cwd());
+        ask(ctx, intent, &self.input, READ_REFUSED).await?;
+        read.extend(unasked);
+        Ok(())
+    }
+
+    /// Asks to write `outputs` and holds them from other calls while they are written, when the
+    /// output path named pages, so dispatch knew no file before the call ran. A path that named
+    /// one file was asked and held before.
+    async fn claim_outputs(
+        &self,
+        ctx: &ToolContext,
+        target: &Target,
+        outputs: &[PathBuf],
+    ) -> Result<Option<PathGuards>, ToolError> {
+        if outputs.is_empty() || target.known_out().is_some() {
+            return Ok(None);
+        }
+        if let Some(reason) = outputs
+            .iter()
+            .find_map(|path| ctx.permissions.boundary_block_reason(path))
+        {
+            return Err(ToolError::new(ToolFailure::Denied, reason));
+        }
+        let accesses: Vec<(&Path, PermissionResourceAccess)> = outputs
+            .iter()
+            .map(|path| (path.as_path(), PermissionResourceAccess::Write))
+            .collect();
+        let intent = filesystem_intent(&accesses, &ctx.permissions.project_cwd());
+        ask(ctx, intent, &self.input, WRITE_REFUSED).await?;
+        let keys: Vec<LockKey> = outputs.iter().cloned().map(LockKey::Local).collect();
+        let claimed = ctx
+            .cancel
+            .race(future::or(
+                async { Some(ctx.path_locks.acquire(&keys, &[]).await) },
+                async {
+                    Timer::after(OUTPUT_LOCK_WAIT).await;
+                    None
+                },
+            ))
+            .await
+            .map_err(|_| engine_error(TypstError::Cancelled))?;
+        claimed.map(Some).ok_or_else(|| {
+            ToolError::new(
+                ToolFailure::Other,
+                format!("{OUTPUT_BUSY}. {NOTHING_WRITTEN}"),
+            )
+        })
+    }
 }
 
-/// Writes and keeps what `compiled` produced as `action` asks, and reports it.
+/// The files of the project at `root` that a compilation of `source` used besides it, `files`
+/// relative to the root, each as the file a link leads to, sorted once each.
+fn used_files(root: &Path, files: &[String], source: &Path) -> Vec<PathBuf> {
+    let mut used: Vec<PathBuf> = files
+        .iter()
+        .map(|file| root.join(file))
+        .filter(|path| path.is_file())
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| path != source)
+        .collect();
+    used.sort();
+    used.dedup();
+    used
+}
+
+/// The files `template` names for the `pages` of a document of `page_count` pages, each as a link
+/// leads, refused when one would replace the main file `source` or a file in `read`, or two name
+/// the same file.
+fn concrete_outputs(
+    template: &Path,
+    format: Format,
+    pages: &[usize],
+    page_count: usize,
+    source: &Path,
+    read: &[PathBuf],
+) -> Result<Vec<PathBuf>, ToolError> {
+    let refused = |message: String| ToolError::new(ToolFailure::InvalidInput, message);
+    let mut outputs = Vec::new();
+    for path in output_paths(template, format, pages, page_count)? {
+        let path = canonical(&path.to_string_lossy())?;
+        if path == source {
+            return Err(refused(SOURCE_AS_OUTPUT.to_owned()));
+        }
+        if read.contains(&path) {
+            return Err(refused(format!(
+                "{OUTPUT_IS_INPUT}: {}. {NOTHING_WRITTEN}",
+                path.display()
+            )));
+        }
+        if outputs.contains(&path) {
+            return Err(refused(format!(
+                "{OUTPUTS_COLLIDE}: {}. {NOTHING_WRITTEN}",
+                path.display()
+            )));
+        }
+        outputs.push(path);
+    }
+    Ok(outputs)
+}
+
+/// An error a call adds to a compilation's own.
+fn error_diagnostic(message: String) -> Diagnostic {
+    Diagnostic {
+        severity: Severity::Error,
+        location: None,
+        message,
+        hints: Vec::new(),
+        trace: Vec::new(),
+    }
+}
+
+/// Tells for each of `missing` that it `why`: in a hint on the errors that name it, or in an
+/// error of its own when none does.
+fn hint_missing(compiled: &mut Compiled, missing: &[PackageId], why: &str) {
+    for package in missing {
+        let named = package.to_string();
+        let hint = Hint {
+            message: format!("{named} {why}"),
+            location: None,
+        };
+        let mut mentioned = false;
+        for diagnostic in compiled
+            .diagnostics
+            .iter_mut()
+            .filter(|diagnostic| diagnostic.message.contains(&named))
+        {
+            diagnostic.hints.push(hint.clone());
+            mentioned = true;
+        }
+        if !mentioned {
+            compiled.diagnostics.push(Diagnostic {
+                hints: vec![hint],
+                ..error_diagnostic(format!("{named} {NOT_DOWNLOADED}"))
+            });
+        }
+    }
+}
+
+/// Writes what `compiled` produced to `outputs` and keeps it as `action` asks, and reports it. A
+/// write that fails names the files written before it.
 fn finish(
     action: TypstAction,
     format: Format,
     target: &Target,
     mut compiled: Compiled,
+    outputs: &[PathBuf],
     store: &MediaStore,
     cwd: &Path,
 ) -> Result<(TypstOutput, Value), ToolError> {
@@ -739,21 +994,23 @@ fn finish(
     };
     let mut value = json!({
         "pages": compiled.page_count,
-        ERRORS_FIELD: errors.iter().map(|diagnostic| diagnostic_value(diagnostic)).collect::<Vec<_>>(),
-        WARNINGS_FIELD: warnings.iter().map(|diagnostic| diagnostic_value(diagnostic)).collect::<Vec<_>>(),
+        ERRORS_FIELD: errors.iter().map(|diagnostic| traced_value(diagnostic)).collect::<Vec<_>>(),
+        WARNINGS_FIELD: warnings.iter().map(|diagnostic| traced_value(diagnostic)).collect::<Vec<_>>(),
     });
     let succeeded = compiled.succeeded();
     match action {
         TypstAction::Compile => {
             let mut out = Value::Null;
-            if succeeded && let Some(template) = &target.out {
-                let paths = output_paths(template, format, &compiled.pages, compiled.page_count)?;
-                for (path, bytes) in paths.iter().zip(&compiled.output) {
-                    write(path, bytes)?;
-                    output.media.push(keep(store, bytes)?);
+            if succeeded {
+                for (path, bytes) in outputs.iter().zip(&compiled.output) {
+                    let failed = |error: ToolError| partly_written(error, &output.written, cwd);
+                    write(path, bytes).map_err(failed)?;
                     output.written.push(path.display().to_string());
+                    let media = keep(store, bytes)
+                        .map_err(|error| partly_written(error, &output.written, cwd))?;
+                    output.media.push(media);
                 }
-                let named: Vec<String> = paths.iter().map(|path| shown(path)).collect();
+                let named: Vec<String> = outputs.iter().map(|path| shown(path)).collect();
                 out = match format {
                     Format::Pdf => named.first().cloned().map_or(Value::Null, Value::from),
                     _ => Value::from(named),
@@ -763,11 +1020,7 @@ fn finish(
         }
         TypstAction::Preview => {
             let pages = std::mem::take(&mut compiled.pages);
-            for (page, png) in pages
-                .into_iter()
-                .zip(std::mem::take(&mut compiled.output))
-                .take(MAX_PREVIEW_PAGES)
-            {
+            for (page, png) in pages.into_iter().zip(std::mem::take(&mut compiled.output)) {
                 let mut image = prepare_bytes(&format!("page {page}"), &png)?.source;
                 image.store_in(store).map_err(|error| {
                     ToolError::new(ToolFailure::Other, format!("{STORE_FAILED}: {error}"))
@@ -781,6 +1034,22 @@ fn finish(
     }
     output.text = report(&output, &shown(&target.source), &errors, &warnings, cwd);
     Ok((output, value))
+}
+
+/// `error` with the files a compilation wrote before it, in full, or that it wrote none.
+fn partly_written(error: ToolError, written: &[String], cwd: &Path) -> ToolError {
+    let told = match written {
+        [] => NOTHING_WRITTEN.to_owned(),
+        written => format!(
+            "{WRITTEN_BEFORE} {}.",
+            written
+                .iter()
+                .map(|path| relative_path(path, cwd))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    ToolError::new(error.failure, format!("{}. {told}", error.message))
 }
 
 fn of_severity(diagnostics: &[Diagnostic], severity: Severity) -> Vec<&Diagnostic> {
@@ -806,6 +1075,10 @@ fn diagnostic_line(diagnostic: &Diagnostic) -> String {
     for hint in &diagnostic.hints {
         line.push_str(&format!("\n  hint: {}", hint.message));
     }
+    let trace = trace(diagnostic);
+    if !trace.is_empty() {
+        line.push_str(&format!("\n  trace: {}", trace.join(", ")));
+    }
     line
 }
 
@@ -817,7 +1090,7 @@ fn report(
     warnings: &[&Diagnostic],
     cwd: &Path,
 ) -> String {
-    let pages = counted(output.pages, ("page", "pages"));
+    let pages = counted(output.pages, PAGE_NOUN);
     let mut text = match (output.action, errors.len()) {
         (TypstAction::Compile, 0) if output.written.is_empty() => {
             format!("Compiled {source} ({pages}): the selection holds no page. {NOTHING_WRITTEN}")
@@ -915,7 +1188,11 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::AgentMode;
+    use crate::agent::tool_dispatch::{self, Emit};
+    use crate::code::hosted::HostedCall;
     use crate::tools::test_support::stub_ctx_in;
+    use crate::types::ToolDoneEvent;
 
     const MAIN: &str = "report.typ";
     const PDF: &str = "report.pdf";
@@ -931,6 +1208,21 @@ mod tests {
     const PDF_MAGIC: &[u8] = b"%PDF";
     const PNG_MAGIC: &[u8] = b"\x89PNG";
     const UNKNOWN_VARIABLE: &str = "unknown variable: nonexistent";
+    const CALL_ID: &str = "typst-call";
+    const SECRET: &str = "secret.txt";
+    const NOTES: &str = "notes.txt";
+    const READS_NOTES: &str = "= Report\n#read(\"notes.txt\")";
+    const READS_DATA: &str = "= Report\n#read(\"data-1.txt\")";
+    const DATA: &str = "data-1.txt";
+    const PAGE_MAIN: &str = "page-1.typ";
+    const ONE_PAGE: &str = "= Page";
+    const IMPORTS_MISSING: &str = "#import \"@preview/caudra-not-a-package:0.1.0\": *";
+    const MISSING_PACKAGE: &str = "@preview/caudra-not-a-package:0.1.0";
+    const CHAPTER_ERROR: &str = "#let f() = nonexistent";
+    const CALLS_CHAPTER: &str = "= Report\n#import \"chapter.typ\": f\n#f()";
+    const CHAPTER_CALL: &str = "report.typ:3";
+    /// More pages than a preview shows, and than PNG or SVG output renders at once.
+    const MANY_PAGES: usize = 70;
 
     struct Project {
         _dir: TempDir,
@@ -964,6 +1256,21 @@ mod tests {
 
         fn call(&self, input: Value) -> Result<(TypstOutput, Value), ToolError> {
             smol::block_on(TypstCall::parse(&input).unwrap().run(&self.ctx))
+        }
+
+        /// Runs `input` as dispatch runs a snippet's module call, permissions and all.
+        fn dispatched(&self, input: Value) -> ToolDoneEvent {
+            let mut ctx = self.ctx.clone();
+            ctx.hosted = Some(HostedCall::new(NAME, input[ACTION_FIELD].to_string()));
+            smol::block_on(tool_dispatch::run(
+                &ctx.registry,
+                None,
+                CALL_ID.to_owned(),
+                NAME,
+                &input,
+                &ctx,
+                Emit::Silent,
+            ))
         }
 
         fn files(&self) -> Vec<String> {
@@ -1134,6 +1441,166 @@ mod tests {
                 assert!(error.message.starts_with(READ_REFUSED), "{}", error.message);
             }
         }
+    }
+
+    fn deny(scope: &str) -> Vec<PermissionRule> {
+        vec![PermissionRule {
+            tool: ToolKey::native(NAME),
+            scope: Some(scope.to_owned()),
+            effect: Effect::Deny,
+        }]
+    }
+
+    fn refused_as(error: ToolError, failure: ToolFailure, message: &str) {
+        assert_eq!(error.failure, failure, "{}", error.message);
+        assert!(error.message.contains(message), "{}", error.message);
+    }
+
+    #[test_case("compile" ; "compile")]
+    #[test_case("check" ; "check")]
+    fn every_call_asks_to_read_the_main_file(action: &str) {
+        let project = Project::under(TWO_PAGES, deny(MAIN));
+        let done = project.dispatched(json!({"action": action, "path": MAIN}));
+        assert!(done.is_error, "{:?}", done.output);
+        assert_eq!(project.files(), [MAIN]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_read_through_a_link_asks_as_the_file_it_leads_to() {
+        let project = Project::under(READS_NOTES, deny(SECRET));
+        fs::write(project.root.join(SECRET), CHAPTER_TEXT).unwrap();
+        std::os::unix::fs::symlink(project.root.join(SECRET), project.root.join(NOTES)).unwrap();
+        let error = project
+            .call(json!({"action": "check", "path": MAIN}))
+            .unwrap_err();
+        refused_as(error, ToolFailure::Denied, READ_REFUSED);
+    }
+
+    #[test]
+    fn pages_cannot_replace_the_main_file() {
+        let project = Project::new(TWO_PAGES);
+        fs::write(project.root.join(PAGE_MAIN), ONE_PAGE).unwrap();
+        let error = project
+            .call(json!({"action": "compile", "path": PAGE_MAIN, "format": "svg", "out": "page-{p}.typ"}))
+            .unwrap_err();
+        assert_eq!(error.message, SOURCE_AS_OUTPUT);
+        assert_eq!(
+            fs::read_to_string(project.root.join(PAGE_MAIN)).unwrap(),
+            ONE_PAGE
+        );
+    }
+
+    #[test]
+    fn pages_cannot_replace_a_file_the_document_reads() {
+        let project = Project::new(READS_DATA);
+        fs::write(project.root.join(DATA), CHAPTER_TEXT).unwrap();
+        let error = project
+            .call(
+                json!({"action": "compile", "path": MAIN, "format": "svg", "out": "data-{p}.txt"}),
+            )
+            .unwrap_err();
+        refused_as(error, ToolFailure::InvalidInput, OUTPUT_IS_INPUT);
+        assert_eq!(
+            fs::read_to_string(project.root.join(DATA)).unwrap(),
+            CHAPTER_TEXT
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_pages_cannot_go_to_one_file() {
+        let project = Project::new(TWO_PAGES);
+        fs::create_dir(project.root.join("pages")).unwrap();
+        fs::write(project.root.join("pages/2.svg"), CHAPTER_TEXT).unwrap();
+        std::os::unix::fs::symlink("2.svg", project.root.join("pages/1.svg")).unwrap();
+        let error = project
+            .call(
+                json!({"action": "compile", "path": MAIN, "format": "svg", "out": "pages/{p}.svg"}),
+            )
+            .unwrap_err();
+        refused_as(error, ToolFailure::InvalidInput, OUTPUTS_COLLIDE);
+        assert_eq!(
+            fs::read_to_string(project.root.join("pages/2.svg")).unwrap(),
+            CHAPTER_TEXT
+        );
+    }
+
+    #[test]
+    fn pages_ask_to_write_the_files_they_name() {
+        let project = Project::under(TWO_PAGES, deny("report-2.svg"));
+        let error = project
+            .call(json!({"action": "compile", "path": MAIN, "format": "svg"}))
+            .unwrap_err();
+        refused_as(error, ToolFailure::Denied, WRITE_REFUSED);
+        assert_eq!(project.files(), [MAIN]);
+    }
+
+    #[test]
+    fn a_write_that_fails_names_the_pages_written_before_it() {
+        let project = Project::new(TWO_PAGES);
+        fs::write(project.root.join("2"), CHAPTER_TEXT).unwrap();
+        let error = project
+            .call(
+                json!({"action": "compile", "path": MAIN, "format": "svg", "out": "{p}/page.svg"}),
+            )
+            .unwrap_err();
+        refused_as(
+            error,
+            ToolFailure::Other,
+            &format!("{WRITTEN_BEFORE} 1/page.svg."),
+        );
+        assert!(project.root.join("1/page.svg").is_file());
+    }
+
+    #[test]
+    fn a_read_only_session_downloads_no_package() {
+        let mut project = Project::new(IMPORTS_MISSING);
+        project.ctx.mode = AgentMode::ReadOnly;
+        let (output, value) = project
+            .call(json!({"action": "check", "path": MAIN}))
+            .unwrap();
+        assert!(output.errors > 0, "{}", output.text);
+        let hints = value[ERRORS_FIELD].to_string();
+        assert!(
+            hints.contains(&format!("{MISSING_PACKAGE} {NO_DOWNLOADS}")),
+            "{hints}"
+        );
+    }
+
+    #[test]
+    fn an_error_in_an_included_file_traces_back_to_the_main_file() {
+        let project = Project::new(CALLS_CHAPTER);
+        fs::write(project.root.join(CHAPTER), CHAPTER_ERROR).unwrap();
+        let (output, value) = project
+            .call(json!({"action": "check", "path": MAIN}))
+            .unwrap();
+        let error = &value[ERRORS_FIELD][0];
+        assert_eq!(error["file"], CHAPTER);
+        assert!(
+            error["trace"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(CHAPTER_CALL)),
+            "{error}"
+        );
+        assert!(output.text.contains(CHAPTER_CALL), "{}", output.text);
+    }
+
+    #[test]
+    fn a_preview_renders_only_the_pages_it_shows() {
+        let project = Project::new(&format!(
+            "#for _ in range({}) {{ pagebreak() }}",
+            MANY_PAGES - 1
+        ));
+        let (output, value) = project
+            .call(json!({"action": "preview", "path": MAIN, "pages": format!("1-{MANY_PAGES}")}))
+            .unwrap();
+        assert_eq!(output.pages, MANY_PAGES);
+        assert_eq!(
+            value[SHOWN_FIELD],
+            json!((1..=MAX_PREVIEW_PAGES).collect::<Vec<_>>())
+        );
     }
 
     #[test_case(json!("1-3,5"), &[(Some(1), Some(3)), (Some(5), Some(5))] ; "ranges_and_a_page")]

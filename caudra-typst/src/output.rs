@@ -66,12 +66,21 @@ pub struct OutputOptions {
     /// The PDF standards a PDF must conform to.
     #[serde(default)]
     pub pdf_standards: Vec<PdfStandard>,
+    /// For PNG and SVG, the most pages rendered: the first of the selection, the rest left out.
+    #[serde(default)]
+    pub max_pages: Option<usize>,
+    /// Whether the compilation stops once the document is laid out, producing no output, as a
+    /// check does.
+    #[serde(default)]
+    pub layout_only: bool,
 }
 
 /// [`OutputOptions`] checked and in Typst's terms.
 pub(crate) struct Export {
     format: Format,
     pages: Option<PageRanges>,
+    max_pages: usize,
+    pub(crate) layout_only: bool,
     pixel_per_pt: f64,
     standards: PdfStandards,
 }
@@ -116,6 +125,8 @@ impl OutputOptions {
         Ok(Export {
             format: self.format,
             pages,
+            max_pages: self.max_pages.unwrap_or(usize::MAX),
+            layout_only: self.layout_only,
             pixel_per_pt: f64::from(ppi) / POINTS_PER_INCH,
             standards,
         })
@@ -147,6 +158,7 @@ pub(crate) fn export(
                 .is_none_or(|ranges| ranges.includes_page_index(*index))
         })
         .map(|(index, page)| (index + 1, page))
+        .take(export.max_pages)
         .collect();
     if selected.len() > MAX_IMAGE_PAGES {
         return Err(CompileError::TooManyPages {

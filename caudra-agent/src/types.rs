@@ -2519,17 +2519,13 @@ impl ToolOutput {
     }
 
     /// The images the model sees after this output's result: a viewed image, a preview's pages,
-    /// and those of the hosted calls a `code` run made, in the order the calls were made.
+    /// and the latest of those the hosted calls of a `code` run made, in the order the calls were
+    /// made.
     pub fn images(&self) -> Vec<&ImageSource> {
         match self {
             Self::Image { source, .. } => vec![source],
             Self::Typst(output) => output.previews.iter().collect(),
-            Self::Code(run) => run
-                .calls
-                .iter()
-                .filter_map(|call| call.hosted.as_ref()?.output.as_ref())
-                .flat_map(Self::images)
-                .collect(),
+            Self::Code(run) => run.images().0,
             _ => Vec::new(),
         }
     }

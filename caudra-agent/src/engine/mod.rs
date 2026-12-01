@@ -63,6 +63,8 @@ pub struct Spec {
     pub limits: Limits,
     /// The stack a job runs on. It counts toward the memory cap.
     pub stack_bytes: usize,
+    /// The variables of this process's environment the engine keeps; it starts with no other.
+    pub environment: &'static [&'static str],
     /// The engines this process runs at once and the places they wait for.
     pub slots: &'static Slots,
     /// What a request and an answer look like as they cross.
