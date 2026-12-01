@@ -8,6 +8,7 @@ import { build, defineConfig, type Plugin } from "vite"
 
 import { DRAWING_FONT_FOLDERS, LIBERATION_FOLDER } from "./src/media/drawing-fonts.ts"
 import { excalidrawLockdown } from "./scripts/excalidraw-lockdown.ts"
+import { ironcalcEditStart } from "./scripts/ironcalc-edit-start.ts"
 import { ENGINE_QUERY, engineFactory, engineId, sharedModule } from "./scripts/ironcalc-engine.ts"
 
 const DEBUG_SERVER = "http://127.0.0.1:22838"
@@ -169,7 +170,7 @@ function workspaceVersion(): string {
 
 export default defineConfig({
   define: { __CAUDRA_VERSION__: JSON.stringify(workspaceVersion()) },
-  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), { ...excalidrawLockdown({ required: true }), enforce: "pre" }, drawingFonts(), ironcalcEngines(),
+  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sonnerStyles(), xtermCssomColours(), imageTiles(), { ...excalidrawLockdown({ required: true }), enforce: "pre" }, drawingFonts(), ironcalcEngines(), { ...ironcalcEditStart({ required: true }), enforce: "pre" },
     standalone("CaudraDomFrame", "src/browser/dom-frame/replayer.ts", "dom-frame/replayer.js"),
     standalone("CaudraNotifications", "src/push/sw.ts", "sw.js"), {
     name: "root-service-worker",
@@ -182,7 +183,7 @@ export default defineConfig({
   }],
   optimizeDeps: {
     exclude: ["sonner", "@xterm/xterm", "@xterm/addon-image", "@ironcalc/wasm"],
-    rolldownOptions: { plugins: [excalidrawLockdown()] },
+    rolldownOptions: { plugins: [excalidrawLockdown(), ironcalcEditStart()] },
   },
   // No .env file feeds the bundle; build.rs also clears VITE_* variables.
   envDir: false,
