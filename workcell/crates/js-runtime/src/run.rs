@@ -564,11 +564,18 @@ impl Run {
             self.guest.ended = true;
         }
         let calls = std::mem::take(&mut self.guest.store.data_mut().issued);
-        let unhandled = match state {
+        let (state, unhandled) = match state {
             State::Fulfilled(_) | State::Rejected(_) if self.pending_calls()? == 0 => {
-                self.unhandled()?
+                let unhandled = self.unhandled()?;
+                match self.guest.store.data().termination.clone() {
+                    Some(termination) => {
+                        self.guest.ended = true;
+                        (State::Terminated(termination), None)
+                    }
+                    None => (state, unhandled),
+                }
             }
-            _ => None,
+            state => (state, None),
         };
         Ok(Progress {
             calls,
@@ -578,8 +585,9 @@ impl Run {
     }
 
     /// What the guest's rejection tracker holds once the run ended. `None` when describing it
-    /// stopped the guest.
+    /// stopped the guest. A host call while describing ends the run, since nothing journals it.
     fn unhandled(&mut self) -> Result<Option<Unhandled>, Error> {
+        self.guest.store.data_mut().settled = true;
         let status = self
             .guest
             .call(|store, exports, _| exports.unhandled.call(store, ()))?;

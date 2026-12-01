@@ -22,6 +22,9 @@ const OUT_OF_BOUNDS: &str = "the guest passed a buffer outside its memory";
 const NOT_UTF8: &str = "the guest passed text that is not UTF-8";
 /// The share of the memory cap the host may hold as names and arguments of unsettled host calls.
 pub(crate) const UNSETTLED_SHARE: usize = 4;
+/// Why a run ended that called the host while the runtime read out its unhandled rejections,
+/// after the script settled.
+pub const CALL_AFTER_SETTLING: &str = "the script called the host after it settled";
 
 /// Answers the guest's synchronous host calls (`__sync` in the prelude) while the guest waits.
 pub trait SyncHost: Send {
@@ -74,6 +77,8 @@ pub(crate) struct HostState {
     pub(crate) deadline: Instant,
     pub(crate) termination: Option<Termination>,
     pub(crate) panicked: bool,
+    /// Set once the script settled with no call outstanding: a host call ends the run then.
+    pub(crate) settled: bool,
 }
 
 pub(crate) struct HostConfig {
@@ -107,6 +112,7 @@ impl HostState {
             deadline: Instant::now(),
             termination: None,
             panicked: false,
+            settled: false,
         }
     }
 
@@ -147,6 +153,10 @@ impl HostState {
 
     /// Reserves an id and `bytes` of the unsettled budget for a call, or ends the run.
     fn reserve_call(&mut self, bytes: usize) -> Option<u32> {
+        if self.settled {
+            self.end(Termination::Host(CALL_AFTER_SETTLING.to_owned()));
+            return None;
+        }
         if self.next_call >= self.host_call_cap {
             self.end(Termination::HostCallCap);
             return None;

@@ -1,7 +1,7 @@
 use test_case::test_case;
 
 use super::{HOOKED_PRELUDE, REASON, RUNTIME, Recorder, SEED, image, start};
-use crate::{CallId, Image, Limits, Progress, State, Unhandled};
+use crate::{CALL_AFTER_SETTLING, CallId, Image, Limits, Progress, State, Termination, Unhandled};
 
 /// What the hooked prelude's `describe` makes of a call rejected with [`REASON`].
 const DESCRIBED_REASON: &str = r#"described {"rejected":"boom"}"#;
@@ -20,6 +20,8 @@ const REJECTIONS: usize = 40;
 /// The most bytes of one description.
 const MAX_REASON_BYTES: usize = 4 << 10;
 const LONG: &str = r#"Promise.reject("x".repeat(10000)); return 1;"#;
+const GETTER_CALLS: &str =
+    r#"Promise.reject({ get sneak() { host("sneak"); return 1; } }); return 1;"#;
 const ONE: &str = "1";
 /// What the hooked prelude's `result` makes of a script that returned 1.
 const RETURNED_ONE: &str = r#"{"result":1}"#;
@@ -88,6 +90,23 @@ fn two_restores_of_one_image_track_rejections_apart() {
     let first = first.settle(CallId(0), Err(REASON)).expect("settle");
     assert_eq!(second.unhandled, reported(&[DESCRIBED_OTHER]));
     assert_eq!(first.unhandled, reported(&[DESCRIBED_REASON]));
+}
+
+/// Describing a rejection reason runs its getters after the script settled, when nothing would
+/// journal a call: one that calls the host ends the run, and no call is issued.
+#[test_case(image(Limits::default()) ; "default_description")]
+#[test_case(hooked() ; "describe_hook")]
+fn a_getter_that_calls_the_host_while_described_ends_the_run(image: Image) {
+    let (run, progress) = start(&image, SEED, GETTER_CALLS, Recorder::default().host());
+    assert_eq!(
+        (progress.state, progress.unhandled, progress.calls.len()),
+        (
+            State::Terminated(Termination::Host(CALL_AFTER_SETTLING.to_owned())),
+            None,
+            0
+        )
+    );
+    assert_eq!(run.calls_made(), 0);
 }
 
 #[test]

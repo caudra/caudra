@@ -35,7 +35,7 @@ pub use durable::{
 pub use engine::{Runtime, warm};
 pub use fingerprint::Fingerprint;
 pub use header::{Header, HeaderError, ScalarKind, parse_header};
-pub use host::{Stop, StopHandle, SyncHost};
+pub use host::{CALL_AFTER_SETTLING, Stop, StopHandle, SyncHost};
 pub use journal::{
     CallState, Entry, Journal, JournalDivergence, JournalError, MAX_HANDLE_BYTES,
     MAX_JOURNAL_BYTES, MAX_JOURNAL_ENTRIES, Settlement, Signature, StartRecord, Surface,
@@ -208,7 +208,8 @@ pub struct Progress {
     pub calls: Vec<HostCall>,
     pub state: State,
     /// Set on the one step that ends the run: the script settled and no host call it made is
-    /// outstanding. `None` on every other step, and when describing them ran out of budget.
+    /// outstanding. `None` on every other step, and when describing them ended the run, which
+    /// `state` then says.
     pub unhandled: Option<Unhandled>,
 }
 

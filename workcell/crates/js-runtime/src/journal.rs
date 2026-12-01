@@ -273,15 +273,23 @@ impl Journal {
     }
 
     /// Records `settlement` for an issued or started call; its seq must be [`Self::settled`].
-    /// A started call's handle stays counted in the journal's bytes, as storage keeps it.
+    /// The settlement replaces a started call's handle, in the journal's bytes as in what a
+    /// restore reads back.
     pub fn settle(&mut self, call: CallId, settlement: Settlement) -> Result<(), JournalError> {
         let expected = u32::try_from(self.settled).map_err(|_| JournalError::Full)?;
-        let bytes = self.bytes.saturating_add(settlement.result.len());
         let entry = self
             .entries
             .get_mut(&call)
             .ok_or(JournalError::Unknown(call))?;
         unsettled(call, &entry.state)?;
+        let handle = match &entry.state {
+            CallState::Started { handle } => handle.len(),
+            CallState::Issued | CallState::Settled(_) => 0,
+        };
+        let bytes = self
+            .bytes
+            .saturating_sub(handle)
+            .saturating_add(settlement.result.len());
         if settlement.seq != expected {
             return Err(JournalError::OutOfOrder {
                 call,
@@ -577,13 +585,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_started_call_survives_a_restore() {
+    /// A restore reads back the journal as the run kept it, its byte count included, whether the
+    /// durable call is still started or has settled.
+    #[test_case(false ; "started")]
+    #[test_case(true ; "settled")]
+    fn a_durable_call_survives_a_restore(settled: bool) {
         let mut journal = Journal::new(start());
         journal.issue(CallId(0), issued()).expect("issue");
         journal
             .start_call(CallId(0), HANDLE.to_owned())
             .expect("start");
+        if settled {
+            journal
+                .settle(CallId(0), settlement(0, "null".to_owned()))
+                .expect("settle");
+        }
         let entries = journal.entries().map(|(call, entry)| (call, entry.clone()));
         assert_eq!(Journal::restore(start(), entries), Ok(journal.clone()));
     }

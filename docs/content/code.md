@@ -18,7 +18,7 @@ A snippet is the body of an async function. `return` gives the result, and the m
 
 A snippet that calls nothing outside the runtime runs without a permission prompt. Each call it makes to a module is [reviewed on its own](#permissions).
 
-A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
+A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. The returned value is captured when the snippet returns, so a call that finishes later cannot change it. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
 
 ```ts
 const [here, everywhere] = await Promise.all([
