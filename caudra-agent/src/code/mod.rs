@@ -26,6 +26,7 @@ pub mod runner;
 pub mod sheet;
 pub mod tool_module;
 pub mod types;
+pub mod typst;
 pub mod versions;
 
 use std::collections::HashSet;

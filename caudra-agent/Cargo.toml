@@ -31,6 +31,7 @@ gix = { workspace = true }
 strum = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
+caudra-typst = { workspace = true }
 caudra-workspace = { workspace = true }
 workcell-tool-contract = { workspace = true }
 workcell-js-runtime = { workspace = true }

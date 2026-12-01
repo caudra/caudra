@@ -1183,6 +1183,7 @@ dependencies = [
  "caudra-skillpack",
  "caudra-storage",
  "caudra-terminal-host",
+ "caudra-typst",
  "caudra-workspace",
  "color-eyre",
  "event-listener",
