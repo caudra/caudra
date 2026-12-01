@@ -574,7 +574,7 @@ impl<S: MailStore> MailConnection<S> {
         let session = recipient_session(&target);
         let admission = match (placed, router.ledger()) {
             (Err(answer), _) => *answer,
-            (Ok(_), Err(failure)) => Admission::Answer(SendReceipt::new(
+            (Ok(_), Err(failure)) => Admission::Failed(SendReceipt::new(
                 STATUS_UNAVAILABLE,
                 &message_id,
                 Some(&failure.reason()),
