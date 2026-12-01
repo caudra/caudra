@@ -12,10 +12,11 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_config::atomic_file::AtomicFileError;
 use caudra_config::interpolation::holds_reference;
 use caudra_config::providers::{
-    Protocol, ProvidersFile, ProvidersFileError, custom_provider_def, custom_provider_slug,
-    save_custom_provider,
+    Protocol, ProviderDef, ProvidersFile, ProvidersFileError, custom_provider_def,
+    custom_provider_slug,
 };
 use caudra_link::control::{HUB_PROVIDER_VERSION, HubProvider};
 use caudra_providers::accounts::hub::{CustomProvider, custom_provider, names_own_provider};
@@ -39,6 +40,10 @@ const REFERENCE: &str =
 /// file.
 pub(crate) const REFERENCE_KIND: &str = "reference";
 const NOT_SAVED: &str = "could not save providers.toml";
+const BUSY: &str = "providers.toml kept changing while the provider was saved; try again";
+const BUSY_KIND: &str = "busy";
+/// How many times a save reads the file again after another edit changed it.
+const SAVE_ATTEMPTS: usize = 3;
 const NOT_SAVED_KIND: &str = "not_saved";
 
 #[derive(Deserialize)]
@@ -113,23 +118,45 @@ pub(super) async fn add(
             );
         }
     };
-    let saved = blocking(move || {
-        if names_own_provider(&slug) {
-            return Ok(None);
-        }
-        let definition = custom_provider_def(&slug, name, protocol, base_url, models, asked.keyed);
-        save_custom_provider(slug.clone(), definition).map(|()| Some(slug))
-    })
-    .await;
+    let definition = custom_provider_def(&slug, name, protocol, base_url, models, asked.keyed);
+    let saved = blocking(move || save_new(&slug, &definition).map(|()| slug)).await;
     match saved {
-        Ok(Ok(Some(provider))) => {
+        Ok(Ok(provider)) => {
             tracing::info!(acting = ?principal.acting(), %provider, keyed = asked.keyed, "added a custom provider to the hub");
             (StatusCode::CREATED, Json(Added { provider })).into_response()
         }
-        Ok(Ok(None)) => refused(StatusCode::CONFLICT, TAKEN, TAKEN_KIND),
-        Ok(Err(error)) => not_saved(&error),
+        Ok(Err(NotAdded::Taken)) => refused(StatusCode::CONFLICT, TAKEN, TAKEN_KIND),
+        Ok(Err(NotAdded::Busy)) => refused(StatusCode::CONFLICT, BUSY, BUSY_KIND),
+        Ok(Err(NotAdded::File(error))) => not_saved(&error),
         Err(error) => not_saved(&error),
     }
+}
+
+enum NotAdded {
+    Taken,
+    /// Other edits kept changing the file between each read and its save.
+    Busy,
+    File(ProvidersFileError),
+}
+
+/// Saves `definition` under `slug` unless a provider answers to it,
+/// against the file as it was read, so of two requests for one slug the
+/// second finds it taken, and one for another slug reads the file again.
+fn save_new(slug: &str, definition: &ProviderDef) -> Result<(), NotAdded> {
+    for _ in 0..SAVE_ATTEMPTS {
+        let mut file = ProvidersFile::load().map_err(NotAdded::File)?;
+        if names_own_provider(slug) || file.get(slug).is_some() {
+            return Err(NotAdded::Taken);
+        }
+        file.upsert(slug.to_owned(), definition.clone())
+            .map_err(NotAdded::File)?;
+        match file.save() {
+            Ok(()) => return Ok(()),
+            Err(ProvidersFileError::File(AtomicFileError::Conflict { .. })) => {}
+            Err(error) => return Err(NotAdded::File(error)),
+        }
+    }
+    Err(NotAdded::Busy)
 }
 
 /// What the hub may tell a node of each of its own custom providers, read

@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 
-use caudra_config::providers::PROVIDERS_FILE;
+use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::control::{
     HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, Message as ControlMessage,
     REFUSED_BASE_URL, REFUSED_TAKEN,
@@ -129,6 +130,10 @@ const UNLENDABLE_FIELD: &str = "unlendable";
 const KEYLESS_TEST: &str =
     "link::tests::hub_accounts::a_key_added_later_never_rides_on_a_keyless_assignment";
 const API_KEY_KIND: &str = "api_key";
+const SIMULTANEOUS_TEST: &str =
+    "link::tests::hub_accounts::simultaneous_additions_of_one_provider_save_it_once";
+const FIRST_GATEWAY: &str = "first-gateway";
+const SECOND_GATEWAY: &str = "second-gateway";
 /// An account name as long as a name may be, so few fill a message.
 const LONG_NAME_BYTES: usize = 60;
 
@@ -1190,6 +1195,45 @@ fn a_key_added_later_never_rides_on_a_keyless_assignment() {
         ),
         "{after_assigned:?}"
     );
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// Two forms that add a provider under one name at once save it once:
+/// the second finds the name taken. Under another name, both save.
+#[test]
+fn simultaneous_additions_of_one_provider_save_it_once() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(SIMULTANEOUS_TEST, &[]);
+        return;
+    }
+    let rig = Rig::start();
+    let add_named = |name: &str| {
+        rig.send(
+            Method::POST,
+            HUB_PROVIDERS_PATH,
+            Some(json!({ "name": name, "protocol": DEFINED_PROTOCOL, "base_url": DEFINED_URL })),
+        )
+        .status
+    };
+
+    let mut same = thread::scope(|scope| {
+        let first = scope.spawn(|| add_named(DEFINED));
+        let second = scope.spawn(|| add_named(DEFINED));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    let others = thread::scope(|scope| {
+        let first = scope.spawn(|| add_named(FIRST_GATEWAY));
+        let second = scope.spawn(|| add_named(SECOND_GATEWAY));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+
+    same.sort();
+    assert_eq!(same, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    assert_eq!(others, [StatusCode::CREATED, StatusCode::CREATED]);
+    let file = ProvidersFile::load().unwrap();
+    for slug in [DEFINED, FIRST_GATEWAY, SECOND_GATEWAY] {
+        assert!(file.get(slug).is_some(), "{slug} was not saved");
+    }
     println!("{OWN_CONFIG_DONE}");
 }
 

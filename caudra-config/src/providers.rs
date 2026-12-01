@@ -16,6 +16,7 @@ use toml_edit::{DocumentMut, Item, Table};
 use tracing::debug;
 
 use caudra_storage::paths;
+use caudra_storage::private_file::FileRevision;
 use caudra_storage::thinking::ReasoningOptions;
 
 use crate::atomic_file::{self, AtomicFileError, Locking};
@@ -1361,30 +1362,53 @@ pub enum ProvidersParseError {
 pub struct ProvidersFile {
     document: DocumentMut,
     config: ProvidersConfig,
+    /// What the file held when [`Self::load`] read it, which a save needs it
+    /// to hold still, so a concurrent edit is never lost. `None` for one
+    /// built in memory, which saves over whatever the file holds.
+    revision: Option<FileRevision>,
 }
 
 impl ProvidersFile {
     /// A file that cannot be read is an error rather than an empty one, since
     /// saving after that would drop every provider in it.
     pub fn load() -> Result<Self, ProvidersFileError> {
-        let path = providers_file_path(paths::config_dir_path());
-        match fs::read_to_string(&path) {
-            Ok(content) => Self::parse(&content).map_err(|source| ProvidersFileError::Invalid {
-                path,
-                source: Box::new(source),
-            }),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(ProvidersFileError::Read { path, source }),
-        }
+        Self::load_from(providers_file_path(paths::config_dir_path()))
+    }
+
+    fn load_from(path: PathBuf) -> Result<Self, ProvidersFileError> {
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(Self {
+                    revision: Some(atomic_file::revision_of(None)),
+                    ..Self::default()
+                });
+            }
+            Err(source) => return Err(ProvidersFileError::Read { path, source }),
+        };
+        let revision = atomic_file::revision_of(Some(&bytes));
+        let content = String::from_utf8(bytes).map_err(|error| ProvidersFileError::Read {
+            path: path.clone(),
+            source: io::Error::new(ErrorKind::InvalidData, error),
+        })?;
+        let file = Self::parse(&content).map_err(|source| ProvidersFileError::Invalid {
+            path,
+            source: Box::new(source),
+        })?;
+        Ok(Self {
+            revision: Some(revision),
+            ..file
+        })
     }
 
     /// Refuses to replace a file still waiting for its format upgrade, which the save would
-    /// upgrade with neither a backup nor notes.
-    pub fn save(&self) -> Result<(), ProvidersFileError> {
+    /// upgrade with neither a backup nor notes, and one another edit changed since
+    /// [`Self::load`] read it, with [`AtomicFileError::Conflict`].
+    pub fn save(&mut self) -> Result<(), ProvidersFileError> {
         self.save_to(&providers_file_path(paths::config_dir()), &PROVIDERS_FORMAT)
     }
 
-    fn save_to(&self, path: &Path, format: &ConfigFormat) -> Result<(), ProvidersFileError> {
+    fn save_to(&mut self, path: &Path, format: &ConfigFormat) -> Result<(), ProvidersFileError> {
         let on_disk = atomic_file::read(path)?;
         if let Some(bytes) = &on_disk {
             let document = String::from_utf8_lossy(bytes).parse().map_err(
@@ -1395,13 +1419,17 @@ impl ProvidersFile {
             )?;
             migration::ensure_current(&document, format)?;
         }
-        let revision = atomic_file::revision_of(on_disk.as_deref());
-        atomic_file::commit(
+        let expected = self
+            .revision
+            .clone()
+            .unwrap_or_else(|| atomic_file::revision_of(on_disk.as_deref()));
+        let saved = atomic_file::commit(
             path,
-            &revision,
+            &expected,
             self.render().as_bytes(),
             Locking::BestEffort,
         )?;
+        self.revision = Some(saved);
         debug!(path = %path.display(), "saved providers config");
         Ok(())
     }
@@ -1412,6 +1440,7 @@ impl ProvidersFile {
         Ok(Self {
             config: toml::from_str(&loaded.text)?,
             document: loaded.text.parse()?,
+            revision: None,
         })
     }
 
@@ -2451,6 +2480,8 @@ protocol = "anthropic"
     }
 
     const KEPT_SLUG: &str = "kept";
+    const FIRST_EDIT: &str = "first-edit";
+    const SECOND_EDIT: &str = "second-edit";
     const BROKEN_TOML: &str = "[kept\nprotocol = ";
 
     fn fresh_last_good() -> Mutex<LastGood> {
@@ -2486,13 +2517,45 @@ protocol = "anthropic"
         assert!(ProvidersConfig::load_from(&path, &fresh_last_good()).is_err());
     }
 
+    /// Of two edits that read the file at once, the one that saves second
+    /// is refused rather than writing over the first.
+    #[test]
+    fn a_save_after_another_edit_since_the_read_is_refused() {
+        const ON_DISK: &str = "version = 1\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVIDERS_FILE);
+        fs::write(&path, ON_DISK).unwrap();
+        let mut first = ProvidersFile::load_from(path.clone()).unwrap();
+        let mut second = ProvidersFile::load_from(path.clone()).unwrap();
+        second
+            .upsert(SECOND_EDIT.into(), ProviderDef::default())
+            .unwrap();
+        second.save_to(&path, &PROVIDERS_FORMAT).unwrap();
+        first
+            .upsert(FIRST_EDIT.into(), ProviderDef::default())
+            .unwrap();
+
+        let error = first.save_to(&path, &PROVIDERS_FORMAT).unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                ProvidersFileError::File(AtomicFileError::Conflict { .. })
+            ),
+            "{error}"
+        );
+        let saved = ProvidersFile::load_from(path).unwrap();
+        assert!(saved.get(SECOND_EDIT).is_some());
+        assert!(saved.get(FIRST_EDIT).is_none());
+    }
+
     #[test]
     fn a_save_over_a_file_behind_its_format_is_refused() {
         const ON_DISK: &str = "version = 1\n[local]\nprotocol = \"openai\"\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
         fs::write(&path, ON_DISK).unwrap();
-        let file = ProvidersFile::parse(ON_DISK).unwrap();
+        let mut file = ProvidersFile::parse(ON_DISK).unwrap();
 
         let error = file
             .save_to(&path, &crate::migration::tests_support::BEHIND)
