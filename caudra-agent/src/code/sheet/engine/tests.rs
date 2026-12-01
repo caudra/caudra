@@ -5,13 +5,14 @@ use std::io::Cursor;
 #[cfg(target_os = "linux")]
 use std::io::Write;
 use std::process::{Command, ExitCode, Stdio, exit};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::testing::{
-    PAST_THE_VIEWER, PATH, SHEET, SHORT, WRITTEN_TERM_CHARS, created, holding, past_the_viewer,
-    quoted_at_the_limit, recursing, set, slow, summed, with_rows, with_sheet,
+    PAST_THE_VIEWER, PATH, PROMPTLY, SHEET, SHORT, WRITTEN_TERM_CHARS, created, endless, holding,
+    past_the_viewer, quoted_at_the_limit, recursing, set, slow, summed, with_rows, with_sheet,
     written_past_the_limit,
 };
 #[cfg(any(target_os = "linux", windows))]
@@ -20,6 +21,9 @@ use super::*;
 use crate::code::sheet::MAX_CELLS;
 use crate::code::sheet::book::CellInput;
 use crate::code::sheet::formula::{MAX_FORMULA_CHARS, MAX_FORMULA_NESTING};
+use crate::engine::frame::{self, FrameError};
+use crate::engine::process::Slot;
+use crate::engine::testing;
 
 /// The environment variable that has [`the_engine_process`] run the engine.
 const ENTRY_MARKER: &str = "CAUDRA_TEST_SHEET_ENGINE";
@@ -54,11 +58,7 @@ fn entry(marker: &str) -> Command {
     let module = module_path!()
         .split_once("::")
         .map_or(module_path!(), |(_, module)| module);
-    let mut command = process::command(env::current_exe().unwrap());
-    command
-        .args(["--exact", &format!("{module}::{ENTRY_TEST}"), "--nocapture"])
-        .env(ENTRY_MARKER, marker);
-    command
+    testing::entry_command(&format!("{module}::{ENTRY_TEST}"), ENTRY_MARKER, marker)
 }
 
 /// The engine's process when this test binary runs as one, and otherwise nothing. It ends the
@@ -67,7 +67,7 @@ fn entry(marker: &str) -> Command {
 fn the_engine_process() {
     match env::var(ENTRY_MARKER).as_deref() {
         Ok(CRASH) => exit(CRASHED),
-        Ok(_) => exit(i32::from(process::main() != ExitCode::SUCCESS)),
+        Ok(_) => exit(i32::from(process::main::<Sheets>() != ExitCode::SUCCESS)),
         Err(_) => {}
     }
 }
@@ -80,12 +80,19 @@ fn output(stamp: &str, head: &[u8], workbooks: &[&[u8]]) -> Vec<u8> {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    frame::write_stamped(&mut child.stdin.take().unwrap(), stamp, head, workbooks).unwrap();
+    frame::write_stamped(
+        &mut child.stdin.take().unwrap(),
+        &Sheets::SPEC.frame,
+        stamp,
+        head,
+        workbooks,
+    )
+    .unwrap();
     child.wait_with_output().unwrap().stdout
 }
 
 fn answer_of(output: &[u8]) -> Result<Answer, SheetError> {
-    let frame = frame::read(&mut Cursor::new(output)).unwrap();
+    let frame = frame::read(&mut Cursor::new(output), &Sheets::SPEC.frame).unwrap();
     serde_json::from_slice(&frame.head).unwrap()
 }
 
@@ -279,7 +286,7 @@ fn a_workbook_computing_past_the_memory_cap_is_refused() {
 #[test]
 fn what_the_engine_prints_stays_before_its_answer() {
     let dated = with_sheet(&created(), DATED_CELL);
-    let head = process::request(&LIMITS, Job::Open).unwrap();
+    let head = process::request::<Sheets>(&LIMITS, Job::Open).unwrap();
     let output = output(frame::stamp(), &head, &[&dated]);
     assert!(
         output
@@ -300,10 +307,16 @@ fn what_the_engine_prints_stays_before_its_answer() {
 #[test_case(true ; "with_no_data_limit_once_the_arena_holds_it")]
 fn the_engine_holds_itself_to_its_limits_before_it_reads_a_request(arena: bool) {
     let mut framed = Vec::new();
-    frame::write(&mut framed, &vec![b' '; 2 * PAST_A_PIPE], &[]).unwrap();
+    frame::write(
+        &mut framed,
+        &Sheets::SPEC.frame,
+        &vec![b' '; 2 * PAST_A_PIPE],
+        &[],
+    )
+    .unwrap();
     let mut command = entry_command();
     if arena {
-        command.envs(process::arena(&LIMITS));
+        command.envs(process::arena(&Sheets::SPEC, &LIMITS));
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -334,19 +347,20 @@ fn the_engine_holds_itself_to_its_limits_before_it_reads_a_request(arena: bool) 
 
 #[test]
 fn a_request_of_another_build_is_answered_with_a_restart() {
-    let head = process::request(&LIMITS, Job::Open).unwrap();
+    let head = process::request::<Sheets>(&LIMITS, Job::Open).unwrap();
     let output = output(OTHER_BUILD, &head, &[&created()]);
     assert_eq!(answer_of(&output).unwrap_err(), SheetError::Restart);
 }
 
 #[test]
 fn an_engine_that_ends_without_an_answer_fails_the_job() {
-    let error = process::run(entry(CRASH), &LIMITS, Job::Open, &[&created()], &never).unwrap_err();
+    let error = process::run::<Sheets>(entry(CRASH), &LIMITS, Job::Open, &[&created()], &never)
+        .unwrap_err();
     let SheetError::EngineFailed(message) = error else {
         panic!("{error}");
     };
     assert!(
-        message.starts_with(&frame::FrameError::Missing.to_string()),
+        message.starts_with(&FrameError::Missing.to_string()),
         "{message}"
     );
 }
@@ -390,4 +404,35 @@ fn a_job_given_other_workbooks_than_it_takes_is_refused(job: Job, count: usize) 
     let created = created();
     let workbooks = vec![created.as_slice(); count];
     assert_eq!(answer(job, &workbooks).unwrap_err(), mismatched());
+}
+
+/// A job stopped while it computes a workbook that would take its whole time limit ends at once
+/// and gives its place back, so the next job takes one without waiting.
+#[test]
+fn a_stopped_job_ends_at_once_and_frees_its_place() {
+    let slots = Slots::new(MAX_ENGINES);
+    let _others: Vec<Slot> = (1..MAX_ENGINES)
+        .map(|_| slots.take(Duration::ZERO).unwrap())
+        .collect();
+    let endless = endless(&created());
+    let started = Instant::now();
+    assert_eq!(
+        process::placed::<Sheets>(&slots, entry_command(), Job::Open, &[&endless], &|| true).err(),
+        Some(SheetError::Cancelled)
+    );
+    assert!(started.elapsed() < PROMPTLY, "{:?}", started.elapsed());
+    slots.take(Duration::ZERO).unwrap();
+}
+
+/// With every place this binary's engines wait for taken, an engine for tests still spends its
+/// whole time limit on its job, as the time-limit tests need.
+#[test]
+fn an_engine_for_tests_takes_no_place() {
+    let _taken: Vec<Slot> = (0..MAX_ENGINES)
+        .map(|_| SLOTS.take(Duration::ZERO).unwrap())
+        .collect();
+    assert_eq!(
+        Engine::Entry(SHORT).open(&slow(&created())).err(),
+        Some(SheetError::TimeLimit(SHORT.time.as_secs()))
+    );
 }

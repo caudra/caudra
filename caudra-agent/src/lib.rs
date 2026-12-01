@@ -12,6 +12,7 @@ pub mod cancel;
 pub mod card;
 pub mod child_guard;
 pub mod code;
+pub mod engine;
 pub mod nudge;
 pub use child_guard::ChildGuard;
 pub mod headless;

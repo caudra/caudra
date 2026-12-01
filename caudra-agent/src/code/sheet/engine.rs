@@ -5,41 +5,112 @@
 //! IronCalc prints stays in the child's output, which never reaches this process's own.
 //!
 //! A [`Job`] and the workbooks it takes go in, and an answer and the workbook it gives come out:
-//! [`answer`] computes one from the other in any process, [`frame`] carries both across, and
-//! [`process`] runs the child. Only [`Book::create`], which reads nothing but sheet names, runs
-//! in the process that asks.
+//! [`answer`] computes one from the other in any process, and [`crate::engine`] carries both
+//! across and runs the child. Only [`Book::create`], which reads nothing but sheet names, runs in
+//! the process that asks.
 
 mod call;
-mod frame;
-mod process;
 #[cfg(debug_assertions)]
 pub mod testing;
 
 #[cfg(debug_assertions)]
 use std::path::PathBuf;
-#[cfg(debug_assertions)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::ExitCode;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::engine::Limits;
+#[cfg(debug_assertions)]
+pub use crate::engine::run_in_process;
 pub use call::{Act, CallJob, Called, Edited, MAX_NOTED_CELLS, OTHER_SIDE, Outcome, UNCOMPARED};
-pub use process::{ENGINE_COMMAND, LIMITS, Limits, run_if_asked};
 
 use super::book::{Book, within_engine_bytes};
 use super::diff::diff;
-use super::{SheetError, archive, within_bound};
+use super::{MAX_ENGINE_BYTES, SheetError, archive, within_bound};
+use crate::engine::frame::{Layout, MAGIC_START};
+use crate::engine::{self, EngineError, EngineProcess, MEBIBYTE, Slots, Spec, process};
 
+/// The hidden subcommand that runs the engine.
+pub const ENGINE_COMMAND: &str = "__sheet-engine";
+/// The limits every job runs within. The costliest call measured at the bounds, a merge into a
+/// workbook of 200,000 cells, 140,000 of them formulas, took a release build 21 s and 220 MiB on
+/// a busy machine. The largest workbooks measured at the bounds peaked under 500 MiB.
+pub const LIMITS: Limits = Limits {
+    time: Duration::from_secs(30),
+    memory: 1024 * MEBIBYTE,
+};
+/// The engines this process runs at once; a job past them waits for one to end.
+const MAX_ENGINES: usize = 2;
+/// The stack a job runs on. IronCalc recurses through a formula's tree, and the deepest trees
+/// Excel's limits allow needed up to 16 MiB in debug and release builds, so a job gets four times
+/// that. It counts toward the memory cap.
+pub(super) const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// Starts every frame.
+const MAGIC: [u8; 4] = [MAGIC_START, b'S', b'H', b'T'];
+/// The largest JSON head a frame carries: an edit's cells, or a read's values.
+const MAX_HEAD_BYTES: usize = 64 * 1024 * 1024;
+/// The most workbooks one frame carries: a call's file and the version it started from.
+const MAX_WORKBOOKS: u8 = 2;
+const ENGINE_NAME: &str = "the spreadsheet engine";
+const JOB_THREAD: &str = "sheet-engine";
+const PANICKED: &str = "the spreadsheet engine failed on this workbook";
 const MISMATCHED: &str = "the spreadsheet engine answered another job than the one asked";
 
-/// Whether this process runs its jobs itself: by default in this crate's own tests.
-#[cfg(debug_assertions)]
-static IN_PROCESS: AtomicBool = AtomicBool::new(cfg!(test));
+static SLOTS: Slots = Slots::new(MAX_ENGINES);
 
-/// Has this process run every job itself from now on, for the tests of a crate that has no
-/// `caudra` binary to start the engine from. Debug builds only.
-#[cfg(debug_assertions)]
-pub fn run_in_process() {
-    IN_PROCESS.store(true, Ordering::Relaxed);
+/// The spreadsheet engine as [`crate::engine`] runs it.
+struct Sheets;
+
+impl EngineProcess for Sheets {
+    type Job = Job;
+    type Answer = Answer;
+    type Error = SheetError;
+
+    const SPEC: Spec = Spec {
+        command: ENGINE_COMMAND,
+        name: ENGINE_NAME,
+        thread: JOB_THREAD,
+        limits: LIMITS,
+        stack_bytes: STACK_BYTES,
+        slots: &SLOTS,
+        frame: Layout {
+            magic: MAGIC,
+            max_head_bytes: MAX_HEAD_BYTES,
+            max_frame_bytes: MAX_ENGINE_BYTES as usize + MAX_HEAD_BYTES,
+            max_parts: MAX_WORKBOOKS,
+        },
+        panicked: PANICKED,
+    };
+
+    fn answer(job: Job, workbooks: &[&[u8]]) -> engine::Response<Self> {
+        answer(job, workbooks).map(|(answer, workbook)| (answer, workbook.into_iter().collect()))
+    }
+}
+
+impl From<EngineError> for SheetError {
+    fn from(error: EngineError) -> Self {
+        match error {
+            EngineError::TooLarge { what, size, limit } => Self::TooLarge {
+                what: what.into(),
+                size,
+                limit,
+            },
+            EngineError::TimeLimit(seconds) => Self::TimeLimit(seconds),
+            EngineError::MemoryLimit(mebibytes) => Self::MemoryLimit(mebibytes),
+            EngineError::StackOverflow => Self::StackOverflow,
+            EngineError::Failed(why) => Self::EngineFailed(why),
+            EngineError::Busy => Self::Busy,
+            EngineError::Cancelled => Self::Cancelled,
+            EngineError::Restart => Self::Restart,
+        }
+    }
+}
+
+/// Runs the engine to its end when this process was started as one, with its exit code: first
+/// thing in `main`, before the process starts a thread.
+pub fn run_if_asked() -> Option<ExitCode> {
+    engine::run_if_asked::<Sheets>()
 }
 
 /// Where jobs run.
@@ -128,7 +199,7 @@ impl Engine {
     /// Where this process runs jobs: in the engine's process, or itself in a test that said so.
     pub fn current() -> Self {
         #[cfg(debug_assertions)]
-        if IN_PROCESS.load(Ordering::Relaxed) {
+        if engine::in_process() {
             return Self::InProcess;
         }
         Self::Own
@@ -220,21 +291,21 @@ impl Engine {
 
     /// Runs `job` on `workbooks`, ending a child process that runs it once `stop` answers true.
     fn run(&self, job: Job, workbooks: &[&[u8]], stop: &dyn Fn() -> bool) -> Response {
-        match self {
-            Self::Own => process::run_own(job, workbooks, stop),
+        let ran = match self {
+            Self::Own => process::run_own::<Sheets>(job, workbooks, stop),
             #[cfg(debug_assertions)]
-            Self::InProcess => answer(job, workbooks),
+            Self::InProcess => return answer(job, workbooks),
             #[cfg(debug_assertions)]
-            Self::Binary(binary, limits) => process::run(
-                process::engine_command(binary),
+            Self::Binary(binary, limits) => process::run::<Sheets>(
+                process::engine_command::<Sheets>(binary),
                 limits,
                 job,
                 workbooks,
                 stop,
             ),
             #[cfg(all(debug_assertions, target_os = "linux"))]
-            Self::Arena(binary, limits) => process::run(
-                process::arena_command(binary, limits),
+            Self::Arena(binary, limits) => process::run::<Sheets>(
+                process::arena_command::<Sheets>(binary, limits),
                 limits,
                 job,
                 workbooks,
@@ -242,11 +313,12 @@ impl Engine {
             ),
             #[cfg(all(test, debug_assertions))]
             Self::Entry(limits) => {
-                process::run(tests::entry_command(), limits, job, workbooks, stop)
+                process::run::<Sheets>(tests::entry_command(), limits, job, workbooks, stop)
             }
             #[cfg(all(test, debug_assertions))]
             Self::Refusing(refusal) => Err(refusal()),
-        }
+        };
+        ran.map(|(answer, workbooks)| (answer, workbooks.into_iter().next()))
     }
 }
 
