@@ -60,7 +60,7 @@ export function slideFile(file: Fields, slide: Slide): string {
 
 /** The upright area that holds `element`'s box turned by its angle about the box's centre, as the
  * editor turns it. */
-function turnedBox(element: Fields): Box {
+export function turnedBox(element: Fields): Box {
   const box = boxOf(element)
   const angle = numberOf(element.angle)
   if (angle === 0) return box
