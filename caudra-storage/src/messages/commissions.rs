@@ -415,14 +415,6 @@ pub struct KeptRequest {
     pub answer: Option<String>,
 }
 
-/// A commission the owner approved, and the request mail its approval
-/// releases.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Approved {
-    pub commission: Commission,
-    pub mail: Option<String>,
-}
-
 /// Which commissions [`Commissions::list`] answers. Every filter left
 /// `None` matches all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -859,58 +851,49 @@ impl Commissions<'_> {
     }
 
     /// Keeps `answer`, what the hub answered the request of `id`, for repeats of the request,
-    /// unless an answer is kept already.
-    pub fn answered(&mut self, id: &CommissionId, answer: &str) -> Result<(), CommissionError> {
-        self.database.connection().execute(
-            "UPDATE commissions SET answer = ?2 WHERE commission_id = ?1 AND answer IS NULL",
-            params![id.to_string(), answer],
-        )?;
-        Ok(())
-    }
-
-    /// Records the pending delivery of the request mail of `id` to `recipient`, once the
-    /// owner's approval released the mail.
-    pub fn released(
-        &mut self,
-        id: &CommissionId,
-        recipient: &MessageRecipient,
-        now_ms: u64,
-    ) -> Result<(), CommissionError> {
-        let connection = self.database.connection();
-        let seq: i64 = connection
+    /// unless an answer is kept already, and returns the answer kept.
+    pub fn answered(&mut self, id: &CommissionId, answer: &str) -> Result<String, CommissionError> {
+        self.database
+            .connection()
             .query_row(
-                "SELECT w.seq FROM commissions c JOIN group_work w ON w.id = c.work_id
-                 WHERE c.commission_id = ?1",
-                [id.to_string()],
+                "UPDATE commissions SET answer = coalesce(answer, ?2) WHERE commission_id = ?1
+                 RETURNING answer",
+                params![id.to_string(), answer],
                 |row| row.get(0),
             )
             .optional()?
-            .ok_or(CommissionError::Unknown(*id))?;
-        insert_deliveries(connection, seq, slice::from_ref(recipient), sql_ms(now_ms)?)?;
-        Ok(())
+            .ok_or(CommissionError::Unknown(*id))
     }
 
-    /// The owner's approval of a request that needs it, which hands back
-    /// the request mail it held.
+    /// The owner's approval of a request that needs it. `release` reads the request mail it
+    /// held, and the recipient it names gets that mail's pending delivery in the same
+    /// transaction, so an approved request is never left unmailed.
     pub fn approve(
         &mut self,
         id: &CommissionId,
         expected: u32,
         now_ms: u64,
-    ) -> Result<Approved, CommissionError> {
-        let mut mail = None;
-        let commission =
-            self.transition(id, Some(expected), now_ms, |transaction, commission, _| {
+        release: impl FnOnce(&str) -> Option<MessageRecipient>,
+    ) -> Result<Commission, CommissionError> {
+        self.transition(
+            id,
+            Some(expected),
+            now_ms,
+            |transaction, commission, now| {
                 pending_approval(commission, "approved")?;
-                mail = transaction.query_row(
-                    "SELECT held_mail FROM commissions WHERE commission_id = ?1",
-                    [commission.id.to_string()],
-                    |row| row.get(0),
-                )?;
+                let (mail, seq): (Option<String>, i64) = transaction.query_row(
+                "SELECT c.held_mail, w.seq FROM commissions c JOIN group_work w ON w.id = c.work_id
+                 WHERE c.commission_id = ?1",
+                [commission.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+                if let Some(recipient) = mail.as_deref().and_then(release) {
+                    insert_deliveries(transaction, seq, slice::from_ref(&recipient), now)?;
+                }
                 commission.approval = Approval::Approved;
                 Ok(())
-            })?;
-        Ok(Approved { commission, mail })
+            },
+        )
     }
 
     /// The owner's refusal of a request that needs approval, which declines it.
@@ -2231,11 +2214,10 @@ mod tests {
             revision: u32,
             caller: AgentId,
         ) -> Result<Commission, CommissionError> {
+            let recipient = self.new_commission(TEXT, true).recipient;
             let (id, mut store) = (commission.id, self.commissions());
             match action {
-                Action::Approve => store
-                    .approve(&id, revision, NOW_MS)
-                    .map(|approved| approved.commission),
+                Action::Approve => store.approve(&id, revision, NOW_MS, |_| Some(recipient)),
                 Action::Reject => store.reject(&id, revision, REASON, NOW_MS),
                 Action::Accept => store.accept(&id, &caller, revision, NOW_MS),
                 Action::Decline => store.decline(&id, &caller, revision, REASON, NOW_MS),
@@ -2451,7 +2433,8 @@ mod tests {
         let mut fixture = Fixture::new();
         let first = fixture.request(false);
         for answer in [ANSWER, OTHER_ANSWER] {
-            fixture.commissions().answered(&first.id, answer).unwrap();
+            let kept = fixture.commissions().answered(&first.id, answer).unwrap();
+            assert_eq!(kept, ANSWER);
         }
         let events = MailEvents::open(&fixture.state).unwrap();
         let logged = events.after(0, usize::MAX).unwrap().len();
@@ -2694,11 +2677,15 @@ mod tests {
 
         let released = match action {
             Action::Approve => {
+                let mut released = None;
                 fixture
                     .commissions()
-                    .approve(&commission.id, commission.revision, NOW_MS)
-                    .unwrap()
-                    .mail
+                    .approve(&commission.id, commission.revision, NOW_MS, |mail| {
+                        released = Some(mail.to_owned());
+                        None
+                    })
+                    .unwrap();
+                released
             }
             _ => {
                 fixture
@@ -3264,8 +3251,8 @@ mod tests {
         }
     }
 
-    /// The request mail of a held request has no delivery until the owner releases it, so a
-    /// rejected request leaves none pending.
+    /// The request mail of a held request has no delivery until the owner's approval releases
+    /// it in the same transaction, so a rejected request leaves none pending.
     #[test_case(Action::Approve, Some(PENDING); "released")]
     #[test_case(Action::Reject, None; "rejected")]
     fn a_held_request_has_no_delivery_until_released(action: Action, status: Option<&str>) {
@@ -3275,13 +3262,6 @@ mod tests {
         fixture
             .act(action, &commission, &token, commission.revision, assignee)
             .unwrap();
-        if matches!(action, Action::Approve) {
-            let recipient = fixture.new_commission(TEXT, true).recipient;
-            fixture
-                .commissions()
-                .released(&commission.id, &recipient, NOW_MS)
-                .unwrap();
-        }
 
         let new = fixture.new_commission(TEXT, true);
         let digest = request_digest(&new.target, TEXT, new.deadline_ms);

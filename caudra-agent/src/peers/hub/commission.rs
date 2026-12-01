@@ -454,22 +454,24 @@ fn kept_answer(kept: &str) -> Option<CommissionAnswer> {
 }
 
 /// The owner's approval of `id` at revision `expected`, with the request mail it releases,
-/// whose pending delivery it records.
+/// whose pending delivery the approval records.
 fn approve_held(
     log: &mut MessageLog,
     id: CommissionId,
     expected: u32,
     now: u64,
 ) -> Result<(Commission, Option<Result<Delivery, String>>), CommissionError> {
-    let approved = log.commissions().approve(&id, expected, now)?;
-    let held_mail = approved
-        .mail
-        .map(|mail| serde_json::from_str::<Delivery>(&mail).map_err(|error| error.to_string()));
-    if let Some(Ok(delivery)) = &held_mail {
-        log.commissions()
-            .released(&id, &assignee_recipient(&delivery.target), now)?;
-    }
-    Ok((approved.commission, held_mail))
+    let mut held_mail = None;
+    let commission = log.commissions().approve(&id, expected, now, |mail| {
+        let delivery = serde_json::from_str::<Delivery>(mail).map_err(|error| error.to_string());
+        let recipient = delivery
+            .as_ref()
+            .ok()
+            .map(|delivery| assignee_recipient(&delivery.target));
+        held_mail = Some(delivery);
+        recipient
+    })?;
+    Ok((commission, held_mail))
 }
 
 /// The recipient the history records for request mail to the assignee at `address`.
@@ -1038,7 +1040,7 @@ impl<S: MailStore> Router<S> {
         self.inbox_changed();
         if commission.approval == Approval::Pending {
             let receipt = held(&delivery.message_id);
-            return Ok(self.first_answer(commission, Some(receipt)).await);
+            return self.first_answer(commission, Some(receipt)).await;
         }
         delivery.commission = Some(request_tag(&commission, false));
         let message_id = delivery.message_id.clone();
@@ -1046,38 +1048,27 @@ impl<S: MailStore> Router<S> {
             .mail_request(commission, delivery, &address, stamp, now)
             .await?;
         let receipt = receipt.unwrap_or_else(|| queued(&message_id));
-        Ok(self.first_answer(commission, Some(receipt)).await)
+        self.first_answer(commission, Some(receipt)).await
     }
 
     /// Keeps what the hub answers the first request of `commission` for the request's repeats,
-    /// and answers it. A repeat that finds none kept rebuilds one, so the first answer still
-    /// stands when keeping it failed.
+    /// unless a concurrent repeat kept one first, and answers what was kept.
     async fn first_answer(
         self: &Arc<Self>,
         commission: Commission,
         receipt: Option<SendReceipt>,
-    ) -> CommissionAnswer {
-        let first = FirstAnswer {
+    ) -> Result<CommissionAnswer, LedgerFailure> {
+        let id = commission.id;
+        let answer = serde_json::to_string(&FirstAnswer {
             commission,
             receipt,
-        };
-        let id = first.commission.id;
-        match (serde_json::to_string(&first), self.ledger()) {
-            (Ok(answer), Ok(ledger)) => {
-                let kept =
-                    commissions(ledger, move |log| log.commissions().answered(&id, &answer)).await;
-                if let Err(failure) = kept {
-                    warn!(?failure, commission = %id, "commission answer not kept");
-                }
-            }
-            (answer, ledger) => warn!(
-                error = ?answer.err(),
-                failure = ?ledger.err(),
-                commission = %id,
-                "commission answer not kept"
-            ),
-        }
-        requested_answer(first.commission, first.receipt)
+        })
+        .map_err(|error| LedgerFailure::unavailable(error.to_string()))?;
+        let kept = commissions(self.ledger()?, move |log| {
+            log.commissions().answered(&id, &answer)
+        })
+        .await?;
+        kept_answer(&kept).ok_or_else(|| refused(ANSWER_FORGOTTEN))
     }
 
     /// What a repeated request answers: what the hub answered the first, as kept. A request a
@@ -1108,7 +1099,7 @@ impl<S: MailStore> Router<S> {
         let (commission, receipt) = self.resent(commission, request, delivery, now).await?;
         match kept.as_deref().and_then(kept_answer) {
             Some(answer) => Ok(answer),
-            None => Ok(self.first_answer(commission, receipt).await),
+            None => self.first_answer(commission, receipt).await,
         }
     }
 

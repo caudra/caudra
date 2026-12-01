@@ -9,8 +9,8 @@ pub(crate) use commissions::{
     ANSWER_SCHEMA as COMMISSION_ANSWER_SCHEMA, TABLE as COMMISSIONS_TABLE,
 };
 pub use commissions::{
-    Approval, Approved, COMMISSION_RETENTION_MS, Claimed, Commission, CommissionError,
-    CommissionLive, CommissionNote, CommissionPage, CommissionQuery, CommissionState, Commissions,
+    Approval, COMMISSION_RETENTION_MS, Claimed, Commission, CommissionError, CommissionLive,
+    CommissionNote, CommissionPage, CommissionQuery, CommissionState, Commissions,
     DEADLINE_EXCEEDED, GUIDANCE_EXHAUSTED, GUIDANCE_TOO_FAST, GUIDANCE_UNREAD, INTERRUPT_UNREAD,
     KeptRequest, LONG_GUIDANCE, LONG_REPORT, ListedCommission, MAX_COMMISSION_PAGE,
     MAX_EVIDENCE_REF_BYTES, MAX_EVIDENCE_REFS, MAX_GUIDANCE, MAX_GUIDANCE_BYTES,
