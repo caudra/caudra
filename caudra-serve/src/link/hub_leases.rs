@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use caudra_config::providers::{Protocol, ProvidersConfig};
+use caudra_config::providers::Protocol;
 use caudra_link::LinkError;
 use caudra_link::control::{
     Control, HubAccount, HubAccountKind as WireKind, HubProvider, LeaseGrant, LeaseOutcome,
@@ -24,8 +24,8 @@ use caudra_link::control::{
 use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{
-    CustomProvider, HubAccountKind, HubAssignment, HubCredentials, Lease, custom_provider,
-    define_hub_providers, names_own_provider,
+    CustomProvider, HubAccountKind, HubAssignment, HubCredentials, Lease, define_hub_providers,
+    names_own_provider,
 };
 use caudra_providers::accounts::invalidate;
 use caudra_storage::accounts::{AccountName, StoredAccountHealth};
@@ -308,7 +308,6 @@ impl HubLeases {
             (Vec::new(), Vec::new())
         };
         let answers_definitions = !defined.is_empty();
-        let alike = own_alike(&defined);
         let (taken, refused) = screen(defined);
         for refusal in &refused {
             tracing::warn!(%hub, provider = %refusal.slug, code = %refusal.code, "refused a provider the hub defined");
@@ -322,9 +321,7 @@ impl HubLeases {
                 let refused = refused
                     .iter()
                     .any(|refusal| refusal.slug == account.provider);
-                let keyless = account.kind == WireKind::Keyless;
-                let uses_own = !keyless && alike.contains(&account.provider);
-                (!refused || uses_own) && (defined || !keyless)
+                !refused && (defined || account.kind != WireKind::Keyless)
             })
             .collect();
         let (providers, control, asking, defining) = {
@@ -754,22 +751,6 @@ fn refresh_pools(providers: HashSet<String>) {
 /// The providers among `defined` this node takes from its managing hub,
 /// and why it refuses each other: over the bounds, out of shape, or under a
 /// slug a provider of its own already answers to.
-/// The slugs of `defined` that one of this node's own custom providers
-/// answers to with the same protocol and base URL, whose lent keys the node
-/// signs in with through its own definition.
-fn own_alike(defined: &[HubProvider]) -> Vec<String> {
-    let config = ProvidersConfig::load();
-    defined
-        .iter()
-        .filter(|provider| {
-            custom_provider(&config, &provider.slug).is_some_and(|own| {
-                own.protocol.as_str() == provider.protocol && own.base_url == provider.base_url
-            })
-        })
-        .map(|provider| provider.slug.clone())
-        .collect()
-}
-
 fn screen(defined: Vec<HubProvider>) -> (Vec<CustomProvider>, Vec<RefusedProvider>) {
     let mut taken: Vec<CustomProvider> = Vec::new();
     let mut refused = Vec::new();

@@ -73,7 +73,9 @@ pub fn base_kind(slug: &str) -> Option<ProviderKind> {
     Some(protocol_kind(config.get(slug)?.protocol?))
 }
 
-/// An endpoint that needs no key gets no `authorization` header at all.
+/// An endpoint that needs no key gets no `authorization` header at all. A
+/// provider the managing hub defined sends only to the base URL the hub
+/// gave, never to a `<SLUG>_BASE_URL` override.
 pub fn create(
     slug: &str,
     account: &AccountCredential,
@@ -84,8 +86,13 @@ pub fn create(
     })?;
     let config = ProvidersConfig::load();
     let def = config.get(slug);
+    let base_url = if config.is_hub_defined(slug) {
+        def.and_then(|def| def.base_url.clone())
+    } else {
+        resolve_base_url(slug, def)
+    };
     let auth = Arc::new(Mutex::new(ResolvedAuth {
-        base_url: resolve_base_url(slug, def),
+        base_url,
         headers: account
             .optional_api_key()
             .map(|key| ResolvedAuth::bearer(key).headers)

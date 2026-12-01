@@ -378,12 +378,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
+    use caudra_config::providers::{base_url_env_var, save_custom_provider};
     use caudra_storage::accounts::{AccountIdentity, StoredAccount, save_account};
     use caudra_storage::auth::{KeyOrigin, ProviderCredentials};
+    use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::RequestOptions;
+    use crate::accounts::credential::{AccountCredential, CredentialSource};
+    use crate::accounts::registry::hub_accounts_join;
+    use crate::providers::Timeouts;
 
     const CREATED_AT: u64 = 1_767_225_600_000;
     const ACCOUNT: &str = "work";
@@ -403,6 +409,15 @@ mod tests {
     const LENDER_TEST: &str =
         "accounts::hub::tests::separate_processes_and_the_hubs_own_session_renew_a_token_once";
     const REFRESH_LOG_FILE: &str = "refreshes.log";
+    const BOUND_ENV: &str = "CAUDRA_TEST_HUB_BOUND_CONFIG";
+    const BOUND_TEST: &str = "accounts::hub::tests::a_hub_provider_sends_only_where_the_hub_said";
+    const BOUND_DONE: &str = "the hub provider sent only where the hub said";
+    const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+    const HUB_SLUG: &str = "ninfer-bound";
+    const HUB_URL: &str = "https://ninfer.example.com/v1";
+    const OVERRIDE_URL: &str = "https://override.example.com/v1";
+    const OWN_URL: &str = "https://own.example.com/v1";
+    const MODEL: &str = "ninfer-large";
 
     static REFRESHES: AtomicUsize = AtomicUsize::new(0);
     static REFRESH_LOG: OnceLock<PathBuf> = OnceLock::new();
@@ -680,5 +695,82 @@ mod tests {
         };
 
         assert!(!format!("{lease:?}").contains(KEY));
+    }
+
+    /// Where a request with a key the hub lent goes: to the hub's base URL
+    /// whatever `<SLUG>_BASE_URL` says, and nowhere once this machine's own
+    /// `providers.toml` defines the slug, which refuses the hub's provider.
+    /// Runs in a process of its own, with a config directory no other test
+    /// shares and the override set.
+    #[test]
+    fn a_hub_provider_sends_only_where_the_hub_said() {
+        if env::var_os(BOUND_ENV).is_none() {
+            let config = TempDir::new().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", BOUND_TEST, "--nocapture"])
+                .env(BOUND_ENV, config.path())
+                .env(CONFIG_HOME_ENV, config.path())
+                .env(base_url_env_var(HUB_SLUG), OVERRIDE_URL)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(BOUND_DONE),
+                "{output:?}"
+            );
+            return;
+        }
+        define_hub_providers(vec![CustomProvider {
+            slug: HUB_SLUG.into(),
+            name: HUB_SLUG.into(),
+            protocol: Protocol::Openai,
+            base_url: HUB_URL.into(),
+            models: vec![MODEL.into()],
+        }]);
+        let lent = AccountCredential {
+            id: AccountId::new(HUB_SLUG, AccountName::new(ACCOUNT).unwrap()),
+            secret: AccountSecret::ApiKey {
+                key: KEY.into(),
+                host: None,
+            },
+            source: CredentialSource::Hub {
+                hub: HUB_SLUG.into(),
+                account: AccountName::new(ACCOUNT).unwrap(),
+            },
+            identity: AccountIdentity::default(),
+        };
+        let provider = custom::create(HUB_SLUG, &lent, Timeouts::default()).unwrap();
+        let model = custom::lookup_model(HUB_SLUG, MODEL).unwrap();
+        let sent = provider
+            .wire_request(
+                &model,
+                &[],
+                "",
+                &Value::Null,
+                &RequestOptions::default(),
+                None,
+            )
+            .unwrap();
+        assert!(sent.url.starts_with(HUB_URL), "{}", sent.url);
+        assert!(hub_accounts_join(&ProvidersConfig::load(), HUB_SLUG));
+
+        save_custom_provider(
+            HUB_SLUG.into(),
+            custom_provider_def(
+                HUB_SLUG,
+                HUB_SLUG.into(),
+                Protocol::Openai,
+                OWN_URL.into(),
+                Vec::new(),
+                false,
+            ),
+        )
+        .unwrap();
+
+        let config = ProvidersConfig::load();
+        assert!(config.refuses_hub_provider(HUB_SLUG));
+        assert!(!hub_accounts_join(&config, HUB_SLUG));
+        assert!(names_own_provider(HUB_SLUG));
+        println!("{BOUND_DONE}");
     }
 }

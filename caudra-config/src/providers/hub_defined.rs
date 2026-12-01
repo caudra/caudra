@@ -24,14 +24,17 @@ pub fn replace_hub_defined(
     )
 }
 
-/// Adds each hub-defined provider whose slug `config` leaves free.
+/// Adds each hub-defined provider whose slug `config` leaves free, and
+/// marks each other refused.
 pub(super) fn merge_into(config: &mut ProvidersConfig) {
     for (slug, definition) in HUB_DEFINED
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
     {
-        if !config.providers.contains_key(slug) {
+        if config.providers.contains_key(slug) {
+            config.hub_refused.insert(slug.clone());
+        } else {
             config.providers.insert(slug.clone(), definition.clone());
             config.hub_defined.insert(slug.clone());
         }
@@ -69,6 +72,8 @@ mod tests {
         assert!(free.is_hub_defined(SLUG));
         assert_eq!(taken.providers[SLUG].base_url.as_deref(), Some(OWN_URL));
         assert!(!taken.is_hub_defined(SLUG));
+        assert!(taken.refuses_hub_provider(SLUG));
+        assert!(!free.refuses_hub_provider(SLUG));
         let dropped = replace_hub_defined(BTreeMap::new());
         let mut emptied = ProvidersConfig::default();
         merge_into(&mut emptied);

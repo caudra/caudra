@@ -1165,6 +1165,10 @@ pub struct ProvidersConfig {
     /// The slugs of `providers` the managing hub defined, never the file.
     #[serde(skip)]
     hub_defined: BTreeSet<String>,
+    /// The slugs the managing hub defined that the file defines too, which
+    /// refuses the hub's definition and every account the hub lends for it.
+    #[serde(skip)]
+    hub_refused: BTreeSet<String>,
 }
 
 fn deserialize_providers<'de, D>(deserializer: D) -> Result<HashMap<String, ProviderDef>, D::Error>
@@ -1287,6 +1291,13 @@ impl ProvidersConfig {
     /// in only with what the hub lends.
     pub fn is_hub_defined(&self, slug: &str) -> bool {
         self.hub_defined.contains(slug)
+    }
+
+    /// Whether the managing hub defined `slug` while this machine's own
+    /// `providers.toml` defines it too, so nothing the hub lends for it
+    /// signs in here.
+    pub fn refuses_hub_provider(&self, slug: &str) -> bool {
+        self.hub_refused.contains(slug)
     }
 
     /// Whether `slug` has an entry that declares or changes a provider, as

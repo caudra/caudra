@@ -37,7 +37,7 @@ use crate::model_data::{Current, current};
 use crate::provider::{
     CredentialSpec, Provider, create_for_account, credential_spec, credential_spec_in,
 };
-use crate::providers::Timeouts;
+use crate::providers::{Timeouts, custom};
 use crate::types::ProviderUsage;
 
 /// How often a cold decision re-reads config, stored credentials, and the
@@ -545,6 +545,13 @@ pub(crate) fn register_pool(state: Arc<SlugState>) {
     POOLS.lock().unwrap().insert(state.slug.clone(), state);
 }
 
+/// Whether what the managing hub lends for `slug` may sign in here: never
+/// once this machine's own `providers.toml` defines a custom provider
+/// under that slug, whose base URL the hub never chose.
+pub(crate) fn hub_accounts_join(config: &ProvidersConfig, slug: &str) -> bool {
+    !config.refuses_hub_provider(slug) && custom::own_definition(slug, config).is_none()
+}
+
 fn build_snapshot(
     slug: &str,
     storage: Option<&StateDir>,
@@ -570,6 +577,7 @@ fn build_snapshot(
     let lender = hub_credentials();
     let assigned: Vec<HubAssignment> = lender
         .as_ref()
+        .filter(|_| hub_accounts_join(&config, slug))
         .map(|lender| {
             lender
                 .assigned()
