@@ -232,12 +232,13 @@ pub trait ScriptHost: Send + Sync {
     fn bindings(&self) -> BTreeMap<String, Value> {
         BTreeMap::new()
     }
-    /// The references the agent has read, which a run records when it starts.
+    /// The references the agent has read, which a run records when it starts. Those a call adds
+    /// while the host answers it are recorded with that call's settlement.
     fn read(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Marks `read` as read again on resume: what the run recorded at its start, and what its
-    /// settled calls recorded as shown since.
+    /// Marks `read` as read again once a resume's journal was accepted: what the run recorded at
+    /// its start, and what its settled calls recorded as shown since.
     fn resuming(&self, _read: Vec<String>) {}
     /// The namespace a call reaches through an argument, as `mcp.read_resource(server, uri)`
     /// reaches the server's, when the argument names one now or one of `started`, the

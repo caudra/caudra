@@ -36,7 +36,7 @@ use workcell_js_runtime::{
 
 pub(crate) use self::capture::STREAM_CAPTURE_BYTES;
 use self::host::{gone, is_help, rejection, script_call, settlement, sync_host, unstarted};
-use self::store::{CodeSink, Inputs, RunJournal, Shared, SharedState, Store, lock};
+use self::store::{CodeSink, Inputs, RunJournal, Shared, SharedState, Shown, Store, lock, shown};
 use super::output::{Unobserved, UnobservedRejection};
 use super::runner::{
     ErrorCode, ReplNote, ReplState, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
@@ -152,8 +152,6 @@ impl JsRunner {
             })
             .cloned()
             .collect();
-        let read: Vec<String> = read.into_iter().chain(recorded).collect();
-        host.resuming(read.clone());
         let run = Prepared {
             image,
             javascript,
@@ -166,7 +164,7 @@ impl JsRunner {
                 bindings,
                 gone,
             },
-            read,
+            read: read.into_iter().chain(recorded).collect(),
             host,
             status,
             cancel,
@@ -283,7 +281,7 @@ impl JsRunner {
             store,
             namespaces,
             bindings,
-            read,
+            ..
         } = inputs;
         let shared = Shared::new(store);
         let run = Prepared {
@@ -298,7 +296,7 @@ impl JsRunner {
                 bindings,
                 gone: Vec::new(),
             },
-            read,
+            read: Vec::new(),
             host,
             status,
             cancel,
@@ -383,7 +381,8 @@ struct Prepared {
     journal_sink: Option<Box<dyn RunJournal>>,
     shared: SharedState,
     started_with: StartedWith,
-    /// The references the agent had been shown that the run's journal already holds.
+    /// The references a resume marks read again once its journal is accepted: those its run
+    /// started with and those its settled calls showed. None for a fresh run.
     read: Vec<String>,
     host: Arc<dyn ScriptHost>,
     status: Arc<Status>,
@@ -411,11 +410,12 @@ impl Prepared {
             started,
         } = self;
         status.set(RUNNING);
+        let shown = Shown::default();
         let sink = CodeSink {
             journal: journal_sink,
             shared: shared.clone(),
             status: status.clone(),
-            read: read.into_iter().collect(),
+            shown: shown.clone(),
         };
         let sync = sync_host(started_with.namespaces.clone(), shared.clone());
         let policy = Policy {
@@ -438,7 +438,8 @@ impl Prepared {
             Ok(step) => step,
             Err(error) => return Some(failed(&error, &shared, started)),
         };
-        let mut calls = Calls::new(host, run_id, started_with, deadline_unix_ms);
+        host.resuming(read);
+        let mut calls = Calls::new(host, run_id, started_with, deadline_unix_ms, shown);
         let mut unhandled = None;
         let state = loop {
             unhandled = unhandled.or(step.unhandled.take());
@@ -522,6 +523,7 @@ struct Calls {
     run_id: String,
     started_with: StartedWith,
     deadline_unix_ms: Option<u64>,
+    shown: Shown,
     /// Each call with the handle to wait on when a resume reattaches it.
     queued: VecDeque<(CallId, ScriptCall, Option<Value>)>,
     running: HashMap<CallId, Task<()>>,
@@ -536,6 +538,7 @@ impl Calls {
         run_id: String,
         started_with: StartedWith,
         deadline_unix_ms: Option<u64>,
+        shown: Shown,
     ) -> Self {
         let (arrivals, arrived) = flume::unbounded();
         Self {
@@ -543,6 +546,7 @@ impl Calls {
             run_id,
             started_with,
             deadline_unix_ms,
+            shown,
             queued: VecDeque::new(),
             running: HashMap::new(),
             unsettled: 0,
@@ -607,10 +611,20 @@ impl Calls {
         {
             let timeout = call.timeout.map(|timeout| self.until_deadline(timeout));
             let call = ScriptCall { timeout, ..call };
+            let before = self.host.read();
             let invocation = match handle {
                 None => self.host.call(call),
                 Some(handle) => self.host.reattach(call, handle),
             };
+            let showed: Vec<String> = self
+                .host
+                .read()
+                .into_iter()
+                .filter(|reference| !before.contains(reference))
+                .collect();
+            if !showed.is_empty() {
+                shown(&self.shown).insert(id, showed);
+            }
             let reply = match invocation {
                 ScriptInvocation::Ready(reply) => {
                     self.reply(id, reply);

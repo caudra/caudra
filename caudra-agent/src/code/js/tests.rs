@@ -17,7 +17,9 @@ use futures_lite::future;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
-use workcell_js_runtime::{Checker, MAX_SAFE_INTEGER, StartRecord};
+use workcell_js_runtime::{
+    Checker, Ending, Entry, JournalSink, MAX_SAFE_INTEGER, Settlement, StartRecord,
+};
 
 use super::capture::STREAM_CAPTURE_BYTES;
 use super::host::{GONE, UNSTARTED};
@@ -48,6 +50,11 @@ const SECOND: &str = "second";
 const READ: &str = "read";
 const WRITE: &str = "write";
 const REACH: &str = "reach";
+/// A read-first call: refused with its reference until the agent read it.
+const GUARDED: &str = "guarded";
+/// The reference the fake host marks read when it refuses [`GUARDED`].
+const GUARDED_MARK: &str = "stub.guarded";
+const GUARDED_UNREAD: &str = "read help(\"stub.guarded\") before calling it";
 /// The reference every [`FakeHost`] says the agent had read when a run started.
 const RECORDED_READ: &str = "stub.recorded";
 /// What `help()` marks read on the fake host.
@@ -71,6 +78,8 @@ const DEADLINE: Duration = Duration::from_secs(120);
 const CRASHED_CALL: &str = "crashed";
 const WRITE_IN_FLIGHT: &str = "const a = await stub.echo(1);\ntry { return [a, await stub.write()]; } catch (error) { return [a, (error as HostError).code, (error as HostError).message]; }";
 const OTHER_SNIPPET: &str = "return 2;";
+const SHOWED_NOTHING: &str = "await stub.echo(1);\nreturn await stub.read();";
+const HELP_FIRST: &str = "await help(\"stub\");\nawait stub.echo(1);\nreturn await stub.read();";
 const SOURCE_CHANGED: &str = "the script changed since this run started";
 const UNAWAITED_CALL: &str = "unawaited";
 const BUSY_CALL: &str = "busy";
@@ -106,6 +115,7 @@ declare const stub: {
   read(): Promise<string>;
   write(): Promise<string>;
   reach(namespace: string): Promise<string>;
+  guarded(): Promise<string>;
 };
 "#;
 
@@ -203,6 +213,21 @@ impl FakeHost {
     fn statuses(&self) -> Vec<String> {
         std::mem::take(&mut *self.statuses.lock().unwrap_or_else(PoisonError::into_inner))
     }
+
+    fn restored(&self) -> Vec<String> {
+        self.restored
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether the agent read `reference` in this process or a resume marked it read again.
+    fn has_read(&self, reference: &str) -> bool {
+        ScriptHost::read(self)
+            .into_iter()
+            .chain(self.restored())
+            .any(|read| read == reference)
+    }
 }
 
 impl ScriptHost for FakeHost {
@@ -225,6 +250,17 @@ impl ScriptHost for FakeHost {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(HELP_MARK.to_owned());
             return ScriptInvocation::Ready(Ok(json!(HELP_TEXT)));
+        }
+        if call.name == GUARDED && !self.has_read(GUARDED_MARK) {
+            self.marked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(GUARDED_MARK.to_owned());
+            return ScriptInvocation::Ready(Err(ScriptError::new(
+                ScriptErrorKind::Runtime,
+                GUARDED_UNREAD,
+            )
+            .with_code(ErrorCode::ReadFirst)));
         }
         let timeout = call.timeout;
         let name = call.name;
@@ -260,7 +296,7 @@ impl ScriptHost for FakeHost {
                     Ok(json!(SECOND))
                 }
                 READ | WRITE if hanging => future::pending().await,
-                READ | WRITE => Ok(json!(name)),
+                READ | WRITE | GUARDED => Ok(json!(name)),
                 _ => Err(ScriptError::new(
                     ScriptErrorKind::Attribute,
                     format!("{NAMESPACE} has no member {name}"),
@@ -321,7 +357,7 @@ impl ScriptHost for FakeHost {
     }
 
     fn replay_safe(&self, call: &ScriptCall) -> bool {
-        call.name == READ
+        [READ, GUARDED].contains(&call.name.as_str())
     }
 
     fn status(&self, status: &str) {
@@ -1094,18 +1130,153 @@ fn a_namespace_added_since_the_start_stays_undefined(resumed: bool, expected: Va
 
 /// A resume marks read again what its run had read: the references recorded at its start, and
 /// those a settled call recorded as shown, such as by `help()`. A call the journal holds marks
-/// nothing by itself, since it may never have reached the read-first gate.
-#[test_case("await stub.echo(1);\nreturn await stub.read();", &[RECORDED_READ] ; "calls_that_showed_nothing")]
-#[test_case("await help(\"stub\");\nawait stub.echo(1);\nreturn await stub.read();", &[RECORDED_READ, HELP_MARK] ; "help_settled_before_the_crash")]
-fn a_resume_restores_the_reads_its_run_had(code: &str, expected: &[&str]) {
+/// nothing by itself, since it may never have reached the read-first gate, and a resume whose
+/// journal the runtime refuses marks nothing at all.
+#[test_case(SHOWED_NOTHING, SHOWED_NOTHING, &[RECORDED_READ] ; "calls_that_showed_nothing")]
+#[test_case(HELP_FIRST, HELP_FIRST, &[RECORDED_READ, HELP_MARK] ; "help_settled_before_the_crash")]
+#[test_case(HELP_FIRST, OTHER_SNIPPET, &[] ; "a_resume_the_runtime_refuses")]
+fn a_resume_restores_the_reads_its_run_had(code: &str, resumed_code: &str, expected: &[&str]) {
+    let stored = Stored::new();
+    let options = Options {
+        record: Some(stored.record(CRASHED_CALL, &[CRASHED_CALL])),
+        ..Options::default()
+    };
+    let run_id = crash_serving(code, &stored, READ, options, FakeHost::new(true));
     let resumed = FakeHost::new(false).0;
-    crash_then_resume(code, FakeHost::new(true), Arc::clone(&resumed));
-    let restored = resumed
-        .restored
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    assert_eq!(restored, expected);
+    resume_serving(resumed_code, &stored, run_id, Arc::clone(&resumed));
+    assert_eq!(resumed.restored(), expected);
+}
+
+/// Writes `journal` through until it has kept `settlements` settlements, then loses every write,
+/// as a crash right after the last of them would.
+struct CrashAfter {
+    journal: StoredJournal,
+    settlements: usize,
+}
+
+impl JournalSink for CrashAfter {
+    type Error = SessionError;
+
+    fn issued(&mut self, calls: &[(CallId, Entry)]) -> Result<(), SessionError> {
+        match self.settlements {
+            0 => Ok(()),
+            _ => self.journal.issued(calls),
+        }
+    }
+
+    fn started(&mut self, call: CallId, handle: &str) -> Result<(), SessionError> {
+        match self.settlements {
+            0 => Ok(()),
+            _ => self.journal.started(call, handle),
+        }
+    }
+
+    fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), SessionError> {
+        self.settled_reading(call, settlement, Vec::new())
+    }
+
+    fn finish(&mut self, _ending: &Ending) -> Result<(), SessionError> {
+        Ok(())
+    }
+}
+
+impl RunJournal for CrashAfter {
+    fn end(&mut self, _ending: &Ending, _store: &str) -> Result<(), SessionError> {
+        Ok(())
+    }
+
+    fn settled_reading(
+        &mut self,
+        call: CallId,
+        settlement: &Settlement,
+        read: Vec<String>,
+    ) -> Result<(), SessionError> {
+        let Some(left) = self.settlements.checked_sub(1) else {
+            return Ok(());
+        };
+        self.settlements = left;
+        self.journal.settled_reading(call, settlement, read)
+    }
+}
+
+/// Runs `code` on `host` as a stored run whose journal keeps only its first `settlements`
+/// settlements, and returns the run's id.
+fn crash_after(code: &str, stored: &Stored, host: Arc<FakeHost>, settlements: usize) -> String {
+    let host: Arc<dyn ScriptHost> = host;
+    let status = Status::new(host.clone());
+    let javascript = smol::block_on(JsRunner::default().check(code.to_owned(), &status))
+        .unwrap_or_else(|output| panic!("{output:?}"));
+    let image = smol::block_on(image(&*status)).expect("the runtime loads");
+    let inputs = Inputs {
+        store: Store::default(),
+        namespaces: host.namespaces(),
+        bindings: host.bindings(),
+        read: host.read(),
+    };
+    let start = StartRecord {
+        surface: Surface::Code,
+        seed: 0,
+        start_unix_ms: now_unix_micros() / MICROS_PER_MILLI,
+        deadline_unix_ms: None,
+        fingerprint: image.fingerprint().digest(),
+        source: source_digest(&javascript),
+        inputs: Some(inputs.to_json()),
+        call_budget: Some(MAX_HOST_CALLS),
+    };
+    let run_id = ScriptRunId::generate().to_string();
+    let record = stored.record(CRASHED_CALL, &[CRASHED_CALL]);
+    let (journal, recorded) = smol::block_on(begin(record, run_id.clone(), start)).unwrap();
+    let Inputs {
+        store,
+        namespaces,
+        bindings,
+        ..
+    } = inputs;
+    let run = Prepared {
+        image,
+        javascript,
+        run_id: run_id.clone(),
+        journal: recorded,
+        journal_sink: Some(Box::new(CrashAfter {
+            journal,
+            settlements,
+        })),
+        shared: Shared::new(store),
+        started_with: StartedWith {
+            namespaces,
+            bindings,
+            gone: Vec::new(),
+        },
+        read: Vec::new(),
+        host,
+        status,
+        cancel: CancelToken::none(),
+        started: Instant::now(),
+    };
+    smol::block_on(run.drive());
+    run_id
+}
+
+/// A reference a call showed is journaled with that call's own settlement. A crash after `help()`
+/// settled but before the refusal of a read-first call made beside it leaves that call unread,
+/// so the resume makes it again and it refuses again rather than run.
+#[test]
+fn a_crash_between_settlements_keeps_only_what_the_settled_calls_showed() {
+    let code = format!(
+        "const shown = help();\nconst guarded = stub.{GUARDED}().catch((error: HostError) => error.code);\nreturn [await shown, await guarded];"
+    );
+    let stored = Stored::new();
+    let run_id = crash_after(&code, &stored, FakeHost::new(false).0, 1);
+    let resumed = FakeHost::new(false).0;
+
+    let (output, dispatched) = resume_serving(&code, &stored, run_id, Arc::clone(&resumed));
+
+    assert_eq!(resumed.restored(), [RECORDED_READ, HELP_MARK]);
+    assert_eq!(
+        output.result,
+        json!([HELP_TEXT, ErrorCode::ReadFirst.as_str()])
+    );
+    assert_eq!(dispatched, [format!("{NAMESPACE}.{GUARDED}")]);
 }
 
 /// A call reaching a namespace through an argument is made only when that namespace is one the
@@ -1151,7 +1322,7 @@ fn a_call_named_on_a_namespace_is_checked_against_the_start(
         gone: owned(gone),
     };
     let (host, _controls) = FakeHost::new(false);
-    let mut calls = Calls::new(host, String::new(), started_with, None);
+    let mut calls = Calls::new(host, String::new(), started_with, None, Shown::default());
     let call = HostCall {
         id: FIRST_CALL,
         name: format!("{EXTRA}.{READ}"),

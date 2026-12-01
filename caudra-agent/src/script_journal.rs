@@ -70,8 +70,7 @@ impl StoredJournal {
         Ok((Self { database, run_id }, journal))
     }
 
-    /// [`JournalSink::settled`], with the references the run's agent had been shown by then
-    /// that the run did not start with and no earlier settlement recorded.
+    /// [`JournalSink::settled`], with the references its call showed the run's agent.
     pub fn settled_reading(
         &mut self,
         call: CallId,
