@@ -465,6 +465,7 @@ impl TestNode {
                 accounts: Arc::new(Accounts::new(accounts::registry())),
                 config_path: Some(state_dir.persistent_path().join(CONFIG_FILE)),
                 managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
+                limits: None,
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
@@ -2377,6 +2378,7 @@ mod agents;
 mod connect;
 mod directory;
 mod headless;
+mod limits;
 #[cfg(unix)]
 mod mail;
 #[cfg(unix)]

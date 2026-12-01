@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use caudra_agent::mcp::config as mcp_config;
 use caudra_config::config_file::{self, CONFIG_FORMAT, ConfigFileError};
+use caudra_config::link_limits;
 use caudra_config::mcp::MCP_FORMAT;
 use caudra_config::migration::disk::{Outcome, UpgradableFile, UpgradeReport, upgrade_global};
 use caudra_config::migration::{self, Stamp};
@@ -103,6 +104,7 @@ impl Startup {
         if let Some(config_dir) = &self.config_dir
             && let Ok(state_dir) = StateDir::resolve()
         {
+            adopt_link_limits(config_dir, &state_dir);
             self.upgrade = upgrade_global(config_dir, &state_dir, &Stamp::now(), GLOBAL_FILES);
         }
     }
@@ -129,6 +131,19 @@ impl Startup {
             config_file::load_global_config(&config_file::global_config_path(dir))
                 .is_ok_and(|file| file.features != self.features)
         })
+    }
+}
+
+/// Moves the link limits that `[link]` of an older global `caudra.toml` sets
+/// into the store of `state_dir`, before an upgrade of the file retires them.
+pub fn adopt_link_limits(config_dir: &Path, state_dir: &StateDir) {
+    let config = config_file::global_config_path(config_dir);
+    match link_limits::adopt_legacy(&config, state_dir.persistent_path()) {
+        Ok(true) => tracing::info!("moved the link limits out of [link] in caudra.toml"),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, "could not move the link limits out of [link] in caudra.toml");
+        }
     }
 }
 

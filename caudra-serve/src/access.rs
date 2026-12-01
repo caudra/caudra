@@ -1,12 +1,15 @@
 //! Whether the hub lets a request reach a node: who asks, the node and the
 //! scopes it holds here, what on the node the request reaches, and whether
 //! it changes anything. Every way into a node asks [`authorize`], and the
-//! node then checks again. Its own `[link]` policy stays the upper bound of
-//! the workloads any grant here opens: sessions, files, terminals, the
-//! browser, mail and memory. Management is no workload and no `[link]`
+//! node then checks again against its link limits: the roots, new sessions,
+//! permission mode and services hubs may use there. The hub that manages
+//! the node sets them through `manage/limits`, and a node no hub manages
+//! keeps its own. Either way they bound what any grant here opens, for
+//! every hub, the managing one too: sessions, files, terminals, the
+//! browser, mail and memory. Management is no workload and no link
 //! service: a node is managed only by the one hub it names its managing
 //! hub, which [`Scope::Manage`] stands for here, and the node checks that
-//! again for every management request.
+//! again for every management request, paused or not.
 
 use std::collections::BTreeSet;
 

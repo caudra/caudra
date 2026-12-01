@@ -87,7 +87,7 @@ const DEVICE_ONLY: &str =
     "Only a signed-in browser may download a browser, with the user's consent";
 const NOT_RUNNING: &str = "This project's browser is not running";
 const NO_SUCH_TAB: &str = "No such tab in this project's browser";
-pub(crate) const DEVTOOLS_OUTSIDE_ROOTS: &str = "DevTools can open any file on this machine, so it does not open for a hub held to [link] roots";
+pub(crate) const DEVTOOLS_OUTSIDE_ROOTS: &str = "DevTools can open any file on this machine, so it does not open for a hub held to the roots of the link limits";
 const NO_SUCH_DOWNLOAD: &str = "No finished download by that id";
 const NOT_A_PROJECT: &str = "the session's directory is in no project";
 /// The largest agent call is `render.screenshot` of a page at the `render.html` limit. JSON

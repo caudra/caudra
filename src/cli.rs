@@ -24,7 +24,7 @@ use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
 use caudra_config::sandbox::LeaseSeconds;
 use caudra_config::{
-    Feature, FeatureDisabled, FeatureFlags, is_disableable_tool, valid_tool_names,
+    Feature, FeatureDisabled, FeatureFlags, LinkService, is_disableable_tool, valid_tool_names,
 };
 use caudra_providers::accounts::parse_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
@@ -712,7 +712,9 @@ pub enum Command {
     Node {
         /// A directory hubs may start sessions in and reach files,
         /// terminals, and browser file URLs under. Repeat for more.
-        /// Replaces [link] roots. Without either, the current directory
+        /// Replaces the roots of this machine's own link limits, but not
+        /// those of a hub that manages it. Without either, the current
+        /// directory
         #[arg(long = "root", value_name = "DIR")]
         roots: Vec<PathBuf>,
         /// A paired hub to link to, by the id or label caudra link list
@@ -1701,6 +1703,40 @@ pub enum LinkAction {
         #[arg(long, conflicts_with = "hub")]
         none: bool,
     },
+    /// Show the link limits in force here and whose they are, or change this
+    /// machine's own. While a hub manages this machine, it sets them
+    Limits {
+        /// A directory hubs may start sessions in and reach files,
+        /// terminals, and browser file URLs under. Repeat for more
+        #[arg(long = "root", value_name = "DIR")]
+        roots: Vec<PathBuf>,
+        /// Whether hubs may start sessions here
+        #[arg(long, value_name = "BOOL")]
+        allow_new_sessions: Option<bool>,
+        /// The highest permission mode a hub's sessions run in: ask, auto,
+        /// or yolo
+        #[arg(long, value_name = "MODE", value_parser = parse_permission_mode)]
+        max_permission_mode: Option<PermissionMode>,
+        /// A service hubs reach: workbench, terminal, browser, mail, or
+        /// memory. Repeat for more
+        #[arg(long = "service", value_name = "SERVICE", value_parser = parse_link_service)]
+        services: Vec<LinkService>,
+        /// Clear every limit before setting the ones named, so the others
+        /// take their defaults
+        #[arg(long)]
+        reset: bool,
+    },
+}
+
+fn parse_permission_mode(value: &str) -> Result<PermissionMode, String> {
+    serde_json::from_value(Value::String(value.to_owned()))
+        .map_err(|_| format!("{value} is not a permission mode: ask, auto, or yolo"))
+}
+
+fn parse_link_service(value: &str) -> Result<LinkService, String> {
+    LinkService::named(value).ok_or_else(|| {
+        format!("{value} is not a service: workbench, terminal, browser, mail, or memory")
+    })
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]

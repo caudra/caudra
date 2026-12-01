@@ -22,7 +22,7 @@ use caudra_storage::backups::BackupScope;
 use caudra_storage::sessions::describe_open_sessions;
 use caudra_storage::{StateDir, try_instance_lock};
 
-use crate::startup::{GLOBAL_FILES, PROJECT_FILES};
+use crate::startup::{GLOBAL_FILES, PROJECT_FILES, adopt_link_limits};
 
 const DIFF_CONTEXT: usize = 3;
 const OTHERS_RUNNING: &str = "no config file was changed, because other Caudra processes run";
@@ -96,6 +96,9 @@ fn upgrade(targets: &[Target<'_>], state_dir: &StateDir, stamp: &Stamp) -> Resul
     let mut report = String::new();
     let mut tally = Tally::default();
     for target in targets {
+        if matches!(target.scope, BackupScope::Global) {
+            adopt_link_limits(&target.dir, state_dir);
+        }
         let upgraded = upgrade_holding(
             &target.dir,
             state_dir,

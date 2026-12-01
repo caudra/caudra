@@ -34,7 +34,7 @@ description: "Every TOML config file in full, with each key commented out and de
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 8
+version = 9
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -1484,39 +1484,15 @@ version = 8
 # allowed_origins = []
 
 [link]
-# What a hub this process links to may do here: `caudra node` on a machine of
-# its own, or the TUI. A session a hub starts, the files it reads, and the
-# terminals it opens stay inside `roots`. Only the global caudra.toml may hold
-# this table, and a change applies when the process starts.
+# Which hubs a process links to from here: `caudra node` on a machine of its
+# own, or the TUI. What those hubs may do here is the machine's link limits,
+# which `caudra link limits` shows. Only the global caudra.toml may hold this
+# table, and a change applies when the process starts.
 
 # The hubs paired with `caudra link` that this process links to, each by the id
 # or label `caudra link list` shows. Empty links to every hub not revoked.
 # Type: string[].
 # hubs = []
-
-# Lets a hub start sessions here, each in one of `roots`. When off, a hub
-# reaches only the sessions this process already runs.
-# Type: bool. Default: `true` for `caudra node`, `false` for the TUI.
-# allow_new_sessions = <bool>
-
-# Absolute paths of the directories a hub may start sessions in and reach
-# files, searches, terminals, and browser file URLs under. A symlink that leads
-# out of them is refused. `caudra node --root` replaces them.
-# Type: string[]. Default: the directory the process starts in.
-# roots = <string[]>
-
-# The highest permission mode a session a hub starts or changes runs in. A hub
-# asking for more is refused, and `caudra serve --yolo` or `--auto` never
-# raises it.
-# Type: string.
-# max_permission_mode = "auto"
-
-# What a hub reaches besides sessions: `workbench` for files, changes, and
-# search, `terminal`, `browser`, `mail` for experimental agent messaging, and
-# `memory` for experimental sync of the global memory collections this machine
-# accepts from the hub. Services left out are refused.
-# Type: string[].
-# services = ["workbench", "terminal", "browser", "mail", "memory"]
 
 # Links `caudra node` and the TUI to a `caudra serve` of the same state on this
 # machine, through that server's socket.

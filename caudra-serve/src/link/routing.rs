@@ -13,9 +13,9 @@ use crate::projects::ProjectError;
 use crate::terminal::TerminalRefusal;
 
 pub(super) const CONTROL_PAUSED: &str = "Remote control is paused";
-const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it already runs, since [link] allow_new_sessions is off";
+const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it already runs, since its link limits turn new sessions off";
 const SESSION_OUTSIDE_ROOTS: &str =
-    "is outside every directory [link] roots lets a hub start sessions in";
+    "is outside every root its link limits let a hub start sessions in";
 const SESSION_NOT_SERVED: &str = "session is not served by this process";
 const MISSING_DIRECTORY: &str = "Choose the new session's directory";
 const NO_INSTANCE: &str = "No linked instance admits this request";

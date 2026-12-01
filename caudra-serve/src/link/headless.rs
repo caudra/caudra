@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_config::LinkService;
+use caudra_config::link_limits::LimitsError;
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{HubPin, Invitation, LinkError, Management, TrustState};
@@ -29,6 +30,7 @@ use super::channels::{HostedSessions, Served};
 use super::command::timestamp;
 use super::controls::{DialTasks, LinkActivity, LinkedControl};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+use super::limits::{LimitDefaults, NodeLimits};
 use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
@@ -98,6 +100,12 @@ pub enum NodeError {
         "hub {0} revoked this machine. Run caudra link remove {0}, then pair again with a new invitation"
     )]
     RevokedHub(String),
+    #[error(
+        "hub {0} manages this machine and sets its link limits. Change them on the hub, or run caudra link manage --none first"
+    )]
+    ManagedLimits(String),
+    #[error(transparent)]
+    Limits(#[from] LimitsError),
     #[error(transparent)]
     Serve(#[from] ServeError),
     #[error(transparent)]
@@ -332,6 +340,9 @@ pub struct NodeParts {
     /// with the hubs that offer them: off while `[memory] global_dir`
     /// holds the collections.
     pub memory: bool,
+    /// Keeps `policy` at the machine's link limits in force, filling what
+    /// they leave unset from these. `None` holds `policy` as it is.
+    pub limits: Option<LimitDefaults>,
 }
 
 /// A process serving its host to hubs on a runtime of its own. Disconnecting
@@ -370,6 +381,7 @@ impl LinkedProcess {
             peer_host,
             mail_hub,
             memory,
+            limits,
         } = parts;
         let selected = hubs;
         let hubs = chosen(&store, &selected, auto_local, &state_dir)?;
@@ -405,6 +417,22 @@ impl LinkedProcess {
         }
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
+        let limits = limits
+            .map(|defaults| {
+                store.limits().map(|limits| {
+                    NodeLimits::new(
+                        limits,
+                        store.managers(),
+                        defaults,
+                        policy.clone(),
+                        store.pins_path(),
+                    )
+                })
+            })
+            .transpose()?;
+        if let Some(limits) = limits.clone() {
+            runtime.spawn(limits.follow(stop.clone()));
+        }
         let devices = Devices::load(
             &state_dir.persistent_path().join(SERVE_DIRECTORY),
             stop.clone(),
@@ -427,6 +455,7 @@ impl LinkedProcess {
             accounts: Arc::new(Accounts::new(accounts::registry())),
             config_path: caudra_config::global_config_path(),
             managers: Some(store.managers()),
+            limits,
         }));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),

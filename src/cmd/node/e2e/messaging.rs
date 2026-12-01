@@ -329,11 +329,13 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
         .unwrap();
         let node_host = served.peer_host.as_deref().cloned().expect(NO_MESSAGING);
         let (parts, _guards) = node_parts(
+            &store,
             served,
             vec![cwd.clone()],
             Vec::new(),
             NODE_NAME.parse::<NodeLabel>().ok(),
         )
+        .unwrap()
         .unwrap();
         let node = HeadlessNode::start(store, parts).unwrap();
         let id = hub.until_linked();

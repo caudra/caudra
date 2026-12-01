@@ -38,7 +38,8 @@ use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require
 use crate::compression::compressed;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
-    LinkHub, LinkingUnavailable, LiveNodePolicy, PAUSED, PolicyAdmission, RoutingRefusal, Selection,
+    LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED, PolicyAdmission,
+    RoutingRefusal, Selection,
 };
 use crate::manage::accounts::Accounts;
 use crate::manage::{self, Managers};
@@ -72,7 +73,7 @@ pub(crate) const SELF_FRAME_PREFIX: &str = "/f/self";
 /// frame request's path, so no route answers outside its class.
 pub(crate) const FRAME_ROUTES: &str = "/f";
 pub(crate) const NOT_SERVED: &str =
-    "This machine does not serve it to hubs: [link] services leaves out";
+    "This machine does not serve it to hubs: its link limits leave out";
 const ERROR_FIELD: &str = "error";
 const KIND_FIELD: &str = "kind";
 /// How long reading the names of sessions waits for a SQLite writer.
@@ -412,6 +413,9 @@ pub(crate) struct NodeState {
     pub config_path: Option<PathBuf>,
     /// Which hub manages the node, `None` for the hub's own node.
     pub managers: Option<Managers>,
+    /// What keeps `policy` at the link limits in force, `None` for the
+    /// hub's own node and a policy held as it is.
+    pub limits: Option<NodeLimits>,
 }
 
 impl NodeState {
@@ -642,8 +646,8 @@ fn compressed_reads(workbench: Router<Arc<NodeState>>) -> Router<Arc<NodeState>>
     )
 }
 
-/// Runs `request` when the node serves `service`, else refuses it, naming
-/// the service and the setting that leaves it out.
+/// Runs `request` when the link limits in force let hubs reach `service`,
+/// else refuses it, naming the service. Management routes sit outside it.
 async fn served_only(served: bool, service: LinkService, request: Request, next: Next) -> Response {
     if served {
         return next.run(request).await;

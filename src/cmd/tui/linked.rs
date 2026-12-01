@@ -1,4 +1,3 @@
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,9 +9,9 @@ use caudra_agent::worktree::Backend;
 use caudra_config::{Config, Feature, FeatureDisabled};
 use caudra_providers::{Model, Timeouts};
 use caudra_serve::{
-    AcpConnector, AttachError, CloseCode, HostSessions, Instance, LinkError, LinkPath, LinkPhase,
-    LinkStore, LinkTransport, LinkedControl, LinkedProcess, LiveNodePolicy, NodeError, NodeParts,
-    NodePolicy, Projects, Roots, StatusFeed, move_to_server, pairing_qr,
+    AcpConnector, AttachError, CloseCode, HostSessions, Instance, LimitDefaults, LinkError,
+    LinkPath, LinkPhase, LinkStore, LinkTransport, LinkedControl, LinkedProcess, LiveNodePolicy,
+    NodeError, NodeParts, Projects, StatusFeed, move_to_server, pairing_qr,
 };
 use caudra_storage::id::ControllerId;
 use caudra_storage::{StateDir, paths};
@@ -32,6 +31,8 @@ const NATIVE_ONLY: &str = "This TUI serves only its open tabs";
 const LINKING_UNAVAILABLE: &str = "TUI linking is unavailable";
 const CONTROLLER_LABEL: &str = "TUI";
 const PAIR_WAIT: Duration = Duration::from_secs(5);
+/// A hub may start sessions in a TUI only when the link limits allow it.
+const TUI_ALLOWS_NEW_SESSIONS: bool = false;
 
 /// What `/reload` keeps of a process's links: their switches, whether a
 /// client ever connected, and the controller its remote tabs attach as.
@@ -193,7 +194,7 @@ pub(super) fn start(
         }
         return unlinked(host);
     }
-    let (store, policy) = match open(config, storage, state) {
+    let (store, policy, defaults) = match open(storage, state) {
         Ok(opened) => opened,
         Err(error) => {
             warnings.push(format!("{LINKING_UNAVAILABLE}: {error}"));
@@ -203,7 +204,7 @@ pub(super) fn start(
     let changed = handoff.link_updates();
     let tabs = handoff.attach(host.publisher());
     let host = Arc::new(SharedHost::for_hubs(host, policy.clone()).open_only());
-    let linking = (store, policy);
+    let linking = (store, policy, defaults);
     let process = match connect(config, storage, hubs, &host, linking, status, peer_host) {
         Ok(process) => process,
         Err(error) => {
@@ -265,24 +266,23 @@ fn host_params(config: &Config, model: &Model, storage: &StateDir) -> AcpParams 
     }
 }
 
+/// The link storage and the policy the link limits in force set for this
+/// TUI, whose hubs start sessions in the directory it was launched in where
+/// the limits name no roots, and only where the limits let them.
 fn open(
-    config: &Config,
     storage: &StateDir,
     state: &LinkState,
-) -> Result<(LinkStore, LiveNodePolicy)> {
+) -> Result<(LinkStore, LiveNodePolicy, LimitDefaults)> {
     let store = LinkStore::open(storage.persistent_path()).map_err(NodeError::from)?;
-    let policy = LiveNodePolicy::new(NodePolicy {
-        allow_new_sessions: config.link.allow_new_sessions.unwrap_or(false),
-        roots: Arc::new(Roots::new(&roots_or_launch_directory(
-            &config.link.roots,
-            &std::env::current_dir()?,
-        ))?),
-        max_permission_mode: config.link.max_permission_mode.clone(),
-        services: config.link.services.clone(),
-    });
+    let defaults = LimitDefaults {
+        allow_new_sessions: TUI_ALLOWS_NEW_SESSIONS,
+        roots: vec![std::env::current_dir()?],
+        replace_roots: false,
+    };
+    let policy = LiveNodePolicy::new(store.node_policy(&defaults)?);
     policy.set_enabled(state.enabled)?;
     policy.set_paused(state.paused)?;
-    Ok((store, policy))
+    Ok((store, policy, defaults))
 }
 
 fn connect(
@@ -290,7 +290,7 @@ fn connect(
     storage: &StateDir,
     hubs: &[String],
     host: &Arc<SharedHost>,
-    (store, policy): (LinkStore, LiveNodePolicy),
+    (store, policy, defaults): (LinkStore, LiveNodePolicy, LimitDefaults),
     status: StatusFeed,
     peer_host: Option<&PeerHost>,
 ) -> Result<LinkedProcess> {
@@ -319,6 +319,7 @@ fn connect(
             peer_host: peer_host.cloned(),
             mail_hub: config.link.mail_hub.clone(),
             memory: config.agent.memory.global_dir.is_none(),
+            limits: Some(defaults),
         },
     )?)
 }
@@ -415,43 +416,28 @@ impl LinkControl for Controls {
     }
 }
 
-/// A TUI's hubs start sessions in `[link] roots`, else in the directory it
-/// was launched in, whichever directory its tabs or `/cd` move to later.
-fn roots_or_launch_directory(configured: &[PathBuf], launch: &Path) -> Vec<PathBuf> {
-    if configured.is_empty() {
-        vec![launch.to_path_buf()]
-    } else {
-        configured.to_vec()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::fs;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
-
     use caudra_config::{Feature, FeatureDisabled, FeatureFlags, RawConfig};
     use caudra_serve::HostSessions;
     #[cfg(unix)]
     use caudra_serve::{LinkStore, NodeError};
     use caudra_storage::StateDir;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
     use test_case::test_case;
 
     #[cfg(unix)]
     use super::{Embedded, LINKING_UNAVAILABLE};
-    use super::{LinkState, roots_or_launch_directory, start};
+    use super::{LinkState, start};
     use crate::cmd::tui::login_placeholder_model;
 
     const HUB: &str = "home";
     const UNLINKED: &str = "serve is off, so the TUI links to no hub";
     const HOST_ANSWERS: &str = "the embedded host runs, with nothing open";
-    const LAUNCH: &str = "/work/launch";
-    const FIRST: &str = "/work/first";
-    const SECOND: &str = "/work/second";
     #[cfg(unix)]
     const GROUP_WRITABLE_MODE: u32 = 0o770;
     #[cfg(unix)]
@@ -497,20 +483,6 @@ mod tests {
         assert_eq!(
             fs::metadata(temp.path()).unwrap().permissions().mode() & MODE_MASK,
             GROUP_WRITABLE_MODE
-        );
-    }
-
-    #[test_case(&[], &[LAUNCH] ; "unset_roots_are_the_launch_directory")]
-    #[test_case(&[FIRST, SECOND], &[FIRST, SECOND] ; "configured_roots_stay_as_configured")]
-    fn a_tui_shares_its_configured_roots_or_its_launch_directory(
-        configured: &[&str],
-        shared: &[&str],
-    ) {
-        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
-
-        assert_eq!(
-            roots_or_launch_directory(&paths(configured), Path::new(LAUNCH)),
-            paths(shared)
         );
     }
 

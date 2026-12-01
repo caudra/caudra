@@ -384,7 +384,7 @@ impl HostIntents for NodeIntents {
     }
 
     /// The fork is a session the link makes, so the link adopts it as it starts any other: only
-    /// under `[link] allow_new_sessions`, in one of its roots, and no higher than its cap.
+    /// under the link limits' `allow_new_sessions`, in one of its roots, and no higher than its cap.
     fn adopt_fork(&self, mut fork: ForkedSession) -> Resolving<SessionId> {
         let Some(lua) = self.session.lua.clone() else {
             return without_lua(FORK_ADOPTION_INTENT);
@@ -403,7 +403,7 @@ impl HostIntents for NodeIntents {
     }
 
     /// The fresh session is one the link makes, so the link starts it as it starts any other:
-    /// only under `[link] allow_new_sessions`, in one of its roots, and no higher than its cap.
+    /// only under the link limits' `allow_new_sessions`, in one of its roots, and no higher than its cap.
     /// It works where the session does.
     fn implement(&self, input: AgentInput, plan: PlanImplementation) -> Resolving<HostImplemented> {
         let Some(lua) = self.session.lua.clone() else {

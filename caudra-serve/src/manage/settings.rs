@@ -62,19 +62,19 @@ const UNPARSEABLE_KIND: &str = "config_unparseable";
 const UNPARSEABLE: &str = "The global caudra.toml does not load, so it cannot be edited here";
 const PENDING_KIND: &str = "migration_pending";
 const REVISION_REQUIRED: &str = "Send the revision the settings were read at in If-Match";
-const REVISION_REQUIRED_KIND: &str = "revision_required";
+pub(super) const REVISION_REQUIRED_KIND: &str = "revision_required";
 const STALE: &str =
     "The settings changed since they were read. Read them again and make the change again";
-const STALE_KIND: &str = "stale_revision";
+pub(super) const STALE_KIND: &str = "stale_revision";
 const INVALID_BODY: &str = "Send {\"edits\": [...]} with at least one set or unset";
-const INVALID_BODY_KIND: &str = "invalid_body";
+pub(super) const INVALID_BODY_KIND: &str = "invalid_body";
 const INVALID: &str = "Some changes do not fit their keys, so none was saved";
-const INVALID_KIND: &str = "invalid";
+pub(super) const INVALID_KIND: &str = "invalid";
 const REFUSED_KIND: &str = "refused";
 const UNKNOWN_KEY: &str = "This is not a setting that can be changed here.";
 const UNKNOWN_KEY_KIND: &str = "unknown_key";
 const WRITE_FAILED: &str = "The node could not write its global caudra.toml";
-const WRITE_FAILED_KIND: &str = "write_failed";
+pub(super) const WRITE_FAILED_KIND: &str = "write_failed";
 const NOT_SAVED: &str = "settings not saved";
 
 /// Where a key's value in force comes from, as far as the answering
@@ -522,7 +522,7 @@ fn unloaded(error: &GlobalFileError) -> Response {
     }
 }
 
-fn refused(status: StatusCode, error: String, kind: &'static str) -> Response {
+pub(super) fn refused(status: StatusCode, error: String, kind: &'static str) -> Response {
     (
         status,
         Json(Refusal {
@@ -545,13 +545,13 @@ fn etag(revision: &FileRevision) -> String {
     }
 }
 
-fn quoted(revision: &str) -> HeaderValue {
+pub(super) fn quoted(revision: &str) -> HeaderValue {
     HeaderValue::from_str(&format!("{QUOTE}{revision}{QUOTE}"))
         .unwrap_or_else(|_| HeaderValue::from_static(MISSING_REVISION))
 }
 
 /// The revision `If-Match` names, quoted or not.
-fn if_match(headers: &HeaderMap) -> Option<String> {
+pub(super) fn if_match(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(IF_MATCH)?.to_str().ok()?.trim();
     let value = value.strip_prefix(WEAK_PREFIX).unwrap_or(value);
     Some(value.trim_matches(QUOTE).to_owned()).filter(|revision| !revision.is_empty())

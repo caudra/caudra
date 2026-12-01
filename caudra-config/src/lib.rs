@@ -120,6 +120,7 @@ pub mod global_file;
 pub mod images;
 pub mod interpolation;
 pub mod link;
+pub mod link_limits;
 pub mod mcp;
 pub mod memory;
 pub mod migration;
@@ -830,8 +831,6 @@ pub enum ConfigError {
     #[error(transparent)]
     CodeIntel(#[from] code_intel::CodeIntelConfigError),
     #[error(transparent)]
-    Link(#[from] link::LinkConfigError),
-    #[error(transparent)]
     Memory(#[from] memory::MemoryConfigError),
     #[error(transparent)]
     Connect(#[from] connect::ConnectConfigError),
@@ -1304,7 +1303,7 @@ impl RawConfig {
             autopilot: AutopilotConfig::from_file(self.autopilot.unwrap_or_default()),
             web: WebConfig::from_file(self.web.unwrap_or_default())?,
             serve: ServeConfig::from_file(self.serve.unwrap_or_default())?,
-            link: LinkConfig::from_file(self.link.unwrap_or_default())?,
+            link: LinkConfig::from_file(self.link.unwrap_or_default()),
             connect: ConnectConfig::from_file(self.connect.unwrap_or_default())?,
             push: PushConfig::from_file(self.push.unwrap_or_default()),
             permissions: PermissionsConfig::default(),
@@ -5271,7 +5270,6 @@ mod tests {
     use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersionError};
     use crate::connect::RelayChoice;
     use crate::decisions::{DecisionEndpoint, DecisionProtocol};
-    use caudra_storage::sessions::PermissionMode;
     use std::{env, fs};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -5781,10 +5779,10 @@ mod tests {
     #[test]
     fn global_layers_merge_link_key_by_key() {
         let mut raw: RawConfig = toml::from_str("[link]\nauto_local = false").unwrap();
-        raw.merge_global(toml::from_str("[link]\nmax_permission_mode = 'ask'").unwrap());
+        raw.merge_global(toml::from_str("[link]\nmail_hub = 'home'").unwrap());
         let link = raw.into_config(false).unwrap().link;
         assert!(!link.auto_local);
-        assert_eq!(link.max_permission_mode, PermissionMode::Ask);
+        assert_eq!(link.mail_hub.as_deref(), Some("home"));
     }
 
     #[test]
@@ -5960,7 +5958,6 @@ mod tests {
     #[test_case("storage", StorageConfig::FIELDS; "storage")]
     #[test_case("storage.retention", RetentionConfig::FIELDS; "storage_retention")]
     #[test_case("worktrees", WorktreesConfig::FIELDS; "worktrees")]
-    #[test_case("link", LinkConfig::FIELDS; "link")]
     #[test_case("code_intel", CodeIntelConfig::FIELDS; "code_intel")]
     fn every_listed_choice_parses_and_nothing_else(table: &str, fields: &[ConfigField]) {
         assert!(fields.iter().any(|field| !field.choices.is_empty()));

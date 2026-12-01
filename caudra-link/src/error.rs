@@ -100,6 +100,7 @@ impl LinkError {
         match self {
             Self::Storage(
                 PrivateFileError::Busy
+                | PrivateFileError::LockUnavailable(_)
                 | PrivateFileError::Conflict
                 | PrivateFileError::Io(_)
                 | PrivateFileError::DurabilityUnknown,

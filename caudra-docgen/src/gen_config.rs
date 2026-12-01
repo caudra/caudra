@@ -634,17 +634,16 @@ fn write_serve_section(out: &mut String) {
 fn write_link_section(out: &mut String) {
     write_section(out, "[link]", LinkConfig::FIELDS);
     out.push_str(
-        "This table sets what a hub may do on this machine once it is \
-         [linked](/docs/serve/#linked-processes-experimental). Linking is experimental and needs \
-         `serve = true` under [`[experimental]`](#experimental-features). Only the global \
-         `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that \
-         contains it, even an empty one, so a repository cannot widen what a hub reaches. \
-         `caudra node` reads it when it starts.\n\n\
+        "This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) \
+         process links to. Linking is experimental and needs `serve = true` under \
+         [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this \
+         table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
+         one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do \
+         here, and the hub that manages the machine changes them.\n\n\
          ```toml\n\
          [link]\n\
-         roots = [\"/home/me/projects\"]\n\
-         max_permission_mode = \"ask\"\n\
-         services = [\"workbench\", \"terminal\"]\n\
+         hubs = [\"home\"]\n\
+         auto_local = false\n\
          ```\n\n",
     );
 }

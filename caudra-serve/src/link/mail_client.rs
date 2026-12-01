@@ -29,6 +29,7 @@ use tokio::time;
 use super::dial::{Backoff, Hub, HubEnd, LinkStore, Tried, dial, dial_paired};
 use super::headless::{NodeError, chosen};
 use super::hello;
+use super::limits::services_in_force;
 use super::mail::{NO_WELCOME, attach_mail, mail_hub, mail_only_policy};
 use crate::ServeError;
 use crate::client::Client;
@@ -399,13 +400,13 @@ impl Drop for MailLink {
 }
 
 /// This machine's link key and the hub that holds its mail, as `link`
-/// chooses it: `None` while `[link] services` leaves out mail or no hub
-/// holds it.
+/// chooses it: `None` while the link limits in force leave out mail or no
+/// hub holds it.
 fn held_by(
     state_dir: &StateDir,
     link: &LinkConfig,
 ) -> Result<Option<(Arc<LinkStore>, Hub)>, MailHubError> {
-    if !link.services.contains(&LinkService::Mail) {
+    if !services_in_force(state_dir.persistent_path())?.contains(&LinkService::Mail) {
         return Ok(None);
     }
     let store = LinkStore::open(state_dir.persistent_path()).map_err(NodeError::from)?;
@@ -524,6 +525,8 @@ mod tests {
     use caudra_config::LinkConfig;
     #[cfg(unix)]
     use caudra_config::LinkService;
+    #[cfg(unix)]
+    use caudra_config::link_limits::{LimitsStore, LinkLimits};
     use caudra_link::{HubPin, HubTrust, NodeIdentity, TrustState};
     use caudra_storage::StateDir;
     use tempfile::TempDir;
@@ -599,10 +602,19 @@ mod tests {
         expected: Result<Option<&str>, &str>,
     ) {
         let temp = paired(labels);
+        LimitsStore::open(&temp.path().canonicalize().unwrap())
+            .unwrap()
+            .set_own(
+                None,
+                LinkLimits {
+                    services: Some(services.iter().copied().collect::<BTreeSet<_>>()),
+                    ..LinkLimits::default()
+                },
+            )
+            .unwrap();
         let link = LinkConfig {
             auto_local,
             mail_hub: mail_hub.map(str::to_owned),
-            services: services.iter().copied().collect::<BTreeSet<_>>(),
             ..LinkConfig::default()
         };
 

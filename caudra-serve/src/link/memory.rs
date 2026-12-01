@@ -1,6 +1,6 @@
 //! Global memory collections kept in step between the hub and the nodes it
 //! shares them with. A node opens one `memory` channel to each paired hub
-//! that offers the `memory` feature, while its `[link] services` lists
+//! that offers the `memory` feature, while its link limits list
 //! `memory`, and closes it once they leave it out. The hub takes one per
 //! node at a time, while it grants the node the `memory` scope. A process
 //! sharing the hub's state has nothing to sync. Both sides wake on every
@@ -135,7 +135,7 @@ impl LinkHub {
     /// Serves a `memory` channel node `id` opened, unless the server shares
     /// no memory or runs on neither Linux nor macOS, the node is this machine, the hub does not grant it the
     /// `memory` scope, or another of its processes syncs already. The node
-    /// opens none while its `[link] services` leave `memory` out.
+    /// opens none while its link limits leave `memory` out.
     pub(super) async fn open_memory(
         self: Arc<Self>,
         id: String,

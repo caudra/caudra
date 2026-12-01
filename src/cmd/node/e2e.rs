@@ -748,11 +748,13 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
         let project = root.join(PROJECT_DIRECTORY);
         git_init(&project);
         let (parts, _guards) = node_parts(
+            &store,
             served,
             vec![root],
             Vec::new(),
             NODE_NAME.parse::<NodeLabel>().ok(),
         )
+        .unwrap()
         .unwrap();
         let node = HeadlessNode::start(store, parts).unwrap();
         let id = hub.until_linked();

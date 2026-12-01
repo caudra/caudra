@@ -82,6 +82,13 @@ impl Management {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Enrollment(u64);
 
+impl Enrollment {
+    /// The node's management revision this enrollment was found under.
+    pub fn revision(self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubPin {
     pub id: String,
@@ -173,6 +180,10 @@ impl HubTrust {
         Ok(Self {
             file: PrivateFile::new(state_dir.join(HUBS_FILE), REGISTRY_LIMIT)?,
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        self.file.path()
     }
 
     fn decode(data: Option<&[u8]>) -> Result<Registry> {
@@ -275,6 +286,22 @@ impl HubTrust {
         Ok(registry
             .managing(hub, now_ms)
             .then_some(Enrollment(registry.management_revision)))
+    }
+
+    /// The fingerprint of the key of the hub that manages this node at
+    /// `now_ms`, with its enrollment, `None` when no hub does.
+    pub fn managing_hub(&self, now_ms: u64) -> Result<Option<(String, Enrollment)>> {
+        let registry = Self::decode(self.file.load()?.data.as_deref())?;
+        Ok(registry
+            .hubs
+            .iter()
+            .find(|pin| pin.management == Management::Managing && pin.authorize(now_ms).is_ok())
+            .map(|pin| {
+                (
+                    pin.identity.fingerprint().to_string(),
+                    Enrollment(registry.management_revision),
+                )
+            }))
     }
 
     /// Runs `commit` when hub `hub` still manages this node at `now_ms`
@@ -554,6 +581,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(committed, Some(COMMITTED));
+    }
+
+    #[test_case(Management::Managing, true ; "managed")]
+    #[test_case(Management::OptedOut, false ; "opted_out")]
+    #[test_case(Management::Operational, false ; "operational")]
+    fn the_managing_hub_is_the_one_whose_pin_manages(management: Management, managed: bool) {
+        let (_directory, trust) = trusting(&[FIRST, SECOND]);
+        trust.set_management(FIRST, management).unwrap();
+
+        let managing = trust.managing_hub(NOW_MS).unwrap();
+
+        assert_eq!(
+            managing,
+            managed.then(|| {
+                let hub = fingerprint(&trust, FIRST);
+                let enrollment = trust.enrollment(&hub, NOW_MS).unwrap().unwrap();
+                (hub, enrollment)
+            })
+        );
     }
 
     #[test_case(Management::Operational ; "handed_away")]

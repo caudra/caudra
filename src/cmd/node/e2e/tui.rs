@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::future::Future;
@@ -11,13 +11,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use caudra_config::LinkService;
 use caudra_config::config_file::{CONFIG_VERSION, project_init_lua_path};
+use caudra_config::link_limits::{LimitsStore, LinkLimits};
 use caudra_config::providers::PROVIDERS_FORMAT;
 use caudra_lua::{MANIFEST_FORMAT, ProjectInit};
 use caudra_serve::{
     Claim, Instance, LinkStore, NOT_ON_HUB, READY_LINE, hub_lines, hub_status, pair_hub,
 };
-use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::sessions::{PermissionMode, SessionDatabase};
 use caudra_storage::{StateDir, init_lua_trust};
 use clap::Parser;
 use flume::{Receiver, Sender};
@@ -285,6 +287,8 @@ fn configure(
     let cwd = root.join(format!("project-{name}"));
     mkdir(&directory);
     mkdir(&cwd);
+    let state = root.join("state").join(NAMESPACE);
+    mkdir(&state);
     let lua = init_lua.is_some();
     if let Some(source) = init_lua {
         let init = project_init_lua_path(&cwd);
@@ -296,14 +300,34 @@ fn configure(
             format!("version = {}\n", MANIFEST_FORMAT.latest),
         )
         .unwrap();
-        trust_project_init(&root.join("state").join(NAMESPACE), &cwd);
+        trust_project_init(&state, &cwd);
     }
-    let mode = if broad { "auto" } else { "ask" };
     let services = if broad {
-        r#"["workbench", "terminal", "browser"]"#
+        [
+            LinkService::Workbench,
+            LinkService::Terminal,
+            LinkService::Browser,
+        ]
+        .into()
     } else {
-        "[]"
+        BTreeSet::new()
     };
+    LimitsStore::open(&state.canonicalize().unwrap())
+        .unwrap()
+        .set_own(
+            None,
+            LinkLimits {
+                roots: None,
+                allow_new_sessions: Some(broad),
+                max_permission_mode: Some(if broad {
+                    PermissionMode::Auto
+                } else {
+                    PermissionMode::Ask
+                }),
+                services: Some(services),
+            },
+        )
+        .unwrap();
     fs::write(
         directory.join("caudra.toml"),
         format!(
@@ -320,9 +344,6 @@ theme = "caudra-dark"
 splash_animation = false
 [link]
 auto_local = false
-allow_new_sessions = {broad}
-max_permission_mode = "{mode}"
-services = {services}
 [browser]
 executable = {browser:?}
 allow_unsandboxed = true
@@ -575,7 +596,7 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     let (first_config, first_cwd) =
         configure(home.path(), "first", &browser, &provider, true, None);
     let (second_config, second_cwd) =
-        configure(home.path(), "second", &browser, &provider, false, None);
+        configure(home.path(), "second", &browser, &provider, true, None);
     let hub_root = private_dir();
     let hub_state = StateDir::from_path(hub_root.path().to_owned());
     super::keep_server_log();
@@ -614,14 +635,14 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
     let nodes = hub.json(Method::GET, super::NODES_PATH, None);
     assert_eq!(nodes.as_array().unwrap().len(), 1);
     assert_eq!(nodes[0]["instances"].as_array().unwrap().len(), 2);
-    for (process, record, cwd, broad) in [
-        (&first, &first_instance, &first_cwd, true),
-        (&second, &second_instance, &second_cwd, false),
+    for (process, record, cwd) in [
+        (&first, &first_instance, &first_cwd),
+        (&second, &second_instance, &second_cwd),
     ] {
         assert_eq!(record["process_kind"], "tui");
         assert_eq!(record["pid"], process.pid());
         assert_eq!(record["policy"]["roots"], json!([cwd]));
-        assert_eq!(record["policy"]["allow_new_sessions"], broad);
+        assert_eq!(record["policy"]["allow_new_sessions"], true);
         let mut services: Vec<_> = record["policy"]["services"]
             .as_array()
             .unwrap()
@@ -629,18 +650,8 @@ fn two_native_tuis_keep_their_own_tabs_policy_and_link_lifecycle() {
             .map(|service| service.as_str().unwrap())
             .collect();
         services.sort_unstable();
-        assert_eq!(
-            services,
-            if broad {
-                vec!["browser", "terminal", "workbench"]
-            } else {
-                Vec::new()
-            }
-        );
-        assert_eq!(
-            record["policy"]["max_permission_mode"],
-            if broad { "auto" } else { "ask" }
-        );
+        assert_eq!(services, vec!["browser", "terminal", "workbench"]);
+        assert_eq!(record["policy"]["max_permission_mode"], "auto");
     }
     assert_ne!(first.pid(), second.pid());
     assert_ne!(first_instance["instance"], second_instance["instance"]);

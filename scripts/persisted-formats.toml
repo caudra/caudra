@@ -16,6 +16,15 @@ const = "IDENTITY_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "link-limits"
+path = "caudra-config/src/link_limits.rs"
+const = "LIMITS_VERSION"
+# v1 keeps a node's workload limits beside its hub pins: its own, and the
+# managing hub's with the management revision it set them under. caudra.toml
+# version 9 moved the node's own out of [link].
+kind = "record"
+
+[[tracked]]
 name = "link-hubs"
 path = "caudra-link/src/trust.rs"
 const = "HUBS_VERSION"

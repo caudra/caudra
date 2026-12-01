@@ -19,12 +19,14 @@ use std::time::{Duration, Instant};
 
 use caudra_acp::OBSERVING;
 use caudra_config::config_file::CONFIG_VERSION;
+use caudra_config::link_limits::{LimitsStore, LinkLimits};
 use caudra_config::providers::PROVIDERS_FORMAT;
 use caudra_config::{CODE_TOOL_NAME, LinkConfig};
 use caudra_serve::agents::CreateAgent;
 use caudra_serve::{Claim, Instance, LinkStore, READY_LINE, pair_hub};
 use caudra_storage::StateDir;
 use caudra_storage::agents::{AgentDefinition, WakeLimits};
+use caudra_storage::sessions::PermissionMode;
 use clap::Parser;
 use flume::{Receiver, Sender};
 use http::Method;
@@ -503,6 +505,18 @@ impl Machine {
         }
         let config = root.path().join("config").join(NAMESPACE);
         mkdir(&config);
+        let state = root.path().join("state").join(NAMESPACE);
+        mkdir(&state);
+        LimitsStore::open(&state.canonicalize().unwrap())
+            .unwrap()
+            .set_own(
+                None,
+                LinkLimits {
+                    max_permission_mode: Some(PermissionMode::Yolo),
+                    ..LinkLimits::default()
+                },
+            )
+            .unwrap();
         fs::write(
             config.join("caudra.toml"),
             format!(
@@ -521,7 +535,6 @@ enabled = false
 update_check = false
 [link]
 auto_local = false
-max_permission_mode = "{YOLO}"
 "#
             ),
         )

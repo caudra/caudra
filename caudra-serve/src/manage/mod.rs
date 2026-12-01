@@ -1,12 +1,13 @@
 //! `manage/`: what a node serves the hub that manages it, beside its
 //! workloads: which management operations it answers, its accounts, and
-//! its settings.
+//! its settings and its link limits.
 //! The hub's own node serves them to the hub's command line and devices.
 //! A node across a link serves them only to the hub its pin names its
 //! managing hub, acting for someone. Management is not a workload, so
-//! pausing and the `[link]` services list leave it open.
+//! pausing and the services the link limits leave out keep it open.
 
 pub(crate) mod accounts;
+pub(crate) mod limits;
 pub(crate) mod settings;
 
 use std::sync::Arc;
@@ -29,17 +30,19 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 4] = [
+const OPERATIONS: [&str; 6] = [
     accounts::READ_OPERATION,
     accounts::REFRESH_OPERATION,
     settings::READ_OPERATION,
     settings::WRITE_OPERATION,
+    limits::READ_OPERATION,
+    limits::WRITE_OPERATION,
 ];
 const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 6] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 8] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (
         Method::GET,
@@ -62,12 +65,17 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 6] = [
         settings::SETTINGS_PATH,
         settings::WRITE_OPERATION,
     ),
+    (Method::GET, limits::LIMITS_PATH, limits::READ_OPERATION),
+    (Method::PATCH, limits::LIMITS_PATH, limits::WRITE_OPERATION),
 ];
 const NOT_MANAGING: &str =
     "This node does not let the hub manage it. On the node, caudra link manage hands it management";
 const NOT_MANAGING_KIND: &str = "not_managing";
 const UNCONFIRMED: &str = "This node could not read which hub manages it. Try again";
 const UNCONFIRMED_KIND: &str = "management_unconfirmed";
+/// What a management write answers, as `503`, when the node's file lock
+/// is unavailable: it never writes without it.
+pub(crate) const LOCK_UNAVAILABLE_KIND: &str = "config_lock_unavailable";
 const ERROR_FIELD: &str = "error";
 const KIND_FIELD: &str = "kind";
 
@@ -78,6 +86,9 @@ pub(crate) trait Enrollments: Send + Sync {
     /// The enrollment under which the hub whose key has the fingerprint
     /// `hub` manages this node now, `None` when it does not.
     fn enrollment(&self, hub: &str) -> Result<Option<Enrollment>, LinkError>;
+    /// The fingerprint of the key of the hub that manages this node now,
+    /// with its enrollment, `None` when no hub does.
+    fn managing(&self) -> Result<Option<(String, Enrollment)>, LinkError>;
     /// Runs `commit` while `hub` still manages this node under
     /// `enrollment`, with every write of the pins held off until it
     /// returns. False, without running it, once it does not.
@@ -133,6 +144,17 @@ impl IntoResponse for ManageRefusal {
 }
 
 impl ManageGuard {
+    /// The hub this guard let in, with the enrollment it held then, `None`
+    /// on the hub's own node.
+    pub(crate) fn managing_hub(&self) -> Option<(&str, Enrollment)> {
+        match self {
+            Self::Own => None,
+            Self::Hub {
+                hub, enrollment, ..
+            } => Some((hub, *enrollment)),
+        }
+    }
+
     /// Runs `commit` while the hub this guard let in still manages the node
     /// as it did then, and holds off any hand-over until it returns. Once
     /// management moved or the hub's pin lapsed, refuses without running
@@ -172,6 +194,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .route(CAPABILITIES_PATH, get(capabilities))
         .merge(accounts::routes())
         .merge(settings::routes())
+        .merge(limits::routes())
         .route_layer(middleware::from_fn(
             move |principal: Extension<Principal>, request: Request, next: Next| {
                 managed_only(managers.clone(), principal.0, request, next)
@@ -251,11 +274,13 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 4] = [
+    const OPERATIONS: [&str; 6] = [
         "accounts.read",
         "accounts.refresh",
         "settings.read",
         "settings.write",
+        "limits.read",
+        "limits.write",
     ];
     const MANAGING_HUB: &str = "managing";
     const OTHER_HUB: &str = "other";
@@ -310,6 +335,7 @@ mod tests {
     #[test_case(Method::POST, "manage/accounts/refresh", "accounts.refresh" ; "refresh")]
     #[test_case(Method::PATCH, "manage/settings", "settings.write" ; "settings_write")]
     #[test_case(Method::GET, "manage/settings/schema", "settings.read" ; "settings_schema")]
+    #[test_case(Method::PATCH, "manage/limits", "limits.write" ; "limits_write")]
     #[test_case(Method::GET, "manage/accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
     #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]
     fn the_audit_names_only_known_operations(method: Method, path: &str, expected: &str) {

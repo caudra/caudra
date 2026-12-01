@@ -11,9 +11,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -21,6 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_config::LinkService;
+use caudra_config::link_limits::{LimitsError, LimitsStore};
 #[cfg(test)]
 use caudra_h3::nat::Nat;
 use caudra_h3::{Families, PUNCH_WITHIN, PunchKey, PunchRole, punch};
@@ -79,6 +78,9 @@ const ROUND_TAKEN: &str = "a punch round's number is taken";
 /// This machine's link key and the hubs it trusts.
 pub struct LinkStore {
     identity: NodeIdentity,
+    /// The state's persistent root, resolved, which holds the pins and the
+    /// link limits.
+    root: PathBuf,
     pins: Arc<Pins>,
     races: Races,
     /// How long one try at a connect address gets, from its dial to its
@@ -134,6 +136,7 @@ impl LinkStore {
         trust.list()?;
         Ok(Self {
             identity,
+            root,
             pins: Arc::new(Pins {
                 trust: Arc::new(trust),
                 #[cfg(test)]
@@ -241,6 +244,16 @@ impl LinkStore {
         Arc::clone(&self.pins.trust) as Managers
     }
 
+    /// The file that holds the node's pins.
+    pub(crate) fn pins_path(&self) -> &Path {
+        self.pins.trust.path()
+    }
+
+    /// The node's link limits, beside its pins.
+    pub(crate) fn limits(&self) -> Result<LimitsStore, LimitsError> {
+        LimitsStore::open(&self.root)
+    }
+
     /// Notes hub `id` as revoked, so the node never dials it again.
     fn revoke(&self, id: &str) -> Result<(), LinkError> {
         let Some(pin) = self.pin(id)? else {
@@ -302,6 +315,10 @@ impl HubPins for Enrolling<'_> {
 impl Enrollments for HubTrust {
     fn enrollment(&self, hub: &str) -> Result<Option<Enrollment>, LinkError> {
         when_unlocked(|| HubTrust::enrollment(self, hub, now_ms()))
+    }
+
+    fn managing(&self) -> Result<Option<(String, Enrollment)>, LinkError> {
+        when_unlocked(|| self.managing_hub(now_ms()))
     }
 
     fn while_enrolled(
