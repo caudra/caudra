@@ -167,6 +167,7 @@ fn vault(hub_state: &StateDir) {
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key: CANARY.into(),
                 host: None,
+                origin: None,
             }),
             identity: AccountIdentity::default(),
             created_at: CREATED_AT,

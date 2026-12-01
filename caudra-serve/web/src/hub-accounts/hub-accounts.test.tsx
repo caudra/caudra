@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
 import { NodeHubAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-accounts/node-assignment"
-import { HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING } from "@/hub-accounts/text"
+import { COPILOT_REVOKE_NOTE, HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
 import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
@@ -314,12 +314,21 @@ test("an assignment saved over another change says to reload", async () => {
 
 const checkbox = (account: string) => document.querySelector<HTMLInputElement>(`input[data-account="${account}"]`)!
 
-test("a Copilot account is listed but never offered to a node", async () => {
+test("a Copilot token the server did not sign in for is listed but never offered to a node", async () => {
   await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json(LISTING) : undefined))
 
   expect(checkbox("copilot/github").disabled).toBe(true)
   expect(checkbox("anthropic/work").disabled).toBe(false)
   expect(testId("node-hub-accounts")?.textContent).toContain(NEVER_LENT_DETAIL)
+  expect(testId("node-hub-account-revoke-note")).toBeNull()
+})
+
+test("a Copilot account the server signed in to is offered, with what revoking its token does", async () => {
+  const accounts = LISTING.accounts.map((account) => (account.provider === "copilot" ? { ...account, leasable: true } : account))
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json({ ...LISTING, accounts }) : undefined))
+
+  expect(checkbox("copilot/github").disabled).toBe(false)
+  expect(testId("node-hub-account-revoke-note")?.textContent).toBe(COPILOT_REVOKE_NOTE)
 })
 
 test("a node this server does not manage says so and offers nothing new", async () => {
@@ -350,11 +359,14 @@ test("a list too large for the link shows the hub's reason", async () => {
   expect(testId("node-hub-accounts-failure")?.textContent).toBe(TOO_MANY)
 })
 
-test("the vault marks a Copilot account as never lent", async () => {
-  const copilot: FleetHubAccount = { provider: "copilot", account: "github", kind: "subscription", leasable: false, nodes: [], readings: [], ...THRESHOLDS }
+test.each([
+  { leasable: false, shown: NEVER_LENT_DETAIL },
+  { leasable: true, shown: COPILOT_REVOKE_NOTE },
+])("the vault says whether it lends a Copilot account (lendable: $leasable)", async ({ leasable, shown }) => {
+  const copilot: FleetHubAccount = { provider: "copilot", account: "github", kind: "subscription", leasable, nodes: [], readings: [], ...THRESHOLDS }
   await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([copilot])) : undefined))
 
-  expect(testId("hub-account")?.textContent).toContain(NEVER_LENT_DETAIL)
+  expect(testId("hub-account")?.textContent).toContain(shown)
 })
 
 test("the sign-in picker lists built-in providers first and narrows to what the search names", async () => {

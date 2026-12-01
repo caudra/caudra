@@ -14,7 +14,7 @@ import { AddProviderDialog } from "#web/hub-accounts/provider-dialog"
 import type { Thresholds } from "@/accounts/usage"
 import { useFleetHubAccounts } from "@/headless/use-hub-accounts"
 import type { FleetHubAccount, HubReading, QuotaReading } from "@/hub-accounts/api"
-import { HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL } from "@/hub-accounts/text"
+import { COPILOT_REVOKE_NOTE, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, isCopilot, KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL } from "@/hub-accounts/text"
 import { listedNodes, useApp } from "@/store"
 
 export const HUB_ACCOUNTS_DETAIL =
@@ -93,6 +93,7 @@ function FleetAccountCard({ account, label }: { account: FleetHubAccount; label:
     <>
       <span>{lent}</span>
       {account.base_url && <span className="break-all" data-testid="hub-account-base-url">· {sendsTo(account.base_url)}</span>}
+      {account.leasable && isCopilot(account.provider) && <span className="basis-full" data-testid="hub-account-revoke-note">{COPILOT_REVOKE_NOTE}</span>}
     </>
   )
   return (

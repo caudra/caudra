@@ -2149,6 +2149,7 @@ mod tests {
                 secret: StoredSecret::ApiKey(ProviderCredentials {
                     api_key: "sk-abc123".into(),
                     host: None,
+                    origin: None,
                 }),
                 identity: AccountIdentity::default(),
                 created_at: 0,

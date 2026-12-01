@@ -26,15 +26,14 @@ use super::registry::KEYLESS_ACCOUNT;
 use crate::AgentError;
 use crate::model_data::current;
 use crate::provider::ProviderKind;
-use crate::providers::copilot::auth::CopilotIdentity;
+use crate::providers::copilot::auth::{self as copilot, CopilotIdentity};
 use crate::providers::oauth::{RefreshReason, refresh_from_storage};
 use crate::providers::{anthropic, openai, xai};
 use crate::providers::{custom, dynamic};
 
 type Refresh = fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>;
 
-const NOT_LEASABLE: &str =
-    "a Copilot account signs in with the GitHub token itself, which a hub never lends";
+const NOT_LEASABLE: &str = "a hub lends a Copilot account only when its own GitHub sign-in got the token, never one from gh, the environment, or a paste";
 
 /// How a hub account signs in, which is all a node learns of it before a
 /// lease.
@@ -57,13 +56,34 @@ pub struct VaultAccount {
     /// A digest of an API key and its host, which moves when the key is
     /// replaced, so the hub withdraws what it lent of the old one.
     pub key_digest: Option<String>,
+    /// Whether the hub may lend it at all.
+    pub leasable: bool,
 }
 
-/// Whether a hub may lend `provider`'s accounts. Copilot signs every
-/// request with the GitHub token it stores, and Caudra has no short-lived
-/// Copilot token to lend in its place, so a Copilot account stays on the hub.
-pub fn leasable(provider: &str) -> bool {
-    CopilotIdentity::from_slug(provider).is_none()
+/// Whether a hub may lend an account of `provider` that signs in with
+/// `secret`. Copilot signs every request with the GitHub token itself, so
+/// the hub lends one only when Caudra's own device sign-in got it with no
+/// scope beyond `read:user`.
+pub fn leasable(provider: &str, secret: &StoredSecret) -> bool {
+    match secret {
+        StoredSecret::ApiKey(credentials) if CopilotIdentity::from_slug(provider).is_some() => {
+            copilot::lendable(credentials)
+        }
+        _ => true,
+    }
+}
+
+/// Whether the hub whose store is `dir` may lend `provider`'s `account`,
+/// which it may when it stores no such account, as lending one finds out.
+pub fn stored_leasable(
+    dir: &StateDir,
+    provider: &str,
+    account: &AccountName,
+) -> Result<bool, AgentError> {
+    Ok(
+        load_account(dir, &AccountId::new(provider, account.clone()))?
+            .is_none_or(|stored| leasable(provider, &stored.secret)),
+    )
 }
 
 /// A custom provider of the hub's own, as a node it lends the provider's
@@ -244,24 +264,24 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultAccount>, AgentError> {
             account: account.clone(),
             kind: HubAccountKind::Keyless,
             key_digest: None,
+            leasable: true,
         }));
     }
     for provider in stored {
         for (account, stored) in list_accounts(dir, &provider)? {
             let (kind, key_digest) = match &stored.secret {
                 StoredSecret::OAuth(_) => (HubAccountKind::Subscription, None),
-                StoredSecret::ApiKey(_) if !leasable(&provider) => {
-                    (HubAccountKind::Subscription, None)
+                StoredSecret::ApiKey(credentials) => {
+                    let kind = match CopilotIdentity::from_slug(&provider) {
+                        Some(_) => HubAccountKind::Subscription,
+                        None => HubAccountKind::ApiKey,
+                    };
+                    let digest = key_digest(&credentials.api_key, credentials.host.as_deref());
+                    (kind, Some(digest))
                 }
-                StoredSecret::ApiKey(credentials) => (
-                    HubAccountKind::ApiKey,
-                    Some(key_digest(
-                        &credentials.api_key,
-                        credentials.host.as_deref(),
-                    )),
-                ),
             };
             listed.push(VaultAccount {
+                leasable: leasable(&provider, &stored.secret),
                 provider: provider.clone(),
                 account,
                 kind,
@@ -297,11 +317,6 @@ pub fn lend(
     account: &AccountName,
     rejected: Option<&str>,
 ) -> Result<Option<Lease>, AgentError> {
-    if !leasable(provider) {
-        return Err(AgentError::Config {
-            message: NOT_LEASABLE.into(),
-        });
-    }
     let refresh: Option<Refresh> = match provider {
         anthropic::PROVIDER => Some(anthropic::auth::refresh_tokens),
         openai::auth::PROVIDER => Some(openai::auth::refresh_tokens),
@@ -325,6 +340,11 @@ fn lend_with(
     let Some(stored) = load_account(dir, id)? else {
         return Ok(None);
     };
+    if !leasable(&id.provider, &stored.secret) {
+        return Err(AgentError::Config {
+            message: NOT_LEASABLE.into(),
+        });
+    }
     let tokens = match stored.secret {
         StoredSecret::ApiKey(credentials) => {
             return Ok(Some(Lease::ApiKey {
@@ -359,7 +379,7 @@ mod tests {
     use std::thread;
 
     use caudra_storage::accounts::{AccountIdentity, StoredAccount, save_account};
-    use caudra_storage::auth::ProviderCredentials;
+    use caudra_storage::auth::{KeyOrigin, ProviderCredentials};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -408,6 +428,7 @@ mod tests {
         StoredSecret::ApiKey(ProviderCredentials {
             api_key: KEY.into(),
             host: None,
+            origin: None,
         })
     }
 
@@ -426,7 +447,7 @@ mod tests {
 
     #[test_case("anthropic", oauth(), HubAccountKind::Subscription, false ; "login")]
     #[test_case(KEY_PROVIDER, key(), HubAccountKind::ApiKey, true ; "key")]
-    #[test_case(COPILOT, key(), HubAccountKind::Subscription, false ; "copilot_token")]
+    #[test_case(COPILOT, key(), HubAccountKind::Subscription, true ; "copilot_token")]
     fn the_vault_lists_each_account_by_how_it_signs_in(
         provider: &str,
         secret: StoredSecret,
@@ -445,14 +466,43 @@ mod tests {
         assert_eq!(listed[0].key_digest.is_some(), digested);
     }
 
-    /// Caudra's Copilot provider signs each request with the stored GitHub
-    /// token, so lending one would hand the node that token.
-    #[test]
-    fn a_copilot_account_is_never_lent() {
-        let (_temp, dir, name) = saved(COPILOT, key());
+    fn signed_in_copilot(scope: &str) -> StoredSecret {
+        StoredSecret::ApiKey(ProviderCredentials {
+            api_key: KEY.into(),
+            host: Some(HOST.into()),
+            origin: Some(KeyOrigin::DeviceSignIn {
+                scope: scope.into(),
+            }),
+        })
+    }
 
-        assert!(!leasable(COPILOT));
-        assert!(lend(&dir, COPILOT, &name, None).is_err());
+    /// Caudra's Copilot provider signs each request with the stored GitHub
+    /// token, so a hub lends only one its own device sign-in got for
+    /// `read:user`, never one imported, pasted, or granted more.
+    #[test_case(key(), false ; "imported_or_pasted")]
+    #[test_case(signed_in_copilot("read:user,repo"), false ; "wider_scope")]
+    #[test_case(signed_in_copilot("read:user"), true ; "device_sign_in")]
+    fn a_copilot_account_is_lent_only_from_a_read_user_device_sign_in(
+        secret: StoredSecret,
+        expected: bool,
+    ) {
+        let (_temp, dir, name) = saved(COPILOT, secret.clone());
+
+        assert_eq!(leasable(COPILOT, &secret), expected);
+        assert_eq!(stored_leasable(&dir, COPILOT, &name).unwrap(), expected);
+        assert_eq!(vault(&dir).unwrap()[0].leasable, expected);
+        let lent = lend(&dir, COPILOT, &name, None);
+        if expected {
+            assert_eq!(
+                lent.unwrap(),
+                Some(Lease::ApiKey {
+                    key: KEY.into(),
+                    host: Some(HOST.into()),
+                })
+            );
+        } else {
+            assert!(lent.is_err());
+        }
     }
 
     #[test]

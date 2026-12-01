@@ -217,6 +217,7 @@ mod tests {
         ProviderCredentials {
             api_key: api_key.into(),
             host: None,
+            origin: None,
         }
     }
 

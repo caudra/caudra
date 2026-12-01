@@ -1527,6 +1527,7 @@ fn save_provider_key(
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key,
                 host: None,
+                origin: None,
             }),
             identity: AccountIdentity::default(),
         };
@@ -2206,6 +2207,7 @@ mod tests {
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key: API_KEY.into(),
                 host: None,
+                origin: None,
             }),
             identity: AccountIdentity::default(),
         };

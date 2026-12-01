@@ -2,8 +2,10 @@
 //! replaced against its revision, with no secret in any answer, and what
 //! the hub lends a node over its link.
 
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -22,10 +24,11 @@ use caudra_storage::accounts::{
     AccountId, AccountIdentity, AccountName, StoredAccount, StoredAccountHealth, StoredQuotaWindow,
     StoredSecret, load_account, load_account_health, save_account,
 };
-use caudra_storage::auth::{OAuthTokens, ProviderCredentials};
+use caudra_storage::auth::{KeyOrigin, OAuthTokens, ProviderCredentials};
 use http::header::{ETAG, IF_MATCH};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
@@ -72,6 +75,10 @@ const READINGS_FIELD: &str = "readings";
 const WINDOW_KIND: &str = "five_hour";
 const USED_PERCENT: f32 = 42.0;
 const COPILOT: &str = "copilot";
+const COPILOT_ENTERPRISE: &str = "copilot-enterprise";
+const ENTERPRISE_HOST: &str = "myco.ghe.com";
+const COPILOT_SCOPE: &str = "read:user";
+const COPILOT_WARNING_NAMES: &str = "Copilot";
 const ROTATED_KEY: &str = "sk-or-canary-rotated";
 const MANAGED_FIELD: &str = "managed";
 const LEASABLE_FIELD: &str = "leasable";
@@ -92,6 +99,10 @@ const KEYLESS_ACCOUNT: &str = "default";
 const BASE_URL_FIELD: &str = "base_url";
 const REFUSED_FIELD: &str = "refused";
 const NEVER_REFUSED: &str = "the hub never showed the node's refusal";
+const OWN_CONFIG_ENV: &str = "CAUDRA_TEST_OWN_CONFIG";
+const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+const REFUSAL_TEST: &str =
+    "link::tests::hub_accounts::a_hub_shows_which_custom_provider_a_node_refused";
 /// An account name as long as a name may be, so few fill a message.
 const LONG_NAME_BYTES: usize = 60;
 
@@ -131,6 +142,7 @@ fn vault(rig: &Rig) {
         StoredSecret::ApiKey(ProviderCredentials {
             api_key: KEY.into(),
             host: None,
+            origin: None,
         }),
     );
 }
@@ -139,6 +151,7 @@ fn key(key: &str) -> StoredSecret {
     StoredSecret::ApiKey(ProviderCredentials {
         api_key: key.into(),
         host: None,
+        origin: None,
     })
 }
 
@@ -611,9 +624,9 @@ fn handing_management_away_withdraws_every_hub_account() {
 }
 
 /// Caudra's Copilot provider signs every request with the GitHub token,
-/// so a hub never lends a Copilot account.
+/// so a hub never lends one it did not get through its own sign-in.
 #[test]
-fn a_copilot_account_is_never_given_to_a_node() {
+fn an_imported_copilot_token_is_never_given_to_a_node() {
     let linked = managed(TestNode::local(Arc::default()));
     store(&linked.rig, COPILOT, WORK, key(KEY));
     let listed = read(&linked.rig, &linked.id);
@@ -635,6 +648,59 @@ fn a_copilot_account_is_never_given_to_a_node() {
     );
     let body: Value = serde_json::from_str(&refused.body).unwrap();
     assert_eq!(body[KIND_FIELD], NOT_LEASABLE_KIND);
+}
+
+fn signed_in_copilot() -> StoredSecret {
+    StoredSecret::ApiKey(ProviderCredentials {
+        api_key: KEY.into(),
+        host: Some(ENTERPRISE_HOST.into()),
+        origin: Some(KeyOrigin::DeviceSignIn {
+            scope: COPILOT_SCOPE.into(),
+        }),
+    })
+}
+
+/// A Copilot token the hub's own GitHub sign-in got is lent with its
+/// enterprise host, held in the node's memory only, and lending the
+/// account to a second node warns that both use one subscription.
+#[test]
+fn a_signed_in_copilot_account_is_lent_in_memory_and_sharing_it_warns() {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    store(&linked.rig, COPILOT_ENTERPRISE, WORK, signed_in_copilot());
+    let given = json!([{ "provider": COPILOT_ENTERPRISE, "account": WORK }]);
+    let listed = read(&linked.rig, &linked.id);
+    let body: Value = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(body[ACCOUNTS_FIELD][0][LEASABLE_FIELD], true, "{body}");
+
+    let lent = put(&linked.rig, &linked.id, Some(&etag(&listed)), given.clone());
+
+    assert_eq!(lent.status, StatusCode::OK, "{}", lent.body);
+    let (leases, hub) = (leases(&linked), hub_id(&linked));
+    eventually(NEVER_LEASED, || {
+        leases.held(&hub, COPILOT_ENTERPRISE, &work_name())
+            == Some(Lease::ApiKey {
+                key: KEY.into(),
+                host: Some(ENTERPRISE_HOST.into()),
+            })
+    });
+    for (path, bytes) in files_under(linked.node.root()) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(KEY),
+            "the token in {}",
+            path.display()
+        );
+    }
+    let second = TestNode::local(Arc::default());
+    let open = second.pair(&linked.rig.invite()).unwrap();
+    manage(&linked.rig, &second, &open);
+    let shared = put(&linked.rig, &second.id(), Some(&etag(&lent)), given);
+    let body: Value = serde_json::from_str(&shared.body).unwrap();
+    assert!(
+        body[WARNING_FIELD]
+            .as_str()
+            .is_some_and(|warning| warning.contains(COPILOT_WARNING_NAMES)),
+        "{body}"
+    );
 }
 
 /// A key replaced in the hub's store withdraws what the node held of the
@@ -939,6 +1005,19 @@ fn simultaneous_refreshes_share_one_scan_that_the_list_shows_until_it_ends() {
     assert_eq!(source.asked().len(), 1);
 }
 
+/// Runs `test` again in a process of its own, with a config directory no
+/// other test shares, as it writes `providers.toml`.
+fn in_own_config(test: &str) {
+    let config = TempDir::new().unwrap();
+    let status = Command::new(env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(OWN_CONFIG_ENV, config.path())
+        .env(CONFIG_HOME_ENV, config.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{test} failed in its own process");
+}
+
 fn add_provider(rig: &Rig, base_url: &str) -> Reply {
     rig.send(
         Method::POST,
@@ -963,6 +1042,10 @@ fn fleet_account(rig: &Rig, provider: &str) -> Value {
 /// definition, and the hub's page shows why.
 #[test]
 fn a_hub_shows_which_custom_provider_a_node_refused() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(REFUSAL_TEST);
+        return;
+    }
     let linked = managed(TestNode::local(Arc::default()).with_store());
 
     let added = add_provider(&linked.rig, DEFINED_URL);

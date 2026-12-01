@@ -1418,6 +1418,7 @@ mod tests {
                 secret: StoredSecret::ApiKey(caudra_storage::auth::ProviderCredentials {
                     api_key: key.to_owned(),
                     host: None,
+                    origin: None,
                 }),
                 identity: AccountIdentity::default(),
                 created_at,

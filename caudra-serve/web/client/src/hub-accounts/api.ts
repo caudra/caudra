@@ -49,7 +49,7 @@ const listedSchema = z.object({
   provider: z.string(),
   account: z.string(),
   kind: kindSchema,
-  /** Whether the hub may lend it at all: never a Copilot account. */
+  /** Whether the hub may lend it at all: a Copilot account only once the hub signed in with GitHub itself. */
   leasable: z.boolean(),
   /** The node may use it. */
   assigned: z.boolean(),

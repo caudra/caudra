@@ -7,7 +7,7 @@ import { Button } from "#web/components/ui/button"
 import { HelpButton } from "#web/docs/help-button"
 import { ReadingLines } from "#web/hub-accounts/accounts-page"
 import { useNodeHubAccounts } from "@/headless/use-hub-accounts"
-import { KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, providerName, refusedBecause, sendsTo, sharedWith } from "@/hub-accounts/text"
+import { COPILOT_REVOKE_NOTE, isCopilot, KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, providerName, refusedBecause, sendsTo, sharedWith } from "@/hub-accounts/text"
 import type { NodeId } from "@/lib/node"
 
 export const HUB_ACCOUNTS_SECTION = "Hub accounts"
@@ -72,6 +72,7 @@ export function NodeHubAccounts({ node }: { node: NodeId }) {
                 </label>
                 {account.base_url && <p className="pl-6 text-xs break-all text-muted-foreground" data-testid="node-hub-account-base-url">{sendsTo(account.base_url)}</p>}
                 {!account.leasable && <p className="pl-6 text-xs text-muted-foreground">{NEVER_LENT_DETAIL}</p>}
+                {account.leasable && isCopilot(account.provider) && <p className="pl-6 text-xs text-muted-foreground" data-testid="node-hub-account-revoke-note">{COPILOT_REVOKE_NOTE}</p>}
                 {account.usage && <div className="pl-6"><ReadingLines reading={account.usage} label={THIS_NODE} account={account.account} thresholds={account} /></div>}
               </li>
             )

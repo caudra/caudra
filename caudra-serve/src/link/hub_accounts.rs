@@ -24,9 +24,11 @@ use caudra_link::control::{
 };
 use caudra_link::identity::{Encoded, Locator};
 use caudra_providers::accounts::hub::{
-    HubAccountKind, Lease, VaultAccount, custom_provider, leasable, lend as lend_from_vault, vault,
+    HubAccountKind, Lease, VaultAccount, custom_provider, lend as lend_from_vault, stored_leasable,
+    vault,
 };
 use caudra_providers::accounts::login_flow::{LoginRequest, Subscription};
+use caudra_providers::copilot_auth::CopilotIdentity;
 use caudra_storage::accounts::AccountName;
 use caudra_storage::auth::now_millis;
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
@@ -54,6 +56,8 @@ const HUB_ACCOUNTS_FILE_NAME: &str = "serve/hub-accounts.json";
 const HUB_ACCOUNTS_LIMIT: usize = 1024 * 1024;
 /// The provider whose consumer subscription a hub warns about sharing.
 const SHARED_WARNING_PROVIDER: &str = "anthropic";
+const WARNING_SEPARATOR: &str = "\n\n";
+const COPILOT_SHARED_WARNING: &str = "This Copilot account is lent to more than one node, so every one of them uses the same GitHub Copilot subscription. GitHub may count that as account sharing.";
 const NO_NODE: &str = "No node with this id is paired with this server";
 const NO_NODE_KIND: &str = "unknown_node";
 const REVISION_REQUIRED: &str = "Send the ETag the list was read with in If-Match";
@@ -66,8 +70,7 @@ const UNREADABLE: &str = "The hub could not read its accounts; see the server's 
 const UNREADABLE_KIND: &str = "unreadable";
 const NOT_MANAGING: &str = "This hub does not manage the node, so it lends it no accounts";
 const NOT_MANAGING_KIND: &str = "not_managing";
-const NOT_LEASABLE: &str =
-    "A Copilot account signs in with its GitHub token, which a hub never lends";
+const NOT_LEASABLE: &str = "This server lends a Copilot account only when its own GitHub sign-in got the token. Sign in to GitHub again on this server to lend this one";
 const NOT_LEASABLE_KIND: &str = "not_leasable";
 const TOO_MANY: &str = "The list must fit in one link message. Assign fewer accounts";
 const TOO_MANY_KIND: &str = "too_many_accounts";
@@ -440,11 +443,10 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
         tenure: Some(tenure),
         ..Lending::default()
     };
-    for held in assigned.into_iter().filter(|held| leasable(&held.provider)) {
-        let Some(account) = stored
-            .iter()
-            .find(|account| account.provider == held.provider && account.account == held.account)
-        else {
+    for held in assigned {
+        let Some(account) = stored.iter().find(|account| {
+            account.leasable && account.provider == held.provider && account.account == held.account
+        }) else {
             continue;
         };
         if let Some(digest) = &account.key_digest {
@@ -542,15 +544,17 @@ fn may_lend(
     provider: &str,
     account: &str,
 ) -> Result<(AccountName, Locator), &'static str> {
-    if !leasable(provider) {
-        return Err(LEASE_NOT_LEASABLE);
-    }
     let Some(tenure) = managed_in(links, id).ok().flatten() else {
         return Err(LEASE_NOT_MANAGING);
     };
-    match AccountName::new(account) {
-        Ok(name) if links.hub_accounts.allows(id, &tenure, provider, account) => Ok((name, tenure)),
-        _ => Err(LEASE_NOT_ASSIGNED),
+    let name = match AccountName::new(account) {
+        Ok(name) if links.hub_accounts.allows(id, &tenure, provider, account) => name,
+        _ => return Err(LEASE_NOT_ASSIGNED),
+    };
+    match stored_leasable(&links.store, provider, &name) {
+        Ok(true) => Ok((name, tenure)),
+        Ok(false) => Err(LEASE_NOT_LEASABLE),
+        Err(_) => Err(LEASE_FAILED),
     }
 }
 
@@ -635,7 +639,8 @@ pub(crate) struct ListedAccount {
     pub provider: String,
     pub account: String,
     pub kind: HubAccountKind,
-    /// Whether the hub may lend it at all: never a Copilot account.
+    /// Whether the hub may lend it at all: a Copilot account only once
+    /// Caudra's own GitHub sign-in got its token.
     pub leasable: bool,
     /// The node may use it.
     pub assigned: bool,
@@ -764,7 +769,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                         .then(|| quota.reading(&key, now_ms)),
                     thresholds: thresholds(&config, &account.provider),
                     base_url: base_url(&config, &account.provider),
-                    leasable: leasable(&account.provider),
+                    leasable: account.leasable,
                     provider: account.provider,
                     account: account.account.to_string(),
                     kind: account.kind,
@@ -926,15 +931,16 @@ async fn replace(
                 return Err(Failure::NotManaging);
             }
             let stored = vault(&links.store)?;
-            if !assigned.iter().all(|wanted| {
-                stored.iter().any(|account| {
-                    account.provider == wanted.provider && account.account == wanted.account
-                })
-            }) {
-                return Err(Failure::UnknownAccount);
-            }
-            if !assigned.iter().all(|wanted| leasable(&wanted.provider)) {
-                return Err(Failure::NotLeasable);
+            for wanted in &assigned {
+                let account = stored
+                    .iter()
+                    .find(|account| {
+                        account.provider == wanted.provider && account.account == wanted.account
+                    })
+                    .ok_or(Failure::UnknownAccount)?;
+                if !account.leasable {
+                    return Err(Failure::NotLeasable);
+                }
             }
             if !fits(&assigned) {
                 return Err(Failure::TooMany);
@@ -1005,7 +1011,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
                 provider: held.provider.clone(),
                 account: held.account.to_string(),
                 kind: HubAccountKind::ApiKey,
-                leasable: leasable(&held.provider),
+                leasable: true,
                 assigned: true,
                 shared_with: shared.get(held).copied().unwrap_or_default(),
                 usage: usage(held),
@@ -1013,17 +1019,25 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
                 base_url: base_url(&config, &held.provider),
             }),
     );
-    let warning = accounts
-        .iter()
-        .any(|account| {
+    let shared_subscription = |shared: fn(&str) -> bool| {
+        accounts.iter().any(|account| {
             account.assigned
                 && account.shared_with > 0
                 && account.kind == HubAccountKind::Subscription
-                && account.provider == SHARED_WARNING_PROVIDER
+                && shared(&account.provider)
         })
-        .then(|| LoginRequest::Subscription(Subscription::Anthropic).notice())
-        .flatten()
-        .map(str::to_owned);
+    };
+    let warnings: Vec<&str> = [
+        shared_subscription(|provider| provider == SHARED_WARNING_PROVIDER)
+            .then(|| LoginRequest::Subscription(Subscription::Anthropic).notice())
+            .flatten(),
+        shared_subscription(|provider| CopilotIdentity::from_slug(provider).is_some())
+            .then_some(COPILOT_SHARED_WARNING),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let warning = (!warnings.is_empty()).then(|| warnings.join(WARNING_SEPARATOR));
     Ok(HubAccountsReply {
         revision: revision.to_string(),
         managed: tenures.contains_key(id),
@@ -1048,7 +1062,7 @@ fn listed(
         provider: account.provider.clone(),
         account: account.account.to_string(),
         kind: account.kind,
-        leasable: leasable(&account.provider),
+        leasable: account.leasable,
         assigned: assigned.contains(&key),
         shared_with: shared.get(&key).copied().unwrap_or_default(),
         usage: usage(&key),
