@@ -1076,20 +1076,20 @@ fn a_namespace_bound_otherwise_since_the_start_makes_no_call(
     assert_eq!((result, dispatched), expected);
 }
 
-#[test]
-fn a_namespace_added_since_the_start_stays_undefined() {
+/// A namespace the host defines since a run started stays undefined when that run resumes,
+/// while a fresh run sees it.
+#[test_case(true, json!(REFERENCE_ERROR) ; "in_the_resumed_run")]
+#[test_case(false, json!(false) ; "not_in_a_fresh_run")]
+fn a_namespace_added_since_the_start_stays_undefined(resumed: bool, expected: Value) {
     let code = format!(
         "await stub.read();\ntry {{ return (globalThis as any).{EXTRA} === undefined; }} catch (error) {{ return (error as Error).name; }}"
     );
-    let (result, _) = crash_then_resume(
-        &code,
-        FakeHost::new(true),
-        FakeHost::serving(false, &[NAMESPACE, EXTRA]).0,
-    );
-    assert_eq!(result, json!(REFERENCE_ERROR));
     let (host, _controls) = FakeHost::serving(false, &[NAMESPACE, EXTRA]);
-    let fresh = run_with(&code, &host, Options::default()).unwrap();
-    assert_eq!(fresh.result, json!(false), "a fresh run sees the namespace");
+    let result = match resumed {
+        true => crash_then_resume(&code, FakeHost::new(true), host).0,
+        false => run_with(&code, &host, Options::default()).unwrap().result,
+    };
+    assert_eq!(result, expected);
 }
 
 /// A resume marks read again what its run had read: the references recorded at its start, and

@@ -397,15 +397,20 @@ mod tests {
 
     /// A timed call disarms its child's trigger once it answers, and the
     /// parent can live as long as the session: the child must not outlive its
-    /// last token.
-    #[test]
-    fn a_disarmed_child_is_freed_with_its_last_token() {
+    /// last token, even while the ancestors between them live on.
+    #[test_case(1 ; "child")]
+    #[test_case(2 ; "grandchild")]
+    fn a_disarmed_descendant_is_freed_with_its_last_token(generations: usize) {
         let (_parent_trigger, parent_token) = CancelToken::new();
-        let (child_trigger, child_token) = parent_token.child();
-        let child = Arc::downgrade(&child_token.0);
-        child_trigger.disarm();
-        drop(child_token);
-        assert!(child.upgrade().is_none());
+        let mut lineage: Vec<(CancelTrigger, CancelToken)> =
+            iter::successors(Some(parent_token.child()), |(_, token)| Some(token.child()))
+                .take(generations)
+                .collect();
+        let (trigger, token) = lineage.pop().unwrap();
+        let descendant = Arc::downgrade(&token.0);
+        trigger.disarm();
+        drop(token);
+        assert!(descendant.upgrade().is_none());
     }
 
     #[test]
