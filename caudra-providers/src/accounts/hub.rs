@@ -4,7 +4,7 @@
 //! [`HubCredentials`] its link client installs, and only the hub ever
 //! refreshes a token.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -130,10 +130,10 @@ pub fn names_own_provider(slug: &str) -> bool {
 }
 
 /// Makes `defined` the providers the managing hub defines, in this
-/// process's memory only, and rebuilds the pools of every provider that
-/// came or went. Each signs in only with what the hub lends, never with a
-/// key of this machine's.
-pub fn define_hub_providers(defined: Vec<CustomProvider>) {
+/// process's memory only, and answers the slugs that came or went, whose
+/// pools the caller rebuilds with [`super::invalidate`]. Each signs in only
+/// with what the hub lends, never with a key of this machine's.
+pub fn define_hub_providers(defined: Vec<CustomProvider>) -> HashSet<String> {
     let defined: BTreeMap<_, _> = defined
         .into_iter()
         .map(|provider| {
@@ -148,11 +148,9 @@ pub fn define_hub_providers(defined: Vec<CustomProvider>) {
             (provider.slug, definition)
         })
         .collect();
-    let slugs: Vec<String> = defined.keys().cloned().collect();
-    let before = replace_hub_defined(defined);
-    for slug in slugs.iter().chain(before.keys()) {
-        super::registry::invalidate(Some(slug));
-    }
+    let mut slugs: HashSet<String> = defined.keys().cloned().collect();
+    slugs.extend(replace_hub_defined(defined).into_keys());
+    slugs
 }
 
 /// One of a hub's accounts this node may use, as the node keeps it: by the

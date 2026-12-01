@@ -285,10 +285,12 @@ impl HubLeases {
     }
 
     /// Keeps the accounts `hub` lets the node use while it manages the
-    /// node in `told_in`, the tenure it told them for, and drops what it
+    /// node in `told_in`, the tenure it told them for, and the definitions
+    /// of the hub's providers those accounts belong to, and drops what it
     /// lent for any other, then asks for a lease of each it does not hold.
     /// A hub that does not manage the node in that tenure, as far as the
-    /// node can confirm, is heard as listing none.
+    /// node can confirm under the same lock that publishes the list, is
+    /// heard as listing none.
     pub(super) fn told(
         &self,
         hub: &str,
@@ -296,49 +298,55 @@ impl HubLeases {
         accounts: Vec<HubAccount>,
         defined: Vec<HubProvider>,
     ) {
-        let tenure = self
-            .tenure(hub)
-            .filter(|tenure| told_in.as_ref() == Some(tenure));
-        let (accounts, defined) = if tenure.is_some() {
-            (accounts, defined)
-        } else {
-            if !accounts.is_empty() || !defined.is_empty() {
-                tracing::warn!(%hub, "ignored hub accounts told outside the hub's current management of this node");
-            }
-            (Vec::new(), Vec::new())
-        };
-        let answers_definitions = !defined.is_empty();
+        let told_definitions = !defined.is_empty();
         let (taken, refused) = screen(defined);
-        for refusal in &refused {
-            tracing::warn!(%hub, provider = %refusal.slug, code = %refusal.code, "refused a provider the hub defined");
-        }
-        let accounts: Vec<HubAccount> = accounts
-            .into_iter()
-            .filter(|account| {
-                let defined = taken
-                    .iter()
-                    .any(|provider| provider.slug == account.provider);
-                let refused = refused
-                    .iter()
-                    .any(|refusal| refusal.slug == account.provider);
-                !refused && (defined || account.kind != WireKind::Keyless)
-            })
-            .collect();
-        let (providers, control, asking, defining) = {
+        let (providers, control, asking, answer) = {
             let mut leasing = self.leasing();
-            let defining = !taken.is_empty() || leasing.defined_by(hub);
-            if defining {
+            let tenure = self
+                .tenure(hub)
+                .filter(|tenure| told_in.as_ref() == Some(tenure));
+            let (accounts, mut taken, refused) = if tenure.is_some() {
+                (accounts, taken, refused)
+            } else {
+                if !accounts.is_empty() || told_definitions {
+                    tracing::warn!(%hub, "ignored hub accounts told outside the hub's current management of this node");
+                }
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+            for refusal in &refused {
+                tracing::warn!(%hub, provider = %refusal.slug, code = %refusal.code, "refused a provider the hub defined");
+            }
+            let accounts: Vec<HubAccount> = accounts
+                .into_iter()
+                .filter(|account| {
+                    let defined = taken
+                        .iter()
+                        .any(|provider| provider.slug == account.provider);
+                    let refused = refused
+                        .iter()
+                        .any(|refusal| refusal.slug == account.provider);
+                    !refused && (defined || account.kind != WireKind::Keyless)
+                })
+                .collect();
+            taken.retain(|provider| {
+                accounts
+                    .iter()
+                    .any(|account| account.provider == provider.slug)
+            });
+            let mut providers = HashSet::new();
+            if !taken.is_empty() || leasing.defined_by(hub) {
                 leasing.defined = (!taken.is_empty()).then(|| {
                     let slugs = taken.iter().map(|provider| provider.slug.clone());
                     (hub.to_owned(), slugs.collect())
                 });
+                providers.extend(define_hub_providers(taken));
             }
             let kept = |provider: &str, account: &str| {
                 accounts
                     .iter()
                     .any(|kept| kept.provider == provider && kept.account == account)
             };
-            let mut providers = leasing.withdraw(hub, |provider, account| !kept(provider, account));
+            providers.extend(leasing.withdraw(hub, |provider, account| !kept(provider, account)));
             providers.extend(accounts.iter().map(|account| account.provider.clone()));
             providers.extend(
                 leasing
@@ -348,6 +356,7 @@ impl HubLeases {
                     .flat_map(|told| &told.accounts)
                     .map(|account| account.provider.clone()),
             );
+            let answer = (tenure.is_some() && told_definitions).then_some(refused);
             match tenure {
                 Some(tenure) if !accounts.is_empty() => {
                     leasing.assigned.insert(
@@ -378,17 +387,14 @@ impl HubLeases {
                 providers,
                 leasing.links.get(hub).map(|(_, control)| control.clone()),
                 asking,
-                defining,
+                answer,
             )
         };
-        if defining {
-            define_hub_providers(taken);
-        }
         refresh_pools(providers);
         let Some(control) = control else {
             return;
         };
-        if answers_definitions
+        if let Some(refused) = answer
             && let Err(error) = control.send(Message::HubProvidersRefused { refused })
         {
             tracing::debug!(%hub, %error, "could not tell a hub which providers this node refused");
@@ -407,57 +413,68 @@ impl HubLeases {
         }
     }
 
-    /// Drops every hub's accounts and leases unless that hub manages the
-    /// node now in the tenure it told them in, as after a hand-over. While
-    /// the pins cannot be read, which confirms no tenure, keeps the
-    /// accounts but withdraws every lease.
+    /// Drops every hub's accounts, leases, and definitions unless that hub
+    /// manages the node now in the tenure it told them in, as after a
+    /// hand-over. While the pins cannot be read, which confirms no tenure,
+    /// withdraws every lease and every provider a hub defined, with the
+    /// accounts of those, which need no lease, and keeps the rest listed.
     pub(super) fn recheck_management(&self) {
-        let current = match managing(&self.managers) {
-            Ok(current) => current,
-            Err(error) => {
-                tracing::warn!(%error, "withdrew hub leases as this node could not read which hub manages it");
-                let providers = self.leasing().withdraw_all();
-                refresh_pools(providers);
-                return;
-            }
-        };
-        let mut undefine = false;
         let providers = {
             let mut leasing = self.leasing();
-            let ended: Vec<String> = leasing
-                .assigned
-                .iter()
-                .filter(|(hub, told)| {
-                    current.as_ref() != Some(&((*hub).clone(), told.tenure.clone()))
-                })
-                .map(|(hub, _)| hub.clone())
-                .collect();
-            if ended.is_empty() {
-                return;
-            }
-            let mut providers = HashSet::new();
-            for hub in ended {
-                tracing::info!(%hub, "dropped a hub's accounts as it no longer manages this node");
-                if leasing.defined_by(&hub) {
-                    leasing.defined = None;
-                    undefine = true;
+            match managing(&self.managers) {
+                Ok(current) => self.drop_ended(&mut leasing, current.as_ref()),
+                Err(error) => {
+                    tracing::warn!(%error, "withdrew hub leases and providers as this node could not read which hub manages it");
+                    let mut providers = leasing.withdraw_all();
+                    if let Some((hub, slugs)) = leasing.defined.take() {
+                        if let Some(told) = leasing.assigned.get_mut(&hub) {
+                            told.accounts
+                                .retain(|account| !slugs.contains(&account.provider));
+                        }
+                        providers.extend(define_hub_providers(Vec::new()));
+                    }
+                    providers
                 }
-                providers.extend(
-                    leasing.assigned[&hub]
-                        .accounts
-                        .iter()
-                        .map(|account| account.provider.clone()),
-                );
-                leasing.assigned.remove(&hub);
-                providers.extend(leasing.withdraw(&hub, |_, _| true));
             }
-            self.keep(&leasing);
-            providers
         };
-        if undefine {
-            define_hub_providers(Vec::new());
-        }
         refresh_pools(providers);
+    }
+
+    /// Drops what each hub told, lent, and defined unless it is `current`,
+    /// the hub that manages the node now and its tenure, and told it in
+    /// that tenure, and answers the providers whose pools change.
+    fn drop_ended(
+        &self,
+        leasing: &mut Leasing,
+        current: Option<&(String, Locator)>,
+    ) -> HashSet<String> {
+        let ended: HashSet<String> = leasing
+            .assigned
+            .keys()
+            .chain(leasing.defined.as_ref().map(|(hub, _)| hub))
+            .filter(|hub| {
+                current.is_none_or(|(managing, tenure)| {
+                    *hub != managing || !leasing.told_in(hub, tenure)
+                })
+            })
+            .cloned()
+            .collect();
+        let mut providers = HashSet::new();
+        for hub in ended {
+            tracing::info!(%hub, "dropped a hub's accounts as it no longer manages this node");
+            if leasing.defined_by(&hub) {
+                leasing.defined = None;
+                providers.extend(define_hub_providers(Vec::new()));
+            }
+            if let Some(told) = leasing.assigned.remove(&hub) {
+                providers.extend(told.accounts.into_iter().map(|account| account.provider));
+            }
+            providers.extend(leasing.withdraw(&hub, |_, _| true));
+        }
+        if !providers.is_empty() {
+            self.keep(leasing);
+        }
+        providers
     }
 
     /// Whether the node keeps any hub's accounts.
@@ -1264,6 +1281,37 @@ mod tests {
         node.leases.recheck_management();
         assert!(ProvidersConfig::load().get(DEFINED).is_none());
         assert!(node.leases.assigned().is_empty());
+    }
+
+    /// A definition that none of the accounts told with it belongs to is
+    /// never held.
+    #[test]
+    fn a_hub_provider_with_no_account_is_never_defined() {
+        let node = Node::managed();
+
+        node.told_defined(vec![account(WORK)], vec![defined(DEFINED)]);
+
+        assert!(ProvidersConfig::load().get(DEFINED).is_none());
+        assert_eq!(node.leases.assigned().len(), 1);
+    }
+
+    /// Pins the node cannot read confirm no tenure, so a keyless account
+    /// of a hub's provider, which needs no lease, goes with the definition.
+    #[test]
+    fn unreadable_pins_drop_every_hub_provider_and_its_keyless_access() {
+        let node = Node::managed();
+        node.told_defined(
+            vec![keyless(DEFINED), account(WORK)],
+            vec![defined(DEFINED)],
+        );
+        fs::write(node.state.path().join(PINS_FILE), UNREADABLE_PINS).unwrap();
+
+        node.leases.recheck_management();
+
+        assert!(ProvidersConfig::load().get(DEFINED).is_none());
+        let assigned = node.leases.assigned();
+        assert_eq!(assigned.len(), 1);
+        assert_eq!(assigned[0].provider, PROVIDER);
     }
 
     /// A definition under a slug the node's own provider answers to is
