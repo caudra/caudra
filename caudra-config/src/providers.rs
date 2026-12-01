@@ -1423,6 +1423,11 @@ impl ProvidersFile {
         self.config.get(slug)
     }
 
+    /// Every provider as the file writes it, with no reference expanded.
+    pub fn written(&self) -> &ProvidersConfig {
+        &self.config
+    }
+
     pub fn provider_order(&self) -> &[String] {
         self.config.provider_order()
     }

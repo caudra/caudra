@@ -60,6 +60,18 @@ const REFUSALS: Record<string, string> = {
 /** Why the node refused one of the hub's custom providers, for the node's accounts page. */
 export const refusedBecause = (provider: string, code: string) => `The node refused ${provider}: ${REFUSALS[code] ?? code}.`
 
+/** What the hub says of a Copilot token its own GitHub sign-in did not get. */
+const UNLENDABLE_TOKEN = "token_origin"
+const KEPT_BECAUSE: Record<string, string> = {
+  reference: "its name, base URL, or models read a variable or a file",
+  invalid_base_url: "its base URL holds a user name, password, query, or fragment, or does not start with http or https",
+}
+/** Why the hub lends none of an account's credentials, from the code it gives. */
+export const unlendableDetail = (reason: string | undefined) =>
+  reason === undefined || reason === UNLENDABLE_TOKEN
+    ? NEVER_LENT_DETAIL
+    : `This server keeps this provider's definition to itself, as ${KEPT_BECAUSE[reason] ?? REFUSALS[reason] ?? reason}. Change it in providers.toml to lend its accounts.`
+
 export const BASE_URL_EMPTY = "Enter the address the provider's API answers at."
 export const BASE_URL_SCHEME = "Use an http:// or https:// address."
 export const BASE_URL_SECRET = "Leave the user name, password, query, and fragment out of the address. Give a key in the API key field."

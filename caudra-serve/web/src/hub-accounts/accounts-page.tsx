@@ -14,7 +14,7 @@ import { AddProviderDialog } from "#web/hub-accounts/provider-dialog"
 import type { Thresholds } from "@/accounts/usage"
 import { useFleetHubAccounts } from "@/headless/use-hub-accounts"
 import type { FleetHubAccount, HubReading, QuotaReading } from "@/hub-accounts/api"
-import { COPILOT_REVOKE_NOTE, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, isCopilot, KIND_LABELS, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL } from "@/hub-accounts/text"
+import { COPILOT_REVOKE_NOTE, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-accounts/text"
 import { listedNodes, useApp } from "@/store"
 
 export const HUB_ACCOUNTS_DETAIL =
@@ -81,7 +81,7 @@ function HubOwnReading({ reading, account, thresholds }: { reading: HubReading; 
 }
 
 function FleetAccountCard({ account, label }: { account: FleetHubAccount; label: (node: string) => string }) {
-  const lent = !account.leasable ? NEVER_LENT_DETAIL : account.nodes.length === 0 ? LENT_TO_NONE : `Lent to ${account.nodes.map(label).join(", ")}`
+  const lent = !account.leasable ? unlendableDetail(account.unlendable) : account.nodes.length === 0 ? LENT_TO_NONE : `Lent to ${account.nodes.map(label).join(", ")}`
   const pills = (
     <>
       <StatusPill size="sm" label={KIND_LABELS[account.kind]} />

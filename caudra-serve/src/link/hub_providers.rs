@@ -3,6 +3,7 @@
 //! be lent. A key for it is an ordinary account, signed in to through the
 //! hub's logins; a provider saved without one runs with no key.
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -11,11 +12,13 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_config::interpolation::holds_reference;
 use caudra_config::providers::{
-    Protocol, custom_provider_def, custom_provider_slug, save_custom_provider,
+    Protocol, ProvidersFile, ProvidersFileError, custom_provider_def, custom_provider_slug,
+    save_custom_provider,
 };
 use caudra_link::control::{HUB_PROVIDER_VERSION, HubProvider};
-use caudra_providers::accounts::hub::names_own_provider;
+use caudra_providers::accounts::hub::{CustomProvider, custom_provider, names_own_provider};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +33,11 @@ const INVALID_BODY_KIND: &str = "invalid_body";
 const TAKEN: &str = "a provider already answers to this name";
 const TAKEN_KIND: &str = "taken";
 const INVALID_DEFINITION: &str = "a node would refuse this provider";
+const REFERENCE: &str =
+    "a hub provider's name, base URL, and models cannot read a variable or a file";
+/// Why a definition may not leave the hub: a field reads a variable or a
+/// file.
+pub(crate) const REFERENCE_KIND: &str = "reference";
 const NOT_SAVED: &str = "could not save providers.toml";
 const NOT_SAVED_KIND: &str = "not_saved";
 
@@ -92,6 +100,9 @@ pub(super) async fn add(
         base_url: base_url.clone(),
         models: models.clone(),
     };
+    if references(&defined) {
+        return refused(StatusCode::UNPROCESSABLE_ENTITY, REFERENCE, REFERENCE_KIND);
+    }
     let protocol = match (defined.problem(), Protocol::from_str(&asked.protocol)) {
         (None, Ok(protocol)) => protocol,
         (problem, _) => {
@@ -119,6 +130,63 @@ pub(super) async fn add(
         Ok(Err(error)) => not_saved(&error),
         Err(error) => not_saved(&error),
     }
+}
+
+/// What the hub may tell a node of each of its own custom providers, read
+/// from `providers.toml` as written, so no reference is ever expanded: the
+/// definition, or the code that says why none may leave the hub.
+pub(super) struct Exports(BTreeMap<String, Result<HubProvider, &'static str>>);
+
+impl Exports {
+    pub(super) fn read() -> Result<Self, ProvidersFileError> {
+        let file = ProvidersFile::load()?;
+        let written = file.written();
+        Ok(Self(
+            written
+                .providers
+                .keys()
+                .filter_map(|slug| custom_provider(written, slug))
+                .map(|defined| (defined.slug.clone(), exported(defined)))
+                .collect(),
+        ))
+    }
+
+    /// The definition a node gets for `slug`, `None` for a provider that
+    /// is not one of the hub's own or that may not leave the hub.
+    pub(super) fn definition(&self, slug: &str) -> Option<&HubProvider> {
+        self.0.get(slug).and_then(|exported| exported.as_ref().ok())
+    }
+
+    /// Why the hub keeps `slug`'s definition, and so its accounts, to
+    /// itself.
+    pub(super) fn refusal(&self, slug: &str) -> Option<&'static str> {
+        self.0
+            .get(slug)
+            .and_then(|exported| exported.as_ref().err().copied())
+    }
+}
+
+fn exported(defined: CustomProvider) -> Result<HubProvider, &'static str> {
+    let provider = HubProvider {
+        version: HUB_PROVIDER_VERSION,
+        protocol: defined.protocol.as_str().to_owned(),
+        slug: defined.slug,
+        name: defined.name,
+        base_url: defined.base_url,
+        models: defined.models,
+    };
+    if references(&provider) {
+        return Err(REFERENCE_KIND);
+    }
+    provider.problem().map_or(Ok(provider), Err)
+}
+
+/// Whether a field a node would get reads a variable or a file.
+fn references(provider: &HubProvider) -> bool {
+    [&provider.name, &provider.base_url]
+        .into_iter()
+        .chain(&provider.models)
+        .any(|field| holds_reference(field))
 }
 
 fn not_saved(error: &dyn Display) -> Response {

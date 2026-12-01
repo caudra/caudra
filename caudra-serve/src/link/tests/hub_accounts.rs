@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+use caudra_config::providers::PROVIDERS_FILE;
 use caudra_link::control::{
     HubAccount, HubAccountKind as WireKind, Message as ControlMessage, REFUSED_BASE_URL,
     REFUSED_TAKEN,
@@ -25,6 +26,7 @@ use caudra_storage::accounts::{
     StoredSecret, load_account, load_account_health, save_account,
 };
 use caudra_storage::auth::{KeyOrigin, OAuthTokens, ProviderCredentials};
+use caudra_storage::paths::config_dir_path;
 use http::header::{ETAG, IF_MATCH};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -34,9 +36,11 @@ use test_case::test_case;
 use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
 use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
-use crate::link::hub_accounts::{Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits};
+use crate::link::hub_accounts::{
+    Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits, lent_to, managed_in,
+};
 use crate::link::hub_leases::HubLeases;
-use crate::link::hub_providers::HUB_PROVIDERS_PATH;
+use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
 use crate::manage::accounts::{AccountSource, ProviderPool};
@@ -103,6 +107,25 @@ const OWN_CONFIG_ENV: &str = "CAUDRA_TEST_OWN_CONFIG";
 const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
 const REFUSAL_TEST: &str =
     "link::tests::hub_accounts::a_hub_shows_which_custom_provider_a_node_refused";
+const EXPORT_TEST: &str = "link::tests::hub_accounts::a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub";
+/// What a test in its own config prints once it ran to its end.
+const OWN_CONFIG_DONE: &str = "ran to its end with a config of its own";
+const CANARY_ENV: &str = "CAUDRA_TEST_GATEWAY_CANARY";
+const CANARY: &str = "sk-canary-gateway";
+const USER_CANARY: &str = "sk-canary-user";
+const QUERY_CANARY: &str = "sk-canary-query";
+const REFERENCED_URL: &str = "https://gw.example.com/{env:CAUDRA_TEST_GATEWAY_CANARY}/v1";
+const SECRET_DEFINITIONS: [(&str, &str); 3] = [
+    ("refgw", REFERENCED_URL),
+    ("usergw", "https://ada:sk-canary-user@gw.example.com/v1"),
+    ("querygw", "https://gw.example.com/v1?key=sk-canary-query"),
+];
+const SECRET_REASONS: [(&str, &str); 3] = [
+    ("refgw", REFERENCE_KIND),
+    ("usergw", REFUSED_BASE_URL),
+    ("querygw", REFUSED_BASE_URL),
+];
+const UNLENDABLE_FIELD: &str = "unlendable";
 /// An account name as long as a name may be, so few fill a message.
 const LONG_NAME_BYTES: usize = 60;
 
@@ -762,7 +785,11 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
             })
             .collect()
     };
-    let most = (1..).find(|count| !fits(&assignments(*count))).unwrap() - 1;
+    let exports = Exports::read().unwrap();
+    let most = (1..)
+        .find(|count| !fits(&assignments(*count), &exports))
+        .unwrap()
+        - 1;
     for index in 0..=most {
         store(
             &linked.rig,
@@ -1006,16 +1033,25 @@ fn simultaneous_refreshes_share_one_scan_that_the_list_shows_until_it_ends() {
 }
 
 /// Runs `test` again in a process of its own, with a config directory no
-/// other test shares, as it writes `providers.toml`.
-fn in_own_config(test: &str) {
+/// other test shares and `vars` set, as it writes `providers.toml`, and
+/// fails unless the test printed [`OWN_CONFIG_DONE`] there at its end.
+fn in_own_config(test: &str, vars: &[(&str, &str)]) {
     let config = TempDir::new().unwrap();
-    let status = Command::new(env::current_exe().unwrap())
+    let output = Command::new(env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env(OWN_CONFIG_ENV, config.path())
         .env(CONFIG_HOME_ENV, config.path())
-        .status()
+        .envs(vars.iter().copied())
+        .output()
         .unwrap();
-    assert!(status.success(), "{test} failed in its own process");
+    assert!(
+        output.status.success(),
+        "{test} failed in its own process: {output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(OWN_CONFIG_DONE),
+        "{test} never ran to its end: {output:?}"
+    );
 }
 
 fn add_provider(rig: &Rig, base_url: &str) -> Reply {
@@ -1043,7 +1079,7 @@ fn fleet_account(rig: &Rig, provider: &str) -> Value {
 #[test]
 fn a_hub_shows_which_custom_provider_a_node_refused() {
     if env::var_os(OWN_CONFIG_ENV).is_none() {
-        in_own_config(REFUSAL_TEST);
+        in_own_config(REFUSAL_TEST, &[]);
         return;
     }
     let linked = managed(TestNode::local(Arc::default()).with_store());
@@ -1072,4 +1108,106 @@ fn a_hub_shows_which_custom_provider_a_node_refused() {
         let body: Value = serde_json::from_str(&read(&linked.rig, &linked.id).body).unwrap();
         body[REFUSED_FIELD] == json!([{ "slug": DEFINED, "code": REFUSED_TAKEN }])
     });
+    println!("{OWN_CONFIG_DONE}");
+}
+
+fn account_in<'a>(listed: &'a Value, provider: &str) -> &'a Value {
+    listed[ACCOUNTS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["provider"] == provider)
+        .unwrap()
+}
+
+/// A custom provider written into the hub's `providers.toml` by hand,
+/// whose definition reads a variable or carries a secret in its base URL,
+/// is listed as not lendable with why, and its definition reaches no
+/// answer, log line, or message to a node, even once assigned behind the
+/// list's back. The form refuses a reference before it saves anything.
+#[test]
+fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(EXPORT_TEST, &[(CANARY_ENV, CANARY)]);
+        return;
+    }
+    let logs = capture_logs();
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    let added = add_provider(&linked.rig, DEFINED_URL);
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let referenced = add_provider(&linked.rig, REFERENCED_URL);
+    assert_eq!(referenced.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = serde_json::from_str(&referenced.body).unwrap();
+    assert_eq!(body[KIND_FIELD], REFERENCE_KIND);
+    let file = config_dir_path().unwrap().join(PROVIDERS_FILE);
+    let mut written = fs::read_to_string(&file).unwrap();
+    for (slug, base_url) in SECRET_DEFINITIONS {
+        written.push_str(&format!(
+            "\n[{slug}]\nprotocol = \"{DEFINED_PROTOCOL}\"\nbase_url = \"{base_url}\"\n"
+        ));
+        store(&linked.rig, slug, WORK, key(KEY));
+    }
+    fs::write(&file, written).unwrap();
+    let assigned: Vec<Assignment> = SECRET_DEFINITIONS
+        .iter()
+        .map(|(slug, _)| Assignment {
+            provider: (*slug).to_owned(),
+            account: work_name(),
+        })
+        .collect();
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let tenure = managed_in(&links, &linked.id).unwrap();
+    let before = read(&linked.rig, &linked.id);
+    let revision: u64 = etag(&before).trim_matches('"').parse().unwrap();
+
+    let refused = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&before)),
+        serde_json::to_value(&assigned).unwrap(),
+    );
+    links
+        .hub_accounts
+        .replace(&linked.id, revision, tenure.as_ref(), assigned)
+        .unwrap()
+        .unwrap();
+    let Ok(lending) = lent_to(&links, &linked.id) else {
+        panic!("the hub could not say what it lends");
+    };
+
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = serde_json::from_str(&refused.body).unwrap();
+    assert_eq!(body[KIND_FIELD], NOT_LEASABLE_KIND);
+    assert!(lending.accounts.is_empty() && lending.providers.is_empty());
+    let told = ControlMessage::HubAccounts {
+        tenure: lending.tenure.clone(),
+        accounts: lending.accounts,
+        providers: lending.providers,
+    }
+    .encode()
+    .unwrap();
+    let node_page = read(&linked.rig, &linked.id).body;
+    let fleet_page = linked.rig.send(Method::GET, FLEET_PATH, None).body;
+    for page in [&node_page, &fleet_page] {
+        let listed: Value = serde_json::from_str(page).unwrap();
+        for (slug, reason) in SECRET_REASONS {
+            let account = account_in(&listed, slug);
+            assert_eq!(account[LEASABLE_FIELD], false, "{account}");
+            assert_eq!(account[UNLENDABLE_FIELD], reason, "{account}");
+            assert!(account.get(BASE_URL_FIELD).is_none(), "{account}");
+        }
+        assert_eq!(account_in(&listed, DEFINED)[BASE_URL_FIELD], DEFINED_URL);
+    }
+    let said = [
+        node_page,
+        fleet_page,
+        String::from_utf8_lossy(&told).into_owned(),
+        logs.text(),
+    ];
+    for text in said {
+        for secret in [CANARY, USER_CANARY, QUERY_CANARY, CANARY_ENV] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+    println!("{OWN_CONFIG_DONE}");
 }

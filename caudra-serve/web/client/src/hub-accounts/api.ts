@@ -51,6 +51,8 @@ const listedSchema = z.object({
   kind: kindSchema,
   /** Whether the hub may lend it at all: a Copilot account only once the hub signed in with GitHub itself. */
   leasable: z.boolean(),
+  /** Why the hub may not lend it: `token_origin` for a Copilot token, or why a custom provider's definition stays on the hub. */
+  unlendable: z.string().optional(),
   /** The node may use it. */
   assigned: z.boolean(),
   /** How many other nodes may use it. */
@@ -80,6 +82,7 @@ const fleetAccountSchema = z.object({
   account: z.string(),
   kind: kindSchema,
   leasable: z.boolean(),
+  unlendable: z.string().optional(),
   nodes: z.array(z.string()),
   readings: z.array(readingSchema),
   hub_reading: hubReadingSchema.optional(),

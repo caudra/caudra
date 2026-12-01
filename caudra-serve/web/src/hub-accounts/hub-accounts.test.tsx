@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
 import { NodeHubAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-accounts/node-assignment"
-import { COPILOT_REVOKE_NOTE, HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING } from "@/hub-accounts/text"
+import { COPILOT_REVOKE_NOTE, HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING, unlendableDetail } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
 import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
@@ -367,6 +367,14 @@ test.each([
   await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([copilot])) : undefined))
 
   expect(testId("hub-account")?.textContent).toContain(shown)
+})
+
+test("the vault says why it keeps a custom provider's definition to itself", async () => {
+  const gateway: FleetHubAccount = { provider: "gateway", account: "work", kind: "api_key", leasable: false, unlendable: "reference", nodes: [], readings: [], ...THRESHOLDS }
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([gateway])) : undefined))
+
+  expect(testId("hub-account")?.textContent).toContain(unlendableDetail("reference"))
+  expect(unlendableDetail("reference")).not.toBe(NEVER_LENT_DETAIL)
 })
 
 test("the sign-in picker lists built-in providers first and narrows to what the search names", async () => {
