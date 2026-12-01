@@ -31,6 +31,22 @@ pub enum AtomicFileError {
         #[source]
         source: io::Error,
     },
+    #[error("cannot lock {} against other processes' edits: {source}", path.display())]
+    LockUnavailable {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// What a commit does where the file system takes no lock, as an NFS home may refuse one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locking {
+    /// Goes on with only this process's commits serialized, for an edit the user makes here.
+    BestEffort,
+    /// Refuses with [`AtomicFileError::LockUnavailable`], for an edit from another machine,
+    /// which no one here sees race a local one.
+    Required,
 }
 
 /// The file's bytes, or `None` when there is none.
@@ -52,8 +68,9 @@ pub fn commit(
     path: &Path,
     expected: &FileRevision,
     contents: &[u8],
+    locking: Locking,
 ) -> Result<FileRevision, AtomicFileError> {
-    commit_after(path, expected, contents, || Ok(())).map(|(revision, ())| revision)
+    commit_after(path, expected, contents, locking, || Ok(())).map(|(revision, ())| revision)
 }
 
 /// [`commit`], running `prepare` once the file is known to still hold `expected` and to be
@@ -66,6 +83,7 @@ pub fn commit_after<T>(
     path: &Path,
     expected: &FileRevision,
     contents: &[u8],
+    locking: Locking,
     prepare: impl FnOnce() -> io::Result<T>,
 ) -> Result<(FileRevision, T), AtomicFileError> {
     let _serialized = COMMITS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -82,7 +100,7 @@ pub fn commit_after<T>(
         .parent()
         .ok_or_else(|| failed(io::ErrorKind::InvalidInput.into()))?;
     fs::create_dir_all(directory).map_err(failed)?;
-    let _locked = lock_for(directory, &target);
+    let _locked = lock_for(directory, &target, locking)?;
     let current = read_bytes(&target).map_err(failed)?;
     if revision_of(current.as_deref()) != *expected {
         return Err(AtomicFileError::Conflict {
@@ -126,16 +144,25 @@ pub fn commit_after<T>(
 }
 
 /// Holds a lock for `target`'s directory until the guard drops, so another process's commit
-/// waits for this one before it checks the revision. `None` where the file system takes no
-/// locks, as NFS may refuse one with `ENOLCK` or `EBADF`: the commit then goes on with only this
-/// process's commits serialized.
-fn lock_for(directory: &Path, target: &Path) -> Option<File> {
-    lock_handle(directory, target)
-        .and_then(|lock| lock.lock().map(|()| lock))
-        .inspect_err(|error| {
+/// waits for this one before it checks the revision. Where the file system takes no locks, as
+/// NFS may refuse one with `ENOLCK` or `EBADF`, [`Locking`] says whether the commit goes on
+/// without one (`None`) or is refused.
+fn lock_for(
+    directory: &Path,
+    target: &Path,
+    locking: Locking,
+) -> Result<Option<File>, AtomicFileError> {
+    match lock_handle(directory, target).and_then(|lock| lock.lock().map(|()| lock)) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(source) if locking == Locking::Required => Err(AtomicFileError::LockUnavailable {
+            path: target.to_path_buf(),
+            source,
+        }),
+        Err(error) => {
             warn!(path = %target.display(), %error, "config file lock unavailable, committing unlocked");
-        })
-        .ok()
+            Ok(None)
+        }
+    }
 }
 
 /// The directory itself, so a lock leaves no file behind in a dotfiles or project folder.
@@ -182,8 +209,9 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use tempfile::TempDir;
+    use test_case::test_case;
 
-    use super::{AtomicFileError, commit, commit_after, read, revision_of};
+    use super::{AtomicFileError, Locking, commit, commit_after, read, revision_of};
     use crate::own_writes;
 
     /// Set in the second writer, to the file both processes commit to.
@@ -203,6 +231,11 @@ mod tests {
     const READ_ONLY: u32 = 0o444;
     #[cfg(unix)]
     const MODE_BITS: u32 = 0o777;
+    /// Writable and searchable but not readable, so the directory cannot be opened to lock it.
+    #[cfg(unix)]
+    const UNLOCKABLE_DIRECTORY: u32 = 0o300;
+    #[cfg(unix)]
+    const OWNER_DIRECTORY: u32 = 0o700;
 
     fn fixture(contents: Option<&str>) -> (TempDir, std::path::PathBuf) {
         let directory = TempDir::new().unwrap();
@@ -218,7 +251,7 @@ mod tests {
         let (_directory, path) = fixture(Some(BEFORE));
         let revision = revision_of(read(&path).unwrap().as_deref());
 
-        let committed = commit(&path, &revision, AFTER.as_bytes()).unwrap();
+        let committed = commit(&path, &revision, AFTER.as_bytes(), Locking::BestEffort).unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), AFTER);
         assert_eq!(committed, revision_of(Some(AFTER.as_bytes())));
@@ -235,6 +268,7 @@ mod tests {
             &path,
             &revision,
             AFTER.as_bytes(),
+            Locking::BestEffort,
             || -> std::io::Result<()> { panic!("prepare ran over a conflict") },
         )
         .unwrap_err();
@@ -254,6 +288,7 @@ mod tests {
                 &PathBuf::from(path),
                 &revision_of(Some(BEFORE.as_bytes())),
                 ELSEWHERE.as_bytes(),
+                Locking::BestEffort,
             )
             .unwrap_err();
             assert!(matches!(error, AtomicFileError::Conflict { .. }), "{error}");
@@ -262,17 +297,23 @@ mod tests {
         let (_directory, path) = fixture(Some(BEFORE));
         let revision = revision_of(read(&path).unwrap().as_deref());
 
-        let (mut second, mut output) = commit_after(&path, &revision, AFTER.as_bytes(), || {
-            let mut second = Command::new(env::current_exe()?)
-                .args(["--exact", SECOND_WRITER_TEST, "--nocapture"])
-                .env(SECOND_WRITER, &path)
-                .stdout(Stdio::piped())
-                .spawn()?;
-            let mut output = BufReader::new(second.stdout.take().expect("piped stdout"));
-            let mut line = String::new();
-            while !line.contains(SECOND_WRITER_STARTED) && output.read_line(&mut line)? > 0 {}
-            Ok((second, output))
-        })
+        let (mut second, mut output) = commit_after(
+            &path,
+            &revision,
+            AFTER.as_bytes(),
+            Locking::BestEffort,
+            || {
+                let mut second = Command::new(env::current_exe()?)
+                    .args(["--exact", SECOND_WRITER_TEST, "--nocapture"])
+                    .env(SECOND_WRITER, &path)
+                    .stdout(Stdio::piped())
+                    .spawn()?;
+                let mut output = BufReader::new(second.stdout.take().expect("piped stdout"));
+                let mut line = String::new();
+                while !line.contains(SECOND_WRITER_STARTED) && output.read_line(&mut line)? > 0 {}
+                Ok((second, output))
+            },
+        )
         .unwrap()
         .1;
 
@@ -287,9 +328,13 @@ mod tests {
         let (_directory, path) = fixture(Some(BEFORE));
         let revision = revision_of(read(&path).unwrap().as_deref());
 
-        let error = commit_after(&path, &revision, AFTER.as_bytes(), || {
-            Err::<(), _>(std::io::ErrorKind::Other.into())
-        })
+        let error = commit_after(
+            &path,
+            &revision,
+            AFTER.as_bytes(),
+            Locking::BestEffort,
+            || Err::<(), _>(std::io::ErrorKind::Other.into()),
+        )
         .unwrap_err();
 
         assert!(matches!(error, AtomicFileError::Io { .. }), "{error}");
@@ -300,7 +345,13 @@ mod tests {
     #[test]
     fn a_new_file_is_owner_only_and_an_old_one_keeps_its_mode() {
         let (_directory, path) = fixture(None);
-        commit(&path, &revision_of(None), BEFORE.as_bytes()).unwrap();
+        commit(
+            &path,
+            &revision_of(None),
+            BEFORE.as_bytes(),
+            Locking::BestEffort,
+        )
+        .unwrap();
         let mode = |path| fs::metadata(path).unwrap().permissions().mode() & MODE_BITS;
         assert_eq!(mode(&path), OWNER_ONLY);
 
@@ -309,6 +360,7 @@ mod tests {
             &path,
             &revision_of(Some(BEFORE.as_bytes())),
             AFTER.as_bytes(),
+            Locking::BestEffort,
         )
         .unwrap();
         assert_eq!(mode(&path), SHARED);
@@ -324,6 +376,7 @@ mod tests {
             &path,
             &revision_of(Some(BEFORE.as_bytes())),
             AFTER.as_bytes(),
+            Locking::BestEffort,
         )
         .unwrap_err();
 
@@ -342,10 +395,43 @@ mod tests {
             &link,
             &revision_of(Some(BEFORE.as_bytes())),
             AFTER.as_bytes(),
+            Locking::BestEffort,
         )
         .unwrap();
 
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), AFTER);
+    }
+
+    #[cfg(unix)]
+    #[test_case(Locking::BestEffort, AFTER ; "a_local_edit_goes_on_unlocked")]
+    #[test_case(Locking::Required, BEFORE ; "a_remote_edit_is_refused")]
+    fn a_directory_that_takes_no_lock(locking: Locking, expected: &str) {
+        let (directory, path) = fixture(Some(BEFORE));
+        fs::set_permissions(
+            directory.path(),
+            fs::Permissions::from_mode(UNLOCKABLE_DIRECTORY),
+        )
+        .unwrap();
+
+        let committed = commit(
+            &path,
+            &revision_of(Some(BEFORE.as_bytes())),
+            AFTER.as_bytes(),
+            locking,
+        );
+
+        fs::set_permissions(
+            directory.path(),
+            fs::Permissions::from_mode(OWNER_DIRECTORY),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        if locking == Locking::Required {
+            assert!(
+                matches!(committed, Err(AtomicFileError::LockUnavailable { .. })),
+                "{committed:?}"
+            );
+        }
     }
 }

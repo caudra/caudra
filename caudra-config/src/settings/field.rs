@@ -14,6 +14,7 @@ const INTEGER_TYPES: [&str; 4] = ["integer", "u32", "u64", "usize"];
 const FLOAT_TYPES: [&str; 1] = ["f64"];
 const TEXT_TYPES: [&str; 2] = ["string", "String"];
 const LIST_TYPES: [&str; 1] = ["string[]"];
+const TABLE_TYPES: [&str; 2] = ["table", "table[]"];
 /// The key a list default is read back under, as the TOML it is documented in.
 const DEFAULT_LIST_KEY: &str = "default";
 pub const LIST_ITEM_SEPARATOR: &str = ", ";
@@ -84,6 +85,11 @@ impl FieldKind {
         }
     }
 
+    /// Whether `field` holds a table, which no kind takes.
+    pub(crate) fn is_table(field: &ConfigField) -> bool {
+        TABLE_TYPES.contains(&field.ty)
+    }
+
     const fn described(self) -> &'static str {
         match self {
             Self::Bool => "true or false",
@@ -110,6 +116,24 @@ impl FieldKind {
                 bounded(field, number).map(|()| Some(Value::from(number)))
             }
             Self::Bool | Self::Text | Self::Choice | Self::List => Ok(Some(Value::from(text))),
+        }
+    }
+
+    /// Whether `value` has a shape this kind takes for `field`, bounds aside.
+    pub(crate) fn holds(self, field: &ConfigField, value: &SettingValue) -> bool {
+        match (self, value) {
+            (Self::Bool, SettingValue::Bool(_))
+            | (Self::Integer | Self::Float, SettingValue::Integer(_))
+            | (Self::Float, SettingValue::Float(_))
+            | (Self::Text, SettingValue::Text(_)) => true,
+            (Self::Choice, SettingValue::Text(text)) => field.choices.contains(&text.as_str()),
+            (Self::List, SettingValue::List(items)) => {
+                field.choices.is_empty()
+                    || items
+                        .iter()
+                        .all(|item| field.choices.contains(&item.as_str()))
+            }
+            _ => false,
         }
     }
 

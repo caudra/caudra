@@ -164,11 +164,8 @@ const INVALID_DIRECTORY_REQUEST: &str = "Send a JSON object naming the directory
 /// What a node's management routes start with, relative to its prefix.
 const MANAGE_PREFIX: &str = "manage/";
 const AUDITED_KEYS_SEPARATOR: &str = ",";
-/// The longest setting key, and the most keys, the audit names.
-const MAX_AUDITED_KEY: usize = 128;
+/// The most keys the audit names, and counts, of one write.
 const MAX_AUDITED_KEYS: usize = 64;
-/// What a setting key holds besides letters and digits.
-const AUDITED_KEY_PUNCTUATION: &[u8] = b"._-";
 const MANAGED_A_NODE: &str = "a request managed a node";
 
 #[derive(Clone, Serialize)]
@@ -487,7 +484,9 @@ async fn delivered(nodes: &Nodes, class: NodeClass, caller: Caller, request: Req
     let (response, keys) = match addressed(nodes, class, caller, request).await {
         Ok((node, request)) => {
             let reply = node.http(request).await;
-            let keys = audit.as_ref().and_then(|_| audited_keys(&reply));
+            let keys = audit
+                .as_ref()
+                .and_then(|audit| audited_keys(&reply, audit.operation));
             (class.confined(reply), keys)
         }
         Err(refusal) => (*refusal, None),
@@ -522,35 +521,53 @@ impl ManageAudit {
         })
     }
 
-    fn log(self, status: StatusCode, keys: Option<String>) {
+    fn log(self, status: StatusCode, keys: Option<AuditedKeys>) {
+        let (keys, unknown_keys) = keys.map_or((None, None), |keys| {
+            (
+                Some(keys.known.join(AUDITED_KEYS_SEPARATOR)),
+                Some(keys.unknown),
+            )
+        });
         tracing::info!(
             acting = ?self.acting,
             node = self.node,
             method = %self.method,
             operation = self.operation,
             keys,
+            unknown_keys,
             status = status.as_u16(),
             "{MANAGED_A_NODE}"
         );
     }
 }
 
-/// The setting keys a node's reply says a write named, each only as long
-/// as it spells a key, so a node never writes anything else into the log.
-/// The header stops at the hub.
-fn audited_keys(reply: &Response) -> Option<String> {
+/// The keys a node's reply says a write named: those the hub knows the
+/// write `operation` to change, and how many others it named, which the
+/// log never prints. The header stops at the hub.
+#[derive(Debug, PartialEq)]
+struct AuditedKeys {
+    known: Vec<String>,
+    unknown: usize,
+}
+
+fn audited_keys(reply: &Response, operation: &str) -> Option<AuditedKeys> {
     let named = reply.headers().get(settings::KEYS_HEADER)?.to_str().ok()?;
-    let keys: Vec<&str> = named
+    let mut keys = AuditedKeys {
+        known: Vec::new(),
+        unknown: 0,
+    };
+    for key in named
         .split(AUDITED_KEYS_SEPARATOR)
-        .filter(|key| {
-            (1..=MAX_AUDITED_KEY).contains(&key.len())
-                && key.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || AUDITED_KEY_PUNCTUATION.contains(&byte)
-                })
-        })
+        .filter(|key| !key.is_empty())
         .take(MAX_AUDITED_KEYS)
-        .collect();
-    Some(keys.join(AUDITED_KEYS_SEPARATOR))
+    {
+        if manage::writes_key(operation, key) {
+            keys.known.push(key.to_owned());
+        } else {
+            keys.unknown += 1;
+        }
+    }
+    Some(keys)
 }
 
 /// The node `request`'s path names, and the request as that node takes it:
@@ -925,6 +942,11 @@ mod tests {
     const LEAKED_SEGMENT: &str = "sk-ant-api03-nEvErLoGgEd";
     const CAPABILITIES_OPERATION: &str = "capabilities.read";
     const UNKNOWN_OPERATION: &str = "unknown";
+    const SETTINGS_WRITE: &str = "settings.write";
+    const LIMITS_WRITE: &str = "limits.write";
+    const SETTING_KEY: &str = "ui.update_check";
+    const LIMIT_KEY: &str = "roots";
+    const AUDITED_NODE: &str = "node";
     /// What [`hardened`] sets on every reply, a node's among them.
     const HUB_SET_HEADERS: [HeaderName; 4] = [
         CACHE_CONTROL,
@@ -1176,6 +1198,57 @@ mod tests {
         assert!(audited[0].contains(CAPABILITIES_OPERATION), "{logs}");
         assert!(audited[1].contains(UNKNOWN_OPERATION), "{logs}");
         assert!(!logs.contains(LEAKED_SEGMENT), "the path logged in {logs}");
+    }
+
+    /// A node names the keys of a write in a reply header. The audit prints
+    /// only those the hub knows the write to change, and counts the rest.
+    #[test_case(SETTINGS_WRITE, &[SETTING_KEY, LIMIT_KEY], &[SETTING_KEY] ; "a_settings_write")]
+    #[test_case(LIMITS_WRITE, &[LIMIT_KEY, SETTING_KEY], &[LIMIT_KEY] ; "a_limits_write")]
+    #[test_case(CAPABILITIES_OPERATION, &[SETTING_KEY], &[] ; "a_read")]
+    fn the_audit_names_only_keys_the_write_changes(
+        operation: &'static str,
+        named: &[&str],
+        known: &[&str],
+    ) {
+        let logs: &'static Mutex<Vec<u8>> = Box::leak(Box::default());
+        let header = [named, &[LEAKED_SEGMENT]]
+            .concat()
+            .join(AUDITED_KEYS_SEPARATOR);
+        let reply = Response::builder()
+            .header(settings::KEYS_HEADER, header)
+            .body(Body::empty())
+            .unwrap();
+        let audit = ManageAudit {
+            acting: None,
+            node: AUDITED_NODE.to_owned(),
+            method: Method::PATCH,
+            operation,
+        };
+
+        let keys = audited_keys(&reply, operation).unwrap();
+        let unknown = named.len() + 1 - known.len();
+        assert_eq!(
+            keys,
+            AuditedKeys {
+                known: known.iter().copied().map(str::to_owned).collect(),
+                unknown,
+            }
+        );
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || logs.make_writer())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || audit.log(StatusCode::OK, Some(keys)));
+
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains(&format!(
+                "keys=\"{}\" unknown_keys={unknown}",
+                known.join(AUDITED_KEYS_SEPARATOR)
+            )),
+            "{logged}"
+        );
+        assert!(!logged.contains(LEAKED_SEGMENT), "{logged}");
     }
 
     #[test_case(UNLINKED_NODE_PROJECTS, StatusCode::NOT_FOUND, UNKNOWN_NODE ; "unknown_node")]

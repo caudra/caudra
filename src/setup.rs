@@ -5,6 +5,7 @@ use std::time::Duration;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 
+use caudra_config::settings::env_whole_number;
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::{PROVIDER_PRIORITY, custom_default, signed_in_defaults};
@@ -193,9 +194,9 @@ pub fn apply_storage_limits(storage_config: &caudra_config::StorageConfig) {
     let configured = storage_config.max_eager_load_bytes;
     let megabytes = match std::env::var(MAX_EAGER_LOAD_MB) {
         Err(_) => configured / (1024 * 1024),
-        Ok(raw) => match raw.trim().parse::<u64>() {
-            Ok(parsed) if parsed >= caudra_config::MIN_MAX_EAGER_LOAD_MB => parsed,
-            _ => {
+        Ok(raw) => match env_whole_number(&raw, Some(caudra_config::MIN_MAX_EAGER_LOAD_MB), None) {
+            Some(parsed) => parsed,
+            None => {
                 tracing::warn!(
                     env = MAX_EAGER_LOAD_MB,
                     value = %raw,

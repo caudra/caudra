@@ -148,6 +148,25 @@ pub fn environment_backends(value: Option<&str>) -> Vec<WebsearchBackendName> {
     }
 }
 
+/// The backends `WORKCELL_WEBSEARCH_BACKEND`, holding `value`, lists as Workcell checks it:
+/// `disabled` alone lists none. `None` for a list Workcell refuses, one with an empty entry, a
+/// name it does not know, or a backend twice.
+pub fn environment_backend_list(value: &str) -> Option<Vec<WebsearchBackendName>> {
+    let value = value.trim().to_ascii_lowercase();
+    if value == ENVIRONMENT_DISABLED {
+        return Some(Vec::new());
+    }
+    value
+        .split(ENVIRONMENT_LIST_SEPARATOR)
+        .try_fold(Vec::new(), |mut listed, name| {
+            let backend = WebsearchBackendName::parse(name.trim())?;
+            (!listed.contains(&backend)).then(|| {
+                listed.push(backend);
+                listed
+            })
+        })
+}
+
 /// The mode `WORKCELL_WEBSEARCH_MODE` names, `fallback` when it names none.
 pub fn environment_mode(value: Option<&str>) -> WebsearchMode {
     value
@@ -227,7 +246,7 @@ impl WebsearchConfig {
             min: None,
             max: None,
             env: Some("WORKCELL_WEBSEARCH_MODE"),
-            choices: &[],
+            choices: &["single", "fallback", "all"],
             description: "How the ready backends answer: `single` uses the first ready one, `fallback` tries them in order when one fails, and `all` lets the model pick one, trying them in order when it does not",
             ..ConfigField::GLOBAL
         },
@@ -701,6 +720,19 @@ mod tests {
         expected: &[WebsearchBackendName],
     ) {
         assert_eq!(environment_backends(value), expected);
+    }
+
+    #[test_case(" SearXNG , exa-mcp ", Some(&[WebsearchBackendName::Searxng, WebsearchBackendName::ExaMcp]); "a_list")]
+    #[test_case("disabled", Some(&[]); "disabled")]
+    #[test_case("brave,disabled", None; "disabled_among_others")]
+    #[test_case("brave,,exa", None; "an_empty_entry")]
+    #[test_case("altavista", None; "an_unknown_name")]
+    #[test_case("brave,BRAVE", None; "a_backend_twice")]
+    fn the_environment_list_is_checked_as_workcell_checks_it(
+        value: &str,
+        expected: Option<&[WebsearchBackendName]>,
+    ) {
+        assert_eq!(environment_backend_list(value).as_deref(), expected);
     }
 
     #[test_case(None, WebsearchMode::Fallback; "unset")]

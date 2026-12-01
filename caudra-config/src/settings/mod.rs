@@ -4,15 +4,18 @@
 //! written. `/settings` renders it in the terminal, and a node serves it as JSON.
 
 mod field;
+mod overrides;
 mod timing;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use toml_edit::Item;
 
+use crate::atomic_file::Locking;
 use crate::global_file::GlobalFileError;
 use crate::interpolation::is_whole_reference;
 use crate::settings_file::{GlobalSettingsFile, KeyChange, ProjectSettings};
+use crate::websearch::{WEBSEARCH_KEY, WebsearchBackendName, WebsearchConfig};
 use crate::{
     AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, FieldScope, MessagingConfig,
     ProviderConfig, RetentionConfig, SKILL_OPTIONS, SnapshotsConfig, StorageConfig,
@@ -24,17 +27,14 @@ pub use field::{
     current_bool, current_choice, current_list, editable_fields, key_path, list_value, next_choice,
     written_text,
 };
+pub use overrides::{CommandLine, FromEnv, env_switch, env_whole_number};
 pub use timing::{Applies, ApplyTiming, NOW_KEYS, apply_timing, timing_of};
-
-/// How an environment variable spells a switch turned on, and off.
-const ENV_TRUE: [&str; 2] = ["1", "true"];
-const ENV_FALSE: [&str; 2] = ["0", "false"];
-const ENV_LIST_SEPARATOR: char = ',';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SectionId {
     Web,
+    Websearch,
     General,
     Ui,
     Agent,
@@ -72,6 +72,44 @@ const WEB: Section = Section {
         fields: WebConfig::FIELDS,
         docs: "configuration#web",
     }],
+};
+/// Served to a node's settings page only: the terminal edits `[websearch]` on its Web tab with
+/// controls of its own.
+const WEBSEARCH: Section = Section {
+    id: SectionId::Websearch,
+    title: "Web search",
+    tables: &[
+        SettingsTable {
+            path: &[WEBSEARCH_KEY],
+            fields: WebsearchConfig::FIELDS,
+            docs: "configuration#websearch",
+        },
+        SettingsTable {
+            path: &[WEBSEARCH_KEY, "searxng"],
+            fields: WebsearchBackendName::Searxng.fields(),
+            docs: "configuration#websearch-searxng",
+        },
+        SettingsTable {
+            path: &[WEBSEARCH_KEY, "exa"],
+            fields: WebsearchBackendName::Exa.fields(),
+            docs: "configuration#websearch-exa",
+        },
+        SettingsTable {
+            path: &[WEBSEARCH_KEY, "brave"],
+            fields: WebsearchBackendName::Brave.fields(),
+            docs: "configuration#websearch-brave",
+        },
+        SettingsTable {
+            path: &[WEBSEARCH_KEY, "kagi"],
+            fields: WebsearchBackendName::Kagi.fields(),
+            docs: "configuration#websearch-kagi",
+        },
+        SettingsTable {
+            path: &[WEBSEARCH_KEY, "serpapi"],
+            fields: WebsearchBackendName::Serpapi.fields(),
+            docs: "configuration#websearch-serpapi",
+        },
+    ],
 };
 const GENERAL: Section = Section {
     id: SectionId::General,
@@ -175,7 +213,7 @@ const AUTOMATIONS: Section = Section {
 };
 
 impl SectionId {
-    /// In the order a settings page lists them.
+    /// The sections the terminal's `/settings` shows, in its order.
     pub const ALL: [Self; 10] = [
         Self::Web,
         Self::General,
@@ -201,13 +239,30 @@ impl SectionId {
             Self::Worktrees => &WORKTREES,
             Self::Autopilot => &AUTOPILOT,
             Self::Automations => &AUTOMATIONS,
+            Self::Websearch => &WEBSEARCH,
         }
     }
+
+    /// Every section a node serves, in the order a settings page lists them: [`Self::ALL`]
+    /// with web search after Web.
+    pub const SERVED: [Self; 11] = [
+        Self::Web,
+        Self::Websearch,
+        Self::General,
+        Self::Ui,
+        Self::Agent,
+        Self::Skills,
+        Self::Provider,
+        Self::Storage,
+        Self::Worktrees,
+        Self::Autopilot,
+        Self::Automations,
+    ];
 }
 
-/// Every table a section edits, in section order.
+/// Every table a section a node serves edits, in section order.
 pub fn tables() -> impl Iterator<Item = &'static SettingsTable> {
-    SectionId::ALL
+    SectionId::SERVED
         .into_iter()
         .flat_map(|id| id.section().tables)
 }
@@ -262,31 +317,6 @@ impl SettingKey {
         Some(Stored::of(self.field, &item))
     }
 
-    /// The value the key's environment variable, holding `text`, gives it: read as the key's
-    /// kind where it spells one, else as the text, and a secret only as hidden.
-    pub fn from_env(self, text: &str) -> Stored {
-        if self.field.secret {
-            return Stored::Hidden;
-        }
-        let value = match self.kind() {
-            Some(FieldKind::Bool) if ENV_TRUE.contains(&text) => Some(SettingValue::Bool(true)),
-            Some(FieldKind::Bool) if ENV_FALSE.contains(&text) => Some(SettingValue::Bool(false)),
-            Some(FieldKind::Integer) => text.parse().ok().map(SettingValue::Integer),
-            Some(FieldKind::Float) => text.parse().ok().map(SettingValue::Float),
-            Some(FieldKind::List) => Some(SettingValue::List(
-                text.split(ENV_LIST_SEPARATOR)
-                    .map(str::trim)
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-            )),
-            _ => None,
-        };
-        Stored::Value {
-            value: value.unwrap_or_else(|| SettingValue::Text(text.to_owned())),
-        }
-    }
-
     /// The default as a stored value, `None` for a secret key or one only prose states.
     pub fn default_value(self) -> Option<Stored> {
         SettingValue::default_of(self.field)
@@ -306,9 +336,10 @@ pub enum Stored {
     Reference {
         reference: String,
     },
-    /// A secret key's literal value, which is never shown.
+    /// A secret key's literal value, or a value of a shape its key does not take, which is
+    /// never shown.
     Hidden,
-    /// A value of a shape the key's kind cannot hold, as TOML.
+    /// A table key's value, as TOML.
     Raw {
         toml: String,
     },
@@ -316,17 +347,20 @@ pub enum Stored {
 
 impl Stored {
     pub fn of(field: &ConfigField, item: &Item) -> Self {
-        match (field.secret, item.as_str()) {
-            (true, Some(text)) if is_whole_reference(text) => Self::Reference {
-                reference: text.to_owned(),
-            },
-            (true, _) => Self::Hidden,
-            (false, _) => match SettingValue::of(item) {
-                Some(value) => Self::Value { value },
-                None => Self::Raw {
-                    toml: item.to_string().trim().to_owned(),
+        if field.secret {
+            return match item.as_str() {
+                Some(text) if is_whole_reference(text) => Self::Reference {
+                    reference: text.to_owned(),
                 },
+                _ => Self::Hidden,
+            };
+        }
+        match (FieldKind::of(field), SettingValue::of(item)) {
+            (Some(kind), Some(value)) if kind.holds(field, &value) => Self::Value { value },
+            (None, _) if FieldKind::is_table(field) => Self::Raw {
+                toml: item.to_string().trim().to_owned(),
             },
+            _ => Self::Hidden,
         }
     }
 }
@@ -384,6 +418,7 @@ impl From<GlobalFileError> for SettingsError {
 pub fn apply(
     file: &GlobalSettingsFile,
     edits: Vec<SettingEdit>,
+    locking: Locking,
 ) -> Result<GlobalSettingsFile, SettingsError> {
     let changes = edits
         .into_iter()
@@ -410,7 +445,7 @@ pub fn apply(
             })
         })
         .collect::<Result<Vec<_>, SettingsError>>()?;
-    Ok(file.edit_all(changes)?)
+    Ok(file.edit_all(changes, locking)?)
 }
 
 /// A section as a client renders it.
@@ -443,6 +478,9 @@ pub struct FieldSchema {
     pub max: Option<u64>,
     pub choices: &'static [&'static str],
     pub env: Option<&'static str>,
+    /// Whether `env` wins over the files, else it only stands in for a key the global file
+    /// leaves unset.
+    pub env_overrides: bool,
     pub description: &'static str,
     pub secret: bool,
     pub scope: FieldScope,
@@ -451,7 +489,7 @@ pub struct FieldSchema {
 
 /// Every section with the keys a settings page can change.
 pub fn schema() -> Vec<SectionSchema> {
-    SectionId::ALL
+    SectionId::SERVED
         .into_iter()
         .map(|id| {
             let section = id.section();
@@ -481,6 +519,7 @@ fn table_schema(table: &'static SettingsTable) -> TableSchema {
                 max: field.max,
                 choices: field.choices,
                 env: field.env,
+                env_overrides: key.env_overrides(),
                 description: field.description,
                 secret: field.secret,
                 scope: field.scope,
@@ -744,22 +783,13 @@ api_key = "{CANARY}"
         assert_eq!((key.field.name, key.path()), (name, path.to_owned()));
     }
 
-    #[test_case(UPDATE_CHECK, "0", SettingValue::Bool(false); "a_switch_turned_off")]
-    #[test_case(UPDATE_CHECK, "true", SettingValue::Bool(true); "a_switch_turned_on")]
-    #[test_case(UPDATE_CHECK, "maybe", SettingValue::Text("maybe".into()); "text_that_spells_no_switch")]
-    #[test_case(MAX_EAGER_LOAD, "64", SettingValue::Integer(64); "a_number")]
-    fn a_variable_reads_as_its_keys_kind(path: &str, text: &str, expected: SettingValue) {
-        let key = SettingKey::find(path).unwrap();
-        assert_eq!(key.from_env(text), Stored::Value { value: expected });
-    }
-
     #[test]
     fn a_secret_variable_never_shows() {
         let key = SettingKey {
             table: SECRET_TABLE.path,
             field: &SECRET_TABLE.fields[0],
         };
-        assert_eq!(key.from_env(CANARY), Stored::Hidden);
+        assert_eq!(key.from_env(CANARY), Some(FromEnv::Value(Stored::Hidden)));
         assert_eq!(key.default_value(), None);
     }
 
@@ -862,7 +892,7 @@ api_key = "{CANARY}"
             { "op": "unset", "key": THEME },
         ]))
         .unwrap();
-        let edited = apply(&file, edits).unwrap();
+        let edited = apply(&file, edits, Locking::BestEffort).unwrap();
         let read = |path: &str| SettingKey::find(path).unwrap().stored(&edited);
         assert_eq!(
             read(UPDATE_CHECK),
@@ -891,6 +921,7 @@ api_key = "{CANARY}"
                 set(UPDATE_CHECK, SettingValue::Bool(false)),
                 set(MAX_EAGER_LOAD, SettingValue::Text("large".into())),
             ],
+            Locking::BestEffort,
         )
         .unwrap_err();
         assert!(matches!(
@@ -908,7 +939,7 @@ api_key = "{CANARY}"
     fn a_refusal_never_repeats_the_value(edit: SettingEdit) {
         let (_directory, path) = written("");
         let file = GlobalSettingsFile::load(&path).unwrap();
-        let error = apply(&file, vec![edit]).unwrap_err();
+        let error = apply(&file, vec![edit], Locking::BestEffort).unwrap_err();
         let message = error.to_string();
         assert!(!message.contains(HEADER_BREAKING_AGENT), "{message}");
         assert!(!message.contains("X-Injected"), "{message}");
@@ -918,8 +949,18 @@ api_key = "{CANARY}"
     fn an_edit_against_a_changed_file_is_a_conflict() {
         let (_directory, path) = written("");
         let file = GlobalSettingsFile::load(&path).unwrap();
-        apply(&file, vec![set(UPDATE_CHECK, SettingValue::Bool(false))]).unwrap();
-        let error = apply(&file, vec![set(UPDATE_CHECK, SettingValue::Bool(true))]).unwrap_err();
+        apply(
+            &file,
+            vec![set(UPDATE_CHECK, SettingValue::Bool(false))],
+            Locking::BestEffort,
+        )
+        .unwrap();
+        let error = apply(
+            &file,
+            vec![set(UPDATE_CHECK, SettingValue::Bool(true))],
+            Locking::BestEffort,
+        )
+        .unwrap_err();
         assert!(matches!(
             error,
             SettingsError::File(GlobalFileError::File(AtomicFileError::Conflict { .. }))

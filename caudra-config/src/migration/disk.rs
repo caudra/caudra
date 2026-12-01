@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use tracing::{info, warn};
 
 use super::{Change, ConfigFormat, Stamp, migrate};
-use crate::atomic_file::{self, AtomicFileError};
+use crate::atomic_file::{self, AtomicFileError, Locking};
 
 const NOT_UTF8: &str = "the file is not valid UTF-8";
 const WOULD_NOT_LOAD: &str = "the upgraded file would not load, so the original was left unchanged";
@@ -352,17 +352,23 @@ impl Upgrader<'_> {
         path: &Path,
         candidate: &Candidate,
     ) -> Result<PathBuf, AtomicFileError> {
-        atomic_file::commit_after(path, &candidate.revision, candidate.text.as_bytes(), || {
-            back_up_config(
-                self.state_dir,
-                self.scope,
-                file,
-                candidate.from,
-                candidate.original.as_bytes(),
-                Timestamp::now(),
-            )
-            .map_err(|error| io::Error::other(format!("{BACKUP_FAILED}: {error}")))
-        })
+        atomic_file::commit_after(
+            path,
+            &candidate.revision,
+            candidate.text.as_bytes(),
+            Locking::BestEffort,
+            || {
+                back_up_config(
+                    self.state_dir,
+                    self.scope,
+                    file,
+                    candidate.from,
+                    candidate.original.as_bytes(),
+                    Timestamp::now(),
+                )
+                .map_err(|error| io::Error::other(format!("{BACKUP_FAILED}: {error}")))
+            },
+        )
         .map(|(_, backup)| backup)
     }
 }

@@ -1,6 +1,7 @@
 use std::sync::{Arc, LazyLock};
 
 use arc_swap::ArcSwapOption;
+use caudra_config::settings::env_switch;
 use caudra_storage::version::{self, Lookup, UpdateChannel, VersionError};
 use ratatui::text::{Line, Span};
 
@@ -70,8 +71,7 @@ pub fn notice() -> Arc<UpdateNotice> {
 /// skips the cache: whoever sets it wants today's answer, not yesterday's.
 fn startup_lookup(env: Option<&str>, configured: bool) -> Option<Lookup> {
     match env.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
-            .then_some(Lookup::Fresh),
+        Some(v) => env_switch(v).then_some(Lookup::Fresh),
         None => configured.then_some(Lookup::Cached),
     }
 }

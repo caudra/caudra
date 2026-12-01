@@ -8,7 +8,8 @@ use std::path::Path;
 use caudra_storage::private_file::FileRevision;
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
-use crate::config_file::{CONFIG_FORMAT, ConfigFileError};
+use crate::atomic_file::Locking;
+use crate::config_file::{CONFIG_FORMAT, ConfigFileError, parse_project};
 use crate::global_file::{GlobalDocument, GlobalFileError};
 use crate::migration;
 use crate::settings::REDACTED;
@@ -84,13 +85,14 @@ impl GlobalSettingsFile {
         key: &str,
         value: Option<Value>,
     ) -> Result<Self, GlobalFileError> {
-        self.edit_all([KeyChange { table, key, value }])
+        self.edit_all([KeyChange { table, key, value }], Locking::BestEffort)
     }
 
     /// Every change in one write, or none of them when one is refused.
     pub fn edit_all<'a>(
         &self,
         changes: impl IntoIterator<Item = KeyChange<'a>>,
+        locking: Locking,
     ) -> Result<Self, GlobalFileError> {
         let mut document = self.file.document.clone();
         for KeyChange { table, key, value } in changes {
@@ -108,7 +110,9 @@ impl GlobalSettingsFile {
                 message: UNEXPECTED_LAYOUT.into(),
             })?;
         }
-        self.file.commit(&document).map(|file| Self { file })
+        self.file
+            .commit_with(&document, locking)
+            .map(|file| Self { file })
     }
 }
 
@@ -119,11 +123,13 @@ pub struct ProjectSettings {
 }
 
 impl ProjectSettings {
-    /// A missing file sets nothing.
+    /// A missing file sets nothing. A file the project loader refuses is refused here too, so
+    /// no key reads a shape the config cannot hold.
     pub fn load(path: &Path) -> Result<Self, ConfigFileError> {
         let Some(loaded) = migration::read(path, &CONFIG_FORMAT)? else {
             return Ok(Self::default());
         };
+        parse_project(path, &loaded.text)?;
         toml::from_str(&loaded.text)
             .map(|table| Self { table })
             .map_err(|source| ConfigFileError::Invalid {

@@ -215,7 +215,7 @@ pub fn validate_project(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn parse_project(path: &Path, text: &str) -> Result<RawConfig, ConfigFileError> {
+pub(crate) fn parse_project(path: &Path, text: &str) -> Result<RawConfig, ConfigFileError> {
     match parse(text, Lookup::Refused).map_err(|source| invalid(path, source))? {
         (Some(_), _) => Err(ConfigFileError::ProjectExperimental {
             path: path.to_path_buf(),

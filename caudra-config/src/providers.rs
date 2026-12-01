@@ -18,7 +18,7 @@ use tracing::debug;
 use caudra_storage::paths;
 use caudra_storage::thinking::ReasoningOptions;
 
-use crate::atomic_file::{self, AtomicFileError};
+use crate::atomic_file::{self, AtomicFileError, Locking};
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
 use crate::decisions::{DECISIONS_TABLE, DecisionEndpointDef};
 use crate::images::{IMAGES_TABLE, ImageEndpointDef};
@@ -1313,7 +1313,12 @@ impl ProvidersFile {
             migration::ensure_current(&document, format)?;
         }
         let revision = atomic_file::revision_of(on_disk.as_deref());
-        atomic_file::commit(path, &revision, self.render().as_bytes())?;
+        atomic_file::commit(
+            path,
+            &revision,
+            self.render().as_bytes(),
+            Locking::BestEffort,
+        )?;
         debug!(path = %path.display(), "saved providers config");
         Ok(())
     }

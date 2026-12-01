@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,13 +18,13 @@ use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use caudra_config::atomic_file::AtomicFileError;
+use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::config_file::project_config_path;
 use caudra_config::global_file::GlobalFileError;
 use caudra_config::migration::MigrationError;
 use caudra_config::settings::{
-    self, Applies, SectionSchema, SettingEdit, SettingKey, SettingsError, Stored, ValueError,
-    editable_fields, tables,
+    self, Applies, CommandLine, FromEnv, SectionSchema, SettingEdit, SettingKey, SettingsError,
+    Stored, ValueError, editable_fields, tables,
 };
 use caudra_config::settings_file::{GlobalSettingsFile, ProjectSettings};
 use caudra_storage::private_file::FileRevision;
@@ -31,7 +33,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task;
 
-use super::ManageGuard;
+use super::{LOCK_UNAVAILABLE_KIND, ManageGuard};
 use crate::Access;
 use crate::node::NodeState;
 use crate::projects::Projects;
@@ -58,6 +60,9 @@ const UNKNOWN_PROJECT: &str = "This node lists no project at that path";
 const UNKNOWN_PROJECT_KIND: &str = "unknown_project";
 const PROJECT_UNREADABLE: &str = "The project's .caudra/caudra.toml does not load";
 const PROJECT_UNREADABLE_KIND: &str = "project_unreadable";
+const OUTSIDE_ROOTS: &str =
+    "The project's .caudra/caudra.toml leads outside the folders this node shares";
+const OUTSIDE_ROOTS_KIND: &str = "outside_roots";
 const UNPARSEABLE_KIND: &str = "config_unparseable";
 const UNPARSEABLE: &str = "The global caudra.toml does not load, so it cannot be edited here";
 const PENDING_KIND: &str = "migration_pending";
@@ -74,12 +79,13 @@ const REFUSED_KIND: &str = "refused";
 const UNKNOWN_KEY: &str = "This is not a setting that can be changed here.";
 const UNKNOWN_KEY_KIND: &str = "unknown_key";
 const WRITE_FAILED: &str = "The node could not write its global caudra.toml";
+const LOCK_UNAVAILABLE: &str = "This node could not lock its global caudra.toml against other editors, so nothing was saved. Change it on the node instead";
 pub(super) const WRITE_FAILED_KIND: &str = "write_failed";
 const NOT_SAVED: &str = "settings not saved";
 
 /// Where a key's value in force comes from, as far as the answering
-/// process can tell: its own environment, the project asked about, the
-/// global file, or the key's default.
+/// process can tell: its own command line or environment, the project
+/// asked about, the global file, or the key's default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Source {
@@ -87,6 +93,7 @@ enum Source {
     Global,
     Project,
     Env,
+    Cli,
 }
 
 #[derive(Serialize)]
@@ -114,6 +121,9 @@ struct Envelope {
     locked_by: Option<String>,
     revision: String,
     applies: Applies,
+    /// The key's variable is set in the answering process to text the
+    /// process ignores.
+    env_invalid: bool,
     /// What the project asked about sets, read only.
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<Stored>,
@@ -210,9 +220,11 @@ async fn read(
         };
         let file = GlobalSettingsFile::load(&path).map_err(|error| Box::new(unloaded(&error)))?;
         let revision = etag(file.revision());
-        let settings = envelopes(&file, project_settings.as_ref(), &revision, &|name| {
-            std::env::var(name).ok()
-        });
+        let overrides = Overrides {
+            env: Box::new(|name| std::env::var(name).ok()),
+            command_line: CommandLine::of_process(),
+        };
+        let settings = envelopes(&file, project_settings.as_ref(), &revision, &overrides);
         Ok((
             [(ETAG, quoted(&revision))],
             Json(SettingsReply {
@@ -264,7 +276,23 @@ fn project_file(projects: &Projects, root: &str) -> Result<ProjectSettings, Box<
             UNKNOWN_PROJECT_KIND,
         )));
     }
-    ProjectSettings::load(&project_config_path(root)).map_err(|_| {
+    let path = project_config_path(root);
+    if let Err(error) = fs::symlink_metadata(&path)
+        && error.kind() == ErrorKind::NotFound
+    {
+        return Ok(ProjectSettings::default());
+    }
+    let path = match projects.roots() {
+        Some(roots) => roots.resolve(&path).ok_or_else(|| {
+            Box::new(refused(
+                StatusCode::FORBIDDEN,
+                OUTSIDE_ROOTS.to_owned(),
+                OUTSIDE_ROOTS_KIND,
+            ))
+        })?,
+        None => path,
+    };
+    ProjectSettings::load(&path).map_err(|_| {
         Box::new(refused(
             StatusCode::CONFLICT,
             PROJECT_UNREADABLE.to_owned(),
@@ -273,13 +301,22 @@ fn project_file(projects: &Projects, root: &str) -> Result<ProjectSettings, Box<
     })
 }
 
+/// Reads one environment variable of the answering process.
+type EnvReader<'a> = Box<dyn Fn(&str) -> Option<String> + 'a>;
+
+/// What the answering process sets keys to for its run.
+struct Overrides<'a> {
+    env: EnvReader<'a>,
+    command_line: &'a CommandLine,
+}
+
 /// Every key a settings page changes, as `file`, `project` and the
-/// environment `env` reads leave it.
+/// process's `overrides` leave it.
 fn envelopes(
     file: &GlobalSettingsFile,
     project: Option<&ProjectSettings>,
     revision: &str,
-    env: &dyn Fn(&str) -> Option<String>,
+    overrides: &Overrides<'_>,
 ) -> BTreeMap<String, Envelope> {
     tables()
         .flat_map(|table| {
@@ -288,31 +325,54 @@ fn envelopes(
                 field,
             })
         })
-        .map(|key| (key.path(), envelope(key, file, project, revision, env)))
+        .map(|key| {
+            (
+                key.path(),
+                envelope(key, file, project, revision, overrides),
+            )
+        })
         .collect()
 }
 
+/// The command line wins, then a variable that overrides the files, the
+/// project, the global file, a variable that stands in for an unset key, and
+/// last the default. A variable the process ignores counts for none.
 fn envelope(
     key: SettingKey,
     file: &GlobalSettingsFile,
     project: Option<&ProjectSettings>,
     revision: &str,
-    env: &dyn Fn(&str) -> Option<String>,
+    overrides: &Overrides<'_>,
 ) -> Envelope {
     let stored = key.stored(file);
     let in_project = project.and_then(|project| key.in_project(project));
     let from_env = key
         .field
         .env
-        .and_then(env)
-        .filter(|text| !text.is_empty())
-        .map(|text| key.from_env(&text));
-    let (source, effective) = match (from_env, &in_project, &stored) {
-        (Some(value), _, _) => (Source::Env, Some(value)),
-        (None, Some(value), _) => (Source::Project, Some(value.clone())),
-        (None, None, Some(value)) => (Source::Global, Some(value.clone())),
-        (None, None, None) => (Source::Default, key.default_value()),
+        .and_then(|name| (overrides.env)(name))
+        .and_then(|text| key.from_env(&text));
+    let env_invalid = from_env == Some(FromEnv::Invalid);
+    let from_env = match from_env {
+        Some(FromEnv::Value(value)) => Some(value),
+        Some(FromEnv::Invalid) | None => None,
     };
+    let (source, effective) = overrides
+        .command_line
+        .value(key)
+        .map(|value| (Source::Cli, value))
+        .or_else(|| {
+            from_env
+                .clone()
+                .filter(|_| key.env_overrides())
+                .map(|value| (Source::Env, value))
+        })
+        .or_else(|| in_project.clone().map(|value| (Source::Project, value)))
+        .or_else(|| stored.clone().map(|value| (Source::Global, value)))
+        .or_else(|| from_env.map(|value| (Source::Env, value)))
+        .map_or_else(
+            || (Source::Default, key.default_value()),
+            |(source, value)| (source, Some(value)),
+        );
     Envelope {
         stored,
         effective,
@@ -320,6 +380,7 @@ fn envelope(
         locked_by: None,
         revision: revision.to_owned(),
         applies: key.timing().applies(),
+        env_invalid,
         project: in_project,
     }
 }
@@ -395,7 +456,7 @@ fn commit(path: &Path, expected: &str, edits: Vec<SettingEdit>) -> Result<Writte
             applies: key.timing().applies(),
         })
         .collect();
-    let written = settings::apply(&file, edits).map_err(WriteError::Settings)?;
+    let written = settings::apply(&file, edits, Locking::Required).map_err(WriteError::Settings)?;
     Ok(Written {
         revision: etag(written.revision()),
         changed,
@@ -511,6 +572,14 @@ fn unloaded(error: &GlobalFileError) -> Response {
                 UNPARSEABLE_KIND,
             )
         }
+        GlobalFileError::File(error @ AtomicFileError::LockUnavailable { .. }) => {
+            tracing::warn!(%error, "{NOT_SAVED}");
+            refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                LOCK_UNAVAILABLE.to_owned(),
+                LOCK_UNAVAILABLE_KIND,
+            )
+        }
         GlobalFileError::File(error) => {
             tracing::error!(%error, "{NOT_SAVED}");
             refused(
@@ -560,6 +629,8 @@ pub(super) fn if_match(headers: &HeaderMap) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::Mutex;
 
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
@@ -575,8 +646,10 @@ mod tests {
     use url::form_urlencoded;
 
     use super::*;
+    use crate::SERVE_LIMITS;
     use crate::projects::PROJECTS_PATH;
-    use crate::test_server::{TestServer, self_path};
+    use crate::roots::Roots;
+    use crate::test_server::{Reply, TestServer, projects_of, self_path};
 
     const UPDATE_CHECK: &str = "ui.update_check";
     const UPDATE_CHECK_VARIABLE: &str = "CAUDRA_ENABLE_UPDATE_CHECK";
@@ -591,6 +664,28 @@ mod tests {
     const REVISION_FIELD: &str = "revision";
     const KIND_FIELD: &str = "kind";
     const MANAGED_A_NODE: &str = "a request managed a node";
+    const WEBSEARCH_MODE: &str = "websearch.mode";
+    const EXA_KEY: &str = "websearch.exa.api_key";
+    /// A reference to a variable every test process has, as a reference
+    /// must name one that is set.
+    const EXA_REFERENCE: &str = "{env:HOME}";
+    /// Writable and searchable but not readable, so the directory cannot be
+    /// opened to lock it.
+    #[cfg(unix)]
+    const UNLOCKABLE_DIRECTORY: u32 = 0o300;
+    #[cfg(unix)]
+    const OWNER_DIRECTORY: u32 = 0o700;
+    const SNAPSHOTS_ENABLED: &str = "storage.snapshots.enabled";
+    #[derive(Debug, Clone, Copy)]
+    enum LinkAt {
+        Directory,
+        File,
+        Inside,
+    }
+    static NO_FLAGS: CommandLine = CommandLine {
+        no_rtk: false,
+        no_snapshots: false,
+    };
     static SECRET: ConfigField = ConfigField {
         name: "api_key",
         ty: "string",
@@ -599,6 +694,14 @@ mod tests {
         secret: true,
         ..ConfigField::GLOBAL
     };
+
+    /// The overrides of a process whose every variable holds `variable`.
+    fn overrides<'a>(variable: Option<&'a str>, command_line: &'a CommandLine) -> Overrides<'a> {
+        Overrides {
+            env: Box::new(move |_| variable.map(str::to_owned)),
+            command_line,
+        }
+    }
 
     /// A server whose settings edit a global file holding `contents`.
     fn serving(contents: Option<&str>) -> (TestServer, TempDir, PathBuf, String) {
@@ -686,6 +789,7 @@ mod tests {
                 "locked_by": null,
                 "revision": revision,
                 "applies": "new_session",
+                "env_invalid": false,
             })
         );
         assert_eq!(body[SETTINGS_FIELD][THEME]["source"], "default");
@@ -742,6 +846,7 @@ mod tests {
                 key: UPDATE_CHECK.to_owned(),
                 value: SettingValue::Bool(true),
             }],
+            Locking::BestEffort,
         )
         .unwrap();
         let saved = fs::read_to_string(&path).unwrap();
@@ -889,10 +994,20 @@ mod tests {
             table: &["websearch", "exa"],
             field: &SECRET,
         };
-        let from_file = envelope(key, &file, None, MISSING_REVISION, &|_| None);
-        let from_env = envelope(key, &file, None, MISSING_REVISION, &|_| {
-            Some(CANARY.to_owned())
-        });
+        let from_file = envelope(
+            key,
+            &file,
+            None,
+            MISSING_REVISION,
+            &overrides(None, &NO_FLAGS),
+        );
+        let from_env = envelope(
+            key,
+            &file,
+            None,
+            MISSING_REVISION,
+            &overrides(Some(CANARY), &NO_FLAGS),
+        );
 
         assert_eq!(from_file.effective, Some(Stored::Hidden));
         assert_eq!(from_env.effective, Some(Stored::Hidden));
@@ -932,36 +1047,123 @@ mod tests {
                 .filter(|_| name == UPDATE_CHECK_VARIABLE)
                 .map(str::to_owned)
         };
+        let overrides = Overrides {
+            env: Box::new(env),
+            command_line: &NO_FLAGS,
+        };
 
-        let envelopes = envelopes(&file, Some(&project), MISSING_REVISION, &env);
+        let envelopes = envelopes(&file, Some(&project), MISSING_REVISION, &overrides);
 
         assert_eq!(envelopes[UPDATE_CHECK].source, expected);
+    }
+
+    /// The process's own reading of a variable decides it: text it takes
+    /// for no value is no override, and a `[websearch]` variable stands in
+    /// only for a key the global file leaves unset.
+    #[test_case(UPDATE_CHECK, Some("yes"), "[ui]\nupdate_check = false\n", Source::Env, json!(true), false ; "a_switch_the_process_turns_on")]
+    #[test_case(MAX_EAGER_LOAD, Some("large"), "[storage]\nmax_eager_load_mb = 128\n", Source::Global, json!(128), true ; "a_variable_the_process_ignores")]
+    #[test_case(WEBSEARCH_MODE, Some("all"), "[websearch]\nmode = \"single\"\n", Source::Global, json!("single"), false ; "a_websearch_key_the_file_sets")]
+    #[test_case(WEBSEARCH_MODE, Some("all"), "", Source::Env, json!("all"), false ; "a_websearch_key_the_file_leaves")]
+    fn a_variable_counts_as_the_process_reads_it(
+        path: &str,
+        variable: Option<&str>,
+        global: &str,
+        source: Source,
+        effective: Value,
+        env_invalid: bool,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let global_path = directory.path().join(CONFIG_FILE);
+        fs::write(&global_path, current(global)).unwrap();
+        let file = GlobalSettingsFile::load(&global_path).unwrap();
+        let key = SettingKey::find(path).unwrap();
+
+        let envelope = envelope(
+            key,
+            &file,
+            None,
+            MISSING_REVISION,
+            &overrides(variable, &NO_FLAGS),
+        );
+
+        assert_eq!(
+            (envelope.source, envelope.env_invalid),
+            (source, env_invalid)
+        );
+        assert_eq!(
+            serde_json::to_value(envelope.effective).unwrap(),
+            json!({ "state": "value", "value": effective })
+        );
+    }
+
+    #[test]
+    fn the_command_line_wins_over_every_other_layer() {
+        let directory = TempDir::new().unwrap();
+        let global_path = directory.path().join(CONFIG_FILE);
+        fs::write(
+            &global_path,
+            current("[storage.snapshots]\nenabled = true\n"),
+        )
+        .unwrap();
+        let file = GlobalSettingsFile::load(&global_path).unwrap();
+        let no_snapshots = CommandLine {
+            no_snapshots: true,
+            ..CommandLine::default()
+        };
+
+        let envelope = envelope(
+            SettingKey::find(SNAPSHOTS_ENABLED).unwrap(),
+            &file,
+            None,
+            MISSING_REVISION,
+            &overrides(None, &no_snapshots),
+        );
+
+        assert_eq!(envelope.source, Source::Cli);
+        assert_eq!(
+            envelope.effective,
+            Some(Stored::Value {
+                value: SettingValue::Bool(false)
+            })
+        );
+        assert_eq!(
+            envelope.stored,
+            Some(Stored::Value {
+                value: SettingValue::Bool(true)
+            })
+        );
+    }
+
+    /// Lists the project at `root` on `server`, and answers the root it lists.
+    fn listed(server: &TestServer, token: &str, root: &Path) -> String {
+        let added = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
+            request.bearer_auth(token).json(&json!({ "path": root }))
+        });
+        let listed: Value = serde_json::from_str(&added.body).unwrap();
+        listed["root"].as_str().unwrap().to_owned()
+    }
+
+    fn read_in(server: &TestServer, token: &str, project: &str) -> Reply {
+        let project: String = form_urlencoded::byte_serialize(project.as_bytes()).collect();
+        let path = self_path(&format!("{SETTINGS_PATH}?project={project}"));
+        server.send(Method::GET, &path, |request| request.bearer_auth(token))
+    }
+
+    /// Writes a project `caudra.toml` holding `contents` at `root`.
+    fn project_at(root: &Path, contents: &str) {
+        fs::create_dir_all(root.join(PROJECT_DIR)).unwrap();
+        fs::write(root.join(PROJECT_DIR).join(CONFIG_FILE), current(contents)).unwrap();
     }
 
     #[test]
     fn a_read_counts_a_project_the_node_lists() {
         let (server, directory, _path, token) = serving(None);
         let root = directory.path().join(PROJECT_THEME);
-        fs::create_dir_all(root.join(PROJECT_DIR)).unwrap();
-        fs::write(
-            root.join(PROJECT_DIR).join(CONFIG_FILE),
-            current(&format!("[ui]\ntheme = \"{PROJECT_THEME}\"\n")),
-        )
-        .unwrap();
-        let added = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
-            request.bearer_auth(&token).json(&json!({ "path": root }))
-        });
-        let listed: Value = serde_json::from_str(&added.body).unwrap();
-        let listed_root = listed["root"].as_str().unwrap();
+        project_at(&root, &format!("[ui]\ntheme = \"{PROJECT_THEME}\"\n"));
+        let listed_root = listed(&server, &token, &root);
 
-        let asking = |project: &str| {
-            let project: String = form_urlencoded::byte_serialize(project.as_bytes()).collect();
-            let path = self_path(&format!("{SETTINGS_PATH}?project={project}"));
-            server.send(Method::GET, &path, |request| request.bearer_auth(&token))
-        };
-
-        let reply = asking(listed_root);
-        let unknown = asking(directory.path().to_str().unwrap());
+        let reply = read_in(&server, &token, &listed_root);
+        let unknown = read_in(&server, &token, directory.path().to_str().unwrap());
 
         let body: Value = serde_json::from_str(&reply.body).unwrap();
         let theme = &body[SETTINGS_FIELD][THEME];
@@ -973,5 +1175,149 @@ mod tests {
         assert_eq!(theme["stored"], Value::Null);
         assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
         assert_eq!(kind(&unknown.body), UNKNOWN_PROJECT_KIND);
+    }
+
+    /// A table where a key takes text, holding a credential, is refused as
+    /// the loaders refuse it, from the global file and from a project.
+    #[test_case(true ; "in_the_global_file")]
+    #[test_case(false ; "in_a_project")]
+    fn a_value_of_a_shape_its_key_does_not_take_never_shows(global: bool) {
+        let nested = format!("[ui.theme]\ntoken = {{ value = \"{CANARY}\" }}\n");
+        let (server, directory, _path, token) =
+            serving(global.then(|| current(&nested)).as_deref());
+        let root = directory.path().join(PROJECT_THEME);
+        project_at(&root, if global { "" } else { &nested });
+        let listed_root = listed(&server, &token, &root);
+
+        let reply = read_in(&server, &token, &listed_root);
+
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        let expected = if global {
+            UNPARSEABLE_KIND
+        } else {
+            PROJECT_UNREADABLE_KIND
+        };
+        assert_eq!(kind(&reply.body), expected);
+        assert!(!reply.body.contains(CANARY), "{}", reply.body);
+    }
+
+    /// A project the node lists under its roots whose `.caudra`, or whose
+    /// file in it, links outside them is never read.
+    #[cfg(unix)]
+    #[test_case(LinkAt::Directory, false ; "a_directory_linked_outside")]
+    #[test_case(LinkAt::File, false ; "a_file_linked_outside")]
+    #[test_case(LinkAt::Inside, true ; "a_file_linked_inside")]
+    fn a_project_file_is_read_only_within_the_roots(link: LinkAt, read: bool) {
+        let shared = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let root = shared.path().join(PROJECT_THEME);
+        fs::create_dir_all(&root).unwrap();
+        project_at(outside.path(), &format!("[ui]\ntheme = \"{CANARY}\"\n"));
+        let linked = outside.path().join(PROJECT_DIR);
+        match link {
+            LinkAt::Directory => symlink(&linked, root.join(PROJECT_DIR)).unwrap(),
+            LinkAt::File | LinkAt::Inside => {
+                fs::create_dir_all(root.join(PROJECT_DIR)).unwrap();
+                let target = match link {
+                    LinkAt::Inside => {
+                        let inside = shared.path().join(PROJECT_FILE);
+                        fs::copy(linked.join(CONFIG_FILE), &inside).unwrap();
+                        inside
+                    }
+                    _ => linked.join(CONFIG_FILE),
+                };
+                symlink(target, root.join(PROJECT_DIR).join(CONFIG_FILE)).unwrap();
+            }
+        }
+        let roots = shared.path().canonicalize().unwrap();
+        let server = TestServer::start_with_projects(SERVE_LIMITS, move |state| {
+            projects_of(state).within(Arc::new(Roots::new(&[roots]).unwrap()))
+        });
+        let token = server.device_token();
+        let listed_root = listed(&server, &token, &root);
+
+        let reply = read_in(&server, &token, &listed_root);
+
+        if read {
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        } else {
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+            assert_eq!(kind(&reply.body), OUTSIDE_ROOTS_KIND);
+            assert!(!reply.body.contains(CANARY), "{}", reply.body);
+        }
+    }
+
+    /// A write from the hub never goes on unlocked, where the node's local
+    /// editors would.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_without_the_file_lock_is_refused() {
+        let before = current("");
+        let (server, directory, path, token) = serving(Some(&before));
+        let read = revision(&server, &token);
+        fs::set_permissions(
+            directory.path(),
+            fs::Permissions::from_mode(UNLOCKABLE_DIRECTORY),
+        )
+        .unwrap();
+
+        let (status, _, body) = patch(
+            &server,
+            &token,
+            Some(&read),
+            json!([{ "op": "set", "key": UPDATE_CHECK, "value": false }]),
+        );
+
+        fs::set_permissions(
+            directory.path(),
+            fs::Permissions::from_mode(OWNER_DIRECTORY),
+        )
+        .unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(kind(&body), LOCK_UNAVAILABLE_KIND);
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
+    }
+
+    /// A web search key goes to the node as written and comes back only as
+    /// set, or as the reference that reads it.
+    #[test]
+    fn a_websearch_credential_is_written_and_never_read_back() {
+        let (server, _directory, path, token) = serving(None);
+        let (_, _, schema) = get(&server, &token, SCHEMA_PATH);
+        let listed = schema["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|section| section["tables"].as_array().unwrap())
+            .flat_map(|table| table["fields"].as_array().unwrap())
+            .find(|field| field["key"] == EXA_KEY)
+            .cloned();
+        assert_eq!(
+            listed.map(|field| field["secret"].clone()),
+            Some(json!(true))
+        );
+
+        for (value, shown) in [
+            (CANARY, json!({ "state": "hidden" })),
+            (
+                EXA_REFERENCE,
+                json!({ "state": "reference", "reference": EXA_REFERENCE }),
+            ),
+        ] {
+            let read = revision(&server, &token);
+            let (status, _, body) = patch(
+                &server,
+                &token,
+                Some(&read),
+                json!([{ "op": "set", "key": EXA_KEY, "value": value }]),
+            );
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (_, _, settings) = get(&server, &token, SETTINGS_PATH);
+            assert_eq!(settings[SETTINGS_FIELD][EXA_KEY]["stored"], shown);
+            assert_eq!(settings[SETTINGS_FIELD][EXA_KEY]["source"], "global");
+            assert!(!settings.to_string().contains(CANARY), "{settings}");
+            assert!(!body.contains(CANARY), "{body}");
+            assert!(fs::read_to_string(&path).unwrap().contains(value));
+        }
     }
 }

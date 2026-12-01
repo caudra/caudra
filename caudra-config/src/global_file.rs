@@ -8,7 +8,7 @@ use caudra_storage::private_file::FileRevision;
 use thiserror::Error;
 use toml_edit::{DocumentMut, Item, TomlError, Value};
 
-use crate::atomic_file::{self, AtomicFileError};
+use crate::atomic_file::{self, AtomicFileError, Locking};
 use crate::config_file::{self, CONFIG_FORMAT};
 use crate::config_version::CONFIG_VERSION_KEY;
 use crate::migration::{self, ConfigFormat, MigrationError};
@@ -114,13 +114,23 @@ impl GlobalDocument {
     /// when it loads as a valid global config, and never over a file still waiting for its
     /// format upgrade. A new file, or one that was empty, starts with the current `version`.
     pub(crate) fn commit(&self, document: &DocumentMut) -> Result<Self, GlobalFileError> {
-        self.commit_in(document, &CONFIG_FORMAT)
+        self.commit_with(document, Locking::BestEffort)
+    }
+
+    /// [`Self::commit`], with what it does where the file system takes no lock.
+    pub(crate) fn commit_with(
+        &self,
+        document: &DocumentMut,
+        locking: Locking,
+    ) -> Result<Self, GlobalFileError> {
+        self.commit_in(document, &CONFIG_FORMAT, locking)
     }
 
     fn commit_in(
         &self,
         document: &DocumentMut,
         format: &ConfigFormat,
+        locking: Locking,
     ) -> Result<Self, GlobalFileError> {
         migration::ensure_current(&self.document, format)?;
         let mut document = document.clone();
@@ -142,7 +152,7 @@ impl GlobalDocument {
                 path: self.path.clone(),
                 message: problem.message,
             })?;
-        let revision = atomic_file::commit(&self.path, &self.revision, text.as_bytes())?;
+        let revision = atomic_file::commit(&self.path, &self.revision, text.as_bytes(), locking)?;
         Ok(Self {
             path: self.path.clone(),
             revision,
@@ -179,6 +189,7 @@ mod tests {
     use toml_edit::DocumentMut;
 
     use super::{GlobalDocument, GlobalFileError};
+    use crate::atomic_file::Locking;
     use crate::config_file::CONFIG_FILE;
     use crate::migration::tests_support::BEHIND;
     use crate::migration::{ConfigFormat, MigrationError};
@@ -201,7 +212,9 @@ mod tests {
         let loaded = GlobalDocument::load(&path).unwrap();
         let edited: DocumentMut = EDITED.parse().unwrap();
 
-        let error = loaded.commit_in(&edited, &BEHIND).unwrap_err();
+        let error = loaded
+            .commit_in(&edited, &BEHIND, Locking::BestEffort)
+            .unwrap_err();
 
         assert!(
             matches!(
@@ -211,7 +224,9 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), ON_DISK);
-        loaded.commit_in(&edited, &CURRENT).unwrap();
+        loaded
+            .commit_in(&edited, &CURRENT, Locking::BestEffort)
+            .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), EDITED);
     }
 }

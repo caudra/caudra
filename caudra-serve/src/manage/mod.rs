@@ -17,6 +17,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use caudra_config::link_limits;
+use caudra_config::settings::SettingKey;
 use caudra_link::{Enrollment, LinkError};
 use http::{Method, StatusCode};
 use serde::Serialize;
@@ -211,6 +213,16 @@ pub(crate) fn operation(method: &Method, path: &str) -> &'static str {
         .iter()
         .find(|(routed, route, _)| routed == method && route.trim_start_matches('/') == path)
         .map_or(UNKNOWN_OPERATION, |(_, _, operation)| operation)
+}
+
+/// Whether `key` names a key the write `operation` changes, so the hub's
+/// audit may name it.
+pub(crate) fn writes_key(operation: &str, key: &str) -> bool {
+    match operation {
+        settings::WRITE_OPERATION => SettingKey::find(key).is_some(),
+        limits::WRITE_OPERATION => link_limits::KEYS.contains(&key),
+        _ => false,
+    }
 }
 
 async fn capabilities() -> Json<Capabilities> {
