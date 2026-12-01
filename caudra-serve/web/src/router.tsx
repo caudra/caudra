@@ -4,6 +4,7 @@ import { App } from "#web/App"
 import { AppError } from "#web/components/app-error"
 import { FleetLayout } from "#web/fleet/layout"
 import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet/hub-pages"
+import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
 import { NodeAccountsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
@@ -35,6 +36,7 @@ const nodeOverviewRoute = createRoute({ getParentRoute: () => nodeRoute, path: "
 const nodeAccountsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "accounts", component: NodeAccountsPage })
 const nodeSettingsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings", component: NodeSettingsPage })
 const nodeSettingsSectionRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings/$section", component: NodeSettingsPage })
+const hubAccountsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/accounts", component: HubAccountsPage })
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: DevicesPage })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
@@ -44,6 +46,7 @@ const routeTree = rootRoute.addChildren([
   fleetRoute.addChildren([
     nodesRoute,
     nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeAccountsRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
+    hubAccountsRoute,
     devicesRoute,
     integrationsRoute,
     connectRoute,

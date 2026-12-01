@@ -8,6 +8,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { PageHeader } from "#web/fleet/layout"
+import { NodeHubAccounts } from "#web/hub-accounts/node-assignment"
 import { useFleetAccounts } from "@/headless/use-accounts"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, type NodeSection } from "@/nodes/fleet"
@@ -138,6 +139,7 @@ function NodeAccounts({ node }: { node: NodeId }) {
         </Button>
       </div>
       {row ? <MachineAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground" data-testid="node-accounts-status">{status}</p>}
+      {node !== SELF_NODE && !revoked && <NodeHubAccounts node={node} />}
     </section>
   )
 }

@@ -1,0 +1,212 @@
+import { afterEach, expect, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
+import { NodeHubAccounts } from "#web/hub-accounts/node-assignment"
+import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
+import { FLEET_HUB_ACCOUNTS_PATH, hubAccountsPath, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login } from "@/hub-accounts/api"
+import { signedInAs } from "#web/hub-accounts/login-dialog"
+import { nodeIdSchema } from "@/lib/node"
+import { NODES_PATH, type LinkedNode } from "@/nodes/api"
+import { appRouter } from "#web/router"
+import { createAppStore, StoreContext } from "@/store"
+
+const GPU = nodeIdSchema.parse("g".repeat(43))
+const NAS = nodeIdSchema.parse("n".repeat(43))
+const NODE: LinkedNode = {
+  id: GPU, label: "gpu", kind: "remote", online: true, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 },
+  scopes: [], created_at: null, last_seen: null, revoked_at: null,
+}
+const LOGIN_ID = "login-1"
+const API_KEY = "sk-canary-web-0451"
+const NOTICE = "Anthropic's terms let one person use a subscription."
+const WARNING = "Sharing a consumer subscription across machines may break the provider's terms."
+const STALE_STATUS = 412
+const NOTICE_STATUS = 409
+const READING = { observed_at_ms: Date.now(), windows: [{ label: "5h", used_percent: 40 }] }
+const FLEET: FleetHubAccount[] = [{
+  provider: "anthropic", account: "work", kind: "subscription", nodes: [GPU, NAS],
+  readings: [{ node: GPU, ...READING }, { node: NAS, ...READING, windows: [{ label: "5h", used_percent: 70 }] }],
+}]
+const LISTING: HubAccountsReply = {
+  revision: "3",
+  accounts: [
+    { provider: "anthropic", account: "work", kind: "subscription", assigned: false, shared_with: 1 },
+    { provider: "openai", account: "key", kind: "api_key", assigned: true, shared_with: 0, usage: { node: GPU, ...READING } },
+  ],
+}
+
+interface Sent {
+  path: string
+  method: string
+  ifMatch: string | null
+  body: unknown
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+
+const apiKeyLogin = (state: Login["state"], extra: Partial<Login> = {}): Login => ({
+  id: LOGIN_ID, provider: "anthropic", state, challenge: { kind: "api_key", env_hint: "ANTHROPIC_API_KEY" }, ...extra,
+})
+
+/** Answers each request from `answer`, or leaves it pending, and notes every request with a body and every key the page stores. */
+async function mount(page: ReactNode, answer: (sent: Sent) => Response | undefined) {
+  const sent: Sent[] = []
+  const stored: string[] = []
+  const store = createAppStore({
+    fetch: async (requested, init) => {
+      const request = { path: String(requested), method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
+      if (request.path === NODES_PATH) return Response.json([NODE])
+      if (request.method !== "GET") sent.push(request)
+      return answer(request) ?? new Promise<Response>(() => undefined)
+    },
+    storage: { getItem: () => "device-token", setItem: (key, value) => { stored.push(`${key}=${value}`) }, removeItem: () => {} },
+    openSocket: () => new Promise(() => {}),
+    route: { read: () => null, write: () => {} },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => {},
+  })
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/hub/accounts"] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}>
+        <TooltipProvider>{page}</TooltipProvider>
+      </StoreContext.Provider>
+    </RouterContextProvider>,
+  ))
+  await settled()
+  return { sent, stored }
+}
+
+const testId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+
+async function click(id: string) {
+  await act(async () => testId(id)!.click())
+  await settled()
+}
+
+async function type(text: string) {
+  const field = testId("login-secret") as HTMLInputElement
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, text)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+test("the vault lists each node's quota reading on its own line, never added up", async () => {
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json({ accounts: FLEET }) : undefined))
+
+  const readings = [...document.querySelectorAll('[data-testid="hub-account-reading"]')].map((reading) => reading.textContent)
+  expect(readings).toHaveLength(2)
+  expect(readings[0]).toContain("gpu")
+  expect(readings[0]).toContain("40% used")
+  expect(readings[1]).toContain("70% used")
+  expect(testId("hub-account")?.textContent).toContain("Lent to gpu")
+})
+
+test("an API key login sends the key once, keeps it out of storage, and lists the saved account", async () => {
+  let listed = 0
+  const { sent, stored } = await mount(<HubAccountsPage />, ({ path, method }) => {
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: listed++ === 0 ? [] : FLEET })
+    if (path === LOGINS_PATH && method === "POST") return Response.json(apiKeyLogin("pending"), { status: 201 })
+    if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { account: "work" }))
+    return undefined
+  })
+
+  await click("hub-sign-in")
+  await click("login-anthropic-api_key")
+  await type(API_KEY)
+  await act(async () => (testId("login-answer") as HTMLFormElement).requestSubmit())
+  await settled()
+
+  expect(sent.map(({ path, body }) => [path, body])).toEqual([
+    [LOGINS_PATH, { provider: "anthropic", method: "api_key", notice_accepted: false }],
+    [loginFinishPath(LOGIN_ID), { api_key: API_KEY }],
+  ])
+  expect(testId("login-done")?.textContent).toBe(signedInAs("work"))
+  expect(stored.some((entry) => entry.includes(API_KEY))).toBe(false)
+  expect(document.body.innerHTML.includes(API_KEY)).toBe(false)
+  expect(listed).toBe(2)
+})
+
+test("a login with a provider notice begins only once the notice is accepted", async () => {
+  const { sent } = await mount(<HubAccountsPage />, ({ path, body }) => {
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: [] })
+    if (path !== LOGINS_PATH) return undefined
+    if (!(body as { notice_accepted: boolean }).notice_accepted) return Response.json({ error: "notice", kind: "notice_required", notice: NOTICE }, { status: NOTICE_STATUS })
+    return Response.json({ ...apiKeyLogin("pending"), challenge: { kind: "paste", authorize_url: "https://example.invalid/authorize" } }, { status: 201 })
+  })
+
+  await click("hub-sign-in")
+  await click("login-anthropic-subscription")
+  expect(testId("login-notice")?.textContent).toBe(NOTICE)
+
+  await click("login-accept-notice")
+
+  expect(sent.map(({ body }) => (body as { notice_accepted: boolean }).notice_accepted)).toEqual([false, true])
+  expect(testId("login-answer")).not.toBeNull()
+})
+
+test("starting again cancels the login still waiting", async () => {
+  const { sent } = await mount(<HubAccountsPage />, ({ path, method }) => {
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: [] })
+    if (path === LOGINS_PATH) return Response.json(apiKeyLogin("pending"), { status: 201 })
+    if (path === loginPath(LOGIN_ID) && method === "DELETE") return new Response(null, { status: 204 })
+    return undefined
+  })
+
+  await click("hub-sign-in")
+  await click("login-anthropic-api_key")
+  await click("login-restart")
+
+  expect(sent.map(({ path, method }) => [method, path])).toEqual([["POST", LOGINS_PATH], ["DELETE", loginPath(LOGIN_ID)]])
+})
+
+test("a node's assignment saves the checked accounts against the revision read, and shows the provider's warning", async () => {
+  const { sent } = await mount(<NodeHubAccounts node={GPU} />, ({ path, method, body }) => {
+    if (path !== hubAccountsPath(GPU)) return undefined
+    if (method === "GET") return Response.json(LISTING)
+    const assigned = (body as { assigned: { provider: string; account: string }[] }).assigned
+    return Response.json({ revision: "4", accounts: LISTING.accounts.map((account) => ({ ...account, assigned: assigned.some((held) => held.account === account.account) })), warning: WARNING })
+  })
+  expect(testId("node-hub-accounts-warning")).toBeNull()
+
+  await act(async () => document.querySelector<HTMLInputElement>('input[data-account="anthropic/work"]')!.click())
+  await click("save-hub-accounts")
+
+  expect(sent).toEqual([{
+    path: hubAccountsPath(GPU), method: "PUT", ifMatch: '"3"',
+    body: { assigned: [{ provider: "anthropic", account: "work" }, { provider: "openai", account: "key" }] },
+  }])
+  expect(testId("node-hub-accounts-saved")?.textContent).toBe(ASSIGNMENT_SAVED)
+  expect(testId("node-hub-accounts-warning")?.textContent).toBe(WARNING)
+  expect(document.querySelector<HTMLInputElement>('input[data-account="anthropic/work"]')?.checked).toBe(true)
+})
+
+test("an assignment saved over another change says to reload", async () => {
+  await mount(<NodeHubAccounts node={GPU} />, ({ path, method }) => {
+    if (path !== hubAccountsPath(GPU)) return undefined
+    if (method === "GET") return Response.json(LISTING)
+    return Response.json({ error: "stale", kind: "stale_revision" }, { status: STALE_STATUS })
+  })
+
+  await act(async () => document.querySelector<HTMLInputElement>('input[data-account="openai/key"]')!.click())
+  await click("save-hub-accounts")
+
+  expect(testId("node-hub-accounts-failure")?.textContent).toBe(STALE_ASSIGNMENT)
+})

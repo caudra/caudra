@@ -7,6 +7,7 @@ import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
 import { fetchAccounts, refreshAccounts } from "@/accounts/api"
 import type { AccountsClient } from "@/accounts/fleet"
+import { hubAccountsClient, type HubAccountsClient } from "@/hub-accounts/api"
 import { limitsClient, type LimitsClient } from "@/limits/api"
 import { settingsClient, type SettingsClient } from "@/settings/api"
 import { BUNDLE_VERSION } from "@/lib/version"
@@ -107,6 +108,7 @@ export type AppState = ShellState &
     accountsClient: AccountsClient
     settingsClient: SettingsClient
     limitsClient: LimitsClient
+    hubAccountsClient: HubAccountsClient
   }
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
@@ -141,6 +143,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     },
     settingsClient: settingsClient(deps.fetch, deps.storage),
     limitsClient: limitsClient(deps.fetch, deps.storage),
+    hubAccountsClient: hubAccountsClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
     ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),

@@ -1,18 +1,20 @@
 import { useEffect, useRef, type ReactNode } from "react"
 import { Link, Outlet, useRouterState } from "@tanstack/react-router"
-import { ArrowLeftIcon, BellIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, type LucideIcon } from "lucide-react"
+import { ArrowLeftIcon, BellIcon, KeyRoundIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, type LucideIcon } from "lucide-react"
 
 import { NOTIFICATIONS } from "#web/components/settings-menu"
 import { Button } from "#web/components/ui/button"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
+import { HUB_ACCOUNTS } from "@/hub-accounts/text"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useLeaveFleet } from "#web/router"
 
 export const WORKSPACE = "Workspace"
 export const SERVER_PAGES = "Server"
-export type FleetAddress = "/nodes" | "/hub/devices" | "/hub/integrations" | "/hub/connect" | "/hub/push"
+export type FleetAddress = "/nodes" | "/hub/accounts" | "/hub/devices" | "/hub/integrations" | "/hub/connect" | "/hub/push"
 export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: LucideIcon }[] = [
   { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon },
+  { id: "accounts", to: "/hub/accounts", label: HUB_ACCOUNTS, icon: KeyRoundIcon },
   { id: "devices", to: "/hub/devices", label: "Devices", icon: MonitorSmartphoneIcon },
   { id: "integrations", to: "/hub/integrations", label: "Integrations", icon: PlugIcon },
   { id: "connect", to: "/hub/connect", label: CONNECT_INTERFACE, icon: RadioTowerIcon },
