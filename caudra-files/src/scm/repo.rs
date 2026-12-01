@@ -1220,6 +1220,50 @@ impl Repo {
             .transpose()
     }
 
+    /// The bytes of both sides of a change, read as [`Self::sides`] reads
+    /// them, `None` for a side without the file.
+    pub fn side_bytes(
+        &self,
+        relative: &str,
+        from: Option<&str>,
+        staged: bool,
+    ) -> Result<BlobSides, ScmError> {
+        self.refuse_repository(relative)?;
+        let before = from.unwrap_or(relative);
+        let indexed = |path| Ok::<_, ScmError>(self.indexed_file(path)?.map(|file| file.bytes));
+        if staged {
+            return Ok((self.head_bytes(before)?, indexed(relative)?));
+        }
+        let old = match indexed(before)? {
+            Some(old) => Some(old),
+            None if is_conflicted(&self.open()?, relative.into())? => self.head_bytes(relative)?,
+            None => None,
+        };
+        Ok((old, self.working_bytes(relative)?))
+    }
+
+    /// The path's bytes in the commit `revision` names, `None` when that
+    /// commit has no such file.
+    pub fn revision_bytes(
+        &self,
+        revision: &str,
+        relative: &str,
+    ) -> Result<Option<Vec<u8>>, ScmError> {
+        self.refuse_repository(relative)?;
+        let repo = self.open()?;
+        let unknown = || ScmError::UnknownCommit(revision.to_owned());
+        let mut tree = repo
+            .rev_parse_single(revision)
+            .map_err(|_| unknown())?
+            .object()
+            .map_err(read_error)?
+            .peel_to_commit()
+            .map_err(|_| unknown())?
+            .tree()
+            .map_err(read_error)?;
+        optional_blob(&repo, entry_id(&mut tree, relative)?)
+    }
+
     /// The path's bytes at `HEAD`, `None` when `HEAD` has no such file.
     pub fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
         let repo = self.open()?;
@@ -3111,6 +3155,52 @@ mod tests {
         let (old, new) = repo.commit_sides(&id, "tracked.txt", None).unwrap();
         assert_eq!(old, "one\ntwo\n", "{WRONG_SIDE}");
         assert!(new.is_empty(), "{WRONG_SIDE}");
+    }
+
+    #[test]
+    fn a_revision_reads_the_bytes_its_commit_holds() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), "three\n").unwrap();
+        repo.stage("tracked.txt").unwrap();
+        commit(tmp.path(), "second");
+
+        let at = |revision, relative| repo.revision_bytes(revision, relative);
+
+        assert_eq!(
+            at("HEAD~1", "tracked.txt").unwrap(),
+            Some(b"one\ntwo\n".to_vec())
+        );
+        assert_eq!(
+            at("HEAD", "tracked.txt").unwrap(),
+            Some(b"three\n".to_vec())
+        );
+        assert_eq!(at("HEAD", "missing.txt").unwrap(), None);
+        assert!(matches!(
+            at("no-such-branch", "tracked.txt"),
+            Err(ScmError::UnknownCommit(_))
+        ));
+    }
+
+    #[test]
+    fn change_bytes_are_the_sides_a_diff_compares() {
+        const BINARY: [u8; 4] = [0, 159, 146, 150];
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), "staged\n").unwrap();
+        repo.stage("tracked.txt").unwrap();
+        fs::write(tmp.path().join("tracked.txt"), "working\n").unwrap();
+        fs::write(tmp.path().join("new.bin"), BINARY).unwrap();
+
+        let sides = |relative, staged| repo.side_bytes(relative, None, staged).unwrap();
+
+        assert_eq!(
+            sides("tracked.txt", true),
+            (Some(b"one\ntwo\n".to_vec()), Some(b"staged\n".to_vec()))
+        );
+        assert_eq!(
+            sides("tracked.txt", false),
+            (Some(b"staged\n".to_vec()), Some(b"working\n".to_vec()))
+        );
+        assert_eq!(sides("new.bin", false), (None, Some(BINARY.to_vec())));
     }
 
     #[test]

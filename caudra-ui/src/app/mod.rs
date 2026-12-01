@@ -185,7 +185,9 @@ use crate::components::tooltip::{TipArea, Tooltip};
 use crate::components::update_prompt::{UpdateChoice, UpdatePrompt, UpdatePromptAction};
 use crate::components::usage_modal::{UsageFetchState, UsageModal, UsageScope};
 use crate::components::which_key::WhichKey;
-use crate::components::workbench::{paint_image, paint_markdown, styles as workbench_styles};
+use crate::components::workbench::{
+    MediaChanges, paint_image, paint_markdown, styles as workbench_styles,
+};
 use crate::components::worktree_picker::{WorktreePicker, WorktreeView};
 use crate::components::{
     Action, DisplayMessage, DisplayRole, DisplaySource, ExitRequest, Overlay, PlanHandoff,
@@ -1341,6 +1343,7 @@ impl App {
         app.sync_composer_cwd();
         app.workbench.set_markdown_painter(paint_markdown);
         app.workbench.set_image_painter(paint_image);
+        app.workbench.set_media_summary(Arc::new(MediaChanges));
         if let Some(workspace) = workspace_session
             && let Err(error) = app.workbench.bind_workspace(workspace)
         {

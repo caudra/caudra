@@ -73,6 +73,8 @@ const FLAT_LABEL: &str = "FLAT";
 const FOLD_LABEL: &str = "FOLD";
 const TREE_HINT: &str = "tree";
 const FLAT_HINT: &str = "flat";
+const RAW_DIFF_HINT: &str = "raw diff";
+const SUMMARY_HINT: &str = "summary";
 const COUNT_GAP: &str = " ";
 const EMPTY_TREE: &str = "Nothing to show";
 const LOADING_TREE: &str = "Loading remote files…";
@@ -1253,6 +1255,17 @@ impl Workbench {
         }
     }
 
+    /// The key that switches a diff tab between its change summary and the
+    /// raw diff, when it has both.
+    fn summary_hint(&self) -> Option<Hint> {
+        let tab = self.editor.active().filter(|tab| tab.has_summary())?;
+        let other = match tab.shows_summary() {
+            true => RAW_DIFF_HINT,
+            false => SUMMARY_HINT,
+        };
+        Some((keys::TOGGLE_RENDERED, other))
+    }
+
     /// What the status bar offers, which is whatever the focused pane can do.
     /// Anything standing over the panes answers first, in the order
     /// [`Workbench::handle_key`] offers it a key, since that is what the next
@@ -1344,6 +1357,7 @@ impl Workbench {
                     (keys::REVERT_HUNK, "discard hunk"),
                 ],
             };
+            offered.extend(self.summary_hint());
             offered.extend([
                 (keys::FIND, "find"),
                 (keys::SEND_TO_COMPOSER, "send"),
@@ -1353,6 +1367,7 @@ impl Workbench {
         }
         if self.focus == Focus::Editor {
             let mut offered = vec![(keys::SAVE, "save"), (keys::FIND, "find")];
+            offered.extend(self.summary_hint());
             if let Some(tab) = self.editor.active().filter(|tab| self.renders(tab)) {
                 let other = match tab.is_rendered() {
                     true => "source",

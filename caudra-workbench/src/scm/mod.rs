@@ -16,6 +16,7 @@ pub mod conflict;
 pub mod diff;
 pub mod graph;
 pub mod hunk;
+pub mod media;
 pub(crate) mod remote;
 pub(crate) mod syntax_diffs;
 pub mod tree;
@@ -37,8 +38,8 @@ use diff::DiffSides;
 use graph::{History, Range};
 use hunk::ChangeDiff;
 use repo::{
-    Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource, HunkEdit,
-    HunkError, Ref, RefKind, Repo, Resolution, ResolveError, ScmError, Upstream,
+    BlobSides, Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource,
+    HunkEdit, HunkError, Ref, RefKind, Repo, Resolution, ResolveError, ScmError, Upstream,
 };
 use tree::{Dir, Layout, Node, SEPARATOR};
 
@@ -1240,6 +1241,53 @@ impl Scm {
         )?;
         self.refresh();
         Ok(())
+    }
+
+    /// The bytes of the two sides of a change in the working tree or the
+    /// index, `None` for a side without the file, read as
+    /// [`Self::selected_sides`] reads them.
+    pub fn change_bytes(
+        &self,
+        relative: &str,
+        from: Option<&str>,
+        staged: bool,
+    ) -> Result<Option<BlobSides>, ScmError> {
+        self.repo
+            .as_ref()
+            .map(|repo| repo.side_bytes(relative, from, staged))
+            .transpose()
+    }
+
+    /// The bytes of one path's two sides in a commit, read against its first
+    /// parent.
+    pub fn commit_file_bytes(
+        &self,
+        commit: &str,
+        file: &CommitPath,
+    ) -> Result<Option<BlobSides>, ScmError> {
+        self.repo
+            .as_ref()
+            .map(|repo| repo.commit_bytes(commit, &file.relative, file.from.as_deref()))
+            .transpose()
+    }
+
+    /// The bytes of one path's two sides at a range's two ends.
+    pub fn range_file_bytes(
+        &self,
+        range: &Range,
+        file: &CommitPath,
+    ) -> Result<Option<BlobSides>, ScmError> {
+        self.repo
+            .as_ref()
+            .map(|repo| {
+                repo.range_sides(
+                    &range.base,
+                    &range.head,
+                    &file.relative,
+                    file.from.as_deref(),
+                )
+            })
+            .transpose()
     }
 
     /// The two sides `diff` compares, read again.

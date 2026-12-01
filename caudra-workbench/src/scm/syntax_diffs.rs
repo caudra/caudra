@@ -1,6 +1,7 @@
-//! Works out a diff tab's syntax diff off the UI thread. The tab opens on the
-//! line engine's rows and takes the syntax rows when they land, if it is still
-//! the tab they were worked out for.
+//! Works out a diff tab's syntax diff off the UI thread, and the change summary
+//! of a file the host summarizes. The tab opens on the line engine's rows and
+//! takes the syntax rows when they land, if it is still the tab they were
+//! worked out for.
 
 use std::iter;
 use std::thread;
@@ -9,6 +10,7 @@ use smol::channel::{self, Receiver, Sender};
 use tracing::error;
 
 use super::diff::{DiffRow, DiffSides};
+use super::media::MediaJob;
 
 const THREAD_NAME: &str = "workbench-diff";
 
@@ -17,6 +19,7 @@ struct DiffJob {
     path: String,
     title: String,
     sides: DiffSides,
+    media: Option<MediaJob>,
 }
 
 impl DiffJob {
@@ -27,6 +30,7 @@ impl DiffJob {
             title: diff.titled(self.title),
             rows: diff.rows,
             line_reason: diff.line_reason,
+            summary: self.media.map(|media| media.rows(&self.path)),
         }
     }
 }
@@ -38,6 +42,8 @@ pub(crate) struct Landed {
     pub rows: Vec<DiffRow>,
     /// Why the syntax engine left the rows to the line engine.
     pub line_reason: Option<&'static str>,
+    /// The change summary, for a file the host summarizes.
+    pub summary: Option<Vec<DiffRow>>,
 }
 
 /// Who runs the queued jobs. One thread is started for the first, and it
@@ -84,9 +90,15 @@ impl SyntaxDiffs {
         }
     }
 
-    /// Queues the syntax diff of a change titled `title`, and returns the
-    /// token the tab showing it waits under.
-    pub(crate) fn send(&mut self, path: &str, title: String, sides: DiffSides) -> u64 {
+    /// Queues the syntax diff of a change titled `title`, and its summary when
+    /// `media` is set, and returns the token the tab showing it waits under.
+    pub(crate) fn send(
+        &mut self,
+        path: &str,
+        title: String,
+        sides: DiffSides,
+        media: Option<MediaJob>,
+    ) -> u64 {
         self.next_token += 1;
         let token = self.next_token;
         let job = DiffJob {
@@ -94,6 +106,7 @@ impl SyntaxDiffs {
             path: path.to_owned(),
             title,
             sides,
+            media,
         };
         if self.jobs.try_send(job).is_ok() {
             self.in_flight += 1;

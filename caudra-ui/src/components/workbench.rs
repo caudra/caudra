@@ -2,11 +2,15 @@
 //!
 //! `caudra-workbench` cannot depend on this crate without a cycle, so the
 //! translation of theme roles into the palette it paints with lives here, and
-//! so does the Markdown painter its rendered view borrows.
+//! so does the Markdown painter its rendered view borrows, and the change
+//! summary its diffs of drawings and workbooks open on.
 
 use std::path::Path;
 
-use caudra_workbench::{ImageViewport, PaintedImage, PaintedMarkdown, Workbench, WorkbenchStyles};
+use caudra_agent::media_diff::{self, MediaKind};
+use caudra_workbench::{
+    ImageViewport, MediaSummary, PaintedImage, PaintedMarkdown, Workbench, WorkbenchStyles,
+};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
@@ -69,6 +73,28 @@ fn ink(style: Style) -> Style {
     Style {
         fg: style.fg,
         ..Style::new()
+    }
+}
+
+/// The agent's change summary of drawings and workbooks, lent to the
+/// workbench so their diffs read as what changed rather than as JSON or bytes.
+pub(crate) struct MediaChanges;
+
+impl MediaSummary for MediaChanges {
+    fn summarizes(&self, path: &str) -> bool {
+        MediaKind::of(path).is_some()
+    }
+
+    fn summarize(
+        &self,
+        path: &str,
+        old: Option<&[u8]>,
+        new: Option<&[u8]>,
+    ) -> Result<String, String> {
+        let kind = MediaKind::of(path).ok_or_else(|| path.to_owned())?;
+        media_diff::summarize(kind, old, new)
+            .map(|summary| summary.text)
+            .map_err(|error| error.to_string())
     }
 }
 

@@ -111,9 +111,12 @@ impl Workbench {
         let rendered = sides.line_unified(change.relative());
         let title = rendered.titled(change.title().to_owned());
         let reread = change.reread(&sides);
-        let token = self
-            .syntax_diffs
-            .send(change.relative(), change.title().to_owned(), sides);
+        let media = self.media_job(change.relative(), |scm| {
+            scm.change_bytes(change.relative(), change.from(), change.staged())
+        });
+        let token =
+            self.syntax_diffs
+                .send(change.relative(), change.title().to_owned(), sides, media);
         if let Some(tab) = self.editor.tabs_mut().get_mut(index) {
             tab.reread_change(reread, title, rendered.rows, token, near);
         }

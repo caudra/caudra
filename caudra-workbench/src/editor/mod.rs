@@ -100,6 +100,9 @@ pub struct Tab {
     awaited_diff: Option<u64>,
     /// Why the syntax engine left a diff tab's rows to the line engine.
     line_reason: Option<&'static str>,
+    /// Set on a diff tab over a file the host summarizes: the view it can
+    /// switch to.
+    other_view: Option<OtherView>,
     /// Set on a diff tab over a conflict, which its rows are drawn from.
     merge: Option<Resolver>,
     /// Set on a diff tab over a change in the working tree or the index, whose
@@ -124,6 +127,14 @@ pub struct Tab {
     /// while the pane is unwrapped, where a line is exactly one row.
     scroll_row: usize,
     h_scroll: usize,
+}
+
+/// The view a diff tab over a file the host summarizes is not showing: the
+/// raw diff's rows while the change summary shows, or the summary's while the
+/// raw diff shows.
+struct OtherView {
+    rows: Vec<DiffRow>,
+    summary_shown: bool,
 }
 
 /// One painted row: a slice of a buffer line, in display columns. Unwrapped is
@@ -155,6 +166,7 @@ impl Tab {
             diff_rows: None,
             awaited_diff: None,
             line_reason: None,
+            other_view: None,
             merge: None,
             change: None,
             modified: loaded.modified,
@@ -216,6 +228,7 @@ impl Tab {
             diff_rows: None,
             awaited_diff: None,
             line_reason: None,
+            other_view: None,
             merge: None,
             change: None,
             modified: None,
@@ -272,6 +285,7 @@ impl Tab {
             diff_rows: Some(rows),
             awaited_diff: None,
             line_reason: None,
+            other_view: None,
             merge: None,
             change: None,
             modified: None,
@@ -514,6 +528,67 @@ impl Tab {
         self.refresh_find();
     }
 
+    /// Opens a diff tab on the change summary, which shows the rows it was
+    /// made with, with the raw diff's `raw` rows one toggle away.
+    pub(crate) fn behind_summary(mut self, raw: Vec<DiffRow>) -> Self {
+        self.other_view = Some(OtherView {
+            rows: raw,
+            summary_shown: true,
+        });
+        self
+    }
+
+    /// Whether the tab is a diff with a change summary to switch to or from.
+    pub fn has_summary(&self) -> bool {
+        self.other_view.is_some()
+    }
+
+    pub fn shows_summary(&self) -> bool {
+        self.other_view
+            .as_ref()
+            .is_some_and(|view| view.summary_shown)
+    }
+
+    /// Switches between the change summary and the raw diff, from the top.
+    /// Reports whether it could: only a diff with a summary has both.
+    pub fn toggle_summary(&mut self) -> bool {
+        let Some(view) = self.other_view.as_mut() else {
+            return false;
+        };
+        let shown = self.diff_rows.replace(mem::take(&mut view.rows));
+        view.rows = shown.unwrap_or_default();
+        view.summary_shown = !view.summary_shown;
+        self.show_diff_rows();
+        true
+    }
+
+    /// Takes the change summary the tab was waiting for, showing it when the
+    /// summary is the view the tab is on.
+    pub(crate) fn land_summary(&mut self, rows: Vec<DiffRow>) {
+        match self.other_view.as_mut() {
+            Some(view) if view.summary_shown => {
+                self.diff_rows = Some(rows);
+                self.show_diff_rows();
+            }
+            Some(view) => view.rows = rows,
+            None => {}
+        }
+    }
+
+    fn show_diff_rows(&mut self) {
+        let lines = self
+            .diff_rows
+            .iter()
+            .flatten()
+            .map(|row| row.text.clone())
+            .collect();
+        self.buffer = Buffer::new(lines);
+        self.changed();
+        self.scroll = 0;
+        self.scroll_row = 0;
+        self.refresh_find();
+    }
+
     pub(crate) fn awaiting_diff(mut self, token: u64) -> Self {
         self.awaited_diff = Some(token);
         self
@@ -539,6 +614,13 @@ impl Tab {
         rows: Vec<DiffRow>,
         line_reason: Option<&'static str>,
     ) {
+        self.awaited_diff = None;
+        self.line_reason = line_reason;
+        self.title = title;
+        if let Some(view) = self.other_view.as_mut().filter(|view| view.summary_shown) {
+            view.rows = rows;
+            return;
+        }
         let shown = self.diff_rows.take().unwrap_or_default();
         let moved = |line: usize| {
             shown
@@ -556,9 +638,6 @@ impl Tab {
         let (scroll, cursor_line) = (moved(self.scroll), moved(cursor.line));
         self.buffer = Buffer::new(rows.iter().map(|row| row.text.clone()).collect());
         self.diff_rows = Some(rows);
-        self.awaited_diff = None;
-        self.line_reason = line_reason;
-        self.title = title;
         self.changed();
         self.buffer
             .set_cursor(Cursor::new(cursor_line, cursor.col), false);

@@ -1541,6 +1541,7 @@ impl Workbench {
                         old: local.to_owned(),
                         new: remote.to_owned(),
                     },
+                    None,
                 );
                 let tab =
                     Tab::synthetic(Path::new(&preview.path), title, rows, self.theme_generation)

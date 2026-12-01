@@ -248,7 +248,7 @@ impl Repo {
         optional_blob(repo, entry_id(&mut tree, &at.path)?)
     }
 
-    fn working_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
+    pub(super) fn working_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
         let root = Root::new(&self.workdir).map_err(read_error)?;
         let too_large = |error| confined_error(error, ScmError::TooLarge);
         if in_repository(&root, relative).map_err(too_large)? {

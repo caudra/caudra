@@ -38,6 +38,7 @@ pub use fs::read::LocalSourceError;
 pub use fs::tree::HostMount;
 pub use image_viewport::{ImageGeometry, ImageSampling, ImageViewport};
 pub use pointer::{Clicks, PointerShape};
+pub use scm::media::MediaSummary;
 pub use style::WorkbenchStyles;
 use unicode_width::UnicodeWidthStr;
 
@@ -45,6 +46,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use caudra_workspace::{
@@ -72,8 +74,9 @@ use scm::backend::{
 use scm::diff::DiffSides;
 use scm::graph::Range;
 use scm::hunk::ChangeDiff;
+use scm::media::MediaJob;
 use scm::remote::{RemoteOp, RemoteOps};
-use scm::repo::{Change, Commit};
+use scm::repo::{BlobSides, Change, Commit, ScmError};
 use scm::syntax_diffs::SyntaxDiffs;
 use scm::{MIN_SECTION_ROWS, Scm, Section};
 use scroll::{Scrollbar, ScrollbarMouse};
@@ -562,6 +565,8 @@ pub struct Workbench {
     /// The host's Markdown painter, lent for the rendered view. Without one no
     /// tab is offered that view and its chord stays the host's.
     markdown: Option<PaintMarkdown>,
+    /// Tells what changed in a file the host knows, for its diff tab.
+    media_summary: Option<Arc<dyn MediaSummary>>,
     image: Option<PaintImage>,
     panes: PaneRects,
     /// One per bar drawn, so a grab knows which pane it is holding and a drag
@@ -664,6 +669,7 @@ impl Workbench {
             scrollbars: true,
             theme_generation: 0,
             markdown: None,
+            media_summary: None,
             image: None,
             panes: PaneRects::default(),
             bars: Bars::default(),
@@ -1165,6 +1171,11 @@ impl Workbench {
     /// Markdown tab its rendered view.
     pub fn set_markdown_painter(&mut self, paint: PaintMarkdown) {
         self.markdown = Some(paint);
+    }
+
+    /// Has diff tabs of the files `summary` knows open on its change summary.
+    pub fn set_media_summary(&mut self, summary: Arc<dyn MediaSummary>) {
+        self.media_summary = Some(summary);
     }
 
     pub fn set_image_painter(&mut self, paint: PaintImage) {
@@ -3460,7 +3471,9 @@ impl Workbench {
             self.follow_cursor();
             return WorkbenchAction::Consumed;
         }
-        if self.markdown.is_some() && keys::TOGGLE_RENDERED.matches(key) {
+        if keys::TOGGLE_RENDERED.matches(key)
+            && (self.markdown.is_some() || self.editor.active().is_some_and(Tab::has_summary))
+        {
             self.toggle_rendered();
             return WorkbenchAction::Consumed;
         }
@@ -4236,7 +4249,17 @@ impl Workbench {
         };
         let title = self.change_title(&change, side);
         let diff = ChangeDiff::new(&change, title.clone(), &sides);
-        self.push_diff_tab(&change.path, &change.relative, title, sides, Some(diff));
+        let media = self.media_job(&change.relative, |scm| {
+            scm.change_bytes(&change.relative, change.from.as_deref(), change.staged)
+        });
+        self.push_diff_tab(
+            &change.path,
+            &change.relative,
+            title,
+            sides,
+            Some(diff),
+            media,
+        );
         self.focus = Focus::Editor;
         // A diff names a real file, so the explorer has somewhere to go even
         // though the pane it was opened from is the one already in place.
@@ -4344,7 +4367,17 @@ impl Workbench {
             commit.id
         );
         let path = workdir.join(&commit.id).join(&file.relative);
-        self.push_diff_tab(&path, &file.relative, title, DiffSides { old, new }, None);
+        let media = self.media_job(&file.relative, |scm| {
+            scm.commit_file_bytes(&commit.id, &file)
+        });
+        self.push_diff_tab(
+            &path,
+            &file.relative,
+            title,
+            DiffSides { old, new },
+            None,
+            media,
+        );
         self.focus = Focus::Editor;
     }
 
@@ -4369,14 +4402,23 @@ impl Workbench {
             diff_name(file.relative.clone(), file.from.as_deref()),
         );
         let path = workdir.join(&key).join(&file.relative);
-        self.push_diff_tab(&path, &file.relative, title, DiffSides { old, new }, None);
+        let media = self.media_job(&file.relative, |scm| scm.range_file_bytes(&range, &file));
+        self.push_diff_tab(
+            &path,
+            &file.relative,
+            title,
+            DiffSides { old, new },
+            None,
+            media,
+        );
         self.focus = Focus::Editor;
     }
 
     /// Opens a change on the line engine's rows, which are ready at once, and
     /// queues the syntax rows [`Self::land_syntax_diffs`] swaps in. A diff of
     /// the working tree or the index carries `change`, which its hunk keys
-    /// act through.
+    /// act through. With `media`, the tab opens on the change summary still
+    /// being worked out instead, the raw diff one toggle away.
     fn push_diff_tab(
         &mut self,
         tab: &Path,
@@ -4384,16 +4426,40 @@ impl Workbench {
         title: String,
         sides: DiffSides,
         change: Option<ChangeDiff>,
+        media: Option<MediaJob>,
     ) {
         let rendered = sides.line_unified(file);
         let shown = rendered.titled(title.clone());
-        let token = self.syntax_diffs.send(file, title, sides);
+        let summarized = media.is_some();
+        let token = self.syntax_diffs.send(file, title, sides, media);
+        let opened = match summarized {
+            true => Tab::synthetic(tab, shown, scm::media::pending(), self.theme_generation)
+                .behind_summary(rendered.rows),
+            false => Tab::synthetic(tab, shown, rendered.rows, self.theme_generation),
+        };
         self.drag = Drag::None;
-        self.editor.push(
-            Tab::synthetic(tab, shown, rendered.rows, self.theme_generation)
-                .awaiting_diff(token)
-                .with_change(change),
-        );
+        self.editor
+            .push(opened.awaiting_diff(token).with_change(change));
+    }
+
+    /// The summary to work out for a diff of `file`, when the host tells what
+    /// changed in such files, with the sides `read` reads as bytes.
+    fn media_job(
+        &mut self,
+        file: &str,
+        read: impl FnOnce(&Scm) -> Result<Option<BlobSides>, ScmError>,
+    ) -> Option<MediaJob> {
+        let summary = self
+            .media_summary
+            .clone()
+            .filter(|summary| summary.summarizes(file))?;
+        match read(&self.scm) {
+            Ok(sides) => sides.map(|sides| MediaJob { summary, sides }),
+            Err(error) => {
+                self.flash = Some(error.to_string());
+                None
+            }
+        }
     }
 
     /// Hands each landed syntax diff to the tab still waiting for it, in the
@@ -4410,6 +4476,9 @@ impl Workbench {
                 .find(|tab| tab.awaits_diff(landed.token))
             {
                 tab.land_diff(landed.title, landed.rows, landed.line_reason);
+                if let Some(summary) = landed.summary {
+                    tab.land_summary(summary);
+                }
                 changed = true;
             }
         }
@@ -4676,7 +4745,11 @@ impl Workbench {
 
     fn toggle_rendered(&mut self) {
         self.drag = Drag::None;
-        if !self.editor.active_mut().is_some_and(Tab::toggle_rendered) {
+        if !self
+            .editor
+            .active_mut()
+            .is_some_and(|tab| tab.toggle_summary() || tab.toggle_rendered())
+        {
             self.flash = Some(NO_RENDERED_VIEW.to_owned());
         }
     }
@@ -5251,11 +5324,12 @@ mod tests {
         Ask, Choice, Confirm, Cursor, DEFAULT_SIDEBAR_WIDTH, DISCARD_LABEL, DocumentKey, Drag,
         EDGE_SCROLL_LINES, ExplorerSection, Focus, HOST_FILE_UNMENTIONABLE, Input, InputKind,
         LOCAL_GRAPH_SOURCE, LOCAL_REMOTE_OPS, Layout, LocalSourceError, MAX_SIDEBAR_WIDTH,
-        MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH, MenuAction, NEW_FILE_PROMPT,
-        NO_RENDERED_VIEW, NOT_IN_WORKTREE, PaintedMarkdown, RENAMED_TO, RENDERED_READ_ONLY,
-        RemoteOp, RemoteOps, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout, Section, SectionRect,
-        SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench, WorkbenchAction,
-        WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections, remote_change_sides, scm,
+        MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH, MediaSummary, MenuAction,
+        NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE, PaintedMarkdown, RENAMED_TO,
+        RENDERED_READ_ONLY, RemoteOp, RemoteOps, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout, Section,
+        SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench,
+        WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections,
+        remote_change_sides, scm,
     };
     use crate::chrome::ELLIPSIS;
     use crate::editor::{DiffKind, VisualRow, buffer::Buffer, render};
@@ -5519,6 +5593,13 @@ mod tests {
     const LINE_ROWS_FIRST: &str = "a diff tab opens on the line engine's rows";
     const SYNTAX_ROWS_LANDED: &str = "a diff tab takes its syntax rows once they land";
     const STALE_ROWS_DROPPED: &str = "syntax rows for a tab that moved on are dropped";
+    const DRAWING_FILE: &str = "flow.excalidraw";
+    const DRAWING_BEFORE: &str = "before";
+    const DRAWING_AFTER: &str = "after";
+    const SUMMARY_HEADING: &str = "Drawing: 1 element changed";
+    const SUMMARY_SIDES: &str = " → ";
+    const SUMMARY_FIRST: &str = "a summarized diff opens on its summary";
+    const RAW_DIFF_SHOWN: &str = "the toggle shows the raw diff";
     const PENDING_SHOWN: &str = "the status row says a diff tab's syntax rows are on their way";
     const FALLBACK_SHOWN: &str =
         "the status row drops the pending note once rows land, and says why they are line rows";
@@ -8486,6 +8567,91 @@ mod tests {
             workbench.syntax_diffs.finish_next();
             assert!(workbench.land_syntax_diffs(), "{SYNTAX_ROWS_LANDED}");
             assert!(shows_scope(&workbench), "{SYNTAX_ROWS_LANDED}");
+        }
+    }
+
+    /// Stands in for the host's summary of `.excalidraw` files: a heading,
+    /// then both sides' text.
+    struct SidesSummary;
+
+    impl MediaSummary for SidesSummary {
+        fn summarizes(&self, path: &str) -> bool {
+            path.ends_with(DRAWING_FILE)
+        }
+
+        fn summarize(
+            &self,
+            _path: &str,
+            old: Option<&[u8]>,
+            new: Option<&[u8]>,
+        ) -> Result<String, String> {
+            let side = |bytes: Option<&[u8]>| {
+                String::from_utf8_lossy(bytes.unwrap_or_default()).into_owned()
+            };
+            Ok(format!(
+                "{SUMMARY_HEADING}\n{}{SUMMARY_SIDES}{}",
+                side(old),
+                side(new)
+            ))
+        }
+    }
+
+    fn shown_lines(workbench: &Workbench) -> Vec<String> {
+        workbench
+            .editor
+            .active()
+            .and_then(Tab::diff_rows)
+            .unwrap_or_default()
+            .iter()
+            .map(|row| row.text.clone())
+            .collect()
+    }
+
+    #[test_case(false ; "landing on the summary")]
+    #[test_case(true ; "landing behind the raw diff")]
+    fn a_summarized_file_opens_on_its_summary_and_toggles_to_the_raw_diff(early: bool) {
+        let (dir, mut workbench) = repository();
+        workbench.syntax_diffs = SyntaxDiffs::manual();
+        workbench.set_media_summary(Arc::new(SidesSummary));
+        let path = dir.path().join(DRAWING_FILE);
+        fs::write(&path, DRAWING_BEFORE).expect("a drawing");
+        workbench.scm.stage_path(DRAWING_FILE).expect("staging");
+        fs::write(&path, DRAWING_AFTER).expect("an edit");
+        workbench.scm.refresh();
+        select_relative(&mut workbench, Section::Unstaged, DRAWING_FILE);
+        let summary = vec![
+            SUMMARY_HEADING.to_owned(),
+            format!("{DRAWING_BEFORE}{SUMMARY_SIDES}{DRAWING_AFTER}"),
+        ];
+        let raw = |workbench: &Workbench| {
+            let lines = shown_lines(workbench);
+            [DRAWING_BEFORE, DRAWING_AFTER]
+                .iter()
+                .all(|side| lines.iter().any(|line| line.contains(side)))
+                && !lines.contains(&summary[1])
+        };
+
+        workbench.open_diff();
+        assert_eq!(
+            shown_lines(&workbench),
+            [scm::media::SUMMARIZING],
+            "{SUMMARY_FIRST}"
+        );
+        if early {
+            toggle_rendered(&mut workbench);
+            assert!(raw(&workbench), "{RAW_DIFF_SHOWN}");
+        }
+        workbench.syntax_diffs.finish_next();
+        workbench.tick();
+        match early {
+            true => assert!(raw(&workbench), "{RAW_DIFF_SHOWN}"),
+            false => assert_eq!(shown_lines(&workbench), summary, "{SUMMARY_FIRST}"),
+        }
+
+        assert_eq!(toggle_rendered(&mut workbench), WorkbenchAction::Consumed);
+        match early {
+            true => assert_eq!(shown_lines(&workbench), summary, "{SUMMARY_FIRST}"),
+            false => assert!(raw(&workbench), "{RAW_DIFF_SHOWN}"),
         }
     }
 
