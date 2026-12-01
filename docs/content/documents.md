@@ -71,13 +71,15 @@ path = "template"
 entrypoint = "main.typ"
 ```
 
-`[template] path` names the folder whose files a new document gets. `entrypoint` names the file in it that becomes the new document. The other files, such as `logo.svg`, go into the same folder as the new document. The agent and the web UI show `description` in the list of templates.
+`[template] path` names the folder whose files a new document gets. `entrypoint` names the file in it that becomes the new document. The other files, such as `logo.svg`, go into the same folder as the new document. If `entrypoint` is in a sub-folder, such as `src/main.typ`, the new document goes into that sub-folder too, so its imports still work. A file that is already there with the same contents, such as a logo that another document from the template uses, is left as it is. Any other file already there stops the copy. The agent and the web UI show `description` in the list of templates.
 
-A template holds at most 64 files and 32 MiB. Caudra reads only inside the template's folder, and refuses a link that leads out of it. A template it cannot read is left out of the list, and the `typst.templates` card says why.
+Caudra checks a template's limits when it creates a document from it: at most 64 files, at most 8 MiB in one file, and at most 32 MiB in all. Caudra reads only inside the template's folder, and refuses a link that leads out of it. The `.caudra/typst-templates/` folder must be inside the project, and the user's `typst-templates/` folder inside the config directory, even through a link. Caudra reads at most 256 user and project templates, and a `typst.toml` of at most 64 KiB.
+
+A template Caudra cannot read is left out of the list, and `typst.templates` says why. Its name then names no template until you fix it, even when a built-in template has the same name. Copying a user or project template asks to read its files, as a file read does, and a template whose `typst.toml` a [permission rule](/docs/permissions/) denies reading is left out of the list.
 
 ## Packages
 
-A document can import a package from [Typst Universe](https://typst.app/universe), such as `#import "@preview/cetz:0.5.3"` for drawings and diagrams. Caudra bundles no packages. The first time a call needs a package that is not in Caudra's cache, Caudra asks before it downloads the package from `packages.typst.org`. When you allow it, the same call also downloads the packages that package imports, without asking again. A [permission rule](/docs/permissions/) that asks about or denies one of those downloads still applies.
+A document can import a package from [Typst Universe](https://typst.app/universe), such as `#import "@preview/cetz:0.5.3"` for drawings and diagrams. Caudra bundles no packages. The first time a call needs a package that is not in Caudra's cache, Caudra asks before it downloads the package from `packages.typst.org`. When you allow it, the same call also downloads the packages that package imports, without asking again. A [permission rule](/docs/permissions/) that asks about or denies one of those downloads still applies. Each package the document imports itself asks on its own.
 
 Caudra keeps downloaded packages in `typst/packages/` in its [cache directory](/docs/configuration/#directory-layout), such as `~/.cache/caudra/typst/packages/` on Linux. A cached package needs no permission. Delete the folder to clear the cache.
 
