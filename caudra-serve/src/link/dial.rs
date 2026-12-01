@@ -290,8 +290,8 @@ impl HubPins for LinkStore {
 }
 
 impl LinkStore {
-    /// Hub `id`'s pin and whether, and in which tenure, it manages this
-    /// node, `None` when no hub has that id.
+    /// Hub `id`'s pin and how this node stands toward that hub, `None` when
+    /// no hub has that id.
     async fn standing(&self, id: &str) -> Result<Option<(HubPin, Standing)>, LinkError> {
         let (pins, id) = (Arc::clone(&self.pins), id.to_owned());
         blocking(move || {
@@ -299,14 +299,8 @@ impl LinkStore {
                 let Some(pin) = pins.pin(&id)? else {
                     return Ok(None);
                 };
-                let tenure = pins
-                    .trust()?
-                    .enrollment(&pin.identity.fingerprint().to_string(), now_ms())?
-                    .map(|enrollment| enrollment.tenure().clone());
-                let standing = Standing {
-                    management: pin.management,
-                    tenure,
-                };
+                let managing = pins.trust()?.managing_hub(now_ms())?;
+                let standing = Standing::toward(&pin, managing);
                 Ok(Some((pin, standing)))
             })
         })
@@ -532,12 +526,31 @@ struct Live {
     standing: Standing,
 }
 
-/// Whether a node lets a hub manage it, and in which tenure, as it tells
-/// the hub.
-#[derive(Clone, Default, PartialEq)]
+/// How a node stands toward a hub, as it tells the hub: managed by it, in
+/// which tenure, managed by another hub (`Operational`), or managed by none
+/// (`OptedOut`), so the hub tells its owner which one.
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Standing {
     management: Management,
     tenure: Option<Locator>,
+}
+
+impl Standing {
+    /// How the node stands toward the hub `pin` names while `managing`,
+    /// the hub that manages it now with its enrollment, does.
+    fn toward(pin: &HubPin, managing: Option<(String, Enrollment)>) -> Self {
+        match managing {
+            Some((hub, enrollment)) if hub == pin.identity.fingerprint().to_string() => Self {
+                management: Management::Managing,
+                tenure: Some(enrollment.tenure().clone()),
+            },
+            Some(_) => Self::default(),
+            None => Self {
+                management: Management::OptedOut,
+                tenure: None,
+            },
+        }
+    }
 }
 
 /// How serving a link ended.
@@ -1625,8 +1638,8 @@ mod tests {
     use caudra_h3::Families;
 
     use super::{
-        Backoff, FIRST_RETRY, LAST_RETRY, LinkStore, dial_order, ends_a_try_in, ends_the_dial,
-        in_turn, linked_through, punchable,
+        Backoff, FIRST_RETRY, LAST_RETRY, LinkStore, Standing, dial_order, ends_a_try_in,
+        ends_the_dial, in_turn, linked_through, punchable,
     };
     use crate::link::quic::{
         Cycle, Dialed, Lead, LinkEndpoint, LinkTransport, QuicHandshake, Raced,
@@ -1634,7 +1647,8 @@ mod tests {
     use crate::test_server::private_dir;
     use caudra_link::transport::{Frames, memory_pair};
     use caudra_link::{
-        AddressKind, CloseCode, HubAddress, HubPin, LinkError, NodeIdentity, TrustState,
+        AddressKind, CloseCode, HubAddress, HubPin, HubTrust, LinkError, Management, NodeIdentity,
+        TrustState,
     };
     use futures_util::future::{self, BoxFuture};
     use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -1678,6 +1692,8 @@ mod tests {
     const TAILNET: &str = "ws://100.64.0.1/link";
     const CONNECT: &str = "wss://hub.example/link";
     const REMOVED: &str = "ws://192.168.1.3/link";
+    const SEEN_HUB: &str = "seen";
+    const OTHER_HUB: &str = "other";
 
     #[test_case(DIRECT, false, vec![DIRECT, TAILNET, CONNECT]; "direct_last_good")]
     #[test_case(TAILNET, false, vec![TAILNET, DIRECT, CONNECT]; "tailnet_last_good")]
@@ -2213,5 +2229,44 @@ mod tests {
         let targets = punchable(addresses(offered), Families::of(addresses(reached)));
 
         assert_eq!(targets, addresses(expected));
+    }
+
+    #[test_case(Some(SEEN_HUB), Management::Managing ; "by_it")]
+    #[test_case(Some(OTHER_HUB), Management::Operational ; "by_another")]
+    #[test_case(None, Management::OptedOut ; "by_none")]
+    fn a_node_tells_a_hub_which_hub_manages_it(managing: Option<&str>, told: Management) {
+        let directory = private_dir();
+        let trust = HubTrust::open(&directory.path().canonicalize().unwrap()).unwrap();
+        for id in [SEEN_HUB, OTHER_HUB] {
+            trust
+                .save(&HubPin {
+                    id: id.to_owned(),
+                    url: DIRECT.to_owned(),
+                    url_kind: AddressKind::Direct,
+                    addresses: Vec::new(),
+                    label: id.to_owned(),
+                    identity: NodeIdentity::generate().unwrap().public().clone(),
+                    state: TrustState::Active,
+                    created_at: 0,
+                    expires_at: None,
+                    revoked_at: None,
+                    management: Management::Operational,
+                })
+                .unwrap();
+        }
+        if let Some(id) = managing {
+            trust.set_management(id, Management::Managing).unwrap();
+        }
+        let seen = trust
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|pin| pin.id == SEEN_HUB)
+            .unwrap();
+
+        let standing = Standing::toward(&seen, trust.managing_hub(0).unwrap());
+
+        assert_eq!(standing.management, told);
+        assert_eq!(standing.tenure.is_some(), told == Management::Managing);
     }
 }

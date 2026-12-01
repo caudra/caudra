@@ -42,6 +42,7 @@ mod pairing;
 #[cfg(not(feature = "web-ui"))]
 mod placeholder;
 mod plain_text;
+mod precondition;
 mod projects;
 mod push;
 mod qr;

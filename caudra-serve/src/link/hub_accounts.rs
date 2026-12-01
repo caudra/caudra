@@ -26,8 +26,7 @@ use caudra_providers::accounts::hub::{
 use caudra_providers::accounts::login_flow::{LoginRequest, Subscription};
 use caudra_storage::accounts::AccountName;
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
-use http::header::{ETAG, IF_MATCH};
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
@@ -35,6 +34,7 @@ use tokio::sync::watch;
 use super::lease_work::Lent;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
+use crate::precondition::{STALE_KIND, if_match_counter, refused, with_etag};
 use crate::routes::AppState;
 
 pub(crate) const HUB_ACCOUNTS_PATH: &str = "/api/nodes/{id}/hub-accounts";
@@ -46,21 +46,18 @@ const HUB_ACCOUNTS_FILE_NAME: &str = "serve/hub-accounts.json";
 const HUB_ACCOUNTS_LIMIT: usize = 1024 * 1024;
 /// The provider whose consumer subscription a hub warns about sharing.
 const SHARED_WARNING_PROVIDER: &str = "anthropic";
-const QUOTE: char = '"';
 const NO_NODE: &str = "No node with this id is paired with this server";
 const NO_NODE_KIND: &str = "unknown_node";
 const REVISION_REQUIRED: &str = "Send the ETag the list was read with in If-Match";
-const REVISION_REQUIRED_KIND: &str = "revision_required";
 const STALE: &str = "The node's hub accounts changed since they were read. Read them again";
-const STALE_KIND: &str = "stale_revision";
 const INVALID_BODY: &str = "Send {\"assigned\": [{\"provider\": ..., \"account\": ...}]}";
 const INVALID_BODY_KIND: &str = "invalid_body";
 const UNKNOWN_ACCOUNT: &str = "The hub stores no account by that name";
 const UNKNOWN_ACCOUNT_KIND: &str = "unknown_account";
 const UNREADABLE: &str = "The hub could not read its accounts; see the server's log";
 const UNREADABLE_KIND: &str = "unreadable";
-const NOT_MANAGED: &str = "This hub does not manage the node, so it lends it no accounts";
-const NOT_MANAGED_KIND: &str = "not_managed";
+const NOT_MANAGING: &str = "This hub does not manage the node, so it lends it no accounts";
+const NOT_MANAGING_KIND: &str = "not_managing";
 const NOT_LEASABLE: &str =
     "A Copilot account signs in with its GitHub token, which a hub never lends";
 const NOT_LEASABLE_KIND: &str = "not_leasable";
@@ -68,7 +65,7 @@ const TOO_MANY: &str = "The list must fit in one link message. Assign fewer acco
 const TOO_MANY_KIND: &str = "too_many_accounts";
 const LIMIT_FIELD: &str = "limit_bytes";
 pub(crate) const LEASE_NOT_ASSIGNED: &str = "not_assigned";
-pub(crate) const LEASE_NOT_MANAGED: &str = "not_managed";
+pub(crate) const LEASE_NOT_MANAGING: &str = "not_managing";
 pub(crate) const LEASE_NOT_LEASABLE: &str = "not_leasable";
 pub(crate) const LEASE_SIGNED_OUT: &str = "signed_out";
 pub(crate) const LEASE_FAILED: &str = "failed";
@@ -487,7 +484,7 @@ fn may_lend(
         return Err(LEASE_NOT_LEASABLE);
     }
     let Some(tenure) = managed_in(links, id).ok().flatten() else {
-        return Err(LEASE_NOT_MANAGED);
+        return Err(LEASE_NOT_MANAGING);
     };
     match AccountName::new(account) {
         Ok(name) if links.hub_accounts.allows(id, &tenure, provider, account) => Ok((name, tenure)),
@@ -540,7 +537,7 @@ pub(super) fn lend(
     if links.hub_accounts.generation(id) != generation {
         let code = match may_lend(links, id, provider, account) {
             Ok((_, still)) if still == tenure => None,
-            Ok(_) => Some(LEASE_NOT_MANAGED),
+            Ok(_) => Some(LEASE_NOT_MANAGING),
             Err(code) => Some(code),
         };
         if let Some(code) = code {
@@ -674,10 +671,6 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-fn refused(status: StatusCode, error: &str, kind: &str) -> Response {
-    (status, Json(json!({ "error": error, "kind": kind }))).into_response()
-}
-
 fn unreadable(error: &dyn std::fmt::Display) -> Response {
     tracing::error!(%error, "could not read the hub's accounts");
     refused(
@@ -692,7 +685,7 @@ pub(super) enum Failure {
     NoNode,
     Stale,
     UnknownAccount,
-    NotManaged,
+    NotManaging,
     NotLeasable,
     TooMany,
     Unreadable(String),
@@ -708,7 +701,7 @@ impl IntoResponse for Failure {
                 UNKNOWN_ACCOUNT,
                 UNKNOWN_ACCOUNT_KIND,
             ),
-            Self::NotManaged => refused(StatusCode::CONFLICT, NOT_MANAGED, NOT_MANAGED_KIND),
+            Self::NotManaging => refused(StatusCode::CONFLICT, NOT_MANAGING, NOT_MANAGING_KIND),
             Self::NotLeasable => refused(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 NOT_LEASABLE,
@@ -769,19 +762,9 @@ async fn replace(
         Ok(links) => Arc::clone(links),
         Err(refusal) => return *refusal,
     };
-    let Some(expected) = headers
-        .get(IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().trim_matches(QUOTE).to_owned())
-    else {
-        return refused(
-            StatusCode::PRECONDITION_REQUIRED,
-            REVISION_REQUIRED,
-            REVISION_REQUIRED_KIND,
-        );
-    };
-    let Ok(expected) = expected.parse::<u64>() else {
-        return Failure::Stale.into_response();
+    let expected = match if_match_counter(&headers) {
+        Ok(expected) => expected,
+        Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
     };
     let Ok(Replace { assigned }) = serde_json::from_slice::<Replace>(&body) else {
         return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND);
@@ -791,7 +774,7 @@ async fn replace(
             known_node(&links, &id)?;
             let tenure = managed_in(&links, &id)?;
             if !assigned.is_empty() && tenure.is_none() {
-                return Err(Failure::NotManaged);
+                return Err(Failure::NotManaging);
             }
             let stored = vault(&links.store)?;
             if !assigned.iter().all(|wanted| {
@@ -826,14 +809,7 @@ async fn replace(
 
 fn answer(answered: Result<Result<HubAccountsReply, Failure>, LinkError>) -> Response {
     match answered {
-        Ok(Ok(reply)) => {
-            let etag = HeaderValue::from_str(&format!("{QUOTE}{}{QUOTE}", reply.revision)).ok();
-            let mut response = Json(reply).into_response();
-            if let Some(etag) = etag {
-                response.headers_mut().insert(ETAG, etag);
-            }
-            response
-        }
+        Ok(Ok(reply)) => with_etag(&reply.revision.clone(), Json(reply)),
         Ok(Err(failure)) => failure.into_response(),
         Err(error) => unreadable(&error),
     }

@@ -22,7 +22,7 @@ use test_case::test_case;
 
 use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
 use crate::instance::SERVE_DIRECTORY;
-use crate::link::hub_accounts::{Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGED, fits};
+use crate::link::hub_accounts::{Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits};
 use crate::link::hub_leases::HubLeases;
 use crate::manage::Managers;
 use crate::test_server::Reply;
@@ -53,7 +53,7 @@ const ROTATED_KEY: &str = "sk-or-canary-rotated";
 const MANAGED_FIELD: &str = "managed";
 const LEASABLE_FIELD: &str = "leasable";
 const LIMIT_FIELD: &str = "limit_bytes";
-const NOT_MANAGED_KIND: &str = "not_managed";
+const NOT_MANAGING_KIND: &str = "not_managing";
 const NOT_LEASABLE_KIND: &str = "not_leasable";
 const TOO_MANY_KIND: &str = "too_many_accounts";
 const NEVER_SET: &str = "the node's pins stayed busy";
@@ -544,7 +544,7 @@ fn a_node_the_hub_does_not_manage_is_given_no_hub_accounts() {
 
     assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
     let body: Value = serde_json::from_str(&refused.body).unwrap();
-    assert_eq!(body[KIND_FIELD], NOT_MANAGED_KIND);
+    assert_eq!(body[KIND_FIELD], NOT_MANAGING_KIND);
 }
 
 /// Once the node no longer lets the hub manage it, the hub lends nothing
@@ -570,7 +570,10 @@ fn handing_management_away_withdraws_every_hub_account() {
     let refused = leases
         .lease(&hub, SUBSCRIPTION_PROVIDER, &work_name(), None)
         .unwrap_err();
-    assert!(refused.to_string().contains(LEASE_NOT_MANAGED), "{refused}");
+    assert!(
+        refused.to_string().contains(LEASE_NOT_MANAGING),
+        "{refused}"
+    );
     let listed = read(&linked.rig, &linked.id);
     assert!(assigned(&listed).is_empty(), "{}", listed.body);
 }

@@ -34,10 +34,11 @@ use tokio::runtime::Handle;
 use tokio::task;
 use tokio::time::{self, Instant};
 
-use super::settings::{INVALID_BODY_KIND, refused};
+use super::settings::INVALID_BODY_KIND;
 use super::{ManageGuard, ManageRefusal};
 use crate::auth::Principal;
 use crate::node::NodeState;
+use crate::precondition::refused;
 
 pub(crate) const LOGINS_PATH: &str = "/manage/logins";
 pub(crate) const LOGIN_PATH: &str = "/manage/logins/{id}";
@@ -435,15 +436,11 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
 }
 
 fn unknown() -> Response {
-    refused(StatusCode::NOT_FOUND, NO_LOGIN.to_owned(), NO_LOGIN_KIND)
+    refused(StatusCode::NOT_FOUND, NO_LOGIN, NO_LOGIN_KIND)
 }
 
 fn too_many() -> Response {
-    refused(
-        StatusCode::TOO_MANY_REQUESTS,
-        TOO_MANY.to_owned(),
-        TOO_MANY_KIND,
-    )
+    refused(StatusCode::TOO_MANY_REQUESTS, TOO_MANY, TOO_MANY_KIND)
 }
 
 fn panicked(error: &task::JoinError) -> Response {
@@ -491,20 +488,12 @@ async fn start(
     body: Bytes,
 ) -> Response {
     let Ok(asked) = serde_json::from_slice::<Begin>(&body) else {
-        return refused(
-            StatusCode::BAD_REQUEST,
-            INVALID_BEGIN.to_owned(),
-            INVALID_BODY_KIND,
-        );
+        return refused(StatusCode::BAD_REQUEST, INVALID_BEGIN, INVALID_BODY_KIND);
     };
     let request = match request(&asked) {
         Ok(request) => request,
         Err(why) => {
-            return refused(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                why.to_owned(),
-                UNSUPPORTED_KIND,
-            );
+            return refused(StatusCode::UNPROCESSABLE_ENTITY, why, UNSUPPORTED_KIND);
         }
     };
     if let Some(notice) = request.notice().filter(|_| !asked.notice_accepted) {
@@ -573,11 +562,7 @@ async fn finish(
     body: Bytes,
 ) -> Response {
     let Ok(answer) = serde_json::from_slice::<Finish>(&body) else {
-        return refused(
-            StatusCode::BAD_REQUEST,
-            INVALID_FINISH.to_owned(),
-            INVALID_BODY_KIND,
-        );
+        return refused(StatusCode::BAD_REQUEST, INVALID_FINISH, INVALID_BODY_KIND);
     };
     let Some(login) = state.accounts.logins.owned(&id, &Owner::of(&principal)) else {
         return unknown();

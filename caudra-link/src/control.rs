@@ -152,8 +152,9 @@ pub struct Hello {
     pub policy: Policy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<NodeLabel>,
-    /// Whether the node lets the hub it links to manage it, as its pin of
-    /// that hub says. Nothing reads it in a hub's own hello.
+    /// Which hub manages the node: the one it links to (`Managing`),
+    /// another (`Operational`), or none (`OptedOut`). Nothing reads it in a
+    /// hub's own hello.
     pub management: Management,
     /// The tenure of the hub's management of the node, while it manages
     /// it. A hub binds what it gives the node to it.
@@ -508,7 +509,7 @@ pub enum LeaseOutcome {
     /// Lent in the tenure `tenure` of the hub's management of the node,
     /// which the node keeps only while that tenure lasts.
     Granted { grant: LeaseGrant, tenure: Locator },
-    /// `code` says why: `not_assigned`, `not_managed`, `not_leasable`,
+    /// `code` says why: `not_assigned`, `not_managing`, `not_leasable`,
     /// `signed_out`, `failed`, or `busy`, which asks the node to try again
     /// later.
     Refused { code: String },
@@ -647,8 +648,9 @@ pub enum Message {
     SignedIn {
         devices: Vec<String>,
     },
-    /// Whether the node lets the hub manage it now, and in which tenure,
-    /// told by the node each time either changes after the hello.
+    /// Which hub manages the node now, as [`Hello::management`] tells it,
+    /// and the tenure, told by the node each time either changes after the
+    /// hello.
     Management {
         management: Management,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,7 +1,6 @@
 import { ZodError } from "zod"
 
 import type { Accounts } from "@/accounts/api"
-import { featureNotice } from "@/connection/compatibility"
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -10,13 +9,13 @@ import type { LinkedNode } from "@/nodes/api"
 /** How many machines the page asks for their accounts at once. */
 export const NODES_AT_ONCE = 4
 const NODE_OFFLINE_STATUS = 503
-const NOT_FOUND_STATUS = 404
 const NOT_MANAGING_KIND = "not_managing"
 
 export const NODE_OFFLINE = "Offline. Its accounts show once it links again."
 export const NODE_INCOMPATIBLE = "This node runs a Caudra this server cannot link with. Update Caudra on both machines."
 export const NOT_MANAGED = "Another server manages this node."
-export const MANAGEMENT_OFF = "This node does not let a server manage it. Run caudra link manage on it to hand it to this one."
+export const MANAGEMENT_OFF = "No server manages this node. Run caudra link manage on it to hand it to this one."
+export const NO_LONGER_MANAGED = "This server no longer manages this node."
 export const UNREADABLE = "The server returned unreadable account data."
 
 export interface AccountsClient {
@@ -66,13 +65,11 @@ function skipReason(node: LinkedNode): string | null {
   return node.online ? null : NODE_OFFLINE
 }
 
-/** What a failed read of `node`'s accounts tells the user. Only the server's own machine can lack the route: a
- * node old enough to lack it speaks another wire version, which the hub lists as incompatible and this skips. */
-export function accountsProblem(cause: unknown, node: NodeId): AccountsProblem {
+/** What a failed read of a machine's accounts tells the user. */
+function accountsProblem(cause: unknown): AccountsProblem {
   if (cause instanceof Refused) {
     if (cause.status === NODE_OFFLINE_STATUS) return { text: NODE_OFFLINE, failed: false }
-    if (cause.status === NOT_FOUND_STATUS && node === SELF_NODE) return { text: featureNotice("account usage"), failed: false }
-    if (refusedKind(cause.details) === NOT_MANAGING_KIND) return { text: NOT_MANAGED, failed: false }
+    if (refusedKind(cause.details) === NOT_MANAGING_KIND) return { text: NO_LONGER_MANAGED, failed: false }
   }
   const text = cause instanceof ZodError || cause instanceof SyntaxError ? UNREADABLE : `Could not load account usage: ${errorMessage(cause)}`
   return { text, failed: true }
@@ -124,7 +121,7 @@ export function readAccounts(
       const accounts = await client.list(node, signal)
       return { node, label, accounts, readAt: now(), problem: null }
     } catch (cause) {
-      return { ...kept, problem: accountsProblem(cause, node) }
+      return { ...kept, problem: accountsProblem(cause) }
     }
   }
   return eachAtMost(sources, NODES_AT_ONCE, async (source) => {

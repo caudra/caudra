@@ -23,25 +23,21 @@ use caudra_config::link_limits::{
 };
 use caudra_link::{HubTrust, LinkError};
 use caudra_storage::private_file::PrivateFileError;
-use http::header::{ETAG, IF_MATCH};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task::{self, JoinError};
 
-use super::settings::{
-    INVALID_BODY_KIND, INVALID_KIND, KEYS_HEADER, REVISION_REQUIRED_KIND, STALE_KIND,
-    WRITE_FAILED_KIND, quoted, refused,
-};
+use super::settings::{INVALID_BODY_KIND, INVALID_KIND, KEYS_HEADER, WRITE_FAILED_KIND};
 use super::{LOCK_UNAVAILABLE_KIND, ManageGuard, ManageRefusal, Managers};
 use crate::link::limits_in_force;
 use crate::node::NodeState;
+use crate::precondition::{STALE_KIND, if_match_counter, refused, with_etag};
 
 pub(crate) const LIMITS_PATH: &str = "/manage/limits";
 /// The operations [`super::Capabilities`] lists for these routes.
 pub(super) const READ_OPERATION: &str = "limits.read";
 pub(super) const WRITE_OPERATION: &str = "limits.write";
 const KEYS_SEPARATOR: &str = ",";
-const QUOTE: char = '"';
 const REVISION_REQUIRED: &str = "Send the ETag the limits were read with in If-Match";
 const STALE: &str =
     "The link limits changed since they were read. Read them again and make the change again";
@@ -50,7 +46,7 @@ const RELATIVE_ROOT: &str = "Each root must be an absolute path";
 const UNRESOLVED_ROOT: &str = "A root does not exist on this node";
 const UNREADABLE: &str = "This node's link limits file does not load, so it cannot be changed here";
 const NOT_MOVED: &str = "This node's caudra.toml still sets its link limits under [link]. Start Caudra on the node, or run caudra config migrate there, to move them";
-const UNREADABLE_KIND: &str = "limits_unreadable";
+const UNREADABLE_KIND: &str = "unreadable";
 const WRITE_FAILED: &str = "The node could not save its link limits";
 const NOT_SAVED: &str = "link limits not saved";
 const MANAGED_ELSEWHERE: &str = "Another hub manages this machine and sets its link limits";
@@ -125,7 +121,7 @@ impl IntoResponse for Failure {
             Self::Refused(refusal) => refusal.into_response(),
             Self::ManagedElsewhere => refused(
                 StatusCode::CONFLICT,
-                MANAGED_ELSEWHERE.to_owned(),
+                MANAGED_ELSEWHERE,
                 MANAGED_ELSEWHERE_KIND,
             ),
             Self::Invalid(problem) => (
@@ -156,26 +152,12 @@ async fn write(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(expected) = headers.get(IF_MATCH) else {
-        return refused(
-            StatusCode::PRECONDITION_REQUIRED,
-            REVISION_REQUIRED.to_owned(),
-            REVISION_REQUIRED_KIND,
-        );
-    };
-    let Some(expected) = strong_revision(expected) else {
-        return refused(
-            StatusCode::PRECONDITION_FAILED,
-            STALE.to_owned(),
-            STALE_KIND,
-        );
+    let expected = match if_match_counter(&headers) {
+        Ok(expected) => expected,
+        Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
     };
     let Ok(Patch { limits }) = serde_json::from_slice::<Patch>(&body) else {
-        return refused(
-            StatusCode::BAD_REQUEST,
-            INVALID_BODY.to_owned(),
-            INVALID_BODY_KIND,
-        );
+        return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND);
     };
     let committed = task::spawn_blocking(move || {
         let mut touched = limits.set_keys().collect::<Vec<_>>();
@@ -192,20 +174,6 @@ async fn write(
         response.headers_mut().insert(KEYS_HEADER, keys);
     }
     response
-}
-
-/// The revision a strong `If-Match` validator names, written as the read's
-/// `ETag`: quoted, never weak.
-fn strong_revision(value: &HeaderValue) -> Option<u64> {
-    let named = value
-        .to_str()
-        .ok()?
-        .strip_prefix(QUOTE)?
-        .strip_suffix(QUOTE)?;
-    named
-        .parse::<u64>()
-        .ok()
-        .filter(|revision| revision.to_string() == named)
 }
 
 /// Saves `limits` as the requester's set while the store is at revision
@@ -324,7 +292,7 @@ fn reply(
 
 fn answer(answered: Result<Result<LimitsReply, Failure>, JoinError>) -> Response {
     match answered {
-        Ok(Ok(reply)) => ([(ETAG, quoted(&reply.revision))], Json(reply)).into_response(),
+        Ok(Ok(reply)) => with_etag(&reply.revision.clone(), Json(reply)),
         Ok(Err(failure)) => failure.into_response(),
         Err(error) => {
             tracing::error!(%error, "a link limits request did not finish");
@@ -353,29 +321,25 @@ fn problem(limits: &LinkLimits) -> Option<Problem> {
 
 fn refusal(error: &LimitsError) -> Response {
     match error {
-        LimitsError::Stale => refused(
-            StatusCode::PRECONDITION_FAILED,
-            STALE.to_owned(),
-            STALE_KIND,
-        ),
+        LimitsError::Stale => refused(StatusCode::PRECONDITION_FAILED, STALE, STALE_KIND),
         LimitsError::RelativeRoot(_) => refused(
             StatusCode::UNPROCESSABLE_ENTITY,
-            RELATIVE_ROOT.to_owned(),
+            RELATIVE_ROOT,
             INVALID_KIND,
         ),
         LimitsError::NotMoved => {
             tracing::warn!(%error, "{NOT_SAVED}");
-            refused(StatusCode::CONFLICT, NOT_MOVED.to_owned(), UNREADABLE_KIND)
+            refused(StatusCode::CONFLICT, NOT_MOVED, UNREADABLE_KIND)
         }
         LimitsError::Corrupt | LimitsError::Version(_) | LimitsError::Legacy(_) => {
             tracing::warn!(%error, "{NOT_SAVED}");
-            refused(StatusCode::CONFLICT, UNREADABLE.to_owned(), UNREADABLE_KIND)
+            refused(StatusCode::CONFLICT, UNREADABLE, UNREADABLE_KIND)
         }
         LimitsError::File(PrivateFileError::Busy | PrivateFileError::LockUnavailable(_)) => {
             tracing::warn!(%error, "{NOT_SAVED}");
             refused(
                 StatusCode::SERVICE_UNAVAILABLE,
-                LOCK_UNAVAILABLE.to_owned(),
+                LOCK_UNAVAILABLE,
                 LOCK_UNAVAILABLE_KIND,
             )
         }
@@ -383,7 +347,7 @@ fn refusal(error: &LimitsError) -> Response {
             tracing::error!(%error, "{NOT_SAVED}");
             refused(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                WRITE_FAILED.to_owned(),
+                WRITE_FAILED,
                 WRITE_FAILED_KIND,
             )
         }

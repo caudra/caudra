@@ -28,7 +28,6 @@ use caudra_config::settings::{
 };
 use caudra_config::settings_file::{GlobalSettingsFile, ProjectSettings};
 use caudra_storage::private_file::FileRevision;
-use http::header::{ETAG, IF_MATCH};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::task;
@@ -36,6 +35,7 @@ use tokio::task;
 use super::{LOCK_UNAVAILABLE_KIND, ManageGuard};
 use crate::Access;
 use crate::node::NodeState;
+use crate::precondition::{STALE_KIND, if_match, refused, with_etag};
 use crate::projects::Projects;
 
 pub(crate) const SCHEMA_PATH: &str = "/manage/settings/schema";
@@ -47,12 +47,10 @@ pub(super) const WRITE_OPERATION: &str = "settings.write";
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 /// Names the keys a write named, each a key the node knows, so the hub's
 /// audit names them without reading the body that carries their values.
-pub(crate) const KEYS_HEADER: &str = "caudra-setting-keys";
+pub(crate) const KEYS_HEADER: &str = "caudra-changed-keys";
 const KEYS_SEPARATOR: &str = ",";
 /// The revision of a global file that does not exist yet.
 const MISSING_REVISION: &str = "none";
-const WEAK_PREFIX: &str = "W/";
-const QUOTE: char = '"';
 const NO_CONFIG_DIRECTORY: &str =
     "This node cannot resolve its configuration directory, so it has no global caudra.toml";
 const NO_CONFIG_DIRECTORY_KIND: &str = "no_config_directory";
@@ -67,10 +65,8 @@ const UNPARSEABLE_KIND: &str = "config_unparseable";
 const UNPARSEABLE: &str = "The global caudra.toml does not load, so it cannot be edited here";
 const PENDING_KIND: &str = "migration_pending";
 const REVISION_REQUIRED: &str = "Send the revision the settings were read at in If-Match";
-pub(super) const REVISION_REQUIRED_KIND: &str = "revision_required";
 const STALE: &str =
     "The settings changed since they were read. Read them again and make the change again";
-pub(super) const STALE_KIND: &str = "stale_revision";
 const INVALID_BODY: &str = "Send {\"edits\": [...]} with at least one set or unset";
 pub(super) const INVALID_BODY_KIND: &str = "invalid_body";
 const INVALID: &str = "Some changes do not fit their keys, so none was saved";
@@ -208,7 +204,7 @@ async fn read(
     let Some(path) = state.config_path.clone() else {
         return refused(
             StatusCode::SERVICE_UNAVAILABLE,
-            NO_CONFIG_DIRECTORY.to_owned(),
+            NO_CONFIG_DIRECTORY,
             NO_CONFIG_DIRECTORY_KIND,
         );
     };
@@ -225,15 +221,14 @@ async fn read(
             command_line: CommandLine::of_process(),
         };
         let settings = envelopes(&file, project_settings.as_ref(), &revision, &overrides);
-        Ok((
-            [(ETAG, quoted(&revision))],
+        Ok(with_etag(
+            &revision.clone(),
             Json(SettingsReply {
                 revision,
                 project,
                 settings,
             }),
-        )
-            .into_response())
+        ))
     })
     .await;
     match answered {
@@ -256,7 +251,7 @@ fn project_file(projects: &Projects, root: &str) -> Result<ProjectSettings, Box<
             tracing::warn!(%error, "projects unreadable for a settings read");
             Box::new(refused(
                 StatusCode::NOT_FOUND,
-                UNKNOWN_PROJECT.to_owned(),
+                UNKNOWN_PROJECT,
                 UNKNOWN_PROJECT_KIND,
             ))
         })?
@@ -272,7 +267,7 @@ fn project_file(projects: &Projects, root: &str) -> Result<ProjectSettings, Box<
     if !listed {
         return Err(Box::new(refused(
             StatusCode::NOT_FOUND,
-            UNKNOWN_PROJECT.to_owned(),
+            UNKNOWN_PROJECT,
             UNKNOWN_PROJECT_KIND,
         )));
     }
@@ -286,7 +281,7 @@ fn project_file(projects: &Projects, root: &str) -> Result<ProjectSettings, Box<
         Some(roots) => roots.resolve(&path).ok_or_else(|| {
             Box::new(refused(
                 StatusCode::FORBIDDEN,
-                OUTSIDE_ROOTS.to_owned(),
+                OUTSIDE_ROOTS,
                 OUTSIDE_ROOTS_KIND,
             ))
         })?,
@@ -295,7 +290,7 @@ fn project_file(projects: &Projects, root: &str) -> Result<ProjectSettings, Box<
     ProjectSettings::load(&path).map_err(|_| {
         Box::new(refused(
             StatusCode::CONFLICT,
-            PROJECT_UNREADABLE.to_owned(),
+            PROJECT_UNREADABLE,
             PROJECT_UNREADABLE_KIND,
         ))
     })
@@ -391,27 +386,20 @@ async fn write(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(expected) = if_match(&headers) else {
-        return refused(
-            StatusCode::PRECONDITION_REQUIRED,
-            REVISION_REQUIRED.to_owned(),
-            REVISION_REQUIRED_KIND,
-        );
+    let expected = match if_match(&headers) {
+        Ok(expected) => expected.to_owned(),
+        Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
     };
     let edits = match serde_json::from_slice::<Patch>(&body) {
         Ok(Patch { edits }) if !edits.is_empty() => edits,
         _ => {
-            return refused(
-                StatusCode::BAD_REQUEST,
-                INVALID_BODY.to_owned(),
-                INVALID_BODY_KIND,
-            );
+            return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND);
         }
     };
     let Some(path) = state.config_path.clone() else {
         return refused(
             StatusCode::SERVICE_UNAVAILABLE,
-            NO_CONFIG_DIRECTORY.to_owned(),
+            NO_CONFIG_DIRECTORY,
             NO_CONFIG_DIRECTORY_KIND,
         );
     };
@@ -419,10 +407,7 @@ async fn write(
     let committed =
         task::spawn_blocking(move || guard.commit(|| commit(&path, &expected, edits))).await;
     let mut response = match committed {
-        Ok(Ok(Ok(written))) => {
-            let revision = quoted(&written.revision);
-            ([(ETAG, revision)], Json(written)).into_response()
-        }
+        Ok(Ok(Ok(written))) => with_etag(&written.revision.clone(), Json(written)),
         Ok(Ok(Err(error))) => error.into_response(),
         Ok(Err(refusal)) => refusal.into_response(),
         Err(error) => {
@@ -516,11 +501,7 @@ fn named_keys(edits: &[SettingEdit]) -> String {
 impl IntoResponse for WriteError {
     fn into_response(self) -> Response {
         match self {
-            Self::Stale => refused(
-                StatusCode::PRECONDITION_FAILED,
-                STALE.to_owned(),
-                STALE_KIND,
-            ),
+            Self::Stale => refused(StatusCode::PRECONDITION_FAILED, STALE, STALE_KIND),
             Self::Invalid(errors) => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(Refusal {
@@ -537,14 +518,12 @@ impl IntoResponse for WriteError {
 
 fn settings_refusal(error: SettingsError) -> Response {
     match error {
-        SettingsError::UnknownKey { .. } | SettingsError::Invalid { .. } => refused(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            INVALID.to_owned(),
-            INVALID_KIND,
-        ),
+        SettingsError::UnknownKey { .. } | SettingsError::Invalid { .. } => {
+            refused(StatusCode::UNPROCESSABLE_ENTITY, INVALID, INVALID_KIND)
+        }
         SettingsError::Refused => refused(
             StatusCode::UNPROCESSABLE_ENTITY,
-            SettingsError::Refused.to_string(),
+            &SettingsError::Refused.to_string(),
             REFUSED_KIND,
         ),
         SettingsError::File(GlobalFileError::File(AtomicFileError::Conflict { .. })) => {
@@ -559,24 +538,20 @@ fn settings_refusal(error: SettingsError) -> Response {
 fn unloaded(error: &GlobalFileError) -> Response {
     match error {
         GlobalFileError::Unparseable { .. } => {
-            refused(StatusCode::CONFLICT, error.to_string(), UNPARSEABLE_KIND)
+            refused(StatusCode::CONFLICT, &error.to_string(), UNPARSEABLE_KIND)
         }
         GlobalFileError::Format(MigrationError::Pending { .. }) => {
-            refused(StatusCode::CONFLICT, error.to_string(), PENDING_KIND)
+            refused(StatusCode::CONFLICT, &error.to_string(), PENDING_KIND)
         }
         GlobalFileError::Format(_) | GlobalFileError::Invalid { .. } => {
             tracing::warn!("{NOT_SAVED}: the global caudra.toml does not load");
-            refused(
-                StatusCode::CONFLICT,
-                UNPARSEABLE.to_owned(),
-                UNPARSEABLE_KIND,
-            )
+            refused(StatusCode::CONFLICT, UNPARSEABLE, UNPARSEABLE_KIND)
         }
         GlobalFileError::File(error @ AtomicFileError::LockUnavailable { .. }) => {
             tracing::warn!(%error, "{NOT_SAVED}");
             refused(
                 StatusCode::SERVICE_UNAVAILABLE,
-                LOCK_UNAVAILABLE.to_owned(),
+                LOCK_UNAVAILABLE,
                 LOCK_UNAVAILABLE_KIND,
             )
         }
@@ -584,23 +559,11 @@ fn unloaded(error: &GlobalFileError) -> Response {
             tracing::error!(%error, "{NOT_SAVED}");
             refused(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                WRITE_FAILED.to_owned(),
+                WRITE_FAILED,
                 WRITE_FAILED_KIND,
             )
         }
     }
-}
-
-pub(super) fn refused(status: StatusCode, error: String, kind: &'static str) -> Response {
-    (
-        status,
-        Json(Refusal {
-            error,
-            kind,
-            errors: Vec::new(),
-        }),
-    )
-        .into_response()
 }
 
 /// The revision a client names the global file at, as its ETag carries it.
@@ -614,18 +577,6 @@ fn etag(revision: &FileRevision) -> String {
     }
 }
 
-pub(super) fn quoted(revision: &str) -> HeaderValue {
-    HeaderValue::from_str(&format!("{QUOTE}{revision}{QUOTE}"))
-        .unwrap_or_else(|_| HeaderValue::from_static(MISSING_REVISION))
-}
-
-/// The revision `If-Match` names, quoted or not.
-pub(super) fn if_match(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(IF_MATCH)?.to_str().ok()?.trim();
-    let value = value.strip_prefix(WEAK_PREFIX).unwrap_or(value);
-    Some(value.trim_matches(QUOTE).to_owned()).filter(|revision| !revision.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -637,6 +588,7 @@ mod tests {
     use caudra_config::settings::SettingValue;
     use caudra_config::{ConfigField, ConfigValue, PROJECT_DIR};
     use http::Method;
+    use http::header::{ETAG, IF_MATCH};
     use reqwest::RequestBuilder;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -647,6 +599,7 @@ mod tests {
 
     use super::*;
     use crate::SERVE_LIMITS;
+    use crate::precondition::REVISION_REQUIRED_KIND;
     use crate::projects::PROJECTS_PATH;
     use crate::roots::Roots;
     use crate::test_server::{Reply, TestServer, projects_of, self_path};

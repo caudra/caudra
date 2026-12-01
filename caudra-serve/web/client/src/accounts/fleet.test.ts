@@ -9,6 +9,7 @@ import {
   MANAGEMENT_OFF,
   NODE_INCOMPATIBLE,
   NODE_OFFLINE,
+  NO_LONGER_MANAGED,
   NODES_AT_ONCE,
   NOT_MANAGED,
   readAccounts,
@@ -17,7 +18,6 @@ import {
   type AccountsClient,
   type AccountsSource,
 } from "@/accounts/fleet"
-import { featureNotice } from "@/connection/compatibility"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
@@ -96,16 +96,8 @@ test("each machine answers on its own: one that fails or is missing the route le
   ])
 })
 
-test("a server too old for account usage says so for its own machine", async () => {
-  const { accounts } = client({ [SELF_NODE]: async () => { throw new Refused("Not found", NOT_FOUND) } })
-
-  const [own] = await readAccounts(accounts, [source(SELF_NODE, HUB)], [], false)
-
-  expect(own!.problem).toEqual({ text: featureNotice("account usage"), failed: false })
-})
-
 test.each([
-  ["a refusal of management", new Refused("not managing", FORBIDDEN, { error: "x", kind: "not_managing" }), { text: NOT_MANAGED, failed: false }],
+  ["a refusal of management", new Refused("not managing", FORBIDDEN, { error: "x", kind: "not_managing" }), { text: NO_LONGER_MANAGED, failed: false }],
   ["unreadable data", new ZodError([]), { text: UNREADABLE, failed: true }],
   ["a network error", new Error("reset"), { text: "Could not load account usage: reset", failed: true }],
 ])("%s keeps what the machine listed before", async (_, cause, problem) => {
