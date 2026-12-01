@@ -638,6 +638,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use caudra_config::decisions::FeatureMode;
     use caudra_config::{
@@ -655,7 +656,7 @@ mod tests {
     use crate::StoredSession;
     use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened};
     use crate::cancel::{CancelToken, CancelTrigger};
-    use crate::code::gateway::{Gateway, RESUMED_SUFFIX};
+    use crate::code::gateway::{Gateway, LOST_READ_BACKOFF_FIRST, RESUMED_SUFFIX};
     use crate::code::hosted::hosted_module;
     use crate::code::js::JsRunner;
     use crate::code::runner::{
@@ -976,6 +977,10 @@ mod tests {
         fn replay_safe(&self, call: &ScriptCall) -> bool {
             self.gateway.replay_safe(call)
         }
+
+        fn read(&self) -> Vec<String> {
+            self.gateway.read()
+        }
     }
 
     /// The requester's gateway in build mode without prompts, tapped as [`Tapped`] says: the
@@ -987,6 +992,11 @@ mod tests {
     ) -> (Arc<Tapped>, flume::Receiver<Value>) {
         let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
         ctx.cancel = cancel;
+        tapped_in(ctx, crash)
+    }
+
+    /// [`tapped`] on `ctx`.
+    fn tapped_in(ctx: ToolContext, crash: bool) -> (Arc<Tapped>, flume::Receiver<Value>) {
         let gateway = Gateway::new(
             ctx.clone(),
             vec![Arc::new(MessagingModule::for_session(&ctx))],
@@ -1662,6 +1672,46 @@ mod tests {
         });
     }
 
+    /// `help("messaging")` settled before a crash counts as read on resume, so the first live
+    /// call of a member it showed runs instead of meeting the read-first gate.
+    #[test]
+    fn help_settled_before_a_crash_lets_a_live_member_call_run() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let state = fixture.state();
+            let snippet = format!(
+                "await help({MESSAGING_MODULE:?});\ntry {{ await messaging.commission({ASSIGNEE_TARGET:?}, {TEXT:?}, {{ wait: true }}); }} catch {{}}\ntry {{ await messaging.publish({TEXT:?}, {{ topic: {TOPIC_NAME:?} }}); return null; }} catch (error) {{ return (error as HostError).code; }}"
+            );
+            let (ctx, ..) = fixture.restarted(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (host, reported) = tapped_in(ctx, true);
+            let session = fixture.requester.session_id();
+            future::or(
+                async {
+                    run_code(host, CancelToken::none(), Some(&state), session, &snippet).await;
+                },
+                async {
+                    reported.recv_async().await.unwrap();
+                },
+            )
+            .await;
+            let [run] = SessionDatabase::open(&state)
+                .unwrap()
+                .running_script_runs(session)
+                .unwrap()
+                .try_into()
+                .unwrap();
+
+            let (ctx, _, events) =
+                fixture.restarted(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let gateway = Gateway::new(
+                ctx.clone(),
+                vec![Arc::new(MessagingModule::for_session(&ctx))],
+            );
+            let output = resume_run(&gateway, events, &state, run.run_id, snippet).await;
+            assert_eq!(output.result, Value::Null, "{output:?}");
+        });
+    }
+
     /// A resumed wait whose member the profile turned off since rejects with the module's
     /// reason, not as a call that is not durable.
     #[test]
@@ -1896,10 +1946,15 @@ mod tests {
             let module = Arc::new(Rereading::new(&ctx, COMMISSION_NAME, cancel_at));
             *module.trigger.lock().unwrap() = Some(trigger);
             let gateway = Gateway::new(ctx, vec![module.clone()]);
+            let started = Instant::now();
             let error = reattached(&gateway, id, timeout).await.unwrap_err();
             assert_eq!(error.code, Some(expected), "{error:?}");
             let waits = module.waits.load(Ordering::SeqCst);
-            assert!((2..=MOST_BACKED_OFF_WAITS).contains(&waits), "{waits}");
+            assert!((1..=MOST_BACKED_OFF_WAITS).contains(&waits), "{waits}");
+            let paused: Duration = (1..waits)
+                .map(|tried| LOST_READ_BACKOFF_FIRST * (1 << (tried - 1)))
+                .sum();
+            assert!(started.elapsed() >= paused, "{waits} waits without pausing");
         });
     }
 

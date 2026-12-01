@@ -91,7 +91,7 @@ const DURABLE_REPLAY_SAFE: &str = "a durable call's start must not be replay-saf
 const TIMEOUT_GRACE: Duration = Duration::from_secs(1);
 /// How long a durable call waits before it reads again after its outcome read was lost, doubled
 /// on each loss up to [`LOST_READ_BACKOFF_MOST`].
-const LOST_READ_BACKOFF_FIRST: Duration = Duration::from_millis(250);
+pub(super) const LOST_READ_BACKOFF_FIRST: Duration = Duration::from_millis(250);
 const LOST_READ_BACKOFF_MOST: Duration = Duration::from_secs(30);
 const NO_RUNNER: &str =
     "The `code` tool is unavailable: no code runner is installed in this process";

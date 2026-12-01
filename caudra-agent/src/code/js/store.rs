@@ -5,7 +5,7 @@
 //! their own. Only a run that returns keeps what it stored; any other ending hands on the store it
 //! started from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_storage::sessions::SessionError;
@@ -131,19 +131,37 @@ pub(super) fn lock(shared: &SharedState) -> MutexGuard<'_, Shared> {
 pub(super) trait RunJournal: JournalSink<Error = SessionError> + Send {
     /// How the run ended, with the store it ended on, which the next run starts from.
     fn end(&mut self, ending: &Ending, store: &str) -> Result<(), SessionError>;
+    /// A settlement, with the references the agent was shown since the last one recorded.
+    fn settled_reading(
+        &mut self,
+        call: CallId,
+        settlement: &Settlement,
+        read: Vec<String>,
+    ) -> Result<(), SessionError>;
 }
 
 impl RunJournal for StoredJournal {
     fn end(&mut self, ending: &Ending, store: &str) -> Result<(), SessionError> {
         self.finish_with_store(ending, Some(store))
     }
+
+    fn settled_reading(
+        &mut self,
+        call: CallId,
+        settlement: &Settlement,
+        read: Vec<String>,
+    ) -> Result<(), SessionError> {
+        StoredJournal::settled_reading(self, call, settlement, read)
+    }
 }
 
-/// Journals a run when it keeps a journal, keeping the store it ends on beside it.
+/// Journals a run when it keeps a journal, keeping the store it ends on beside it, and with each
+/// settlement the references the agent was shown beyond `read`, those already journaled.
 pub(super) struct CodeSink {
     pub(super) journal: Option<Box<dyn RunJournal>>,
     pub(super) shared: SharedState,
     pub(super) status: Arc<Status>,
+    pub(super) read: BTreeSet<String>,
 }
 
 impl JournalSink for CodeSink {
@@ -162,9 +180,19 @@ impl JournalSink for CodeSink {
     }
 
     fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), SessionError> {
-        self.journal
-            .as_mut()
-            .map_or(Ok(()), |journal| journal.settled(call, settlement))
+        let Some(journal) = self.journal.as_mut() else {
+            return Ok(());
+        };
+        let added: Vec<String> = self
+            .status
+            .host
+            .read()
+            .into_iter()
+            .filter(|reference| !self.read.contains(reference))
+            .collect();
+        journal.settled_reading(call, settlement, added.clone())?;
+        self.read.extend(added);
+        Ok(())
     }
 
     fn finish(&mut self, ending: &Ending) -> Result<(), SessionError> {

@@ -120,6 +120,15 @@ impl RunJournal for Memory {
     fn end(&mut self, _ending: &Ending, _store: &str) -> Result<(), SessionError> {
         Ok(())
     }
+
+    fn settled_reading(
+        &mut self,
+        call: CallId,
+        settlement: &Settlement,
+        _read: Vec<String>,
+    ) -> Result<(), SessionError> {
+        self.settled(call, settlement)
+    }
 }
 
 /// One attempt at a run: what it output, the journal it ended with and after each write, and the
@@ -183,6 +192,7 @@ fn attempt(javascript: &str, journal: Journal) -> Attempt {
         shared: Shared::new(store),
         namespaces,
         gone: Vec::new(),
+        read: Vec::new(),
         host,
         status,
         cancel: CancelToken::none(),

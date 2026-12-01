@@ -50,6 +50,8 @@ const WRITE: &str = "write";
 const REACH: &str = "reach";
 /// The reference every [`FakeHost`] says the agent had read when a run started.
 const RECORDED_READ: &str = "stub.recorded";
+/// What `help()` marks read on the fake host.
+const HELP_MARK: &str = "stub.write";
 const REFUSED: &str = "the user said no";
 const PERMISSION_ERROR: &str = "PermissionError";
 const REFERENCE_ERROR: &str = "ReferenceError";
@@ -123,6 +125,8 @@ struct FakeHost {
     server: Option<&'static str>,
     /// What a resume marked read again.
     restored: Mutex<Vec<String>>,
+    /// What `help()` marked read.
+    marked: Mutex<Vec<String>>,
 }
 
 /// What a test sees of a [`FakeHost`]: the run's status as it changes, which calls started, and
@@ -169,6 +173,7 @@ impl FakeHost {
             most: Arc::default(),
             server,
             restored: Mutex::default(),
+            marked: Mutex::default(),
         });
         let controls = Controls {
             status: status_rx,
@@ -213,6 +218,10 @@ impl ScriptHost for FakeHost {
             .unwrap_or_else(PoisonError::into_inner)
             .push(call.timeout);
         if call.namespace.is_none() && call.name == HELP {
+            self.marked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(HELP_MARK.to_owned());
             return ScriptInvocation::Ready(Ok(json!(HELP_TEXT)));
         }
         let timeout = call.timeout;
@@ -291,7 +300,11 @@ impl ScriptHost for FakeHost {
     }
 
     fn read(&self) -> Vec<String> {
-        vec![RECORDED_READ.to_owned()]
+        let marked = self.marked.lock().unwrap_or_else(PoisonError::into_inner);
+        [RECORDED_READ.to_owned()]
+            .into_iter()
+            .chain(marked.iter().cloned())
+            .collect()
     }
 
     fn resuming(&self, read: Vec<String>) {
@@ -1078,10 +1091,11 @@ fn a_namespace_added_since_the_start_stays_undefined() {
 }
 
 /// A resume marks read again what its run had read: the references recorded at its start, and
-/// every call its journal holds, which passed the read-first gate or was refused by it.
-#[test]
-fn a_resume_restores_the_reads_its_run_had() {
-    let code = "await stub.echo(1);\nreturn await stub.read();";
+/// those a settled call recorded as shown, such as by `help()`. A call the journal holds marks
+/// nothing by itself, since it may never have reached the read-first gate.
+#[test_case("await stub.echo(1);\nreturn await stub.read();", &[RECORDED_READ] ; "calls_that_showed_nothing")]
+#[test_case("await help(\"stub\");\nawait stub.echo(1);\nreturn await stub.read();", &[RECORDED_READ, HELP_MARK] ; "help_settled_before_the_crash")]
+fn a_resume_restores_the_reads_its_run_had(code: &str, expected: &[&str]) {
     let resumed = FakeHost::new(false).0;
     crash_then_resume(code, FakeHost::new(true), Arc::clone(&resumed));
     let restored = resumed
@@ -1089,14 +1103,7 @@ fn a_resume_restores_the_reads_its_run_had() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    assert_eq!(
-        restored,
-        [
-            RECORDED_READ.to_owned(),
-            format!("{NAMESPACE}.{ECHO}"),
-            format!("{NAMESPACE}.{READ}")
-        ]
-    );
+    assert_eq!(restored, expected);
 }
 
 /// A call reaching a namespace through an argument is made only when that namespace is one the

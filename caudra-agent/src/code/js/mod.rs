@@ -122,10 +122,15 @@ impl JsRunner {
         };
         let resumed = {
             let run_id = run_id.clone();
-            smol::unblock(move || StoredJournal::resume(SessionDatabase::open(&state_dir)?, run_id))
-                .await
+            smol::unblock(move || {
+                let (sink, journal) =
+                    StoredJournal::resume(SessionDatabase::open(&state_dir)?, run_id)?;
+                let recorded = sink.read()?;
+                Ok::<_, ScriptJournalError>((sink, journal, recorded))
+            })
+            .await
         };
-        let (journal_sink, journal) = match resumed {
+        let (journal_sink, journal, recorded) = match resumed {
             Ok(resumed) => resumed,
             Err(error) => return unavailable(error.to_string()),
         };
@@ -147,8 +152,8 @@ impl JsRunner {
             })
             .cloned()
             .collect();
-        let journaled = journal.entries().map(|(_, entry)| entry.name.clone());
-        host.resuming(read.into_iter().chain(journaled).collect());
+        let read: Vec<String> = read.into_iter().chain(recorded).collect();
+        host.resuming(read.clone());
         let run = Prepared {
             image,
             javascript,
@@ -158,6 +163,7 @@ impl JsRunner {
             shared: Shared::new(store),
             namespaces,
             gone,
+            read,
             host,
             status,
             cancel,
@@ -271,7 +277,10 @@ impl JsRunner {
             None => (None, Journal::new(start_record)),
         };
         let Inputs {
-            store, namespaces, ..
+            store,
+            namespaces,
+            read,
+            ..
         } = inputs;
         let shared = Shared::new(store);
         let run = Prepared {
@@ -283,6 +292,7 @@ impl JsRunner {
             shared: shared.clone(),
             namespaces,
             gone: Vec::new(),
+            read,
             host,
             status,
             cancel,
@@ -360,6 +370,8 @@ struct Prepared {
     /// Those of `namespaces` the host no longer defines or binds otherwise, which a resumed run's
     /// calls find gone.
     gone: Vec<String>,
+    /// The references the agent had been shown that the run's journal already holds.
+    read: Vec<String>,
     host: Arc<dyn ScriptHost>,
     status: Arc<Status>,
     cancel: CancelToken,
@@ -380,6 +392,7 @@ impl Prepared {
             shared,
             namespaces,
             gone,
+            read,
             host,
             status,
             cancel,
@@ -390,6 +403,7 @@ impl Prepared {
             journal: journal_sink,
             shared: shared.clone(),
             status: status.clone(),
+            read: read.into_iter().collect(),
         };
         let sync = sync_host(namespaces.clone(), shared.clone());
         let policy = Policy {

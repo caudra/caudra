@@ -40,7 +40,7 @@ const RUN_COLUMNS: &str = "run_id, session_id, surface, owner, start, status, de
      updated_at, tool_use_id";
 const RUN_COLUMN_COUNT: usize = 10;
 const CALL_COLUMNS: &str =
-    "call_id, name, request, replay_safe, charged, handle, seq, ok, result, at_us";
+    "call_id, name, request, replay_safe, charged, handle, seq, ok, result, at_us, read";
 
 macro_rules! surfaces {
     (v59) => {
@@ -185,8 +185,9 @@ DROP TABLE script_runs_",
 }
 pub(crate) use rebuild_runs;
 
-/// Schema 64: whether a call counts against its run's budget, and the handle
-/// of a durable call that started. The table is rebuilt because its stored
+/// Schema 64: whether a call counts against its run's budget, the handle of a
+/// durable call that started, and the references a settled call's run had
+/// been shown by then beyond its start. The table is rebuilt because its stored
 /// `bytes` must count the handle, and `ALTER TABLE` cannot change a generated
 /// column. A fresh database runs this too, so both read back the same.
 pub(crate) const CALL_STATE_COLUMNS: &str = r#"
@@ -200,13 +201,15 @@ CREATE TABLE script_calls (
     replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0, 1)),
     charged     INTEGER NOT NULL DEFAULT 0 CHECK(charged IN (0, 1)),
     handle      TEXT CHECK(handle IS NULL OR json_valid(handle)),
+    read        TEXT CHECK(read IS NULL OR json_valid(read)),
     seq         INTEGER CHECK(seq >= 0),
     ok          INTEGER CHECK(ok IN (0, 1)),
     result      TEXT,
     at_us       INTEGER,
     bytes       INTEGER NOT NULL GENERATED ALWAYS AS (
         length(CAST(name AS BLOB)) + length(CAST(request AS BLOB))
-        + coalesce(length(CAST(handle AS BLOB)), 0) + coalesce(length(CAST(result AS BLOB)), 0)
+        + coalesce(length(CAST(handle AS BLOB)), 0) + coalesce(length(CAST(read AS BLOB)), 0)
+        + coalesce(length(CAST(result AS BLOB)), 0)
     ) STORED,
     PRIMARY KEY(run_id, call_id),
     CHECK((seq IS NULL) = (ok IS NULL) AND (seq IS NULL) = (result IS NULL)
@@ -327,6 +330,9 @@ pub struct ScriptSettlement {
     pub ok: bool,
     pub result: String,
     pub at_unix_micros: u64,
+    /// The references the run's agent had been shown by the time the call
+    /// settled that the run did not start with and no earlier call recorded.
+    pub read: Vec<String>,
 }
 
 impl SessionDatabase {
@@ -428,8 +434,12 @@ impl SessionDatabase {
             settlement.result.len(),
             MAX_RESULT_BYTES,
         )?;
+        let read = match settlement.read.is_empty() {
+            true => None,
+            false => Some(serde_json::to_string(&settlement.read).map_err(StorageError::from)?),
+        };
         let changed = self.connection().execute(
-            "UPDATE script_calls SET seq = ?3, ok = ?4, result = ?5, at_us = ?6 \
+            "UPDATE script_calls SET seq = ?3, ok = ?4, result = ?5, at_us = ?6, read = ?7 \
              WHERE run_id = ?1 AND call_id = ?2 AND seq IS NULL",
             params![
                 run_id,
@@ -438,6 +448,7 @@ impl SessionDatabase {
                 settlement.ok,
                 settlement.result,
                 to_i64(settlement.at_unix_micros, "script call time")?,
+                read,
             ],
         )?;
         match changed {
@@ -729,6 +740,11 @@ fn read_call(row: &Row<'_>) -> Result<ScriptCall, SessionError> {
             ok: row.get(7)?,
             result: row.get(8)?,
             at_unix_micros: from_i64(row.get(9)?, "script_calls.at_us")?,
+            read: row
+                .get::<_, Option<String>>(10)?
+                .map(|read| serde_json::from_str(&read).map_err(StorageError::from))
+                .transpose()?
+                .unwrap_or_default(),
         }),
     };
     Ok(ScriptCall {
@@ -779,6 +795,8 @@ mod tests {
     const REPORT: &str = "the resumed run returned 1";
     const OWED_WHILE_RUNNING: &str = "a running run's report is not listed yet";
     const HANDLE: &str = r#"{"commission":"c-1"}"#;
+    const READ_MARK: &str = "messaging.commission";
+    const OTHER_READ_MARK: &str = "messaging.publish";
 
     type TestSession = Session<Value, Value, Value>;
 
@@ -820,6 +838,7 @@ mod tests {
             ok: true,
             result: RESULT.to_owned(),
             at_unix_micros: AT_UNIX_MICROS,
+            read: Vec::new(),
         }
     }
 
@@ -830,8 +849,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_journal_loads_as_it_was_issued_and_settled() {
+    #[test_case(&[] ; "marking_nothing_read")]
+    #[test_case(&[READ_MARK, OTHER_READ_MARK] ; "marking_references_read")]
+    fn a_journal_loads_as_it_was_issued_and_settled(read: &[&str]) {
         let (_temp, _state, database, session_id) = open();
         database
             .insert_script_run(&run(session_id, RUN_ID, None))
@@ -839,12 +859,14 @@ mod tests {
         database
             .issue_script_calls(RUN_ID, &[call(0), call(1)])
             .unwrap();
-        database
-            .settle_script_call(RUN_ID, 1, &settlement(0))
-            .unwrap();
+        let settlement = ScriptSettlement {
+            read: read.iter().map(|&mark| mark.to_owned()).collect(),
+            ..settlement(0)
+        };
+        database.settle_script_call(RUN_ID, 1, &settlement).unwrap();
 
         let mut settled = call(1);
-        settled.settlement = Some(settlement(0));
+        settled.settlement = Some(settlement);
         assert_eq!(
             database.load_script_calls(RUN_ID).unwrap(),
             [call(0), settled]

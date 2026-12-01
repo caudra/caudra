@@ -70,6 +70,42 @@ impl StoredJournal {
         Ok((Self { database, run_id }, journal))
     }
 
+    /// [`JournalSink::settled`], with the references the run's agent had been shown by then
+    /// that the run did not start with and no earlier settlement recorded.
+    pub fn settled_reading(
+        &mut self,
+        call: CallId,
+        settlement: &Settlement,
+        read: Vec<String>,
+    ) -> Result<(), SessionError> {
+        self.database.settle_script_call(
+            &self.run_id,
+            call.0,
+            &ScriptSettlement {
+                seq: settlement.seq,
+                ok: settlement.ok,
+                result: settlement.result.clone(),
+                at_unix_micros: settlement.at_unix_micros,
+                read,
+            },
+        )
+    }
+
+    /// The references the run's settled calls recorded as shown, in the order they settled.
+    pub fn read(&self) -> Result<Vec<String>, SessionError> {
+        let mut settled: Vec<ScriptSettlement> = self
+            .database
+            .load_script_calls(&self.run_id)?
+            .into_iter()
+            .filter_map(|call| call.settlement)
+            .collect();
+        settled.sort_by_key(|settlement| settlement.seq);
+        Ok(settled
+            .into_iter()
+            .flat_map(|settlement| settlement.read)
+            .collect())
+    }
+
     /// [`JournalSink::finish`], keeping `end_store` as the store the run
     /// ended on, which the next run of its conversation starts from.
     pub fn finish_with_store(
@@ -116,16 +152,7 @@ impl JournalSink for StoredJournal {
     }
 
     fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), SessionError> {
-        self.database.settle_script_call(
-            &self.run_id,
-            call.0,
-            &ScriptSettlement {
-                seq: settlement.seq,
-                ok: settlement.ok,
-                result: settlement.result.clone(),
-                at_unix_micros: settlement.at_unix_micros,
-            },
-        )
+        self.settled_reading(call, settlement, Vec::new())
     }
 
     fn finish(&mut self, ending: &Ending) -> Result<(), SessionError> {
