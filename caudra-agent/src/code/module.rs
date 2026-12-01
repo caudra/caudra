@@ -18,6 +18,8 @@ use crate::tools::{ToolContext, ToolFailure};
 const MODULE_INTERFACE: &str = "Module";
 const OPTIONS_SUFFIX: &str = "Options";
 const OPTIONS_PARAM: &str = "options";
+/// A member's name that TypeScript reads as a construct signature in an interface unless quoted.
+const CONSTRUCT_KEYWORD: &str = "new";
 /// Follows the call's name in what a read-first call throws before its reference was read.
 pub const UNREAD_NOTE: &str =
     " did not run: its reference comes first, and follows. Call it again with what it says.";
@@ -145,10 +147,13 @@ impl MemberDoc {
             .filter(|param| !param.in_options() && !param.description.is_empty())
             .map(|param| format!("@param {} {}", param.name, param.comment()))
             .collect();
+        let name = match self.name {
+            CONSTRUCT_KEYWORD => format!("\"{CONSTRUCT_KEYWORD}\""),
+            name => name.to_owned(),
+        };
         format!(
-            "{}{TS_MEMBER_INDENT}{}{};\n",
+            "{}{TS_MEMBER_INDENT}{name}{};\n",
             doc_comment(&described, TS_MEMBER_INDENT),
-            self.name,
             self.typescript()
         )
     }
@@ -412,6 +417,7 @@ mod tests {
         "drawing.update",
         "drawing.delete",
         "typst.compile",
+        "typst.new",
         "automation.arm",
         "automation.disarm",
         "automation.delete",

@@ -2,14 +2,17 @@
 //! replay read, kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Typst` carries one [`TypstOutput`]. Its JSON is
-//! `{ action, path, written?, media?, pages, shown?, previews?, errors, warnings, text }`:
-//! `path` is the main file, `written` the files a compilation wrote and `media` their versions in
-//! the media store, in the same order. `shown` names the pages a preview rendered, and `previews`
-//! holds their images, kept in the media store, which the model sees after the call's result.
+//! `{ action, path, written?, media?, pages, shown?, previews?, templates?, errors, warnings, text }`:
+//! `path` is the main file, `written` the files a compilation or `new` wrote and `media` a
+//! compilation's versions in the media store, in the same order. `shown` names the pages a preview
+//! rendered, and `previews` holds their images, kept in the media store, which the model sees
+//! after the call's result. `templates` lists what `templates` found, and its `path` is the
+//! project's templates folder.
 
 use caudra_providers::ImageSource;
 use caudra_storage::media::StoredMedia;
 use caudra_typst::Diagnostic;
+use caudra_typst::templates::Summary;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -19,6 +22,8 @@ const MAX_TRACE_ENTRIES: usize = 4;
 const TRACE_FIELD: &str = "trace";
 pub(crate) const ERROR_NOUN: (&str, &str) = ("error", "errors");
 pub(crate) const WARNING_NOUN: (&str, &str) = ("warning", "warnings");
+pub(crate) const FILE_NOUN: (&str, &str) = ("file", "files");
+pub(crate) const TEMPLATE_NOUN: (&str, &str) = ("template", "templates");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,16 +31,26 @@ pub enum TypstAction {
     Compile,
     Check,
     Preview,
+    Templates,
+    New,
 }
 
 impl TypstAction {
-    pub const ALL: [Self; 3] = [Self::Compile, Self::Check, Self::Preview];
+    pub const ALL: [Self; 5] = [
+        Self::Compile,
+        Self::Check,
+        Self::Preview,
+        Self::Templates,
+        Self::New,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Compile => "compile",
             Self::Check => "check",
             Self::Preview => "preview",
+            Self::Templates => "templates",
+            Self::New => "new",
         }
     }
 
@@ -45,7 +60,7 @@ impl TypstAction {
 
     /// Whether the call writes files.
     pub fn writes(self) -> bool {
-        self == Self::Compile
+        matches!(self, Self::Compile | Self::New)
     }
 }
 
@@ -64,6 +79,8 @@ pub struct TypstOutput {
     pub shown: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previews: Vec<ImageSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<Summary>,
     pub errors: usize,
     pub warnings: usize,
     /// What the model read.
@@ -72,8 +89,13 @@ pub struct TypstOutput {
 
 impl TypstOutput {
     /// What a card's header says: the pages, or the errors that kept the document from
-    /// compiling, and the warnings.
+    /// compiling, and the warnings; the templates found, or the files a template created.
     pub fn annotation(&self) -> String {
+        match self.action {
+            TypstAction::Templates => return counted(self.templates.len(), TEMPLATE_NOUN),
+            TypstAction::New => return counted(self.written.len(), FILE_NOUN),
+            _ => {}
+        }
         let mut parts = Vec::new();
         match (self.errors, self.action) {
             (0, TypstAction::Preview) => parts.push(format!(
@@ -184,6 +206,8 @@ mod tests {
     #[test_case(json!({"pages": 1, "warnings": 2}), "1 page, 2 warnings" ; "with_warnings")]
     #[test_case(json!({"pages": 0, "errors": 1}), "1 error" ; "a_failed_compilation")]
     #[test_case(json!({"action": "preview", "shown": [1, 2]}), "2 of 6 pages" ; "a_preview")]
+    #[test_case(json!({"action": "new", "pages": 0, "written": ["/p/a.typ", "/p/b.typ"]}), "2 files" ; "a_new_document")]
+    #[test_case(json!({"action": "templates", "pages": 0, "templates": [{"name": "cv", "description": "", "source": "builtin"}]}), "1 template" ; "a_listing")]
     fn a_card_header_counts_pages_or_errors(fields: Value, annotation: &str) {
         assert_eq!(output(fields).annotation(), annotation);
     }
@@ -219,7 +243,9 @@ mod tests {
     #[test_case(TypstAction::Compile, true ; "compile")]
     #[test_case(TypstAction::Check, false ; "check")]
     #[test_case(TypstAction::Preview, false ; "preview")]
-    fn only_compile_writes(action: TypstAction, writes: bool) {
+    #[test_case(TypstAction::Templates, false ; "templates")]
+    #[test_case(TypstAction::New, true ; "new")]
+    fn only_compile_and_new_write(action: TypstAction, writes: bool) {
         assert_eq!(action.writes(), writes);
         assert_eq!(TypstAction::parse(action.name()), Some(action));
     }

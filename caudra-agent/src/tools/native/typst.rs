@@ -11,12 +11,17 @@
 //! asks to write those then. A compilation with errors writes nothing. Written files and preview
 //! pages go into the media store, and preview pages reach the model as images after the call's
 //! result.
+//!
+//! `templates` lists the builtin, user and project templates, asking as a listing of the
+//! project's templates folder would. `new` copies a template into the folder of the path it names
+//! and asks to write each file it creates, all known before it runs. It never replaces a file and
+//! never writes outside the project.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use caudra_config::ToolKey;
@@ -24,6 +29,7 @@ use caudra_files::fs::read::save;
 use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
 use caudra_typst::packages::{self, DownloadError, PackageDirs, UNIVERSE_NAMESPACE, archive_url};
+use caudra_typst::templates::{Catalog, Plan, TemplateError, project_dir};
 use caudra_typst::{
     Compiled, Diagnostic, Format, Hint, OutputOptions, PackageId, PageRange, PdfStandard, Severity,
     main_path,
@@ -38,7 +44,7 @@ use smol::Timer;
 use crate::code::editors;
 use crate::code::typst::engine::{self, TypstError};
 use crate::code::typst::output::{
-    ERROR_NOUN, PAGE_NOUN, WARNING_NOUN, counted, trace, traced_value,
+    ERROR_NOUN, PAGE_NOUN, TEMPLATE_NOUN, WARNING_NOUN, counted, trace, traced_value,
 };
 use crate::code::typst::{TypstAction, TypstOutput};
 use crate::permissions::{
@@ -72,6 +78,9 @@ const SHOWN_FIELD: &str = "shown";
 const ERRORS_FIELD: &str = "errors";
 const WARNINGS_FIELD: &str = "warnings";
 const DOWNLOADED_FIELD: &str = "downloaded";
+const TEMPLATE_FIELD: &str = "template";
+const FILES_FIELD: &str = "files";
+const MAIN_FIELD: &str = "main";
 /// What `{p}` in an output path stands for: the page number.
 const PAGE_PLACEHOLDER: &str = "{p}";
 /// What `{0p}` in an output path stands for: the page number, padded with zeros to the width of
@@ -118,6 +127,7 @@ const WRITE_REFUSED: &str = "writing the output was refused";
 const NO_DOWNLOADS: &str = "is not in Caudra's package cache, and typst downloads no package in read-only or plan mode. A call outside those modes downloads it.";
 const NOT_DOWNLOADED: &str = "was not downloaded";
 const DOWNLOADED: &str = "Downloaded from Typst Universe:";
+const PLAN_TAKEN: &str = "the template's files were already created by this call";
 
 /// Fetches a package into the cache of the directories given.
 type Download = fn(&PackageId, &PackageDirs) -> Result<(), DownloadError>;
@@ -147,14 +157,15 @@ impl Tool for TypstTool {
             .collect();
         json!({"type": "object", "properties": {
             ACTION_FIELD: {"type": "string", "enum": actions},
-            PATH_FIELD: {"type": "string", "description": "The main .typ file"},
+            PATH_FIELD: {"type": "string", "description": "The main .typ file; for new, the file to create"},
+            TEMPLATE_FIELD: {"type": "string", "description": "For new: the template's name, as templates lists it"},
             OUT_FIELD: {"type": "string", "description": "For compile: where to write, with {p} for the page number of PNG and SVG pages"},
             FORMAT_FIELD: {"type": "string", "enum": [PDF_EXTENSION, PNG_EXTENSION, SVG_EXTENSION], "description": "For compile"},
             PAGES_FIELD: {"type": ["string", "integer"], "description": "For compile and preview: pages such as 1-3,5"},
             PPI_FIELD: {"type": "number", "description": "For compile and preview: PNG pixels per inch"},
             INPUTS_FIELD: {"type": "object", "additionalProperties": {"type": "string"}, "description": "What sys.inputs holds"},
             STANDARD_FIELD: {"type": "string", "description": "For compile: PDF standards such as pdf/a-2b"},
-        }, "required": [ACTION_FIELD, PATH_FIELD], "additionalProperties": false})
+        }, "required": [ACTION_FIELD], "additionalProperties": false})
     }
 
     fn audience(&self) -> ToolAudience {
@@ -192,9 +203,14 @@ struct Options {
 struct TypstCall {
     action: TypstAction,
     raw_path: String,
+    template: Option<String>,
     options: Options,
     input: Value,
     target: OnceLock<Target>,
+    /// For `new`: the files it creates, settled once.
+    created: OnceLock<Vec<PathBuf>>,
+    /// For `new`: what it creates, taken when it runs.
+    plan: Mutex<Option<Plan>>,
 }
 
 /// The files a call works on, settled once: the main file, the root the document reads below,
@@ -227,9 +243,20 @@ impl TypstCall {
             .and_then(Value::as_str)
             .and_then(TypstAction::parse)
             .ok_or_else(|| invalid("action must name a typst call"))?;
-        let raw_path = field(input, PATH_FIELD)?.ok_or_else(|| invalid("path is required"))?;
+        let raw_path = match action {
+            TypstAction::Templates => String::new(),
+            _ => field(input, PATH_FIELD)?.ok_or_else(|| invalid("path is required"))?,
+        };
+        let template =
+            match action {
+                TypstAction::New => Some(field(input, TEMPLATE_FIELD)?.ok_or_else(|| {
+                    invalid("template is required: a name typst.templates() lists")
+                })?),
+                _ => None,
+            };
         let inputs = field(input, INPUTS_FIELD)?.unwrap_or_default();
         let options = match action {
+            TypstAction::Templates | TypstAction::New => Options::default(),
             TypstAction::Check => Options {
                 inputs,
                 ..Options::default()
@@ -263,9 +290,12 @@ impl TypstCall {
         Ok(Self {
             action,
             raw_path,
+            template,
             options,
             input: input.clone(),
             target: OnceLock::new(),
+            created: OnceLock::new(),
+            plan: Mutex::new(None),
         })
     }
 
@@ -289,6 +319,12 @@ impl TypstCall {
     /// The paths the call writes, or with `writes` unset, the file it only reads, once settled.
     /// An output path that holds a page placeholder names no file yet, so it is left out.
     fn targets(&self, writes: bool) -> Vec<PathBuf> {
+        if self.action == TypstAction::New {
+            return match writes {
+                true => self.created.get().cloned().unwrap_or_default(),
+                false => Vec::new(),
+            };
+        }
         let Some(target) = self.target.get() else {
             return Vec::new();
         };
@@ -296,6 +332,22 @@ impl TypstCall {
             true => target.known_out().cloned().into_iter().collect(),
             false => vec![target.source.clone()],
         }
+    }
+
+    /// The files `new` creates, planned off the executor the first time they are asked for.
+    async fn planned(&self, ctx: &ToolContext) -> Result<&[PathBuf], ToolError> {
+        if let Some(created) = self.created.get() {
+            return Ok(created);
+        }
+        let (raw, template, cwd) = (
+            self.raw_path.clone(),
+            self.template.clone().unwrap_or_default(),
+            ctx.permissions.project_cwd(),
+        );
+        let plan = smol::unblock(move || plan_new(&raw, &template, &cwd)).await?;
+        let created = plan.paths();
+        *self.plan.lock().unwrap_or_else(PoisonError::into_inner) = Some(plan);
+        Ok(self.created.get_or_init(|| created))
     }
 
     /// Whether this call may download packages: never in a read-only or planning session.
@@ -496,15 +548,16 @@ fn output_paths(
         .collect())
 }
 
-/// Asks for each path with its access, as the file tools ask: a write is a high risk.
+/// Asks for each path of `kind` with its access, as the file tools ask: a write is a high risk.
 fn filesystem_intent(
+    kind: PermissionResourceKind,
     accesses: &[(&Path, PermissionResourceAccess)],
     cwd: &Path,
 ) -> PermissionIntent {
     let resources = accesses
         .iter()
         .map(|(path, access)| {
-            filesystem_permission_resource(PermissionResourceKind::File, path, access.clone(), cwd)
+            filesystem_permission_resource(kind.clone(), path, access.clone(), cwd)
         })
         .collect();
     let risk = match accesses
@@ -624,11 +677,16 @@ fn engine_error(error: TypstError) -> ToolError {
 
 impl ToolInvocation for TypstCall {
     fn start_header(&self, root: &Path) -> HeaderFuture {
-        HeaderFuture::Ready(HeaderResult::plain(format!(
-            "{} {}",
-            self.action.name(),
-            relative_path(&self.raw_path, root)
-        )))
+        let header = match (self.action, &self.template) {
+            (TypstAction::Templates, _) => self.action.name().to_owned(),
+            (TypstAction::New, Some(template)) => format!(
+                "{} {} from {template}",
+                self.action.name(),
+                relative_path(&self.raw_path, root)
+            ),
+            (action, _) => format!("{} {}", action.name(), relative_path(&self.raw_path, root)),
+        };
+        HeaderFuture::Ready(HeaderResult::plain(header))
     }
 
     fn mutation_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
@@ -676,6 +734,30 @@ impl ToolInvocation for TypstCall {
             if self.action == TypstAction::Preview && !ctx.model.supports_vision() {
                 return Err(ToolError::new(ToolFailure::InvalidInput, NO_VISION));
             }
+            let cwd = ctx.permissions.project_cwd();
+            match self.action {
+                TypstAction::Templates => {
+                    let folder = project_dir(&cwd);
+                    return Ok(Some(filesystem_intent(
+                        PermissionResourceKind::Directory,
+                        &[(folder.as_path(), PermissionResourceAccess::List)],
+                        &cwd,
+                    )));
+                }
+                TypstAction::New => {
+                    let created = self.planned(ctx).await?;
+                    let accesses: Vec<(&Path, PermissionResourceAccess)> = created
+                        .iter()
+                        .map(|path| (path.as_path(), PermissionResourceAccess::Write))
+                        .collect();
+                    return Ok(Some(filesystem_intent(
+                        PermissionResourceKind::File,
+                        &accesses,
+                        &cwd,
+                    )));
+                }
+                TypstAction::Compile | TypstAction::Check | TypstAction::Preview => {}
+            }
             let target = self.target(ctx).await?;
             let accesses: Vec<(&Path, PermissionResourceAccess)> =
                 [(target.source.as_path(), PermissionResourceAccess::Read)]
@@ -687,8 +769,9 @@ impl ToolInvocation for TypstCall {
                     )
                     .collect();
             Ok(Some(filesystem_intent(
+                PermissionResourceKind::File,
                 &accesses,
-                &ctx.permissions.project_cwd(),
+                &cwd,
             )))
         })
     }
@@ -715,6 +798,14 @@ impl TypstCall {
         ctx: &ToolContext,
         download: Download,
     ) -> Result<(TypstOutput, Value), ToolError> {
+        match self.action {
+            TypstAction::Templates => {
+                let cwd = ctx.permissions.project_cwd();
+                return Ok(smol::unblock(move || list_templates(&cwd)).await);
+            }
+            TypstAction::New => return self.create(ctx).await,
+            TypstAction::Compile | TypstAction::Check | TypstAction::Preview => {}
+        }
         let target = self.target(ctx).await?.clone();
         let store = crate::media::store_for(ctx.tool_output_store.as_deref())
             .ok_or_else(|| ToolError::new(ToolFailure::Other, NO_STATE))?;
@@ -748,6 +839,45 @@ impl TypstCall {
             value[DOWNLOADED_FIELD] = json!(named);
         }
         Ok((output, value))
+    }
+
+    /// Creates the files the template plan holds, which preflight asked to write.
+    async fn create(&self, ctx: &ToolContext) -> Result<(TypstOutput, Value), ToolError> {
+        self.planned(ctx).await?;
+        let plan = self
+            .plan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| ToolError::new(ToolFailure::Other, PLAN_TAKEN))?;
+        let cwd = ctx.permissions.project_cwd();
+        let main = plan.main().to_owned();
+        let created = smol::unblock(move || plan.create())
+            .await
+            .map_err(template_error)?;
+        let template = self.template.clone().unwrap_or_default();
+        let written: Vec<String> = created
+            .iter()
+            .map(|file| cwd.join(file).display().to_string())
+            .collect();
+        let text = format!(
+            "Created {main} from the {template} template: {}. Edit the values in its data block, then check it.",
+            created.join(", ")
+        );
+        let output = TypstOutput {
+            action: TypstAction::New,
+            path: cwd.join(&main).display().to_string(),
+            written,
+            media: Vec::new(),
+            pages: 0,
+            shown: Vec::new(),
+            previews: Vec::new(),
+            templates: Vec::new(),
+            errors: 0,
+            warnings: 0,
+            text,
+        };
+        Ok((output, json!({FILES_FIELD: created, MAIN_FIELD: main})))
     }
 
     /// Compiles the document, asking to read the files each compilation used before anything
@@ -878,7 +1008,11 @@ impl TypstCall {
             .iter()
             .map(|path| (path.as_path(), PermissionResourceAccess::Read))
             .collect();
-        let intent = filesystem_intent(&accesses, &ctx.permissions.project_cwd());
+        let intent = filesystem_intent(
+            PermissionResourceKind::File,
+            &accesses,
+            &ctx.permissions.project_cwd(),
+        );
         ask(ctx, intent, &self.input, READ_REFUSED, WhenUnsettled::Ask).await?;
         read.extend(unasked);
         Ok(())
@@ -906,7 +1040,11 @@ impl TypstCall {
             .iter()
             .map(|path| (path.as_path(), PermissionResourceAccess::Write))
             .collect();
-        let intent = filesystem_intent(&accesses, &ctx.permissions.project_cwd());
+        let intent = filesystem_intent(
+            PermissionResourceKind::File,
+            &accesses,
+            &ctx.permissions.project_cwd(),
+        );
         ask(ctx, intent, &self.input, WRITE_REFUSED, WhenUnsettled::Ask).await?;
         let keys: Vec<LockKey> = outputs.iter().cloned().map(LockKey::Local).collect();
         let claimed = ctx
@@ -927,6 +1065,64 @@ impl TypstCall {
             )
         })
     }
+}
+
+/// What starting `raw`, named from the project at `cwd`, from `template` creates, refused when
+/// `raw` leads out of the project.
+fn plan_new(raw: &str, template: &str, cwd: &Path) -> Result<Plan, ToolError> {
+    let outside = || template_error(TemplateError::Outside(raw.to_owned()));
+    let named =
+        resolve_path(raw, cwd).map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
+    let main = Path::new(&named)
+        .strip_prefix(cwd)
+        .ok()
+        .and_then(Path::to_str)
+        .map(|main| main.replace('\\', "/"))
+        .ok_or_else(outside)?;
+    Catalog::discover(cwd)
+        .plan(template, cwd, &main)
+        .map_err(template_error)
+}
+
+fn template_error(error: TemplateError) -> ToolError {
+    let failure = match error {
+        TemplateError::Write { .. } => ToolFailure::Other,
+        _ => ToolFailure::InvalidInput,
+    };
+    ToolError::new(failure, error.to_string())
+}
+
+/// Every template the project at `cwd` can start from, with a warning for each one skipped.
+fn list_templates(cwd: &Path) -> (TypstOutput, Value) {
+    let catalog = Catalog::discover(cwd);
+    let templates = catalog.summaries();
+    let mut text = format!(
+        "{}: {}.",
+        counted(templates.len(), TEMPLATE_NOUN),
+        templates
+            .iter()
+            .map(|template| template.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for skipped in &catalog.skipped {
+        text.push_str(&format!("\nwarning: {skipped}"));
+    }
+    let value = json!(templates);
+    let output = TypstOutput {
+        action: TypstAction::Templates,
+        path: project_dir(cwd).display().to_string(),
+        written: Vec::new(),
+        media: Vec::new(),
+        pages: 0,
+        shown: Vec::new(),
+        previews: Vec::new(),
+        templates,
+        errors: 0,
+        warnings: catalog.skipped.len(),
+        text,
+    };
+    (output, value)
 }
 
 /// The files of the project at `root` that a compilation of `source` used besides it, `files`
@@ -1039,6 +1235,7 @@ fn finish(
         pages: compiled.page_count,
         shown: Vec::new(),
         previews: Vec::new(),
+        templates: Vec::new(),
         errors: errors.len(),
         warnings: warnings.len(),
         text: String::new(),
@@ -1081,7 +1278,7 @@ fn finish(
             }
             value[SHOWN_FIELD] = json!(output.shown);
         }
-        TypstAction::Check => {}
+        TypstAction::Check | TypstAction::Templates | TypstAction::New => {}
     }
     output.text = report(&output, &shown(&target.source), &errors, &warnings, cwd);
     Ok((output, value))
@@ -1934,6 +2131,127 @@ mod tests {
     #[test_case("A-2b, ua-1" ; "a_list_in_any_case")]
     fn pdf_standards_read_as_typst_names_them(standards: &str) {
         assert!(pdf_standards(standards).is_ok());
+    }
+
+    const LETTER: &str = "letter";
+    const NEW_LETTER: &str = "letters/okafor.typ";
+    const PROJECT_TEMPLATE: &str = ".caudra/typst-templates/letter";
+    const OWN_MANIFEST: &str = "[package]\nname = \"letter\"\nversion = \"0.1.0\"\nentrypoint = \"lib.typ\"\ndescription = \"our letter\"\n\n[template]\npath = \"template\"\nentrypoint = \"main.typ\"\n";
+    const OWN_LETTER: &str = "= Our letter\n";
+
+    fn templates_by_name(value: &Value) -> BTreeMap<String, (String, String)> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|template| {
+                (
+                    template["name"].as_str().unwrap().to_owned(),
+                    (
+                        template["source"].as_str().unwrap().to_owned(),
+                        template["description"].as_str().unwrap().to_owned(),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn templates_lists_the_builtin_ones_and_a_project_one_replaces_its_namesake() {
+        let project = Project::new(TWO_PAGES);
+        let builtin = project.call(json!({"action": "templates"})).unwrap().1;
+        assert_eq!(templates_by_name(&builtin)[LETTER].0, "builtin");
+
+        let folder = project.root.join(PROJECT_TEMPLATE);
+        fs::create_dir_all(folder.join("template")).unwrap();
+        fs::write(folder.join(MANIFEST), OWN_MANIFEST).unwrap();
+        fs::write(folder.join("template/main.typ"), OWN_LETTER).unwrap();
+        let (output, value) = project.call(json!({"action": "templates"})).unwrap();
+        let listed = templates_by_name(&value);
+        assert_eq!(
+            listed[LETTER],
+            ("project".to_owned(), "our letter".to_owned())
+        );
+        assert_eq!(listed["cv"].0, "builtin");
+        assert_eq!(output.templates.len(), listed.len());
+        assert_eq!(output.annotation(), format!("{} templates", listed.len()));
+    }
+
+    #[test]
+    fn templates_asks_nothing_in_the_project() {
+        let project = Project::new(TWO_PAGES);
+        let done = project.dispatched(json!({"action": "templates"}));
+        assert!(!done.is_error, "{:?}", done.output);
+    }
+
+    #[test]
+    fn new_starts_a_document_from_a_template() {
+        let project = Project::new(TWO_PAGES);
+        let (output, value) = project
+            .call(json!({"action": "new", "path": NEW_LETTER, "template": LETTER}))
+            .unwrap();
+        assert_eq!(value, json!({"files": [NEW_LETTER], "main": NEW_LETTER}));
+        assert_eq!(
+            output.written,
+            [project.root.join(NEW_LETTER).display().to_string()]
+        );
+        let (checked, _) = project
+            .call(json!({"action": "check", "path": NEW_LETTER}))
+            .unwrap();
+        assert_eq!(
+            (checked.errors, checked.warnings),
+            (0, 0),
+            "{}",
+            checked.text
+        );
+    }
+
+    #[test]
+    fn new_never_replaces_a_file() {
+        let project = Project::new(TWO_PAGES);
+        let error = project
+            .call(json!({"action": "new", "path": MAIN, "template": LETTER}))
+            .unwrap_err();
+        refused_as(error, ToolFailure::InvalidInput, "already exists");
+        assert_eq!(
+            fs::read_to_string(project.root.join(MAIN)).unwrap(),
+            TWO_PAGES
+        );
+    }
+
+    #[test_case("../outside.typ" ; "a_parent_folder")]
+    #[test_case("/tmp/outside.typ" ; "an_absolute_path")]
+    fn new_refuses_a_path_outside_the_project(path: &str) {
+        let project = Project::new(TWO_PAGES);
+        let error = project
+            .call(json!({"action": "new", "path": path, "template": LETTER}))
+            .unwrap_err();
+        refused_as(
+            error,
+            ToolFailure::InvalidInput,
+            "is not a path inside the project",
+        );
+        assert_eq!(project.files(), [MAIN]);
+    }
+
+    #[test]
+    fn new_asks_to_write_each_file_it_creates() {
+        let project = Project::under(TWO_PAGES, deny(NEW_LETTER));
+        let done =
+            project.dispatched(json!({"action": "new", "path": NEW_LETTER, "template": LETTER}));
+        assert!(done.is_error, "{:?}", done.output);
+        assert_eq!(project.files(), [MAIN]);
+    }
+
+    #[test]
+    fn new_needs_a_template() {
+        let refused = TypstCall::parse(&json!({"action": "new", "path": NEW_LETTER}))
+            .err()
+            .unwrap();
+        assert!(
+            refused.to_string().contains("template is required"),
+            "{refused}"
+        );
     }
 
     #[test]

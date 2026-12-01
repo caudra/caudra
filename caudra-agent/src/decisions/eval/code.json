@@ -61,6 +61,8 @@
     {"request": "compile the typst report and fix any errors", "expect": "typst", "cohort": "development"},
     {"request": "turn these meeting notes into a formatted letter", "expect": "typst", "cohort": "development"},
     {"request": "port the LaTeX thesis chapter to something that builds here", "expect": "typst", "cohort": "development"},
+    {"request": "start a letter from a template", "expect": "typst", "cohort": "development"},
+    {"request": "which document templates can I start from?", "expect": "typst", "cohort": "held_out"},
     {"request": "show me the first two pages of the quarterly report document", "expect": "typst", "cohort": "held_out"},
     {"request": "make a printable PDF of the release checklist", "expect": "typst", "cohort": "held_out"},
     {"request": "compile the invoice", "unavailable": ["typst"], "expect": "none", "cohort": "development"},

@@ -7,29 +7,37 @@ description: Write Typst 0.15.1 documents and compile them to PDF, PNG or SVG wi
 
 Caudra compiles Typst 0.15.1 on this machine. Typst is not LaTeX: it has no backslash commands and no preamble, and tables, figures, bibliographies and math need no package. Most mistakes are LaTeX habits written into Typst, so read the sections on modes, math and common mistakes before writing.
 
-Each template below is a complete document that compiles as it is. Load one with the skill tool and adapt it:
+Caudra ships templates, each a complete document that compiles as it is. `typst.new` writes one into the project, with the values a document changes (names, dates, items, colors) in a `data` block at the top of the file. Each skill page tells what a template's `data` holds and how to adapt it:
 
-| Page | Contents |
-|---|---|
-| `typst/report` | Title page, table of contents, numbered headings, figure, table, equation, footnote, bibliography |
-| `typst/letter` | Business letter with sender block, recipient, subject, signature, footer |
-| `typst/invoice` | Line items from an array, totals and tax computed in code, money formatting |
-| `typst/cv` | One-page CV with styled section headings and dated entries |
-| `typst/slides` | 16:9 slide deck without packages, one slide per page |
-| `typst/paper` | Two-column academic paper with spanning title and abstract, numbered equations, references |
-| `typst/math` | Math cheat sheet: every common construct with its LaTeX equivalent |
+| Template | Page | Contents |
+|---|---|---|
+| `report` | `typst/report` | Title page, table of contents, numbered headings, figure, table, equation, footnote, bibliography |
+| `letter` | `typst/letter` | Business letter with sender block, recipient, subject, signature, footer |
+| `invoice` | `typst/invoice` | Line items from an array, totals and tax computed in code, money formatting |
+| `cv` | `typst/cv` | One-page CV with styled section headings and dated entries |
+| `slides` | `typst/slides` | 16:9 slide deck without packages, one slide per page |
+| `paper` | `typst/paper` | Two-column academic paper with spanning title and abstract, numbered equations, references |
+| `math` | `typst/math` | Math cheat sheet: every common construct with its LaTeX equivalent |
+
+`typst.templates()` lists these and any templates the user keeps in the `typst-templates/` folder of the Caudra config folder or the project keeps in `.caudra/typst-templates/`. A project template replaces a user template of the same name, which replaces a builtin one.
 
 ## Workflow
 
 The calls are in the `typst` module of the `code` tool, and `help("typst")` lists every option.
 
-1. Write the main `.typ` file, and any data or image files it uses, with the file tools.
-2. Call `typst.check` and fix every error and every warning. An unknown font is only a warning, and the text falls back to another font.
-3. Call `typst.preview` and look at the pages. Look for text running off the page or into other text, a table wider than the page, blank pages, content pushed onto an extra page, and cramped or uneven spacing.
-4. Call `typst.compile` to write the PDF, or PNG or SVG pages.
-5. Edit and repeat until the pages look right.
+1. Start from a template with `typst.new`, or write the main `.typ` file with the file tools when no template fits.
+2. Edit the `data` block, and the body when the template has one, with the file tools.
+3. Call `typst.check` and fix every error and every warning. An unknown font is only a warning, and the text falls back to another font.
+4. Call `typst.preview` and look at the pages. Look for text running off the page or into other text, a table wider than the page, blank pages, content pushed onto an extra page, and cramped or uneven spacing.
+5. Call `typst.compile` to write the PDF, or PNG or SVG pages.
+6. Edit and repeat until the pages look right.
 
 ```js
+await typst.templates();
+// [{ name: "cv", description: "...", source: "builtin" }, ...], sorted by name
+await typst.new("report.typ", { template: "report" });
+// { files: ["report.typ"], main: "report.typ" }
+
 const checked = await typst.check("report.typ");
 // { pages: 6, warnings: [], errors: [] }
 // each diagnostic is { file, line, column, message, hints, trace }
@@ -46,6 +54,7 @@ await typst.compile("slides.typ", { format: "svg", out: "slides/{0p}.svg" });
 await typst.compile("invoice.typ", { inputs: { client: "Bluefin" }, standard: "pdf/a-2b" });
 ```
 
+- `typst.new` copies the template's files into the folder of the path given, and the template's starting file becomes that path. It never replaces a file: when one is already there, it creates nothing.
 - A document with errors writes nothing, and `out` is `null`.
 - `trace` lists up to 4 `file:line` places an error passed through. For an error in an included chapter or a package, it names the line of your file that led there.
 - `check` makes no PDF or images, so it is quicker than `compile` or `preview`.

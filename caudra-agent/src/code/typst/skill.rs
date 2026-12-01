@@ -85,6 +85,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::{fs, iter};
 
+    use caudra_typst::templates::Catalog;
     use caudra_typst::{Now, OutputOptions, PackageDirs, Request, compile};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -160,18 +161,36 @@ mod tests {
     }
 
     #[test_case(SKILL_FILE, SKILL ; "skill")]
-    #[test_case("pages/report.md", page("report") ; "report")]
-    #[test_case("pages/letter.md", page("letter") ; "letter")]
-    #[test_case("pages/invoice.md", page("invoice") ; "invoice")]
-    #[test_case("pages/cv.md", page("cv") ; "cv")]
-    #[test_case("pages/slides.md", page("slides") ; "slides")]
-    #[test_case("pages/paper.md", page("paper") ; "paper")]
     #[test_case("pages/math.md", page("math") ; "math")]
     fn every_typst_block_compiles_without_diagnostics(file: &str, text: &str) {
         let blocks = typst_blocks(text);
         assert!(!blocks.is_empty(), "{file} {NO_BLOCKS}");
         let failed = failures(file, &blocks);
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// Each page teaches the builtin template of its name and starts it with `typst.new`, and
+    /// every builtin template has its page. The templates' own test compiles them.
+    #[test]
+    fn every_page_starts_the_builtin_template_of_its_name() {
+        let builtin: Vec<String> = Catalog::from_dirs(None, None)
+            .summaries()
+            .into_iter()
+            .map(|summary| summary.name)
+            .collect();
+        let mut pages: Vec<String> = SKILL_PAGES
+            .iter()
+            .map(|(page, _)| (*page).to_owned())
+            .collect();
+        pages.sort();
+        assert_eq!(pages, builtin);
+        for (page, text) in SKILL_PAGES {
+            let started = format!("{{ template: \"{page}\" }}");
+            assert!(
+                text.contains(&started),
+                "pages/{page}.md never shows {started}"
+            );
+        }
     }
 
     #[test]

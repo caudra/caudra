@@ -139,11 +139,14 @@ const imageSource = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("base64"), media_type: z.string(), data: z.string() }),
   z.strictObject({ type: z.literal("media"), media_type: z.string(), sha256: z.string(), bytes: count, width: count.optional(), height: count.optional() }),
 ])
-/** What a `typst` call did: `written` names the files a compilation wrote and `media` their versions,
- * in the same order; `shown` names the pages a preview rendered and `previews` holds their images. */
+/** What a `typst` call did: `written` names the files a compilation or `new` wrote and `media` a
+ * compilation's versions, in the same order; `shown` names the pages a preview rendered and
+ * `previews` holds their images; `templates` lists what `templates` found. */
 const typstOutputSchema = z.strictObject({
-  action: z.enum(["compile", "check", "preview"]), path: z.string(), written: strings.optional(), media: z.array(storedMediaSchema).optional(),
-  pages: count, shown: z.array(count).optional(), previews: z.array(imageSource).optional(), errors: count, warnings: count, text: z.string(),
+  action: z.enum(["compile", "check", "preview", "templates", "new"]), path: z.string(), written: strings.optional(), media: z.array(storedMediaSchema).optional(),
+  pages: count, shown: z.array(count).optional(), previews: z.array(imageSource).optional(),
+  templates: z.array(z.strictObject({ name: z.string(), description: z.string(), source: z.enum(["builtin", "user", "project"]) })).optional(),
+  errors: count, warnings: count, text: z.string(),
 })
 
 export const toolOutputSchema = z.union([
