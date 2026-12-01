@@ -2052,7 +2052,7 @@ mod tests {
     #[test_case(false; "no_project_file")]
     fn a_project_override_is_marked(overridden: bool) {
         let key = top_level_field(0).name;
-        let project = format!("{key} = 1\n");
+        let project = format!("{key} = true\n");
         let mut fixture = opened_in("", overridden.then_some(project.as_str()), true);
         press(&mut fixture.modal, KeyCode::Tab);
         assert_eq!(
