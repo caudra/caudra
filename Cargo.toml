@@ -135,6 +135,7 @@ members = [
   "caudra-lua-macro",
   "caudra-terminal-host",
   "caudra-terminal-holder",
+  "caudra-typst",
   "caudra-ui",
   "caudra-workbench",
   "caudra-workcell",
@@ -204,6 +205,7 @@ caudra-automation = { path = "caudra-automation" }
 caudra-storage = { path = "caudra-storage" }
 caudra-terminal-host = { path = "caudra-terminal-host" }
 caudra-terminal-holder = { path = "caudra-terminal-holder" }
+caudra-typst = { path = "caudra-typst" }
 caudra-ui = { path = "caudra-ui" }
 caudra-lua = { path = "caudra-lua" }
 caudra-config-macro = { path = "caudra-config-macro" }
@@ -406,6 +408,14 @@ zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
 ironcalc = "=0.9.1"
 bitcode = "0.6.9"
 quick-xml = "0.42.0"
+tar = "0.4.46"
+typst = "=0.15.1"
+typst-assets = "=0.15.1"
+typst-kit = { version = "=0.15.1", default-features = false }
+typst-layout = "=0.15.1"
+typst-pdf = "=0.15.1"
+typst-render = "=0.15.1"
+typst-svg = "=0.15.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

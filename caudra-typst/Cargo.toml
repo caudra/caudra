@@ -1,0 +1,40 @@
+[package]
+name = "caudra-typst"
+description = "Typst document compilation for Caudra: a confined project world, embedded fonts, and an offline package cache."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+caudra-config = { workspace = true }
+caudra-files = { workspace = true }
+flate2 = { workspace = true }
+jiff = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+typst = { workspace = true }
+typst-kit = { workspace = true, features = ["scan-fonts", "system-packages"] }
+typst-layout = { workspace = true }
+typst-pdf = { workspace = true }
+typst-render = { workspace = true }
+typst-svg = { workspace = true }
+url = { workspace = true }
+zstd = { workspace = true }
+workspace-hack.workspace = true
+
+[build-dependencies]
+typst-assets = { workspace = true, features = ["fonts"] }
+zstd = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+test-case = { workspace = true }
+
+[lints]
+workspace = true
