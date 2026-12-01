@@ -18,7 +18,7 @@ use workcell_js_runtime::{
 
 use crate::cancel::CancelToken;
 use crate::code::js::store::{Inputs, RunJournal, Shared, Store};
-use crate::code::js::{JsRunner, MAX_HOST_CALLS, Prepared, Status, image};
+use crate::code::js::{JsRunner, MAX_HOST_CALLS, Prepared, StartedWith, Status, image};
 use crate::code::runner::{
     ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptHost, ScriptInvocation,
     ScriptOutput, ScriptReply, ScriptStatus,
@@ -179,7 +179,10 @@ fn attempt(javascript: &str, journal: Journal) -> Attempt {
     let host: Arc<dyn ScriptHost> = CorpusHost::new(dispatches.clone(), None);
     let memory = Memory::new(journal.clone(), dispatches.clone());
     let Inputs {
-        store, namespaces, ..
+        store,
+        namespaces,
+        bindings,
+        ..
     } = Inputs::parse(journal.start().inputs.as_deref().expect("inputs")).expect("inputs");
     let status = Status::new(host.clone());
     let image = smol::block_on(image(&*status)).expect("the runtime loads");
@@ -190,8 +193,11 @@ fn attempt(javascript: &str, journal: Journal) -> Attempt {
         journal,
         journal_sink: Some(Box::new(memory.clone())),
         shared: Shared::new(store),
-        namespaces,
-        gone: Vec::new(),
+        started_with: StartedWith {
+            namespaces,
+            bindings,
+            gone: Vec::new(),
+        },
         read: Vec::new(),
         host,
         status,

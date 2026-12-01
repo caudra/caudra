@@ -4,6 +4,8 @@
 //! permission, opens the run's change record, runs it, and settles its row, so no module can let a
 //! call skip any of that.
 
+use std::collections::BTreeMap;
+
 use futures_lite::future;
 use serde_json::Value;
 
@@ -275,9 +277,10 @@ pub trait HostModule: Send + Sync {
     fn bindings(&self) -> Vec<(String, Value)> {
         Vec::new()
     }
-    /// Which of those namespaces `call` reaches through an argument that names one now. A run
-    /// refuses the call when that namespace is not one it started with as it was bound then.
-    fn reached(&self, _call: &ScriptCall) -> Option<String> {
+    /// Which of those namespaces `call` reaches through an argument that names one now or in
+    /// `started`, the bindings its run started with. A run refuses the call when that namespace
+    /// is not one it started with as it was bound then.
+    fn reached(&self, _call: &ScriptCall, _started: &BTreeMap<String, Value>) -> Option<String> {
         None
     }
     /// Whether a call to `namespace.name` still in flight when its run stopped may be made again

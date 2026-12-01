@@ -74,6 +74,8 @@ const OTHER_SNIPPET: &str = "return 2;";
 const SOURCE_CHANGED: &str = "the script changed since this run started";
 const UNAWAITED_CALL: &str = "unawaited";
 const BUSY_CALL: &str = "busy";
+const FIRST_CALL: CallId = CallId(0);
+const NO_ARGUMENTS: &str = r#"{"args":[]}"#;
 const BUSY_LOOP: &str = "while (true) {}";
 const NOT_STOPPED: &str = "the cancelled run did not stop";
 const SPIN_AFTER_WRITE: &str = "try { await stub.write(); } catch {}\nwhile (true) {}";
@@ -312,7 +314,7 @@ impl ScriptHost for FakeHost {
     }
 
     /// `reach(namespace)` reaches the namespace it names.
-    fn reached(&self, call: &ScriptCall) -> Option<String> {
+    fn reached(&self, call: &ScriptCall, _started: &BTreeMap<String, Value>) -> Option<String> {
         (call.name == REACH)
             .then(|| call.args.first()?.as_str().map(str::to_owned))
             .flatten()
@@ -1130,6 +1132,47 @@ fn a_call_reaching_a_namespace_through_an_argument_is_checked_against_the_start(
         None => (json!(EXTRA), vec![read, format!("{NAMESPACE}.{REACH}")]),
     };
     assert_eq!((result, dispatched), expected);
+}
+
+/// A call named on a namespace is queued only when that namespace is one the run started with
+/// and still has, checked here rather than left to the prelude.
+#[test_case(&[NAMESPACE, EXTRA], &[], None ; "one_it_started_with")]
+#[test_case(&[NAMESPACE], &[], Some(UNSTARTED) ; "one_it_did_not_start_with")]
+#[test_case(&[NAMESPACE, EXTRA], &[EXTRA], Some(GONE) ; "one_gone_since")]
+fn a_call_named_on_a_namespace_is_checked_against_the_start(
+    started: &[&str],
+    gone: &[&str],
+    refused: Option<&str>,
+) {
+    let owned = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+    let started_with = StartedWith {
+        namespaces: owned(started),
+        bindings: BTreeMap::new(),
+        gone: owned(gone),
+    };
+    let (host, _controls) = FakeHost::new(false);
+    let mut calls = Calls::new(host, String::new(), started_with, None);
+    let call = HostCall {
+        id: FIRST_CALL,
+        name: format!("{EXTRA}.{READ}"),
+        args: NO_ARGUMENTS.to_owned(),
+    };
+    calls.admit(&call, None);
+    let settled = calls.arrived.try_iter().find_map(|arrival| match arrival {
+        Arrival::Settled(_, Err(rejection)) => Some(rejection),
+        _ => None,
+    });
+    match refused {
+        Some(reason) => {
+            let rejection = settled.expect("refused before the host");
+            assert!(
+                rejection.contains(&format!("`{EXTRA}` {reason}")),
+                "{rejection}"
+            );
+            assert!(calls.queued.is_empty());
+        }
+        None => assert_eq!((settled, calls.queued.len()), (None, 1)),
+    }
 }
 
 /// A context whose gateway runs snippets on the installed runtime, with `stub` an MCP server.

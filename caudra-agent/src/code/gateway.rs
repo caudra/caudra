@@ -1587,9 +1587,9 @@ impl ScriptHost for Gateway {
         self.0.ctx.code.mark_read(read);
     }
 
-    fn reached(&self, call: &ScriptCall) -> Option<String> {
+    fn reached(&self, call: &ScriptCall, started: &BTreeMap<String, Value>) -> Option<String> {
         self.defining(call.namespace.as_deref()?, &ScriptName::Namespace)?
-            .reached(call)
+            .reached(call, started)
     }
 
     /// Positional parameters come first, as the member's page lists them; a further object is its

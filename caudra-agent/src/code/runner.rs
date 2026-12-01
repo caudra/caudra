@@ -236,12 +236,13 @@ pub trait ScriptHost: Send + Sync {
     fn read(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Marks `read` as read again on resume: what the run recorded at its start, and each call
-    /// its journal holds, which passed the read-first gate or was refused by it then.
+    /// Marks `read` as read again on resume: what the run recorded at its start, and what its
+    /// settled calls recorded as shown since.
     fn resuming(&self, _read: Vec<String>) {}
     /// The namespace a call reaches through an argument, as `mcp.read_resource(server, uri)`
-    /// reaches the server's, when the argument names one now.
-    fn reached(&self, _call: &ScriptCall) -> Option<String> {
+    /// reaches the server's, when the argument names one now or one of `started`, the
+    /// [`bindings`](Self::bindings) its run started with.
+    fn reached(&self, _call: &ScriptCall, _started: &BTreeMap<String, Value>) -> Option<String> {
         None
     }
     /// A JavaScript call `name(...args)`: positional arguments, then the options object a member

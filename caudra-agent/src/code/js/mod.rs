@@ -16,7 +16,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -161,8 +161,11 @@ impl JsRunner {
             journal,
             journal_sink: Some(Box::new(journal_sink)),
             shared: Shared::new(store),
-            namespaces,
-            gone,
+            started_with: StartedWith {
+                namespaces,
+                bindings,
+                gone,
+            },
             read,
             host,
             status,
@@ -279,8 +282,8 @@ impl JsRunner {
         let Inputs {
             store,
             namespaces,
+            bindings,
             read,
-            ..
         } = inputs;
         let shared = Shared::new(store);
         let run = Prepared {
@@ -290,8 +293,11 @@ impl JsRunner {
             journal,
             journal_sink,
             shared: shared.clone(),
-            namespaces,
-            gone: Vec::new(),
+            started_with: StartedWith {
+                namespaces,
+                bindings,
+                gone: Vec::new(),
+            },
             read,
             host,
             status,
@@ -356,6 +362,17 @@ impl PhaseSink for Status {
     }
 }
 
+/// The namespaces a run started with, which its calls are checked against on every attempt.
+struct StartedWith {
+    /// Those its globals resolve to.
+    namespaces: Vec<String>,
+    /// What each of `namespaces` that could name something else later was bound to.
+    bindings: BTreeMap<String, Value>,
+    /// Those of `namespaces` the host no longer defines or binds otherwise, which a resumed run's
+    /// calls find gone.
+    gone: Vec<String>,
+}
+
 /// A run ready to start or resume.
 struct Prepared {
     image: &'static Image,
@@ -365,11 +382,7 @@ struct Prepared {
     journal: Journal,
     journal_sink: Option<Box<dyn RunJournal>>,
     shared: SharedState,
-    /// The namespaces the run started with, which its globals resolve to on every attempt.
-    namespaces: Vec<String>,
-    /// Those of `namespaces` the host no longer defines or binds otherwise, which a resumed run's
-    /// calls find gone.
-    gone: Vec<String>,
+    started_with: StartedWith,
     /// The references the agent had been shown that the run's journal already holds.
     read: Vec<String>,
     host: Arc<dyn ScriptHost>,
@@ -390,8 +403,7 @@ impl Prepared {
             journal,
             journal_sink,
             shared,
-            namespaces,
-            gone,
+            started_with,
             read,
             host,
             status,
@@ -405,7 +417,7 @@ impl Prepared {
             status: status.clone(),
             read: read.into_iter().collect(),
         };
-        let sync = sync_host(namespaces.clone(), shared.clone());
+        let sync = sync_host(started_with.namespaces.clone(), shared.clone());
         let policy = Policy {
             host: host.clone(),
             run_id: run_id.clone(),
@@ -426,7 +438,7 @@ impl Prepared {
             Ok(step) => step,
             Err(error) => return Some(failed(&error, &shared, started)),
         };
-        let mut calls = Calls::new(host, run_id, (namespaces, gone), deadline_unix_ms);
+        let mut calls = Calls::new(host, run_id, started_with, deadline_unix_ms);
         let mut unhandled = None;
         let state = loop {
             unhandled = unhandled.or(step.unhandled.take());
@@ -502,14 +514,13 @@ enum Arrival {
 
 /// The host calls a run has made and not yet settled: at most [`MAX_CONCURRENT_CALLS`] running,
 /// the rest queued, and what they report in the order it arrives. A durable call holds its slot
-/// through its start and its wait. A call on a namespace in `gone`, or one reaching through an
-/// argument a namespace the run did not start with or that is in `gone`, is refused without
-/// reaching the host, and a call's timeout ends by the run's deadline.
+/// through its start and its wait. A call on, or reaching through an argument, a namespace the
+/// run did not start with or that is in `gone` is refused without reaching the host, and a
+/// call's timeout ends by the run's deadline.
 struct Calls {
     host: Arc<dyn ScriptHost>,
     run_id: String,
-    namespaces: Vec<String>,
-    gone: Vec<String>,
+    started_with: StartedWith,
     deadline_unix_ms: Option<u64>,
     /// Each call with the handle to wait on when a resume reattaches it.
     queued: VecDeque<(CallId, ScriptCall, Option<Value>)>,
@@ -523,15 +534,14 @@ impl Calls {
     fn new(
         host: Arc<dyn ScriptHost>,
         run_id: String,
-        (namespaces, gone): (Vec<String>, Vec<String>),
+        started_with: StartedWith,
         deadline_unix_ms: Option<u64>,
     ) -> Self {
         let (arrivals, arrived) = flume::unbounded();
         Self {
             host,
             run_id,
-            namespaces,
-            gone,
+            started_with,
             deadline_unix_ms,
             queued: VecDeque::new(),
             running: HashMap::new(),
@@ -566,24 +576,29 @@ impl Calls {
 
     fn admit(&mut self, call: &HostCall, handle: Option<Value>) {
         self.unsettled += 1;
-        match script_call(&*self.host, &self.run_id, call) {
-            Err(error) => self.reply(call.id, Err(error)),
-            Ok(ScriptCall {
-                namespace: Some(namespace),
-                ..
-            }) if self.gone.contains(&namespace) => {
-                self.reply(call.id, Err(gone(&namespace)));
+        let script = match script_call(&*self.host, &self.run_id, call) {
+            Ok(script) => script,
+            Err(error) => return self.reply(call.id, Err(error)),
+        };
+        let StartedWith {
+            namespaces,
+            bindings,
+            gone: gone_since,
+        } = &self.started_with;
+        let checked = script
+            .namespace
+            .clone()
+            .into_iter()
+            .chain(self.host.reached(&script, bindings));
+        for namespace in checked {
+            if gone_since.contains(&namespace) {
+                return self.reply(call.id, Err(gone(&namespace)));
             }
-            Ok(script) => match self.host.reached(&script) {
-                Some(reached) if self.gone.contains(&reached) => {
-                    self.reply(call.id, Err(gone(&reached)));
-                }
-                Some(reached) if !self.namespaces.contains(&reached) => {
-                    self.reply(call.id, Err(unstarted(&reached)));
-                }
-                _ => self.queued.push_back((call.id, script, handle)),
-            },
+            if !namespaces.contains(&namespace) {
+                return self.reply(call.id, Err(unstarted(&namespace)));
+            }
         }
+        self.queued.push_back((call.id, script, handle));
     }
 
     fn start_queued(&mut self) {

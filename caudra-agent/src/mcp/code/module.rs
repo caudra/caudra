@@ -12,7 +12,7 @@ use caudra_config::ToolKey;
 use serde_json::{Map, Value, json};
 
 use super::catalog::unavailable;
-use super::naming::Names;
+use super::naming::{Names, started_namespace};
 use super::search::{DEFAULT_LIMIT, MAX_LIMIT, search};
 use super::signature::{SERVER_INTERFACE, declarations};
 use super::view::ServerView;
@@ -501,8 +501,9 @@ impl HostModule for McpModule {
     }
 
     /// The namespace of the server a helper's `server` argument names, by namespace or by
-    /// configured name.
-    fn reached(&self, call: &ScriptCall) -> Option<String> {
+    /// configured name, now or else when the run started, so a server removed since is found
+    /// gone rather than unknown.
+    fn reached(&self, call: &ScriptCall, started: &BTreeMap<String, Value>) -> Option<String> {
         if call.namespace.as_deref() != Some(MCP_MODULE) {
             return None;
         }
@@ -516,7 +517,11 @@ impl HostModule for McpModule {
         let requested = text(&arguments, called, SERVER_PARAM).ok()??;
         match self.names.server(&requested) {
             Some(_) => Some(requested),
-            None => self.names.namespace(&requested).map(str::to_owned),
+            None => self
+                .names
+                .namespace(&requested)
+                .map(str::to_owned)
+                .or_else(|| started_namespace(started, &requested)),
         }
     }
 
