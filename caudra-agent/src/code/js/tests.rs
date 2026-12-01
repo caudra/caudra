@@ -1257,26 +1257,31 @@ fn crash_after(code: &str, stored: &Stored, host: Arc<FakeHost>, settlements: us
     run_id
 }
 
-/// A reference a call showed is journaled with that call's own settlement. A crash after `help()`
-/// settled but before the refusal of a read-first call made beside it leaves that call unread,
-/// so the resume makes it again and it refuses again rather than run.
-#[test]
-fn a_crash_between_settlements_keeps_only_what_the_settled_calls_showed() {
+/// A reference a call showed is journaled with that call's own settlement. A crash before the
+/// refusal of a read-first call made beside `help()` leaves that call unread, so the resume makes
+/// it again and it refuses again rather than run, whether or not `help()` settled first.
+#[test_case(0, &[RECORDED_READ], &[HELP, GUARDED_MARK] ; "before_help_settled")]
+#[test_case(1, &[RECORDED_READ, HELP_MARK], &[GUARDED_MARK] ; "after_help_settled")]
+fn a_crash_between_settlements_keeps_only_what_the_settled_calls_showed(
+    settled: usize,
+    restored: &[&str],
+    made_again: &[&str],
+) {
     let code = format!(
         "const shown = help();\nconst guarded = stub.{GUARDED}().catch((error: HostError) => error.code);\nreturn [await shown, await guarded];"
     );
     let stored = Stored::new();
-    let run_id = crash_after(&code, &stored, FakeHost::new(false).0, 1);
+    let run_id = crash_after(&code, &stored, FakeHost::new(false).0, settled);
     let resumed = FakeHost::new(false).0;
 
     let (output, dispatched) = resume_serving(&code, &stored, run_id, Arc::clone(&resumed));
 
-    assert_eq!(resumed.restored(), [RECORDED_READ, HELP_MARK]);
+    assert_eq!(resumed.restored(), restored);
     assert_eq!(
         output.result,
         json!([HELP_TEXT, ErrorCode::ReadFirst.as_str()])
     );
-    assert_eq!(dispatched, [format!("{NAMESPACE}.{GUARDED}")]);
+    assert_eq!(dispatched, made_again);
 }
 
 /// A call reaching a namespace through an argument is made only when that namespace is one the
