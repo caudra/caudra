@@ -185,6 +185,22 @@ fn the_files_a_compilation_asked_for_are_listed_missing_ones_too() {
     );
 }
 
+#[test]
+fn the_files_a_compilation_opened_are_named_where_their_links_led() {
+    let project = Project::new("#read(\"link.csv\")\n#let maybe = read(\"absent.txt\")\n");
+    project.write("data/real.csv", "a,b\n");
+    symlink(
+        &project.root().join("data/real.csv"),
+        &project.root().join("link.csv"),
+    );
+    let compiled = project.compile_as(Format::Pdf);
+    let root = project.root().canonicalize().unwrap();
+    assert_eq!(
+        compiled.opened,
+        [root.join("data/real.csv"), root.join(MAIN)]
+    );
+}
+
 #[test_case("../outside.txt" ; "a_parent_path")]
 #[test_case("link.txt" ; "a_link_that_leads_out")]
 #[test_case("folder/link.txt" ; "a_link_in_a_folder_that_leads_out")]

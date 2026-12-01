@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use caudra_files::fs::confined::{self, Root};
@@ -39,6 +39,16 @@ struct ProjectFiles {
     packages: PackageDirs,
     /// The packages imported that no directory holds.
     missing: Mutex<Vec<PackageSpec>>,
+    /// The project files opened, each by the path it was opened at once its links resolved.
+    opened: Mutex<BTreeSet<PathBuf>>,
+}
+
+/// What a compilation read: the project files it asked for by name, those it opened by the path
+/// each was opened at, and the packages it missed.
+pub(crate) struct Accessed {
+    pub(crate) files: Vec<String>,
+    pub(crate) opened: Vec<PathBuf>,
+    pub(crate) missing: Vec<PackageId>,
 }
 
 impl ProjectWorld {
@@ -60,30 +70,35 @@ impl ProjectWorld {
                 project,
                 packages: request.packages.clone(),
                 missing: Mutex::default(),
+                opened: Mutex::default(),
             }),
             now: request.now,
         })
     }
 
-    /// The project files the compilation asked for, sorted, and the packages it missed.
-    pub(crate) fn read(mut self) -> (Vec<String>, Vec<PackageId>) {
+    /// What the compilation read, each list sorted.
+    pub(crate) fn read(mut self) -> Accessed {
         let (_, accessed) = self.files.dependencies();
         let files: BTreeSet<String> = accessed
             .filter(|id| matches!(id.root(), VirtualRoot::Project))
             .map(name)
             .collect();
-        let mut missing = self
-            .files
-            .into_loader()
+        let loader = self.files.into_loader();
+        let mut missing = loader
             .missing
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         missing.sort_by_key(ToString::to_string);
         missing.dedup();
-        (
-            files.into_iter().collect(),
-            missing.into_iter().map(PackageId).collect(),
-        )
+        let opened = loader
+            .opened
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        Accessed {
+            files: files.into_iter().collect(),
+            opened: opened.into_iter().collect(),
+            missing: missing.into_iter().map(PackageId).collect(),
+        }
     }
 }
 
@@ -139,7 +154,14 @@ impl World for ProjectWorld {
 impl FileLoader for ProjectFiles {
     fn load(&self, id: FileId) -> FileResult<Bytes> {
         match id.root() {
-            VirtualRoot::Project => read(&self.project, id.vpath()),
+            VirtualRoot::Project => {
+                let (path, bytes) = read(&self.project, id.vpath())?;
+                self.opened
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(path);
+                Ok(bytes)
+            }
             VirtualRoot::Package(spec) => {
                 let Some(directory) = self.packages.find(spec).map_err(FileError::Package)? else {
                     if spec.namespace == UNIVERSE_NAMESPACE {
@@ -152,19 +174,23 @@ impl FileLoader for ProjectFiles {
                 };
                 let root =
                     Root::new(&directory).map_err(|error| refused(error, spec.name.as_str()))?;
-                read(&root, id.vpath())
+                read(&root, id.vpath()).map(|(_, bytes)| bytes)
             }
         }
     }
 }
 
-/// The file at `path` below `root`, refused when it leads out of `root` or is past
-/// [`MAX_INPUT_FILE_BYTES`].
-fn read(root: &Root, path: &VirtualPath) -> FileResult<Bytes> {
+/// The file at `path` below `root`, with the path it was opened at once its links resolved,
+/// refused when it leads out of `root` or is past [`MAX_INPUT_FILE_BYTES`].
+fn read(root: &Root, path: &VirtualPath) -> FileResult<(PathBuf, Bytes)> {
     let relative = path.get_without_slash();
-    let file = root
-        .open(relative)
+    if relative.is_empty() {
+        return Err(FileError::AccessDenied);
+    }
+    let resolved = root
+        .resolve(relative)
         .map_err(|error| refused(error, relative))?;
+    let file = confined::open_no_follow(&resolved).map_err(|error| refused(error, relative))?;
     if file
         .metadata()
         .map_err(|error| io(error, relative))?
@@ -181,7 +207,7 @@ fn read(root: &Root, path: &VirtualPath) -> FileResult<Bytes> {
             format!("the file is over the {MAX_INPUT_FILE_BYTES}-byte limit").into(),
         )));
     }
-    Ok(Bytes::new(bytes))
+    Ok((resolved, Bytes::new(bytes)))
 }
 
 fn refused(error: confined::Error, relative: &str) -> FileError {

@@ -91,6 +91,10 @@ pub struct Compiled {
     /// The project files the compilation asked for, relative to the root, sorted; missing ones
     /// too, so a watcher sees them appear.
     pub files: Vec<String>,
+    /// The project files the compilation opened, each by the path it was opened at once every
+    /// link resolved, sorted. A file opened through a link is the file the link led to then.
+    #[serde(default)]
+    pub opened: Vec<PathBuf>,
     /// The packages the compilation imported that no package directory holds.
     pub missing_packages: Vec<PackageId>,
     pub diagnostics: Vec<Diagnostic>,
@@ -193,9 +197,10 @@ pub fn compile(request: &Request) -> Result<Compiled, CompileError> {
         .chain(&warnings)
         .map(|diagnostic| diagnostics::convert(&world, diagnostic))
         .collect();
-    let (files, missing_packages) = world.read();
-    compiled.files = files;
-    compiled.missing_packages = missing_packages;
+    let read = world.read();
+    compiled.files = read.files;
+    compiled.opened = read.opened;
+    compiled.missing_packages = read.missing;
     Ok(compiled)
 }
 
