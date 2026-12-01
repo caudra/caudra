@@ -15,6 +15,7 @@ pub(crate) mod sheets;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod typst;
 mod upload;
 
 use std::io::ErrorKind;
@@ -388,6 +389,7 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/conflict", get(conflict::conflict))
         .route("/worktrees/{id}/git/commit", get(git::commit_detail))
         .route(TEMPLATES_PATH, get(git::templates))
+        .route("/worktrees/{id}/typst", get(typst::preview))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 

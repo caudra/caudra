@@ -6,6 +6,7 @@ import { useApp } from "@/store"
 import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import { CHANGE_LANGUAGE } from "./language-names"
 import { dirty, type Document } from "@/workbench/model"
+import { isTypst } from "@/workbench/typst"
 import type { Workbench } from "./use-workbench"
 
 const IntelStatus = lazy(() => import("#web/intel/status"))
@@ -49,7 +50,8 @@ export function useSaveFile(id: TabId, path: string, workbench: Workbench) {
 
 /** A file tab's actions in the tab bar: Find on touch screens while the editor shows,
  * Save while it has unsaved edits, and Source or Preview for a text format with a viewer. A
- * binary file with a viewer has Hex or Preview: its bytes are its source. */
+ * binary file with a viewer has Hex or Preview: its bytes are its source. A `.typ` file has
+ * Preview, which shows or hides its compiled PDF beside the editor. */
 export function FileTabTools({ id }: { id: TabId }) {
   const tab = useApp(state => state.center.tabs[id])
   const setSavingAs = useApp(state => state.setSavingAs)
@@ -66,6 +68,8 @@ export function FileTabTools({ id }: { id: TabId }) {
 function Tools({ id, path, worktree, workbench, client }: { id: TabId; path: string; worktree: WorktreeRef; workbench: Workbench; client: HostedWorkbench["client"] }) {
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
   const setSourceOpen = useApp(state => state.setSourceOpen)
+  const typstHidden = useApp(state => state.typstPreviewHidden[id] ?? false)
+  const setTypstHidden = useApp(state => state.setTypstPreviewHidden)
   const openFind = useApp(state => state.openFind)
   const save = useSaveFile(id, path, workbench)
   const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
@@ -81,6 +85,7 @@ function Tools({ id, path, worktree, workbench, client }: { id: TabId; path: str
     {editing && <Button variant="ghost" size="sm" className={`${TOOL} pointer-fine:hidden`} onClick={() => openFind(id)}>{FIND}</Button>}
     {(document.saving || dirty(document)) && <Button variant="ghost" size="sm" className={TOOL} disabled={document.saving} onClick={() => { void save() }}>{document.saving ? SAVING : SAVE}</Button>}
     {textPreview && toggle(SOURCE)}
+    {isTypst(path) && <Button variant="ghost" size="sm" className={TOOL} aria-pressed={!typstHidden} onClick={() => setTypstHidden(id, !typstHidden)}>{PREVIEW}</Button>}
   </>
 }
 

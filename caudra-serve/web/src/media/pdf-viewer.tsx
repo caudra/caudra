@@ -207,7 +207,8 @@ function PdfThumbnail({
  * ranges of one version: the one its source names, after which `changed` hears when the file
  * has left it, or else the one a probe finds, read again once the file has left it. An owner
  * that keeps the page shown passes it as `page` and hears each move through `onPage`, draws
- * `marks` over it, adds `actions` to the toolbar, and reaches the PDF through `onLoad`. */
+ * `marks` over it, adds `actions` to the toolbar, and reaches the PDF through `onLoad`. With
+ * `keepPage`, new bytes keep the page shown, where it still exists, rather than going to page 1. */
 export default function PdfViewer({
   item,
   data,
@@ -216,7 +217,8 @@ export default function PdfViewer({
   onPage,
   marks,
   actions,
-  onLoad
+  onLoad,
+  keepPage = false
 }: {
   item: PdfMedia
   data?: string
@@ -227,6 +229,7 @@ export default function PdfViewer({
   actions?: ReactNode
   /** Hears the PDF once it loads, and null once it goes. */
   onLoad?: (pdf: LoadedPdf | null) => void
+  keepPage?: boolean
 }) {
   const [document, setDocument] = useState<PDFDocumentProxy | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -265,7 +268,7 @@ export default function PdfViewer({
     const controller = new AbortController()
     let loading: PDFDocumentLoadingTask | undefined
     setDocument(null)
-    setPage(1)
+    if (!keepPage) setPage(1)
     setError(null)
     if (!url && !data) {
       setError(sourceError)
@@ -300,6 +303,7 @@ export default function PdfViewer({
       const pdf = await task.promise
       if (controller.signal.aborted) return
       setDocument(pdf)
+      if (keepPage && page > pdf.numPages) setPage(pdf.numPages)
       onLoad?.({ pages: pdf.numPages, draw: (number) => drawPage(pdf, number) })
     })().catch((error) => {
       if (!controller.signal.aborted) failed(error)

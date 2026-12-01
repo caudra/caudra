@@ -1929,6 +1929,7 @@ dependencies = [
  "caudra-storage",
  "caudra-terminal-holder",
  "caudra-terminal-host",
+ "caudra-typst",
  "crossterm",
  "flate2",
  "flume",

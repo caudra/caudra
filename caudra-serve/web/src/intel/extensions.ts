@@ -10,8 +10,11 @@ import { positionAt, visibleRange } from "./positions"
 import type { IntelRuntime } from "./runtime"
 import type { IntelPreferences } from "@/intel/settings"
 import type { Position, Symbol } from "@/intel/schema"
+import type { EditorProblem } from "@/workbench/typst"
 
 export type IntelBinding = { runtime?: IntelRuntime; state?: IntelHostState; preferences: IntelPreferences; revision: number; open: (target: Symbol) => void; references?: (position: Position) => void; problem?: (position: Position, direction: 1 | -1) => void; cursor?: (position: Position) => void }
+/** Problems an owner found in a file, beside the code intelligence's, and what found them. */
+export type Problems = { source: string; items: EditorProblem[] }
 export const intelSlot = new Compartment()
 
 export function configureIntel(view: EditorView, path: string, binding?: IntelBinding) {
@@ -30,8 +33,11 @@ export function configureIntel(view: EditorView, path: string, binding?: IntelBi
   view.dispatch({ effects: [intelSlot.reconfigure(extensions), completionSlot.reconfigure(completion(Boolean(ready && binding.preferences.automaticCompletion && binding.state?.status?.state === "ready" && capabilities?.completion), capabilities?.completion ? intelCompletion(runtime!, path) : undefined))] })
 }
 
-export function updateDiagnostics(view: EditorView, path: string, binding?: IntelBinding) {
+/** Marks the code intelligence's diagnostics of `path`, and `problems` an owner found, such as a
+ * Typst preview's, named by `source`. */
+export function updateDiagnostics(view: EditorView, path: string, binding?: IntelBinding, problems?: Problems) {
   const report = pathDiagnostics(binding?.state, path)
   const items = binding?.preferences.enabled && binding.state?.phase === "connected" && binding.runtime?.matches(path, view.state.sliceDoc()) && (report?.scope !== "overlay" || report.revision === binding.revision) ? report?.items ?? [] : []
-  view.dispatch(setDiagnostics(view.state, items.map(item => ({ ...visibleRange(view.state.doc, item.range), severity: item.severity === "information" ? "info" : item.severity, message: item.message, source: "Syntax" }))))
+  const own = problems?.items.map(item => ({ ...visibleRange(view.state.doc, item.range), severity: item.severity, message: item.message, source: problems.source })) ?? []
+  view.dispatch(setDiagnostics(view.state, [...items.map(item => ({ ...visibleRange(view.state.doc, item.range), severity: item.severity === "information" ? "info" as const : item.severity, message: item.message, source: "Syntax" })), ...own]))
 }

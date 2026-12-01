@@ -82,6 +82,8 @@ mod overview;
 mod preview;
 #[cfg(debug_assertions)]
 mod sheets;
+#[cfg(debug_assertions)]
+mod typst;
 mod upload;
 mod write_bytes;
 

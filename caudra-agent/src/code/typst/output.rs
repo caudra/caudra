@@ -9,7 +9,9 @@
 
 use caudra_providers::ImageSource;
 use caudra_storage::media::StoredMedia;
+use caudra_typst::Diagnostic;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 const PAGE_NOUN: (&str, &str) = ("page", "pages");
 pub(crate) const ERROR_NOUN: (&str, &str) = ("error", "errors");
@@ -84,6 +86,28 @@ impl TypstOutput {
         }
         parts.join(", ")
     }
+}
+
+/// What a snippet, or the web's preview, receives of one diagnostic:
+/// `{ file, line, column, message, hints }`, the place null when it points nowhere.
+pub fn diagnostic_value(diagnostic: &Diagnostic) -> Value {
+    let location = diagnostic.location.as_ref();
+    let mut value = Map::new();
+    value.insert("file".into(), json!(location.map(|at| &at.file)));
+    value.insert("line".into(), json!(location.map(|at| at.start.line)));
+    value.insert("column".into(), json!(location.map(|at| at.start.column)));
+    value.insert("message".into(), json!(diagnostic.message));
+    value.insert(
+        "hints".into(),
+        json!(
+            diagnostic
+                .hints
+                .iter()
+                .map(|hint| &hint.message)
+                .collect::<Vec<_>>()
+        ),
+    );
+    Value::Object(value)
 }
 
 /// `count` with the singular or plural of `noun`, such as `1 page` or `3 pages`.

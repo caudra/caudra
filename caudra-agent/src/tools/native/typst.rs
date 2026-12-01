@@ -24,11 +24,11 @@ use caudra_typst::{
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::code::editors;
 use crate::code::typst::engine::{self, TypstError};
-use crate::code::typst::output::{ERROR_NOUN, WARNING_NOUN, counted};
+use crate::code::typst::output::{ERROR_NOUN, WARNING_NOUN, counted, diagnostic_value};
 use crate::code::typst::{TypstAction, TypstOutput};
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResource, PermissionResourceAccess,
@@ -788,27 +788,6 @@ fn of_severity(diagnostics: &[Diagnostic], severity: Severity) -> Vec<&Diagnosti
         .iter()
         .filter(|diagnostic| diagnostic.severity == severity)
         .collect()
-}
-
-/// What a snippet receives of one diagnostic.
-fn diagnostic_value(diagnostic: &Diagnostic) -> Value {
-    let location = diagnostic.location.as_ref();
-    let mut value = Map::new();
-    value.insert("file".into(), json!(location.map(|at| &at.file)));
-    value.insert("line".into(), json!(location.map(|at| at.start.line)));
-    value.insert("column".into(), json!(location.map(|at| at.start.column)));
-    value.insert("message".into(), json!(diagnostic.message));
-    value.insert(
-        "hints".into(),
-        json!(
-            diagnostic
-                .hints
-                .iter()
-                .map(|hint| &hint.message)
-                .collect::<Vec<_>>()
-        ),
-    );
-    Value::Object(value)
 }
 
 /// One line of a call's text for `diagnostic`, such as `error: main.typ:3:5: unknown variable`.
