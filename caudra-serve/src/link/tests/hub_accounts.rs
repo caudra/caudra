@@ -338,12 +338,22 @@ fn sharing_a_consumer_subscription_with_a_second_node_warns() {
     let first = read(&linked.rig, &linked.id);
     let given = put(&linked.rig, &linked.id, Some(&etag(&first)), work());
     let body: Value = serde_json::from_str(&given.body).unwrap();
-    assert!(body.get(WARNING_FIELD).is_none(), "{body}");
+    assert!(warnings(&body).is_empty(), "{body}");
 
     let shared = put(&linked.rig, &second.id(), Some(&etag(&given)), work());
 
     let body: Value = serde_json::from_str(&shared.body).unwrap();
-    assert!(body[WARNING_FIELD].as_str().is_some(), "{body}");
+    assert_eq!(warnings(&body).len(), 1, "{body}");
+}
+
+/// The warnings a listing shows, each under the account it concerns.
+fn warnings(listing: &Value) -> Vec<&str> {
+    listing[ACCOUNTS_FIELD]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|account| account[WARNING_FIELD].as_str())
+        .collect()
 }
 
 /// The hub's id, as the node pinned it.
@@ -727,9 +737,9 @@ fn a_signed_in_copilot_account_is_lent_in_memory_and_sharing_it_warns() {
     let shared = put(&linked.rig, &second.id(), Some(&etag(&lent)), given);
     let body: Value = serde_json::from_str(&shared.body).unwrap();
     assert!(
-        body[WARNING_FIELD]
-            .as_str()
-            .is_some_and(|warning| warning.contains(COPILOT_WARNING_NAMES)),
+        warnings(&body)
+            .iter()
+            .any(|warning| warning.contains(COPILOT_WARNING_NAMES)),
         "{body}"
     );
 }

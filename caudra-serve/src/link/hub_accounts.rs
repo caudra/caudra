@@ -54,7 +54,6 @@ const HUB_ACCOUNTS_FILE_NAME: &str = "serve/hub-accounts.json";
 const HUB_ACCOUNTS_LIMIT: usize = 1024 * 1024;
 /// The provider whose consumer subscription a hub warns about sharing.
 const SHARED_WARNING_PROVIDER: &str = "anthropic";
-const WARNING_SEPARATOR: &str = "\n\n";
 const COPILOT_SHARED_WARNING: &str = "This Copilot account is lent to more than one node, so every one of them uses the same GitHub Copilot subscription. GitHub may count that as account sharing.";
 const NO_NODE: &str = "No node with this id is paired with this server";
 const NO_NODE_KIND: &str = "unknown_node";
@@ -685,6 +684,11 @@ pub(crate) struct ListedAccount {
     /// Where a custom provider of the hub's sends its requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// What the user must know before a consumer subscription signs in on
+    /// more than one machine, while this one is lent to the node and to
+    /// another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -696,10 +700,6 @@ pub(crate) struct HubAccountsReply {
     /// Every account the hub stores, and accounts the node was given that
     /// the hub no longer stores, which it cannot lease.
     pub accounts: Vec<ListedAccount>,
-    /// What the user must know before a consumer subscription signs in on
-    /// more than one machine, while one of the node's does.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
     /// The hub's custom providers the node last refused, with why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<RefusedProvider>,
@@ -1063,32 +1063,13 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
                 usage: usage(held),
                 thresholds: thresholds(&config, &held.provider),
                 base_url: base_url(&exports, &held.provider),
+                warning: None,
             }),
     );
-    let shared_subscription = |shared: fn(&str) -> bool| {
-        accounts.iter().any(|account| {
-            account.assigned
-                && account.shared_with > 0
-                && account.kind == HubAccountKind::Subscription
-                && shared(&account.provider)
-        })
-    };
-    let warnings: Vec<&str> = [
-        shared_subscription(|provider| provider == SHARED_WARNING_PROVIDER)
-            .then(|| LoginRequest::Subscription(Subscription::Anthropic).notice())
-            .flatten(),
-        shared_subscription(|provider| CopilotIdentity::from_slug(provider).is_some())
-            .then_some(COPILOT_SHARED_WARNING),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let warning = (!warnings.is_empty()).then(|| warnings.join(WARNING_SEPARATOR));
     Ok(HubAccountsReply {
         revision: revision.to_string(),
         managed: tenures.contains_key(id),
         accounts,
-        warning,
         refused: links.hub_accounts.refused(id),
     })
 }
@@ -1103,17 +1084,36 @@ fn listed(
 ) -> ListedAccount {
     let key = Assignment::of(account);
     let unlendable = unlendable(account, exports);
+    let (assigned, shared_with) = (
+        assigned.contains(&key),
+        shared.get(&key).copied().unwrap_or_default(),
+    );
+    let warning = (assigned && shared_with > 0 && account.kind == HubAccountKind::Subscription)
+        .then(|| shared_subscription_warning(&account.provider))
+        .flatten()
+        .map(str::to_owned);
     ListedAccount {
         provider: account.provider.clone(),
         account: account.account.to_string(),
         kind: account.kind,
         leasable: unlendable.is_none(),
         unlendable: unlendable.map(str::to_owned),
-        assigned: assigned.contains(&key),
-        shared_with: shared.get(&key).copied().unwrap_or_default(),
+        assigned,
+        shared_with,
         usage: usage(&key),
         thresholds: thresholds(config, &account.provider),
         base_url: base_url(exports, &account.provider),
+        warning,
+    }
+}
+
+/// What the user must know while a subscription of `provider` signs in on
+/// more than one machine.
+fn shared_subscription_warning(provider: &str) -> Option<&'static str> {
+    if provider == SHARED_WARNING_PROVIDER {
+        LoginRequest::Subscription(Subscription::Anthropic).notice()
+    } else {
+        CopilotIdentity::from_slug(provider).map(|_| COPILOT_SHARED_WARNING)
     }
 }
 

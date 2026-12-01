@@ -283,11 +283,11 @@ test("a node's assignment saves the checked accounts against the revision read, 
     if (path !== hubAccountsPath(GPU)) return undefined
     if (method === "GET") return Response.json(LISTING)
     const assigned = (body as { assigned: { provider: string; account: string }[] }).assigned
-    return Response.json({ revision: "4", managed: true, accounts: LISTING.accounts.map((account) => ({ ...account, assigned: assigned.some((held) => held.account === account.account) })), warning: WARNING })
+    return Response.json({ revision: "4", managed: true, accounts: LISTING.accounts.map((account) => ({ ...account, assigned: assigned.some((held) => held.account === account.account), ...(account.account === "work" ? { warning: WARNING } : {}) })) })
   })
   expect(testId("node-hub-accounts-warning")).toBeNull()
 
-  await act(async () => document.querySelector<HTMLInputElement>('input[data-account="anthropic/work"]')!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-account="anthropic/work"]')!.click())
   await click("save-hub-accounts")
 
   expect(sent).toEqual([{
@@ -296,7 +296,7 @@ test("a node's assignment saves the checked accounts against the revision read, 
   }])
   expect(testId("node-hub-accounts-saved")?.textContent).toBe(ASSIGNMENT_SAVED)
   expect(testId("node-hub-accounts-warning")?.textContent).toBe(WARNING)
-  expect(document.querySelector<HTMLInputElement>('input[data-account="anthropic/work"]')?.checked).toBe(true)
+  expect(document.querySelector('[data-account="anthropic/work"]')?.getAttribute("aria-checked")).toBe("true")
 })
 
 test("a keyless account saves as keyless, apart from a key stored under the same name", async () => {
@@ -309,7 +309,7 @@ test("a keyless account saves as keyless, apart from a key stored under the same
   }
   const { sent } = await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json(listing) : undefined))
 
-  await act(async () => document.querySelectorAll<HTMLInputElement>('input[data-account="ninfer/default"]')[1]!.click())
+  await act(async () => document.querySelectorAll<HTMLButtonElement>('[data-account="ninfer/default"]')[1]!.click())
   await click("save-hub-accounts")
 
   expect(sent[0]?.body).toEqual({ assigned: [{ provider: "ninfer", account: "default", keyless: true }, { provider: "ninfer", account: "default" }] })
@@ -322,13 +322,24 @@ test("an assignment saved over another change says to reload", async () => {
     return Response.json({ error: "stale", kind: "stale_revision" }, { status: STALE_STATUS })
   })
 
-  await act(async () => document.querySelector<HTMLInputElement>('input[data-account="openai/key"]')!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-account="openai/key"]')!.click())
   await click("save-hub-accounts")
 
   expect(testId("node-hub-accounts-failure")?.textContent).toBe(STALE_ASSIGNMENT)
 })
 
-const checkbox = (account: string) => document.querySelector<HTMLInputElement>(`input[data-account="${account}"]`)!
+const checkbox = (account: string) => document.querySelector<HTMLButtonElement>(`[data-account="${account}"]`)!
+
+test("the save bar shows only while the checked accounts differ from what the node was given", async () => {
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json(LISTING) : undefined))
+  expect(testId("node-hub-accounts-save-bar")).toBeNull()
+
+  await act(async () => checkbox("openai/key").click())
+  expect(testId("save-hub-accounts")).not.toBeNull()
+
+  await act(async () => checkbox("openai/key").click())
+  expect(testId("node-hub-accounts-save-bar")).toBeNull()
+})
 
 test("a Copilot token the server did not sign in for is listed but never offered to a node", async () => {
   await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json(LISTING) : undefined))

@@ -120,7 +120,9 @@ export function useNodeHubAccounts(node: NodeId) {
     }
   }
 
-  return { view, chosen: (account: Assignable) => chosen.has(keyOf(account)), edited: edited !== null, failure, notice, saving, toggle, save, reload }
+  const changed = edited === null ? 0 : accounts.filter((account) => edited.has(keyOf(account)) !== account.assigned).length
+
+  return { view, chosen: (account: Assignable) => chosen.has(keyOf(account)), changed, failure, notice, saving, toggle, save, reload }
 }
 
 /** Every provider the hub may sign in to, read while `open`, null until read. */

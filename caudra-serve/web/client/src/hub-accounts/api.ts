@@ -61,6 +61,8 @@ const listedSchema = z.object({
   ...thresholds,
   /** Where one of the hub's custom providers sends its requests. */
   base_url: z.string().optional(),
+  /** The provider's notice, while the node uses this consumer subscription and another machine signs in with it too. */
+  warning: z.string().optional(),
 })
 
 /** A custom provider of the hub's that the node refused, and the code that says why. */
@@ -71,8 +73,6 @@ export const hubAccountsReplySchema = z.object({
   /** Whether this hub manages the node, without which it lends it nothing. */
   managed: z.boolean(),
   accounts: z.array(listedSchema),
-  /** The provider's notice, while a consumer subscription this node uses signs in on another machine too. */
-  warning: z.string().optional(),
   /** The hub's custom providers the node last refused. */
   refused: z.array(refusedSchema).optional(),
 })
