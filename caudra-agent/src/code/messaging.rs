@@ -526,8 +526,9 @@ impl HostModule for MessagingModule {
 
     /// Reads the commission as the requester until it finishes, waking on its outcome mail, a
     /// change of the hub link, and every [`WAIT_BACKSTOP`] for an outcome another process
-    /// received. A read the hub could not answer, or one before this session registered again
-    /// after a restart, is tried again; only a refusal ends the wait.
+    /// received. Each read goes through the session's current registration, so a read the hub
+    /// could not answer, or one before this session registered again after a restart, is tried
+    /// again; only a refusal ends the wait.
     fn wait(
         &self,
         ctx: &ToolContext,
@@ -538,34 +539,38 @@ impl HostModule for MessagingModule {
             .get(COMMISSION_FIELD)
             .and_then(Value::as_str)
             .and_then(|id| id.parse::<CommissionId>().ok());
-        let registered = peers::session(ctx);
-        let session = ctx.session_id.as_ref().map(|id| id.id());
+        let session = match (peers::session(ctx), ctx.session_id.as_ref()) {
+            (Ok(peer), _) => Ok(peer.session_id()),
+            (Err(error), Some(id)) if error.failure == ToolFailure::NotFound => Ok(id.id()),
+            (Err(error), _) => Err(error.message),
+        };
         let cancel = ctx.cancel.clone();
+        let cancelled = |_| {
+            ScriptError::new(ScriptErrorKind::Runtime, WAIT_CANCELLED)
+                .with_code(ErrorCode::Cancelled)
+        };
         Box::pin(async move {
             let id = id.ok_or_else(|| {
                 ScriptError::new(ScriptErrorKind::Runtime, UNREADABLE_HANDLE)
                     .with_code(ErrorCode::InvalidInput)
             })?;
-            let mut peer = match (registered, session) {
-                (Ok(peer), _) => Some(peer),
-                (Err(error), Some(_)) if error.failure == ToolFailure::NotFound => None,
-                (Err(error), _) => {
-                    return Err(ScriptError::new(
-                        ScriptErrorKind::Runtime,
-                        format!("{UNAVAILABLE_PREFIX}{}", error.message),
-                    )
-                    .with_code(ErrorCode::Unavailable));
-                }
-            };
+            let session = session.map_err(|message| {
+                ScriptError::new(
+                    ScriptErrorKind::Runtime,
+                    format!("{UNAVAILABLE_PREFIX}{message}"),
+                )
+                .with_code(ErrorCode::Unavailable)
+            })?;
             loop {
-                if peer.is_none() {
-                    peer = session.and_then(PeerSession::lookup);
-                }
-                let woken = match &peer {
+                let woken = match PeerSession::lookup(session) {
                     Some(peer) => {
                         let mailed = peer.commission_finished();
                         let linked = peer.notified();
-                        match peer.awaited_commission(id).await {
+                        let read = cancel
+                            .race(peer.awaited_commission(id))
+                            .await
+                            .map_err(cancelled)?;
+                        match read {
                             Ok(commission) if commission.state.is_finished() => {
                                 return Ok(ToolRead {
                                     tool: COMMISSION_NAME,
@@ -584,10 +589,7 @@ impl HostModule for MessagingModule {
                 let woken = future::or(woken, async {
                     Timer::after(WAIT_BACKSTOP).await;
                 });
-                cancel.race(woken).await.map_err(|_| {
-                    ScriptError::new(ScriptErrorKind::Runtime, WAIT_CANCELLED)
-                        .with_code(ErrorCode::Cancelled)
-                })?;
+                cancel.race(woken).await.map_err(cancelled)?;
             }
         })
     }
@@ -635,7 +637,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use caudra_config::decisions::FeatureMode;
     use caudra_config::{
@@ -661,6 +663,7 @@ mod tests {
         ScriptOutput, ScriptReply, ScriptResume, ScriptRun, ScriptRunner, Started,
     };
     use crate::decisions::{Flag, Withholding};
+    use crate::peers::mail::MailLink;
     use crate::peers::screening_testing::{CLEAN, FLAGGED, Reply, screening};
     use crate::peers::{PeerHost, PeerSession};
     use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
@@ -826,6 +829,18 @@ mod tests {
         format!(
             "try {{ return await messaging.commission({ASSIGNEE_TARGET:?}, {TEXT:?}, {{ wait: true }}); }} catch (error) {{ return (error as HostError).code; }}"
         )
+    }
+
+    /// A `commission` call as a module's wait receives it.
+    fn waited_call() -> ScriptCall {
+        ScriptCall {
+            namespace: Some(MESSAGING_MODULE.to_owned()),
+            name: COMMISSION.to_owned(),
+            args: Vec::new(),
+            kwargs: Map::new(),
+            timeout: None,
+            key: None,
+        }
     }
 
     /// [`waiting_snippet`] without the wait.
@@ -1672,17 +1687,9 @@ mod tests {
             let link = fixture.host.mail_link().expect("linked to the hub");
             fixture.host.detach_mail(&link);
             let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
-            let call = ScriptCall {
-                namespace: Some(MESSAGING_MODULE.to_owned()),
-                name: COMMISSION.to_owned(),
-                args: Vec::new(),
-                kwargs: Map::new(),
-                timeout: None,
-                key: None,
-            };
             let waiting = MessagingModule::for_session(&ctx).wait(
                 &ctx,
-                &call,
+                &waited_call(),
                 json!({ COMMISSION_FIELD: id.to_string() }),
             );
             let (read, ()) = future::zip(waiting, async {
@@ -1695,6 +1702,97 @@ mod tests {
             })
             .await;
             assert_eq!(read.unwrap().input[COMMISSION_FIELD], id.to_string());
+        });
+    }
+
+    /// The messaging module, except that the hub link drops as its first wait ends, so the read
+    /// that follows fails as lost, and with `relink` comes back as the next wait starts.
+    struct Unlinking {
+        module: MessagingModule,
+        host: PeerHost,
+        link: Arc<dyn MailLink>,
+        relink: bool,
+        waits: AtomicUsize,
+    }
+
+    impl HostModule for Unlinking {
+        fn doc(&self) -> &'static ModuleDoc {
+            self.module.doc()
+        }
+
+        fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
+            self.module.prepare(ctx, call)
+        }
+
+        fn wait(
+            &self,
+            ctx: &ToolContext,
+            call: &ScriptCall,
+            handle: Value,
+        ) -> BoxFuture<'static, Result<ToolRead, ScriptError>> {
+            let (host, link) = (self.host.clone(), Arc::clone(&self.link));
+            let waiting = self.module.wait(ctx, call, handle);
+            match self.waits.fetch_add(1, Ordering::SeqCst) {
+                0 => Box::pin(async move {
+                    let read = waiting.await;
+                    host.detach_mail(&link);
+                    read
+                }),
+                _ if self.relink => Box::pin(async move {
+                    let (read, ()) = future::zip(waiting, async { host.attach_mail(link) }).await;
+                    read
+                }),
+                _ => waiting,
+            }
+        }
+    }
+
+    /// A read ending a wait that the hub could not answer waits again: it returns the outcome
+    /// once the link is back, and otherwise times out within the call's own timeout.
+    #[test_case(true, None, Ok(DECLINED) ; "the_link_back")]
+    #[test_case(false, Some(WAIT_TIMEOUT_SECONDS), Err(ErrorCode::Timeout) ; "the_link_gone")]
+    fn a_lost_outcome_read_waits_again(
+        relink: bool,
+        timeout: Option<f64>,
+        expected: Result<&str, ErrorCode>,
+    ) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let id = fixture
+                .requester
+                .request_commission(ASSIGNEE_TARGET, TEXT, KEY, None)
+                .await
+                .unwrap()
+                .commission
+                .id;
+            fixture
+                .assignee
+                .decline_commission(id, REASON)
+                .await
+                .unwrap();
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let module = Arc::new(Unlinking {
+                module: MessagingModule::for_session(&ctx),
+                host: fixture.host.clone(),
+                link: fixture.host.mail_link().expect("linked to the hub"),
+                relink,
+                waits: AtomicUsize::new(0),
+            });
+            let gateway = Gateway::new(ctx, vec![module.clone()]);
+            let mut call = gateway.javascript_call(
+                Some(MESSAGING_MODULE),
+                COMMISSION,
+                vec![json!(ASSIGNEE_TARGET), json!(TEXT), json!({ WAIT: true })],
+            );
+            call.timeout = timeout.map(Duration::from_secs_f64);
+            let handle = json!({ COMMISSION_FIELD: id.to_string() });
+            let reply = gateway.reattach(call, handle).reply().await;
+            let outcome = match &reply {
+                Ok(answer) => Ok(answer["commission"]["state"].as_str().unwrap_or_default()),
+                Err(error) => Err(error.code),
+            };
+            assert_eq!(outcome, expected.map_err(Some), "{reply:?}");
+            assert!(module.waits.load(Ordering::SeqCst) > 1, "{reply:?}");
         });
     }
 

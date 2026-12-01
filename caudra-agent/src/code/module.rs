@@ -291,7 +291,8 @@ pub trait HostModule: Send + Sync {
     fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared;
     /// Waits until the work a [`Prepared::Durable`] call started under `handle` is done, then
     /// names the read whose answer the snippet receives. It must stop once `ctx` is cancelled
-    /// and leave the work itself running.
+    /// and leave the work itself running. A read that failed as one a later try may get past
+    /// waits again, so the wait must tell a lost read from a refusal on every try.
     fn wait(
         &self,
         _ctx: &ToolContext,

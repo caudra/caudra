@@ -909,7 +909,9 @@ impl Gateway {
 
     /// Waits on `module` for the outcome of the durable `call` at `index`, for at most its
     /// timeout from now, then settles the row with the answer of the read the module names, run
-    /// through tool dispatch so it is screened. A wait that times out leaves the work running.
+    /// through tool dispatch so it is screened. A read that failed in a way a later one may get
+    /// past waits again, so the module tells a lost read from a refusal. A wait that times out
+    /// leaves the work running.
     async fn wait_out(
         &self,
         module: Arc<dyn HostModule>,
@@ -918,53 +920,60 @@ impl Gateway {
         call: &ScriptCall,
         handle: Value,
     ) -> ScriptReply {
-        let mut child = self.child(index);
         let deadline = call.timeout.map(|after| Instant::now() + after);
-        let timeout = CallTimeout::arm(call.timeout, &mut child);
+        let remaining =
+            || deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let name = self.called_as(index);
-        let waited = within(
-            timeout,
-            future::ready(()),
-            module.wait(&child, call, handle),
-        )
-        .await;
         let card = || self.calls().get(index).and_then(|row| row.hosted.clone());
-        let read = match waited {
-            Ok(Ok(read)) => read,
-            Ok(Err(error)) => {
-                self.settle(
+        loop {
+            let mut child = self.child(index);
+            let timeout = CallTimeout::arm(remaining(), &mut child);
+            let waited = within(
+                timeout,
+                future::ready(()),
+                module.wait(&child, call, handle.clone()),
+            )
+            .await;
+            let read = match waited {
+                Ok(Ok(read)) => read,
+                Ok(Err(error)) => {
+                    self.settle(
+                        index,
+                        started,
+                        Ending {
+                            status: CodeCallStatus::Error,
+                            failure: Some(ToolFailure::Other),
+                            error: Some(error.message.clone()),
+                            hosted: card(),
+                            ..Ending::default()
+                        },
+                    );
+                    return Err(error);
+                }
+                Err(after) => {
+                    let message = wait_timed_out(&name, call.timeout.unwrap_or(after));
+                    return self.expired(index, started, message, card());
+                }
+            };
+            let answer = match self
+                .hosted(
                     index,
                     started,
-                    Ending {
-                        status: CodeCallStatus::Error,
-                        failure: Some(ToolFailure::Other),
-                        error: Some(error.message.clone()),
-                        hosted: card(),
-                        ..Ending::default()
+                    read.tool,
+                    &read.input,
+                    remaining(),
+                    Hosting::Outcome {
+                        limit: call.timeout,
                     },
-                );
-                return Err(error);
+                )
+                .await
+            {
+                Ok(answer) => answer,
+                Err(reply) => return reply,
+            };
+            if !answer.failure.is_some_and(transient) {
+                return self.settle_hosted(index, started, &name, answer);
             }
-            Err(after) => {
-                return self.expired(index, started, wait_timed_out(&name, after), card());
-            }
-        };
-        let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        match self
-            .hosted(
-                index,
-                started,
-                read.tool,
-                &read.input,
-                remaining,
-                Hosting::Outcome {
-                    limit: call.timeout,
-                },
-            )
-            .await
-        {
-            Ok(answer) => self.settle_hosted(index, started, &name, answer),
-            Err(reply) => reply,
         }
     }
 
@@ -995,8 +1004,8 @@ impl Gateway {
     }
 
     /// Runs `tool` with `input` through tool dispatch for the row at `index`, for at most
-    /// `timeout` from the tool's start: what it answered, or the reply of a call that ran past
-    /// its timeout.
+    /// `timeout` from the tool's start, or from now for an outcome read, whose deadline counts its
+    /// wait and any prompt: what it answered, or the reply of a call that ran past its timeout.
     async fn hosted(
         &self,
         index: usize,
@@ -1027,7 +1036,7 @@ impl Gateway {
             gateway.started(index, start, retitle);
         };
         let begun = async {
-            if timer_begun.recv_async().await.is_err() {
+            if hosting == Hosting::Call && timer_begun.recv_async().await.is_err() {
                 future::pending::<()>().await;
             }
         };
@@ -1390,6 +1399,13 @@ fn timed_out(name: &str, after: Duration) -> String {
         "`{name}` ran past its {} ms timeout and was cancelled",
         after.as_millis()
     )
+}
+
+/// Whether a durable call's outcome read that failed with `failure` may get through on a later
+/// try, as when the service was out of reach. The module's wait, run again, tells such a failure
+/// from a refusal.
+fn transient(failure: ToolFailure) -> bool {
+    matches!(failure, ToolFailure::Other | ToolFailure::NotFound)
 }
 
 fn wait_timed_out(name: &str, after: Duration) -> String {
