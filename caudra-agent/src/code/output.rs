@@ -19,8 +19,9 @@ pub const CALL_SOURCE: &str = "code";
 
 /// Calls a failed run lists for the model before summarising the rest.
 const MAX_LISTED_CALLS: usize = 20;
-/// The most images one run's calls show the model, the latest kept: Amazon Bedrock takes at most
-/// 20 images in a request to Claude.
+/// The most images one run's calls show the model, the latest kept, so one run cannot flood the
+/// conversation with images. It bounds a run, not a request: images from earlier turns add up, and
+/// nothing here keeps a request within a provider's own image limit.
 pub const MAX_RUN_IMAGES: usize = 20;
 const IMAGE_NOUN: &str = "image";
 /// The most bytes of what calls told of the other side's changes that a run's model text adds

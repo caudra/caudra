@@ -22,7 +22,7 @@ use caudra_typst::{
 use rayon::ThreadPoolBuilder;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::debug;
+use tracing::warn;
 
 use crate::engine::frame::{Layout, MAGIC_START};
 use crate::engine::{self, EngineError, EngineProcess, Limits, MEBIBYTE, Slots, Spec, process};
@@ -132,7 +132,7 @@ impl EngineProcess for Typst {
                 .thread_name(|index| format!("{LAYOUT_THREAD}-{index}"))
                 .build_global();
             if let Err(error) = built {
-                debug!(%error, "the Typst layout threads kept the pool already built");
+                warn!(%error, "the Typst layout thread pool could not be built");
             }
         });
         let mut compiled = caudra_typst::compile(&request)?;
