@@ -620,9 +620,11 @@ pub(crate) async fn run_screened(
                 .as_ref()
                 .and_then(|repair| repair.as_ref().ok())
                 .map_or(input, |repair| &repair.effective);
-            run_inner(registry, mcp, id, name, effective, ctx, &mut emit)
-                .instrument(span)
-                .await
+            Box::pin(run_inner(
+                registry, mcp, id, name, effective, ctx, &mut emit,
+            ))
+            .instrument(span)
+            .await
         }
     };
     let (mut done, admitted, output_label) = match dispatched {
