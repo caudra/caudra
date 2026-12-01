@@ -90,9 +90,9 @@ fn skill_commands(pack: &Pack) -> Vec<CustomCommand> {
     library
         .skills()
         .iter()
-        .filter(|skill| (pack.commanded)(skill))
+        .filter(|skill| !skill.model_only && (pack.commanded)(skill))
         .map(|skill| CustomCommand {
-            name: skill.name.clone(),
+            name: skill.command(),
             description: skill.summary().to_owned(),
             content: format!(
                 "Load the `{name}/{}` skill with the `skill` tool and follow it.\n\n{ARGUMENTS_PLACEHOLDER}",
