@@ -11,7 +11,7 @@ import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } f
 import type { WorkPart } from "../client/src/drawing/work"
 import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
-import { ADD_SELECTION, ADD_TO_CHAT, DROP_REFUSED, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
 import { startSession } from "./actions"
@@ -1195,7 +1195,11 @@ test("an agent's drawing between 8 and 16 MiB keeps a whole stored version, whic
   await expect(viewer.getByRole("status"), "too heavy to draw, it shows as its text").toHaveText(shownAsText(`${TOO_COMPLEX} images`))
   await panel.getByRole("button", { name: "Save to project", exact: true }).click()
   const dialog = page.getByTestId("save-as")
-  await dialog.getByRole("textbox", { name: "File name" }).fill(STORED_COPY)
+  const name = dialog.getByRole("textbox", { name: "File name" })
+  // The phone opens the dialog unfocused, and the first focus selects only the name's stem.
+  await name.focus()
+  await name.fill(STORED_COPY)
+  await expect(dialog.getByTestId("save-as-path")).toHaveText(join(root, STORED_COPY))
   await dialog.getByRole("button", { name: "Save", exact: true }).click()
   await expect(dialog).toHaveCount(0)
   expect(await readFile(join(root, STORED_COPY), "utf8"), "the copy is the drawing, whole").toBe(text)
@@ -1204,6 +1208,24 @@ test("an agent's drawing between 8 and 16 MiB keeps a whole stored version, whic
 })
 
 /** Whether `canvas` holds any pixel that is not transparent. */
+/** Whether `image` shows anything but the background in `band`, the colour at `background`: both
+ * as shares of the image's sides, and a pixel counts as background within `slack` of it on each
+ * channel. */
+function drawnIn(image: HTMLImageElement, { band, background, slack }: { band: { left: number; top: number; width: number; height: number }; background: { left: number; top: number }; slack: number }): boolean {
+  const canvas = document.createElement("canvas")
+  canvas.width = image.naturalWidth
+  canvas.height = image.naturalHeight
+  const context = canvas.getContext("2d")!
+  context.drawImage(image, 0, 0)
+  const at = (share: number, side: number) => Math.floor(share * side)
+  const base = context.getImageData(at(background.left, canvas.width), at(background.top, canvas.height), 1, 1).data
+  const { data } = context.getImageData(at(band.left, canvas.width), at(band.top, canvas.height), at(band.width, canvas.width), at(band.height, canvas.height))
+  for (let pixel = 0; pixel < data.length; pixel += 4) {
+    for (let channel = 0; channel < 3; channel++) if (Math.abs(data[pixel + channel] - base[channel]) > slack) return true
+  }
+  return false
+}
+
 function painted(canvas: HTMLCanvasElement): boolean {
   const { data } = canvas.getContext("2d")!.getImageData(0, 0, canvas.width, canvas.height)
   for (let at = 3; at < data.length; at += 4) if (data[at] > 0) return true
@@ -1613,6 +1635,91 @@ test("an image filed under an id a plain object holds as its own field keeps sho
 
   await openInFiles(page, EDITED_FILE)
   await expect(canvas, "and the drawing draws whole, so it opens in the editor again").toBeVisible()
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
+const DECK_FILE = "deck.excalidraw"
+const SLIDE_SIDE = 200
+const INTRO = { id: "intro", type: "frame", x: 400, y: 0, width: SLIDE_SIDE, height: SLIDE_SIDE, name: "1 Intro" }
+const GOALS = { id: "goals", type: "frame", x: 0, y: 0, width: SLIDE_SIDE, height: SLIDE_SIDE, name: "2. Goals" }
+const APPENDIX = { id: "appendix", type: "frame", x: 0, y: 400, width: SLIDE_SIDE, height: SLIDE_SIDE, name: "Appendix" }
+const INTRO_BOX = { ...BOX, id: "intro-box", x: 420, y: 20, width: 100, height: 60, frameId: INTRO.id }
+/** An arrow from inside Intro to far past its right edge, which the slide clips at the frame. */
+const CROSSING_ARROW = { id: "crossing", type: "arrow", x: 450, y: 150, width: 600, height: 0, points: [[0, 0], [600, 0]], endArrowhead: "arrow", roughness: 0, frameId: INTRO.id }
+/** A filled bar Goals holds that reaches past Goals' edge into Intro's area, which the editor and
+ * Intro's slide clip at Goals' edge, so it leaves Intro's slide empty there. */
+const GOALS_SPILL = { id: "spill", type: "rectangle", x: 150, y: 100, width: 430, height: 30, backgroundColor: "#e03131", fillStyle: "solid", roughness: 0, frameId: GOALS.id }
+const DECK = [INTRO_BOX, CROSSING_ARROW, INTRO, GOALS_SPILL, GOALS, APPENDIX]
+/** Parts of Intro's slide, as shares of its side: where `CROSSING_ARROW` runs, and where
+ * `GOALS_SPILL` would show if it were not clipped at Goals' edge. */
+const ARROW_BAND = { left: 0.3, top: 0.73, width: 0.4, height: 0.04 }
+const SPILL_BAND = { left: 0.65, top: 0.52, width: 0.2, height: 0.1 }
+/** Where Intro's slide shows only the background. */
+const EMPTY_CORNER = { left: 0.95, top: 0.02 }
+/** How far a channel may stray from the background and still count as background. */
+const BACKGROUND_SLACK = 24
+const DECK_CAPTIONS = ["1 / 3 1 Intro", "2 / 3 2. Goals", "3 / 3 Appendix"]
+const ADDED_SLIDE = "What does this slide say?"
+/** How long a held pointer stays down to point the laser, past the hold that starts it. */
+const LASER_HELD_MS = 400
+
+test("Present shows a drawing's frames as slides in number order, moved by keys, taps and swipes, with a laser that leaves the file alone, and Add slide to chat adds the slide", async ({ page, context }, info) => {
+  const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-present")
+  const path = join(root, DECK_FILE)
+  const text = drawingFile(DECK)
+  await writeFile(path, text)
+  const viewer = await openInFiles(page, DECK_FILE)
+  const present = page.getByTestId("drawing-present")
+  const caption = present.getByTestId("slide-caption")
+  const stage = present.getByTestId("slide-stage")
+  await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
+  await expect(caption).toHaveText(DECK_CAPTIONS[0])
+  const picture = present.getByTestId("slide-picture")
+  await expectDrawn(picture)
+  expect(aspect(await naturalSize(picture)), "the slide's picture is its frame's area").toBeCloseTo(1, 1)
+  expect(await picture.evaluate(drawnIn, { band: ARROW_BAND, background: EMPTY_CORNER, slack: BACKGROUND_SLACK }), "the slide draws the arrow inside it").toBe(true)
+  expect(await picture.evaluate(drawnIn, { band: SPILL_BAND, background: EMPTY_CORNER, slack: BACKGROUND_SLACK }), "the pinned package clips what another frame holds at that frame's edge").toBe(false)
+
+  const { x, y, width, height } = (await stage.boundingBox())!
+  if (info.project.name === "desktop") {
+    for (const [key, shown] of [["ArrowRight", 1], ["End", 2], ["PageUp", 1], ["Home", 0], [" ", 1], ["ArrowUp", 0], ["PageDown", 1], ["ArrowDown", 2], ["ArrowLeft", 1]] as const) {
+      await page.keyboard.press(key)
+      await expect(caption).toHaveText(DECK_CAPTIONS[shown])
+    }
+  } else {
+    await page.touchscreen.tap(x + width - 10, y + height / 2)
+    await expect(caption).toHaveText(DECK_CAPTIONS[1])
+    await page.touchscreen.tap(x + 10, y + height / 2)
+    await expect(caption).toHaveText(DECK_CAPTIONS[0])
+    await page.mouse.move(x + width * 0.8, y + height / 2)
+    await page.mouse.down()
+    await page.mouse.move(x + width * 0.2, y + height / 2, { steps: 4 })
+    await page.mouse.up()
+    await expect(caption).toHaveText(DECK_CAPTIONS[1])
+  }
+  const shownBefore = await caption.textContent()
+
+  await page.mouse.move(x + width / 2, y + height / 2)
+  await page.mouse.down()
+  await page.waitForTimeout(LASER_HELD_MS)
+  await page.mouse.move(x + width / 2 + 40, y + height / 2 + 20, { steps: 5 })
+  await expect.poll(() => present.getByTestId("laser").evaluate(painted), "the laser draws its trail").toBe(true)
+  await page.mouse.up()
+  await expect(caption, "pointing the laser moves no slide").toHaveText(shownBefore!)
+  await expect.poll(() => present.getByTestId("laser").evaluate(painted), "the trail fades").toBe(false)
+  expect(await readFile(path, "utf8"), "presenting writes nothing").toBe(text)
+
+  await page.keyboard.press("Home")
+  await expect(caption).toHaveText(DECK_CAPTIONS[0])
+  const slide = await addAndSend(page, prompts, async () => {
+    await present.getByRole("button", { name: ADD_SLIDE, exact: true }).click()
+    await page.keyboard.press("Escape")
+    await expect(present).toHaveCount(0)
+  }, ADDED_SLIDE)
+  expect(slide.texts).toEqual([selectionBlock(path, [INTRO_BOX, CROSSING_ARROW, INTRO, GOALS_SPILL])])
+  expect(aspect(slide.pictures[0]), "the slide's picture, clipped to its frame").toBeCloseTo(1, 1)
+  expect(await readFile(path, "utf8")).toBe(text)
   expect(errors).toEqual([])
   expect(external).toEqual([])
 })

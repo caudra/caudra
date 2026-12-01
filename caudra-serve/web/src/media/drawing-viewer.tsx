@@ -1,5 +1,5 @@
-import { lazy, Suspense, useContext, useEffect, useId, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react"
-import { AtSignIcon, TextQuoteIcon } from "lucide-react"
+import { lazy, Suspense, useCallback, useContext, useEffect, useId, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react"
+import { AtSignIcon, PresentationIcon, TextQuoteIcon } from "lucide-react"
 import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 
@@ -26,9 +26,11 @@ import type { TextSnapshot } from "@/workbench/model"
 import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
 import { drawingAttachments } from "./drawing-chat"
+import { deckOf, DrawingPresent } from "./drawing-present"
+import type { Slide } from "@/drawing/slides"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
 import { DrawingSaver, keptDrawings, type SaveState, type Unsaved } from "./drawing-saver"
-import { ADD_SELECTION, ADD_TO_CHAT, EMPTY_DRAWING, LOADING_DRAWING, LOADING_EDITOR, MERGE_REFUSED, NO_SESSION, notDrawn, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
+import { ADD_SELECTION, ADD_TO_CHAT, PRESENT, EMPTY_DRAWING, LOADING_DRAWING, LOADING_EDITOR, MERGE_REFUSED, NO_SESSION, notDrawn, readOnlyText, RETRY, shownAsText, STORED_VERSION } from "./drawing-words"
 import { agentEditingText, conflictText, HeldEdits, keptText, savedText, unsavedReason } from "./held-edits"
 import { images } from "./image-store"
 import { TEXT_CUT, textStart } from "./resource"
@@ -161,6 +163,8 @@ export default function DrawingViewer({
     [snapshot, read, key]
   )
   const opened = useMemo(() => file && openDrawing(file.text, file.bytes), [file])
+  const deck = useMemo(() => file && deckOf(file.text), [file])
+  const [presenting, setPresenting] = useState<{ hash: string; deck: NonNullable<typeof deck> } | null>(null)
   const drawing = opened && "scene" in opened ? opened : null
   const picture = file && drawing ? pictureKey(file.hash, { theme, pixels: VIEW_PIXELS }) : null
   const url = usePicture(picture)
@@ -375,12 +379,33 @@ export default function DrawingViewer({
       .catch((error: unknown) => toast.error(`${NOT_ATTACHED}: ${error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)}`))
       .finally(() => setAdding(false))
   }
+  /** Presents the drawing as the file holds it once it holds every edit the editor made. */
+  const present = () => {
+    const saver = editing?.saver
+    void (async () => {
+      if (saver && !saver.clean())
+        await saver.drain().catch((error: unknown) => {
+          throw new Error(unsavedReason(item.title, error))
+        })
+      const shown = saver?.saved ?? file
+      const shownDeck = shown && deckOf(shown.text)
+      if (shown && shownDeck && shownDeck.slides.length > 0) setPresenting({ hash: shown.hash, deck: shownDeck })
+    })().catch((error: unknown) => toast.error(mediaError(error)))
+  }
+  const addSlide = (slide: Slide, title: string, ids: string[]) => {
+    const shown = presenting && (editing?.saver.saved ?? file)
+    if (filePath === undefined || !shown) return
+    void drawingAttachments(filePath, item.title, shown, ids, { frame: slide, title })
+      .then((attachments) => addToChat(...attachments))
+      .catch((error: unknown) => toast.error(`${NOT_ATTACHED}: ${error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)}`))
+  }
   const attachable = filePath !== undefined && (editing !== null || url !== undefined)
   const addTitle = sessionId ? undefined : NO_SESSION
   const attachWhole = useRef<(() => void) | null>(null)
   attachWhole.current = adding ? null : () => attach(null)
   useEffect(() => (tab === undefined || !attachable ? undefined : offerAttach(tab, () => attachWhole.current?.())), [tab, attachable])
 
+  const closePresenting = useCallback(() => setPresenting(null), [])
   const conflict = editing !== null && save.status === "conflict" && !locked && !fromAgent && !awaited ? { saver: editing.saver, error: save.error } : null
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label={item.title} data-testid="drawing-viewer">
@@ -415,8 +440,15 @@ export default function DrawingViewer({
             {ADD_SELECTION}
           </button>
         )}
+        {deck && deck.slides.length > 0 && (
+          <button className="media-action" onClick={present}>
+            <PresentationIcon className="size-4" />
+            {PRESENT}
+          </button>
+        )}
         {!editing && !canEdit && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
       </div>
+      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} close={closePresenting} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} />}
       {conflict && (
         <HeldEdits
           testId="drawing-conflict"
