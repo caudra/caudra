@@ -1053,10 +1053,12 @@ impl Gateway {
                 future::pending::<()>().await;
             }
         };
+        // Boxed so this frame, and those of the waits that await it, hold no copy of the
+        // dispatch's state: a debug build overflows a 2 MiB thread stack otherwise.
         let dispatched = within(
             timeout,
             begun,
-            tool_dispatch::run_screened(
+            Box::pin(tool_dispatch::run_screened(
                 &child.registry,
                 child.mcp.as_ref(),
                 id,
@@ -1064,7 +1066,7 @@ impl Gateway {
                 input,
                 &child,
                 Emit::Capture(&mut on_start),
-            ),
+            )),
         )
         .await;
         let (done, screened) = match dispatched {
