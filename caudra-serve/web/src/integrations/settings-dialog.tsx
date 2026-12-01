@@ -8,6 +8,7 @@ import { Input } from "#web/components/ui/input"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
 import { cn } from "cn"
 import { useApp } from "@/store"
+import type { ConnectionCheck } from "@/store/integrations"
 import { ExternalLink, IntegrationFailure } from "./parts"
 import { integrationIcon } from "./registry"
 import type { Connection, Descriptor } from "@/integrations/schema"
@@ -102,16 +103,16 @@ export function ConnectForm({ descriptor, onDone }: { descriptor: Descriptor; on
 }
 
 /** Services whose own part of the integrations docs a help button opens. */
-const SERVICE_HELP: Partial<Record<string, HelpTopic>> = { gitlab: "gitlab", gitea: "gitea", forgejo: "gitea", codeberg: "gitea" }
+export const SERVICE_HELP: Partial<Record<string, HelpTopic>> = { github: "github", gitlab: "gitlab", gitea: "gitea", forgejo: "gitea", codeberg: "gitea", jira: "jira" }
 
 /** One saved connection as a row of its service's list: its host and account, its state, and any problem inline. */
-function ConnectionRow({ connection, checking }: { connection: Connection; checking: boolean }) {
+function ConnectionRow({ connection, check }: { connection: Connection; check: ConnectionCheck | undefined }) {
   const client = useApp(state => state.integrationsClient)
   const refresh = useApp(state => state.refreshIntegrations)
   const [running, setRunning] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [disconnecting, setDisconnecting] = useState(false)
-  const busy = running || checking
+  const busy = running || check?.state === "checking"
   const { tone, icon, label } = CONNECTION_PILLS[connection.status]
   const failing = connection.status === "unauthorized" || connection.status === "unreachable"
   const run = async (operation: () => Promise<unknown>) => {
@@ -138,13 +139,13 @@ function ConnectionRow({ connection, checking }: { connection: Connection; check
       {connection.detail && <p className="min-w-0 flex-1">{connection.detail}</p>}
       {failing && <Button size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={recheck}><RefreshCwIcon />Recheck</Button>}
     </div>}
-    {error !== null && <IntegrationFailure error={error} />}
+    {error !== null ? <IntegrationFailure error={error} /> : check?.state === "failed" && <IntegrationFailure error={check.error} />}
     <ConfirmAction open={disconnecting} onOpenChange={setDisconnecting} title={`Disconnect ${connection.host}?`} detail={DISCONNECT_WARNING} confirm="Disconnect" onConfirm={() => { void run(() => client.disconnect(connection.id)) }} />
   </li>
 }
 
 /** A service as one surface: its name and help, its connections as rows, and the form that adds one once asked. */
-function ServiceGroup({ descriptor, connections, checking }: { descriptor: Descriptor; connections: Connection[]; checking: ReadonlySet<string> }) {
+function ServiceGroup({ descriptor, connections, checks }: { descriptor: Descriptor; connections: Connection[]; checks: Record<string, ConnectionCheck> }) {
   const [adding, setAdding] = useState(false)
   const Icon = integrationIcon(descriptor.id)
   const help = SERVICE_HELP[descriptor.id]
@@ -156,7 +157,7 @@ function ServiceGroup({ descriptor, connections, checking }: { descriptor: Descr
       {connections.length === 0 && <span className="text-sm text-muted-foreground">{NOT_CONNECTED}</span>}
       {!adding && <Button size="sm" variant="ghost" className="ml-auto pointer-coarse:min-h-11 pointer-coarse:min-w-11" title={ADD_CONNECTION} onClick={() => setAdding(true)}><PlusIcon /><span className="max-sm:sr-only">{ADD_CONNECTION}</span></Button>}
     </div>
-    {connections.length > 0 && <ul className="divide-y border-t">{connections.map(connection => <ConnectionRow key={connection.id} connection={connection} checking={checking.has(connection.id)} />)}</ul>}
+    {connections.length > 0 && <ul className="divide-y border-t">{connections.map(connection => <ConnectionRow key={connection.id} connection={connection} check={checks[connection.id]} />)}</ul>}
     {adding && <div className="animate-in border-t bg-muted/30 p-3 fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none"><ConnectForm descriptor={descriptor} onDone={() => setAdding(false)} /></div>}
   </section>
 }
@@ -164,10 +165,10 @@ function ServiceGroup({ descriptor, connections, checking }: { descriptor: Descr
 /** Every service the server knows, with its connections and a form to add one. Opening it rechecks every connection. */
 export default function IntegrationsSettings() {
   const { data, error, refresh } = useIntegrations()
-  const checking = useRecheckOnOpen(data?.connections)
+  const checks = useRecheckOnOpen()
   return <div className="flex flex-col gap-3">
     {error && <><IntegrationFailure error={error} /><Button variant="outline" className="self-start" onClick={() => { void refresh() }}>Retry</Button></>}
     {!data && !error && <p role="status" className="text-muted-foreground">Loading integrations…</p>}
-    {data?.integrations.map(descriptor => <ServiceGroup key={descriptor.id} descriptor={descriptor} connections={data.connections.filter(connection => connection.integration === descriptor.id)} checking={checking} />)}
+    {data?.integrations.map(descriptor => <ServiceGroup key={descriptor.id} descriptor={descriptor} connections={data.connections.filter(connection => connection.integration === descriptor.id)} checks={checks} />)}
   </div>
 }

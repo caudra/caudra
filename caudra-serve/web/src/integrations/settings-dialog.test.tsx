@@ -1,6 +1,7 @@
 import { afterEach, expect, mock, test } from "bun:test"
-import { act } from "react"
-import IntegrationsSettings, { ADD_CONNECTION, CHECKING, CONNECTION_PILLS, ConnectForm, DISCONNECT_WARNING, NOT_CONNECTED, SECURE_CONTEXT_REQUIRED, tokenHelpUrl } from "./settings-dialog"
+import { act, type ReactNode } from "react"
+import IntegrationsSettings, { ADD_CONNECTION, CHECKING, CONNECTION_PILLS, ConnectForm, DISCONNECT_WARNING, NOT_CONNECTED, SECURE_CONTEXT_REQUIRED, SERVICE_HELP, tokenHelpUrl } from "./settings-dialog"
+import { integrationLogos } from "./registry"
 import { cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount } from "./testing"
 import type { Connection } from "@/integrations/schema"
 
@@ -200,27 +201,57 @@ test("CLI names and token links come from the descriptor and selected host", asy
   expect(tokenHelpUrl(descriptor.token_url, `${HOST}/wrong`)).toBeNull()
 })
 
-test("opening the page rechecks every connection at once, shows them checking, and reads the list once after", async () => {
-  const second = { ...CONNECTION, id: "second", host: "second.example.test" }
-  const answers: (() => void)[] = []
+const PROBE_REFUSED = "The probe could not start."
+const SERVER_ERROR = 500
+const SECOND: Connection = { ...CONNECTION, id: "second", host: "second.example.test" }
+const probePath = (connection: Connection) => `POST /api/integrations/connections/${connection.id}/probe`
+
+/** Answers the list with both connections, holds each probe until the test lets it answer, and notes every request. */
+async function mountHeld(page: ReactNode) {
+  const answers: ((answer: Response) => void)[] = []
   const paths: string[] = []
-  await mount(<IntegrationsSettings />, async (path, init) => {
+  await mount(page, async (path, init) => {
     paths.push(`${init?.method ?? "GET"} ${path}`)
-    if (path.endsWith("/probe")) {
-      await new Promise<void>(resolve => answers.push(resolve))
-      return Response.json(CONNECTION)
-    }
-    return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION, second] })
+    if (path.endsWith("/probe")) return new Promise<Response>(resolve => answers.push(resolve))
+    return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION, SECOND] })
   })
   const rows = () => [...document.querySelectorAll('[data-testid="integration-connection"]')].map(row => row.textContent ?? "")
   const lists = () => paths.filter(path => path === "GET /api/integrations").length
-  expect(paths.filter(path => path.endsWith("/probe"))).toEqual([`POST /api/integrations/connections/${CONNECTION.id}/probe`, `POST /api/integrations/connections/${second.id}/probe`])
+  return { answers, paths, rows, lists }
+}
+
+test("opening the page reads the list, rechecks every connection at once, and each row ends with its own answer", async () => {
+  const { answers, paths, rows, lists } = await mountHeld(<IntegrationsSettings />)
+  expect(paths.indexOf("GET /api/integrations")).toBeLessThan(paths.indexOf(probePath(CONNECTION)))
+  expect(paths.filter(path => path.endsWith("/probe"))).toEqual([probePath(CONNECTION), probePath(SECOND)])
   expect(rows().every(row => row.includes(CHECKING))).toBe(true)
   const listed = lists()
-  await act(async () => { answers[0]!() })
-  expect(rows().every(row => row.includes(CHECKING))).toBe(true)
+
+  await act(async () => { answers[0]!(Response.json({ ...CONNECTION, status: "unreachable" })) })
+  expect(rows().map(row => row.includes(CHECKING))).toEqual([false, true])
+  expect(rows()[0]).toContain(CONNECTION_PILLS.unreachable.label)
   expect(lists()).toBe(listed)
-  await act(async () => { answers[1]!() })
+
+  await act(async () => { answers[1]!(Response.json(SECOND)) })
   expect(rows().some(row => row.includes(CHECKING))).toBe(false)
   expect(lists()).toBe(listed + 1)
+})
+
+test("a second page open while the rechecks run starts none again", async () => {
+  const { paths } = await mountHeld(<><IntegrationsSettings /><IntegrationsSettings /></>)
+
+  expect(paths.filter(path => path.endsWith("/probe"))).toEqual([probePath(CONNECTION), probePath(SECOND)])
+})
+
+test("a recheck that fails shows why on its own row", async () => {
+  const { answers, rows } = await mountHeld(<IntegrationsSettings />)
+
+  await act(async () => { answers[0]!(Response.json({ error: PROBE_REFUSED }, { status: SERVER_ERROR })) })
+
+  expect(rows()[0]).toContain(PROBE_REFUSED)
+  expect(rows()[1]).toContain(CHECKING)
+})
+
+test("every service the server knows has its own help", () => {
+  expect(Object.keys(integrationLogos).filter(id => !SERVICE_HELP[id])).toEqual([])
 })

@@ -173,6 +173,12 @@ A project with no remote on a connected host shows **Publish to** and the servic
 
 If the repository was created but the push failed, the form says so and **Retry push** pushes again without creating another repository.
 
+## GitHub
+
+GitHub.com and GitHub Enterprise Server offer every action on this page. For GitHub Enterprise Server, enter its host, such as `github.example.com`. Caudra calls its API at `https://<host>/api/v3` and `https://<host>/api/graphql`, so the machine that runs `caudra serve` must reach that host.
+
+With **Use this machine's gh login**, run `gh auth login --hostname <host>` on that machine first. Caudra asks `gh` for the token on every call, so signing out of `gh` also stops the connection.
+
 ## GitLab
 
 GitLab works as GitHub does, with these differences:
@@ -199,6 +205,14 @@ Gitea, Forgejo, and Codeberg work as GitHub does, with these differences:
 - Reactions show on the description and on the 20 newest comments.
 - Codeberg limits how many requests each address sends. Caudra sends fewer requests to Codeberg at once and reuses answers for longer. When Codeberg refuses a request for its limit, Caudra pauses calls to it and shows the time to try again.
 - Images and video attached to issues and pull requests show in the page. On a server that needs a sign-in, Caudra fetches them with your token.
+
+## Jira
+
+Jira Cloud connects for issues only, which need no repository. Enter your site, such as `your-team.atlassian.net`, the email of your Atlassian account, and an API token.
+
+- An empty search lists the open issues assigned to you, most recently updated first.
+- A search for a key, such as `PROJ-12`, shows that issue first. Other text searches the issues' text.
+- Images and other media in Jira issues show as links.
 
 ## Credentials and network
 
