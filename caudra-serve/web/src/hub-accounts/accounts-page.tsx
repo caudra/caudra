@@ -110,6 +110,7 @@ export function HubAccountsPage() {
     <>
       <PageHeader
         title={HUB_ACCOUNTS}
+        topic="hub-accounts"
         description={HUB_ACCOUNTS_DETAIL}
         actions={
           <>

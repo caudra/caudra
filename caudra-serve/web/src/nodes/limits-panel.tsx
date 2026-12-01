@@ -10,6 +10,7 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { LINK_SERVICES, type LinkService } from "@/limits/api"
 import { DEFAULT, DEFAULT_ROOTS, LIMITS_DETAIL, MANAGED_ELSEWHERE_LIMITS, READ_ONLY_LIMITS, type LimitsDraft } from "@/limits/form"
 import type { Management } from "@/nodes/fleet"
+import type { HelpTarget } from "#web/docs/help-button"
 
 export const LINK_LIMITS = "Link limits"
 export const LOADING_LIMITS = "Loading link limits…"
@@ -18,6 +19,7 @@ export const OWN_LIMITS_HOLD = "The node's own limits hold until you save limits
 export const SAVE_LIMITS = "Save limits"
 export const DISCARD_LIMITS = "Discard changes"
 export const RELOAD_LIMITS = "Reload"
+const LIMITS_HELP: HelpTarget = { topic: "link-limits" }
 const NEW_SESSION_CHOICES: Record<LimitsDraft["newSessions"], string> = {
   [DEFAULT]: "Default: on for caudra node, off for the TUI",
   allowed: "Allowed",
@@ -31,7 +33,7 @@ const SERVICE_LABELS: Record<LinkService, string> = { workbench: "Workbench", te
 export function NodeLimits({ node, managed }: { node: NodeId; managed: Management | null }) {
   if (managed === "operational" || managed === "opted_out") {
     return (
-      <DetailSection title={LINK_LIMITS}>
+      <DetailSection title={LINK_LIMITS} help={LIMITS_HELP}>
         <p className="text-sm text-muted-foreground" data-testid="node-limits-read-only">{READ_ONLY_LIMITS[managed]}</p>
       </DetailSection>
     )
@@ -54,7 +56,7 @@ function LimitsEditor({ node }: { node: NodeId }) {
   }
   if (view.reply.managed_elsewhere) {
     return (
-      <DetailSection title={LINK_LIMITS}>
+      <DetailSection title={LINK_LIMITS} help={LIMITS_HELP}>
         <p className="text-sm text-muted-foreground" data-testid="node-limits-read-only">{MANAGED_ELSEWHERE_LIMITS}</p>
       </DetailSection>
     )
@@ -69,7 +71,7 @@ function LimitsEditor({ node }: { node: NodeId }) {
   }
   const ownHold = node !== SELF_NODE && view.reply.managed === null
   return (
-    <DetailSection title={LINK_LIMITS}>
+    <DetailSection title={LINK_LIMITS} help={LIMITS_HELP}>
       <form className="flex flex-col gap-3 text-sm" onSubmit={submit} data-testid="node-limits">
         <p className="text-muted-foreground">{LIMITS_DETAIL}</p>
         {ownHold && <p className="text-muted-foreground" data-testid="node-limits-own">{OWN_LIMITS_HOLD}</p>}

@@ -36,7 +36,7 @@ export function NodeHubAccounts({ node }: { node: NodeId }) {
   }
   const { accounts, managed, warning } = view.reply
   return (
-    <DetailSection title={HUB_ACCOUNTS_SECTION}>
+    <DetailSection title={HUB_ACCOUNTS_SECTION} help={{ topic: "hub-accounts" }}>
       <form className="flex flex-col gap-3 text-sm" onSubmit={submit} data-testid="node-hub-accounts">
         <p className="text-muted-foreground">{ASSIGNMENT_DETAIL}</p>
         {!managed && <Notice tone="warning" data-testid="node-hub-accounts-unmanaged">{NOT_MANAGED_NOTICE}</Notice>}

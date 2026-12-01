@@ -115,7 +115,7 @@ function Instance({ node, instance }: { node: LinkedNode; instance: NodeInstance
 function Processes({ nodes }: { nodes: LinkedNode[] }) {
   if (nodes.every((node) => node.instances.length === 0)) return null
   return (
-    <DetailSection title="Processes">
+    <DetailSection title="Processes" help={{ topic: "node" }}>
       <ul className="flex flex-col gap-2">
         {nodes.flatMap((node) => node.instances.map((instance) => <Instance key={`${node.id}/${instance.instance}`} node={node} instance={instance} />))}
       </ul>
@@ -171,7 +171,7 @@ function Grants({ node }: { node: LinkedNode }) {
     setBusy(false)
   }
   return (
-    <DetailSection title="Grants">
+    <DetailSection title="Grants" help={{ topic: "node-scopes" }}>
       <p className="text-sm text-muted-foreground">{GRANTS_DETAIL}</p>
       <ul className="flex flex-col" data-testid="node-grants">
         {NODE_SCOPES.map((scope) => (

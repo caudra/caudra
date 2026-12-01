@@ -8,6 +8,7 @@ import { ConnectSection, CONNECT_UNAVAILABLE, KEEPS_CURRENT, MOVE_BACK_CONNECT, 
 import { REFRESH_MS, STARTING_REFRESH_MS, STEP_LABELS, STEP_STATES } from "@/connect/progress"
 import { DIRECT_VIA, ROUTE_PATHS } from "@/lib/route"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
+import { Routed } from "#web/test/router"
 
 const HOST = "k7q2mz4xnv5r3tbw6hjd2cpgea.device.eu.d.example.test"
 const ROTATED_HOST = "q3v7xk2mnd4rw5tbj6hc2pegaa.device.eu.d.example.test"
@@ -116,7 +117,7 @@ async function mount(store: ReturnType<typeof createAppStore>) {
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  await act(async () => root.render(<StoreContext.Provider value={store}><ConnectSection /></StoreContext.Provider>))
+  await act(async () => root.render(<StoreContext.Provider value={store}><Routed><ConnectSection /></Routed></StoreContext.Provider>))
   return container
 }
 

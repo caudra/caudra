@@ -31,7 +31,7 @@ export function DevicesPage() {
 export function IntegrationsPage() {
   return (
     <>
-      <PageHeader title="Integrations" description={INTEGRATIONS_DETAIL} />
+      <PageHeader title="Integrations" topic="integrations" description={INTEGRATIONS_DETAIL} />
       <Suspense fallback={null}>
         <IntegrationsSettings />
       </Suspense>
@@ -52,7 +52,7 @@ export function PushPage() {
 export function ConnectPage() {
   return (
     <>
-      <PageHeader title={CONNECT_INTERFACE} />
+      <PageHeader title={CONNECT_INTERFACE} topic="connect" />
       <ConnectSection />
     </>
   )

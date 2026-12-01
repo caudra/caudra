@@ -6,11 +6,13 @@ import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
+import { DialogHelpTitle } from "#web/docs/help-button"
 import { useHubLogin } from "@/headless/use-hub-accounts"
 import type { Login } from "@/hub-accounts/api"
 import { LOGIN_ENDED, LOGIN_PROVIDERS, METHOD_LABELS, providerName } from "@/hub-accounts/text"
 
 export const SIGN_IN = "Sign in"
+export const SIGN_IN_TITLE = "Sign in to an account"
 export const LOGIN_DETAIL = "This server saves the account. The nodes you choose borrow it while they are linked and never write it to disk."
 export const STARTING_LOGIN = "Starting the login…"
 export const WAITING_FOR_PROVIDER = "Waiting for the provider to confirm…"
@@ -95,7 +97,7 @@ export function HubLoginDialog({ onSigned }: { onSigned: () => void }) {
       </DialogTrigger>
       <DialogContent className="sm:max-w-md" data-testid="hub-login">
         <DialogHeader>
-          <DialogTitle>Sign in to an account</DialogTitle>
+          {shown.step === "choosing" ? <DialogHelpTitle topic="hub-sign-in">{SIGN_IN_TITLE}</DialogHelpTitle> : <DialogTitle>{SIGN_IN_TITLE}</DialogTitle>}
           <DialogDescription>{LOGIN_DETAIL}</DialogDescription>
         </DialogHeader>
         <DialogBody className="flex flex-col gap-3">

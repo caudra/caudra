@@ -4,7 +4,8 @@ import { DangerZone } from "#web/components/surfaces/confirm-action"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
 import { ExternalLink, Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader } from "#web/components/ui/dialog"
+import { DialogHelpTitle } from "#web/docs/help-button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { ConnectAddress, ForgetConnect, moment, PhaseBadge, RotateConnect } from "#web/connect/connect-parts"
 import { ConnectSteps } from "#web/connect/connect-steps"
@@ -94,7 +95,7 @@ export function ConnectDetails({ open, onOpenChange, status, progress, phase, la
       <DialogContent className="sm:max-w-md" onCloseAutoFocus={returnFocus} data-testid="connect-details">
         <DialogHeader>
           <div className="flex flex-wrap items-center gap-2">
-            <DialogTitle>{CONNECT_INTERFACE}</DialogTitle>
+            <DialogHelpTitle topic="connect">{CONNECT_INTERFACE}</DialogHelpTitle>
             <PhaseBadge phase={phase} label={label} />
           </div>
           <DialogDescription>{CONNECT_SUMMARY}</DialogDescription>

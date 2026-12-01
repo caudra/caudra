@@ -27,6 +27,7 @@ import { EVENTS_PATH } from "@/events/stream"
 import { CONNECT_INTERFACE, PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
 import { lastRouteLabel, routeDetail, type Route } from "@/lib/route"
 import { createAppStore, DEVICE_TOKEN, INFO_PATH, StoreContext, UNAUTHORIZED, type AppStore } from "@/store"
+import { Routed } from "#web/test/router"
 
 const TOKEN = "this-browser"
 const THIS: Device = {
@@ -221,7 +222,7 @@ function mount(store: AppStore, element: ReactNode): HTMLElement {
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(<StoreContext.Provider value={store}>{element}</StoreContext.Provider>))
+  act(() => root.render(<StoreContext.Provider value={store}><Routed>{element}</Routed></StoreContext.Provider>))
   return container
 }
 

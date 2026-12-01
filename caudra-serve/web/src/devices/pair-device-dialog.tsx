@@ -14,9 +14,9 @@ import {
   DialogDescription,
   DialogFooter,
   DialogHeader,
-  DialogTitle,
   DialogTrigger,
 } from "#web/components/ui/dialog"
+import { DialogHelpTitle } from "#web/docs/help-button"
 import type { DevicePairing, PairingOutcome } from "@/devices/api"
 import { useNow } from "#web/lib/countdown"
 import { useApp } from "@/store"
@@ -190,7 +190,7 @@ export function PairDeviceDialog() {
       </DialogTrigger>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Pair a device</DialogTitle>
+          <DialogHelpTitle topic="pair-device">Pair a device</DialogHelpTitle>
           <DialogDescription>{PAIR_DEVICE_DETAIL}</DialogDescription>
         </DialogHeader>
         {pairing?.kind === "minting" && (
