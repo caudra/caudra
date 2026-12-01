@@ -13,6 +13,10 @@ const INCLUDES_A_CHAPTER = `= Report\n\n#include "${CHAPTER}"\n`
 const ONE_PAGE_CHAPTER = "The first chapter.\n"
 const TWO_PAGE_CHAPTER = "The first chapter.\n#pagebreak()\nThe second page.\n"
 const BROKEN = "#nowhere-defined"
+const THREE_PAGES = (second: string) => `= Report\n\nThe first page.\n#pagebreak()\n${second}\n#pagebreak()\nThe third page.\n`
+const SECOND_PAGE = "The second page."
+const SECOND_PAGE_EDITED = "The second page, edited."
+const LOADING = "Loading PDF…"
 const UNKNOWN_VARIABLE = "unknown variable"
 const KEPT_PDF = "Showing the last version that compiled."
 const COMPILE_TIMEOUT = 60_000
@@ -69,5 +73,35 @@ test("a change to a file the document includes compiles the preview again", asyn
   await writeFile(join(root, CHAPTER), TWO_PAGE_CHAPTER)
 
   await expect(pageNumber).toHaveAttribute("max", "2", { timeout: COMPILE_TIMEOUT })
+  expect(errors).toEqual([])
+})
+
+test("a recompile keeps the place read in the preview and never shows it loading", async ({ page }, info) => {
+  test.setTimeout(180_000)
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const { root, preview } = await openDocument(page, info, "typst-keep-place", { [FILE]: THREE_PAGES(SECOND_PAGE) })
+  const stage = preview.locator(".pdf-stage")
+  const secondPage = preview.locator('[data-testid="pdf-page"][data-page="2"]')
+  await expect(preview.locator('canvas[aria-label="Page 1"]')).toHaveAttribute("data-ready", "true", { timeout: COMPILE_TIMEOUT })
+  const place = await stage.evaluate(view => {
+    const slot = view.children[1] as HTMLElement
+    view.scrollTop = slot.offsetTop + slot.offsetHeight / 2
+    return view.scrollTop
+  })
+  await expect(secondPage.locator(".textLayer")).toContainText(SECOND_PAGE)
+  await preview.evaluate((region, loading) => {
+    const seen = { loading: false }
+    Object.assign(window, { previewSeen: seen })
+    new MutationObserver(() => { seen.loading ||= region.textContent?.includes(loading) ?? false })
+      .observe(region, { subtree: true, childList: true, characterData: true })
+  }, LOADING)
+
+  await writeFile(join(root, FILE), THREE_PAGES(SECOND_PAGE_EDITED))
+
+  await expect(secondPage.locator(".textLayer")).toContainText(SECOND_PAGE_EDITED, { timeout: COMPILE_TIMEOUT })
+  expect(Math.abs(await stage.evaluate(view => view.scrollTop) - place)).toBeLessThanOrEqual(1)
+  expect(await page.evaluate(() => (window as unknown as { previewSeen: { loading: boolean } }).previewSeen.loading)).toBe(false)
+  await expect(preview.getByText(LOADING)).toHaveCount(0)
   expect(errors).toEqual([])
 })

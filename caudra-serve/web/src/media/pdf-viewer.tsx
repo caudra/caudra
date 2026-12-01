@@ -305,8 +305,9 @@ function PdfThumbnail({
  * one its source names, after which `changed` hears when the file has left it, or else the one a
  * probe finds, read again once the file has left it. An owner that keeps the page shown passes it
  * as `page` and hears each move through `onPage`, draws `marks` over the pages they are keyed by,
- * adds `actions` to the toolbar, and reaches the PDF through `onLoad`. With `keepPage`, new bytes
- * keep the page shown, where it still exists, rather than going to page 1. */
+ * adds `actions` to the toolbar, and reaches the PDF through `onLoad`. With `keepPage`, the pages
+ * shown stay until new bytes load, which then keep the place read, where it still exists, rather
+ * than going to page 1. */
 export default function PdfViewer({
   item,
   data,
@@ -355,13 +356,16 @@ export default function PdfViewer({
   const findButton = useRef<HTMLButtonElement>(null)
   /** What had focus before the find bar opened, which gets it back once it closes. */
   const findOrigin = useRef<HTMLElement | null>(null)
-  /** The page the view shows, or was sent to; 0 while `keepPage` loads new bytes, so the view
-   * goes back to its page once they show. */
+  /** The page the view shows, or was sent to. */
   const shownPage = useRef(1)
   /** Where the view was sent, until the reader scrolls it elsewhere. */
   const sentTo = useRef<number | null>(null)
   /** Where the view's top edge sits, which it keeps while pages change size. */
   const anchor = useRef<Anchor | null>(null)
+  /** With `keepPage`, the loading task of the document shown, kept until another replaces it. */
+  const shownTask = useRef<PDFDocumentLoadingTask | null>(null)
+  /** The task of the document just replaced, destroyed once its pages let go of it. */
+  const retired = useRef<PDFDocumentLoadingTask | null>(null)
   const thumbnailChoice = thumbnailSetting.use()
   const thumbnails = showsThumbnails(thumbnailChoice, document?.numPages ?? 0, room)
   const pageWidth = Math.min(width, 1000) * zoom
@@ -394,12 +398,11 @@ export default function PdfViewer({
   useEffect(() => {
     const controller = new AbortController()
     let loading: PDFDocumentLoadingTask | undefined
-    setDocument(null)
-    setRatios(new Map())
-    sentTo.current = null
-    anchor.current = null
-    if (keepPage) shownPage.current = 0
-    else {
+    if (!keepPage) {
+      setDocument(null)
+      setRatios(new Map())
+      sentTo.current = null
+      anchor.current = null
       shownPage.current = 1
       setPage(1)
     }
@@ -436,6 +439,10 @@ export default function PdfViewer({
       }
       const pdf = await task.promise
       if (controller.signal.aborted) return
+      if (keepPage) {
+        retired.current = shownTask.current
+        shownTask.current = task
+      }
       setDocument(pdf)
       if (keepPage && page > pdf.numPages) setPage(pdf.numPages)
       onLoad?.({ pages: pdf.numPages, draw: (number) => drawPage(pdf, number) })
@@ -445,9 +452,14 @@ export default function PdfViewer({
     return () => {
       controller.abort()
       onLoad?.(null)
-      void loading?.destroy()
+      if (loading !== shownTask.current) void loading?.destroy()
     }
   }, [url, version, data, sourceError, reloads])
+  useEffect(() => {
+    void retired.current?.destroy()
+    retired.current = null
+  }, [document])
+  useEffect(() => () => void shownTask.current?.destroy(), [])
   useEffect(() => {
     if (!stage.current || !body.current) return
     const observer = new ResizeObserver((entries) => {
