@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { nodeIdSchema } from "@/lib/node"
 import { limitsPath, type LimitsReply, type LinkLimits } from "@/limits/api"
-import { LIMITS_SAVED, READ_ONLY_LIMITS, STALE_LIMITS } from "@/limits/form"
+import { LIMITS_NOT_APPLIED, LIMITS_SAVED, MANAGED_ELSEWHERE_LIMITS, READ_ONLY_LIMITS, STALE_LIMITS } from "@/limits/form"
 import { LIMITS_UNSUPPORTED, NodeLimits, OWN_LIMITS_HOLD } from "#web/nodes/limits-panel"
 import type { Management } from "@/nodes/fleet"
 import { capabilitiesPath } from "@/settings/api"
@@ -14,7 +14,7 @@ const GPU = nodeIdSchema.parse("g".repeat(43))
 const REVISION = "4"
 const STALE_STATUS = 412
 const OWN: LinkLimits = { roots: ["/srv/projects"], allow_new_sessions: null, max_permission_mode: null, services: ["workbench", "terminal"] }
-const REPLY: LimitsReply = { revision: REVISION, source: "own", effective: OWN, own: OWN, managed: null }
+const REPLY: LimitsReply = { revision: REVISION, source: "own", effective: OWN, own: OWN, managed: null, managed_elsewhere: false }
 const LIMIT_OPERATIONS = ["limits.read", "limits.write"]
 
 interface Sent {
@@ -35,19 +35,22 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 
 /** Renders the limits of a node this hub manages as `managed` says, against a node that lists `operations` and
  * answers a write with `written`. */
-async function mount(managed: Management | null, { operations = LIMIT_OPERATIONS, written = 200 } = {}) {
+async function mount(
+  managed: Management | null,
+  { operations = LIMIT_OPERATIONS, written = 200, read = REPLY, applied = true }: { operations?: string[]; written?: number; read?: LimitsReply; applied?: boolean } = {},
+) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
       if (requested === capabilitiesPath(GPU)) return Response.json({ version: 1, operations })
       if (requested !== limitsPath(GPU)) return new Promise<Response>(() => undefined)
       const method = init?.method ?? "GET"
-      if (method === "GET") return Response.json(REPLY)
+      if (method === "GET") return Response.json(read)
       const body: unknown = JSON.parse(String(init?.body))
       sent.push({ method, ifMatch: new Headers(init?.headers).get("If-Match"), body })
       if (written !== 200) return Response.json({ error: "stale", kind: "stale_revision" }, { status: written })
       const { limits } = body as { limits: LinkLimits }
-      return Response.json({ ...REPLY, revision: "5", source: "managed", effective: limits, managed: limits })
+      return Response.json({ ...REPLY, revision: "5", source: "managed", effective: limits, managed: limits, applied })
     },
     storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
     openSocket: () => new Promise(() => {}),
@@ -105,6 +108,23 @@ test.each([["operational"], ["opted_out"]] as const)("a node this hub does not m
   const sent = await mount(managed)
 
   expect(testId("node-limits-read-only")?.textContent).toBe(READ_ONLY_LIMITS[managed])
+  expect(testId("node-limits")).toBeNull()
+  expect(sent).toEqual([])
+})
+
+test("limits that saved but did not apply on the node say so", async () => {
+  await mount("managed", { applied: false })
+
+  await uncheck("terminal")
+  await save()
+
+  expect(testId("node-limits-saved")?.textContent).toBe(LIMITS_NOT_APPLIED)
+})
+
+test("the hub's own machine, managed by another hub, shows its limits read-only", async () => {
+  const sent = await mount(null, { read: { ...REPLY, managed_elsewhere: true } })
+
+  expect(testId("node-limits-read-only")?.textContent).toBe(MANAGED_ELSEWHERE_LIMITS)
   expect(testId("node-limits")).toBeNull()
   expect(sent).toEqual([])
 })

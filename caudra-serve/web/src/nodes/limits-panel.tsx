@@ -8,7 +8,7 @@ import { Textarea } from "#web/components/ui/textarea"
 import { useNodeLimits } from "@/headless/use-limits"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { LINK_SERVICES, type LinkService } from "@/limits/api"
-import { DEFAULT, DEFAULT_ROOTS, LIMITS_DETAIL, READ_ONLY_LIMITS, type LimitsDraft } from "@/limits/form"
+import { DEFAULT, DEFAULT_ROOTS, LIMITS_DETAIL, MANAGED_ELSEWHERE_LIMITS, READ_ONLY_LIMITS, type LimitsDraft } from "@/limits/form"
 import type { Management } from "@/nodes/fleet"
 
 export const LINK_LIMITS = "Link limits"
@@ -50,6 +50,13 @@ function LimitsEditor({ node }: { node: NodeId }) {
       <Notice tone="danger" data-testid="node-limits-failed" action={<Button size="sm" variant="outline" onClick={form.reload}>{RELOAD_LIMITS}</Button>}>
         {view.message}
       </Notice>
+    )
+  }
+  if (view.reply.managed_elsewhere) {
+    return (
+      <DetailSection title={LINK_LIMITS}>
+        <p className="text-sm text-muted-foreground" data-testid="node-limits-read-only">{MANAGED_ELSEWHERE_LIMITS}</p>
+      </DetailSection>
     )
   }
   if (draft === null) return null

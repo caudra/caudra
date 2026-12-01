@@ -1235,7 +1235,11 @@ Link limits set what every hub may use on a machine. Each `caudra node` and link
 | `max_permission_mode` | The highest mode a session that a hub starts or changes runs in: `ask`, `auto`, or `yolo` | `auto` |
 | `services` | What hubs reach besides sessions: `workbench`, `terminal`, `browser`, `mail`, `memory` | All five |
 
-The limits live in `link-limits.json` in the state directory, beside `link/hubs.json`, rather than in `caudra.toml`. The file holds two sets. The [managing hub](#manage-a-node) sets one, which is in force while that hub manages the machine and has saved limits. Otherwise the machine's own set is in force. `caudra node --root` replaces the machine's own roots for that process, and never the roots the managing hub set. Caudra 0.3 moved these keys out of `[link]`. The first start after the upgrade copies them into the machine's own set.
+The limits live in `link-limits.json` in the state directory, beside `link/hubs.json`, rather than in `caudra.toml`. The file holds two sets. The [managing hub](#manage-a-node) sets one, which is in force while that hub manages the machine and has saved limits. Otherwise the machine's own set is in force. `caudra node --root` replaces the machine's own roots for that process, and never the roots the managing hub set. The managing hub's set holds only for its current term of management. When management passes to another hub, or you remove that hub and pair it again, its old set stops holding.
+
+Each root is saved as it resolves, with symlinks followed. A root holds only while it still resolves to that same directory, so a symlink put in its place later never widens it. A root that no longer resolves reaches nothing. When `link-limits.json` does not read, hubs reach no session, directory, or service on the machine until it does. Management stays open, so the managing hub can set the limits again.
+
+Caudra 0.3 moved these keys out of `[link]`. The first start after the upgrade copies them into the machine's own set, with `{env:}` references expanded, and only then comments them out of `caudra.toml`. When a value does not read, as the old version would have refused it, or the copy cannot be saved, the upgrade stops and `caudra.toml` stays as it was. While `[link]` still sets limits that the store does not hold, hubs reach nothing on the machine until Caudra starts or `caudra config migrate` moves them.
 
 On a machine no hub manages, such as one paired with `--no-manage`, change its own limits on the command line:
 
@@ -1243,12 +1247,13 @@ On a machine no hub manages, such as one paired with `--no-manage`, change its o
 caudra link limits
 caudra link limits --root ~/work --root ~/scratch --service workbench --service terminal
 caudra link limits --max-permission-mode ask --allow-new-sessions false
+caudra link limits --no-services
 caudra link limits --reset
 ```
 
-Without options, the command prints the limits in force and whose they are. Each option replaces that limit and keeps the others. `--reset` clears them all first, so every limit you leave out takes its default. While a hub manages the machine, the command refuses and names the hub.
+Without options, the command prints the limits in force and whose they are. Each option replaces that limit and keeps the others. `--no-services` lets hubs reach sessions only. `--reset` clears them all first, so every limit you leave out takes its default. While a hub manages the machine, the command refuses and names the hub. A hand-over to a hub waits until a change in progress is saved.
 
-The managing hub edits the limits on the machine's **Overview**, under **Link limits**. **Save limits** sends every change in one write. When the limits changed since the page read them, the node saves nothing and the page offers **Reload**. A node that another hub manages, or that keeps its own limits, shows them read-only with the reason. Every running process applies a change within a second, with no restart, and a node with paused control takes it too. Terminal and browser sockets that the new limits leave out close, as after a [policy change](#nodes-in-the-web-ui).
+The managing hub edits the limits on the machine's **Overview**, under **Link limits**. **Save limits** sends every change in one write. When the limits changed since the page read them, the node saves nothing and the page offers **Reload**. A node that another hub manages, or that keeps its own limits, shows them read-only with the reason, and so does the server's own machine while another hub manages it. When the node saved the limits but could not read them back, the page says so. Every running process applies a change within a second, with no restart, and a node with paused control takes it too. When the managing hub's pairing expires, its limits stop holding at that moment. Terminal and browser sockets that the new limits leave out close, as after a [policy change](#nodes-in-the-web-ui). A process that links only for messaging, such as `caudra --print`, closes its link while the limits leave out `mail`, and links again once they serve it.
 
 `GET /api/n/<node>/manage/limits` answers with an `ETag` that holds `revision`:
 
@@ -1258,11 +1263,12 @@ The managing hub edits the limits on the machine's **Overview**, under **Link li
   "source": "managed",
   "effective": {"roots": ["/home/me/work"], "allow_new_sessions": null, "max_permission_mode": "ask", "services": null},
   "own": {"roots": null, "allow_new_sessions": null, "max_permission_mode": null, "services": null},
-  "managed": {"roots": ["/home/me/work"], "allow_new_sessions": null, "max_permission_mode": "ask", "services": null}
+  "managed": {"roots": ["/home/me/work"], "allow_new_sessions": null, "max_permission_mode": "ask", "services": null},
+  "managed_elsewhere": false
 }
 ```
 
-`source` is `own` or `managed`, and `effective` is the set in force. A `null` key takes the default. `PATCH` takes `{"limits": {...}}`, the whole set, with `If-Match` set to the `ETag`. Across a link, it saves the managing hub's set. On the server's own machine, it saves the machine's own set, and answers `409` with `kind: "managed_elsewhere"` while another hub manages the machine. A write without `If-Match` gets `428`, one after another change gets `412`, and a root that is relative or does not exist on the node gets `422`. When the node cannot lock `link-limits.json`, it saves nothing and answers `503` with `kind: "config_lock_unavailable"`, so try again.
+`source` is `own` or `managed`, and `effective` is the set in force. A `null` key takes the default. `managed_elsewhere` is `true` while a hub other than the one asking manages the machine. `PATCH` takes `{"limits": {...}}`, the whole set, with `If-Match` set to the `ETag` exactly as the read gave it, in quotes. Across a link, it saves the managing hub's set. On the server's own machine, it saves the machine's own set, and answers `409` with `kind: "managed_elsewhere"` while another hub manages the machine. The reply adds `applied`, which is `false` when the node saved the limits but could not read them back, so its hubs reach nothing there until it can. A write without `If-Match` gets `428`. One after another change, or with a weak or differently written `ETag`, gets `412`. A root that is relative or does not exist on the node gets `422`, and the node saves each root as it resolves. The hub's audit log names every key a write changes, cleared keys included. When the node cannot lock `link-limits.json`, it saves nothing and answers `503` with `kind: "config_lock_unavailable"`, so try again.
 
 ### Link a TUI
 

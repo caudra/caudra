@@ -10,6 +10,9 @@ export const DEFAULT = "default"
 export const LIMITS_DETAIL =
   "What every hub may use on this machine. Each running Caudra process applies a change without a restart."
 export const LIMITS_SAVED = "Saved. Each running process applies the new limits."
+export const LIMITS_NOT_APPLIED =
+  "Saved, but the node could not read them back, so its hubs reach nothing there until it can. Check the node's log."
+export const MANAGED_ELSEWHERE_LIMITS = "Another hub manages this machine and sets its link limits, so they cannot be changed here."
 export const DEFAULT_ROOTS = "Leave empty for the directory each process starts in."
 export const STALE_LIMITS = "The link limits changed on the node since this page read them, so nothing was saved. Reload them and make the change again."
 /** Why a node's link limits are not editable here, by how far this hub manages it. */

@@ -33,6 +33,10 @@ export const limitsReplySchema = z.object({
   own: linkLimitsSchema,
   /** What the managing hub set, null until it sets them. */
   managed: linkLimitsSchema.nullable(),
+  /** Whether a hub other than this one manages the node, so this hub cannot change its limits. */
+  managed_elsewhere: z.boolean(),
+  /** After a write, whether the node's process holds its hubs to the saved limits. */
+  applied: z.boolean().optional(),
 })
 export type LimitsReply = z.infer<typeof limitsReplySchema>
 

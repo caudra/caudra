@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
 import { LIMITS_READ_OPERATION, type LimitsClient, type LimitsReply } from "@/limits/api"
-import { draftOf, LIMITS_SAVED, limitsFailure, limitsOf, type LimitsDraft, type LimitsFailure } from "@/limits/form"
+import { draftOf, LIMITS_NOT_APPLIED, LIMITS_SAVED, limitsFailure, limitsOf, type LimitsDraft, type LimitsFailure } from "@/limits/form"
 import type { SettingsClient } from "@/settings/api"
 import { useApp } from "@/store"
 
@@ -76,7 +76,7 @@ export function useNodeLimits(node: NodeId): LimitsForm {
       const reply = await client.write(node, view.reply.revision, limitsOf(edited))
       setView({ state: "ready", reply })
       setEdited(null)
-      setNotice(LIMITS_SAVED)
+      setNotice(reply.applied === false ? LIMITS_NOT_APPLIED : LIMITS_SAVED)
     } catch (error) {
       setFailure(limitsFailure(error))
     } finally {
