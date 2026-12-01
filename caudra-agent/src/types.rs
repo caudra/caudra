@@ -5653,6 +5653,7 @@ mod tests {
             assert_eq!(
                 message,
                 &json!({
+                    "message": PEER_MESSAGE,
                     "topic": PEER_TOPIC,
                     "sender": PEER_NAME,
                     "sender_kind": PEER_SESSION_SENDER,
