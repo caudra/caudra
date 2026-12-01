@@ -26,7 +26,8 @@ use axum::response::{IntoResponse, Response};
 use caudra_agent::code::typst::engine::{self, TypstError};
 use caudra_agent::code::typst::output::traced_value;
 use caudra_typst::packages::UNIVERSE_NAMESPACE;
-use caudra_typst::templates::{Catalog, Summary, TemplateError};
+use caudra_files::fs::confined::Root;
+use caudra_typst::templates::{Catalog, Plan, Source, Summary, TemplateError};
 use caudra_typst::{
     CompileError, Compiled, Diagnostic, Hint, MAX_OUTPUT_BYTES, OutputOptions, Severity, main_path,
 };
@@ -61,6 +62,11 @@ const NO_REQUEST: &str = "Caudra could not find its package cache";
 const NO_HEAD: &str = "Caudra could not encode the preview";
 pub(super) const NOT_DOWNLOADED: &str = "The preview never downloads packages. Ask the agent to compile this document. Its typst.compile asks you before it downloads";
 const NOT_CACHED: &str = "is not in Caudra's package cache";
+/// The reason a new document answers when its template's plan is no longer the one shown.
+const PLAN_CHANGED_REASON: &str = "plan_changed";
+pub(super) const ALREADY_THERE: &str =
+    "A template never replaces a file. Pick another name or folder. Already there:";
+pub(super) const PLAN_CHANGED: &str = "The template's files changed since the dialog listed them. Check the new list, then create the document again";
 const SEVERITY_FIELD: &str = "severity";
 const END_LINE_FIELD: &str = "end_line";
 const END_COLUMN_FIELD: &str = "end_column";
@@ -85,10 +91,27 @@ pub(super) struct TemplatesReply {
 }
 
 #[derive(Deserialize)]
-pub(super) struct NewDocument {
+pub(super) struct PlanQuery {
     /// The new document's main file, relative to the worktree.
     path: String,
     template: String,
+}
+
+/// What starting a document writes: where its template comes from, and every file it creates,
+/// relative to the worktree once the links on the way are resolved.
+#[derive(Serialize, Deserialize, PartialEq)]
+pub(super) struct DocumentPlan {
+    source: Source,
+    files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct NewDocument {
+    #[serde(flatten)]
+    planned: PlanQuery,
+    /// The plan the person saw. The document starts only when the template still plans it.
+    #[serde(flatten)]
+    seen: DocumentPlan,
 }
 
 /// What starting a document created, relative to the worktree.
@@ -334,22 +357,68 @@ pub(super) async fn templates(
     .await
 }
 
+/// What starting the document at `path` from a template would write, refused as starting it is.
+pub(super) async fn plan_document(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<PlanQuery>,
+) -> Result<Json<DocumentPlan>, ApiError> {
+    run(state, id, Access::Read, move |root, _| {
+        match document_plan(root, &query) {
+            Ok((_, planned)) => Ok(Json(planned)),
+            Err(TemplateError::Exists(paths)) => Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("{ALREADY_THERE} {}", paths.join(", ")),
+            )),
+            Err(error) => Err(template_refused(error)),
+        }
+    })
+    .await
+}
+
 /// Starts the document at `path` from a template, creating every file of the template and none
-/// over a file already there.
+/// over a file already there. Refused when the template's plan is no longer the one the person
+/// saw.
 pub(super) async fn new_document(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<NewDocument>,
 ) -> Result<Response, ApiError> {
     run(state, id, Access::Write, move |root, _| {
-        let plan = Catalog::discover(root.path())
-            .plan(&request.template, root.path(), &request.path)
-            .map_err(template_refused)?;
+        let (plan, planned) = document_plan(root, &request.planned).map_err(template_refused)?;
+        if planned != request.seen {
+            return Err(ApiError {
+                reason: Some(PLAN_CHANGED_REASON),
+                ..ApiError::new(StatusCode::PRECONDITION_FAILED, PLAN_CHANGED)
+            });
+        }
         let main = plan.main().to_owned();
         let files = plan.create().map_err(template_refused)?;
         Ok((StatusCode::CREATED, Json(Created { files, main })).into_response())
     })
     .await
+}
+
+/// The plan for starting a document as `query` asks, and what it writes.
+fn document_plan(root: &Root, query: &PlanQuery) -> Result<(Plan, DocumentPlan), TemplateError> {
+    let catalog = Catalog::discover(root.path());
+    let plan = catalog.plan(&query.template, root.path(), &query.path)?;
+    let source = catalog
+        .summaries()
+        .into_iter()
+        .find(|summary| summary.name == query.template)
+        .map_or(Source::Builtin, |summary| summary.source);
+    let files = plan
+        .paths()
+        .iter()
+        .map(|path| {
+            path.strip_prefix(root.path())
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    Ok((plan, DocumentPlan { source, files }))
 }
 
 fn template_refused(error: TemplateError) -> ApiError {

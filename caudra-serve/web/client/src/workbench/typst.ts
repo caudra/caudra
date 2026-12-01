@@ -18,11 +18,17 @@ export const typstDiagnosticSchema = z.object({
 /** What a Typst preview's reply starts with: the document's pages, the project files the compile
  * read, and every error and warning. */
 export const typstHeadSchema = z.object({ pages: z.number().int().nonnegative(), files: z.array(z.string()), diagnostics: z.array(typstDiagnosticSchema) })
-export const typstTemplateSchema = z.object({ name: z.string(), description: z.string(), source: z.enum(["builtin", "user", "project"]) })
+const typstSourceSchema = z.enum(["builtin", "user", "project"])
+export const typstTemplateSchema = z.object({ name: z.string(), description: z.string(), source: typstSourceSchema })
 export const typstTemplatesSchema = z.object({ templates: z.array(typstTemplateSchema) })
+/** What starting a document from a template would write: where the template comes from, and
+ * every file, relative to the worktree. Starting it sends back the plan the person saw. */
+export const typstPlanSchema = z.object({ source: typstSourceSchema, files: z.array(z.string()) })
 /** What starting a document from a template created, relative to the worktree. */
 export const typstCreatedSchema = z.object({ files: z.array(z.string()), main: z.string() })
 export type TypstTemplate = z.infer<typeof typstTemplateSchema>
+export type TypstSource = z.infer<typeof typstSourceSchema>
+export type TypstPlan = z.infer<typeof typstPlanSchema>
 export type TypstDiagnostic = z.infer<typeof typstDiagnosticSchema>
 /** A Typst preview of a worktree file: its head, and the PDF when the document compiled. */
 export type TypstReply = z.infer<typeof typstHeadSchema> & { pdf: Uint8Array<ArrayBuffer> | null }
@@ -31,6 +37,8 @@ export type TypstReply = z.infer<typeof typstHeadSchema> & { pdf: Uint8Array<Arr
 export const TYPST_HEAD_HEADER = "x-caudra-typst-head"
 /** The reason a preview refusal gives when a newer preview of the same file replaced it. */
 export const SUPERSEDED_REASON = "superseded"
+/** The reason starting a document gives when its template no longer plans what the person saw. */
+export const PLAN_CHANGED_REASON = "plan_changed"
 export const TYPST_EXTENSION = ".typ"
 export const BAD_HEAD = "The server sent a Typst preview that Caudra could not read"
 

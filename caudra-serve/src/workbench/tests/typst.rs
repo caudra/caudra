@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::PathBuf;
 
 use caudra_config::PROJECT_DIR;
 use caudra_typst::templates::{MANIFEST_FILE, TEMPLATES_SUBDIR};
@@ -7,7 +8,9 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::super::typst::{NOT_DOWNLOADED, NOT_TYPST, TYPST_HEAD_HEADER};
+use super::super::typst::{
+    ALREADY_THERE, NOT_DOWNLOADED, NOT_TYPST, PLAN_CHANGED, TYPST_HEAD_HEADER,
+};
 use super::{FILE, Fixture};
 use crate::test_server::Reply;
 
@@ -26,6 +29,12 @@ const OCTET_STREAM: &str = "application/octet-stream";
 const UNKNOWN_VARIABLE: &str = "unknown variable";
 const TYPST_TEMPLATES: &str = "typst/templates";
 const TYPST_NEW: &str = "typst/new";
+const TYPST_PLAN: &str = "typst/plan";
+const BUILTIN: &str = "builtin";
+const PROJECT: &str = "project";
+const SIDECAR: &str = ".github/workflows/ci.yml";
+const SIDECAR_TEXT: &str = "on: push\n";
+const PLAN_CHANGED_REASON: &str = "plan_changed";
 const BUILTIN_TEMPLATES: [&str; 7] = [
     "cv", "invoice", "letter", "math", "paper", "report", "slides",
 ];
@@ -161,7 +170,8 @@ fn a_preview_the_worktree_cannot_give_is_refused(path: &str, status: StatusCode,
     assert!(reply.body.contains(message), "{}", reply.body);
 }
 
-fn project_template(fixture: &Fixture, name: &str, description: &str, body: &str) {
+/// Adds the project template `name`, whose main file holds `body`, returning its folder.
+fn project_template(fixture: &Fixture, name: &str, description: &str, body: &str) -> PathBuf {
     let package = fixture
         .root
         .path()
@@ -177,10 +187,27 @@ fn project_template(fixture: &Fixture, name: &str, description: &str, body: &str
     )
     .unwrap();
     fs::write(package.join(TEMPLATE_FOLDER).join(ENTRYPOINT), body).unwrap();
+    package.join(TEMPLATE_FOLDER)
 }
 
-fn start(fixture: &Fixture, path: &str, template: &str) -> Reply {
-    fixture.post(TYPST_NEW, json!({ "path": path, "template": template }))
+/// Starts `path` from `template`, saying the person saw it come from `source` and write `files`.
+fn start(fixture: &Fixture, path: &str, template: &str, source: &str, files: &[&str]) -> Reply {
+    fixture.post(
+        TYPST_NEW,
+        json!({ "path": path, "template": template, "source": source, "files": files }),
+    )
+}
+
+fn plan(fixture: &Fixture, path: &str, template: &str) -> Reply {
+    fixture.get(&format!("{TYPST_PLAN}?path={path}&template={template}"))
+}
+
+/// Adds a project `letter` that also writes a CI workflow beside the document.
+fn letter_with_a_sidecar(fixture: &Fixture) {
+    let folder = project_template(fixture, LETTER, PROJECT_LETTER, COMPILES);
+    let sidecar = folder.join(SIDECAR);
+    fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+    fs::write(sidecar, SIDECAR_TEXT).unwrap();
 }
 
 #[test]
@@ -210,7 +237,7 @@ fn a_project_template_replaces_the_builtin_one_of_its_name() {
     project_template(&fixture, LETTER, PROJECT_LETTER, COMPILES);
 
     let listed = fixture.json(TYPST_TEMPLATES);
-    let reply = start(&fixture, NEW_LETTER, LETTER);
+    let reply = start(&fixture, NEW_LETTER, LETTER, PROJECT, &[NEW_LETTER]);
 
     let letter = listed["templates"]
         .as_array()
@@ -233,7 +260,7 @@ fn a_project_template_replaces_the_builtin_one_of_its_name() {
 fn a_document_started_from_a_template_previews_without_a_diagnostic() {
     let fixture = Fixture::new();
 
-    let reply = start(&fixture, NEW_LETTER, LETTER);
+    let reply = start(&fixture, NEW_LETTER, LETTER, BUILTIN, &[NEW_LETTER]);
 
     assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
     let created: Value = serde_json::from_str(&reply.body).unwrap();
@@ -251,7 +278,7 @@ fn a_document_never_starts_over_a_file() {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join(DOCUMENT), COMPILES).unwrap();
 
-    let reply = start(&fixture, DOCUMENT, LETTER);
+    let reply = start(&fixture, DOCUMENT, LETTER, BUILTIN, &[DOCUMENT]);
 
     assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
     assert_eq!(
@@ -266,10 +293,63 @@ fn a_document_never_starts_over_a_file() {
 fn a_document_the_worktree_cannot_take_is_refused(path: &str, template: &str, status: StatusCode) {
     let fixture = Fixture::new();
 
-    let reply = start(&fixture, path, template);
+    let reply = start(&fixture, path, template, BUILTIN, &[path]);
 
     assert_eq!(reply.status, status, "{}", reply.body);
     assert!(!fixture.root.path().join(DOCUMENT).exists());
+}
+
+#[test]
+fn the_plan_names_where_a_template_comes_from_and_every_file_it_writes() {
+    let fixture = Fixture::new();
+    letter_with_a_sidecar(&fixture);
+
+    let reply = plan(&fixture, DOCUMENT, LETTER);
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let mut planned: Value = serde_json::from_str(&reply.body).unwrap();
+    planned["files"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by_key(|file| file.as_str().unwrap().to_owned());
+    assert_eq!(
+        planned,
+        json!({ "source": PROJECT, "files": [SIDECAR, DOCUMENT] })
+    );
+}
+
+#[test]
+fn the_plan_names_the_files_already_there() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(DOCUMENT), COMPILES).unwrap();
+
+    let reply = plan(&fixture, DOCUMENT, LETTER);
+
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert!(reply.body.contains(ALREADY_THERE), "{}", reply.body);
+    assert!(reply.body.contains(DOCUMENT), "{}", reply.body);
+}
+
+#[test]
+fn a_document_whose_template_changed_since_its_plan_was_shown_is_refused() {
+    let fixture = Fixture::new();
+    let shown = plan(&fixture, DOCUMENT, LETTER);
+    assert_eq!(
+        serde_json::from_str::<Value>(&shown.body).unwrap(),
+        json!({ "source": BUILTIN, "files": [DOCUMENT] })
+    );
+    letter_with_a_sidecar(&fixture);
+
+    let reply = start(&fixture, DOCUMENT, LETTER, BUILTIN, &[DOCUMENT]);
+
+    assert_eq!(reply.status, StatusCode::PRECONDITION_FAILED, "{}", reply.body);
+    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        refusal,
+        json!({ "error": PLAN_CHANGED, "reason": PLAN_CHANGED_REASON })
+    );
+    assert!(!fixture.root.path().join(DOCUMENT).exists());
+    assert!(!fixture.root.path().join(SIDECAR).exists());
 }
 
 #[test]
@@ -279,7 +359,12 @@ fn starting_a_document_requires_a_credential() {
     let reply = fixture
         .server
         .send(Method::POST, &fixture.url(TYPST_NEW), |request| {
-            request.json(&json!({ "path": DOCUMENT, "template": LETTER }))
+            request.json(&json!({
+                "path": DOCUMENT,
+                "template": LETTER,
+                "source": BUILTIN,
+                "files": [DOCUMENT],
+            }))
         });
 
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);

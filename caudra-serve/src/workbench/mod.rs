@@ -394,6 +394,7 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route(TEMPLATES_PATH, get(git::templates))
         .route("/worktrees/{id}/typst", get(typst::preview))
         .route("/worktrees/{id}/typst/templates", get(typst::templates))
+        .route("/worktrees/{id}/typst/plan", get(typst::plan_document))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 

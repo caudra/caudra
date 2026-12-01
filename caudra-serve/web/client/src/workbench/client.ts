@@ -6,7 +6,7 @@ import {
   type CommitOrigins, type CommitRequest, type CompareQuery, type DiffQuery, type MergePreviewQuery, type MergeRequest, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
   type FileDiff, type GitOperation, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type Stream, type TagRequest, type UploadCheck, type WorkbenchEvent,
 } from "./schema"
-import { TYPST_HEAD_HEADER, typstCreatedSchema, typstReply, typstTemplatesSchema } from "./typst"
+import { TYPST_HEAD_HEADER, typstCreatedSchema, typstPlanSchema, typstReply, typstTemplatesSchema, type TypstPlan } from "./typst"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { downloadTicketSchema } from "@/media/schema"
 import { instancePath } from "@/nodes/routing"
@@ -183,10 +183,13 @@ export function workbenchClient(id: string, options: Options) {
     /** The Typst templates a document here can start from: the builtin ones, then the user's and
      * the project's, which replace one of the same name. */
     typstTemplates: async () => (await get(typstTemplatesSchema, "typst/templates")).templates,
+    /** What starting the Typst document `filePath` from `template` would write. */
+    typstPlan: (filePath: string, template: string) => get(typstPlanSchema, "typst/plan", { path: filePath, template }),
     /** Starts the Typst document `filePath` from `template`, refused with 409 when one of its files
-     * is already there. */
-    async typstNew(filePath: string, template: string) {
-      return typstCreatedSchema.parse(await (await post("typst/new", { path: filePath, template })).json())
+     * is already there, and with the reason `plan_changed` when the template no longer plans what
+     * `seen` holds. */
+    async typstNew(filePath: string, template: string, seen: TypstPlan) {
+      return typstCreatedSchema.parse(await (await post("typst/new", { path: filePath, template, ...seen })).json())
     },
     /** A request on this worktree's node as this device, which throws the server's refusal. */
     send: request,
