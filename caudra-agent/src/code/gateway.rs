@@ -83,6 +83,8 @@ pub(super) const RESUMED_SUFFIX: &str = ", resumed";
 const NO_HANDLE: &str = "started work but its answer names nothing to wait on";
 const NOT_DURABLE: &str =
     "this call started work Caudra could wait on before it stopped, and now starts none";
+/// A durable call's start is made again when a crash came before its handle was journaled.
+const DURABLE_NOT_REPLAY_SAFE: &str = "a durable call's start must be replay-safe";
 /// How long a call past its `withTimeout()` has to stop once cancelled, before it settles anyway.
 const TIMEOUT_GRACE: Duration = Duration::from_secs(1);
 const NO_RUNNER: &str =
@@ -460,6 +462,9 @@ struct Inner {
     record: AsyncMutex<Option<Recording>>,
     /// What the run's hosted calls left for the calls after them.
     hosted: HostedRun,
+    /// Whether the run resumed from its journal, whose snippet passed the read-first gate when
+    /// it was written, before a restart emptied the agent's read markers.
+    resumed: AtomicBool,
 }
 
 impl Gateway {
@@ -474,6 +479,7 @@ impl Gateway {
             answers: Mutex::new(Vec::new()),
             record: AsyncMutex::new(None),
             hosted: HostedRun::default(),
+            resumed: AtomicBool::new(false),
         }))
     }
 
@@ -782,6 +788,18 @@ impl Gateway {
     /// The module that answers `call`, unless the call names nothing defined or a namespace that
     /// cannot answer now.
     fn owner(&self, call: &ScriptCall) -> Result<&Arc<dyn HostModule>, ScriptError> {
+        let module = self.definer(call)?;
+        if call.namespace.as_deref() == Some(module.doc().namespace)
+            && let Some(reason) = module.unavailable()
+        {
+            return Err(ScriptError::new(ScriptErrorKind::Runtime, reason)
+                .with_code(ErrorCode::Unavailable));
+        }
+        Ok(module)
+    }
+
+    /// The module that defines what `call` names, whether or not it can answer now.
+    fn definer(&self, call: &ScriptCall) -> Result<&Arc<dyn HostModule>, ScriptError> {
         let owner = match &call.namespace {
             Some(namespace) => self.defining(namespace, &ScriptName::Namespace),
             None => self.defining(&call.name, &ScriptName::Function),
@@ -793,12 +811,6 @@ impl Gateway {
                 ScriptError::new(ScriptErrorKind::Name, message).with_code(ErrorCode::NotFound)
             );
         };
-        if call.namespace.as_deref() == Some(module.doc().namespace)
-            && let Some(reason) = module.unavailable()
-        {
-            return Err(ScriptError::new(ScriptErrorKind::Runtime, reason)
-                .with_code(ErrorCode::Unavailable));
-        }
         Ok(module)
     }
 
@@ -909,6 +921,7 @@ impl Gateway {
         handle: Value,
     ) -> ScriptReply {
         let mut child = self.child(index);
+        let deadline = call.timeout.map(|after| Instant::now() + after);
         let timeout = CallTimeout::arm(call.timeout, &mut child);
         let name = self.called_as(index);
         let waited = within(
@@ -938,14 +951,17 @@ impl Gateway {
                 return self.expired(index, started, wait_timed_out(&name, after), card());
             }
         };
+        let remaining = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         match self
             .hosted(
                 index,
                 started,
                 read.tool,
                 &read.input,
-                None,
-                Hosting::Outcome,
+                remaining,
+                Hosting::Outcome {
+                    limit: call.timeout,
+                },
             )
             .await
         {
@@ -998,7 +1014,7 @@ impl Gateway {
         let hosted = HostedCall::new(tool, prompt).in_run(self.0.hosted.clone());
         let hosted = match hosting {
             Hosting::Call => hosted,
-            Hosting::Outcome => hosted.covered(),
+            Hosting::Outcome { .. } => hosted.covered(),
         };
         let retitle = hosting == Hosting::Call;
         let mut child = self.child(index);
@@ -1035,7 +1051,11 @@ impl Gateway {
             Ok(dispatched) => dispatched,
             Err(after) => {
                 let card = Box::new(self.hosted_card(index, tool));
-                let message = timed_out(&self.called_as(index), after);
+                let name = self.called_as(index);
+                let message = match hosting {
+                    Hosting::Call => timed_out(&name, after),
+                    Hosting::Outcome { limit } => wait_timed_out(&name, limit.unwrap_or(after)),
+                };
                 return Err(self.expired(index, started, message, Some(card)));
             }
         };
@@ -1193,9 +1213,12 @@ impl Gateway {
 
     /// A read-first call this agent has not been shown the reference of throws with it instead of
     /// running, before any row, prompt or spend. It counts as read from then on, so the retry
-    /// runs: the gate guides the model, it does not guard anything.
+    /// runs: the gate guides the model, it does not guard anything. A resumed run's snippet was
+    /// written before, so its calls pass as they did then.
     fn unread(&self, doc: &ModuleDoc, call: &ScriptCall) -> Option<ScriptError> {
-        if call.namespace.as_deref() != Some(doc.namespace) {
+        if call.namespace.as_deref() != Some(doc.namespace)
+            || self.0.resumed.load(Ordering::Acquire)
+        {
             return None;
         }
         let member = doc.member(&call.name).filter(|member| member.read_first)?;
@@ -1315,8 +1338,8 @@ impl Gateway {
     }
 }
 
-/// A timed call's limit, and the trigger of the token it runs on, which fires when dropped and so
-/// lives as long as the call.
+/// A timed call's limit, and the trigger of the token it runs on, which fires only once the limit
+/// passed, so work the call handed its token to outlives a call that answered in time.
 struct CallTimeout {
     after: Duration,
     trigger: CancelTrigger,
@@ -1351,6 +1374,7 @@ async fn within<T>(
     })
     .await;
     if let Some(answer) = answered {
+        trigger.disarm();
         return Ok(answer);
     }
     trigger.cancel();
@@ -1386,7 +1410,8 @@ enum Hosting {
     /// The call itself, whose tool's summary titles its row.
     Call,
     /// The read that ends a durable call's wait, covered by the start and under the row's title.
-    Outcome,
+    /// It runs out the wait's `limit`, which a read past it reports.
+    Outcome { limit: Option<Duration> },
 }
 
 /// What a hosted tool answered a module call, before the call's row settles.
@@ -1476,6 +1501,7 @@ impl ScriptHost for Gateway {
                 }))
             }
             Prepared::Durable(plan) => {
+                debug_assert!(self.replay_safe(&plan.call), "{DURABLE_NOT_REPLAY_SAFE}");
                 let gateway = self.clone();
                 let module = Arc::clone(module);
                 ScriptInvocation::Durable(Box::new(move |reported| {
@@ -1485,8 +1511,10 @@ impl ScriptHost for Gateway {
         }
     }
 
+    /// A module that cannot answer now, as messaging before a restarted session registered again,
+    /// still waits: its wait tells what may pass from a refusal.
     fn reattach(&self, call: ScriptCall, handle: Value) -> ScriptInvocation {
-        let module = match self.owner(&call) {
+        let module = match self.definer(&call) {
             Ok(module) => Arc::clone(module),
             Err(error) => return ScriptInvocation::Ready(Err(error)),
         };
@@ -1497,6 +1525,7 @@ impl ScriptHost for Gateway {
                     gateway.rejoin(module, *plan, handle).await
                 }))
             }
+            Prepared::Plan(Err(error)) => ScriptInvocation::Ready(Err(error)),
             _ => ScriptInvocation::Ready(Err(ScriptError::new(
                 ScriptErrorKind::Runtime,
                 NOT_DURABLE,
@@ -1519,6 +1548,10 @@ impl ScriptHost for Gateway {
         namespaces.sort();
         namespaces.dedup();
         namespaces
+    }
+
+    fn resuming(&self) {
+        self.0.resumed.store(true, Ordering::Release);
     }
 
     /// Positional parameters come first, as the member's page lists them; a further object is its
@@ -3565,5 +3598,28 @@ mod tests {
             .iter()
             .any(|module| module.doc().namespace == caudra_pstack::NAME);
         assert_eq!(reached, pstack);
+    }
+
+    /// A timed call that answers in time leaves its token live for whatever it handed it to, and
+    /// only one past its limit cancels it.
+    #[test_case(true ; "answered_in_time")]
+    #[test_case(false ; "past_its_limit")]
+    fn a_timed_call_cancels_its_token_only_past_its_limit(answers: bool) {
+        let (trigger, token) = CancelToken::new();
+        let timeout = CallTimeout {
+            after: CALL_TIMEOUT,
+            trigger,
+        };
+        let stopping = token.clone();
+        let work = async move {
+            if !answers {
+                stopping.cancelled().await;
+            }
+        };
+        let answered = smol::block_on(within(Some(timeout), future::ready(()), work));
+        assert_eq!(
+            (answered.is_ok(), token.is_cancelled()),
+            (answers, !answers)
+        );
     }
 }

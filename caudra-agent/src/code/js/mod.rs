@@ -145,6 +145,7 @@ impl JsRunner {
             .filter(|namespace| !defined.contains(namespace))
             .cloned()
             .collect();
+        host.resuming();
         let run = Prepared {
             image,
             javascript,

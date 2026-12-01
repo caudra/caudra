@@ -225,6 +225,8 @@ pub trait ScriptHost: Send + Sync {
     fn namespaces(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Says the run resumed from its journal, so its snippet was written and checked before.
+    fn resuming(&self) {}
     /// A JavaScript call `name(...args)`: positional arguments, then the options object a member
     /// takes as keywords.
     fn javascript_call(&self, namespace: Option<&str>, name: &str, args: Vec<Value>) -> ScriptCall {

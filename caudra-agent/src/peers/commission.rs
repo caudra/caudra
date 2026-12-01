@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use smol::Timer;
 use tracing::warn;
 
+use super::hub::{NO_AGENT, NOT_ATTESTED};
 use super::ledger::{LedgerFailure, UNEXPECTED_ANSWER, picked};
 use super::mail::{MailFrame, fit_list};
 use super::observe::FinishedCommission;
@@ -388,6 +389,17 @@ impl OwnedCommission {
     }
 }
 
+/// Why [`PeerSession::awaited_commission`] read nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommissionRead {
+    /// The hub could not answer, or did not know this session yet, as before a restarted
+    /// session registered again: a later read may get through.
+    Lost(String),
+    /// The hub refused the read, as for a commission it does not know or this session's agent
+    /// is no party to.
+    Refused(String),
+}
+
 fn commission_of(answer: CommissionAnswer) -> Option<Commission> {
     match answer {
         CommissionAnswer::Commission { commission } => Some(*commission),
@@ -462,6 +474,25 @@ impl PeerSession {
         self.shown_commission(id)
             .await
             .map(|(commission, _)| commission)
+    }
+
+    /// Commission `id` for a wait that outlasts the hub link, telling a read a later one may
+    /// get past from a refusal.
+    pub async fn awaited_commission(&self, id: CommissionId) -> Result<Commission, CommissionRead> {
+        let showing = self
+            .ledger()
+            .commission(CommissionOp::Show { commission: id });
+        match showing.await {
+            Ok(CommissionAnswer::Shown { commission, .. }) => Ok(*commission),
+            Ok(_) => Err(CommissionRead::Refused(UNEXPECTED_ANSWER.into())),
+            Err(LedgerFailure::Unavailable { reason }) => Err(CommissionRead::Lost(reason)),
+            Err(LedgerFailure::Refused { reason })
+                if [NO_AGENT, NOT_ATTESTED].contains(&reason.as_str()) =>
+            {
+                Err(CommissionRead::Lost(reason))
+            }
+            Err(LedgerFailure::Refused { reason }) => Err(CommissionRead::Refused(reason)),
+        }
     }
 
     /// Commission `id` with its latest reports, oldest first.

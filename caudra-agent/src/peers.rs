@@ -2329,6 +2329,15 @@ impl PeerHost {
             _reporting: reporting,
         });
         drop(replaced);
+        self.0.changed.notify(usize::MAX);
+    }
+
+    /// The link this host sends through, for a test that takes it away and gives it back.
+    #[cfg(test)]
+    pub(crate) fn mail_link(&self) -> Option<Arc<dyn MailLink>> {
+        lock(&self.0.mail)
+            .as_ref()
+            .map(|attached| Arc::clone(&attached.link))
     }
 
     /// Stops sending through `link`, unless another link replaced it.
@@ -2336,7 +2345,10 @@ impl PeerHost {
         let detached = lock(&self.0.mail).take_if(|attached| {
             Arc::as_ptr(&attached.link).cast::<()>() == Arc::as_ptr(link).cast::<()>()
         });
-        drop(detached);
+        if detached.is_some() {
+            drop(detached);
+            self.0.changed.notify(usize::MAX);
+        }
     }
 
     /// The first frame a mail channel for this host sends.

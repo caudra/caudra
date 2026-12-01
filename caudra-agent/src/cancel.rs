@@ -38,7 +38,7 @@ impl Shared {
 #[derive(Clone)]
 pub struct CancelToken(Arc<Shared>);
 
-pub struct CancelTrigger(Arc<Shared>);
+pub struct CancelTrigger(Option<Arc<Shared>>);
 
 impl CancelToken {
     pub fn new() -> (CancelTrigger, Self) {
@@ -47,7 +47,7 @@ impl CancelToken {
 
     fn rooted(parent: Option<Arc<Shared>>) -> (CancelTrigger, Self) {
         let shared = Self::shared(parent);
-        (CancelTrigger(Arc::clone(&shared)), Self(shared))
+        (CancelTrigger(Some(Arc::clone(&shared))), Self(shared))
     }
 
     /// Deliberately trigger-less: [`CancelTrigger`] fires on drop, so handing
@@ -111,13 +111,21 @@ impl CancelToken {
 
 impl CancelTrigger {
     pub fn cancel(self) {
-        self.0.fire();
+        drop(self);
+    }
+
+    /// Retires the trigger without firing, for work that ended on its own while what it handed
+    /// its token to may still run.
+    pub fn disarm(mut self) {
+        self.0 = None;
     }
 }
 
 impl Drop for CancelTrigger {
     fn drop(&mut self) {
-        self.0.fire();
+        if let Some(shared) = self.0.take() {
+            shared.fire();
+        }
     }
 }
 

@@ -60,7 +60,7 @@ use super::{
     wall_ms,
 };
 pub use budget::{Budgets, usd_micros};
-pub use commission::{AWAITING_APPROVAL, CANCELLED_BY_OWNER, OwnerRefusal};
+pub use commission::{AWAITING_APPROVAL, CANCELLED_BY_OWNER, NO_AGENT, OwnerRefusal};
 pub use directory::{AGENT_DISABLED, AGENT_PAUSED, HUB_PAUSED, NO_WAKER, NODE_UNLINKED};
 pub use inbox::{HubReview, InboxRefusal, WorkReview};
 pub use wake::{
