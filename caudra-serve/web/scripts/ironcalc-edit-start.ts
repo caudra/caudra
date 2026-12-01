@@ -3,12 +3,19 @@
 export const REFERENCES = "Cn"
 const PACKAGE_ENTRY = /[\\/]@ironcalc[\\/]workbook[\\/]dist[\\/]ironcalc\.js$/
 const EMPTY_RANGES = "activeRanges: [],"
-export const NEVER_EDITED = "The build bundled no IronCalc entry the edit-start edit recognises, so a cell entered for editing would show its formula's references only after the first keystroke"
+/** The attribute of an element around a read-only workbook, in which the grid boxes the references
+ * of the selected cell's formula. */
+export const SELECTION_REFERENCES = "data-selection-references"
+export const NEVER_EDITED = "The build bundled no IronCalc entry the edit-start edit recognises, so a cell entered for editing would show its formula's references only after the first keystroke, and a cell selected in a read-only view none"
 
 /** An edit of the pinned entry: the code before `EMPTY_RANGES`, the model and the text whose
  * references fill the list in its place, and the code after it as found and as left. A `kept` one
- * changes nothing and only checks the code it names is still there. */
-type Edit = { what: string; before: string; model: string; text: string; after?: readonly [string, string] } | { what: string; kept: string }
+ * changes nothing and only checks the code it names is still there, and a `found` one replaces it
+ * with `made`. */
+type Edit =
+  | { what: string; before: string; model: string; text: string; after?: readonly [string, string] }
+  | { what: string; kept: string }
+  | { what: string; found: string; made: string }
 
 const EDITS: readonly Edit[] = [
   {
@@ -41,11 +48,21 @@ const EDITS: readonly Edit[] = [
     text: "n",
     after: ['\n\t\t\t\t\t\t\tmode: "edit",\n\t\t\t\t\t\t\teditorWidth: c,\n\t\t\t\t\t\t\teditorHeight: l\n\t\t\t\t\t\t}), t.stopPropagation();', '\n\t\t\t\t\t\t\tmode: "edit",\n\t\t\t\t\t\t\teditorWidth: c,\n\t\t\t\t\t\t\teditorHeight: l\n\t\t\t\t\t\t}), e.onTextUpdated(), t.stopPropagation();'],
   },
+  {
+    what: "hands the grid its model and canvas",
+    kept: "this.model = e.model, this.sheetWidth = 0, this.sheetHeight = 0, this.canvas = e.elements.canvas,",
+  },
+  {
+    what: "boxes the references it lists while a cell is edited",
+    found: "drawActiveRanges(e, t) {\n\t\tlet n = this.workbookState.getActiveRanges(), r = this.ctx;",
+    made: `drawActiveRanges(e, t) {\n\t\tlet n = this.canvas.closest("[${SELECTION_REFERENCES}]") ? ${REFERENCES}(this.model, this.model.getCellContent(...this.model.getSelectedCell())).activeRanges : this.workbookState.getActiveRanges(), r = this.ctx;`,
+  },
 ]
 
 /** What `edit` finds in the pinned entry, and what it leaves there. */
 function spelled(edit: Edit): readonly [string, string] {
   if ("kept" in edit) return [edit.kept, edit.kept]
+  if ("found" in edit) return [edit.found, edit.made]
   const [after, redrawn] = edit.after ?? ["", ""]
   return [edit.before + EMPTY_RANGES + after, `${edit.before}activeRanges: ${REFERENCES}(${edit.model}, ${edit.text}).activeRanges,${redrawn}`]
 }
@@ -54,7 +71,10 @@ type Bundle = Record<string, { type: "chunk"; moduleIds: readonly string[] } | {
 
 /** The plugin that has the pinned IronCalc color a formula's references and box them on the grid as
  * soon as its cell is entered for editing, with F2, a double-click or a click in the formula bar, as
- * the first keystroke does. The formula bar redraws the grid then, as F2 and a double-click do. A `required` one fails the build whose bundle took no entry it edited. */
+ * the first keystroke does. The formula bar redraws the grid then, as F2 and a double-click do. Inside
+ * an element with `SELECTION_REFERENCES`, where no cell is edited, the grid boxes the references of
+ * the selected cell's formula instead. A `required` one fails the build whose bundle took no entry it
+ * edited. */
 export function ironcalcEditStart({ required = false } = {}) {
   const edited = new Set<string>()
   return {
