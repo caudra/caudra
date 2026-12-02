@@ -697,11 +697,24 @@ mod tests {
     }
 
     fn deny(scope: &str) -> Vec<PermissionRule> {
+        denied_to(NAME, scope)
+    }
+
+    fn denied_to(tool: &str, scope: &str) -> Vec<PermissionRule> {
         vec![PermissionRule {
-            tool: ToolKey::native(NAME),
+            tool: ToolKey::native(tool),
             scope: Some(scope.to_owned()),
             effect: Effect::Deny,
         }]
+    }
+
+    #[test_case("file_read", DOCUMENT, json!({"action": "read", "path": DOCUMENT}) ; "a_file_read_deny_on_the_document")]
+    #[test_case("file_write", MARKDOWN, json!({"action": "convert", "path": DOCUMENT, "to": "markdown"}) ; "a_file_write_deny_on_the_output")]
+    fn file_tool_denials_hold_docs_too(tool: &str, scope: &str, input: Value) {
+        let project = Project::under(REVIEW, denied_to(tool, scope));
+        let done = project.dispatched(input);
+        assert!(done.is_error, "{}", done.output.as_text());
+        assert!(!project.root.join(MARKDOWN).exists());
     }
 
     #[test]

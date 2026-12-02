@@ -1239,6 +1239,23 @@ mod tests {
         assert!(done.is_error, "{}", done.output.as_text());
     }
 
+    #[test_case("file_read", PDF ; "a_file_read_deny_on_the_pdf")]
+    #[test_case("file_write", FIRST_IMAGE ; "a_file_write_deny_on_an_image")]
+    fn file_tool_denials_hold_pdf_too(tool: &str, scope: &str) {
+        let project = Project::under(
+            &typst(WITH_IMAGE, &[(CHART, &chart())]),
+            vec![PermissionRule {
+                tool: caudra_config::ToolKey::native(tool),
+                scope: Some(scope.to_owned()),
+                effect: Effect::Deny,
+            }],
+        );
+        let done =
+            project.dispatched(json!({"action": "images", "path": PDF, "page": 1, "out": FIGURES}));
+        assert!(done.is_error, "{}", done.output.as_text());
+        assert!(!project.root.join(FIRST_IMAGE).exists());
+    }
+
     #[cfg_attr(unix, test_case(LINKED ; "through_a_link"))]
     #[test_case("../outside.pdf" ; "up_from_the_project")]
     fn a_pdf_outside_the_project_is_refused(named: &str) {

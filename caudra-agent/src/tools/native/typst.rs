@@ -1899,6 +1899,24 @@ mod tests {
         assert_eq!(project.files(), [MAIN]);
     }
 
+    #[test_case("file_read", MAIN ; "a_file_read_deny_on_the_main_file")]
+    #[test_case("file_read", CHAPTER ; "a_file_read_deny_on_a_file_it_includes")]
+    #[test_case("file_write", PDF ; "a_file_write_deny_on_the_output")]
+    fn file_tool_denials_hold_typst_too(tool: &str, scope: &str) {
+        let project = Project::under(
+            INCLUDES_CHAPTER,
+            vec![PermissionRule {
+                tool: ToolKey::native(tool),
+                scope: Some(scope.to_owned()),
+                effect: Effect::Deny,
+            }],
+        );
+        fs::write(project.root.join(CHAPTER), CHAPTER_TEXT).unwrap();
+        let done = project.dispatched(json!({"action": "compile", "path": MAIN}));
+        assert!(done.is_error, "{:?}", done.output);
+        assert!(!project.root.join(PDF).exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_file_read_through_a_link_asks_as_the_file_it_leads_to() {
