@@ -53,11 +53,12 @@ const ALLOCATION_FAILURE: Class =
 /// and gix already refuses a `commondir` or `gitdir` file past this size.
 const MAX_POINTER_FILE_BYTES: u64 = 64 * KIB;
 /// gix reads `config` and `config.worktree` whole, and this repository's config takes 2 KiB.
-const MAX_CONFIG_BYTES: u64 = 1024 * KIB;
+const MAX_CONFIG_BYTES: u64 = MIB;
 /// gix maps a large `packed-refs` rather than reading it, and every ref of Godot's, pull
 /// requests included, takes 4 MiB.
-const MAX_PACKED_REFS_BYTES: u64 = 256 * 1024 * KIB;
+const MAX_PACKED_REFS_BYTES: u64 = 256 * MIB;
 const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
 const DOT_GIT: &str = ".git";
 const HEAD: &str = "HEAD";
 const COMMON_DIR_FILE: &str = "commondir";
@@ -74,9 +75,9 @@ const COMMON_FILES: [(&str, u64); 2] = [
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
-    #[error("Git cannot read {}: it is not a regular file", .0.display())]
+    #[error("{} is not a regular file", .0.display())]
     NotRegularFile(PathBuf),
-    #[error("Git cannot read {}: it is larger than {} KiB", .path.display(), .limit / KIB)]
+    #[error("{} is larger than {}", .path.display(), size(*.limit))]
     TooLarge { path: PathBuf, limit: u64 },
     #[error("{0}")]
     Git(#[from] gix::Error),
@@ -255,6 +256,14 @@ fn check(path: &Path, limit: u64) -> Result<bool, OpenError> {
         }),
         Ok(_) => Ok(true),
         Err(_) => Ok(false),
+    }
+}
+
+/// `bytes` in MiB when it is a whole number of them, else in KiB.
+fn size(bytes: u64) -> String {
+    match bytes % MIB {
+        0 => format!("{} MiB", bytes / MIB),
+        _ => format!("{} KiB", bytes / KIB),
     }
 }
 
