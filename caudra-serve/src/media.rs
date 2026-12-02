@@ -517,17 +517,23 @@ pub(crate) async fn summary(
     .map(Json)
 }
 
-/// The bytes of `media`, refused past the bound for files of `kind` before any is read.
-fn bounded_bytes(mut media: MediaFile, kind: MediaKind) -> Result<Vec<u8>, Refusal> {
-    if media.size > kind.max_bytes() {
+/// The bytes of `media`, refused past the bound for files of `kind`: before any is read when its
+/// size says so, and after one byte past the bound when the file grew since.
+fn bounded_bytes(media: MediaFile, kind: MediaKind) -> Result<Vec<u8>, Refusal> {
+    let max = kind.max_bytes();
+    if media.size > max {
         return Err(StatusCode::PAYLOAD_TOO_LARGE.into());
     }
     let mut bytes = Vec::new();
     media
         .file
+        .take(max + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(bytes)
+    match bytes.len() as u64 > max {
+        true => Err(StatusCode::PAYLOAD_TOO_LARGE.into()),
+        false => Ok(bytes),
+    }
 }
 
 /// The `size` bytes of `file`, or the one range `headers` asks for while
@@ -812,10 +818,10 @@ mod tests {
     use url::form_urlencoded;
 
     use super::{
-        BYTE_RANGES, CSP, Delivery, FRAME_CSP, FrameTicketReply, INSTANCE_FIELD, NOT_PLAYABLE,
-        NOT_SVG, PLAYBACK_CACHE, PREFIX, PlayTicketReply, QUEUED_SAVES_ADMISSION,
-        QUEUED_SAVES_WAITERS, SVG_FRAME_CSP, SVG_KIND, frame_ticket_reply, play_ticket_reply,
-        ticketed,
+        BYTE_RANGES, CSP, Delivery, FRAME_CSP, FrameTicketReply, INSTANCE_FIELD, MediaFile,
+        MediaKind, NOT_PLAYABLE, NOT_SVG, PLAYBACK_CACHE, PREFIX, PlayTicketReply,
+        QUEUED_SAVES_ADMISSION, QUEUED_SAVES_WAITERS, Refusal, SVG_FRAME_CSP, SVG_KIND,
+        bounded_bytes, frame_ticket_reply, play_ticket_reply, ticketed,
     };
     use crate::auth::{PLAYBACK_TICKET_LIFETIME, Principal, TICKET_LIFETIME};
     use crate::devices::DEVICES_PATH;
@@ -873,6 +879,27 @@ mod tests {
         OwnSignOut,
         EverySignOut,
         AnotherSignOut,
+    }
+
+    /// A stored version that grows past the bound after its size was looked up is refused, not
+    /// read whole.
+    #[test]
+    fn a_version_that_grew_past_the_bound_after_its_size_was_read_is_refused() {
+        let kind = MediaKind::Drawing;
+        let file = tempfile::tempfile().unwrap();
+        let media = MediaFile {
+            file: file.try_clone().unwrap(),
+            size: 0,
+            kind: SVG_KIND,
+        };
+        file.set_len(kind.max_bytes() + 1).unwrap();
+
+        let refused = bounded_bytes(media, kind);
+
+        assert!(matches!(
+            refused,
+            Err(Refusal::Status(StatusCode::PAYLOAD_TOO_LARGE))
+        ));
     }
 
     fn seeded(server: &TestServer, bytes: &[u8]) -> String {
