@@ -99,6 +99,8 @@ const LENT_NAME: &str = "The hub lends an endpoint by this name. Choose another 
 const LEASE_ENDED: &str = "The hub lends this endpoint, but its key lease ended. It is used again once the hub lends the key";
 const NAME_TAKEN: &str = "This node has an endpoint of its own by this name, so the hub's is not used. Rename or remove the node's own to use the hub's";
 const NAME_TAKEN_KIND: &str = "name_taken";
+const LENT_ENDPOINT: &str = "The hub lends this endpoint, so it cannot be removed here. Uncheck it under Hub models instead";
+const LENT_ENDPOINT_KIND: &str = "lent_endpoint";
 const MISSING_REASON: &str = "missing";
 const LEASE_ENDED_REASON: &str = "lease_ended";
 const NAME_TAKEN_REASON: &str = "name_taken";
@@ -368,6 +370,7 @@ enum Refusal {
     KeyRequired,
     TestRunning,
     NameTaken,
+    LentEndpoint,
     LockUnavailable,
     File(Box<ProvidersFileError>),
     Managing(Box<ManageRefusal>),
@@ -388,6 +391,7 @@ impl From<EndpointsError> for Refusal {
             EndpointsError::Unknown { .. } => Self::Unknown,
             EndpointsError::LeaseEnded { .. } => Self::Invalid(LEASE_ENDED.to_owned()),
             EndpointsError::NameTaken { .. } => Self::NameTaken,
+            EndpointsError::Lent { .. } => Self::LentEndpoint,
             EndpointsError::Invalid(message) => Self::Invalid(message),
             EndpointsError::Providers(error) => Self::file(error),
             EndpointsError::Lock(error) => {
@@ -1111,6 +1115,9 @@ impl From<Refusal> for Response {
             ),
             Refusal::TestRunning => refused(StatusCode::CONFLICT, TEST_RUNNING, TEST_RUNNING_KIND),
             Refusal::NameTaken => refused(StatusCode::CONFLICT, NAME_TAKEN, NAME_TAKEN_KIND),
+            Refusal::LentEndpoint => {
+                refused(StatusCode::CONFLICT, LENT_ENDPOINT, LENT_ENDPOINT_KIND)
+            }
             Refusal::LockUnavailable => refused(
                 StatusCode::SERVICE_UNAVAILABLE,
                 LOCK_UNAVAILABLE,
@@ -2106,6 +2113,47 @@ mod tests {
             stale.body
         );
         assert_eq!(refusal[KIND_FIELD], STALE_KIND);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// Removing an endpoint the hub lends is refused before anything
+    /// changes: the choice of it and the revision stay as they were.
+    #[test]
+    fn removing_a_lent_endpoint_is_refused_and_changes_nothing() {
+        if !own_config("removing_a_lent_endpoint_is_refused_and_changes_nothing") {
+            return;
+        }
+        let node = Node::start();
+        let mut endpoint = EmbeddingEndpointDef {
+            protocol: EmbeddingProtocol::OpenAI,
+            base_url: REMOTE_HTTP.to_owned(),
+            model: MODEL.to_owned(),
+            dimensions: None,
+            api_key_env: None,
+            allow_http: Some(true),
+        }
+        .resolve(LENT)
+        .unwrap();
+        endpoint.lent = true;
+        install_hub_credentials(Arc::new(LendingHub::lending(endpoint)) as Arc<dyn HubCredentials>);
+        let (chosen, _) = node.activate_lent(LENT);
+        assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
+        let before = node.list();
+
+        let revision = node.revision();
+        let (removed, refusal) = node.write(
+            Method::DELETE,
+            &endpoint_path(EMBEDDINGS_CLASS, LENT),
+            Some(&revision),
+            None,
+        );
+
+        let after = node.list();
+        assert_eq!(removed.status, StatusCode::CONFLICT, "{}", removed.body);
+        assert_eq!(refusal[KIND_FIELD], LENT_ENDPOINT_KIND);
+        assert_eq!(after[REVISION_FIELD], before[REVISION_FIELD]);
+        assert_eq!(after[EMBEDDINGS_CLASS]["active"], LENT);
+        assert_eq!(after[EMBEDDINGS_CLASS]["active_source"], HUB_SOURCE);
         println!("{OWN_CONFIG_DONE}");
     }
 }

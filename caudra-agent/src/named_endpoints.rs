@@ -70,6 +70,8 @@ pub enum EndpointsError {
         "this machine has a {class} endpoint named `{name}` of its own, so the hub's is not used"
     )]
     NameTaken { class: &'static str, name: String },
+    #[error("the hub lends the {class} endpoint `{name}`, so only the hub can take it away")]
+    Lent { class: &'static str, name: String },
 }
 
 /// Why the endpoint chosen for a class is not used now, which leaves the
@@ -380,7 +382,8 @@ pub fn save<C: EndpointClass>(
 }
 
 /// Deletes `name`'s table, then its key, and leaves none of its class in use
-/// when it was the one.
+/// when it was the one. One the hub lends, which this machine does not
+/// define, is refused before anything changes.
 pub fn remove<C: EndpointClass>(
     state_dir: &StateDir,
     expected: Option<&str>,
@@ -388,6 +391,12 @@ pub fn remove<C: EndpointClass>(
     name: &str,
 ) -> Result<Committed<Removed>, EndpointsError> {
     edit(state_dir, expected, locking, |file| {
+        if !file.endpoints::<C::Def>().contains_key(name) && lent::<C>(name).is_some() {
+            return Err(EndpointsError::Lent {
+                class: C::CLASS,
+                name: name.to_owned(),
+            });
+        }
         let mut persist = |file: &mut ProvidersFile| file.save_with(locking);
         remove_in::<C>(file, &mut persist, state_dir, name)
     })
