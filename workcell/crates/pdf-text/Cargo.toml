@@ -10,6 +10,7 @@ version.workspace = true
 [dependencies]
 hayro-interpret.workspace = true
 kurbo.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 typst-assets.workspace = true
 unicode-normalization.workspace = true

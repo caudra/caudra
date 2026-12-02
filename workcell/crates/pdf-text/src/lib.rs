@@ -2,9 +2,10 @@
 
 //! Text from PDF pages, read with hayro, with lines in the order the page draws them.
 //!
-//! Positions are in PDF points on the page as displayed: the origin is the top-left corner after
-//! the page's `/Rotate`, and y grows downwards. A run's box spans its glyphs' advances, from
-//! three quarters of the font size above the baseline to a quarter below.
+//! Positions are in PDF points on the page as displayed: scaled by the page's `/UserUnit`, the
+//! origin is the top-left corner after its `/Rotate`, and y grows downwards. A run's box spans
+//! its glyphs' advances, from three quarters of the font size above the baseline to a quarter
+//! below.
 //!
 //! Glyphs fall into four groups by writing direction. Within one, glyphs that follow each other
 //! on a baseline form runs, and runs form lines in content-stream order: a line ends when the
@@ -24,6 +25,7 @@ use hayro_interpret::{
     InterpreterSettings, Paint, PathDrawMode, SoftMask, TransformExt, interpret_page,
 };
 use kurbo::{Affine, BezPath, Point, Rect};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_normalization::char::is_combining_mark;
 
@@ -39,11 +41,12 @@ pub const PAGE_SEPARATOR: char = '\u{000c}';
 /// The most characters one page collects; the rest of the page is left out.
 pub const MAX_PAGE_CHARS: usize = 500_000;
 const HEADER_WINDOW: usize = 1024;
-/// How far before its end a complete file holds its last `startxref` and `%%EOF`. A file with
-/// neither there is cut off: hayro may still repair it, but loses what its trailer held, such as
-/// its encryption. A file that fails to open without a `startxref` there is cut off too, since
-/// fonts may hold `%%EOF` of their own.
+/// How far before its end a complete file holds its last `startxref` and `%%EOF`. Past it, a
+/// file may still end in padding, after a last `startxref` that leads to a cross-reference.
 const TRAILER_WINDOW: usize = 8 * 1024;
+const CROSS_REFERENCE_TABLE: &[u8] = b"xref";
+const DECIMAL: usize = 10;
+const USER_UNIT: &[u8] = b"UserUnit";
 const END_OF_FILE: &[u8] = b"%%EOF";
 const START_XREF: &[u8] = b"startxref";
 const UTF16_BOM: &[u8] = &[0xFE, 0xFF];
@@ -57,7 +60,7 @@ const MIN_GLYPH_SIZE: f64 = 0.5;
 const DUPLICATE_DISTANCE: f64 = 0.1;
 
 /// Why a PDF could not be opened.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OpenError {
     #[error("the file is not a PDF")]
     NotPdf,
@@ -72,30 +75,81 @@ pub enum OpenError {
 }
 
 /// Opens `bytes` as a PDF. An encrypted PDF opens when its user password is empty.
+///
+/// A file with neither a cross-reference its last `startxref` leads to nor `%%EOF` near its end
+/// is cut off, even when hayro repairs it, since the repair loses what the trailer held, such as
+/// the encryption. A file that fails to open without a cross-reference is cut off too, since
+/// fonts may hold `%%EOF` of their own.
 pub fn open(bytes: Vec<u8>) -> Result<Pdf, OpenError> {
     let header = &bytes[..bytes.len().min(HEADER_WINDOW)];
     if !contains(header, PDF_MAGIC) {
         return Err(OpenError::NotPdf);
     }
     let tail = &bytes[bytes.len().saturating_sub(TRAILER_WINDOW)..];
-    let cross_reference = contains(tail, START_XREF);
-    if !cross_reference && !contains(tail, END_OF_FILE) {
-        return Err(OpenError::Truncated);
-    }
-    Pdf::new(Arc::new(bytes)).map_err(|error| match error {
-        LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
-            OpenError::PasswordProtected
+    let cross_reference = contains(tail, START_XREF) || leads_to_cross_reference(&bytes);
+    let complete = cross_reference || contains(tail, END_OF_FILE);
+    match Pdf::new(Arc::new(bytes)) {
+        Ok(_) if !complete => Err(OpenError::Truncated),
+        Ok(pdf) => Ok(pdf),
+        Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
+            Err(OpenError::PasswordProtected)
         }
-        LoadPdfError::Decryption(_) => OpenError::UnsupportedEncryption,
-        LoadPdfError::Invalid if cross_reference => OpenError::Malformed,
-        LoadPdfError::Invalid => OpenError::Truncated,
-    })
+        Err(LoadPdfError::Decryption(_)) => Err(OpenError::UnsupportedEncryption),
+        Err(LoadPdfError::Invalid) if cross_reference => Err(OpenError::Malformed),
+        Err(LoadPdfError::Invalid) => Err(OpenError::Truncated),
+    }
+}
+
+/// Whether the last `startxref` of `bytes` names an offset inside them where a cross-reference
+/// table or stream starts.
+fn leads_to_cross_reference(bytes: &[u8]) -> bool {
+    let Some(at) = bytes
+        .windows(START_XREF.len())
+        .rposition(|window| window == START_XREF)
+    else {
+        return false;
+    };
+    let offset = bytes[at + START_XREF.len()..]
+        .trim_ascii_start()
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .try_fold(0_usize, |offset, digit| {
+            offset
+                .checked_mul(DECIMAL)?
+                .checked_add(usize::from(digit - b'0'))
+        });
+    offset
+        .and_then(|offset| bytes.get(offset..))
+        .map(<[u8]>::trim_ascii_start)
+        .is_some_and(|target| {
+            target.starts_with(CROSS_REFERENCE_TABLE)
+                || target.first().is_some_and(u8::is_ascii_digit)
+        })
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// The scale of one unit of `page`'s space: its `/UserUnit` in points, 1 when it names none.
+pub fn user_unit(page: &Page<'_>) -> f64 {
+    page.raw()
+        .get::<f64>(USER_UNIT)
+        .filter(|unit| unit.is_finite() && *unit > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// How `page`'s content maps onto the page as displayed, in points with its `/UserUnit` and
+/// `/Rotate` applied, and the displayed page's bounds.
+pub fn displayed(page: &Page<'_>) -> (Affine, Rect) {
+    let unit = user_unit(page);
+    let (width, height) = page.render_dimensions();
+    (
+        Affine::scale(unit) * page.initial_transform(true).to_kurbo(),
+        Rect::new(0.0, 0.0, f64::from(width) * unit, f64::from(height) * unit),
+    )
 }
 
 /// A PDF text string, such as a title: UTF-16 or UTF-8 after a byte order mark, else
@@ -158,16 +212,20 @@ fn standard_font(font: StandardFont) -> &'static [u8] {
 }
 
 /// The text of every page of `pdf`, separated by [`PAGE_SEPARATOR`], stopping once it passes
-/// `max_bytes`. Tells whether it stopped early.
+/// `max_bytes`. Tells whether it left text out: it stopped early, or a page held more than
+/// [`MAX_PAGE_CHARS`].
 pub fn document_text(pdf: &Pdf, max_bytes: usize) -> (String, bool) {
     let settings = settings();
     let cache = InterpreterCache::new();
     let mut text = String::new();
+    let mut cut = false;
     for (index, page) in pdf.pages().iter().enumerate() {
         if index > 0 {
             text.push(PAGE_SEPARATOR);
         }
-        text.push_str(&page_text(page, &cache, &settings).text());
+        let page = page_text(page, &cache, &settings);
+        cut |= page.cut;
+        text.push_str(&page.text());
         if text.len() > max_bytes {
             let mut end = max_bytes;
             while !text.is_char_boundary(end) {
@@ -177,7 +235,7 @@ pub fn document_text(pdf: &Pdf, max_bytes: usize) -> (String, bool) {
             return (text, true);
         }
     }
-    (text, false)
+    (text, cut)
 }
 
 /// The text of `page` in lines, with each run's position.
@@ -186,15 +244,8 @@ pub fn page_text<'a>(
     cache: &InterpreterCache<'a>,
     settings: &InterpreterSettings,
 ) -> PageText {
-    let (width, height) = page.render_dimensions();
-    let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
-    let mut context = Context::new(
-        page.initial_transform(true).to_kurbo(),
-        bounds,
-        cache,
-        page.xref(),
-        settings.clone(),
-    );
+    let (transform, bounds) = displayed(page);
+    let mut context = Context::new(transform, bounds, cache, page.xref(), settings.clone());
     let mut collector = Collector {
         groups: Default::default(),
         bounds: bounds.inflate(BOUNDS_MARGIN, BOUNDS_MARGIN),

@@ -487,6 +487,12 @@ const ENCRYPTED_EMPTY_PASSWORD_PDF: &[u8] =
 
 const SEALED_WORDS: &str = "Sealed report";
 
+/// Characters each line of [`crowded_pdf`] holds: as many as fit across its page.
+const CROWDED_LINE_CHARS: usize = 1_000;
+
+/// Lines of [`crowded_pdf`]: more characters than one page's text keeps.
+const CROWDED_LINES: usize = 501;
+
 /// How much of a PDF a truncated copy keeps.
 const TRUNCATED_PERCENT: usize = 55;
 
@@ -496,27 +502,38 @@ const TRUNCATED_PDF_MESSAGE: &str =
 /// A real two-page PDF with one line of text on each page, built here so the
 /// native extractor is exercised on a valid document instead of a stub.
 fn two_page_pdf() -> Vec<u8> {
-    let page = |contents: usize| {
+    let text = |words: &str| format!("BT /F1 18 Tf 72 720 Td ({words}) Tj ET");
+    pdf_drawing(&[text(FIRST_PAGE_WORDS), text(SECOND_PAGE_WORDS)])
+}
+
+/// A PDF of a page drawing each of `contents`, in Helvetica as `F1`.
+fn pdf_drawing(contents: &[String]) -> Vec<u8> {
+    let first_content = 3 + contents.len();
+    let kids = (0..contents.len())
+        .map(|index| format!("{} 0 R", 3 + index))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents {contents} 0 R >>"
-        )
-    };
-    let text = |words: &str| {
-        let stream = format!("BT /F1 18 Tf 72 720 Td ({words}) Tj ET");
-        format!(
+            "<< /Type /Pages /Kids [{kids}] /Count {} >>",
+            contents.len()
+        ),
+    ];
+    for index in 0..contents.len() {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {} 0 R >> >> /Contents {} 0 R >>",
+            first_content + contents.len(),
+            first_content + index
+        ));
+    }
+    for stream in contents {
+        objects.push(format!(
             "<< /Length {} >>\nstream\n{stream}\nendstream",
             stream.len()
-        )
-    };
-    let objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
-        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_owned(),
-        page(6),
-        page(7),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
-        text(FIRST_PAGE_WORDS),
-        text(SECOND_PAGE_WORDS),
-    ];
+        ));
+    }
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned());
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::with_capacity(objects.len());
     for (index, object) in objects.iter().enumerate() {
@@ -533,6 +550,32 @@ fn two_page_pdf() -> Vec<u8> {
         format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
     );
     pdf
+}
+
+/// A page drawing more characters than one page's text keeps, in lines that fit across it.
+fn crowded_pdf() -> Vec<u8> {
+    let line = format!("({}) '", "a".repeat(CROWDED_LINE_CHARS));
+    let lines = vec![line; CROWDED_LINES].join(" ");
+    pdf_drawing(&[format!("BT /F1 0.6 Tf 0.6 TL 0 790 Td {lines} ET")])
+}
+
+#[tokio::test]
+async fn fetching_a_pdf_with_a_page_past_its_character_limit_says_text_was_left_out() {
+    let execution = fetch_pdf(crowded_pdf(), Arc::new(NativePdfExtractor), None)
+        .await
+        .expect("webfetch");
+    let cut = PdfExtraction {
+        truncated: true,
+        ..PdfExtraction::default()
+    }
+    .cut()
+    .expect("a cut extraction says what was read");
+    assert!(execution.output.truncated);
+    assert!(
+        execution.model_text.contains(&cut),
+        "{}",
+        &execution.model_text[execution.model_text.len().saturating_sub(300)..]
+    );
 }
 
 #[test]

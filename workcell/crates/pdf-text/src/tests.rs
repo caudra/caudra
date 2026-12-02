@@ -12,9 +12,19 @@ const TWO_COLUMNS: &str = "BT /F1 12 Tf 72 700 Td (Left one) Tj 0 -14 Td (Left t
      BT /F1 12 Tf 320 700 Td (Right one) Tj 0 -14 Td (Right two) Tj ET";
 const HYPHENATED: &str = "BT /F1 12 Tf 72 700 Td (an exam-) Tj 0 -14 Td (ple of it) Tj ET";
 const AT_72_700: &str = "BT /F1 12 Tf 72 700 Td (Hello) Tj ET";
+const USER_UNIT: f64 = 2.0;
+/// Characters a line of a page drawn past its character limit holds: as many as fit across it.
+const CROWDED_LINE_CHARS: usize = 1_000;
+/// More than the last 8 KiB a trailer is looked for in.
+const PADDING: usize = 16 * 1024;
 
 /// A PDF whose pages draw `contents` in Helvetica, each turned by `rotate` degrees.
 fn pdf(contents: &[&str], rotate: u32) -> Vec<u8> {
+    pdf_with(contents, &format!("/Rotate {rotate}"))
+}
+
+/// A PDF whose pages draw `contents` in Helvetica, each page's dictionary holding `entries`.
+fn pdf_with(contents: &[&str], entries: &str) -> Vec<u8> {
     let page_ids: Vec<usize> = (0..contents.len()).map(|index| 4 + 2 * index).collect();
     let kids = page_ids
         .iter()
@@ -31,7 +41,7 @@ fn pdf(contents: &[&str], rotate: u32) -> Vec<u8> {
     ];
     for (content, id) in contents.iter().zip(&page_ids) {
         objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_WIDTH} {PAGE_HEIGHT}] /Rotate {rotate} /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_WIDTH} {PAGE_HEIGHT}] {entries} /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
             id + 1
         ));
         objects.push(format!(
@@ -105,6 +115,33 @@ fn pages_are_separated_and_the_text_stops_at_its_bound() {
         (format!("Hello{PAGE_SEPARATOR}Hello"), false)
     );
     assert_eq!(document_text(&pdf, 3), ("Hel".to_owned(), true));
+}
+
+#[test]
+fn a_run_is_scaled_by_the_page_s_user_unit() {
+    let text = first_page(pdf_with(&[AT_72_700], &format!("/UserUnit {USER_UNIT}")));
+    let run = &text.lines[0].runs[0];
+    assert!((run.x - 72.0 * USER_UNIT).abs() < TOLERANCE, "{run:?}");
+    assert!(
+        (run.font_size - FONT_SIZE * USER_UNIT).abs() < TOLERANCE,
+        "{run:?}"
+    );
+}
+
+#[test]
+fn a_page_past_its_character_limit_counts_as_text_left_out() {
+    let line = format!("({}) '", "a".repeat(CROWDED_LINE_CHARS));
+    let lines = vec![line; MAX_PAGE_CHARS / CROWDED_LINE_CHARS + 1].join(" ");
+    let crowded = format!("BT /F1 0.6 Tf 0.6 TL 0 790 Td {lines} ET");
+    let pdf = open(pdf(&[&crowded], 0)).unwrap();
+    assert!(document_text(&pdf, usize::MAX).1);
+}
+
+#[test]
+fn a_pdf_that_ends_in_padding_opens() {
+    let mut bytes = pdf(&[AT_72_700], 0);
+    bytes.extend(std::iter::repeat_n(b'\0', PADDING));
+    assert_eq!(first_page(bytes).text(), "Hello");
 }
 
 #[test]

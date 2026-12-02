@@ -13,7 +13,7 @@ use super::output::{filename_from_url, normalize_pdf_text, truncate_model_output
 use super::{MAX_PDF_RESPONSE_BYTES, MIB, WebfetchError, WebfetchExecution};
 use crate::WebToolDependencies;
 use crate::blocking::{self, BlockingError};
-use crate::pdf::{MAX_EXTRACTED_TEXT_BYTES, PdfExtractionError};
+use crate::pdf::PdfExtractionError;
 use crate::types::{WebfetchOutput, WebfetchPdfAttachment, WebfetchPdfMode};
 
 const ATTACHMENTS_DISABLED: &str = "PDF attachments are disabled";
@@ -115,13 +115,8 @@ async fn extract(
             "the first {} MiB of the PDF",
             MAX_PDF_RESPONSE_BYTES / MIB
         ))
-    } else if extracted.truncated {
-        Some(format!(
-            "the first {} MiB of the PDF text",
-            MAX_EXTRACTED_TEXT_BYTES / MIB
-        ))
     } else {
-        None
+        extracted.cut()
     };
     let bounded = truncate_model_output(&text, source_cut.as_deref());
     let icon = icons::resolve(
