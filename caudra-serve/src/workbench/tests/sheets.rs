@@ -726,11 +726,16 @@ fn raised_xlsx() -> Vec<u8> {
 
 /// The index holds [`workbook`], the working tree `working`.
 fn summary_of(fixture: &Fixture, working: &[u8]) -> Reply {
+    summary_from(fixture, working, BOOK)
+}
+
+/// [`summary_of`], its old side read from `from`.
+fn summary_from(fixture: &Fixture, working: &[u8], from: &str) -> Reply {
     let file = fixture.root.path().join(BOOK);
     fs::write(&file, workbook()).unwrap();
     git(fixture.root.path(), &["add", BOOK]);
     fs::write(&file, working).unwrap();
-    fixture.get(&format!("git/summary?path={BOOK}"))
+    fixture.get(&format!("git/summary?path={BOOK}&from={from}"))
 }
 
 #[test]
@@ -759,17 +764,20 @@ fn a_workbook_summary_past_the_engines_limits_is_refused() {
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", reply.body);
 }
 
-#[test]
-fn a_workbook_summary_past_the_conversions_at_once_is_refused() {
+/// A side outside the worktree would be refused by its read, so a busy answer for it means no
+/// side was read.
+#[test_case(BOOK ; "both_sides")]
+#[test_case(OUTSIDE_BOOK ; "before_either_side_is_read")]
+fn a_workbook_summary_past_the_conversions_at_once_is_refused(from: &str) {
     let fixture = Fixture::new();
     let _held = fixture
         .server
         .block_on(CONVERSIONS.acquire_many(MAX_CONVERSIONS as u32))
         .unwrap();
 
-    let reply = summary_of(&fixture, &raised_xlsx());
+    let reply = summary_from(&fixture, &raised_xlsx(), from);
 
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.body);
     let body: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(body["error"], CONVERSIONS_BUSY);
 }

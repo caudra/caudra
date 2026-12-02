@@ -127,6 +127,22 @@ pub(crate) fn spawn_blocking<R: Send + 'static>(
     })
 }
 
+/// [`task::spawn`] that keeps the calling request's admitted policy in effect for `work`, which
+/// runs to its end even when the request is dropped.
+pub(crate) fn spawn<F>(work: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let admitted = ADMITTED.try_with(Admitted::clone).ok();
+    task::spawn(async move {
+        match admitted {
+            Some(admitted) => ADMITTED.scope(admitted, work).await,
+            None => work.await,
+        }
+    })
+}
+
 impl ChannelPolicy {
     pub(crate) async fn revoked(&self) -> String {
         let mut changes = self.0.subscribe();

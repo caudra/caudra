@@ -38,7 +38,7 @@ use url::form_urlencoded;
 use crate::auth::{
     Auth, PLAYBACK_TICKET_LIFETIME, Principal, require_admitted_origin, require_principal,
 };
-use crate::link::{Selection, spawn_blocking};
+use crate::link::{Selection, spawn, spawn_blocking};
 use crate::node::NodeState;
 use crate::workbench::sheets::{
     self, CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, Converted, blocking_with,
@@ -486,8 +486,9 @@ pub(crate) async fn sheet(
 }
 
 /// What changed from the stored version `before` to this one, both of a file of `kind` that a
-/// session refers to, compared once one of the conversions that workbooks share is free: a
-/// workbook in the sheet engine's process, under its bounds.
+/// session refers to: a workbook compared in the sheet engine's process, under its bounds. It
+/// waits for one of the conversions that workbooks share before either version is looked up or
+/// opened, and keeps it until the comparison ends, even when the page is gone.
 pub(crate) async fn summary(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
@@ -495,18 +496,21 @@ pub(crate) async fn summary(
 ) -> Result<Json<Summary>, Refusal> {
     let parse = |hash: &str| hash.parse::<MediaHash>().map_err(|_| StatusCode::NOT_FOUND);
     let (old, new) = (parse(&query.before)?, parse(&hash)?);
-    let session = query.media.session();
-    let old = open(Arc::clone(&state), old, Delivery::Download, session).await?;
-    let new = open(state, new, Delivery::Download, session).await?;
     let permit = timeout(CONVERSION_WAIT, CONVERSIONS.acquire())
         .await
         .ok()
         .and_then(Result::ok)
         .ok_or(Refusal::Busy)?;
-    let kind = query.kind;
-    blocking_with(permit, move || {
-        let (old, new) = (bounded_bytes(old, kind)?, bounded_bytes(new, kind)?);
-        media_diff::summarize(kind, Some(&old), Some(&new)).map_err(Refusal::Summary)
+    let (session, kind) = (query.media.session(), query.kind);
+    spawn(async move {
+        let old = open(Arc::clone(&state), old, Delivery::Download, session).await?;
+        let new = open(state, new, Delivery::Download, session).await?;
+        blocking_with(permit, move || {
+            let (old, new) = (bounded_bytes(old, kind)?, bounded_bytes(new, kind)?);
+            media_diff::summarize(kind, Some(&old), Some(&new)).map_err(Refusal::Summary)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -1186,10 +1190,13 @@ mod tests {
             assert_eq!(reply.status, status, "{}", reply.body);
         }
 
-        #[test]
-        fn a_summary_past_the_conversions_at_once_is_refused() {
+        /// A version no session shows would be refused by its lookup, so a busy answer for it
+        /// means the lookup never ran.
+        #[test_case(true ; "shown_versions")]
+        #[test_case(false ; "before_either_version_is_looked_up")]
+        fn a_summary_past_the_conversions_at_once_is_refused(shown: bool) {
             let server = TestServer::start();
-            let (_, _, path) = edited(&server, true, WORKBOOK_KIND);
+            let (_, _, path) = edited(&server, shown, WORKBOOK_KIND);
             let _held = server
                 .block_on(CONVERSIONS.acquire_many(MAX_CONVERSIONS as u32))
                 .unwrap();

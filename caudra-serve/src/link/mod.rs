@@ -132,7 +132,7 @@ pub use memory_command::{
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
 pub(crate) use policy::POLICY_CHANGED;
-pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn_blocking};
+pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 use registry::{NodeRecord, NodeRegistry, node_id};

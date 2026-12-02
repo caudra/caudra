@@ -857,9 +857,10 @@ pub(super) async fn blob(
 }
 
 /// What changed between the sides of a drawing's or a workbook's diff, as the summary the agent
-/// and the TUI read. The sides are read under the worktree's claim and compared once it let go,
-/// a workbook in the sheet engine's process under its bounds, holding one of the conversions
-/// that bytes a viewer sends wait for.
+/// and the TUI read. It waits for one of the conversions that bytes a viewer sends wait for before
+/// either side is read, and keeps it until the comparison ends, even when the page is gone. The
+/// sides are read under the worktree's claim and compared once it let go, a workbook in the sheet
+/// engine's process under its bounds.
 pub(super) async fn summary(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -867,15 +868,15 @@ pub(super) async fn summary(
 ) -> Result<Json<Summary>, ApiError> {
     let kind = MediaKind::of(&query.path)
         .ok_or_else(|| ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, NO_SUMMARY))?;
-    let (old, new) = run(state, id, Access::Read, move |root, _| {
-        side_bytes(root, &query)
-    })
-    .await?;
     let permit = timeout(CONVERSION_WAIT, CONVERSIONS.acquire())
         .await
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, CONVERSIONS_BUSY))?;
+    let (permit, (old, new)) = run(state, id, Access::Read, move |root, _| {
+        Ok((permit, side_bytes(root, &query)?))
+    })
+    .await?;
     blocking_with(permit, move || {
         media_diff::summarize(kind, old.as_deref(), new.as_deref())
     })
