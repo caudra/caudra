@@ -56,6 +56,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &tool_module::SHEET_DOC,
     &tool_module::DRAWING_DOC,
     &tool_module::TYPST_DOC,
+    &tool_module::PDF_DOC,
     &tool_module::HOST_DOC,
     &tool_module::AUTOMATION_DOC,
     &tool_module::BROWSER_DOC,

@@ -1,5 +1,5 @@
-//! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `typst`, `host`,
-//! `automation` and `browser`.
+//! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `typst`, `pdf`,
+//! `host`, `automation` and `browser`.
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
@@ -8,14 +8,14 @@ use serde_json::{Map, Value, json};
 use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
 use super::names::{
-    AUTOMATION_MODULE, BROWSER_MODULE, DRAWING_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE,
-    SHEET_MODULE, TYPST_MODULE,
+    AUTOMATION_MODULE, BROWSER_MODULE, DRAWING_MODULE, HOST_MODULE, IMAGE_MODULE, PDF_MODULE,
+    RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
 };
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, Param, Type};
 use crate::automation::handle::AutomationHandle;
-use crate::tools::native::{automation, browser, drawing, html_render, sheet, typst};
+use crate::tools::native::{automation, browser, drawing, html_render, pdf, sheet, typst};
 use crate::tools::{
     AUTOMATION_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
 };
@@ -75,6 +75,13 @@ const PPI_PARAM: &str = "ppi";
 const STANDARD_PARAM: &str = "standard";
 const TEMPLATE_PARAM: &str = "template";
 const TYPST_FORMATS: &[&str] = &["pdf", "png", "svg"];
+const POSITIONS_PARAM: &str = "positions";
+const BLOCKS_PARAM: &str = "blocks";
+const PAGE_PARAM: &str = "page";
+const A_PARAM: &str = "a";
+const B_PARAM: &str = "b";
+const A_PAGES_PARAM: &str = "a_pages";
+const B_PAGES_PARAM: &str = "b_pages";
 const ALIGNMENTS: &[&str] = &["left", "center", "right"];
 const BOOK: Param = Param::required(
     "book",
@@ -747,6 +754,163 @@ Example: `const done = await typst.compile(\"docs/report.typ\")`, then `if (done
     ],
 };
 
+static PDF: ToolBacking = ToolBacking {
+    doc: &PDF_DOC,
+    tool: pdf::NAME,
+    methods: &[
+        action("info"),
+        action("text"),
+        action("render"),
+        action("images"),
+        action("diff"),
+    ],
+};
+
+const PDF_PATH: Param = Param::required(
+    PATH_FIELD,
+    Type::Str,
+    "The PDF, relative to the project directory unless absolute.",
+);
+const PDF_PAGES: Param = Param::optional(
+    PAGES_PARAM,
+    Type::Any,
+    Fallback::Null,
+    "A page number, a list such as `[1, 3]`, or ranges such as `\"1-3,5\"`: every page when left out.",
+);
+
+pub static PDF_DOC: ModuleDoc = ModuleDoc {
+    cues: &[
+        "pdf",
+        "page",
+        "extract text",
+        "compare pdf",
+        "diff pdf",
+        "screenshot pdf",
+        "scanned",
+        "images from pdf",
+    ],
+    namespace: PDF_MODULE,
+    summary: "`pdf`: read PDF files; text with positions, fonts, scanned pages, page images, embedded images, comparing two PDFs",
+    page: "pdf: PDF files in the project, read on this machine. Every call needs the same permission as a file read of each PDF it reads, and reads only files in the project. Each call runs in a separate process that gets 60 seconds and 2 GiB of memory, and reads PDFs of up to 256 MiB. A PDF that needs a password cannot be read.\n\
+Positions and sizes are in points (1/72 inch) on the page as displayed: the origin is the page's top-left corner after the page's rotation, x grows to the right and y downwards. `x` and `y` give a box's top-left corner, `w` and `h` its width and height. Pages are numbered from 1.\n\
+On a scanned page (`scanned` in `info`), the words exist only in the image, so read them from `pdf.render`.\n\
+Example: `const doc = await pdf.info(\"docs/report.pdf\")`, then `await pdf.text(\"docs/report.pdf\", { pages: [1, 2], blocks: true })`.",
+    members: &[
+        MemberDoc {
+            name: "info",
+            params: &[PDF_PATH],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns `{ page_count, version, metadata, encryption, outline, outline_cut, pages }`. `metadata` is `{ title, author, subject, keywords, creator, producer, created, modified }`, with dates in ISO 8601 and `null` for what the PDF leaves out. `encryption` names the method, such as `\"AES 256-bit\"`, or is `null`. `outline` lists the bookmarks depth first as `{ title, level, page }`, `level` 0 at the top and `page` `null` when a bookmark opens no page. `outline_cut` is true when bookmarks were left out. Each entry of `pages` is `{ page, width, height, rotation, fonts, chars, image_coverage, scanned }`: `width` and `height` in points after rotation, `rotation` in clockwise degrees, `fonts` as `[{ name, kind, embedded, bold, italic }]` without a subset's `ABCDEF+` tag, `chars` the characters the page shows, `image_coverage` the share of the page its largest image covers, and `scanned` true for little or no text over an image covering most of the page. `pages` stops at 2 MiB, and `cut` then says where.",
+        },
+        MemberDoc {
+            name: "text",
+            params: &[
+                PDF_PATH,
+                PDF_PAGES,
+                Param::optional(
+                    POSITIONS_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Adds each page's `runs`.",
+                ),
+                Param::optional(
+                    BLOCKS_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Adds each page's `blocks`.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns `{ pages: [{ page, text, runs, blocks }] }`. `text` holds the page's lines in drawing order, joined by line breaks. With `positions`, `runs` lists `{ text, x, y, w, h, font_size }`: glyphs that follow each other on one baseline. With `blocks`, `blocks` lists `{ text, x, y, w, h, font, size, bold, italic }`: lines of one size and style stacked closely, such as a paragraph, heading or caption, with the font and size most of its characters use. An answer carries at most 2 MiB of pages. Past that it stops at a whole page and `cut` says where: ask for the rest with `pages`.",
+        },
+        MemberDoc {
+            name: "render",
+            params: &[
+                PDF_PATH,
+                Param::optional(
+                    PAGES_PARAM,
+                    Type::Any,
+                    Fallback::Null,
+                    "A page number, a list such as `[1, 3]`, or ranges such as `\"1-3\"`: the first 8 pages when left out.",
+                ),
+                Param::optional(
+                    PPI_PARAM,
+                    Type::Float,
+                    Fallback::Null,
+                    "Resolution in pixels per inch: 96 when left out, from 9 to 600. Pages wider or taller than 1568 pixels are scaled down.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Draws pages as PNG images and shows them to you after the `code` result, in page order, writing nothing. Shows at most 8 pages a call. Returns `{ shown, ppi }`: `shown` lists the page numbers of the images. A point is `ppi / 72` pixels, unless the page was scaled down. A `code` run shows at most 20 images: past that, only the latest 20, and the result says how many it left out. Needs a model that reads images.",
+        },
+        MemberDoc {
+            name: "images",
+            params: &[
+                PDF_PATH,
+                Param::optional(
+                    PAGE_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "The page whose images to write. Required.",
+                ),
+                Param::optional(
+                    OUT_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The folder to write in, inside the project. Required.",
+                ),
+            ],
+            returns: Type::List(&Type::Dict),
+            replay_safe: false,
+            read_first: false,
+            page: "Writes the raster images the page places into `out`, creating the folder when needed, as `<name>-p<page>-<n>.png`, or `.jpg` for an image the PDF holds as a JPEG. `<name>` is the PDF's file name without `.pdf`, and `n` counts from 1 in drawing order. Returns `[{ file, x, y, w, h, width_px, height_px }]`: `file` relative to the project, `x`, `y`, `w` and `h` the box the image fills on the page, and `width_px` and `height_px` the image's own size. Once the images are found, asks to write each file, as the file tools would. Refuses, writing nothing, when any of the files exists. A page without images returns `[]`. At most 200 images a page.",
+        },
+        MemberDoc {
+            name: "diff",
+            params: &[
+                Param::required(
+                    A_PARAM,
+                    Type::Str,
+                    "The first PDF, such as the original, relative to the project directory unless absolute.",
+                ),
+                Param::required(
+                    B_PARAM,
+                    Type::Str,
+                    "The second PDF, such as the new version.",
+                ),
+                Param::optional(
+                    PAGES_PARAM,
+                    Type::Any,
+                    Fallback::Null,
+                    "The pages of both PDFs to compare, as in `text`: every page when left out.",
+                ),
+                Param::optional(
+                    A_PAGES_PARAM,
+                    Type::Any,
+                    Fallback::Null,
+                    "The pages of the first PDF only, in place of `pages`.",
+                ),
+                Param::optional(
+                    B_PAGES_PARAM,
+                    Type::Any,
+                    Fallback::Null,
+                    "The pages of the second PDF only, in place of `pages`.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Compares two PDFs page by page. It pairs pages by their text, so a page added or removed shows on one side only, then compares the words of each pair and lays the two pages over each other to box the areas whose pixels differ. Returns `{ alignment, pages, changed_ratio }`. `alignment` lists every page of both sides in order as `{ a, b }`, with `null` on the side a page is missing from. `pages` lists only the pairs that changed, as `{ a, b, text_changes, omitted_text_changes, boxes, changed_ratio }`: `text_changes` is `[{ removed, added }]`, the words taken out of the first page and those put in their place, and `omitted_text_changes` counts those past the first 200. `boxes` is `[{ x, y, w, h }]`, the same place on both pages, and covers the whole page of a page on one side only. A pair's `changed_ratio` is the share of the page inside its boxes, 1 for a page on one side only, and the top `changed_ratio` the share of all pages' area that changed, from 0 to 1. At most 200 pages a side.",
+        },
+    ],
+};
+
 static HOST: ToolBacking = ToolBacking {
     doc: &HOST_DOC,
     tool: EXECUTION_ENVIRONMENT_TOOL_NAME,
@@ -1249,6 +1413,10 @@ impl ToolModule {
         Self::of(ctx, &TYPST, typst::UNAVAILABLE, typst::available(ctx))
     }
 
+    pub fn pdf(ctx: &ToolContext) -> Self {
+        Self::of(ctx, &PDF, pdf::UNAVAILABLE, pdf::available(ctx))
+    }
+
     pub fn image(ctx: &ToolContext) -> Self {
         Self::of(ctx, &IMAGE, IMAGE_UNAVAILABLE, true)
     }
@@ -1427,6 +1595,7 @@ mod tests {
     #[test_case(&SHEET ; "sheet")]
     #[test_case(&DRAWING ; "drawing")]
     #[test_case(&TYPST ; "typst")]
+    #[test_case(&PDF ; "pdf")]
     #[test_case(&HOST ; "host")]
     #[test_case(&AUTOMATION ; "automation")]
     #[test_case(&BROWSER ; "browser")]

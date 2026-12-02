@@ -291,6 +291,7 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(ToolModule::sheet(ctx)),
         Arc::new(ToolModule::drawing(ctx)),
         Arc::new(ToolModule::typst(ctx)),
+        Arc::new(ToolModule::pdf(ctx)),
         Arc::new(ToolModule::host(ctx)),
         Arc::new(ToolModule::automation(ctx)),
         Arc::new(ToolModule::browser(ctx)),

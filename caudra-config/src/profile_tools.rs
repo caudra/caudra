@@ -25,6 +25,7 @@ pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
             "sheet",
             "drawing",
             "typst",
+            "pdf",
         ],
     ),
     (

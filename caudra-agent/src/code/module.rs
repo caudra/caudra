@@ -475,6 +475,7 @@ mod tests {
         "drawing.delete",
         "typst.compile",
         "typst.new",
+        "pdf.images",
         "automation.arm",
         "automation.disarm",
         "automation.delete",

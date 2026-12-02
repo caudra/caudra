@@ -17,6 +17,7 @@ pub mod drawing;
 pub mod html_render;
 pub mod image_generate;
 pub mod memory;
+pub mod pdf;
 pub mod peers;
 pub mod plan;
 pub mod question;
@@ -136,6 +137,7 @@ fn entries(
             drawing::DESCRIPTION,
         ),
         entry(typst::TypstTool, ToolEffect::Mutating, typst::DESCRIPTION),
+        entry(pdf::PdfTool, ToolEffect::Mutating, pdf::DESCRIPTION),
         entry(skill, ToolEffect::ReadOnly, skill::DESCRIPTION),
         entry(task::TaskTool, ToolEffect::Orchestrator, task::DESCRIPTION),
         entry(

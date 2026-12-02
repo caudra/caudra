@@ -69,7 +69,14 @@ const SECTIONS: &[(&str, &[&str])] = &[
     ),
     (
         "Media",
-        &["image_generate", "html_render", "sheet", "drawing", "typst"],
+        &[
+            "image_generate",
+            "html_render",
+            "sheet",
+            "drawing",
+            "typst",
+            "pdf",
+        ],
     ),
     ("Web", &["webfetch", "websearch", "browser"]),
 ];

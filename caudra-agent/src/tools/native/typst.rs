@@ -144,7 +144,7 @@ type Download = fn(&PackageId, &PackageDirs) -> Result<(), DownloadError>;
 
 /// What a permission check does when no rule settles it.
 #[derive(Clone, Copy, PartialEq)]
-enum WhenUnsettled {
+pub(super) enum WhenUnsettled {
     Ask,
     Allow,
 }
@@ -239,11 +239,14 @@ struct Target {
     out: Option<PathBuf>,
 }
 
-fn invalid(message: impl Into<String>) -> ParseError {
+pub(super) fn invalid(message: impl Into<String>) -> ParseError {
     ParseError::custom(message.into())
 }
 
-fn field<T: DeserializeOwned>(input: &Value, name: &str) -> Result<Option<T>, ParseError> {
+pub(super) fn field<T: DeserializeOwned>(
+    input: &Value,
+    name: &str,
+) -> Result<Option<T>, ParseError> {
     match input.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => T::deserialize(value)
@@ -474,7 +477,7 @@ fn extension(format: Format) -> &'static str {
     }
 }
 
-fn canonical(named: &str) -> Result<PathBuf, ToolError> {
+pub(super) fn canonical(named: &str) -> Result<PathBuf, ToolError> {
     incremental_canonicalize(Path::new(named)).ok_or_else(|| {
         ToolError::new(
             ToolFailure::InvalidInput,
@@ -573,7 +576,7 @@ fn output_paths(
 }
 
 /// Asks for each path of `kind` with its access, as the file tools ask: a write is a high risk.
-fn filesystem_intent(
+pub(super) fn filesystem_intent(
     kind: PermissionResourceKind,
     accesses: &[(&Path, PermissionResourceAccess)],
     cwd: &Path,
@@ -632,18 +635,23 @@ fn download_intent(packages: &[PackageId]) -> PermissionIntent {
     .with_authority(PermissionAuthorityProfile::Url)
 }
 
-/// This tool's trusted source in the registry, as the permission checks name it.
-fn trusted_source(ctx: &ToolContext) -> Option<TrustedToolSource> {
+/// The trusted source of the tool `tool` in the registry, as the permission checks name it.
+fn trusted_source(ctx: &ToolContext, tool: &str) -> Option<TrustedToolSource> {
     ctx.registry
-        .get(NAME)
+        .get(tool)
         .and_then(|entry| TrustedToolSource::from_registered(&entry, None))
 }
 
-/// What the rules say of `intent` without asking anyone.
-fn standing(ctx: &ToolContext, intent: &PermissionIntent, input: &Value) -> UnaskedStanding {
-    let source = trusted_source(ctx);
+/// What the rules say of `intent` of the tool `tool` without asking anyone.
+fn standing(
+    ctx: &ToolContext,
+    tool: &str,
+    intent: &PermissionIntent,
+    input: &Value,
+) -> UnaskedStanding {
+    let source = trusted_source(ctx, tool);
     ctx.permissions.standing_unasked(
-        &ToolKey::native(NAME),
+        &ToolKey::native(tool),
         intent,
         input,
         source
@@ -655,11 +663,12 @@ fn standing(ctx: &ToolContext, intent: &PermissionIntent, input: &Value) -> Unas
     )
 }
 
-/// Asks for `intent` while the call runs, as dispatch asks before it runs, refusing the call when
-/// the rules or the user do. With [`WhenUnsettled::Allow`], the user is asked only when a rule
-/// asks about `intent`.
-async fn ask(
+/// Asks for `intent` of the tool `tool` while the call runs, as dispatch asks before it runs,
+/// refusing the call when the rules or the user do. With [`WhenUnsettled::Allow`], the user is
+/// asked only when a rule asks about `intent`.
+pub(super) async fn ask(
     ctx: &ToolContext,
+    tool: &str,
     intent: PermissionIntent,
     input: &Value,
     refused: &str,
@@ -669,7 +678,7 @@ async fn ask(
     if let Some(refusal) = ctx.outside_read_roots(&intent) {
         return Err(denied(refusal));
     }
-    let source = trusted_source(ctx);
+    let source = trusted_source(ctx, tool);
     let identity = source
         .as_ref()
         .map(|source| (source.subject().clone(), source.executor().clone()));
@@ -681,7 +690,7 @@ async fn ask(
         None => intent,
     };
     if unsettled == WhenUnsettled::Allow {
-        match standing(ctx, &intent, input) {
+        match standing(ctx, tool, &intent, input) {
             UnaskedStanding::Denies(error) => return Err(denied(&error.to_string())),
             UnaskedStanding::Asks => {}
             UnaskedStanding::Allows | UnaskedStanding::Unsettled => return Ok(()),
@@ -689,7 +698,7 @@ async fn ask(
     }
     ctx.permissions
         .enforce_with_intent(
-            &ToolKey::native(NAME),
+            &ToolKey::native(tool),
             &intent,
             input,
             &ctx.event_tx,
@@ -1014,6 +1023,7 @@ impl TypstCall {
                 if !packages.is_empty() {
                     ask(
                         ctx,
+                        NAME,
                         download_intent(packages),
                         &self.input,
                         DOWNLOAD_REFUSED,
@@ -1067,7 +1077,15 @@ impl TypstCall {
             &accesses,
             &ctx.permissions.project_cwd(),
         );
-        ask(ctx, intent, &self.input, READ_REFUSED, WhenUnsettled::Ask).await?;
+        ask(
+            ctx,
+            NAME,
+            intent,
+            &self.input,
+            READ_REFUSED,
+            WhenUnsettled::Ask,
+        )
+        .await?;
         read.extend(unasked);
         Ok(())
     }
@@ -1096,7 +1114,7 @@ impl TypstCall {
             );
             let withheld = ctx.outside_read_roots(&intent).is_some()
                 || matches!(
-                    standing(ctx, &intent, &self.input),
+                    standing(ctx, NAME, &intent, &self.input),
                     UnaskedStanding::Denies(_)
                 );
             if withheld {
@@ -1133,7 +1151,15 @@ impl TypstCall {
             &accesses,
             &ctx.permissions.project_cwd(),
         );
-        ask(ctx, intent, &self.input, WRITE_REFUSED, WhenUnsettled::Ask).await?;
+        ask(
+            ctx,
+            NAME,
+            intent,
+            &self.input,
+            WRITE_REFUSED,
+            WhenUnsettled::Ask,
+        )
+        .await?;
         let keys: Vec<LockKey> = outputs.iter().cloned().map(LockKey::Local).collect();
         let claimed = ctx
             .cancel
@@ -1398,7 +1424,7 @@ fn finish(
 }
 
 /// `error` with the files a compilation wrote before it, in full, or that it wrote none.
-fn partly_written(error: ToolError, written: &[String], cwd: &Path) -> ToolError {
+pub(super) fn partly_written(error: ToolError, written: &[String], cwd: &Path) -> ToolError {
     let told = match written {
         [] => NOTHING_WRITTEN.to_owned(),
         written => format!(
@@ -1501,7 +1527,7 @@ fn named_files(paths: &[String], cwd: &Path) -> String {
     named
 }
 
-fn listed_pages(pages: &[usize]) -> String {
+pub(super) fn listed_pages(pages: &[usize]) -> String {
     match pages {
         [] => "no page".to_owned(),
         [page] => format!("page {page}"),
@@ -1534,7 +1560,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
         .map_err(|error| failed(error.to_string()))
 }
 
-fn keep(store: &MediaStore, bytes: &[u8]) -> Result<StoredMedia, ToolError> {
+pub(super) fn keep(store: &MediaStore, bytes: &[u8]) -> Result<StoredMedia, ToolError> {
     store
         .put(bytes)
         .map_err(|error| ToolError::new(ToolFailure::Other, format!("{STORE_FAILED}: {error}")))
