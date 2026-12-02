@@ -337,6 +337,16 @@ const MODAL: &str = "/modal";
 const MODAL_PAGE: &str = r#"<!doctype html><title>Modal</title>
 <button onclick="confirmation.showModal()">Open</button>
 <dialog id="confirmation"><p>Are you sure?</p><button onclick="confirmation.close(); document.title='confirmed'">Confirm</button></dialog>"#;
+const EDITOR: &str = "/editor";
+/// A rich text editor inside a wrapper that has the textbox role, one the agent types lines into,
+/// and a field with text.
+const EDITOR_PAGE: &str = r#"<!doctype html><title>Editor</title>
+<div role="textbox" aria-label="Headline"><div id="headline" contenteditable="true"><p>Old headline</p></div></div>
+<div id="post" contenteditable="true" aria-label="Post"><p>Old post</p></div>
+<input id="field" aria-label="Name" value="Grace">"#;
+const NEW_HEADLINE: &str = "New headline";
+const POST_LINES: [&str; 2] = ["First line", "Second line"];
+const LINES_OF_POST: &str = "post.innerText.split('\\n').filter(line => line.trim())";
 const ARTICLE: &str = "/article";
 /// An article only the page's script writes.
 const ARTICLE_PAGE: &str = r#"<!doctype html><title>Article</title><nav><a href="/">Home</a></nav><main id="main"></main>
@@ -562,6 +572,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
         FORM => (HTML, FORM_PAGE),
         COMBO => (HTML, COMBO_PAGE),
         MODAL => (HTML, MODAL_PAGE),
+        EDITOR => (HTML, EDITOR_PAGE),
         ARTICLE => (HTML, ARTICLE_PAGE),
         FILTER_LIST_PATH => (CSS, FILTER_LIST),
         ADS => (HTML, ADS_PAGE),
@@ -1029,6 +1040,35 @@ async fn a_modal_leaves_out_the_page_behind_it() {
         ["Confirm"]
     );
     assert!(after.text.contains("Are you sure?"), "{}", after.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_replaces_a_rich_editors_text_and_a_shortcut_selects_a_fields() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, EDITOR).await;
+    let headline = element(&observe(&lab, false, &[]).await, "Headline");
+
+    act(&lab, Op::Type, Some(&headline), Some(NEW_HEADLINE))
+        .await
+        .unwrap();
+    let post = element(&observe(&lab, false, &[]).await, "Post");
+    act(&lab, Op::Type, Some(&post), Some(&POST_LINES.join("\n")))
+        .await
+        .unwrap();
+    let name = element(&observe(&lab, false, &[]).await, "Name");
+    act(&lab, Op::Press, Some(&name), Some("Control+A"))
+        .await
+        .unwrap();
+    act(&lab, Op::Press, Some(&name), Some("Backspace"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        evaluate(&lab, &tab, "headline.innerText.trim()").await,
+        NEW_HEADLINE
+    );
+    assert_eq!(evaluate(&lab, &tab, LINES_OF_POST).await, json!(POST_LINES));
+    assert_eq!(evaluate(&lab, &tab, "field.value").await, "");
 }
 
 #[tokio::test(flavor = "multi_thread")]

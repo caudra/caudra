@@ -15,6 +15,8 @@
   const DATES = new Set(['date', 'time', 'datetime-local', 'month', 'week']);
   const ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'textbox', 'searchbox', 'combobox', 'listbox', 'option', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'slider', 'spinbutton', 'treeitem']);
   const TYPE = ['click', 'type', 'press'];
+  const TEXT_ROLES = new Set(['textbox', 'searchbox', 'combobox']);
+  const FIELDS = 'input, textarea, [contenteditable]';
   const ROLE_OPS = { slider: ['click', 'press'], listbox: ['select'] };
   // A modal dialog makes the rest of the page inert, so only what it holds counts.
   const MODALS = 'dialog:modal, [aria-modal="true"]';
@@ -90,6 +92,19 @@
     return element.isContentEditable;
   }
 
+  // The field typing into `element` edits: the element, the editing host it sits in, or the one
+  // field a text-role wrapper holds.
+  function fieldOf(element) {
+    if (element.isContentEditable) {
+      let host = element;
+      while (host.parentElement?.isContentEditable) host = host.parentElement;
+      return host;
+    }
+    if (editable(element) || !TEXT_ROLES.has(element.getAttribute('role'))) return element;
+    const fields = Array.from(element.querySelectorAll(FIELDS)).filter((field) => editable(field) && !field.parentElement?.isContentEditable);
+    return fields.length === 1 ? fields[0] : element;
+  }
+
   function secret(element) {
     return element.localName === 'input' && (element.type === 'password' || SECRET.test(`${element.name} ${element.id} ${element.autocomplete}`));
   }
@@ -144,7 +159,7 @@
     const disabled = element.disabled === true || element.getAttribute('aria-disabled') === 'true';
     let ops = [];
     if (interactive && !disabled) {
-      ops = element.localName === 'select' ? ['select'] : editable(element) ? TYPE : ROLE_OPS[role] ?? ['click'];
+      ops = element.localName === 'select' ? ['select'] : editable(fieldOf(element)) ? TYPE : ROLE_OPS[role] ?? ['click'];
     }
     if (scroll) {
       if (element.scrollTop > 0) ops = [...ops, 'scroll_up'];
@@ -373,30 +388,33 @@
     const row = entry(element, rect, dx, dy, styleOf(element), parent ? styleOf(parent).cursor : 'auto', viewport);
     const center = [rect.left + dx + rect.width / 2, rect.top + dy + rect.height / 2];
     const hit = hitAt(center[0], center[1]);
+    const field = fieldOf(element);
     return {
       id,
       ...row,
       url: location.href,
       center,
       covered: hit && !reaches(element, hit) ? describe(hit) : null,
-      editable: editable(element),
+      editable: editable(field),
+      rich: field.isContentEditable,
       date: element.localName === 'input' && DATES.has(element.type),
       suggests: row.role === 'combobox' || element.hasAttribute('aria-autocomplete') || !!element.list,
     };
   }
 
-  // Focuses element `id` and selects what it holds, so typed text replaces it. With `watch`, the
-  // next `settle` counts changes outside it from now on.
+  // Focuses the field element `id` edits and selects all it holds, so typed text replaces it.
+  // With `watch`, the next `settle` counts changes outside them from now on.
   function focusForTyping(id, watch) {
     const element = find(id);
     if (!element) return false;
-    element.focus();
-    if (element.localName === 'input' || element.localName === 'textarea') {
-      element.select();
-    } else if (element.isContentEditable) {
-      const range = element.ownerDocument.createRange();
-      range.selectNodeContents(element);
-      const selection = element.ownerDocument.getSelection();
+    const field = fieldOf(element);
+    field.focus();
+    if (field.localName === 'input' || field.localName === 'textarea') {
+      field.select();
+    } else if (field.isContentEditable) {
+      const range = field.ownerDocument.createRange();
+      range.selectNodeContents(field);
+      const selection = field.ownerDocument.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
     }
@@ -404,8 +422,9 @@
     typing = null;
     if (watch) {
       const watched = { changed: false };
+      const typed = field.contains(element) ? field : element;
       watched.observer = new MutationObserver((records) => {
-        if (records.some((record) => !element.contains(record.target))) {
+        if (records.some((record) => !typed.contains(record.target))) {
           watched.changed = true;
           watched.observer.disconnect();
         }
@@ -418,7 +437,7 @@
 
   function focus(id) {
     const element = find(id);
-    element?.focus();
+    if (element) fieldOf(element).focus();
     return !!element;
   }
 

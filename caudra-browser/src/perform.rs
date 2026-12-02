@@ -39,8 +39,41 @@ pub(crate) const FENCE_WAIT: Duration = MAX_WAIT.saturating_add(SETTLE_SLACK);
 /// [`FENCE_WAIT`], which drops it.
 pub const ACTION_STILL_RUNNING: &str =
     "The agent's action is still running. Try again in a moment.";
+pub const UNKNOWN_KEY: &str = "press takes a key such as Enter, Tab, ArrowDown or one character, after any of the modifiers Control, Shift, Alt, Meta and ControlOrMeta joined by +, as in Control+A or Shift+Tab";
 const DEFAULT_KEY: &str = "Enter";
 const CLEAR_KEY: &str = "Backspace";
+/// What starts a new line in a rich text editor: a line break wherever Enter alone would send a
+/// message.
+const LINE_BREAK: &str = "Shift+Enter";
+const ALT: i64 = 1;
+const CONTROL: i64 = 2;
+const META: i64 = 4;
+const SHIFT: i64 = 8;
+/// The modifier of shortcuts on the machine the browser runs on.
+const PRIMARY: i64 = if cfg!(target_os = "macos") {
+    META
+} else {
+    CONTROL
+};
+const MODIFIERS: &[(&str, i64)] = &[
+    ("Alt", ALT),
+    ("Control", CONTROL),
+    ("Meta", META),
+    ("Shift", SHIFT),
+    ("ControlOrMeta", PRIMARY),
+];
+/// Whether a shortcut's key names its editing command: Chromium on macOS leaves shortcuts to the
+/// system, which never sees a synthetic key, while elsewhere it runs them itself.
+const NAMES_COMMANDS: bool = cfg!(target_os = "macos");
+/// The editing commands of shortcuts: a key, its modifiers, and the command.
+const SHORTCUTS: &[(char, i64, &str)] = &[
+    ('a', PRIMARY, "selectAll"),
+    ('c', PRIMARY, "copy"),
+    ('x', PRIMARY, "cut"),
+    ('v', PRIMARY, "paste"),
+    ('z', PRIMARY, "undo"),
+    ('z', PRIMARY | SHIFT, "redo"),
+];
 /// Named keys `press` knows: `key`, `code`, and Windows virtual key code.
 const NAMED_KEYS: &[(&str, &str, i64)] = &[
     ("Enter", "Enter", 13),
@@ -137,6 +170,8 @@ struct Resolved {
     center: [f64; 2],
     covered: Option<String>,
     editable: bool,
+    /// Whether typing edits a rich text editor rather than an input or a textarea.
+    rich: bool,
     date: bool,
     suggests: bool,
 }
@@ -228,9 +263,10 @@ pub(crate) async fn perform(
             } else {
                 suggests = target.suggests;
                 agent_step(browser, tab, "focusForTyping", json!([element, suggests])).await?;
-                inputs = match text.is_empty() {
-                    true => key_events(CLEAR_KEY).to_vec(),
-                    false => vec![("Input.insertText", json!({ "text": text }))],
+                inputs = match (text.is_empty(), target.rich) {
+                    (true, _) => key_events(CLEAR_KEY)?.to_vec(),
+                    (false, false) => vec![insert_text(text)],
+                    (false, true) => typed_lines(text)?,
                 };
                 settle_within = match suggests {
                     true => SUGGESTION_SETTLE,
@@ -261,7 +297,7 @@ pub(crate) async fn perform(
             if element.is_some() {
                 agent_step(browser, tab, "focus", json!([element])).await?;
             }
-            inputs = key_events(value.unwrap_or(DEFAULT_KEY)).to_vec();
+            inputs = key_events(value.unwrap_or(DEFAULT_KEY))?.to_vec();
         }
         (Op::ScrollUp | Op::ScrollDown, _) => {
             let down = action.op == Op::ScrollDown;
@@ -458,45 +494,126 @@ fn click(browser: &Browser, tab: &str, at: [f64; 2], op: Op) -> Vec<(&'static st
     ]
 }
 
-/// The key down and up a press of `key` sends: a named key, or one character.
-fn key_events(key: &str) -> [(&'static str, Value); 2] {
-    let (code, virtual_key, text) = match NAMED_KEYS.iter().find(|(name, _, _)| *name == key) {
-        Some((_, code, virtual_key)) => {
-            let text = match key {
-                "Enter" => "\r",
-                " " => " ",
-                _ => "",
-            };
-            ((*code).to_owned(), *virtual_key, text.to_owned())
+/// `text` as a user types it into a rich text editor: each line inserted, with [`LINE_BREAK`]
+/// between them.
+fn typed_lines(text: &str) -> Result<Vec<(&'static str, Value)>, BrowserError> {
+    let mut inputs = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            inputs.extend(key_events(LINE_BREAK)?);
         }
-        None => {
-            let character = key.chars().next().unwrap_or(' ');
-            let code = match character {
-                c if c.is_ascii_alphabetic() => format!("Key{}", c.to_ascii_uppercase()),
-                c if c.is_ascii_digit() => format!("Digit{c}"),
-                _ => String::new(),
-            };
-            (
-                code,
-                i64::from(u32::from(character.to_ascii_uppercase())),
-                key.to_owned(),
-            )
+        if !line.is_empty() {
+            inputs.push(insert_text(line));
         }
+    }
+    Ok(inputs)
+}
+
+fn insert_text(text: &str) -> (&'static str, Value) {
+    ("Input.insertText", json!({ "text": text }))
+}
+
+/// The modifiers and the key of `press`, such as `Control+A`, `Shift+Tab` or `Control++`.
+fn split_press(press: &str) -> (&str, &str) {
+    match press.strip_suffix("++") {
+        Some(held) => (held, "+"),
+        None => press
+            .rsplit_once('+')
+            .filter(|(_, key)| !key.is_empty())
+            .unwrap_or(("", press)),
+    }
+}
+
+fn unknown_key(press: &str) -> BrowserError {
+    BrowserError::Refused(format!("{UNKNOWN_KEY}; got {press:?}"))
+}
+
+/// The key down and up a press of `press` sends: a named key or one character, after any
+/// modifiers. A key held with Control, Alt or Meta types nothing, and a shortcut names its
+/// editing command.
+fn key_events(press: &str) -> Result<[(&'static str, Value); 2], BrowserError> {
+    let (held, key) = split_press(press);
+    let modifiers = match held.is_empty() {
+        true => 0,
+        false => held.split('+').try_fold(0, |modifiers, name| {
+            MODIFIERS
+                .iter()
+                .find(|(modifier, _)| *modifier == name)
+                .map(|(_, bit)| modifiers | bit)
+                .ok_or_else(|| unknown_key(press))
+        })?,
+    };
+    let (key, code, virtual_key, text, commands) =
+        match NAMED_KEYS.iter().find(|(name, _, _)| *name == key) {
+            Some((_, code, virtual_key)) => {
+                let text = match key {
+                    "Enter" => "\r",
+                    " " => " ",
+                    _ => "",
+                };
+                let key = key.to_owned();
+                (
+                    key,
+                    (*code).to_owned(),
+                    *virtual_key,
+                    text.to_owned(),
+                    Vec::new(),
+                )
+            }
+            None => {
+                let mut characters = key.chars();
+                let (Some(character), None) = (characters.next(), characters.next()) else {
+                    return Err(unknown_key(press));
+                };
+                let (lower, upper) = (
+                    character.to_ascii_lowercase(),
+                    character.to_ascii_uppercase(),
+                );
+                let code = match character {
+                    c if c.is_ascii_alphabetic() => format!("Key{upper}"),
+                    c if c.is_ascii_digit() => format!("Digit{c}"),
+                    _ => String::new(),
+                };
+                let key = match (modifiers & SHIFT, modifiers) {
+                    (0, 0) => character,
+                    (0, _) => lower,
+                    _ => upper,
+                }
+                .to_string();
+                let commands = SHORTCUTS
+                    .iter()
+                    .filter(|(shortcut, held, _)| *shortcut == lower && *held == modifiers)
+                    .map(|(_, _, command)| *command)
+                    .collect();
+                (
+                    key.clone(),
+                    code,
+                    i64::from(u32::from(upper)),
+                    key,
+                    commands,
+                )
+            }
+        };
+    let text = match modifiers & !SHIFT {
+        0 => text,
+        _ => String::new(),
     };
     let down = match text.is_empty() {
-        true => "rawKeyDown",
-        false => "keyDown",
+        true => json!({ "type": "rawKeyDown" }),
+        false => json!({ "type": "keyDown", "text": text }),
     };
-    [
-        (
-            "Input.dispatchKeyEvent",
-            json!({ "type": down, "key": key, "code": code, "windowsVirtualKeyCode": virtual_key, "text": text }),
-        ),
-        (
-            "Input.dispatchKeyEvent",
-            json!({ "type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": virtual_key }),
-        ),
-    ]
+    let event = |mut params: Value| {
+        params["key"] = json!(key);
+        params["code"] = json!(code);
+        params["windowsVirtualKeyCode"] = json!(virtual_key);
+        params["modifiers"] = json!(modifiers);
+        ("Input.dispatchKeyEvent", params)
+    };
+    let mut pressed = event(down);
+    if NAMES_COMMANDS && !commands.is_empty() {
+        pressed.1["commands"] = json!(commands);
+    }
+    Ok([pressed, event(json!({ "type": "keyUp" }))])
 }
 
 #[cfg(test)]
@@ -509,10 +626,77 @@ mod tests {
     #[test_case("Escape", "rawKeyDown", "Escape", 27 ; "escape_types_nothing")]
     #[test_case("a", "keyDown", "KeyA", 65 ; "letter")]
     fn a_press_sends_down_then_up(key: &str, down: &str, code: &str, virtual_key: i64) {
-        let [(_, pressed), (_, released)] = key_events(key);
+        let [(_, pressed), (_, released)] = key_events(key).unwrap();
         assert_eq!(pressed["type"], down);
         assert_eq!(pressed["code"], code);
         assert_eq!(pressed["windowsVirtualKeyCode"], virtual_key);
         assert_eq!(released["type"], "keyUp");
+    }
+
+    #[test_case("Control+A", "a", CONTROL, None, Some("selectAll") ; "control_selects_all")]
+    #[test_case("ControlOrMeta+a", "a", PRIMARY, None, Some("selectAll") ; "the_hosts_shortcut_modifier")]
+    #[test_case("ControlOrMeta+Shift+z", "Z", PRIMARY | SHIFT, None, Some("redo") ; "redo")]
+    #[test_case("Alt+x", "x", ALT, None, None ; "alt_types_nothing")]
+    #[test_case("Shift+a", "A", SHIFT, Some("A"), None ; "shift_types_the_capital")]
+    #[test_case("Shift+Enter", "Enter", SHIFT, Some("\r"), None ; "shift_enter_types_a_return")]
+    #[test_case("Shift+Tab", "Tab", SHIFT, None, None ; "shift_tab")]
+    #[test_case("Control++", "+", CONTROL, None, None ; "plus_key")]
+    #[test_case("+", "+", 0, Some("+"), None ; "plus_alone")]
+    fn a_combination_holds_its_modifiers(
+        press: &str,
+        key: &str,
+        modifiers: i64,
+        text: Option<&str>,
+        command: Option<&str>,
+    ) {
+        let [(_, pressed), (_, released)] = key_events(press).unwrap();
+
+        assert_eq!(
+            (
+                &pressed["key"],
+                &pressed["modifiers"],
+                &released["modifiers"]
+            ),
+            (&json!(key), &json!(modifiers), &json!(modifiers))
+        );
+        assert_eq!(pressed["text"].as_str(), text);
+        assert_eq!(
+            pressed["commands"][0].as_str(),
+            command.filter(|_| NAMES_COMMANDS)
+        );
+    }
+
+    #[test_case("Ctrl+A" ; "unknown_modifier")]
+    #[test_case("Control+Enterr" ; "unknown_key")]
+    #[test_case("Control+" ; "no_key")]
+    #[test_case("PageEnd" ; "unknown_named_key")]
+    fn an_unknown_key_is_refused_with_the_forms_it_takes(press: &str) {
+        let refused = key_events(press).unwrap_err();
+
+        assert!(refused.to_string().contains(UNKNOWN_KEY), "{refused}");
+    }
+
+    #[test]
+    fn lines_typed_into_a_rich_editor_break_between_them() {
+        let inputs = typed_lines("one\n\nthree").unwrap();
+
+        let sent: Vec<_> = inputs
+            .iter()
+            .map(|(method, params)| match *method {
+                "Input.insertText" => params["text"].as_str().unwrap().to_owned(),
+                _ => format!("{}:{}", params["type"], params["key"]),
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                "one",
+                r#""keyDown":"Enter""#,
+                r#""keyUp":"Enter""#,
+                r#""keyDown":"Enter""#,
+                r#""keyUp":"Enter""#,
+                "three"
+            ]
+        );
     }
 }

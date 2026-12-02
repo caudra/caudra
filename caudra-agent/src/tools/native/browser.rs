@@ -166,7 +166,7 @@ static GUARD_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static VALUE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "For perform: the text to type, the option to select, the key to press (Enter by default), or the most milliseconds to wait.",
+    description: "For perform: the text to type, the option to select, the key to press (Enter by default, such as Tab or ControlOrMeta+a), or the most milliseconds to wait.",
 };
 static FORMAT_PARAM: ParamSchema = ParamSchema::Enum {
     variants: FORMATS,
