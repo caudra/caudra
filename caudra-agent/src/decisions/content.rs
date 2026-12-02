@@ -674,6 +674,7 @@ impl Decisions {
                 DecisionError::Http {
                     status,
                     retry_after,
+                    ..
                 } if THROTTLED_STATUSES.contains(&status)
                     && trace.attempts < MAX_THROTTLED_ATTEMPTS =>
                 {

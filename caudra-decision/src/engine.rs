@@ -74,11 +74,13 @@ pub enum DecisionError {
     Unreachable,
     #[error("decision engine deadline exceeded")]
     Timeout,
-    /// `retry_after` is the wait the server asked for, when it named one.
-    #[error("decision engine returned HTTP {status}")]
+    /// `retry_after` is the wait the server asked for, when it named one,
+    /// and `detail` its own message, bounded, with the key redacted.
+    #[error("decision engine returned HTTP {status}{}", detail.as_ref().map(|detail| format!(": {detail}")).unwrap_or_default())]
     Http {
         status: u16,
         retry_after: Option<Duration>,
+        detail: Option<String>,
     },
     #[error("decision engine refused the request")]
     Refused,

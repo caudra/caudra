@@ -15,6 +15,7 @@ futures-util = { workspace = true, features = ["io"] }
 http = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true, features = ["prefer-post-quantum"] }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use caudra_config::client::{self, HttpClient, RequestTimeoutExt, Response};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingProtocol};
 use caudra_config::{proxy_route, user_agent};
+use caudra_proxy::detail::{error_body, error_detail};
 use futures_lite::AsyncReadExt;
 use http::{HeaderValue, Request, header};
 use serde::Deserialize;
@@ -14,15 +15,11 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tracing::debug;
 
-use crate::error::{DETAIL_CAP, json_detail, truncate};
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a connection test waits for its one vector.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const TEST_INPUT: &str = "ping";
 const MAX_REPLY_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ERROR_BYTES: u64 = 64 * 1024;
-const REDACTED: &str = "[redacted]";
 const NOT_VECTORS: &str = "is not a list of float vectors";
 const WRONG_COUNT: &str = "holds a different number of vectors than inputs sent";
 const EMPTY_VECTOR: &str = "holds an empty vector";
@@ -39,7 +36,8 @@ pub enum EmbeddingError {
     #[error("the embedding endpoint answered HTTP {status}{}", message.as_ref().map(|message| format!(": {message}")).unwrap_or_default())]
     Http {
         status: u16,
-        /// The provider's own error message, with the key redacted.
+        /// The provider's own message, bounded, on one line, with the key
+        /// redacted.
         message: Option<String>,
     },
     #[error("the embedding endpoint's answer {0}")]
@@ -53,17 +51,16 @@ pub enum EmbeddingError {
 /// Vectors in the order of the inputs, all of one width.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Embeddings {
-    /// The model the endpoint said answered, when it said.
-    pub model: Option<String>,
     pub vectors: Vec<Vec<f32>>,
 }
 
-/// What a successful connection test saw.
+/// What a successful connection test saw, for the model the endpoint is
+/// configured with. The model a reply names is never repeated: a server can
+/// put anything there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingProbe {
     pub width: usize,
     pub latency: Duration,
-    pub model: Option<String>,
 }
 
 pub struct EmbeddingClient {
@@ -75,8 +72,6 @@ pub struct EmbeddingClient {
 #[derive(Deserialize)]
 struct Reply {
     data: Vec<Item>,
-    #[serde(default)]
-    model: Option<String>,
 }
 
 /// JSON has no infinities, and `f32` refuses a number it cannot hold, so
@@ -136,21 +131,20 @@ impl EmbeddingClient {
         })?;
         let status = response.status();
         if !status.is_success() {
-            let body = read_body(response, MAX_ERROR_BYTES, timeout).await?;
+            let secrets: Vec<&str> = self.api_key.as_deref().into_iter().collect();
             return Err(EmbeddingError::Http {
                 status: status.as_u16(),
-                message: self.provider_message(&body),
+                message: error_body(response)
+                    .await
+                    .and_then(|body| error_detail(&body, &secrets)),
             });
         }
-        let body = read_body(response, MAX_REPLY_BYTES, timeout).await?;
+        let body = read_body(response, timeout).await?;
         let reply: Reply =
             serde_json::from_slice(&body).map_err(|_| EmbeddingError::Invalid(NOT_VECTORS))?;
         let vectors = in_input_order(reply.data, inputs.len())?;
         self.check_widths(&vectors)?;
-        Ok(Embeddings {
-            model: reply.model,
-            vectors,
-        })
+        Ok(Embeddings { vectors })
     }
 
     /// Embeds one fixed word and checks the vector that comes back.
@@ -160,7 +154,6 @@ impl EmbeddingClient {
         Ok(EmbeddingProbe {
             width: embeddings.vectors[0].len(),
             latency: started.elapsed(),
-            model: embeddings.model,
         })
     }
 
@@ -179,23 +172,6 @@ impl EmbeddingClient {
             }),
             _ => Ok(()),
         }
-    }
-
-    /// Only the message a JSON error body carries, never the body itself,
-    /// and never the key even when the provider echoes it.
-    fn provider_message(&self, body: &[u8]) -> Option<String> {
-        let value: Value = serde_json::from_slice(body).ok()?;
-        let value = value
-            .as_array()
-            .and_then(|items| items.first())
-            .unwrap_or(&value);
-        let message = truncate(&json_detail(value)?, DETAIL_CAP);
-        Some(
-            match self.api_key.as_deref().filter(|key| !key.is_empty()) {
-                Some(key) => message.replace(key, REDACTED),
-                None => message,
-            },
-        )
     }
 }
 
@@ -225,22 +201,18 @@ fn in_input_order(items: Vec<Item>, inputs: usize) -> Result<Vec<Vec<f32>>, Embe
         .ok_or(EmbeddingError::Invalid(WRONG_COUNT))
 }
 
-async fn read_body(
-    response: Response,
-    limit: u64,
-    timeout: Duration,
-) -> Result<Vec<u8>, EmbeddingError> {
+async fn read_body(response: Response, timeout: Duration) -> Result<Vec<u8>, EmbeddingError> {
     let mut bytes = Vec::new();
     response
         .into_body()
-        .take(limit + 1)
+        .take(MAX_REPLY_BYTES + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|error| match error.kind() {
             io::ErrorKind::TimedOut => EmbeddingError::Timeout(timeout),
             _ => EmbeddingError::Unreachable(error.to_string()),
         })?;
-    if bytes.len() as u64 > limit {
+    if bytes.len() as u64 > MAX_REPLY_BYTES {
         return Err(EmbeddingError::Invalid(TOO_LARGE));
     }
     Ok(bytes)
@@ -255,12 +227,12 @@ mod tests {
     use std::time::Duration;
 
     use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
+    use caudra_proxy::detail::MAX_ERROR_BYTES;
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::{
-        EMPTY_VECTOR, EmbeddingClient, EmbeddingError, NOT_VECTORS, REDACTED,
-        UNEVEN_WIDTHS, WRONG_COUNT,
+        EMPTY_VECTOR, EmbeddingClient, EmbeddingError, NOT_VECTORS, UNEVEN_WIDTHS, WRONG_COUNT,
     };
 
     const MODEL: &str = "embed-small";
@@ -269,6 +241,7 @@ mod tests {
     const STATUS_OK: u16 = 200;
     const STATUS_UNAUTHORIZED: u16 = 401;
     const DIMENSIONS: u32 = 3;
+    const REDACTED: &str = "[redacted]";
 
     fn serve(status: u16, body: &str) -> (String, Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -336,7 +309,6 @@ mod tests {
         );
         let probe = smol::block_on(client(&base_url, Some(DIMENSIONS)).test(WAIT)).unwrap();
         assert_eq!(probe.width, DIMENSIONS as usize);
-        assert_eq!(probe.model.as_deref(), Some(MODEL));
         let request = requests.recv_timeout(WAIT).unwrap();
         assert!(request.starts_with("POST /v1/embeddings HTTP/1.1"));
         assert!(
@@ -412,7 +384,7 @@ mod tests {
         ));
     }
 
-    #[test_case(json!({"error": {"message": format!("Incorrect API key provided: {KEY}"), "type": "invalid_request_error"}}).to_string(), Some(format!("invalid_request_error: Incorrect API key provided: {REDACTED}")); "openai_shape")]
+    #[test_case(json!({"error": {"message": format!("Incorrect API key provided: {KEY}"), "type": "invalid_request_error"}}).to_string(), Some(format!("Incorrect API key provided: {REDACTED}")); "openai_shape")]
     #[test_case(json!([{"error": {"code": 401, "message": "API key not valid"}}]).to_string(), Some("API key not valid".into()); "gemini_array")]
     #[test_case(json!({"detail": "Provided API key is invalid."}).to_string(), Some("Provided API key is invalid.".into()); "detail")]
     #[test_case("<html>secret page</html>".into(), None; "markup_is_not_echoed")]
@@ -427,6 +399,23 @@ mod tests {
         };
         assert_eq!(status, STATUS_UNAUTHORIZED);
         assert_eq!(message, expected);
+    }
+
+    #[test]
+    fn an_oversized_error_body_keeps_the_status() {
+        let body = "x".repeat(MAX_ERROR_BYTES as usize + 1);
+        let (base_url, _requests) = serve(STATUS_UNAUTHORIZED, &body);
+        let error = smol::block_on(client(&base_url, None).test(WAIT)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EmbeddingError::Http {
+                    status: STATUS_UNAUTHORIZED,
+                    message: None
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]

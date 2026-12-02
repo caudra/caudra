@@ -1499,6 +1499,7 @@ mod tests {
     /// A caller's context field that must survive beside the most images.
     const CONTEXT_FIELD_BYTES: usize = 256;
     const BAD_REQUEST: u16 = 400;
+    const IMAGES_REFUSED_MESSAGE: &str = "image input is not supported";
     const IMAGES_REFUSED: &str = r#"{"error":{"message":"image input is not supported"}}"#;
     static CHOICE_SET: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
         Some(QuestionSet::new("routing", serde_json::from_value(json!({
@@ -2840,7 +2841,8 @@ mod tests {
                     outcome.unwrap().result,
                     Err(DecisionError::Http {
                         status: BAD_REQUEST,
-                        retry_after: None
+                        retry_after: None,
+                        detail: Some(IMAGES_REFUSED_MESSAGE.into()),
                     })
                 );
                 assert!(!body.contains(SECRET));
@@ -2926,7 +2928,7 @@ mod tests {
 
     #[test_case(Behavior::Error(DecisionError::Unreachable), |_| ENGINE_UNREACHABLE.into(); "unreachable")]
     #[test_case(Behavior::Pending, |latency_ms| format!("{ENGINE_TIMED_OUT} {latency_ms} ms"); "timeout")]
-    #[test_case(Behavior::Error(DecisionError::Http { status: HTTP_STATUS, retry_after: None }), |_| format!("{ENGINE_HTTP} {HTTP_STATUS}"); "http")]
+    #[test_case(Behavior::Error(DecisionError::Http { status: HTTP_STATUS, retry_after: None, detail: None }), |_| format!("{ENGINE_HTTP} {HTTP_STATUS}"); "http")]
     #[test_case(Behavior::Error(DecisionError::Invalid(INVALID_ANSWER)), |_| ENGINE_INVALID.into(); "invalid")]
     #[test_case(Behavior::Error(DecisionError::Refused), |_| ENGINE_REFUSED.into(); "refused")]
     fn a_fresh_failure_says_what_went_wrong(behavior: Behavior, expected: fn(u64) -> String) {
@@ -3369,11 +3371,11 @@ mod tests {
     #[test_case(vec![Err(DecisionError::Unreachable), Ok(1.0)], Some(ScreeningVerdict::Flagged), 2; "unreachable_then_flagged")]
     #[test_case(vec![Err(DecisionError::Unreachable)], Some(ScreeningVerdict::Unreachable), 2; "unreachable_twice")]
     #[test_case(vec![Err(DecisionError::Timeout)], Some(ScreeningVerdict::TimedOut), 2; "timed_out_twice")]
-    #[test_case(vec![Err(DecisionError::Http { status: SERVER_ERROR, retry_after: None })], Some(ScreeningVerdict::Failed), 1; "a_server_error_is_the_clients_to_retry")]
-    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO) }), Ok(0.0)], None, 2; "rate_limited_then_clean")]
-    #[test_case(vec![Err(DecisionError::Http { status: HTTP_STATUS, retry_after: Some(Duration::ZERO) }), Ok(1.0)], Some(ScreeningVerdict::Flagged), 2; "unavailable_then_flagged")]
-    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO) })], Some(ScreeningVerdict::Failed), MAX_THROTTLED_ATTEMPTS; "rate_limited_throughout")]
-    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(SCREENING_BUDGET) })], Some(ScreeningVerdict::Failed), 1; "a_wait_past_the_budget")]
+    #[test_case(vec![Err(DecisionError::Http { status: SERVER_ERROR, retry_after: None, detail: None })], Some(ScreeningVerdict::Failed), 1; "a_server_error_is_the_clients_to_retry")]
+    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO), detail: None }), Ok(0.0)], None, 2; "rate_limited_then_clean")]
+    #[test_case(vec![Err(DecisionError::Http { status: HTTP_STATUS, retry_after: Some(Duration::ZERO), detail: None }), Ok(1.0)], Some(ScreeningVerdict::Flagged), 2; "unavailable_then_flagged")]
+    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO), detail: None })], Some(ScreeningVerdict::Failed), MAX_THROTTLED_ATTEMPTS; "rate_limited_throughout")]
+    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(SCREENING_BUDGET), detail: None })], Some(ScreeningVerdict::Failed), 1; "a_wait_past_the_budget")]
     #[test_case(vec![Err(DecisionError::Invalid(INVALID_ANSWER))], Some(ScreeningVerdict::Failed), 1; "invalid")]
     #[test_case(vec![Err(DecisionError::Refused)], Some(ScreeningVerdict::Failed), 1; "refused")]
     #[test_case(vec![Ok(1.0)], Some(ScreeningVerdict::Flagged), 1; "a_flag_is_never_retried")]

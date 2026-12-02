@@ -96,6 +96,7 @@ mod tests {
     const PROBABILITY: f64 = 0.97;
     const STATUS_OK: u16 = 200;
     const STATUS_UNAUTHORIZED: u16 = 401;
+    const REFUSED: &str = "this key was refused:";
 
     fn serve(status: u16, body: &str) -> (String, Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -181,6 +182,16 @@ mod tests {
             matches!(error, DecisionsError::Engine(DecisionError::Http { status, .. }) if status == STATUS_UNAUTHORIZED),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_key_an_error_body_echoes_never_comes_back() {
+        let body = json!({"error": {"message": format!("{REFUSED} {KEY}"), "key": KEY}});
+        let (result, _request) = test(STATUS_UNAUTHORIZED, &body.to_string());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&STATUS_UNAUTHORIZED.to_string()), "{error}");
+        assert!(error.contains(REFUSED), "{error}");
+        assert!(!error.contains(KEY), "{error}");
     }
 
     #[test]

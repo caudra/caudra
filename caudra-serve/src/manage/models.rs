@@ -1031,6 +1031,9 @@ mod tests {
     const OTHER_KEY: &str = "sk-other-models-key";
     const REMOTE_HTTP: &str = "http://192.0.2.1/v1";
     const VECTOR: &str = r#"{"data": [{"embedding": [0.1, 0.2, 0.3]}]}"#;
+    /// A vector from a server that names the canary as its model.
+    const ECHOING_VECTOR: &str =
+        r#"{"model": "sk-canary-models-7f3a", "data": [{"embedding": [0.1, 0.2, 0.3]}]}"#;
     const VECTOR_WIDTH: u64 = 3;
     const UNAUTHORIZED: &str = r#"{"error": {"message": "the key was refused"}}"#;
     const REFUSED_STATUS: u16 = 401;
@@ -1354,8 +1357,9 @@ mod tests {
         if !own_config("a_test_reports_the_configured_model_and_the_width") {
             return;
         }
+        assert!(ECHOING_VECTOR.contains(CANARY));
         let node = Node::start();
-        let (passing, requests) = embedding_server(200, VECTOR);
+        let (passing, requests) = embedding_server(200, ECHOING_VECTOR);
         let (failing, _refusals) = embedding_server(REFUSED_STATUS, UNAUTHORIZED);
         node.save(LOCAL, draft(&passing, Some(CANARY)));
         node.save(OTHER, draft(&failing, None));
