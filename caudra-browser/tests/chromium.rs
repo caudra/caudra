@@ -22,6 +22,7 @@ use caudra_browser::agent::{
     self, AgentRequest, DownloadedFile, NO_DOWNLOAD, NO_MATCH, PageHtml, SCHEME_REFUSED, Until,
     Waited,
 };
+use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::cookies::{self, Cookies};
 use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
 use caudra_browser::dom::{self, ResourceError};
@@ -31,7 +32,9 @@ use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held,
 use caudra_browser::marks::PNG;
 use caudra_browser::names::TAB_ID_SHAPE;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
-use caudra_browser::perform::{AMBIGUOUS_LABEL, ChangeKind, OCCLUDED, Outcome, Settle};
+use caudra_browser::perform::{
+    AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, OCCLUDED, Outcome, Settle,
+};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
@@ -41,7 +44,7 @@ use caudra_browser::viewer::{self, Outgoing, ProjectView};
 use caudra_browser::wire::{
     ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
     DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, RegionHeader,
-    ServerMessage, ShotArea, TabSummary, TouchEvent, ViewerKind, decode_frame,
+    ServerMessage, ShotArea, TabApproval, TabSummary, TouchEvent, ViewerKind, decode_frame,
 };
 use caudra_browser::{
     Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor, TabNames,
@@ -52,6 +55,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -129,6 +133,9 @@ const OTHER_SESSION: &str = "s2";
 const HAND_BACK_NOTE: &str = "signed in";
 const SECOND_TITLE: &str = "Second";
 const HANDOFF_REASON: &str = "solve the captcha";
+const APPROVAL_REASON: &str = "Press Go for the user";
+const REJECT_NOTE: &str = "not yet";
+const GO: &str = "Go";
 const SHORT_SLICE: Duration = Duration::from_millis(50);
 const UNKNOWN_TAB: &str = "tab_unknown";
 const NEVER_SHOWN: &str = "never shown";
@@ -712,6 +719,7 @@ async fn act(
             value: value.map(str::to_owned),
             label: None,
             role: None,
+            approve: None,
         },
     )
     .await?;
@@ -736,6 +744,7 @@ async fn act_on(
             value: value.map(str::to_owned),
             label: Some(label.to_owned()),
             role: role.map(str::to_owned),
+            approve: None,
         },
     )
     .await?;
@@ -1725,6 +1734,195 @@ async fn the_agent_hands_a_tab_over_for_a_reason_the_alert_carries() {
             && waiting.session.as_deref() == Some(SESSION)),
         "{alerts:?}"
     );
+}
+
+/// The request that asks the user to approve a click on the button labelled `label` of `tab`.
+fn approving(tab: &str, label: &str) -> AgentRequest {
+    AgentRequest::Perform {
+        tab: Some(tab.to_owned()),
+        op: Op::Click,
+        element: None,
+        guard: None,
+        value: None,
+        label: Some(label.to_owned()),
+        role: None,
+        approve: Some(APPROVAL_REASON.to_owned()),
+    }
+}
+
+/// [`SESSION`]'s call asking the user to approve a click on Go in `tab`, on a task of its own
+/// as it waits for the answer, and the approval once the tab shows it.
+async fn asking(lab: &Lab, tab: &str) -> (JoinHandle<Result<Value, BrowserError>>, TabApproval) {
+    let supervisor = Arc::clone(&lab.supervisor);
+    let request = approving(tab, GO);
+    let call =
+        tokio::spawn(async move { agent::run(&supervisor, PROJECT, Some(SESSION), request).await });
+    let browser = lab.supervisor.current().unwrap();
+    let approval = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.id == tab)
+            .and_then(|summary| summary.approval)
+    })
+    .await;
+    (call, approval)
+}
+
+async fn answer(call: JoinHandle<Result<Value, BrowserError>>) -> Result<Value, BrowserError> {
+    time::timeout(DEADLINE, call).await.unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_waits_for_the_users_approval_and_runs_once_they_give_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let (call, approval) = asking(&lab, &tab).await;
+    let blocked = run(&lab, evaluating(&tab)).await;
+    let second = run(&lab, approving(&tab, GO)).await;
+    let slice = browser
+        .await_hand_back(&tab, &approval.id, Some(SESSION), SHORT_SLICE)
+        .await
+        .unwrap();
+    let alerts = browser.waiting();
+    let title_before = browser
+        .summaries(PROJECT)
+        .into_iter()
+        .find(|summary| summary.id == tab)
+        .unwrap()
+        .title;
+    browser.approve(&tab, &approval.id).unwrap();
+    let ran = answer(call).await.unwrap();
+
+    let open = Err(BrowserError::Refused(format!(
+        "{APPROVAL_OPEN} {}",
+        approval.id
+    )));
+    assert_eq!((blocked, second), (open.clone(), open));
+    assert_eq!(slice, HandBack::waiting(&tab));
+    assert!(
+        alerts
+            .iter()
+            .any(|waiting| waiting.run == approval.id && waiting.reason == APPROVAL_REASON),
+        "{alerts:?}"
+    );
+    assert_eq!(
+        (
+            approval.label.as_deref(),
+            approval.session.as_str(),
+            approval.rect.is_some()
+        ),
+        (Some(GO), SESSION, true)
+    );
+    assert_eq!(title_before, LAB_TITLE);
+    assert_eq!(
+        (ran["approved"].clone(), ran["op"].clone()),
+        (json!(true), json!("click"))
+    );
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, CLICKED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_op_never_runs_and_the_agent_hears_the_note() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+
+    browser
+        .reject(&tab, &approval.id, Some(format!(" {REJECT_NOTE} ")))
+        .unwrap();
+
+    assert_eq!(
+        answer(call).await,
+        Ok(json!({ "tab": tab, "approved": false, "note": REJECT_NOTE }))
+    );
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_the_page_no_longer_matches_is_refused_when_approved() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let missing = run(&lab, approving(&tab, NEVER_SHOWN)).await;
+    let (call, approval) = asking(&lab, &tab).await;
+
+    browser
+        .navigate(&tab, &format!("{}{SECOND}", lab.site))
+        .await
+        .unwrap();
+    browser.approve(&tab, &approval.id).unwrap();
+    let refusal = answer(call).await.unwrap_err().to_string();
+
+    assert!(missing.is_err_and(|error| error.to_string().contains(NO_SUCH_LABEL)));
+    assert!(
+        refusal.starts_with(APPROVED_NOT_RUN) && refusal.contains(STALE_ELEMENT),
+        "{refusal}"
+    );
+}
+
+#[test_case(true ; "by_the_approval_bar")]
+#[test_case(false ; "by_input")]
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_the_tab_over_ends_the_approval_as_a_hold(by_the_bar: bool) {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+
+    match by_the_bar {
+        true => browser.take_over_approval(&tab, &approval.id).unwrap(),
+        false => browser.claim_for_user(&tab).await.unwrap(),
+    }
+    let answered = answer(call).await;
+    let late = browser.approve(&tab, &approval.id);
+
+    let held = browser.awaited_by(PROJECT, Some(SESSION)).unwrap();
+    assert_eq!(answered, Err(BrowserError::UserHolds(held)));
+    assert!(late.is_err());
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
+    browser.hand_back(&tab, None).unwrap();
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_tab_ends_its_approval() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, _approval) = asking(&lab, &tab).await;
+
+    browser.close_tab(&tab).await.unwrap();
+
+    assert_eq!(
+        answer(call).await,
+        Err(BrowserError::Refused(APPROVAL_ENDED.to_owned()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_goes_withdraws_its_approval() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+
+    call.abort();
+    eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .any(|summary| summary.id == tab && summary.approval.is_none())
+            .then_some(())
+    })
+    .await;
+
+    assert!(browser.approve(&tab, &approval.id).is_err());
+    assert_eq!(evaluate(&lab, &tab, "1").await, json!(1));
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
 }
 
 #[tokio::test(flavor = "multi_thread")]

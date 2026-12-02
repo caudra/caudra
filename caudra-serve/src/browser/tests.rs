@@ -27,6 +27,7 @@ use caudra_browser::extensions::Extension;
 #[cfg(unix)]
 use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::hold::Held;
+use caudra_browser::observe::Op;
 use caudra_browser::ports::ListeningPort;
 use caudra_browser::profile::{self, NAME_INVALID, NAME_RESERVED};
 use caudra_browser::render::{Frame, Theme};
@@ -39,8 +40,8 @@ use caudra_browser::wire::{
     DomTarget, DomTouchPoint, DomainCookies, Download, DownloadState, FRAME_FORMAT_VERSION,
     FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton,
     MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader, STREAM_PROTOCOL_VERSION,
-    ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea, TabHold, TabSummary, TouchEvent,
-    TouchPoint, UploadFile, ViewerKind, encode_frame,
+    ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea, TabApproval, TabHold, TabSummary,
+    TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
@@ -2495,6 +2496,7 @@ fn tab_summary() -> TabSummary {
         driving: None,
         blocked: 3,
         hold: None,
+        approval: None,
     }
 }
 
@@ -2533,6 +2535,30 @@ fn driven_tab_summary() -> TabSummary {
     }
 }
 
+/// An agent tab with an op that waits for the user's approval.
+fn approval_tab_summary() -> TabSummary {
+    TabSummary {
+        id: "8A22".to_owned(),
+        owner: Owner::Agent,
+        active: false,
+        dialog: None,
+        file_chooser: None,
+        approval: Some(TabApproval {
+            id: "apr_place-order-1".to_owned(),
+            session: "7f9c2ba4-e88f-4c3b-9d1e-2a6b0f0c3d55".to_owned(),
+            title: Some("Order the parts".to_owned()),
+            reason: "places the order for 3 parts".to_owned(),
+            op: Op::Click,
+            label: Some("Place order".to_owned()),
+            role: Some("button".to_owned()),
+            value: None,
+            rect: Some([640, 512, 180, 40]),
+            since: 1_764_400_000_000,
+        }),
+        ..tab_summary()
+    }
+}
+
 fn server_messages() -> Vec<ServerMessage> {
     let tab = || "tab_github-pulls".to_owned();
     vec![
@@ -2543,7 +2569,12 @@ fn server_messages() -> Vec<ServerMessage> {
             devtools: true,
         },
         ServerMessage::Tabs {
-            tabs: vec![tab_summary(), driven_tab_summary(), held_tab_summary()],
+            tabs: vec![
+                tab_summary(),
+                driven_tab_summary(),
+                held_tab_summary(),
+                approval_tab_summary(),
+            ],
             active: Some(tab()),
         },
         ServerMessage::Viewport {
@@ -2876,6 +2907,20 @@ fn client_messages() -> Vec<ClientMessage> {
         },
         ClientMessage::HandBack { note: None },
         ClientMessage::StopWaiting,
+        ClientMessage::Approve {
+            approval: "apr_place-order-1".to_owned(),
+        },
+        ClientMessage::Reject {
+            approval: "apr_place-order-1".to_owned(),
+            note: Some("use the cheaper shipping".to_owned()),
+        },
+        ClientMessage::Reject {
+            approval: "apr_place-order-1".to_owned(),
+            note: None,
+        },
+        ClientMessage::TakeOverApproval {
+            approval: "apr_place-order-1".to_owned(),
+        },
         ClientMessage::Steer {
             text: "use the work address".to_owned(),
         },

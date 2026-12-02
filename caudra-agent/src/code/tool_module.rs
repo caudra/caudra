@@ -45,6 +45,7 @@ const ELEMENT_PARAM: &str = "element";
 const GUARD_PARAM: &str = "guard";
 const LABEL_PARAM: &str = "label";
 const ROLE_PARAM: &str = "role";
+const APPROVE_PARAM: &str = "approve";
 const FORMAT_PARAM: &str = "format";
 const DOWNLOAD_PARAM: &str = "download";
 const EXPRESSION_PARAM: &str = "expression";
@@ -1208,12 +1209,19 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
                     Fallback::Null,
                     "The `role` the element `label` names has, such as `button` or `textbox`.",
                 ),
+                Param::optional(
+                    APPROVE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "Why the user should approve the op, such as `Send the reply to Ana`. Pass it when the user asked to confirm a step first, such as sending, buying, posting or deleting. The op runs only once they approve it in the browser panel.",
+                ),
                 TAB,
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Runs one op as a user's input would and takes control of the tab. `type` replaces what the field holds, and in a rich text editor each new line goes in as Shift+Enter, which breaks the line without sending a message. A click refuses when another element covers the target, and names it. Waits up to 50 ms for the page to react, or 200 ms for suggestions under a field. Returns `{ tab, op, settled, at, guard, chosen, scrolled, navigated, dialog, new_tabs, downloads, challenge, changes, changes_left_out }`: `guard` is the element's new guard while it stays on the page, `navigated` holds `{ url, title, loaded }` after a navigation, which it waits for, and `downloads` the downloads the op started. Unless the op navigated or opened a dialog, `changes` lists up to 20 elements it `changed`, `added` or `removed`, each with `change`, `id`, `role` and `label`, and those still on the page also with their `guard`, `value` and state; `changes_left_out` counts the rest.",
+            page: "Runs one op as a user's input would and takes control of the tab. `type` replaces what the field holds, and in a rich text editor each new line goes in as Shift+Enter, which breaks the line without sending a message. A click refuses when another element covers the target, and names it. Waits up to 50 ms for the page to react, or 200 ms for suggestions under a field. Returns `{ tab, op, settled, at, guard, chosen, scrolled, navigated, dialog, new_tabs, downloads, challenge, changes, changes_left_out }`: `guard` is the element's new guard while it stays on the page, `navigated` holds `{ url, title, loaded }` after a navigation, which it waits for, and `downloads` the downloads the op started. Unless the op navigated or opened a dialog, `changes` lists up to 20 elements it `changed`, `added` or `removed`, each with `change`, `id`, `role` and `label`, and those still on the page also with their `guard`, `value` and state; `changes_left_out` counts the rest.\n\
+With `approve`, the browser panel shows the user the op and waits for their answer. Answered in time, the call returns the op's answer with `approved: true`, or `{ tab, approved: false, note }` when they reject it. Otherwise it returns `{ tab, approval, status: \"waiting\", task }`: end your turn, and Caudra wakes you with their answer, running the op if they approve it. Calls on the tab throw while the approval is open. Put each draft the user reviews in a tab of its own, so navigating never discards it.",
         },
         MemberDoc {
             name: "read",

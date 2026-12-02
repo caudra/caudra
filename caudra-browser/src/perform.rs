@@ -14,7 +14,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::agent::DIALOG_OPEN;
-use crate::observe::{self, Challenge, Element, Op, STALE_ELEMENT};
+use crate::observe::{self, Challenge, Element, Observation, Op, STALE_ELEMENT};
 use crate::tabs::{Browser, Settled};
 use crate::wire::{Dialog, Download, ServerMessage};
 
@@ -104,6 +104,7 @@ const NAMED_KEYS: &[(&str, &str, i64)] = &[
 ];
 
 /// One op as the agent asks for it.
+#[derive(Debug, Clone)]
 pub(crate) struct Action {
     pub op: Op,
     pub element: Option<String>,
@@ -283,38 +284,10 @@ pub(crate) async fn perform(
     project: &str,
     action: Action,
 ) -> Result<Outcome, BrowserError> {
-    if browser.dialog_open(tab) {
-        return Err(BrowserError::Refused(DIALOG_OPEN.to_owned()));
-    }
     let (navigations, url) = browser
         .with_tab(tab, |state| (state.navigations, state.url.clone()))
         .ok_or_else(|| BrowserError::NoTab(tab.to_owned()))?;
-    let observing = observe::observe(browser, tab, false, &[]);
-    let observed = match (&action.element, &action.label) {
-        (Some(_), Some(_)) => return Err(BrowserError::Refused(LABEL_OR_ELEMENT.to_owned())),
-        (None, Some(_)) => match observing.await? {
-            paused if paused.dialog.is_some() => {
-                return Err(BrowserError::Refused(DIALOG_OPEN.to_owned()));
-            }
-            observation => Some(observation),
-        },
-        (_, None) => observing
-            .await
-            .ok()
-            .filter(|observation| observation.dialog.is_none()),
-    };
-    let (element, guard) = match (&action.label, &observed) {
-        (Some(label), Some(observation)) => {
-            let named = by_label(
-                &observation.elements,
-                label,
-                action.role.as_deref(),
-                action.op,
-            )?;
-            (Some(named.id.clone()), Some(named.guard.clone()))
-        }
-        _ => (action.element, action.guard),
-    };
+    let (action, observed) = named(browser, tab, action).await?;
     let before = Before {
         navigations,
         url,
@@ -322,8 +295,8 @@ pub(crate) async fn perform(
         downloads: download_ids(browser, project),
         elements: observed.map(|observation| observation.elements),
     };
-    let target = match &element {
-        Some(id) => Some(target(browser, tab, id, guard.as_deref(), action.op).await?),
+    let target = match &action.element {
+        Some(id) => Some(target(browser, tab, id, action.guard.as_deref(), action.op).await?),
         None => None,
     };
     let mut outcome = Outcome {
@@ -434,6 +407,77 @@ pub(crate) async fn perform(
     outcome.settled = settle(browser, tab, settle_within, suggests, None).await;
     let element = target.map(|target| target.element.id);
     Ok(aftermath(browser, tab, project, before, element, outcome).await)
+}
+
+/// `action` with its element named by id and guard, found by its label in an observation of tab
+/// `tab` when it names one, and that observation: `None` when the page could not be observed.
+async fn named(
+    browser: &Browser,
+    tab: &str,
+    action: Action,
+) -> Result<(Action, Option<Observation>), BrowserError> {
+    if browser.dialog_open(tab) {
+        return Err(BrowserError::Refused(DIALOG_OPEN.to_owned()));
+    }
+    let observing = observe::observe(browser, tab, false, &[]);
+    let observed = match (&action.element, &action.label) {
+        (Some(_), Some(_)) => return Err(BrowserError::Refused(LABEL_OR_ELEMENT.to_owned())),
+        (None, Some(_)) => match observing.await? {
+            paused if paused.dialog.is_some() => {
+                return Err(BrowserError::Refused(DIALOG_OPEN.to_owned()));
+            }
+            observation => Some(observation),
+        },
+        (_, None) => observing
+            .await
+            .ok()
+            .filter(|observation| observation.dialog.is_none()),
+    };
+    let (element, guard) = match (&action.label, &observed) {
+        (Some(label), Some(observation)) => {
+            let named = by_label(
+                &observation.elements,
+                label,
+                action.role.as_deref(),
+                action.op,
+            )?;
+            (Some(named.id.clone()), Some(named.guard.clone()))
+        }
+        _ => (action.element, action.guard),
+    };
+    let action = Action {
+        element,
+        guard,
+        label: None,
+        role: None,
+        ..action
+    };
+    Ok((action, observed))
+}
+
+/// `action` on tab `tab` checked as [`perform`] checks it before it acts, without acting: the
+/// action with its element named by id and guard, and that element as the page shows it now,
+/// brought into view when the op works on it in view.
+pub(crate) async fn prepare(
+    browser: &Browser,
+    tab: &str,
+    action: Action,
+) -> Result<(Action, Option<Element>), BrowserError> {
+    let (action, _) = named(browser, tab, action).await?;
+    let element = match (&action.element, action.op) {
+        (Some(id), op) => {
+            let resolved = target(browser, tab, id, action.guard.as_deref(), op).await?;
+            if op == Op::Type && !resolved.editable {
+                return Err(refused(id, NOT_EDITABLE));
+            }
+            Some(resolved.element)
+        }
+        (None, Op::Click | Op::Type | Op::Select) => {
+            return Err(BrowserError::Refused(ELEMENT_NEEDED.to_owned()));
+        }
+        (None, _) => None,
+    };
+    Ok((action, element))
 }
 
 /// Element `id` of tab `tab`, refused unless `guard` is its guard now, brought into view when

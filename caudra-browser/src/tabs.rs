@@ -19,6 +19,9 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use tokio::time;
 
 use crate::BrowserError;
+use crate::approval::{
+    APPROVAL_ASKED, APPROVAL_PREFIX, Approval, Decision, MAX_ENDED_APPROVALS, NOT_ASKING,
+};
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
 use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
@@ -196,6 +199,9 @@ pub(crate) struct Tab {
     /// The user's holds of the tab, newest last: the one its waiter waits for, and the ended ones
     /// whose waiters have not heard how yet.
     holds: Vec<Hold>,
+    /// The agent's approvals of ops on the tab, newest last: the open one, and the ended ones
+    /// whose waiters have not heard how yet.
+    approvals: Vec<Approval>,
     /// The user's takeovers of the tab, so an agent's call that one overtook drops its answer.
     takeovers: u64,
     /// Held by the agent's action under way, so the user's input taking the tab over reaches the
@@ -254,6 +260,7 @@ impl Tab {
             intercepting: false,
             last_agent_session: None,
             holds: Vec::new(),
+            approvals: Vec::new(),
             takeovers: 0,
             fence: Arc::default(),
         }
@@ -308,16 +315,29 @@ impl Tab {
 
     /// Hands the tab to the user. A tab the agent controlled starts a hold its last agent session
     /// waits on; one held already keeps its hold.
+    /// An open approval ends as the takeover's: its op never runs, and its waiter waits for the
+    /// hold instead.
     fn take(&mut self, reason: Option<String>) {
+        let mut started = None;
         if self.owner == Owner::Agent
             && let Some(waiter) = self.last_agent_session.clone()
         {
             let id = format!("{HOLD_PREFIX}{}", HOLDS.fetch_add(1, Ordering::Relaxed) + 1);
             let run = self.codrive.run_id().map(str::to_owned);
             let before = PageMark::of(&self.url, &self.title);
-            self.holds.push(Hold::new(id, waiter, run, reason, before));
+            self.holds
+                .push(Hold::new(id.clone(), waiter, run, reason, before));
             while self.holds.len() > MAX_ENDED_HOLDS + 1 {
                 self.holds.remove(0);
+            }
+            started = Some(id);
+        }
+        if let Some(open) = self.approvals.last_mut().filter(|open| open.open()) {
+            match started {
+                Some(hold) => open.decision = Some(Decision::TakenOver { hold }),
+                None => {
+                    self.approvals.pop();
+                }
             }
         }
         if self.owner != Owner::User {
@@ -326,14 +346,120 @@ impl Tab {
         self.owner = Owner::User;
     }
 
-    /// Forgets `session`'s hold `hold`, which it no longer waits for: whether the hold was
-    /// still pending, which the tab list shows.
+    /// Forgets `session`'s hold or approval `hold`, which it no longer waits for: whether it was
+    /// still pending, which the tab list shows. A forgotten approval's op never runs.
     fn forget_wait(&mut self, hold: &str, session: Option<&str>) -> bool {
-        let pending = self.pending_hold().is_some_and(|kept| kept.id == hold);
-        let before = self.holds.len();
+        let waits = |waiter: &str| session == Some(waiter);
+        let pending = self.pending_hold().is_some_and(|kept| kept.id == hold)
+            || self.open_approval().is_some_and(|open| open.id == hold);
+        let before = self.holds.len() + self.approvals.len();
         self.holds
-            .retain(|kept| kept.id != hold || session != Some(kept.waiter.as_str()));
-        pending && self.holds.len() < before
+            .retain(|kept| kept.id != hold || !waits(&kept.waiter));
+        self.approvals
+            .retain(|kept| kept.id != hold || !waits(&kept.waiter));
+        pending && self.holds.len() + self.approvals.len() < before
+    }
+
+    /// The approval the agent may not use the tab until the user answers.
+    fn open_approval(&self) -> Option<&Approval> {
+        self.approvals.last().filter(|approval| approval.open())
+    }
+
+    /// Refused while an approval is open, which keeps the agent off the tab.
+    fn usable(&self) -> Result<(), BrowserError> {
+        self.open_approval()
+            .map_or(Ok(()), |open| Err(open.refusal()))
+    }
+
+    /// Approval `id`, while the user has not answered it.
+    pub(crate) fn asking_approval(&mut self, id: &str) -> Option<&mut Approval> {
+        self.approvals
+            .last_mut()
+            .filter(|approval| approval.id == id && approval.asking())
+    }
+
+    /// The agent's `approval` of an op on the tab, which it controls: refused while the user
+    /// controls the tab or another approval is open.
+    pub(crate) fn ask(&mut self, approval: Approval) -> Result<(), BrowserError> {
+        if self.owner == Owner::User {
+            return Err(self.held_refusal(Some(&approval.waiter)));
+        }
+        if let Some(open) = self.open_approval() {
+            return Err(BrowserError::Refused(format!(
+                "{APPROVAL_ASKED} {}",
+                open.id
+            )));
+        }
+        self.approvals.push(approval);
+        while self.approvals.len() > MAX_ENDED_APPROVALS + 1 {
+            self.approvals.remove(0);
+        }
+        Ok(())
+    }
+
+    /// The user takes the tab over in place of answering approval `id`, for its reason.
+    pub(crate) fn take_for_approval(&mut self, id: &str) -> Result<(), BrowserError> {
+        let reason = self
+            .asking_approval(id)
+            .map(|approval| approval.reason.clone())
+            .ok_or_else(|| BrowserError::Refused(NOT_ASKING.to_owned()))?;
+        self.take(Some(reason));
+        Ok(())
+    }
+
+    /// Records what approval `id`'s op did, unless the user took the tab over while it ran or
+    /// its waiter stopped waiting: whether it did.
+    pub(crate) fn ran(&mut self, id: &str, ran: Decision) -> bool {
+        match self
+            .approvals
+            .iter_mut()
+            .find(|approval| approval.id == id && approval.decision == Some(Decision::Running))
+        {
+            Some(approval) => {
+                approval.decision = Some(ran);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// How hold `hold` of the tab that `session` waits for ended, once it did: told once, as the
+    /// hold goes with it. One the tab no longer keeps answers that the tab closed.
+    fn hold_answer(
+        &mut self,
+        hold: &str,
+        session: Option<&str>,
+    ) -> Result<Option<HandBack>, BrowserError> {
+        let Some(index) = self.holds.iter().position(|kept| kept.id == hold) else {
+            return Ok(Some(HandBack::closed(&self.id)));
+        };
+        if session != Some(self.holds[index].waiter.as_str()) {
+            return Err(refused(NOT_WAITER));
+        }
+        let answer = self.holds[index].answer(&self.id);
+        if answer.is_some() {
+            self.holds.remove(index);
+        }
+        Ok(answer)
+    }
+
+    /// [`Self::hold_answer`] of approval `id`.
+    fn approval_answer(
+        &mut self,
+        id: &str,
+        session: Option<&str>,
+    ) -> Result<Option<HandBack>, BrowserError> {
+        let Some(index) = self.approvals.iter().position(|kept| kept.id == id) else {
+            return Ok(Some(HandBack::closed(&self.id)));
+        };
+        if session != Some(self.approvals[index].waiter.as_str()) {
+            return Err(refused(NOT_WAITER));
+        }
+        let answer = self.approvals[index].answer(&self.id);
+        if answer.is_some() {
+            self.approvals.remove(index);
+        }
+        Ok(answer)
     }
 
     fn resolve_hold(&mut self, resolution: Resolution) -> bool {
@@ -354,6 +480,7 @@ impl Tab {
         goal: &str,
         session: Option<&str>,
     ) -> Result<(), BrowserError> {
+        self.usable()?;
         if self.owner == Owner::User {
             return Err(self.held_refusal(session));
         }
@@ -384,6 +511,11 @@ impl Tab {
             driving: self.codrive.view(),
             blocked: self.blocked,
             hold: self.pending_hold().map(Hold::summary),
+            approval: self
+                .approvals
+                .last()
+                .filter(|approval| approval.asking())
+                .map(Approval::summary),
         }
     }
 }
@@ -870,8 +1002,8 @@ impl Browser {
         locked(&self.registry).tab(id).map(|tab| tab.owner)
     }
 
-    /// Makes `id` the user's, from the agent too, whose session then waits for it, and returns
-    /// its fence: `None` when the tab is gone.
+    /// Makes `id` the user's, from the agent too, whose session then waits for it in place of any
+    /// approval it waited for, and returns its fence: `None` when the tab is gone.
     pub fn take_over(&self, id: &str) -> Option<Arc<AsyncMutex<()>>> {
         let (fence, taken) = self.with_tab(id, |tab| {
             let taken = tab.owner != Owner::User;
@@ -879,6 +1011,7 @@ impl Browser {
             (Arc::clone(&tab.fence), taken)
         })?;
         if taken {
+            self.holds_changed(true);
             self.publish_tabs();
         }
         Some(fence)
@@ -954,6 +1087,7 @@ impl Browser {
             {
                 return Ok(ended);
             }
+            tab.usable()?;
             if tab.owner == Owner::User {
                 return Err(tab.held_refusal(session));
             }
@@ -985,19 +1119,21 @@ impl Browser {
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))
     }
 
-    /// Wakes the sessions awaiting a hand-back when a hold ended.
-    fn holds_changed(&self, changed: bool) {
+    /// Wakes the sessions awaiting a hand-back when a hold or an approval ended.
+    pub(crate) fn holds_changed(&self, changed: bool) {
         if changed {
             self.holds.send_modify(|generation| *generation += 1);
         }
     }
 
-    /// [`Tab::readable`] of `id`.
+    /// [`Tab::readable`] of `id`, refused while an approval of it is open.
     pub(crate) fn readable(&self, id: &str, session: Option<&str>) -> Result<u64, BrowserError> {
-        locked(&self.registry)
+        let registry = locked(&self.registry);
+        let tab = registry
             .tab(id)
-            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?
-            .readable(session)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        tab.usable()?;
+        tab.readable(session)
     }
 
     /// [`Tab::kept`] of `id`.
@@ -1020,10 +1156,10 @@ impl Browser {
             .find_map(|tab| tab.held_for(session))
     }
 
-    /// How the user's hold `hold` of `id` that `session` waits for ended, waiting `within` at
-    /// most for it to end. The answer that tells how is the session's to hear once: the hold goes
-    /// with it. A tab that went, a browser that stopped, or a hold the tab no longer keeps
-    /// answers that the tab closed.
+    /// How the user's hold `hold` of `id` that `session` waits for ended, or how they answered
+    /// the approval `hold` names, waiting `within` at most for it to end. The answer that tells
+    /// how is the session's to hear once: the hold goes with it. A tab that went, a browser that
+    /// stopped, or a hold the tab no longer keeps answers that the tab closed.
     pub async fn await_hand_back(
         &self,
         id: &str,
@@ -1042,17 +1178,10 @@ impl Browser {
                 let Some(tab) = registry.tab_mut(id) else {
                     return Ok(HandBack::closed(id));
                 };
-                let Some(index) = tab.holds.iter().position(|kept| kept.id == hold) else {
-                    return Ok(HandBack::closed(id));
-                };
-                if session != Some(tab.holds[index].waiter.as_str()) {
-                    return Err(refused(NOT_WAITER));
-                }
-                let answer = tab.holds[index].answer(id);
-                if answer.is_some() {
-                    tab.holds.remove(index);
-                }
-                answer
+                match hold.starts_with(APPROVAL_PREFIX) {
+                    true => tab.approval_answer(hold, session),
+                    false => tab.hold_answer(hold, session),
+                }?
             };
             if let Some(answer) = answer {
                 return Ok(answer);
@@ -1143,21 +1272,26 @@ impl Browser {
             .map_err(|refusal| BrowserError::Refused(refusal.to_owned()))
     }
 
-    /// The tabs that wait for the user: the ones the agent handed over for a reason, and the
-    /// ones runs that stopped for the user left.
+    /// The tabs that wait for the user: the ones the agent handed over for a reason, the ones
+    /// with an op the agent asked them to approve, and the ones runs that stopped for the user
+    /// left.
     pub fn waiting(&self) -> Vec<Waiting> {
         locked(&self.registry)
             .tabs
             .iter()
-            .filter_map(|tab| match tab.pending_hold() {
-                Some(hold) => hold.reason.as_ref().map(|reason| Waiting {
-                    project: tab.project.clone(),
-                    tab: tab.id.clone(),
-                    run: hold.run.clone().unwrap_or_default(),
-                    session: Some(hold.waiter.clone()),
-                    reason: reason.clone(),
-                }),
-                None => tab.codrive.waiting(&tab.project, &tab.id),
+            .filter_map(|tab| {
+                let asking = tab.approvals.last().filter(|approval| approval.asking());
+                match (tab.pending_hold(), asking) {
+                    (Some(hold), _) => hold.reason.as_ref().map(|reason| Waiting {
+                        project: tab.project.clone(),
+                        tab: tab.id.clone(),
+                        run: hold.run.clone().unwrap_or_default(),
+                        session: Some(hold.waiter.clone()),
+                        reason: reason.clone(),
+                    }),
+                    (None, Some(approval)) => Some(approval.waiting(&tab.project, &tab.id)),
+                    (None, None) => tab.codrive.waiting(&tab.project, &tab.id),
+                }
             })
             .collect()
     }
@@ -1174,6 +1308,7 @@ impl Browser {
             let tab = registry
                 .tab_mut(id)
                 .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+            tab.usable()?;
             if tab.owner == Owner::User {
                 return Err(tab.held_refusal(session));
             }
@@ -2786,11 +2921,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ContextUse, MAX_ENDED_HOLDS, Owner, Registry, Reopen, Tab, TabContext, normalize_url,
-        upload_name,
+        APPROVAL_ASKED, Approval, ContextUse, MAX_ENDED_HOLDS, Owner, Registry, Reopen, Tab,
+        TabContext, normalize_url, upload_name,
     };
     use crate::BrowserError;
     use crate::hold::{Held, PageMark, Resolution, USED_MEANWHILE};
+    use crate::observe::Op;
+    use crate::perform::Action;
 
     const PROJECT: &str = "p1";
     const TAB: &str = "t1";
@@ -3129,6 +3266,50 @@ mod tests {
             driving.pending_hold().map(|hold| hold.waiter.as_str()),
             Some(WAITER)
         );
+    }
+
+    fn approval() -> Approval {
+        let action = Action {
+            op: Op::Press,
+            element: None,
+            guard: None,
+            value: None,
+            label: None,
+            role: None,
+        };
+        Approval::new(WAITER, REASON, action, None, 0)
+    }
+
+    #[test]
+    fn a_tab_asks_for_one_approval_at_a_time_and_keeps_the_agent_off_meanwhile() {
+        let mut asking = driven(Owner::Agent);
+        asking.ask(approval()).unwrap();
+
+        let second = asking.ask(approval());
+
+        assert!(
+            matches!(&second, Err(BrowserError::Refused(refusal)) if refusal.starts_with(APPROVAL_ASKED)),
+            "{second:?}"
+        );
+        assert!(asking.usable().is_err());
+        assert!(
+            asking
+                .start_run(OTHER_RUN.to_owned(), REASON, Some(WAITER))
+                .is_err()
+        );
+    }
+
+    #[test_case(Some(WAITER), true ; "the_waiter_withdraws_it")]
+    #[test_case(Some(OTHER_SESSION), false ; "another_session_cannot")]
+    fn a_withdrawn_approval_frees_the_tab(session: Option<&str>, freed: bool) {
+        let mut asking = driven(Owner::Agent);
+        let asked = approval();
+        let id = asked.id.clone();
+        asking.ask(asked).unwrap();
+
+        asking.forget_wait(&id, session);
+
+        assert_eq!(asking.usable().is_ok(), freed);
     }
 
     #[test_case("localhost:5173", "http://localhost:5173" ; "host_and_port")]

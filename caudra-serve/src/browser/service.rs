@@ -26,7 +26,7 @@ use caudra_browser::tabs::Files;
 use caudra_browser::viewer::ProjectView;
 use caudra_browser::wire::{
     BrowserStatus, CookieImport, CookieReport, Download, InstallProgress, ProfileView,
-    ServerMessage, TabHold, TabSummary,
+    ServerMessage, TabSummary,
 };
 use caudra_browser::{
     Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor, TabNames,
@@ -644,20 +644,33 @@ impl Browsers {
         (self.titled(tabs), active)
     }
 
-    /// `tabs` with the title of each session that waits for one, from the session store. A
-    /// session it does not hold, such as a linked node's, stays untitled.
+    /// `tabs` with the title of each session that waits for one or for an approval of one, from
+    /// the session store. A session it does not hold, such as a linked node's, stays untitled.
     fn titled(&self, mut tabs: Vec<TabSummary>) -> Vec<TabSummary> {
-        let waiter = |hold: &TabHold| hold.session.parse::<SessionId>().ok();
+        let waiter = |session: &str| session.parse::<SessionId>().ok();
         let waiters: Vec<SessionId> = tabs
             .iter()
-            .filter_map(|tab| tab.hold.as_ref().and_then(waiter))
+            .flat_map(|tab| {
+                let held = tab.hold.as_ref().map(|hold| hold.session.as_str());
+                let asking = tab
+                    .approval
+                    .as_ref()
+                    .map(|approval| approval.session.as_str());
+                held.into_iter().chain(asking).filter_map(waiter)
+            })
             .collect();
         let names = locked(&self.names).of(&self.storage, &waiters);
-        for hold in tabs.iter_mut().filter_map(|tab| tab.hold.as_mut()) {
-            hold.title = match waiter(hold).and_then(|session| names.get(&session)) {
-                Some(SessionName::Title(title)) => Some(title.clone()),
-                _ => None,
-            };
+        let title = |session: &str| match waiter(session).and_then(|session| names.get(&session)) {
+            Some(SessionName::Title(title)) => Some(title.clone()),
+            _ => None,
+        };
+        for tab in &mut tabs {
+            if let Some(hold) = tab.hold.as_mut() {
+                hold.title = title(&hold.session);
+            }
+            if let Some(approval) = tab.approval.as_mut() {
+                approval.title = title(&approval.session);
+            }
         }
         tabs
     }
@@ -1466,7 +1479,8 @@ async fn tell_progress(mut progress: watch::Receiver<InstallProgress>, changes: 
 
 #[cfg(test)]
 mod tests {
-    use caudra_browser::wire::Owner;
+    use caudra_browser::observe::Op;
+    use caudra_browser::wire::{Owner, TabApproval, TabHold};
     use caudra_storage::sessions::Session;
     use tempfile::TempDir;
 
@@ -1477,6 +1491,7 @@ mod tests {
     const CWD: &str = "/project";
     const TITLE: &str = "Order the parts";
     const NOT_A_SESSION: &str = "cli";
+    const APPROVAL: &str = "apr_order-1";
 
     fn held_by(session: String) -> TabSummary {
         TabSummary {
@@ -1500,6 +1515,7 @@ mod tests {
                 reason: None,
                 since: 0,
             }),
+            approval: None,
         }
     }
 
@@ -1527,5 +1543,35 @@ mod tests {
             .map(|tab| tab.hold.as_ref().unwrap().title.as_deref())
             .collect();
         assert_eq!(titles, [Some(TITLE), None, None, None]);
+    }
+
+    #[test]
+    fn an_approval_names_the_asking_session_by_its_title() {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().to_owned());
+        let mut store = SessionDatabase::open_state(&state).unwrap();
+        let mut titled = Session::<Message, Value, Value>::new(MODEL, CWD);
+        titled.set_title(TITLE.to_owned());
+        store.save(&titled, None).unwrap();
+        let asked = TabSummary {
+            hold: None,
+            approval: Some(TabApproval {
+                id: APPROVAL.to_owned(),
+                session: titled.id.to_string(),
+                title: None,
+                reason: TITLE.to_owned(),
+                op: Op::Click,
+                label: None,
+                role: None,
+                value: None,
+                rect: None,
+                since: 0,
+            }),
+            ..held_by(NOT_A_SESSION.to_owned())
+        };
+
+        let tabs = Browsers::new(&state).titled(vec![asked]);
+
+        assert_eq!(tabs[0].approval.as_ref().unwrap().title.as_deref(), Some(TITLE));
     }
 }

@@ -2,6 +2,7 @@
 //! gets back. Anything the page wrote comes back marked `untrusted`.
 
 use std::fmt;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::time;
 use url::Url;
 
+use crate::approval::{self, APPROVAL_NEEDS_SESSION, Approval};
 use crate::codrive::{CoDrive, RunEvent};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
 use crate::names;
@@ -183,6 +185,10 @@ pub enum AgentRequest {
         /// The role of the element `label` names.
         #[serde(default)]
         role: Option<String>,
+        /// Why the user approves the op before it runs, which asks them to. The call waits up
+        /// to [`AWAIT_SLICE`] for the answer, then answers `waiting` with the approval to await.
+        #[serde(default)]
+        approve: Option<String>,
     },
     /// Tells the tab's viewers of the run that drives it, answered with the tab. A start claims
     /// the tab for the agent.
@@ -523,6 +529,7 @@ pub async fn run(
             value,
             label,
             role,
+            approve,
         } => {
             let admitted = agents(&browser, project, session, tab.as_deref())?;
             let tab = &admitted.tab;
@@ -534,6 +541,9 @@ pub async fn run(
                 label,
                 role,
             };
+            if let Some(reason) = approve {
+                return admitted.approved(action, &reason).await;
+            }
             admitted
                 .acting(async {
                     browser.admit_action(tab)?;
@@ -704,6 +714,35 @@ impl Admitted<'_> {
         work.await
     }
 
+    /// What `action` did once the user approved it for `reason`, which the call waits up to
+    /// [`AWAIT_SLICE`] for: else `waiting`, with the approval to await. The page is checked as
+    /// for any op first, so the user never answers one it would refuse.
+    async fn approved(&self, action: Action, reason: &str) -> Result<Value, BrowserError> {
+        let waiter = self
+            .session
+            .ok_or_else(|| BrowserError::Refused(APPROVAL_NEEDS_SESSION.to_owned()))?;
+        let (action, element) = self
+            .acting(async {
+                self.browser.admit_action(&self.tab)?;
+                perform::prepare(self.browser, &self.tab, action).await
+            })
+            .await?;
+        let approval = Approval::new(waiter, reason, action, element, self.takeovers);
+        let id = self.browser.ask_approval(&self.tab, approval)?;
+        let withdraw = Withdraw {
+            browser: self.browser,
+            tab: &self.tab,
+            approval: &id,
+            waiter,
+        };
+        let answer = self
+            .browser
+            .await_hand_back(&self.tab, &id, self.session, AWAIT_SLICE)
+            .await;
+        mem::forget(withdraw);
+        approval::answered(&self.tab, &id, answer?)
+    }
+
     /// Where the tab ended up once its page loaded, or as far as it got within
     /// [`DEFAULT_WAIT`], or the dialog the page opened meanwhile.
     async fn loaded(&self) -> Result<Value, BrowserError> {
@@ -771,6 +810,21 @@ impl Admitted<'_> {
                 });
             }
         }
+    }
+}
+
+/// Withdraws approval `approval` of `tab` when the call that asked for it goes before it ends.
+struct Withdraw<'a> {
+    browser: &'a Browser,
+    tab: &'a str,
+    approval: &'a str,
+    waiter: &'a str,
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        self.browser
+            .forget_wait(self.tab, self.approval, Some(self.waiter));
     }
 }
 
@@ -940,9 +994,10 @@ mod tests {
     use super::*;
 
     #[test_case(json!({"action": "status"}), AgentRequest::Status ; "status")]
-    #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()), label: None, role: None } ; "perform")]
-    #[test_case(json!({"action": "perform", "op": "click", "label": "Save", "role": "button"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Save".to_owned()), role: Some("button".to_owned()) } ; "perform_by_label")]
-    #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None, label: None, role: None } ; "perform_on_the_page")]
+    #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()), label: None, role: None, approve: None } ; "perform")]
+    #[test_case(json!({"action": "perform", "op": "click", "label": "Save", "role": "button"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Save".to_owned()), role: Some("button".to_owned()), approve: None } ; "perform_by_label")]
+    #[test_case(json!({"action": "perform", "op": "click", "label": "Send", "approve": "Send the reply"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Send".to_owned()), role: None, approve: Some("Send the reply".to_owned()) } ; "perform_once_approved")]
+    #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None, label: None, role: None, approve: None } ; "perform_on_the_page")]
     #[test_case(json!({"action": "drive", "tab": "T", "event": {"kind": "end", "run": "brn_sign-up", "waiting": "solve the check"}}), AgentRequest::Drive { tab: Some("T".to_owned()), event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: Some("solve the check".to_owned()) } } ; "drive_ends_waiting")]
     #[test_case(json!({"action": "observe", "marks": true, "crops": ["e1"]}), AgentRequest::Observe { tab: None, marks: true, crops: vec!["e1".to_owned()], run: None } ; "observe")]
     #[test_case(json!({"action": "wait_for", "text": "Done"}), AgentRequest::WaitFor { tab: None, text: Some("Done".to_owned()), selector: None, url: None, timeout_ms: None } ; "wait_for")]
@@ -961,7 +1016,7 @@ mod tests {
     #[test_case(AgentRequest::Status, true ; "status_reads")]
     #[test_case(AgentRequest::Observe { tab: None, marks: true, crops: Vec::new(), run: None }, true ; "observe_reads")]
     #[test_case(AgentRequest::Html { tab: None, selector: None }, true ; "html_reads")]
-    #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None, label: None, role: None }, false ; "perform_changes")]
+    #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None, label: None, role: None, approve: None }, false ; "perform_changes")]
     #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, false ; "evaluate_changes")]
     #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: None } }, false ; "drive_changes")]
     #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true, name: None, wait_for: None }, false ; "open_changes")]
@@ -979,6 +1034,7 @@ mod tests {
             "canBack": false, "canForward": false, "dialog": null, "fileChooser": null,
             "driving": null, "blocked": 0,
             "hold": { "session": "s1", "title": null, "reason": null, "since": 0 },
+            "approval": null,
         }))
         .unwrap();
 

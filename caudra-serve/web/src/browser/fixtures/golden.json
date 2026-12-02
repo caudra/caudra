@@ -1,10 +1,10 @@
 {
-  "protocol": 8,
+  "protocol": 9,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 8,
+      "protocol": 9,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -33,7 +33,8 @@
           },
           "driving": null,
           "blocked": 3,
-          "hold": null
+          "hold": null,
+          "approval": null
         },
         {
           "id": "8A20",
@@ -55,7 +56,8 @@
             "waiting": "the page shows a human check"
           },
           "blocked": 3,
-          "hold": null
+          "hold": null,
+          "approval": null
         },
         {
           "id": "8A21",
@@ -76,6 +78,41 @@
             "session": "7f9c2ba4-e88f-4c3b-9d1e-2a6b0f0c3d55",
             "title": "Order the parts",
             "reason": "log in to the shop",
+            "since": 1764400000000
+          },
+          "approval": null
+        },
+        {
+          "id": "8A22",
+          "url": "http://localhost:5173/",
+          "title": "Dev server",
+          "loading": false,
+          "favicon": "data:image/png;base64,iVBORw0KGgo=",
+          "owner": "agent",
+          "incognito": false,
+          "active": false,
+          "canBack": true,
+          "canForward": false,
+          "dialog": null,
+          "fileChooser": null,
+          "driving": null,
+          "blocked": 3,
+          "hold": null,
+          "approval": {
+            "id": "apr_place-order-1",
+            "session": "7f9c2ba4-e88f-4c3b-9d1e-2a6b0f0c3d55",
+            "title": "Order the parts",
+            "reason": "places the order for 3 parts",
+            "op": "click",
+            "label": "Place order",
+            "role": "button",
+            "value": null,
+            "rect": [
+              640,
+              512,
+              180,
+              40
+            ],
             "since": 1764400000000
           }
         }
@@ -259,7 +296,7 @@
     },
     {
       "type": "hello",
-      "protocol": 8,
+      "protocol": 9,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false
@@ -467,6 +504,24 @@
     },
     {
       "type": "stopWaiting"
+    },
+    {
+      "type": "approve",
+      "approval": "apr_place-order-1"
+    },
+    {
+      "type": "reject",
+      "approval": "apr_place-order-1",
+      "note": "use the cheaper shipping"
+    },
+    {
+      "type": "reject",
+      "approval": "apr_place-order-1",
+      "note": null
+    },
+    {
+      "type": "takeOverApproval",
+      "approval": "apr_place-order-1"
     },
     {
       "type": "steer",
@@ -1037,7 +1092,8 @@
         },
         "driving": null,
         "blocked": 3,
-        "hold": null
+        "hold": null,
+        "approval": null
       }
     ],
     "install": {

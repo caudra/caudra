@@ -183,6 +183,9 @@ fn ordered(message: &ClientMessage) -> bool {
             | ClientMessage::TakeControl
             | ClientMessage::HandBack { .. }
             | ClientMessage::StopWaiting
+            | ClientMessage::Approve { .. }
+            | ClientMessage::Reject { .. }
+            | ClientMessage::TakeOverApproval { .. }
             | ClientMessage::Steer { .. }
             | ClientMessage::Pause
             | ClientMessage::Resume
@@ -575,7 +578,7 @@ pub(crate) fn shown_tab(
 /// Handles what every viewer kind of `view`'s project does alike: a message about `session`'s
 /// tab rather than how the viewer shows it. Any other message comes back.
 pub(crate) async fn control(
-    browser: &Browser,
+    browser: &Arc<Browser>,
     view: &ProjectView,
     session: Option<&ViewerSession>,
     out: &mpsc::UnboundedSender<Outgoing>,
@@ -601,6 +604,21 @@ pub(crate) async fn control(
         ClientMessage::StopWaiting => {
             if let Some(session) = session {
                 browser.stop_waiting(session.tab())?;
+            }
+        }
+        ClientMessage::Approve { approval } => {
+            if let Some(session) = session {
+                browser.approve(session.tab(), &approval)?;
+            }
+        }
+        ClientMessage::Reject { approval, note } => {
+            if let Some(session) = session {
+                browser.reject(session.tab(), &approval, note)?;
+            }
+        }
+        ClientMessage::TakeOverApproval { approval } => {
+            if let Some(session) = session {
+                browser.take_over_approval(session.tab(), &approval)?;
             }
         }
         ClientMessage::Steer { text } => steer(browser, session, |codrive| codrive.steer(&text))?,

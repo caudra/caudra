@@ -1074,6 +1074,16 @@ While a session waits, a banner above the page says **You're driving. The agent 
 
 When the tab closes or the browser stops, the session hears that the tab closed. When you cancel the wait in the session, or the session closes while it waits, the session tells the server. The tab stays yours, the banner names no waiting session, the session may open tabs again, and **Hand back** only frees the tab. The server keeps who waits for a tab in memory, so a server restart ends every wait. A session in a terminal that cannot reach the server for about 30 seconds stops waiting and hears why.
 
+### Approve an action
+
+When you ask the agent to check with you before a step such as sending, buying, posting, or deleting, it can ask you to approve that action in the page. A banner above the page names the session and its reason, and shows the action, such as **Click "Send"**. It never shows what the agent types into a password field. An outline marks the element where it was when the agent asked. The agent cannot read or act on the tab until you answer:
+
+- **Approve** runs the action as the agent's. When the element changed or left the page since the agent asked, the action does not run, and the agent hears why.
+- **Reject** tells the agent no. Type up to 500 characters in the note field first to say why.
+- **I'll do it** makes the tab yours, and the agent waits for you to [hand it back](#take-over-and-hand-back).
+
+Your first click or key on the page also makes the tab yours and ends the approval without running the action. When you answer after the agent's call has ended, your answer starts a new turn in the session. Closing the tab, or cancelling the wait in the session, ends the approval. With [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**.
+
 ### Filter lists
 
 Filter lists block ads and trackers in Adblock Plus syntax. An entry is `easylist`, `easyprivacy`, the `http` or `https` URL of a list, or the absolute path of a list on the server's machine. The server downloads lists through the [network proxy](/docs/cli/#network-proxies) and refreshes them every 24 hours. A local list applies again once its file changes. Filters block what a page loads and hide the elements a list names, but never the page a tab navigates to. They apply to every tab of the profile, incognito ones too. Renders, such as `render.screenshot` and pages that `webfetch` renders, run outside them.

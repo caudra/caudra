@@ -4,6 +4,7 @@
 //! what their pages load, and the unpacked extensions a profile runs.
 
 pub mod agent;
+pub mod approval;
 mod cdp;
 pub mod codrive;
 pub mod cookies;
