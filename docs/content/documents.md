@@ -1,6 +1,6 @@
 ---
 title: "Documents"
-description: "Ask the agent for PDFs that Typst typesets: reports, letters, invoices, CVs, slides and papers, from templates, compiled on your machine."
+description: "Ask the agent for PDFs that Typst typesets: reports, letters, invoices, CVs, slides and papers, from templates, compiled on your machine. The agent also reads, takes apart and compares PDFs."
 ---
 
 [Typst](https://typst.app) is a typesetting language. A `.typ` file is plain text with markup, code and math, and Typst compiles it to a PDF. Caudra has Typst 0.15.1 built in, so you install nothing. Every compile runs on your machine.
@@ -93,9 +93,25 @@ Four font families are built in: New Computer Modern, New Computer Modern Math, 
 
 A font name that Typst cannot find is a warning, and the text falls back to another font. Caudra tells the agent to fix warnings like errors.
 
+## Read and compare PDFs
+
+The agent reads PDFs, yours or the ones Typst made, through the [`pdf` calls in `code`](/docs/code/#pdf):
+
+```text
+Compare contract-v1.pdf with contract-v2.pdf and list what changed on each page.
+```
+
+- `pdf.info` returns the page count, the metadata and bookmarks, and each page's size and fonts. It also marks pages that look scanned, whose words exist only in an image.
+- `pdf.text` returns each page's text in the order the PDF draws it. It can add where each line sits on the page, and group lines into paragraphs and headings with their font and size.
+- `pdf.render` shows up to 8 pages to the model as images, so it can read tables, figures, math and scanned pages. This needs a model that reads images.
+- `pdf.images` writes the images on a page into a project folder as PNG or JPEG files. It asks before it writes each file, and it never replaces a file.
+- `pdf.diff` pairs the pages of two PDFs by their text, so a page inserted near the start shows as one added page. For each changed pair, it lists the words taken out and put in, and boxes the areas that look different.
+
+Each call asks for permission as a file read of each PDF would. Caudra reads a PDF in a separate process that gets 60 seconds and 2 GiB of memory, so a broken file cannot stop the session. It reads encrypted PDFs that open without a password, and refuses those that need one. `webfetch` reads PDFs from the web with the same PDF reader.
+
 ## In the web UI (experimental)
 
-The [web UI](/docs/serve/) of the experimental `caudra serve` shows a live preview of Typst documents.
+The [web UI](/docs/serve/) of the experimental `caudra serve` shows a live preview of Typst documents, and [compares two versions of a PDF](/docs/serve/#files-and-changes-experimental) page by page.
 
 Open a `.typ` file, and its tab shows the compiled PDF beside the editor, or below it on a narrow screen. **Preview** in the tab bar shows or hides it. The preview compiles the file as it is on disk. It compiles again after you save, and after a change to another file the document reads, such as an included chapter or an image.
 
@@ -117,6 +133,11 @@ To start a document from a template, open **New tab**, then **Typst document…*
 | Packages downloaded by one call | 16 |
 | One package | 64 MiB to download, 256 MiB unpacked |
 | One PDF in the web preview | 64 MiB |
+| One PDF that `pdf` calls read | 256 MiB |
+| Pages shown by one `pdf.render` call | 8 |
+| Images written by one `pdf.images` call | 200 |
+| Pages of each PDF in one `pdf.diff` call | 200 |
+| Each PDF in a web UI diff | 64 MiB and 200 pages |
 
 ## Typst version
 

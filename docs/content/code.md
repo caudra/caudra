@@ -346,6 +346,7 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await sheet.<action>(...)` | `sheet` |
 | `await drawing.<action>(...)` | `drawing` |
 | `await typst.<action>(...)` | `typst` |
+| `await pdf.<action>(...)` | `pdf` |
 | `await host.environment()` | `execution_environment` |
 | `await automation.<action>(...)` | `automation` |
 | `await browser.<action>(...)` | `browser` |
@@ -371,6 +372,12 @@ Each call saves one PNG and never overwrites a local file, so read the returned 
 The `typst` calls work on Typst 0.15.1 documents in the project. `typst.check(path)` compiles a document, makes no PDF or images, and writes nothing. `typst.compile(path)` writes a PDF beside the main file, and `{ format: "png" }` or `"svg"` writes one file per page. `typst.preview(path, { pages })` renders up to 8 pages as images that the model sees after the `code` result, so it can check the layout. Every call returns the document's `errors` and `warnings`, each with its file, line, and column. `typst.templates()` lists the built-in, user, and project [templates](/docs/documents/#templates), and `typst.new(path, { template })` starts a document from one, never over a file.
 
 Each call compiles the whole document in a separate process that gets 60 seconds and 2 GiB of memory. A document reads files only inside the project directory. New Computer Modern, Libertinus Serif, and DejaVu Sans Mono are built in. Fonts installed on the system or for the user, and fonts in the project's `fonts/` folder, work too. Every call asks as a file read of the main file does, and `compile` also as a file write for its output. Importing a Typst Universe package that is not in Caudra's cache asks permission to download it from packages.typst.org. In read-only or plan mode nothing is downloaded. The [typst skill](/docs/skills/#typst) teaches the model the syntax and has templates for common documents. [Documents](/docs/documents/) covers templates, packages, and the web preview.
+
+### PDF
+
+The `pdf` calls read PDF files in the project. `pdf.info(path)` returns the page count, metadata, bookmarks, and each page's size, fonts, and a `scanned` hint. `pdf.text(path, { pages, positions, blocks })` returns each page's text in drawing order, with `positions` adding the lines' boxes and `blocks` adding paragraphs and headings with their font, size, bold, and italic. `pdf.render(path, { pages, ppi })` draws up to 8 pages as images that the model sees after the `code` result, and writes nothing. `pdf.images(path, { page, out })` writes a page's images into the folder `out`, never over a file. `pdf.diff(a, b, { pages })` pairs the pages of two PDFs by their text and returns each changed pair's word changes, the boxes of the areas that differ, and the share of the area that changed. Positions are in points from the page's top left corner.
+
+Each call reads its PDFs in a separate process that gets 60 seconds and 2 GiB of memory, and asks as a file read of each PDF does. `pdf.images` also asks as a file write of each image, and is refused in plan mode. Page images count toward the 20 images a `code` run shows. A PDF that needs a password cannot be read. `help("pdf")` lists what each call returns, and [Documents](/docs/documents/#read-and-compare-pdfs) shows what to ask for.
 
 ## pstack scripts
 
