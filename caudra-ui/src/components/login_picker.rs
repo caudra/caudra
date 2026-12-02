@@ -69,7 +69,7 @@ const EMBEDDING_LABELS: EndpointLabels = EndpointLabels {
     custom: "Custom embedding endpoint...",
     name_title: " Embedding endpoint name ",
     url_title: " Embedding base URL ",
-    plain_http_warning: "Plain HTTP sends text and the key unencrypted; use it only over a tunnel you trust.",
+    plain_http_warning: "Plain HTTP sends the text to embed and the key unencrypted; use it only over a tunnel you trust.",
     saved: "Embedding endpoint",
 };
 const KEEPS_SAVED_KEY: &str = "Enter keeps the saved key";

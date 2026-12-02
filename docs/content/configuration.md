@@ -1120,7 +1120,7 @@ Each TOML config file starts with a top-level `version`, the version of its form
 | `caudra.toml` | 9 | Read as version 1 | Caudra stops with an error |
 | `permissions.toml` | 3 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
-| `providers.toml` | 1 | Read as version 1 | Caudra stops with an error |
+| `providers.toml` | 2 | Read as version 1 | Caudra stops with an error |
 | `plugin.toml` | 1 | Read as version 1 | Every permission of that plugin is denied |
 | `workcell.toml` | 1 | Rejected | Rejected with an error |
 | `sandboxes.toml` | 1 | Rejected | Rejected with an error |

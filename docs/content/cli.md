@@ -30,19 +30,33 @@ Manage [decision endpoints](/docs/providers/#decision-endpoints) and the decisio
 caudra decisions list
 caudra decisions use openai
 caudra decisions use off
+caudra decisions test
 caudra decisions status
 caudra decisions stats --feature permission
 caudra decisions export --feature permission > decisions.jsonl
 caudra decisions purge --yes
 ```
 
-`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, reports any problem, and makes it active. `use off` turns decisions off. Caudra saves the choice globally. Processes that are already running keep their endpoint until they restart.
+`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, reports any problem, and makes it active. `use off` turns decisions off. Caudra saves the choice globally. Processes that are already running keep their endpoint until they restart. `test [name]` asks the active endpoint, or the one you name, whether a true sentence is true, and prints the model that answered, the latency, and the probability. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers something that is not a decision.
 
 `status` shows effective configuration without contacting the endpoint, including the active `endpoint` name. Reachability is `not_probed`. `stats` prints JSON with counts, errors, latency percentiles and labelled agreement, using the currently configured thresholds. `acted_count` counts the rows whose effect is not `none`, and `last_timestamp` is the newest row's time in epoch seconds. `export` writes JSONL with only labelled questions in laya-evals format. These commands do not enable logging or create a database. The decision log uses tables in `caudra.db`. `purge --yes` deletes recorded decisions and labels from those live tables, leaving sessions, messages, and the shell runs behind shell ETAs intact. It does not erase copies in SQLite free pages, WAL files, or backups.
 
 `stats` and `export` accept `--feature`. Log feature names are `permission`, `auto`, `shell_effect`, `content`, `skill_suggestions`, `code_suggestions`, `goal`, `subagent_routing`, `question_tool_nudge`, `memory_nudge`, `memory_scope`, `todo_nudge`, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, `source_code_context`, and `code`. They differ from some configuration keys. With no database, statistics are empty and export writes nothing. Administration requires local persistent storage and rejects `--ephemeral` and `--workcell`.
 
 Labels are partial evidence, not a complete evaluation dataset. Tool-search actual-use labels and shell-effect observed-filesystem labels are not collected. Effect fields are a partial action record. A value of `none` does not prove that no advice or routing was applied. Redaction is best effort. Review exported states and question text before sharing them. See [decision engine advice](/docs/permissions/#decision-engine-advice) and [configuration](/docs/configuration/#decisions).
+
+## caudra embeddings
+
+Manage [embedding endpoints](/docs/providers/#embedding-endpoints) without starting an agent:
+
+```bash
+caudra embeddings list
+caudra embeddings use gemini
+caudra embeddings use off
+caudra embeddings test [name]
+```
+
+`list` shows every endpoint in `providers.toml` with its model, vector width, host, and key source, and marks the active one. `use <name>` checks the endpoint and makes it active, and `use off` leaves none active. `test` embeds one word with the active endpoint, or the one you name, and prints the vector width and the latency. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers without a vector.
 
 ## caudra message
 
@@ -594,8 +608,10 @@ A remote selector is required. `remote` is available when `experimental.sandboxe
 ```bash
 caudra auth login [provider] [--name NAME] [--method oauth|api-key|import] [--hostname HOST]
 caudra auth login --decision [typesafe|openai|google|custom|<name>]
+caudra auth login --embedding [openai|gemini|mistral|voyage|jina|ollama|custom|<name>]
 caudra auth logout <provider> [NAME] [--all]
 caudra auth logout --decision <name>
+caudra auth logout --embedding <name>
 caudra auth status [--refresh]
 caudra auth use <provider> <NAME|auto>
 caudra auth rename <provider> <FROM> <TO>
@@ -616,9 +632,11 @@ Anthropic OAuth is experimental. The command explains the Anthropic terms limita
 
 `login --decision` sets up a [decision endpoint](/docs/providers/#decision-endpoints) instead of a chat provider. `typesafe`, `openai`, and `google` are the presets, `custom` asks for a name, protocol, base URL, and model, and a configured name replaces that endpoint's key. Without a name, it shows the decision menu, which the plain `login` menu also lists. Before it saves plain HTTP to a non-loopback host, it asks for confirmation and sets `allow_http = true`. It saves the key under the state directory, writes the `[decisions.<name>]` table, and makes a new endpoint active. An empty key keeps the saved one, or falls back to the variable that `api_key_env` names. `logout --decision <name>` deletes the key and the table, and turns decisions off when that endpoint was active.
 
+`login --embedding` sets up an [embedding endpoint](/docs/providers/#embedding-endpoints) the same way. `openai`, `gemini`, `mistral`, `voyage`, `jina`, and `ollama` are the presets, and `custom` asks for a name, base URL, model, and optional vector width. It writes the `[embeddings.<name>]` table and makes a new endpoint active when no other one is. `logout --embedding <name>` deletes the key and the table.
+
 `copilot` and `copilot-enterprise` sign in with GitHub through a device code. Pass `--method import` to copy a token from the gh CLI, the Copilot editor plugin, or the system keyring instead. `copilot-enterprise` also needs the GitHub Enterprise host. Pass it with `--hostname company.ghe.com`, or answer the prompt. A name without a dot, such as `company`, means `company.ghe.com`. Without a terminal and without `--hostname`, the command stops with an error. The two providers keep separate credentials, so logging out of one leaves the other signed in. See [Copilot Enterprise](/docs/providers/#copilot-enterprise).
 
-The TUI `/login` command offers the same method choice for Anthropic, OpenAI, and xAI, and starts the GitHub sign-in directly for both Copilot providers. For a provider that has accounts, it asks first whether to add one or sign in again as one of them. `status` distinguishes saved OAuth, saved API keys, saved Copilot tokens with their enterprise host, environment credentials, configured endpoints, and signed-out accounts. A **Decision endpoints** block lists each decision endpoint with its key source and marks the active one with `●`.
+The TUI `/login` command offers the same method choice for Anthropic, OpenAI, and xAI, and starts the GitHub sign-in directly for both Copilot providers. For a provider that has accounts, it asks first whether to add one or sign in again as one of them. `status` distinguishes saved OAuth, saved API keys, saved Copilot tokens with their enterprise host, environment credentials, configured endpoints, and signed-out accounts. A **Decision endpoints** block lists each decision endpoint with its key source and marks the active one with `●`, and an **Embedding endpoints** block does the same for embedding endpoints.
 
 `auth workcell set` reads a bearer token from a hidden terminal prompt, or from stdin with `--stdin`. It stores or replaces a named credential, referenced as `credential:NAME`. `list` shows names and update times without bearer values. Credentials are stored in owner-only local files, without OS-keyring encryption. They are separate from provider login and MCP OAuth credentials. `auth workcell` needs `experimental.remote_workcell`.
 
