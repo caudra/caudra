@@ -24,6 +24,13 @@ const QUOTE: char = '>';
 const CELL: char = '|';
 const ESCAPE: char = '\\';
 const IMAGE_LABEL: &str = "Image: ";
+const LABEL_CLOSE: &str = "]";
+const TARGET_OPEN: &str = "(";
+const TARGET_CLOSE: &str = ")";
+/// What follows a link's label: its close and its target's open.
+const LINK_MIDDLE: &str = "](";
+/// The longest link target Typst takes, in bytes.
+const MAX_LINK_BYTES: usize = 8000;
 
 /// A span: its opener, its closer, the Typst function it becomes, and whether its text must not
 /// start or end with a space, as emphasis in Markdown must not.
@@ -35,6 +42,18 @@ const SPANS: &[(&str, &str, &str, bool)] = &[
     ("**", "**", "strong", true),
     ("~~", "~~", "strike", true),
     ("*", "*", "emph", true),
+];
+/// Every closer of [`SPANS`] and of a link.
+const CLOSERS: [&str; 9] = [
+    "++}",
+    "--}",
+    "==}",
+    "<<}",
+    "**",
+    "~~",
+    "*",
+    LABEL_CLOSE,
+    TARGET_CLOSE,
 ];
 
 /// The Typst document `markdown` reads as.
@@ -217,84 +236,146 @@ fn table(header: &str, rows: &[&str], out: &mut String) {
 /// itself, escaped where Typst would read it as markup. A span's text holds no closer of its own
 /// kind, so spans nest at most once per kind.
 fn inline(text: &str, out: &mut String) {
-    let mut rest = text;
-    while let Some(char) = rest.chars().next() {
-        if let Some(taken) = span(rest, out) {
-            rest = &rest[taken..];
-            continue;
-        }
-        let escaped = rest[char.len_utf8()..]
-            .chars()
-            .next()
-            .filter(|next| char == ESCAPE && next.is_ascii_punctuation());
-        let shown = escaped.unwrap_or(char);
-        literal(shown, out);
-        rest = &rest[char.len_utf8() + escaped.map_or(0, char::len_utf8)..];
-    }
+    Inline::new(text).write(0, text.len(), out);
 }
 
-/// Writes the span `rest` starts with, giving how many bytes it took, or nothing when `rest`
-/// starts with no span that closes.
-fn span(rest: &str, out: &mut String) -> Option<usize> {
-    for &(open, close, function, flanking) in SPANS {
-        let Some(after) = rest.strip_prefix(open) else {
-            continue;
-        };
-        let Some(end) = closing(after, close) else {
-            continue;
-        };
-        let inner = &after[..end];
-        if inner.is_empty() || (flanking && (inner.starts_with(' ') || inner.ends_with(' '))) {
-            continue;
+/// A text [`inline`] writes, with where each of [`CLOSERS`] stands in it outside a backslash
+/// escape, found in one pass, and for each how far the search for it has come. Openers are met in
+/// order, so each search goes on from where the last stopped, and finding every span takes time in
+/// proportion to the text.
+struct Inline<'a> {
+    text: &'a str,
+    closers: [Vec<usize>; CLOSERS.len()],
+    searched: [usize; CLOSERS.len()],
+}
+
+impl<'a> Inline<'a> {
+    fn new(text: &'a str) -> Self {
+        let bytes = text.as_bytes();
+        let mut closers = [const { Vec::new() }; CLOSERS.len()];
+        let mut at = 0;
+        while at < bytes.len() {
+            probe();
+            if bytes[at] == ESCAPE as u8 {
+                at += 2;
+                continue;
+            }
+            for (positions, closer) in closers.iter_mut().zip(CLOSERS) {
+                if bytes[at..].starts_with(closer.as_bytes()) {
+                    positions.push(at);
+                }
+            }
+            at += 1;
         }
-        out.push_str(&format!("#{function}["));
-        inline(inner, out);
-        out.push(']');
-        return Some(open.len() + end + close.len());
+        Self {
+            text,
+            closers,
+            searched: [0; CLOSERS.len()],
+        }
     }
-    if let Some(after) = rest.strip_prefix('`') {
-        let end = after.find('`')?;
-        out.push_str(&format!("#raw({})", string(&after[..end])));
-        return Some(end + 2);
+
+    /// Writes the text from `start` to `end`.
+    fn write(&mut self, start: usize, end: usize, out: &mut String) {
+        let mut at = start;
+        while let Some(char) = self.text[at..end].chars().next() {
+            if let Some(next) = self.span(at, end, out) {
+                at = next;
+                continue;
+            }
+            let escaped = self.text[at + char.len_utf8()..end]
+                .chars()
+                .next()
+                .filter(|next| char == ESCAPE && next.is_ascii_punctuation());
+            literal(escaped.unwrap_or(char), out);
+            at += char.len_utf8() + escaped.map_or(0, char::len_utf8);
+        }
     }
-    let (image, after) = match rest.strip_prefix("![") {
-        Some(after) => (true, after),
-        None => (false, rest.strip_prefix('[')?),
-    };
-    let label_end = closing(after, "]")?;
-    let target = after[label_end + 1..].strip_prefix('(')?;
-    let target_end = closing(target, ")")?;
-    let label = &after[..label_end];
-    match image {
-        true => {
+
+    /// Writes the span that starts at `at` and closes before `end`, giving where it ends, or
+    /// nothing when no span that closes starts there.
+    fn span(&mut self, at: usize, end: usize, out: &mut String) -> Option<usize> {
+        let rest = &self.text[at..end];
+        for &(open, close, function, flanking) in SPANS {
+            if !rest.starts_with(open) {
+                continue;
+            }
+            let inner = at + open.len();
+            let Some(closed) = self.closing(inner, end, close) else {
+                continue;
+            };
+            let text = &self.text[inner..closed];
+            if text.is_empty() || (flanking && (text.starts_with(' ') || text.ends_with(' '))) {
+                continue;
+            }
+            out.push_str(&format!("#{function}["));
+            self.write(inner, closed, out);
+            out.push(']');
+            return Some(closed + close.len());
+        }
+        if let Some(after) = rest.strip_prefix('`') {
+            let code = after.find('`')?;
+            out.push_str(&format!("#raw({})", string(&after[..code])));
+            return Some(at + code + 2);
+        }
+        let (image, label) = match rest.strip_prefix("![") {
+            Some(_) => (true, at + 2),
+            None => (false, at + rest.strip_prefix('[').map(|_| 1)?),
+        };
+        let label_end = self.closing(label, end, LABEL_CLOSE)?;
+        let target = label_end + LABEL_CLOSE.len() + TARGET_OPEN.len();
+        if !self.text[label_end..end].starts_with(LINK_MIDDLE) {
+            return None;
+        }
+        let target_end = self.closing(target, end, TARGET_CLOSE)?;
+        let url = &self.text[target..target_end];
+        if image {
             out.push_str("#remark[");
             inline(IMAGE_LABEL, out);
-            inline(label, out);
+            self.write(label, label_end, out);
+            out.push(']');
+        } else if linkable(url) {
+            out.push_str(&format!("#link({})[", string(url)));
+            self.write(label, label_end, out);
+            out.push(']');
+        } else {
+            self.write(label, label_end, out);
         }
-        false => {
-            out.push_str(&format!("#link({})[", string(&target[..target_end])));
-            inline(label, out);
-        }
+        Some(target_end + TARGET_CLOSE.len())
     }
-    out.push(']');
-    Some(rest.len() - target.len() + target_end + 1)
+
+    /// Where `close` first stands from `start`, ending by `end`, outside a backslash escape.
+    fn closing(&mut self, start: usize, end: usize, close: &str) -> Option<usize> {
+        let kind = CLOSERS.iter().position(|closer| *closer == close)?;
+        let positions = &self.closers[kind];
+        let searched = &mut self.searched[kind];
+        if *searched > 0 && positions[*searched - 1] >= start {
+            *searched = positions.partition_point(|&position| position < start);
+        }
+        while positions
+            .get(*searched)
+            .is_some_and(|&position| position < start)
+        {
+            probe();
+            *searched += 1;
+        }
+        positions
+            .get(*searched)
+            .copied()
+            .filter(|&position| position + close.len() <= end)
+    }
 }
 
-/// Where `close` first follows in `text`, skipping characters escaped with a backslash.
-fn closing(text: &str, close: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] == ESCAPE as u8 {
-            at += 2;
-            continue;
-        }
-        if bytes[at..].starts_with(close.as_bytes()) {
-            return Some(at);
-        }
-        at += 1;
-    }
-    None
+/// Whether Typst takes `url` as a link's target: neither empty nor longer than it allows, and
+/// without control characters, which [`string`] leaves out.
+fn linkable(url: &str) -> bool {
+    !url.is_empty() && url.len() <= MAX_LINK_BYTES && !url.chars().any(char::is_control)
+}
+
+/// Counts a step of finding spans, for the test that their number stays in proportion to the
+/// text.
+fn probe() {
+    #[cfg(test)]
+    tests::PROBES.with(|probes| probes.set(probes.get() + 1));
 }
 
 fn literal(char: char, out: &mut String) {
@@ -332,9 +413,55 @@ fn string(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    use caudra_office::{Format, Output};
+    use caudra_typst::{Compiled, Now, OutputOptions, PackageDirs, Request};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+
+    /// Made from `review.docx` by hand: comments in a table cell, across paragraphs and ending
+    /// between them, with notes that hold `|`, code fences and CriticMarkup closers, and an
+    /// insertion around a deletion.
+    const REVIEW_EDGES: &[u8] =
+        include_bytes!("../../../../caudra-office/fixtures/review-edges.docx");
+    const MAIN: &str = "main.typ";
+    const PACKAGE_CACHE: &str = "cache";
+    const PDF_MAGIC: &[u8] = b"%PDF-";
+    /// How many times over each opener a text of nothing but openers repeats.
+    const OPENERS: usize = 20_000;
+    /// The most steps finding spans may take per byte of text.
+    const MAX_PROBES_PER_BYTE: usize = 3;
+
+    thread_local! {
+        pub(super) static PROBES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The PDF `typst` compiles to, compiled in this process with the embedded fonts only.
+    fn pdf(typst: &str) -> Compiled {
+        let folder = TempDir::new().unwrap();
+        fs::write(folder.path().join(MAIN), typst).unwrap();
+        let compiled = caudra_typst::compile(&Request {
+            root: folder.path().to_owned(),
+            main: MAIN.to_owned(),
+            inputs: BTreeMap::new(),
+            now: Now::current(),
+            output: OutputOptions::default(),
+            packages: PackageDirs {
+                cache: folder.path().join(PACKAGE_CACHE),
+                data: None,
+            },
+            system_fonts: false,
+        })
+        .unwrap();
+        assert!(compiled.succeeded(), "{:?}", compiled.diagnostics);
+        assert!(compiled.output[0].starts_with(PDF_MAGIC));
+        compiled
+    }
 
     fn body(markdown: &str) -> String {
         markdown_to_typst(markdown)
@@ -350,6 +477,8 @@ mod tests {
     #[test_case("**open", "\\*\\*open\n" ; "an_open_span_as_text")]
     #[test_case("[site](https://a.b/c?d=\"e\")", "#link(\"https://a.b/c?d=\\\"e\\\"\")[site]\n" ; "a_link")]
     #[test_case("![A chart]()", "#remark[Image\\: A chart]\n" ; "an_image_as_its_description")]
+    #[test_case("[x]()", "x\n" ; "a_link_without_a_target_as_its_label")]
+    #[test_case("[x](a\u{7}b)", "x\n" ; "a_link_to_a_control_character_as_its_label")]
     #[test_case("use `a\"b`", "use #raw(\"a\\\"b\")\n" ; "code")]
     #[test_case("Page &\\[Page\\]", "Page \\&\\[Page\\]\n" ; "markdown_escapes")]
     #[test_case("- one\n  - two\n1. three", "- one\n  - two\n1. three\n" ; "lists")]
@@ -376,6 +505,46 @@ mod tests {
             body("| A | B \\| C |\n| --- | --- |\n| 1 |"),
             "#table(columns: 2, table.header([A], [B \\| C], ), [1], [], )\n"
         );
+    }
+
+    #[test]
+    fn a_link_typst_refuses_compiles_as_its_label() {
+        let markdown = format!("[x]() and [y]({})", "a".repeat(MAX_LINK_BYTES + 1));
+        let typst = markdown_to_typst(&markdown);
+        assert!(typst.ends_with("x and y\n"), "{typst}");
+        pdf(&typst);
+    }
+
+    /// Openers that never close, each of which once searched the rest of the paragraph.
+    #[test]
+    fn finding_spans_takes_steps_in_proportion_to_the_text() {
+        let markdown = ["[", "**", "{==", "![", "*"]
+            .map(|opener| opener.repeat(OPENERS))
+            .concat();
+        PROBES.with(|probes| probes.set(0));
+        let typst = markdown_to_typst(&markdown);
+        let probes = PROBES.with(Cell::get);
+        assert!(probes <= MAX_PROBES_PER_BYTE * markdown.len(), "{probes}");
+        assert!(typst.contains("\\[\\[\\*\\*"));
+    }
+
+    /// A Word file's review through Markdown to PDF: each piece of a range across paragraphs is
+    /// highlighted, and no note breaks out of its table cell or its brackets.
+    #[test]
+    fn a_reviewed_document_compiles_to_pdf() {
+        let markdown =
+            caudra_office::convert(REVIEW_EDGES.to_vec(), Format::Docx, Output::Markdown).unwrap();
+        let typst = markdown_to_typst(&markdown);
+        for expected in [
+            "[Hosting], [#marked[EUR 40]#remark[Carol Counsel\\: per month \\| per seat]], ",
+            "Scope #marked[covers hosting]\n",
+            "#marked[and support]#remark[Eve \\`\\`\\`x\\: Does this close \\<\\<\\} early\\? \\=\\=\\} too] only\\.",
+            "Notice #marked[by post]#remark[Dan Partner\\: Registered post only\\.]\n",
+            "#inserted[#deleted[gone]#remark[deleted by Bob Reviewer\\, 2026\\-11\\-30]]",
+        ] {
+            assert!(typst.contains(expected), "{expected}\n{typst}");
+        }
+        assert_eq!(pdf(&typst).page_count, 1);
     }
 
     #[test]
