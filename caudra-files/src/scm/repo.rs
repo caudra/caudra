@@ -54,6 +54,7 @@ mod compare;
 mod conflict;
 mod hunk;
 mod merge;
+mod revision;
 mod templates;
 
 pub use compare::{
@@ -68,8 +69,10 @@ pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
 pub use merge::{MERGE_CONFLICT_FILES, MergeConflict, MergeConflictKind, Mergeability};
+pub use revision::RevisionReader;
 pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 
+pub const NOT_UTF8_SOURCE: &str = "is not a UTF-8 path, so a permission check cannot name it";
 pub const SEPARATE_REPOSITORY: &str =
     "is a separate git repository. Open it on its own to see or commit its changes";
 const LOG_LIMIT: usize = 200;
@@ -155,6 +158,8 @@ pub enum ScmError {
     NotAFolder(String),
     #[error("{TOO_LARGE_TO_COMPARE}")]
     TooLargeToCompare,
+    #[error("{} {NOT_UTF8_SOURCE}", .0.display())]
+    NotUtf8(PathBuf),
 }
 
 /// An operation git stopped partway through, which it either finishes or
@@ -1262,19 +1267,6 @@ impl Repo {
         Ok((old, self.working_bytes(relative)?))
     }
 
-    /// The path's bytes in the commit `revision` names, `None` when that
-    /// commit has no such file.
-    pub fn revision_bytes(
-        &self,
-        revision: &str,
-        relative: &str,
-    ) -> Result<Option<Vec<u8>>, ScmError> {
-        self.refuse_repository(relative)?;
-        let repo = self.open()?;
-        let mut tree = named_commit(&repo, revision)?.tree().map_err(read_error)?;
-        optional_blob(&repo, entry_id(&mut tree, relative)?)
-    }
-
     /// The path's bytes at `HEAD`, `None` when `HEAD` has no such file.
     pub fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
         let repo = self.open()?;
@@ -1355,13 +1347,7 @@ impl Repo {
     /// Refuses a path that is another repository: reading, staging or
     /// discarding it as a file would fail, or delete a whole clone.
     pub fn refuse_repository(&self, relative: &str) -> Result<(), ScmError> {
-        let path = self.workdir.join(relative);
-        let repository = fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
-            && fs::symlink_metadata(path.join(".git")).is_ok();
-        match repository {
-            true => Err(ScmError::NestedRepository(relative.to_owned())),
-            false => Ok(()),
-        }
+        nested_repository(&self.workdir, relative)
     }
 
     pub fn discard(&self, relative: &str) -> Result<(), ScmError> {
@@ -2302,44 +2288,15 @@ fn blob_text(repo: &Repository, id: Option<ObjectId>) -> Result<String, ScmError
     }
 }
 
-/// The commit `revision` names: a branch, tag, commit id, or one of those with `~`, `^` or `@{…}`
-/// after it. Each object on the way is checked by its header, so one of another kind or over the
-/// size limit is refused before it is read.
-fn named_commit<'repo>(
-    repo: &'repo Repository,
-    revision: &str,
-) -> Result<gix::Commit<'repo>, ScmError> {
-    let unknown = || ScmError::UnknownCommit(revision.to_owned());
-    let selects_commit = revision.len() <= MAX_REVISION_BYTES
-        && !revision.is_empty()
-        && !revision.starts_with(OPTION_PREFIX)
-        && revision
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || REVISION_MARKS.contains(&byte));
-    if !selects_commit {
-        return Err(unknown());
+/// Refuses `relative` when it is a separate repository inside `workdir`.
+fn nested_repository(workdir: &Path, relative: &str) -> Result<(), ScmError> {
+    let path = workdir.join(relative);
+    let repository = fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir())
+        && fs::symlink_metadata(path.join(".git")).is_ok();
+    match repository {
+        true => Err(ScmError::NestedRepository(relative.to_owned())),
+        false => Ok(()),
     }
-    let mut id = repo
-        .rev_parse_single(revision)
-        .map_err(|_| unknown())?
-        .detach();
-    for _ in 0..=MAX_TAG_LINKS {
-        let header = repo.find_header(id).map_err(read_error)?;
-        match header.kind() {
-            Kind::Blob | Kind::Tree => return Err(unknown()),
-            _ if header.size() > MAX_FILE_BYTES => return Err(ScmError::TooLarge),
-            Kind::Commit => return repo.find_commit(id).map_err(read_error),
-            Kind::Tag => {
-                id = repo
-                    .find_tag(id)
-                    .map_err(read_error)?
-                    .target_id()
-                    .map_err(read_error)?
-                    .detach();
-            }
-        }
-    }
-    Err(unknown())
 }
 
 fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u8>>, ScmError> {
@@ -3222,7 +3179,7 @@ mod tests {
         repo.stage("tracked.txt").unwrap();
         commit(tmp.path(), "second");
 
-        let at = |revision, relative| repo.revision_bytes(revision, relative);
+        let at = |revision, relative| repo.revision_reader().unwrap().bytes(revision, relative);
 
         assert_eq!(
             at("HEAD~1", "tracked.txt").unwrap(),
@@ -3245,7 +3202,10 @@ mod tests {
         git(tmp.path(), &["tag", "-a", "-m", "release", "v1"]);
 
         assert_eq!(
-            repo.revision_bytes("v1", "tracked.txt").unwrap(),
+            repo.revision_reader()
+                .unwrap()
+                .bytes("v1", "tracked.txt")
+                .unwrap(),
             Some(b"one\ntwo\n".to_vec())
         );
     }
@@ -3277,7 +3237,9 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    repo.revision_bytes(revision, "tracked.txt"),
+                    repo.revision_reader()
+                        .unwrap()
+                        .bytes(revision, "tracked.txt"),
                     Err(ScmError::UnknownCommit(_))
                 ),
                 "{revision}"

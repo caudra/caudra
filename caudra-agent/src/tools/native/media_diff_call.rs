@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use caudra_files::scm::repo::{Repo, ScmError};
+use caudra_files::scm::repo::{Repo, RevisionReader, ScmError};
 use caudra_storage::StateDir;
 use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::media::{MediaHash, MediaStore};
@@ -133,7 +133,7 @@ impl DiffCall {
         let files = smol::unblock(move || {
             let path = locate(kind, &raw, &cwd)?;
             let objects = match &against {
-                Against::Revision(_) => repository(&path)?.object_sources().map_err(scm_error)?,
+                Against::Revision(_) => history(&path)?.object_sources().to_vec(),
                 Against::File(_) | Against::Version(_) => Vec::new(),
             };
             Ok::<_, ToolError>(Files {
@@ -220,9 +220,34 @@ fn scm_error(error: ScmError) -> ToolError {
     ToolError::new(failure, error.to_string())
 }
 
-/// The repository holding the file at `path`.
-fn repository(path: &Path) -> Result<Repo, ToolError> {
-    Repo::discover(path.parent().unwrap_or(path)).map_err(scm_error)
+/// The repository holding the file at `path`, opened once to read it at revisions.
+fn history(path: &Path) -> Result<RevisionReader, ToolError> {
+    Repo::discover(path.parent().unwrap_or(path))
+        .and_then(|repo| repo.revision_reader())
+        .map_err(scm_error)
+}
+
+/// The repository holding `path`, while it reads its objects only from the `approved` places,
+/// and the file's name in it. The reader keeps the stores it was checked with, so a later change
+/// to the repository's alternates or `.git` cannot send a read elsewhere.
+fn checked_history(
+    path: &Path,
+    approved: &[PathBuf],
+) -> Result<(RevisionReader, String), ToolError> {
+    let history = history(path)?;
+    if history.object_sources() != approved {
+        return Err(ToolError::new(ToolFailure::Other, REPOSITORY_CHANGED));
+    }
+    let not_inside = || scm_error(ScmError::NotARepository(path.to_path_buf()));
+    let workdir = fs::canonicalize(history.workdir().ok_or_else(not_inside)?)
+        .map_err(|error| ToolError::new(ToolFailure::Other, error.to_string()))?;
+    let relative = path.strip_prefix(&workdir).map_err(|_| not_inside())?;
+    let relative = relative
+        .components()
+        .map(|part| part.as_os_str().to_str().ok_or_else(not_inside))
+        .collect::<Result<Vec<_>, _>>()?
+        .join("/");
+    Ok((history, relative))
 }
 
 /// The bytes of `path`, which [`locate`] keeps UTF-8 so its name in git is exact, in the commit
@@ -233,21 +258,8 @@ fn at_revision(
     revision: &str,
     approved: &[PathBuf],
 ) -> Result<Option<Vec<u8>>, ToolError> {
-    let repo = repository(path)?;
-    if repo.object_sources().map_err(scm_error)? != approved {
-        return Err(ToolError::new(ToolFailure::Other, REPOSITORY_CHANGED));
-    }
-    let workdir = fs::canonicalize(repo.workdir())
-        .map_err(|error| ToolError::new(ToolFailure::Other, error.to_string()))?;
-    let relative = path
-        .strip_prefix(&workdir)
-        .map_err(|_| scm_error(ScmError::NotARepository(path.to_path_buf())))?;
-    let relative: Vec<_> = relative
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect();
-    repo.revision_bytes(revision, &relative.join("/"))
-        .map_err(scm_error)
+    let (history, relative) = checked_history(path, approved)?;
+    history.bytes(revision, &relative).map_err(scm_error)
 }
 
 /// The stored `version` of a file of `kind`, which `session` must already show: knowing a hash
@@ -425,6 +437,7 @@ mod tests {
     use crate::tools::registry::Tool;
     use crate::tools::test_support::stub_ctx_in;
     use crate::types::{AgentEvent, Envelope, ToolDoneEvent};
+    use caudra_files::scm::repo::NOT_UTF8_SOURCE;
 
     const FLOW: &str = "flow.excalidraw";
     const OTHER: &str = "other.excalidraw";
@@ -712,6 +725,160 @@ mod tests {
             .output
             .unwrap_err();
         assert_eq!(refused, REPOSITORY_CHANGED);
+    }
+
+    /// Between the check of where the repository reads its objects from and the read, its
+    /// alternates move to a store nobody approved, or its linked worktree's `commondir` names
+    /// another repository. The read still comes from what was checked: the moved store is gone,
+    /// and the other repository's history is never read.
+    #[test_case(Retarget::Alternates ; "alternates")]
+    #[test_case(Retarget::CommonDir ; "common_dir")]
+    fn a_repository_changed_after_the_check_is_read_as_it_was_checked(retarget: Retarget) {
+        const LINKED: &str = "linked";
+        const SIDE: &str = "side";
+        let project = Project::new();
+        let elsewhere = TempDir::new().unwrap();
+        let [lender, other] = ["lender", "other"].map(|name| elsewhere.path().join(name));
+        for (repo, x) in [(&lender, 0), (&other, 80)] {
+            fs::create_dir(repo).unwrap();
+            project.git_in(repo, &["init", "-q"]);
+            fs::write(repo.join(FLOW), drawing(x)).unwrap();
+            project.git_in(repo, &["add", FLOW]);
+            project.git_in(repo, &["commit", "-q", "-m", "first"]);
+            project.git_in(repo, &["branch", SIDE]);
+        }
+        let lent = lender.join(".git");
+        let path = match retarget {
+            Retarget::Alternates => {
+                let source = lent.display().to_string();
+                project.git(&["clone", "-q", "--shared", &source, "."]);
+                project.root().join(FLOW)
+            }
+            Retarget::CommonDir => {
+                let linked = project.root().join(LINKED).display().to_string();
+                project.git_in(&lender, &["worktree", "add", "-q", &linked, SIDE]);
+                project.root().join(LINKED).join(FLOW)
+            }
+        };
+        let approved = history(&path).unwrap().object_sources().to_vec();
+
+        let (checked, relative) = checked_history(&path, &approved).unwrap();
+        match retarget {
+            Retarget::Alternates => {
+                let stolen = elsewhere.path().join("stolen");
+                fs::rename(lent.join("objects"), &stolen).unwrap();
+                fs::write(
+                    project.root().join(".git/objects/info/alternates"),
+                    format!("{}\n", stolen.display()),
+                )
+                .unwrap();
+            }
+            Retarget::CommonDir => fs::write(
+                lent.join("worktrees").join(LINKED).join("commondir"),
+                format!("{}\n", other.join(".git").display()),
+            )
+            .unwrap(),
+        }
+        let read = checked.bytes(DEFAULT_AGAINST, &relative);
+
+        match retarget {
+            Retarget::Alternates => assert!(read.is_err(), "{read:?}"),
+            Retarget::CommonDir => assert_eq!(read.unwrap(), Some(drawing(0))),
+        }
+    }
+
+    #[derive(Debug)]
+    enum Retarget {
+        Alternates,
+        CommonDir,
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_alternate_whose_name_is_not_utf8_is_refused_rather_than_asked_for_by_a_lossy_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let project = Project::new();
+        let elsewhere = TempDir::new().unwrap();
+        let lossy = elsewhere
+            .path()
+            .join(format!("lent{}", char::REPLACEMENT_CHARACTER));
+        let raw = elsewhere.path().join(OsStr::from_bytes(b"lent\xff"));
+        for lender in [&lossy, &raw] {
+            fs::create_dir(lender).unwrap();
+            project.git_in(lender, &["init", "-q"]);
+        }
+        project.git(&["init", "-q"]);
+        let mut alternates = raw.join(".git/objects").into_os_string().into_vec();
+        alternates.push(b'\n');
+        fs::write(
+            project.root().join(".git/objects/info/alternates"),
+            alternates,
+        )
+        .unwrap();
+        project.write(FLOW, &drawing(40));
+        let call = DrawingTool
+            .parse(&json!({"action": ACTION, PATH_FIELD: FLOW}))
+            .unwrap();
+
+        let refused = smol::block_on(call.preflight(&project.ctx)).err().unwrap();
+
+        assert!(
+            refused.message.ends_with(NOT_UTF8_SOURCE),
+            "{}",
+            refused.message
+        );
+    }
+
+    /// A drawing in a linked worktree or a submodule is compared with its repository's `HEAD`,
+    /// whose history lives in the main repository's git directory.
+    #[test_case(Nested::Worktree ; "a_linked_worktree")]
+    #[test_case(Nested::Submodule ; "a_submodule")]
+    fn a_drawing_in_a_nested_checkout_is_compared_with_its_head(nested: Nested) {
+        const NESTED: &str = "nested";
+        let project = Project::new();
+        let elsewhere = TempDir::new().unwrap();
+        project.git(&["init", "-q"]);
+        match nested {
+            Nested::Worktree => {
+                project.write(FLOW, &drawing(0));
+                project.git(&["add", FLOW]);
+                project.git(&["commit", "-q", "-m", "first"]);
+                project.git(&["worktree", "add", "-q", NESTED]);
+            }
+            Nested::Submodule => {
+                let lender = elsewhere.path().join("lender");
+                fs::create_dir(&lender).unwrap();
+                project.git_in(&lender, &["init", "-q"]);
+                fs::write(lender.join(FLOW), drawing(0)).unwrap();
+                project.git_in(&lender, &["add", FLOW]);
+                project.git_in(&lender, &["commit", "-q", "-m", "first"]);
+                project.git(&[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    &lender.display().to_string(),
+                    NESTED,
+                ]);
+            }
+        }
+        let path = format!("{NESTED}/{FLOW}");
+        project.write(&path, &drawing(40));
+
+        let summary = project
+            .diff(&DrawingTool, json!({"action": ACTION, PATH_FIELD: path}))
+            .unwrap();
+
+        assert!(summary.contains(MOVED), "{summary}");
+    }
+
+    #[derive(Debug)]
+    enum Nested {
+        Worktree,
+        Submodule,
     }
 
     #[test]
