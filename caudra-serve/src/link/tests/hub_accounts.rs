@@ -74,6 +74,7 @@ const FLEET_REFRESH_PATH: &str = "/api/hub-accounts/refresh";
 const HUB_READING_FIELD: &str = "hub_reading";
 const STATE_FIELD: &str = "state";
 const NOT_READ: &str = "not_read";
+const READ_STATE: &str = "read";
 const NEVER_READ_ITSELF: &str = "the hub never read its own account's quota";
 const NEVER_ASKED_NODE: &str = "the hub never asked the node to read its quota";
 /// More nodes than a refresh asks at once.
@@ -870,7 +871,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
 /// keeps the credential each read was given. A gated one answers only once
 /// the test opens its gate.
 struct ProviderQuota {
-    answer: Result<Option<Vec<QuotaWindow>>, u16>,
+    answer: Mutex<Result<Option<Vec<QuotaWindow>>, u16>>,
     asked: Mutex<Vec<AccountCredential>>,
     gate: Mutex<Option<Receiver<()>>>,
 }
@@ -878,7 +879,7 @@ struct ProviderQuota {
 impl ProviderQuota {
     fn answering(answer: Result<Option<Vec<QuotaWindow>>, u16>) -> Arc<Self> {
         Arc::new(Self {
-            answer,
+            answer: Mutex::new(answer),
             asked: Mutex::default(),
             gate: Mutex::default(),
         })
@@ -914,6 +915,8 @@ impl AccountSource for ProviderQuota {
             gate.recv().unwrap();
         }
         self.answer
+            .lock()
+            .unwrap()
             .clone()
             .map_err(|status| AgentError::api(status, PROVIDER_ANSWER.to_owned()))
     }
@@ -1067,6 +1070,25 @@ fn a_refresh_within_a_minute_of_the_last_reading_asks_no_provider_again() {
     refresh_and_wait(&rig);
 
     assert_eq!(source.asked().len(), 1);
+}
+
+/// Only windows hold the next refresh off: one right after a failed read
+/// asks the provider again.
+#[test]
+fn a_refresh_right_after_a_failed_read_asks_the_provider_again() {
+    let source = ProviderQuota::answering(Err(UNAUTHORIZED));
+    let rig = reading_hub(Arc::clone(&source));
+    vault(&rig);
+    refresh_and_wait(&rig);
+    *source.answer.lock().unwrap() = Ok(Some(five_hours_used()));
+
+    refresh_and_wait(&rig);
+
+    assert_eq!(source.asked().len(), 2);
+    assert_eq!(
+        hub_reading(&rig, SUBSCRIPTION_PROVIDER)[STATE_FIELD],
+        READ_STATE
+    );
 }
 
 /// A refresh asks only the managed nodes that may use one of the hub's

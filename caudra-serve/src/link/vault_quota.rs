@@ -47,8 +47,18 @@ enum Outcome {
 struct Entry {
     reading: bool,
     last: Option<Outcome>,
-    /// When `last` arrived, in Unix milliseconds, 0 before it did.
-    settled_at_ms: u64,
+}
+
+impl Entry {
+    /// When the provider last reported windows, in Unix milliseconds, 0 for
+    /// never: a failure or an account with no quota leaves the next refresh
+    /// free to ask again.
+    fn read_at_ms(&self) -> u64 {
+        match &self.last {
+            Some(Outcome::Read { observed_at_ms, .. }) => *observed_at_ms,
+            _ => 0,
+        }
+    }
 }
 
 /// The hub's readings, in memory only, and the refresh that renews them.
@@ -205,7 +215,7 @@ impl Refresh {
                 .into_iter()
                 .filter(|account| {
                     let entry = entries.entry(account.clone()).or_default();
-                    entry.reading = reading_due(entry.settled_at_ms, now_ms);
+                    entry.reading = reading_due(entry.read_at_ms(), now_ms);
                     entry.reading
                 })
                 .collect()
@@ -220,7 +230,6 @@ impl Refresh {
             let entry = entries.entry(account).or_default();
             entry.reading = false;
             entry.last = Some(outcome);
-            entry.settled_at_ms = now_millis();
         }
     }
 }
