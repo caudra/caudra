@@ -1,4 +1,5 @@
 use crate::decisions::DecisionEndpoint;
+use crate::embeddings::EmbeddingEndpoint;
 use crate::files;
 use crate::images::ImageEndpoint;
 use crate::providers::{
@@ -17,6 +18,7 @@ pub const SWITCHING: &str = "my-provider.switching";
 pub const ACCOUNTS: &str = "my-provider.accounts";
 pub const UPSTREAM: &str = "aperture.overrides.llmserver";
 pub const DECISION_ENDPOINT: &str = "decisions.my-endpoint";
+pub const EMBEDDING_ENDPOINT: &str = "embeddings.my-embeddings";
 pub const IMAGE_ENDPOINT: &str = "images.my-images";
 pub const PROVIDER_ORDER: &str = SWITCHING_KEY;
 const REWRITES: &str = "`caudra auth login` and `caudra auth logout` replace only the table they \
@@ -40,6 +42,9 @@ const UPSTREAM_ABOUT: &str = "Aperture routes the models of upstream providers a
 const DECISION_ENDPOINT_ABOUT: &str = "One decision endpoint, named my-endpoint here. Configuring \
      it is the consent to send decision context to it, and `/decisions model` or `caudra decisions \
      use` makes it the active one.";
+const EMBEDDING_ENDPOINT_ABOUT: &str = "One embedding endpoint, named my-embeddings here. \
+     Configuring it is the consent to send text to it, and `caudra embeddings use` makes it the \
+     active one.";
 const IMAGE_ENDPOINT_ABOUT: &str = "One image endpoint, named my-images here. Its models show on \
      the Images page of `/model` as `my-images/MODEL`.";
 const PROVIDER_ORDER_ABOUT: &str = "Lets Auto move a conversation to another provider's \
@@ -47,7 +52,7 @@ const PROVIDER_ORDER_ABOUT: &str = "Lets Auto move a conversation to another pro
      whose selection is Auto, and every move loses the prompt cache.";
 
 /// Every `providers.toml` key, on an example custom provider, an Aperture
-/// upstream, and a decision endpoint.
+/// upstream, and decision, embedding and image endpoints.
 pub fn document() -> Document {
     let file = &files::PROVIDERS;
     Document {
@@ -86,6 +91,11 @@ pub fn document() -> Document {
                 DecisionEndpoint::FIELDS,
             )
             .about(DECISION_ENDPOINT_ABOUT),
+            Table::of(
+                Header::Record(EMBEDDING_ENDPOINT.into()),
+                EmbeddingEndpoint::FIELDS,
+            )
+            .about(EMBEDDING_ENDPOINT_ABOUT),
             Table::of(Header::Record(IMAGE_ENDPOINT.into()), ImageEndpoint::FIELDS)
                 .about(IMAGE_ENDPOINT_ABOUT),
             Table::of(
@@ -119,10 +129,11 @@ mod tests {
     use serde::Serialize;
 
     use super::{
-        ACCOUNTS, DECISION_ENDPOINT, IMAGE_ENDPOINT, MODEL_DEFAULTS, MODELS, PROVIDER,
-        PROVIDER_ORDER, PURPOSES, SWITCHING, UPSTREAM, document,
+        ACCOUNTS, DECISION_ENDPOINT, EMBEDDING_ENDPOINT, IMAGE_ENDPOINT, MODEL_DEFAULTS, MODELS,
+        PROVIDER, PROVIDER_ORDER, PURPOSES, SWITCHING, UPSTREAM, document,
     };
     use crate::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionProtocol};
+    use crate::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef, EmbeddingProtocol};
     use crate::example::Render;
     use crate::images::{ImageEndpoint, ImageEndpointDef, ImageWire};
     use crate::providers::{
@@ -138,15 +149,26 @@ mod tests {
     const NUMBER: u32 = 1;
     const PRICE: f64 = 1.0;
 
+    type Resolved = (
+        serde_json::Value,
+        Vec<DecisionEndpoint>,
+        Vec<EmbeddingEndpoint>,
+        Vec<ImageEndpoint>,
+    );
+
     fn parse(render: Render) -> ProvidersConfig {
         toml::from_str(&document().render(render)).unwrap()
     }
 
     /// Endpoints compare once resolved, since an unset `allow_http` and a
     /// stated `false` are the same endpoint.
-    fn resolved(render: Render) -> (serde_json::Value, Vec<DecisionEndpoint>, Vec<ImageEndpoint>) {
+    fn resolved(render: Render) -> Resolved {
         let mut config = parse(render);
         let decisions = mem::take(&mut config.decisions)
+            .iter()
+            .map(|(name, def)| def.resolve(name).unwrap())
+            .collect();
+        let embeddings = mem::take(&mut config.embeddings)
             .iter()
             .map(|(name, def)| def.resolve(name).unwrap())
             .collect();
@@ -154,7 +176,12 @@ mod tests {
             .iter()
             .map(|(name, def)| def.resolve(name).unwrap())
             .collect();
-        (serde_json::to_value(config).unwrap(), decisions, images)
+        (
+            serde_json::to_value(config).unwrap(),
+            decisions,
+            embeddings,
+            images,
+        )
     }
 
     fn names(path: &str) -> BTreeSet<String> {
@@ -208,6 +235,7 @@ mod tests {
         let reference = parse(Render::Reference);
         assert!(reference.providers.is_empty());
         assert!(reference.decisions.is_empty());
+        assert!(reference.embeddings.is_empty());
         assert!(reference.images.is_empty());
         assert!(reference.switching.is_none());
     }
@@ -267,6 +295,14 @@ mod tests {
             allow_http: Some(true),
             images: Some(true),
         };
+        let embedding_endpoint = EmbeddingEndpointDef {
+            protocol: EmbeddingProtocol::OpenAI,
+            base_url: TEXT.into(),
+            model: TEXT.into(),
+            dimensions: Some(NUMBER),
+            api_key_env: Some(TEXT.into()),
+            allow_http: Some(true),
+        };
         let image_endpoint = ImageEndpointDef {
             wire: ImageWire::Openai,
             base_url: TEXT.into(),
@@ -283,6 +319,7 @@ mod tests {
         assert_eq!(names(ACCOUNTS), keys(account));
         assert_eq!(names(UPSTREAM), keys(upstream));
         assert_eq!(names(DECISION_ENDPOINT), keys(endpoint));
+        assert_eq!(names(EMBEDDING_ENDPOINT), keys(embedding_endpoint));
         assert_eq!(names(IMAGE_ENDPOINT), keys(image_endpoint));
         assert_eq!(
             names(PROVIDER_ORDER),

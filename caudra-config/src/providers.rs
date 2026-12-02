@@ -22,9 +22,10 @@ use caudra_storage::thinking::ReasoningOptions;
 use crate::atomic_file::{self, AtomicFileError, Locking};
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
 use crate::decisions::{DECISIONS_TABLE, DecisionEndpointDef};
+use crate::embeddings::{EMBEDDINGS_TABLE, EmbeddingEndpointDef};
 use crate::images::{IMAGES_TABLE, ImageEndpointDef};
 use crate::interpolation::{self, Lookup};
-use crate::migration::{self, ConfigFormat, MigrationError, ReadError};
+use crate::migration::{self, ConfigFormat, MigrationError, ReadError, Step, Upgrade};
 use crate::toml_document::{merge_item, to_table};
 use crate::{ConfigField, ConfigValue};
 
@@ -40,13 +41,20 @@ pub use accounts::{
 };
 
 pub const PROVIDERS_FILE: &str = "providers.toml";
-pub(crate) const PROVIDERS_VERSION: u32 = 1;
+pub(crate) const PROVIDERS_VERSION: u32 = 2;
 pub const PROVIDERS_FORMAT: ConfigFormat = ConfigFormat {
     file: PROVIDERS_FILE,
     latest: PROVIDERS_VERSION,
-    steps: &[],
+    steps: &[Step {
+        from: 1,
+        why: None,
+        apply: upgrade_from_1,
+    }],
     requires_version: false,
 };
+/// Why a version 1 file with a provider named `embeddings` stops the upgrade:
+/// renaming it would strand its saved keys and every model that names it.
+const EMBEDDINGS_PROVIDER_REFUSED: &str = "version 2 keeps embedding endpoints under `[embeddings]`, so a provider can no longer be named `embeddings`: rename that provider and the models that name it, then start Caudra again";
 const BAD_CONFIG_EXIT_CODE: i32 = 2;
 /// The only built-in that reads `enable_free_models`.
 const OPENCODE_SLUG: &str = "opencode";
@@ -632,8 +640,8 @@ pub enum ProviderSlugError {
 }
 
 /// Slug for a new custom provider. Top-level keys of `providers.toml` are
-/// slugs, so the file's own `version`, `decisions`, `images`, and `switching` keys
-/// cannot be one.
+/// slugs, so the file's own `version`, `decisions`, `embeddings`, `images`, and
+/// `switching` keys cannot be one.
 pub fn custom_provider_slug(name: &str) -> Result<String, ProviderSlugError> {
     let slug = slugify(name);
     match slug.as_str() {
@@ -643,6 +651,9 @@ pub fn custom_provider_slug(name: &str) -> Result<String, ProviderSlugError> {
         }),
         DECISIONS_TABLE => Err(ProviderSlugError::Reserved {
             key: DECISIONS_TABLE,
+        }),
+        EMBEDDINGS_TABLE => Err(ProviderSlugError::Reserved {
+            key: EMBEDDINGS_TABLE,
         }),
         IMAGES_TABLE => Err(ProviderSlugError::Reserved { key: IMAGES_TABLE }),
         SWITCHING_KEY => Err(ProviderSlugError::Reserved { key: SWITCHING_KEY }),
@@ -1151,6 +1162,9 @@ pub struct ProvidersConfig {
     /// Named decision endpoints, `[decisions.<name>]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub decisions: BTreeMap<String, DecisionEndpointDef>,
+    /// Named embedding endpoints, `[embeddings.<name>]`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub embeddings: BTreeMap<String, EmbeddingEndpointDef>,
     /// Named image endpoints, `[images.<name>]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub images: BTreeMap<String, ImageEndpointDef>,
@@ -1536,6 +1550,30 @@ impl EndpointTable for DecisionEndpointDef {
     }
 }
 
+impl EndpointTable for EmbeddingEndpointDef {
+    const TABLE: &'static str = EMBEDDINGS_TABLE;
+
+    fn entries(config: &ProvidersConfig) -> &BTreeMap<String, Self> {
+        &config.embeddings
+    }
+
+    fn entries_mut(config: &mut ProvidersConfig) -> &mut BTreeMap<String, Self> {
+        &mut config.embeddings
+    }
+}
+
+/// Version 2 reserves `embeddings` for embedding endpoints. Version 1 read
+/// that key as a custom provider, which this upgrade refuses to guess about.
+fn upgrade_from_1(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    if upgrade.document().contains_key(EMBEDDINGS_TABLE) {
+        return Err(MigrationError::Refused {
+            file: PROVIDERS_FILE,
+            reason: EMBEDDINGS_PROVIDER_REFUSED,
+        });
+    }
+    Ok(())
+}
+
 /// What the file held for an entry before an edit, as serde renders it.
 fn rendered(previous: Option<&impl Serialize>) -> Result<Option<Item>, toml::ser::Error> {
     previous
@@ -1706,6 +1744,7 @@ mod tests {
     use super::*;
     use crate::config_version::ConfigVersionError;
     use crate::decisions::DECISION_PRESETS;
+    use crate::embeddings::EmbeddingPreset;
     use test_case::test_case;
 
     const UNKNOWN_PURPOSE: &str = "unknown variant `compaction`";
@@ -2251,6 +2290,7 @@ best = "gpt-4.1"
     #[test_case(" -- ", Err(ProviderSlugError::Empty) ; "separators_only")]
     #[test_case(" Version ", Err(ProviderSlugError::Reserved { key: CONFIG_VERSION_KEY }) ; "reserved_after_slugify")]
     #[test_case("Decisions", Err(ProviderSlugError::Reserved { key: DECISIONS_TABLE }) ; "decisions_reserved")]
+    #[test_case("Embeddings", Err(ProviderSlugError::Reserved { key: EMBEDDINGS_TABLE }) ; "embeddings_reserved")]
     #[test_case("Images", Err(ProviderSlugError::Reserved { key: IMAGES_TABLE }) ; "images_reserved")]
     #[test_case("Switching", Err(ProviderSlugError::Reserved { key: SWITCHING_KEY }) ; "switching_reserved")]
     fn custom_provider_slug_refuses_unusable_names(
@@ -2317,7 +2357,7 @@ best = "gpt-4.1"
     }
 
     const EDITED_FILE: &str = r#"# providers I use
-version = 1
+version = 2
 
 # my proxy, keep this note
 [proxy]
@@ -2360,6 +2400,36 @@ protocol = "anthropic"
     }
 
     #[test]
+    fn a_version_1_provider_named_embeddings_stops_the_upgrade() {
+        const VERSION_1: &str = "version = 1\n[embeddings]\nprotocol = \"openai\"\n";
+
+        let error = migration::upgrade_text(VERSION_1.into(), &PROVIDERS_FORMAT).unwrap_err();
+
+        assert!(
+            error.to_string().contains(EMBEDDINGS_PROVIDER_REFUSED),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn embedding_endpoints_round_trip_beside_providers() {
+        const VERSION_1: &str = "[untouched]\nprotocol = \"anthropic\"\n";
+        const NAME: &str = "local";
+        let mut file = ProvidersFile::parse(VERSION_1).unwrap();
+        let def = EmbeddingPreset::find("ollama").unwrap().def();
+
+        file.upsert_endpoint(NAME, &def).unwrap();
+        let reparsed = ProvidersFile::parse(&file.render()).unwrap();
+
+        assert_eq!(reparsed.endpoints::<EmbeddingEndpointDef>()[NAME], def);
+        assert!(reparsed.get(EMBEDDINGS_TABLE).is_none());
+        assert_eq!(reparsed.config.providers.len(), 1);
+        let mut file = reparsed;
+        assert!(file.remove_endpoint::<EmbeddingEndpointDef>(NAME));
+        assert!(!file.render().contains(EMBEDDINGS_TABLE));
+    }
+
+    #[test]
     fn image_endpoints_are_not_providers() {
         let file = ProvidersFile::parse(
             "[images.together]\nwire = \"openai\"\nbase_url = \"https://api.together.xyz/v1\"\napi_key_env = \"TOGETHER_API_KEY\"\nmodels = [\"black-forest-labs/FLUX.2-pro\"]\n\n[untouched]\nprotocol = \"anthropic\"\n",
@@ -2386,13 +2456,13 @@ protocol = "anthropic"
     }
 
     #[test_case(
-        "version = 1\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\n",
-        "version = 1\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\ndefault_model = \"model\"\n";
+        "version = 2\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\n",
+        "version = 2\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\ndefault_model = \"model\"\n";
         "table"
     )]
     #[test_case(
-        "version = 1\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1' } # inline note\n",
-        "version = 1\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1', default_model = \"model\" } # inline note\n";
+        "version = 2\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1' } # inline note\n",
+        "version = 2\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1', default_model = \"model\" } # inline note\n";
         "inline_table"
     )]
     fn a_provider_edit_changes_only_the_edited_key(source: &str, expected: &str) {
@@ -2553,7 +2623,7 @@ protocol = "anthropic"
     /// is refused rather than writing over the first.
     #[test]
     fn a_save_after_another_edit_since_the_read_is_refused() {
-        const ON_DISK: &str = "version = 1\n";
+        const ON_DISK: &str = "version = 2\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
         fs::write(&path, ON_DISK).unwrap();
@@ -2583,15 +2653,18 @@ protocol = "anthropic"
 
     #[test]
     fn a_save_over_a_file_behind_its_format_is_refused() {
-        const ON_DISK: &str = "version = 1\n[local]\nprotocol = \"openai\"\n";
+        const ON_DISK: &str = "version = 2\n[local]\nprotocol = \"openai\"\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
         fs::write(&path, ON_DISK).unwrap();
         let mut file = ProvidersFile::parse(ON_DISK).unwrap();
 
-        let error = file
-            .save_to(&path, &crate::migration::tests_support::BEHIND)
-            .unwrap_err();
+        let ahead = ConfigFormat {
+            latest: PROVIDERS_VERSION + 1,
+            ..PROVIDERS_FORMAT
+        };
+
+        let error = file.save_to(&path, &ahead).unwrap_err();
 
         assert!(
             matches!(

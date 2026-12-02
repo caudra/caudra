@@ -48,6 +48,13 @@ pub(crate) fn parse_base_url(base_url: &str, allow_http: bool) -> Result<Url, Ba
     Ok(url)
 }
 
+/// Whether `base_url` parses only with `allow_http`, which is when login
+/// flows ask for consent.
+pub(crate) fn needs_allow_http(base_url: &str) -> bool {
+    parse_base_url(base_url, false) == Err(BaseUrlError::PlainHttp)
+        && parse_base_url(base_url, true).is_ok()
+}
+
 /// Whether `variable` is an environment variable name rather than a credential.
 pub(crate) fn is_env_name(variable: &str) -> bool {
     let mut bytes = variable.bytes();
@@ -142,7 +149,7 @@ pub(crate) fn resolve_api_key(
 mod tests {
     use test_case::test_case;
 
-    use super::{BaseUrlError, parse_base_url};
+    use super::{BaseUrlError, needs_allow_http, parse_base_url};
 
     #[test_case("https://api.example.com/v1", false, Ok(()) ; "https")]
     #[test_case("http://127.0.0.1:8080/v1", false, Ok(()) ; "loopback_http")]
@@ -155,5 +162,13 @@ mod tests {
     #[test_case("https://api.example.com/v1?key=1", false, Err(BaseUrlError::Invalid) ; "query")]
     fn base_url_rules(base_url: &str, allow_http: bool, expected: Result<(), BaseUrlError>) {
         assert_eq!(parse_base_url(base_url, allow_http).map(drop), expected);
+    }
+
+    #[test_case("http://192.0.2.1/v1", true ; "remote_http")]
+    #[test_case("http://127.0.0.1/v1", false ; "loopback")]
+    #[test_case("https://api.example.com", false ; "https")]
+    #[test_case("ftp://192.0.2.1", false ; "invalid")]
+    fn consent_is_asked_only_for_remote_http(base_url: &str, expected: bool) {
+        assert_eq!(needs_allow_http(base_url), expected);
     }
 }

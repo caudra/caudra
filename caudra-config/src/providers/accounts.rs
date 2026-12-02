@@ -698,7 +698,7 @@ mod tests {
     const API_COMMENT: &str = "# api note";
     const OTHER_TABLE: &str = "[openai]\nbase_url = \"https://openai.example/v1\"\n";
     const EDITED_FILE: &str = r#"# providers I use
-version = 1
+version = 2
 
 # my anthropic setup
 [anthropic]

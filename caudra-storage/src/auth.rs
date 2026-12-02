@@ -25,6 +25,7 @@ const REFRESH_FIELD: &str = "refresh";
 const REDACTED: &str = "<redacted>";
 const WORKCELL_AUTH_DIR: &str = "workcell";
 const DECISION_AUTH_DIR: &str = "decisions";
+const EMBEDDING_AUTH_DIR: &str = "embeddings";
 const IMAGE_AUTH_DIR: &str = "images";
 const WORKCELL_CREDENTIAL_VERSION: u32 = 1;
 const WORKCELL_CREDENTIAL_FILE_MAX_BYTES: usize = MAX_WORKCELL_BEARER_TOKEN_BYTES + 1024;
@@ -680,6 +681,25 @@ pub fn save_decision_credentials(
 
 pub fn delete_decision_credentials(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
     delete_named_credentials(dir, DECISION_AUTH_DIR, name)
+}
+
+pub fn load_embedding_credentials(
+    dir: &StateDir,
+    name: &str,
+) -> Result<Option<ProviderCredentials>, StorageError> {
+    load_named_credentials(dir, EMBEDDING_AUTH_DIR, name)
+}
+
+pub fn save_embedding_credentials(
+    dir: &StateDir,
+    name: &str,
+    api_key: &str,
+) -> Result<(), StorageError> {
+    save_named_credentials(dir, EMBEDDING_AUTH_DIR, name, api_key)
+}
+
+pub fn delete_embedding_credentials(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
+    delete_named_credentials(dir, EMBEDDING_AUTH_DIR, name)
 }
 
 /// The key saved for an image backend, such as `bfl` or a custom
