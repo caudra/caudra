@@ -1,13 +1,13 @@
 ---
 title: "Documents"
-description: "Ask the agent for PDFs that Typst typesets: reports, letters, invoices, CVs, slides and papers, from templates, compiled on your machine. The agent also reads, takes apart and compares PDFs."
+description: "Ask the agent for PDFs that Typst typesets: reports, letters, invoices, CVs, slides and papers, from templates, compiled on your machine. The agent also reads, takes apart and compares PDFs, and reads Word, PowerPoint and Excel files with their tracked changes and comments."
 ---
 
 [Typst](https://typst.app) is a typesetting language. A `.typ` file is plain text with markup, code and math, and Typst compiles it to a PDF. Caudra has Typst 0.15.1 built in, so you install nothing. Every compile runs on your machine.
 
 Use it when the result you want is a PDF with a real layout: a report with a title page and a table of contents, a letter, an invoice that adds up its lines, a CV, slides, or a paper with math and a bibliography. The agent edits the `.typ` source with its file tools as it edits code, and you can review and revert those edits like any other.
 
-Typst reads and writes no Word or PowerPoint files. To change an existing `.docx` or `.pptx`, edit it in the program that made it.
+Typst reads and writes no Word or PowerPoint files. The agent can [read them](#read-word-powerpoint-and-excel-files), but to change an existing `.docx` or `.pptx`, edit it in the program that made it.
 
 ## Ask for a document
 
@@ -121,6 +121,44 @@ It follows the `typst/from-pdf` page of the [typst skill](/docs/skills/#typst). 
 
 The result is close to the original, but not identical, because fonts, line breaks and spacing differ a little. A long document takes many rounds, so the agent rebuilds the first few pages and asks before it goes on. Rebuild only documents that you have the right to edit.
 
+## Read Word, PowerPoint and Excel files
+
+The agent reads Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`) and Excel (`.xlsx`, `.xls`) files as Markdown:
+
+```text
+Summarize the tracked changes and open comments in contract.docx.
+```
+
+`file_read` returns a converted copy of the document with line numbers, under a note that says it is for reading only. It does the same for PDFs, one section per page. `file_edit`, `file_write` and `file_apply_patch` refuse these files, because a text edit would break them, and reading the converted copy does not count as reading the file before an edit.
+
+The [`docs` calls in `code`](/docs/code/#docs) do more:
+
+- `docs.read` returns the document as Markdown or plain text.
+- `docs.info` returns the format, the number of pages, slides or sheets, the title and author, and for a `.docx` file how many comments and tracked changes it holds.
+- `docs.convert` writes the document as a new Markdown file or PDF in the project. It asks before it writes, and it never replaces a file.
+
+A slide deck reads as one section per slide, with its speaker notes below it. A workbook reads as one table per sheet, with each cell's value rather than its formula. Pictures keep only their description.
+
+### Tracked changes and comments
+
+In a `.docx` file, tracked changes and comments show where they are, in [CriticMarkup](https://github.com/CriticMarkup/CriticMarkup-toolkit):
+
+| Markup | Meaning |
+|--------|---------|
+| `{++text++}{>>inserted by Ana Lima, 2026-11-03<<}` | Text Ana inserted on that day |
+| `{--text--}{>>deleted by Ana Lima<<}` | Text Ana deleted. The date shows when the file has it |
+| `{--text--}{>>moved away by Ana Lima<<}` and `{++text++}{>>moved here by Ana Lima<<}` | Text Ana moved, at its old place and its new one |
+| `{==text==}{>>Ana Lima: Check this figure<<}` | A comment on the marked text |
+| `{>>Ben Ode (reply): Fixed<<}` | A reply, after the comment it answers |
+
+Neighbouring changes of one kind by the same person on the same day show as one. Formatting changes are only counted by `docs.info`. Tracked changes in headers, footers and footnotes show as accepted, and a comment in one of them follows the document in a paragraph of its own.
+
+### Converting to PDF
+
+`docs.convert` with `to: "pdf"` typesets the Markdown with Typst on A4 pages. Headings, paragraphs, lists, tables, links, bold and italic carry over. Insertions show underlined in green, deletions struck through in red, and comments in grey brackets. The layout, fonts, colours, pictures, headers and footers of the original do not carry over. For a PDF that looks like the original, export it from Word, PowerPoint or Excel.
+
+Caudra reads Office files in a separate process that gets 60 seconds and 2 GiB of memory, as it does PDFs. It refuses a file that needs a password. The agent cannot create or change Office files.
+
 ## In the web UI (experimental)
 
 The [web UI](/docs/serve/) of the experimental `caudra serve` shows a live preview of Typst documents, and [compares two versions of a PDF](/docs/serve/#files-and-changes-experimental) page by page.
@@ -150,6 +188,8 @@ To start a document from a template, open **New tab**, then **Typst document…*
 | Images written by one `pdf.images` call | 200 |
 | Pages of each PDF in one `pdf.diff` call | 200 |
 | Each PDF in a web UI diff | 64 MiB and 200 pages |
+| One Office file that `docs` calls or `file_read` read | 256 MiB, 60 seconds and 2 GiB of memory |
+| Text one `docs.read` call returns | 2 MiB |
 
 ## Typst version
 

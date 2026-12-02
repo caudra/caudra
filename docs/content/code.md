@@ -347,6 +347,7 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await drawing.<action>(...)` | `drawing` |
 | `await typst.<action>(...)` | `typst` |
 | `await pdf.<action>(...)` | `pdf` |
+| `await docs.<action>(...)` | `docs` |
 | `await host.environment()` | `execution_environment` |
 | `await automation.<action>(...)` | `automation` |
 | `await browser.<action>(...)` | `browser` |
@@ -378,6 +379,12 @@ Each call compiles the whole document in a separate process that gets 60 seconds
 The `pdf` calls read PDF files in the project. `pdf.info(path)` returns the page count, metadata, bookmarks, and each page's size, fonts, and a `scanned` hint. `pdf.text(path, { pages, positions, blocks })` returns each page's text in drawing order. `positions` adds the box of each text run, the glyphs that follow each other on one baseline, and a line can hold several runs. `blocks` adds paragraphs and headings with their font, size, bold, and italic. `pdf.render(path, { pages, ppi })` draws up to 8 pages as images that the model sees after the `code` result, and writes nothing. `pdf.images(path, { page, out })` writes a page's images into the folder `out`, never over a file. `pdf.diff(a, b, { pages })` pairs the pages of two PDFs by their text and returns each changed pair's word changes, the boxes of the areas that differ, and the share of the area that changed. Positions are in points from the page's top left corner.
 
 Each call reads its PDFs in a separate process that gets 60 seconds and 2 GiB of memory, and asks as a file read of each PDF does. `pdf.images` also asks as a file write of each image, and is refused in plan mode. Page images count toward the 20 images a `code` run shows. A PDF that needs a password cannot be read. `help("pdf")` lists what each call returns, and [Documents](/docs/documents/#read-and-compare-pdfs) shows what to ask for.
+
+### Docs
+
+The `docs` calls read Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`) and Excel (`.xlsx`, `.xls`) files in the project. `docs.read(path, { format })` returns `{ text, format, cut }`, the document as `"markdown"` or `"text"`, up to 2 MiB. In a `.docx` file, tracked changes and comments show in [CriticMarkup](/docs/documents/#tracked-changes-and-comments). `docs.info(path)` returns the format, the page, slide or sheet count, the title, author and dates, and for a `.docx` file the number of comments, insertions, deletions and formatting changes. `docs.convert(path, { to, out })` writes the document as `"markdown"` or `"pdf"`, beside it unless `out` names another path in the project, and never over a file.
+
+Each call reads the document in a separate process that gets 60 seconds and 2 GiB of memory, and asks as a file read of the document does. `docs.convert` also asks as a file write, and is refused in plan mode. The format comes from the file's contents, so a misnamed file still reads. A document that needs a password cannot be read. `help("docs")` lists what each call returns.
 
 ## pstack scripts
 
