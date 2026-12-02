@@ -40,6 +40,19 @@ Governing law is Portugal.{>>Dan Partner: SECONDCOMMENT Is this the right jurisd
 const DOCUMENT_PART: &str = "word/document.xml";
 const COMMENTS_PART: &str = "word/comments.xml";
 const COMMENTS_EXTENDED_PART: &str = "word/commentsExtended.xml";
+const PACKAGE_RELATIONSHIPS: &str = "_rels/.rels";
+const DOCUMENT_RELATIONSHIPS: &str = "word/_rels/document.xml.rels";
+const RELATIONSHIPS_END: &str = "</Relationships>";
+const COMMENTS_EXTENDED_RELATIONSHIP: &str = r#"<Relationship Id="rId90" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/>"#;
+/// Where [`relocated`] keeps the main part and the comments part, and the name its relationship
+/// gives the comments part, in another case.
+const RELOCATED_DOCUMENT: &str = "content/main.xml";
+const RELOCATED_RELATIONSHIPS: &str = "content/_rels/main.xml.rels";
+const RELOCATED_COMMENTS: &str = "Notes/Remarks.xml";
+const RELOCATED_COMMENTS_TARGET: &str = "../notes/remarks.xml";
+const STALE_DOCUMENT: &str = "<w:document/>";
+/// A name as long as [`DOCUMENT_PART`], which an archive's bytes can be changed to name it.
+const TWIN_DOCUMENT: &str = "word/documenX.xml";
 const WORD_NAMESPACES: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml""#;
 /// Carol's comment on the fee, answered by Ben, and Dan's on the governing law.
 const THREADED_COMMENTS: &str = r#"<w:comment w:id="0" w:author="Carol Counsel"><w:p w14:paraId="0A000001"><w:r><w:t>Please confirm</w:t></w:r></w:p><w:p w14:paraId="0A000002"><w:r><w:t xml:space="preserve">with   finance.</w:t></w:r></w:p></w:comment><w:comment w:id="1" w:author="Dan Partner"><w:p w14:paraId="0A000003"><w:r><w:t>Right jurisdiction?</w:t></w:r></w:p></w:comment><w:comment w:id="2" w:author="Ben Ode"><w:p w14:paraId="0A000004"><w:r><w:t>Finance agreed &amp; signed.</w:t></w:r></w:p></w:comment>"#;
@@ -81,16 +94,20 @@ fn with_parts(base: &[u8], parts: &[(&str, &[u8])]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-/// The main part of [`REVIEW`].
-fn review_document() -> String {
+/// The part `name` of [`REVIEW`].
+fn review_part(name: &str) -> String {
     let mut archive = ZipArchive::new(Cursor::new(REVIEW)).unwrap();
-    let mut document = String::new();
+    let mut part = String::new();
     archive
-        .by_name(DOCUMENT_PART)
+        .by_name(name)
         .unwrap()
-        .read_to_string(&mut document)
+        .read_to_string(&mut part)
         .unwrap();
-    document
+    part
+}
+
+fn review_document() -> String {
+    review_part(DOCUMENT_PART)
 }
 
 #[test_case(Output::Markdown, REVIEW_MARKDOWN ; "markdown")]
@@ -127,11 +144,16 @@ fn neighbouring_changes_by_one_person_read_as_one() {
 fn a_reply_follows_the_comment_it_answers() {
     let comments = format!("<w:comments {WORD_NAMESPACES}>{THREADED_COMMENTS}</w:comments>");
     let extended = format!("<w15:commentsEx {WORD_NAMESPACES}>{REPLY}</w15:commentsEx>");
+    let relationships = review_part(DOCUMENT_RELATIONSHIPS).replace(
+        RELATIONSHIPS_END,
+        &format!("{COMMENTS_EXTENDED_RELATIONSHIP}{RELATIONSHIPS_END}"),
+    );
     let docx = with_parts(
         REVIEW,
         &[
             (COMMENTS_PART, comments.as_bytes()),
             (COMMENTS_EXTENDED_PART, extended.as_bytes()),
+            (DOCUMENT_RELATIONSHIPS, relationships.as_bytes()),
         ],
     );
     let markdown = markdown(&docx, Format::Docx);
@@ -140,6 +162,58 @@ fn a_reply_follows_the_comment_it_answers() {
         info(docx, Format::Docx).unwrap().review.unwrap().comments,
         3
     );
+}
+
+/// [`REVIEW`] with its main part and comments part where their relationships say, and stale parts
+/// where they were.
+#[test]
+fn the_parts_read_are_the_ones_the_relationships_name() {
+    let package = review_part(PACKAGE_RELATIONSHIPS)
+        .replace(DOCUMENT_PART, &format!("/{RELOCATED_DOCUMENT}"));
+    let relationships = review_part(DOCUMENT_RELATIONSHIPS)
+        .replace(r#"Target=""#, r#"Target="../word/"#)
+        .replace("../word/comments.xml", RELOCATED_COMMENTS_TARGET);
+    let docx = with_parts(
+        REVIEW,
+        &[
+            (PACKAGE_RELATIONSHIPS, package.as_bytes()),
+            (RELOCATED_DOCUMENT, review_document().as_bytes()),
+            (RELOCATED_RELATIONSHIPS, relationships.as_bytes()),
+            (RELOCATED_COMMENTS, review_part(COMMENTS_PART).as_bytes()),
+            (DOCUMENT_PART, STALE_DOCUMENT.as_bytes()),
+            (COMMENTS_PART, b""),
+        ],
+    );
+    assert_eq!(markdown(&docx, Format::Docx), REVIEW_MARKDOWN);
+    assert_eq!(
+        info(docx, Format::Docx).unwrap().review,
+        Some(Review {
+            comments: 2,
+            insertions: 1,
+            deletions: 1,
+            formatting_changes: 0
+        })
+    );
+}
+
+/// An archive with two main parts, which office_oxide refuses, and where reading one would hide
+/// the other.
+#[test]
+fn two_entries_of_one_name_are_refused() {
+    let mut docx = with_parts(REVIEW, &[(TWIN_DOCUMENT, STALE_DOCUMENT.as_bytes())]);
+    let twins: Vec<usize> = memmem::find_iter(&docx, TWIN_DOCUMENT.as_bytes()).collect();
+    for at in twins {
+        docx[at..at + TWIN_DOCUMENT.len()].copy_from_slice(DOCUMENT_PART.as_bytes());
+    }
+    for refused in [
+        info(docx.clone(), Format::Docx).map(drop),
+        convert(docx, Format::Docx, Output::Markdown).map(drop),
+    ] {
+        assert!(
+            matches!(refused, Err(OfficeError::Malformed(_))),
+            "{refused:?}"
+        );
+    }
 }
 
 #[test]

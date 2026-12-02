@@ -18,7 +18,10 @@
 //! document. So before it reads the document, [`mark`] rewrites its main part: a deletion becomes
 //! an insertion office_oxide keeps, and a marker run, text no document holds, goes where each
 //! change and comment range starts and ends. The comments part is emptied. [`Marks::render`] then
-//! replaces each marker in office_oxide's answer with the notation.
+//! replaces each marker in office_oxide's answer with the notation. The main part and the
+//! comments parts are the ones office_oxide reads: found through the package's relationships, or
+//! the main part without them through its content type, in the entry of their name or else the
+//! first whose name matches it in any case.
 //!
 //! [CriticMarkup]: https://github.com/CriticMarkup/CriticMarkup-toolkit
 
@@ -35,9 +38,40 @@ use serde::{Deserialize, Serialize};
 use crate::package::Package;
 use crate::{MAX_XML_DEPTH, OfficeError};
 
-const DOCUMENT_PART: &str = "word/document.xml";
-const COMMENTS_PART: &str = "word/comments.xml";
-const COMMENTS_EXTENDED_PART: &str = "word/commentsExtended.xml";
+const PACKAGE_RELATIONSHIPS: &str = "_rels/.rels";
+const CONTENT_TYPES: &str = "[Content_Types].xml";
+/// Where the relationships of a part are: this folder beside it, in a file of its name with this
+/// extension.
+const RELATIONSHIPS_FOLDER: &str = "_rels/";
+const RELATIONSHIPS_EXTENSION: &str = ".rels";
+const FOLDER_SEPARATOR: char = '/';
+const PARENT_FOLDER: &str = "..";
+const SAME_FOLDER: &str = ".";
+const RELATIONSHIP: &str = "Relationship";
+const TYPE: &str = "Type";
+const TARGET: &str = "Target";
+const TARGET_MODE: &str = "TargetMode";
+const EXTERNAL: &str = "External";
+const OVERRIDE: &str = "Override";
+const PART_NAME: &str = "PartName";
+const CONTENT_TYPE: &str = "ContentType";
+/// The prefix of a strict document's relationship types, read as [`TRANSITIONAL_RELATIONSHIPS`].
+const STRICT_RELATIONSHIPS: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/";
+const TRANSITIONAL_RELATIONSHIPS: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+const MAIN_RELATIONSHIP: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+const COMMENTS_RELATIONSHIP: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments";
+const COMMENTS_EXTENDED_RELATIONSHIP: &str =
+    "http://schemas.microsoft.com/office/2011/relationships/commentsExtended";
+/// The content types of a DOCX file's main part: a document or a template, with or without macros.
+const MAIN_CONTENT_TYPES: &[&str] = &[
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+    "application/vnd.ms-word.document.macroEnabled.main+xml",
+    "application/vnd.ms-word.template.macroEnabledTemplate.main+xml",
+];
 /// The comments part office_oxide reads in place of the document's, with no comment to list.
 const EMPTY_COMMENTS: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
 const PARAGRAPH: &str = "p";
@@ -122,7 +156,16 @@ pub struct Review {
 pub(crate) struct Marked {
     pub(crate) review: Review,
     pub(crate) marks: Marks,
+    /// The entries of the parts read, none when the file has no main part.
+    parts: Option<Parts>,
     document: Vec<u8>,
+}
+
+/// The entries of a DOCX file's main part and comments parts.
+struct Parts {
+    document: String,
+    comments: Option<String>,
+    comments_extended: Option<String>,
 }
 
 /// What each marker in a marked document stands for.
@@ -173,32 +216,38 @@ enum Token<'a> {
 /// Reads the comments and tracked changes of the DOCX archive `bytes` and marks its main part.
 pub(crate) fn mark(bytes: &[u8]) -> Result<Marked, OfficeError> {
     let mut package = Package::open(bytes)?;
-    let comments = match package.read(COMMENTS_PART)? {
-        Some(markup) => {
-            let extended = package.read(COMMENTS_EXTENDED_PART)?;
-            comments(&markup, extended.as_deref())?
-        }
-        None => Vec::new(),
-    };
-    let Some(markup) = package.read(DOCUMENT_PART)? else {
+    let Some(parts) = parts(&mut package)? else {
         return Ok(Marked {
-            review: Review {
-                comments: comments.len(),
-                ..Review::default()
-            },
+            review: Review::default(),
             marks: Marks {
                 changes: Vec::new(),
-                comments,
+                comments: Vec::new(),
             },
+            parts: None,
             document: Vec::new(),
         });
     };
+    let comments = match &parts.comments {
+        Some(part) => {
+            let markup = package.read(part)?.unwrap_or_default();
+            let extended = match &parts.comments_extended {
+                Some(extended) => package.read(extended)?.map(|markup| (extended, markup)),
+                None => None,
+            };
+            let extended = extended
+                .as_ref()
+                .map(|(part, markup)| (part.as_str(), markup.as_slice()));
+            comments(part, &markup, extended)?
+        }
+        None => Vec::new(),
+    };
+    let markup = package.read(&parts.document)?.unwrap_or_default();
     let ids = comments
         .iter()
         .enumerate()
         .map(|(index, comment)| (comment.id.as_str(), index))
         .collect();
-    let mut rewriter = Rewriter::new(&ids);
+    let mut rewriter = Rewriter::new(&parts.document, &ids);
     rewriter.run(&markup)?;
     let Rewriter {
         writer,
@@ -210,22 +259,158 @@ pub(crate) fn mark(bytes: &[u8]) -> Result<Marked, OfficeError> {
     Ok(Marked {
         review,
         marks: Marks { changes, comments },
+        parts: Some(parts),
         document: writer.into_inner(),
     })
+}
+
+/// The entries of the main part and comments parts of the DOCX `package`, none without a main
+/// part.
+fn parts(package: &mut Package) -> Result<Option<Parts>, OfficeError> {
+    let [main] = match read(package, PACKAGE_RELATIONSHIPS)? {
+        Some((entry, markup)) => targets(&entry, &markup, "", [MAIN_RELATIONSHIP])?,
+        None => [None],
+    };
+    let main = match main {
+        Some(main) => Some(main),
+        None => main_by_content_type(package)?,
+    };
+    let Some((main, document)) =
+        main.and_then(|main| package.entry(&main).map(|entry| (main, entry)))
+    else {
+        return Ok(None);
+    };
+    let (folder, file) = main
+        .rsplit_once(FOLDER_SEPARATOR)
+        .map_or(("", main.as_str()), |(folder, file)| {
+            (&main[..=folder.len()], file)
+        });
+    let relationships = format!("{folder}{RELATIONSHIPS_FOLDER}{file}{RELATIONSHIPS_EXTENSION}");
+    let [comments, comments_extended] = match read(package, &relationships)? {
+        Some((entry, markup)) => targets(
+            &entry,
+            &markup,
+            folder,
+            [COMMENTS_RELATIONSHIP, COMMENTS_EXTENDED_RELATIONSHIP],
+        )?,
+        None => [None, None],
+    };
+    Ok(Some(Parts {
+        document,
+        comments: comments.and_then(|part| package.entry(&part)),
+        comments_extended: comments_extended.and_then(|part| package.entry(&part)),
+    }))
+}
+
+/// The entry of the part `name` with what it unpacks to, or none when the package has no such
+/// part.
+fn read(package: &mut Package, name: &str) -> Result<Option<(String, Vec<u8>)>, OfficeError> {
+    let Some(entry) = package.entry(name) else {
+        return Ok(None);
+    };
+    Ok(package.read(&entry)?.map(|markup| (entry, markup)))
+}
+
+/// The main part the package's content types name, for a package without relationships that do.
+fn main_by_content_type(package: &mut Package) -> Result<Option<String>, OfficeError> {
+    let Some((entry, markup)) = read(package, CONTENT_TYPES)? else {
+        return Ok(None);
+    };
+    let mut markup = Markup::new(&entry, &markup);
+    loop {
+        match markup.next()? {
+            Event::Eof => return Ok(None),
+            Event::Start(element) | Event::Empty(element)
+                if element.local_name().as_ref() == OVERRIDE =>
+            {
+                let main = attribute(&element, CONTENT_TYPE)?
+                    .is_some_and(|kind| MAIN_CONTENT_TYPES.contains(&kind.as_str()));
+                if main && let Some(part) = attribute(&element, PART_NAME)? {
+                    return Ok(Some(resolve("", &part)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The part the first relationship of each of `kinds` in the relationships part `markup` leads to,
+/// with targets relative to `folder`, or none for a kind it lacks or whose first relationship
+/// leads outside the package, as office_oxide reads them.
+fn targets<const KINDS: usize>(
+    part: &str,
+    markup: &[u8],
+    folder: &str,
+    kinds: [&str; KINDS],
+) -> Result<[Option<String>; KINDS], OfficeError> {
+    let mut markup = Markup::new(part, markup);
+    let mut found = [false; KINDS];
+    let mut targets = [const { None }; KINDS];
+    loop {
+        match markup.next()? {
+            Event::Eof => return Ok(targets),
+            Event::Start(element) | Event::Empty(element)
+                if element.local_name().as_ref() == RELATIONSHIP =>
+            {
+                let Some(kind) = attribute(&element, TYPE)? else {
+                    continue;
+                };
+                let kind = match kind.strip_prefix(STRICT_RELATIONSHIPS) {
+                    Some(name) => format!("{TRANSITIONAL_RELATIONSHIPS}{name}"),
+                    None => kind,
+                };
+                let Some(index) = kinds.iter().position(|wanted| *wanted == kind) else {
+                    continue;
+                };
+                if mem::replace(&mut found[index], true) {
+                    continue;
+                }
+                let external = attribute(&element, TARGET_MODE)?
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case(EXTERNAL));
+                targets[index] = attribute(&element, TARGET)?
+                    .filter(|_| !external)
+                    .map(|target| resolve(folder, &target));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The part `target` names from the folder `folder`, as a path in the package without a leading
+/// slash: from the package's root when it starts with one.
+fn resolve(folder: &str, target: &str) -> String {
+    let path = match target.strip_prefix(FOLDER_SEPARATOR) {
+        Some(absolute) => absolute.to_owned(),
+        None => format!("{folder}{target}"),
+    };
+    let mut segments = Vec::new();
+    for segment in path.split(FOLDER_SEPARATOR) {
+        match segment {
+            "" | SAME_FOLDER => {}
+            PARENT_FOLDER => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    segments.join("/")
 }
 
 impl Marked {
     /// The archive `bytes` that [`mark`] read, with its main part marked and its comments part
     /// emptied, or none when it has nothing to mark.
     pub(crate) fn package(&self, bytes: &[u8]) -> Result<Option<Vec<u8>>, OfficeError> {
-        if self.document.is_empty()
-            || self.marks.changes.is_empty() && self.marks.comments.is_empty()
-        {
+        let Some(parts) = &self.parts else {
+            return Ok(None);
+        };
+        if self.marks.changes.is_empty() && self.marks.comments.is_empty() {
             return Ok(None);
         }
-        let mut replaced = vec![(DOCUMENT_PART, self.document.as_slice())];
-        if !self.marks.comments.is_empty() {
-            replaced.push((COMMENTS_PART, EMPTY_COMMENTS));
+        let mut replaced = vec![(parts.document.as_str(), self.document.as_slice())];
+        if let Some(comments) = &parts.comments
+            && !self.marks.comments.is_empty()
+        {
+            replaced.push((comments.as_str(), EMPTY_COMMENTS));
         }
         Package::open(bytes)?.replaced(&replaced).map(Some)
     }
@@ -461,13 +646,13 @@ impl Marker {
 /// The events of an XML part, refused past [`MAX_XML_DEPTH`], with a document type declaration,
 /// or cut short.
 struct Markup<'a> {
-    part: &'static str,
+    part: &'a str,
     reader: Reader<&'a [u8]>,
     depth: usize,
 }
 
 impl<'a> Markup<'a> {
-    fn new(part: &'static str, markup: &'a [u8]) -> Self {
+    fn new(part: &'a str, markup: &'a [u8]) -> Self {
         Self {
             part,
             reader: Reader::from_reader(markup),
@@ -517,19 +702,14 @@ fn attribute(element: &BytesStart, local: &str) -> Result<Option<String>, Office
     Ok(None)
 }
 
-/// The text an entity or a character reference stands for.
-fn resolved(reference: &BytesRef) -> Result<String, OfficeError> {
+/// The text an entity or a character reference in `part` stands for.
+fn resolved(part: &str, reference: &BytesRef) -> Result<String, OfficeError> {
     if let Some(character) = reference.resolve_char_ref().map_err(malformed)? {
         return Ok(character.to_string());
     }
     resolve_predefined_entity(reference)
         .map(str::to_owned)
-        .ok_or_else(|| {
-            malformed(format!(
-                "{COMMENTS_PART}: unknown entity &{};",
-                &**reference
-            ))
-        })
+        .ok_or_else(|| malformed(format!("{part}: unknown entity &{};", &**reference)))
 }
 
 fn malformed(error: impl ToString) -> OfficeError {
@@ -538,8 +718,12 @@ fn malformed(error: impl ToString) -> OfficeError {
 
 /// The comments the comments part `markup` holds, in order, threaded by the replies the extended
 /// comments part `extended` records.
-fn comments(markup: &[u8], extended: Option<&[u8]>) -> Result<Vec<Comment>, OfficeError> {
-    let mut markup = Markup::new(COMMENTS_PART, markup);
+fn comments(
+    part: &str,
+    markup: &[u8],
+    extended: Option<(&str, &[u8])>,
+) -> Result<Vec<Comment>, OfficeError> {
+    let mut markup = Markup::new(part, markup);
     let mut comments = Vec::new();
     let mut current: Option<Comment> = None;
     let mut in_text = false;
@@ -583,7 +767,7 @@ fn comments(markup: &[u8], extended: Option<&[u8]>) -> Result<Vec<Comment>, Offi
             }
             Event::GeneralRef(reference) if in_text => {
                 if let Some(comment) = current.as_mut() {
-                    comment.text.push_str(&resolved(&reference)?);
+                    comment.text.push_str(&resolved(part, &reference)?);
                 }
             }
             _ => {}
@@ -596,16 +780,16 @@ fn comments(markup: &[u8], extended: Option<&[u8]>) -> Result<Vec<Comment>, Offi
             .collect::<Vec<_>>()
             .join(COMMENT_SEPARATOR);
     }
-    if let Some(extended) = extended {
-        thread(&mut comments, &parents(extended)?);
+    if let Some((part, extended)) = extended {
+        thread(&mut comments, &parents(part, extended)?);
     }
     Ok(comments)
 }
 
 /// The paragraph each reply's last paragraph answers, by `paraId`, from the extended comments
 /// part `markup`.
-fn parents(markup: &[u8]) -> Result<HashMap<String, String>, OfficeError> {
-    let mut markup = Markup::new(COMMENTS_EXTENDED_PART, markup);
+fn parents(part: &str, markup: &[u8]) -> Result<HashMap<String, String>, OfficeError> {
+    let mut markup = Markup::new(part, markup);
     let mut parents = HashMap::new();
     loop {
         match markup.next()? {
@@ -664,6 +848,7 @@ struct Open {
 
 /// Rewrites the main part of a DOCX file as [`mark`] tells, and counts its tracked changes.
 struct Rewriter<'c> {
+    part: &'c str,
     writer: Writer<Vec<u8>>,
     /// The index of each comment by its id.
     comments: &'c HashMap<&'c str, usize>,
@@ -680,8 +865,9 @@ struct Rewriter<'c> {
 }
 
 impl<'c> Rewriter<'c> {
-    fn new(comments: &'c HashMap<&'c str, usize>) -> Self {
+    fn new(part: &'c str, comments: &'c HashMap<&'c str, usize>) -> Self {
         Self {
+            part,
             writer: Writer::new(Vec::new()),
             comments,
             changes: Vec::new(),
@@ -695,7 +881,7 @@ impl<'c> Rewriter<'c> {
     }
 
     fn run(&mut self, markup: &[u8]) -> Result<(), OfficeError> {
-        let mut markup = Markup::new(DOCUMENT_PART, markup);
+        let mut markup = Markup::new(self.part, markup);
         loop {
             match markup.next()? {
                 Event::Eof => return Ok(()),
@@ -793,7 +979,8 @@ impl<'c> Rewriter<'c> {
     fn end(&mut self, element: BytesEnd) -> Result<(), OfficeError> {
         let Some(open) = self.open.pop() else {
             return Err(malformed(format!(
-                "{DOCUMENT_PART}: an end tag closes no element"
+                "{}: an end tag closes no element",
+                self.part
             )));
         };
         match open.closing {

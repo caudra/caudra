@@ -1,6 +1,7 @@
 //! The archive of a DOCX, PPTX or XLSX document, held to the limits: its entries, their names, and
 //! what they unpack to, as they declare it and as they read.
 
+use std::borrow::Cow;
 use std::io::{Cursor, Read, Write};
 
 use zip::result::ZipError;
@@ -9,6 +10,9 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::{MAX_ENTRIES, MAX_PART_BYTES, MAX_UNPACKED_BYTES, OfficeError};
 
+const DUPLICATE_NAMES: &str = "the archive holds two entries of one name";
+const BACKSLASH: char = '\\';
+
 pub(crate) struct Package<'a> {
     archive: ZipArchive<Cursor<&'a [u8]>>,
     /// The bytes the entries read so far unpacked to.
@@ -16,11 +20,14 @@ pub(crate) struct Package<'a> {
 }
 
 impl<'a> Package<'a> {
-    /// Opens the archive `bytes`, refused past [`MAX_ENTRIES`], with an entry whose name leaves
-    /// the archive, or with entries that declare more than [`MAX_PART_BYTES`] each or
-    /// [`MAX_UNPACKED_BYTES`] together.
+    /// Opens the archive `bytes`, refused past [`MAX_ENTRIES`], with two entries of one name, as
+    /// office_oxide refuses it, with an entry whose name leaves the archive, or with entries that
+    /// declare more than [`MAX_PART_BYTES`] each or [`MAX_UNPACKED_BYTES`] together.
     pub(crate) fn open(bytes: &'a [u8]) -> Result<Self, OfficeError> {
         let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(malformed)?;
+        if archive.has_duplicate_names() {
+            return Err(OfficeError::Malformed(DUPLICATE_NAMES.to_owned()));
+        }
         if archive.len() > MAX_ENTRIES {
             return Err(OfficeError::TooManyEntries {
                 entries: archive.len(),
@@ -50,6 +57,21 @@ impl<'a> Package<'a> {
             archive,
             unpacked: 0,
         })
+    }
+
+    /// The entry that holds the part `name`, a path without a leading slash: the entry of that
+    /// name, or else the first whose name matches it in any ASCII case with `\` read as `/`, as
+    /// office_oxide finds a part.
+    pub(crate) fn entry(&self, name: &str) -> Option<String> {
+        if self.archive.index_for_name(name).is_some() {
+            return Some(name.to_owned());
+        }
+        let wanted = loose(name);
+        self.archive
+            .file_names()
+            .flatten()
+            .find(|candidate| loose(candidate) == wanted)
+            .map(Cow::into_owned)
     }
 
     /// What the entry `name` unpacks to, or none when the archive has no such entry, refused once
@@ -97,6 +119,11 @@ impl<'a> Package<'a> {
         }
         Ok(writer.finish().map_err(malformed)?.into_inner())
     }
+}
+
+/// `name` as [`Package::entry`] matches it loosely.
+fn loose(name: &str) -> String {
+    name.replace(BACKSLASH, "/").to_ascii_lowercase()
 }
 
 fn part_too_large(part: &str) -> OfficeError {
