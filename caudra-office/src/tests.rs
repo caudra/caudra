@@ -45,6 +45,16 @@ const WORD_NAMESPACES: &str = r#"xmlns:w="http://schemas.openxmlformats.org/word
 const THREADED_COMMENTS: &str = r#"<w:comment w:id="0" w:author="Carol Counsel"><w:p w14:paraId="0A000001"><w:r><w:t>Please confirm</w:t></w:r></w:p><w:p w14:paraId="0A000002"><w:r><w:t xml:space="preserve">with   finance.</w:t></w:r></w:p></w:comment><w:comment w:id="1" w:author="Dan Partner"><w:p w14:paraId="0A000003"><w:r><w:t>Right jurisdiction?</w:t></w:r></w:p></w:comment><w:comment w:id="2" w:author="Ben Ode"><w:p w14:paraId="0A000004"><w:r><w:t>Finance agreed &amp; signed.</w:t></w:r></w:p></w:comment>"#;
 const REPLY: &str = r#"<w15:commentEx w15:paraId="0A000004" w15:paraIdParent="0A000002"/>"#;
 const THREADED_FEE: &str = "The fee is {==EUR 4,000==}{>>Carol Counsel: Please confirm with finance.<<}{>>Ben Ode (reply): Finance agreed & signed.<<} per month.";
+/// Hand-made as Office keeps an encrypted DOCX file: a compound file whose root holds the
+/// `EncryptionInfo` and `EncryptedPackage` streams, empty here.
+const ENCRYPTED: &[u8] = include_bytes!("../fixtures/encrypted.docx");
+/// Where a legacy Word file's information block starts, by its identifier, and the byte of its
+/// flags that holds `fEncrypted`.
+const WORD_IDENTIFIER: &[u8] = &[0xEC, 0xA5];
+const SECTOR_BYTES: usize = 512;
+const WORD_FLAGS_AT: usize = 0x0B;
+const WORD_ENCRYPTED: u8 = 0x01;
+const CORE_PART: &str = "docProps/core.xml";
 const RICH_TITLE: &str = "Quarterly Operations Report";
 const NOT_OFFICE: &[u8] = b"<html>not a document</html>";
 
@@ -190,6 +200,17 @@ fn info_gives_a_docx_files_metadata() {
     assert_eq!(rich.as_deref(), Some(RICH_TITLE));
 }
 
+#[test]
+fn a_huge_title_is_cut_at_a_character_boundary() {
+    let title = "é".repeat(MAX_METADATA_BYTES);
+    let core = format!(
+        r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>{title}</dc:title></cp:coreProperties>"#
+    );
+    let docx = with_parts(RICH_DOCX, &[(CORE_PART, core.as_bytes())]);
+    let cut = info_title(&docx, Format::Docx).unwrap();
+    assert_eq!(cut, "é".repeat(MAX_METADATA_BYTES / "é".len()));
+}
+
 fn info_title(bytes: &[u8], format: Format) -> Option<String> {
     info(bytes.to_vec(), format).unwrap().metadata.title
 }
@@ -210,6 +231,64 @@ fn the_format_is_found_by_content_and_extension(
     expected: Result<Format, OfficeError>,
 ) {
     assert_eq!(Format::detect(bytes, extension), expected);
+}
+
+#[test_case(Some("docx") ; "docx")]
+#[test_case(Some("xlsx") ; "xlsx")]
+#[test_case(Some("doc") ; "named_doc")]
+#[test_case(None ; "without_an_extension")]
+fn an_encrypted_package_is_found_as_password_protected(extension: Option<&str>) {
+    let mut cfb = office_oxide::cfb::CfbReader::new(Cursor::new(ENCRYPTED)).unwrap();
+    assert!(
+        cfb.open_stream("EncryptionInfo").is_ok() && cfb.open_stream("EncryptedPackage").is_ok()
+    );
+    assert_eq!(
+        Format::detect(ENCRYPTED, extension),
+        Err(OfficeError::PasswordProtected)
+    );
+}
+
+#[test_case(Format::Docx ; "docx")]
+#[test_case(Format::Pptx ; "pptx")]
+#[test_case(Format::Xlsx ; "xlsx")]
+#[test_case(Format::Doc ; "doc")]
+#[test_case(Format::Ppt ; "ppt")]
+#[test_case(Format::Xls ; "xls")]
+fn an_encrypted_package_is_refused_as_password_protected(format: Format) {
+    assert_eq!(
+        info(ENCRYPTED.to_vec(), format),
+        Err(OfficeError::PasswordProtected)
+    );
+    assert_eq!(
+        convert(ENCRYPTED.to_vec(), format, Output::Markdown),
+        Err(OfficeError::PasswordProtected)
+    );
+}
+
+/// The stream names alone, not in directory entries, as a document's text may hold them.
+#[test]
+fn encryption_stream_names_outside_the_directory_are_not_encryption() {
+    let mut bytes = CFB_MAGIC.to_vec();
+    for name in ENCRYPTION_STREAMS {
+        bytes.extend(utf16(name));
+        bytes.extend([0, 0]);
+    }
+    assert!(!encrypted(&bytes));
+    assert_eq!(Format::detect(&bytes, Some("doc")), Ok(Format::Doc));
+}
+
+/// [`RICH_DOC`] flagged `fEncrypted`, as Word flags a legacy document it encrypts.
+#[test]
+fn an_encrypted_legacy_document_is_refused_as_password_protected() {
+    let mut doc = RICH_DOC.to_vec();
+    let block = memmem::find_iter(&doc, WORD_IDENTIFIER)
+        .find(|at| at % SECTOR_BYTES == 0)
+        .unwrap();
+    doc[block + WORD_FLAGS_AT] |= WORD_ENCRYPTED;
+    assert_eq!(
+        convert(doc, Format::Doc, Output::Text),
+        Err(OfficeError::PasswordProtected)
+    );
 }
 
 #[test]

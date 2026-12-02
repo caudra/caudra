@@ -15,6 +15,9 @@ pub mod review;
 use std::io::Cursor;
 
 use memchr::memmem;
+use office_oxide::doc::DocError;
+use office_oxide::ppt::PptError;
+use office_oxide::xls::XlsError;
 use office_oxide::{Document, DocumentFormat, OfficeError as ReaderError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -34,10 +37,20 @@ pub const MAX_UNPACKED_BYTES: u64 = 512 * MEBIBYTE;
 pub const MAX_XML_DEPTH: usize = 256;
 /// The most bytes one answer may carry.
 pub const MAX_OUTPUT_BYTES: u64 = 64 * MEBIBYTE;
+/// The most bytes each of a document's properties is given with; the rest is cut.
+pub const MAX_METADATA_BYTES: usize = 1024;
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 const CFB_MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
-/// The stream an encrypted DOCX, PPTX or XLSX file keeps in its compound file, in UTF-16LE.
-const ENCRYPTION_STREAM: &str = "EncryptionInfo";
+/// The streams an encrypted DOCX, PPTX or XLSX file keeps in a compound file in place of its
+/// archive.
+const ENCRYPTION_STREAMS: [&str; 2] = ["EncryptionInfo", "EncryptedPackage"];
+/// A compound file's directory entries: each starts at a multiple of this size in the file, its
+/// name in UTF-16LE with a terminating NUL, the name's length in bytes with the NUL as a
+/// little-endian `u16` at [`NAME_LENGTH_AT`], and its type at [`ENTRY_TYPE_AT`].
+const DIRECTORY_ENTRY_BYTES: usize = 128;
+const NAME_LENGTH_AT: usize = 64;
+const ENTRY_TYPE_AT: usize = 66;
+const STREAM_ENTRY: u8 = 2;
 /// Extensions as each application saves them: documents, templates, and macro-enabled files.
 const EXTENSIONS: &[(&str, Format)] = &[
     ("docx", Format::Docx),
@@ -117,8 +130,12 @@ impl Format {
 
     /// The format of `bytes`, by their first bytes and the entry or stream names they hold, with
     /// `extension` choosing among the formats of their container. It reads no part, so it is safe
-    /// on any file.
+    /// on any file. An encrypted DOCX, PPTX or XLSX file, a compound file that [`encrypted`]
+    /// recognizes, is refused as [`OfficeError::PasswordProtected`] whatever its extension.
     pub fn detect(bytes: &[u8], extension: Option<&str>) -> Result<Self, OfficeError> {
+        if encrypted(bytes) {
+            return Err(OfficeError::PasswordProtected);
+        }
         let named = extension.and_then(Self::from_extension);
         let ooxml = bytes.starts_with(ZIP_MAGIC);
         if !ooxml && !bytes.starts_with(CFB_MAGIC) {
@@ -187,7 +204,8 @@ pub struct Info {
 }
 
 /// The document's properties, with dates in ISO 8601. The title is the one the file declares, or
-/// without one its first heading, slide title or sheet name.
+/// without one its first heading, slide title or sheet name. Each is cut to
+/// [`MAX_METADATA_BYTES`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Metadata {
     pub title: Option<String>,
@@ -196,9 +214,17 @@ pub struct Metadata {
     pub modified: Option<String>,
 }
 
+/// `value` cut to at most [`MAX_METADATA_BYTES`] at a character boundary.
+fn capped(value: Option<String>) -> Option<String> {
+    value.map(|mut value| {
+        value.truncate(value.floor_char_boundary(MAX_METADATA_BYTES));
+        value
+    })
+}
+
 /// What the document `bytes` in `format` holds.
 pub fn info(bytes: Vec<u8>, format: Format) -> Result<Info, OfficeError> {
-    within_input(&bytes)?;
+    admit(&bytes, format)?;
     let review = match format {
         Format::Docx => Some(review::mark(&bytes)?.review),
         _ => None,
@@ -216,10 +242,10 @@ pub fn info(bytes: Vec<u8>, format: Format) -> Result<Info, OfficeError> {
         slides: sections.filter(|_| matches!(format, Format::Pptx | Format::Ppt)),
         sheets: sections.filter(|_| matches!(format, Format::Xlsx | Format::Xls)),
         metadata: Metadata {
-            title: metadata.title,
-            author: metadata.author,
-            created: metadata.created,
-            modified: metadata.modified,
+            title: capped(metadata.title),
+            author: capped(metadata.author),
+            created: capped(metadata.created),
+            modified: capped(metadata.modified),
         },
         review,
     })
@@ -227,7 +253,7 @@ pub fn info(bytes: Vec<u8>, format: Format) -> Result<Info, OfficeError> {
 
 /// The content of the document `bytes` in `format` as `output`.
 pub fn convert(bytes: Vec<u8>, format: Format, output: Output) -> Result<String, OfficeError> {
-    within_input(&bytes)?;
+    admit(&bytes, format)?;
     let (bytes, marks) = match format {
         Format::Docx => {
             let marked = review::mark(&bytes)?;
@@ -255,13 +281,43 @@ pub fn convert(bytes: Vec<u8>, format: Format, output: Output) -> Result<String,
     }
 }
 
-fn within_input(bytes: &[u8]) -> Result<(), OfficeError> {
+/// Whether `bytes` are an encrypted DOCX, PPTX or XLSX file: a compound file whose directory holds
+/// a stream entry for each of [`ENCRYPTION_STREAMS`]. It reads no stream, so it is safe on any
+/// file.
+pub fn encrypted(bytes: &[u8]) -> bool {
+    bytes.starts_with(CFB_MAGIC)
+        && ENCRYPTION_STREAMS
+            .iter()
+            .all(|name| holds_stream(bytes, name))
+}
+
+/// Whether the compound file `bytes` has a directory entry for a stream named `name`.
+fn holds_stream(bytes: &[u8], name: &str) -> bool {
+    let mut entry = utf16(name);
+    entry.extend([0, 0]);
+    let length = (entry.len() as u16).to_le_bytes();
+    memmem::find_iter(bytes, &entry).any(|at| {
+        at % DIRECTORY_ENTRY_BYTES == 0
+            && bytes.get(at + NAME_LENGTH_AT..at + ENTRY_TYPE_AT) == Some(&length[..])
+            && bytes.get(at + ENTRY_TYPE_AT) == Some(&STREAM_ENTRY)
+    })
+}
+
+/// Refuses `bytes` past the input limit, encrypted, or a compound file to be read as a DOCX, PPTX
+/// or XLSX file, before anything reads them.
+fn admit(bytes: &[u8], format: Format) -> Result<(), OfficeError> {
     let size = bytes.len() as u64;
-    match size > MAX_INPUT_BYTES {
-        true => Err(OfficeError::TooLarge {
+    if size > MAX_INPUT_BYTES {
+        return Err(OfficeError::TooLarge {
             size,
             limit: MAX_INPUT_BYTES,
-        }),
+        });
+    }
+    if encrypted(bytes) {
+        return Err(OfficeError::PasswordProtected);
+    }
+    match format.is_ooxml() && bytes.starts_with(CFB_MAGIC) {
+        true => Err(OfficeError::NotOffice),
         false => Ok(()),
     }
 }
@@ -270,12 +326,6 @@ fn within_input(bytes: &[u8]) -> Result<(), OfficeError> {
 /// office_oxide's own are set to as well.
 fn open(bytes: Vec<u8>, format: Format) -> Result<Document, OfficeError> {
     if format.is_ooxml() {
-        if bytes.starts_with(CFB_MAGIC) {
-            return Err(match memmem::find(&bytes, &utf16(ENCRYPTION_STREAM)) {
-                Some(_) => OfficeError::PasswordProtected,
-                None => OfficeError::NotOffice,
-            });
-        }
         package::Package::open(&bytes)?;
     }
     office_oxide::limits::set_max_package_entries(MAX_ENTRIES);
@@ -285,7 +335,12 @@ fn open(bytes: Vec<u8>, format: Format) -> Result<Document, OfficeError> {
 }
 
 fn reader_error(error: ReaderError) -> OfficeError {
-    OfficeError::Malformed(error.to_string())
+    match error {
+        ReaderError::Doc(DocError::Encrypted)
+        | ReaderError::Xls(XlsError::Encrypted)
+        | ReaderError::Ppt(PptError::Encrypted) => OfficeError::PasswordProtected,
+        error => OfficeError::Malformed(error.to_string()),
+    }
 }
 
 /// `text` in UTF-16LE, as a compound file names its streams.
