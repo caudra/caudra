@@ -1910,6 +1910,7 @@ dependencies = [
  "caudra-integrations",
  "caudra-link",
  "caudra-mobile-transport",
+ "caudra-pdf",
  "caudra-providers",
  "caudra-proxy",
  "caudra-relay",

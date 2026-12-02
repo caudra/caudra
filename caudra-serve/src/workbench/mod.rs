@@ -9,6 +9,7 @@ mod git;
 pub(crate) mod intel;
 mod merges;
 mod overview;
+mod pdfs;
 mod preview;
 mod replace;
 pub(crate) mod sheets;
@@ -65,6 +66,8 @@ pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-template
 pub(crate) const OVERVIEW_PATH: &str = "/overview";
 /// Where a viewer sends `.xlsx` bytes it holds to have them in the engine's encoding.
 pub(crate) const SHEET_CONVERT_PATH: &str = "/sheet/convert";
+/// Where a viewer sends two PDFs it holds, such as the sides of a diff, to learn what changed.
+pub(crate) const PDF_DIFF_PATH: &str = "/pdf/diff";
 const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
 pub(crate) const STREAM_TICKET_PATH: &str = "/worktrees/{id}/{stream}/ticket";
 const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
@@ -413,6 +416,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
                 .merge(put(sheets::save).layer(DefaultBodyLimit::max(MAX_ENGINE_BYTES as usize))),
         )
         .route(SHEET_CONVERT_PATH, post(sheets::convert_bytes))
+        .route(PDF_DIFF_PATH, post(pdfs::diff))
         .route(
             "/worktrees/{id}/write",
             post(files::write).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
