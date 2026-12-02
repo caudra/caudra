@@ -124,6 +124,12 @@ const OPTION_PREFIX: char = '-';
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(1);
 /// The attribute `binary` unsets, and `-diff` unsets on its own.
 const DIFF_ATTRIBUTE: &str = "diff";
+/// The longest revision a caller may name a commit by.
+const MAX_REVISION_BYTES: usize = 256;
+/// What a revision may hold besides ASCII letters and digits: names, `~2`, `^`, `@{1}`.
+const REVISION_MARKS: &[u8] = b"._/-~^@{}";
+/// How many tags a revision may point through to its commit.
+const MAX_TAG_LINKS: usize = 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
@@ -1265,16 +1271,7 @@ impl Repo {
     ) -> Result<Option<Vec<u8>>, ScmError> {
         self.refuse_repository(relative)?;
         let repo = self.open()?;
-        let unknown = || ScmError::UnknownCommit(revision.to_owned());
-        let mut tree = repo
-            .rev_parse_single(revision)
-            .map_err(|_| unknown())?
-            .object()
-            .map_err(read_error)?
-            .peel_to_commit()
-            .map_err(|_| unknown())?
-            .tree()
-            .map_err(read_error)?;
+        let mut tree = named_commit(&repo, revision)?.tree().map_err(read_error)?;
         optional_blob(&repo, entry_id(&mut tree, relative)?)
     }
 
@@ -2305,6 +2302,46 @@ fn blob_text(repo: &Repository, id: Option<ObjectId>) -> Result<String, ScmError
     }
 }
 
+/// The commit `revision` names: a branch, tag, commit id, or one of those with `~`, `^` or `@{…}`
+/// after it. Each object on the way is checked by its header, so one of another kind or over the
+/// size limit is refused before it is read.
+fn named_commit<'repo>(
+    repo: &'repo Repository,
+    revision: &str,
+) -> Result<gix::Commit<'repo>, ScmError> {
+    let unknown = || ScmError::UnknownCommit(revision.to_owned());
+    let selects_commit = revision.len() <= MAX_REVISION_BYTES
+        && !revision.is_empty()
+        && !revision.starts_with(OPTION_PREFIX)
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || REVISION_MARKS.contains(&byte));
+    if !selects_commit {
+        return Err(unknown());
+    }
+    let mut id = repo
+        .rev_parse_single(revision)
+        .map_err(|_| unknown())?
+        .detach();
+    for _ in 0..=MAX_TAG_LINKS {
+        let header = repo.find_header(id).map_err(read_error)?;
+        match header.kind() {
+            Kind::Blob | Kind::Tree => return Err(unknown()),
+            _ if header.size() > MAX_FILE_BYTES => return Err(ScmError::TooLarge),
+            Kind::Commit => return repo.find_commit(id).map_err(read_error),
+            Kind::Tag => {
+                id = repo
+                    .find_tag(id)
+                    .map_err(read_error)?
+                    .target_id()
+                    .map_err(read_error)?
+                    .detach();
+            }
+        }
+    }
+    Err(unknown())
+}
+
 fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u8>>, ScmError> {
     id.map(|id| bounded_blob(repo, id)).transpose()
 }
@@ -2417,13 +2454,17 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 mod tests {
     use super::{
         Apart, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison, ConflictKind,
-        DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, LineStats, Ref, RefKind, RefTarget, Repo,
-        ScmError, Upstream, lane_name, mirrored, split_remote_branch,
+        DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, LineStats, MAX_FILE_BYTES,
+        MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, lane_name, mirrored,
+        split_remote_branch,
     };
     use crate::scm::graph::RowKind;
     use gix::bstr::BString;
+    use gix::zlib::Compression;
+    use gix::zlib::stream::deflate;
     use std::collections::HashMap;
     use std::fs;
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::thread;
@@ -2431,6 +2472,9 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    /// A loose blob whose header claims far more than the limit and whose body is missing, so
+    /// reading it whole fails while its header still reads.
+    const UNREADABLE_BLOB: &str = "0123456789abcdef0123456789abcdef01234567";
     const NOT_LISTED: &str = "the change the test made is not in the status";
     const ADDED_FILE: &str = "added.txt";
     const MOVED_FROM: &str = "original.txt";
@@ -3193,6 +3237,53 @@ mod tests {
             at("no-such-branch", "tracked.txt"),
             Err(ScmError::UnknownCommit(_))
         ));
+    }
+
+    #[test]
+    fn a_revision_reads_through_an_annotated_tag() {
+        let (tmp, repo) = repository();
+        git(tmp.path(), &["tag", "-a", "-m", "release", "v1"]);
+
+        assert_eq!(
+            repo.revision_bytes("v1", "tracked.txt").unwrap(),
+            Some(b"one\ntwo\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_revision_naming_no_commit_is_refused_before_its_object_is_read() {
+        let (tmp, repo) = repository();
+        let blob = git(tmp.path(), &["rev-parse", "HEAD:tracked.txt"]);
+        let tree = git(tmp.path(), &["rev-parse", "HEAD^{tree}"]);
+        let (directory, name) = UNREADABLE_BLOB.split_at(2);
+        let objects = tmp.path().join(".git/objects").join(directory);
+        fs::create_dir_all(&objects).unwrap();
+        let mut object = deflate::Write::new(Vec::new(), Compression::BEST_SPEED);
+        write!(object, "blob {}\0", MAX_FILE_BYTES * 1024).unwrap();
+        object.flush().unwrap();
+        fs::write(objects.join(name), object.into_inner()).unwrap();
+        let written = tmp.path().join("written");
+        let option = format!("--output={}", written.display());
+        let long = "a".repeat(MAX_REVISION_BYTES + 1);
+
+        for revision in [
+            blob.trim(),
+            tree.trim(),
+            UNREADABLE_BLOB,
+            "HEAD:tracked.txt",
+            ":/initial",
+            &option,
+            &long,
+        ] {
+            assert!(
+                matches!(
+                    repo.revision_bytes(revision, "tracked.txt"),
+                    Err(ScmError::UnknownCommit(_))
+                ),
+                "{revision}"
+            );
+        }
+        assert!(!written.exists());
     }
 
     #[test]
