@@ -17,8 +17,8 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_graph::{
-    Asserted, ClaimState, Diff, Document, Fields, Instant, Kind, Record, Status, Timeline, Value,
-    View as Moment,
+    Asserted, ClaimState, Diff, Document, Fact as TimelineFact, Fields, Instant, Kind, Record,
+    Status, Timeline, Value, View as Moment,
 };
 use caudra_graph_index::{
     Change, Direction as IndexDirection, Filter, GrafeoIndex, GraphIndex, IndexError,
@@ -35,7 +35,7 @@ use super::protocol::{
     MAX_LIMIT, Neighbors, Page, Paths, QueryResult, Read, Request, Schema, SchemaEntry, Stats,
     Step, View, Way, Window,
 };
-use super::{GraphError, parse, record_json, sha256, value_json, value_of};
+use super::{GraphError, attachment, browse, parse, record_json, sha256, value_json, value_of};
 use crate::engine::frame::{self, Layout, MAGIC_START};
 use crate::engine::session::{self, Answered, SessionEngine};
 use crate::engine::{EngineError, Limits, MEBIBYTE, Slots, Spec};
@@ -62,7 +62,7 @@ pub const ANSWER_BYTES: usize = QUERY_BYTE_CAP;
 const ENVELOPE_BYTES: usize = 8 * 1024;
 const PAGE_BYTES: usize = ANSWER_BYTES - ENVELOPE_BYTES;
 /// The page of a read that names what it reads: every item, as far as a page holds them.
-const WHOLE: Window = Window {
+pub(super) const WHOLE: Window = Window {
     limit: MAX_LIMIT,
     offset: 0,
 };
@@ -86,20 +86,22 @@ const NO_EMBEDDINGS: &str = "this build of the graph engine loads no embeddings"
 const UNREADABLE_ROWS: &str = "the graph engine could not read its own query rows";
 const VALID_AT: &str = "valid_at";
 const KNOWN_AT: &str = "known_at";
-const IDS: &str = "ids";
+pub(super) const IDS: &str = "ids";
 const ANSWER: &str = "the answer";
 const ITEM: &str = "one item of the answer";
-const CLAIMS: &str = "claims";
+pub(super) const CLAIMS: &str = "claims";
 const EXTENDS: &str = "extends";
-const LABEL: &str = "label";
+pub(super) const LABEL: &str = "label";
 const MERGED_INTO: &str = "merged_into";
 const PREDICATE: &str = "predicate";
 const PROPS: &str = "props";
-const SOURCE: &str = "source";
-const SUBJECT: &str = "subject";
+pub(super) const SOURCE: &str = "source";
+pub(super) const SUBJECT: &str = "subject";
+const SUPERSEDES: &str = "supersedes";
+const CONTRADICTS: &str = "contradicts";
 const TARGETS: &str = "targets";
-const TYPE: &str = "type";
-const TYPES: &str = "types";
+pub(super) const TYPE: &str = "type";
+pub(super) const TYPES: &str = "types";
 const FROM: &str = "from";
 const TO: &str = "to";
 
@@ -110,9 +112,9 @@ pub struct GraphEngine;
 
 /// What an engine loaded: the document, its index, and what it is.
 pub struct Loaded {
-    identity: Identity,
-    document: Document,
-    index: GrafeoIndex,
+    pub(super) identity: Identity,
+    pub(super) document: Document,
+    pub(super) index: GrafeoIndex,
 }
 
 impl SessionEngine for GraphEngine {
@@ -169,6 +171,7 @@ impl SessionEngine for GraphEngine {
         let answer = match request {
             Request::Read(read) => answer(state, read, query_time(time))?,
             Request::ApplyPatch { base, next } => apply_patch(state, &base, next, parts)?,
+            Request::Diff { old, window } => browse::diff(state, &old, only_part(parts)?, &window)?,
             #[cfg(debug_assertions)]
             Request::Probe(probe) => match probe {
                 Probe::Pid => Answer::Pid(std::process::id()),
@@ -239,13 +242,28 @@ fn answer(state: &Loaded, read: Read, query_time: Duration) -> Result<Answer, Gr
         Read::Evidence {
             ids,
             predicate,
+            include_retired,
             view,
             window,
-        } => evidence(state, &ids, predicate.as_deref(), &moment(&view)?, &window),
+        } => evidence(
+            state,
+            &ids,
+            predicate.as_deref(),
+            include_retired,
+            &moment(&view)?,
+            &window,
+        ),
         Read::Claims(request) => claims(state, &request),
         Read::Facts { id, view } => facts(state, &id, &moment(&view)?),
         Read::Query { gql, params } => query(state, &gql, &params, query_time),
         Read::Stats => Ok(Answer::Stats(stats(state))),
+        Read::Outline(view) => browse::outline(state, &view),
+        Read::Rows(request) => browse::rows(state, &request),
+        Read::Search(request) => browse::search(state, &request),
+        Read::Focus(request) => browse::focus(state, &request),
+        Read::Routes(request) => browse::routes(state, &request),
+        Read::Batches(window) => browse::batches(state, &window),
+        Read::Attachment(request) => attachment::attachment(state, &request),
     }
 }
 
@@ -280,7 +298,7 @@ fn apply_patch(
     })
 }
 
-fn moment(view: &View) -> Result<Moment, GraphError> {
+pub(super) fn moment(view: &View) -> Result<Moment, GraphError> {
     let instant = |field: &str, text: &Option<String>| {
         text.as_deref()
             .map(|text| {
@@ -481,6 +499,7 @@ fn evidence(
     state: &Loaded,
     ids: &[String],
     predicate: Option<&str>,
+    include_retired: bool,
     view: &Moment,
     window: &Window,
 ) -> Result<Answer, GraphError> {
@@ -493,6 +512,11 @@ fn evidence(
         predicate
             .as_deref()
             .is_none_or(|predicate| claim.str_field(PREDICATE) == Some(predicate))
+    };
+    let shown = |state: &ClaimState| match state {
+        ClaimState::Active => true,
+        ClaimState::NotYetKnown => false,
+        _ => include_retired,
     };
     let timeline = Timeline::new(document);
     let visible = timeline.visible(view);
@@ -529,7 +553,7 @@ fn evidence(
                     backing
                         .filter(|claim| about(claim))
                         .map(|claim| (claim, timeline.claim_state(claim.id(), view)))
-                        .filter(|(_, state)| *state == ClaimState::Active)
+                        .filter(|(_, state)| shown(state))
                         .map(|(claim, state)| Backing::Claim {
                             target,
                             claim,
@@ -542,7 +566,7 @@ fn evidence(
                     .claims
                     .iter()
                     .filter(|(claim, state)| {
-                        *state == ClaimState::Active
+                        shown(state)
                             && about(claim)
                             && claim
                                 .str_field(SUBJECT)
@@ -587,13 +611,16 @@ fn evidence(
                 state,
             } => Evidence::Claim {
                 target: (*target).to_owned(),
-                claim: record_json(claim),
+                claim: known_lineage(&timeline, claim, view),
                 state: state_name(*state).to_owned(),
                 source: claim
                     .str_field(SOURCE)
                     .filter(|source| timeline.is_known(source, view))
                     .and_then(|source| timeline.record(source))
                     .map(record_json),
+                received_at: timeline.receipt(claim.id()).map(|at| at.to_string()),
+                superseded_by: owned(timeline.superseded_by(claim.id(), view)),
+                contradicted_by: owned(timeline.contradicted_by(claim.id(), view)),
             },
             Backing::Note { target, note } => Evidence::Note {
                 target: (*target).to_owned(),
@@ -653,11 +680,18 @@ fn facts(state: &Loaded, id: &str, view: &Moment) -> Result<Answer, GraphError> 
         return Err(GraphError::UnknownId(id.to_owned()));
     }
     let facts = timeline.facts(id, view);
-    let items = facts.iter().map(|fact| Fact {
-        predicate: fact.predicate.to_owned(),
-        values: fact
+    let items = facts.iter().map(|found| fact(found, usize::MAX));
+    Ok(Answer::Facts(page(facts.len(), &WHOLE, items)?))
+}
+
+/// `found` as an answer carries it, with its first `values` values.
+pub(super) fn fact(found: &TimelineFact<'_>, values: usize) -> Fact {
+    Fact {
+        predicate: found.predicate.to_owned(),
+        values: found
             .values
             .iter()
+            .take(values)
             .map(|backed| {
                 let (value, object) = match backed.value {
                     Asserted::Value(value) => (Some(value_json(value)), None),
@@ -674,8 +708,7 @@ fn facts(state: &Loaded, id: &str, view: &Moment) -> Result<Answer, GraphError> 
                 }
             })
             .collect(),
-    });
-    Ok(Answer::Facts(page(facts.len(), &WHOLE, items)?))
+    }
 }
 
 fn query(
@@ -728,7 +761,7 @@ fn stats(state: &Loaded) -> Stats {
 /// The items `items` gives, `window.offset` already skipped, as a page of `total`: no more than
 /// the window's limit, and no more than fit [`PAGE_BYTES`]. Refused only when the first item
 /// alone does not fit.
-fn page<T: Serialize>(
+pub(super) fn page<T: Serialize>(
     total: usize,
     window: &Window,
     items: impl Iterator<Item = T>,
@@ -755,7 +788,7 @@ fn page<T: Serialize>(
 }
 
 /// How many items a traversal must find for `window`.
-fn reach(window: &Window) -> usize {
+pub(super) fn reach(window: &Window) -> usize {
     window.offset.saturating_add(window.limit.min(MAX_LIMIT))
 }
 
@@ -786,7 +819,7 @@ fn too_large(what: &str, size: usize, limit: usize) -> GraphError {
     }
 }
 
-fn within_count(what: &str, count: usize, limit: usize) -> Result<(), GraphError> {
+pub(super) fn within_count(what: &str, count: usize, limit: usize) -> Result<(), GraphError> {
     match count > limit {
         true => Err(GraphError::TooMany {
             what: what.to_owned(),
@@ -813,7 +846,23 @@ fn found(timeline: &Timeline<'_>, record: &Record, view: &Moment) -> Found {
     }
 }
 
-fn step(step: IndexStep) -> Step {
+/// `claim` as its line writes it, but naming in `supersedes` and `contradicts` only the claims
+/// the view knows.
+fn known_lineage(timeline: &Timeline<'_>, claim: &Record, view: &Moment) -> Json {
+    let mut json = record_json(claim);
+    for field in [SUPERSEDES, CONTRADICTS] {
+        if let Some(Json::Array(ids)) = json.get_mut(field) {
+            ids.retain(|id| id.as_str().is_some_and(|id| timeline.is_known(id, view)));
+        }
+    }
+    json
+}
+
+fn owned(ids: Vec<&str>) -> Vec<String> {
+    ids.into_iter().map(str::to_owned).collect()
+}
+
+pub(super) fn step(step: IndexStep) -> Step {
     Step {
         start: step.start,
         link: step.link,
@@ -826,7 +875,7 @@ fn step(step: IndexStep) -> Step {
     }
 }
 
-fn index_direction(direction: Direction) -> IndexDirection {
+pub(super) fn index_direction(direction: Direction) -> IndexDirection {
     match direction {
         Direction::Out => IndexDirection::Out,
         Direction::In => IndexDirection::In,
@@ -834,7 +883,7 @@ fn index_direction(direction: Direction) -> IndexDirection {
     }
 }
 
-fn index_error(error: IndexError) -> GraphError {
+pub(super) fn index_error(error: IndexError) -> GraphError {
     match error {
         IndexError::Write => GraphError::ReadOnly,
         IndexError::Timeout(ms) => GraphError::QueryTimeout(u64::try_from(ms).unwrap_or(u64::MAX)),
@@ -843,7 +892,7 @@ fn index_error(error: IndexError) -> GraphError {
     }
 }
 
-fn status_name(status: Status) -> &'static str {
+pub(super) fn status_name(status: Status) -> &'static str {
     match status {
         Status::Proposed => "proposed",
         Status::Accepted => "accepted",
@@ -873,7 +922,7 @@ fn status_visible(status: Option<Status>, view: &Moment) -> bool {
 }
 
 /// Whether a read at `view` shows `object`: known, not retired, and not merged into another.
-fn object_visible(timeline: &Timeline<'_>, object: &Record, view: &Moment) -> bool {
+pub(super) fn object_visible(timeline: &Timeline<'_>, object: &Record, view: &Moment) -> bool {
     timeline.is_known(object.id(), view)
         && status_visible(timeline.status(object.id(), view), view)
         && object.field(MERGED_INTO).is_none()
@@ -881,7 +930,7 @@ fn object_visible(timeline: &Timeline<'_>, object: &Record, view: &Moment) -> bo
 
 /// Whether a traversal at `view` crosses `link`: active, between objects the view knows and has
 /// not retired.
-fn link_visible(timeline: &Timeline<'_>, link: &str, view: &Moment) -> bool {
+pub(super) fn link_visible(timeline: &Timeline<'_>, link: &str, view: &Moment) -> bool {
     let endpoint_visible = |field: &str, record: &Record| {
         record.str_field(field).is_some_and(|object| {
             timeline.is_known(object, view) && status_visible(timeline.status(object, view), view)
@@ -894,11 +943,11 @@ fn link_visible(timeline: &Timeline<'_>, link: &str, view: &Moment) -> bool {
 }
 
 /// The object at the end of `id`'s `merged_into` chain, else `id`.
-fn resolved<'a>(timeline: &Timeline<'a>, id: &'a str) -> &'a str {
+pub(super) fn resolved<'a>(timeline: &Timeline<'a>, id: &'a str) -> &'a str {
     timeline.resolve(id).unwrap_or(id)
 }
 
-fn entry_source(entry: &Value) -> Option<&str> {
+pub(super) fn entry_source(entry: &Value) -> Option<&str> {
     match entry {
         Value::Object(entry) => entry.get(SOURCE).and_then(Value::as_str),
         _ => None,
@@ -945,7 +994,7 @@ fn named<'a>(document: &'a Document, kind: &Kind) -> BTreeMap<&'a str, usize> {
 
 /// The id of the `kind` that `name` names: its id, its label, or the last segment of its id,
 /// either of the last two in any case. Refused with the candidates when it names more than one.
-fn resolve(document: &Document, kind: &Kind, name: &str) -> Result<String, GraphError> {
+pub(super) fn resolve(document: &Document, kind: &Kind, name: &str) -> Result<String, GraphError> {
     let named = named(document, kind);
     if named.contains_key(name) {
         return Ok(name.to_owned());
@@ -980,7 +1029,10 @@ fn resolve(document: &Document, kind: &Kind, name: &str) -> Result<String, Graph
     }
 }
 
-fn resolve_all(document: &Document, link_types: &[String]) -> Result<Vec<String>, GraphError> {
+pub(super) fn resolve_all(
+    document: &Document,
+    link_types: &[String],
+) -> Result<Vec<String>, GraphError> {
     link_types
         .iter()
         .map(|name| resolve(document, &Kind::LinkType, name))
@@ -988,7 +1040,7 @@ fn resolve_all(document: &Document, link_types: &[String]) -> Result<Vec<String>
 }
 
 /// `type_id` and every type that extends it, directly or not.
-fn subtypes(document: &Document, type_id: &str) -> HashSet<String> {
+pub(super) fn subtypes(document: &Document, type_id: &str) -> HashSet<String> {
     let parents: HashMap<&str, Vec<&str>> = document
         .records_of(&Kind::Type)
         .iter()

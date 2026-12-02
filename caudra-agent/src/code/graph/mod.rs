@@ -6,6 +6,8 @@
 //! another graph needs its memory. A [`Graph`] reads through it, and patches the file: the
 //! registry validates the patch, writes the canonical file, and only then moves the engine to it.
 
+mod attachment;
+mod browse;
 pub mod engine;
 pub mod output;
 mod patch;

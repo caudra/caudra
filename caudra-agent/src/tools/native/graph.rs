@@ -465,6 +465,7 @@ impl GraphCall {
             GraphAction::Evidence => Read::Evidence {
                 ids: args.ids.clone(),
                 predicate: args.predicate.clone(),
+                include_retired: false,
                 view,
                 window: args.window(),
             },

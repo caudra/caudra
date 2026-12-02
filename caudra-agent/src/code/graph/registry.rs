@@ -30,7 +30,7 @@ use tracing::{info, warn};
 use super::engine::{GraphEngine, LIMITS, MAX_ENGINES, memory_for};
 #[cfg(debug_assertions)]
 use super::protocol::Probe;
-use super::protocol::{Answer, Identity, Patch, Patched, Read, Request};
+use super::protocol::{Answer, Identity, Patch, Patched, Read, Request, Window};
 use super::{GraphError, parse, patch, sha256};
 use crate::engine::session::{Launch, Session, SessionLimits};
 use crate::engine::{self, MEBIBYTE, frame};
@@ -267,16 +267,18 @@ impl Graphs {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Answers `request` on `graph`'s engine within `time`, loading it first when none is.
+    /// Answers `request`, with `parts`, on `graph`'s engine within `time`, loading it first when
+    /// none is.
     fn call(
         &self,
         graph: &Graph,
         request: Request,
+        parts: Vec<Vec<u8>>,
         time: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<Answer, GraphError> {
         let mut checkout = self.checkout(graph, true, stop)?;
-        let answered = self.run(&mut checkout, request, Vec::new(), time, stop);
+        let answered = self.run(&mut checkout, request, parts, time, stop);
         self.give_back(checkout);
         answered
     }
@@ -568,7 +570,32 @@ impl Graph {
         let graph = self.clone();
         smol::unblock(move || {
             let time = graph.graphs.options.request;
-            graph.graphs.call(&graph, Request::Read(read), time, &*stop)
+            let request = Request::Read(read);
+            graph.graphs.call(&graph, request, Vec::new(), time, &*stop)
+        })
+        .await
+    }
+
+    /// What changed to this graph from `old`, an older revision of it, read from its file as that
+    /// handle opened it, else refused as [`GraphError::Changed`].
+    pub async fn diff(
+        &self,
+        old: &Graph,
+        window: Window,
+        stop: Stop,
+    ) -> Result<Answer, GraphError> {
+        let graph = self.clone();
+        let old = old.clone();
+        smol::unblock(move || {
+            let bytes = read(&old.path)?;
+            let time = graph.graphs.options.request;
+            let request = Request::Diff {
+                old: old.sha256,
+                window,
+            };
+            graph
+                .graphs
+                .call(&graph, request, vec![bytes], time, &*stop)
         })
         .await
     }
@@ -586,7 +613,7 @@ impl Graph {
         smol::unblock(move || {
             graph
                 .graphs
-                .call(&graph, Request::Probe(probe), time, &|| false)
+                .call(&graph, Request::Probe(probe), Vec::new(), time, &|| false)
         })
         .await
     }

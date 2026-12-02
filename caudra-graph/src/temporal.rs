@@ -160,6 +160,7 @@ pub struct Timeline<'a> {
     receipts: HashMap<&'a str, Instant>,
     reviews: HashMap<&'a str, Vec<&'a Record>>,
     superseders: HashMap<&'a str, Vec<&'a Record>>,
+    contradictors: HashMap<&'a str, Vec<&'a Record>>,
     claims_by_subject: HashMap<&'a str, Vec<&'a Record>>,
     merged_from: HashMap<&'a str, Vec<&'a str>>,
 }
@@ -190,6 +191,7 @@ impl<'a> Timeline<'a> {
             receipts,
             reviews: HashMap::new(),
             superseders: HashMap::new(),
+            contradictors: HashMap::new(),
             claims_by_subject: HashMap::new(),
             merged_from: HashMap::new(),
         };
@@ -201,6 +203,13 @@ impl<'a> Timeline<'a> {
         for claim in document.records_of(&Kind::Claim) {
             for old in claim.strings(field::SUPERSEDES) {
                 timeline.superseders.entry(old).or_default().push(claim);
+            }
+            for disputed in claim.strings(field::CONTRADICTS) {
+                timeline
+                    .contradictors
+                    .entry(disputed)
+                    .or_default()
+                    .push(claim);
             }
             if let Some(subject) = claim.str_field(field::SUBJECT) {
                 timeline
@@ -301,6 +310,33 @@ impl<'a> Timeline<'a> {
             return within(link, view.valid_at);
         }
         claims.any(|claim| self.claim_state(claim, view) == ClaimState::Active)
+    }
+
+    /// The claims the view knows that name `id` in their `supersedes`, in receipt order.
+    pub fn superseded_by(&self, id: &str, view: &View) -> Vec<&'a str> {
+        self.known_referrers(&self.superseders, id, view)
+    }
+
+    /// The claims the view knows that name `id` in their `contradicts`, in receipt order.
+    pub fn contradicted_by(&self, id: &str, view: &View) -> Vec<&'a str> {
+        self.known_referrers(&self.contradictors, id, view)
+    }
+
+    fn known_referrers(
+        &self,
+        index: &HashMap<&'a str, Vec<&'a Record>>,
+        id: &str,
+        view: &View,
+    ) -> Vec<&'a str> {
+        let mut referrers: Vec<&'a Record> = index
+            .get(id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|referrer| self.known(referrer.id(), view))
+            .collect();
+        referrers.sort_by_key(|referrer| self.order(referrer));
+        referrers.iter().map(|referrer| referrer.id()).collect()
     }
 
     /// The object at the end of a `merged_into` chain, or `None` when the chain breaks or loops.
@@ -648,6 +684,23 @@ mod tests {
             timeline.claim_state("c_1", &known_at(BETWEEN)),
             ClaimState::Active
         );
+    }
+
+    #[test]
+    fn lineage_names_only_claims_known_at_the_view() {
+        let lineage = |id: &str, field: &str| claim(id, SECOND, &format!(r#","{field}":["c_1"]"#));
+        let document = document(&[
+            &claim("c_1", FIRST, ""),
+            &lineage("c_2", "supersedes"),
+            &lineage("c_3", "contradicts"),
+        ]);
+        let timeline = Timeline::new(&document);
+        let everything = View::default();
+        assert_eq!(timeline.superseded_by("c_1", &everything), ["c_2"]);
+        assert_eq!(timeline.contradicted_by("c_1", &everything), ["c_3"]);
+        let before = known_at(BETWEEN);
+        assert!(timeline.superseded_by("c_1", &before).is_empty());
+        assert!(timeline.contradicted_by("c_1", &before).is_empty());
     }
 
     #[test]

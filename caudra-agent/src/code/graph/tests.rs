@@ -15,22 +15,22 @@ use super::*;
 use crate::engine::frame;
 use crate::engine::session::{Launch, SessionEngine};
 
-const EARLY: &str = "2025-03-01";
-const PERSON: &str = "t:local/Person";
+pub(super) const EARLY: &str = "2025-03-01";
+pub(super) const PERSON: &str = "t:local/Person";
 const AMBIGUOUS: &str = "Person";
-const ADA: &str = "o_ada";
-const ACME: &str = "o_acme";
-const ADA_AT_ACME: &str = "l_ada_acme";
-const EARLY_CLAIM: &str = "c_early";
-const LATE_CLAIM: &str = "c_late";
-const LATE_NOTE: &str = "n_late";
+pub(super) const ADA: &str = "o_ada";
+pub(super) const ACME: &str = "o_acme";
+pub(super) const ADA_AT_ACME: &str = "l_ada_acme";
+pub(super) const EARLY_CLAIM: &str = "c_early";
+pub(super) const LATE_CLAIM: &str = "c_late";
+pub(super) const LATE_NOTE: &str = "n_late";
 const WRITER: &str = "user";
 const GRAPH_FILE: &str = "people.cgraph";
 const OTHER_FILE: &str = "other.cgraph";
 const PADDING_BYTES: usize = 4 * 1024;
 const PADDED_OBJECTS: usize = 150;
 /// People, two `Person` types, and what was known about Ada before and after June 2025.
-const GRAPH: &str = r#"{"cgraph":0,"id":"people"}
+pub(super) const GRAPH: &str = r#"{"cgraph":0,"id":"people"}
 {"kind":"type","id":"t:local/Person","label":"Person","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
 {"kind":"type","id":"t:other/Person","label":"Person","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
 {"kind":"type","id":"t:local/Company","label":"Company","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
@@ -50,7 +50,7 @@ const GRAPH: &str = r#"{"cgraph":0,"id":"people"}
 {"kind":"note","id":"n_late","author":"user","body":"Ada was promoted.","targets":["o_ada"],"recorded_at":"2025-06-01T00:00:00Z","recorded_by":"user"}
 "#;
 
-fn identity(bytes: &[u8]) -> Identity {
+pub(super) fn identity(bytes: &[u8]) -> Identity {
     Identity {
         sha256: sha256(bytes),
         stamp: frame::stamp().to_owned(),
@@ -58,17 +58,17 @@ fn identity(bytes: &[u8]) -> Identity {
     }
 }
 
-fn load(text: &str) -> Loaded {
+pub(super) fn load(text: &str) -> Loaded {
     let bytes = text.as_bytes().to_vec();
     GraphEngine::load(identity(&bytes), vec![bytes]).unwrap()
 }
 
-fn ask(state: &mut Loaded, read: Read) -> Result<Answer, GraphError> {
+pub(super) fn ask(state: &mut Loaded, read: Read) -> Result<Answer, GraphError> {
     GraphEngine::handle(state, Request::Read(read), Vec::new(), LIMITS.time)
         .map(|(answer, _)| answer)
 }
 
-fn early() -> View {
+pub(super) fn early() -> View {
     View {
         known_at: Some(EARLY.to_owned()),
         ..View::default()
@@ -144,6 +144,7 @@ fn backing(view: View, id: &str) -> Vec<(&'static str, String)> {
     let read = Read::Evidence {
         ids: vec![id.to_owned()],
         predicate: None,
+        include_retired: false,
         view,
         window: Window::default(),
     };

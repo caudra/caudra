@@ -186,13 +186,18 @@ pub fn summarize(
 /// `text` as the model reads it: [`FENCE_NOTICE`], then `text` inside a fence of more backticks
 /// than any run of them in it, so nothing it quotes from a file can close the fence.
 pub fn fenced(text: &str) -> String {
+    fenced_under(FENCE_NOTICE, text)
+}
+
+/// `text` after `notice`, fenced as [`fenced`] fences it.
+pub fn fenced_under(notice: &str, text: &str) -> String {
     let longest = text
         .split(|character| character != BACKTICK)
         .map(str::len)
         .max()
         .unwrap_or_default();
     let fence = BACKTICK.to_string().repeat((longest + 1).max(MIN_FENCE));
-    format!("{FENCE_NOTICE}\n{fence}\n{text}\n{fence}")
+    format!("{notice}\n{fence}\n{text}\n{fence}")
 }
 
 /// The first [`MAX_CAPPED_CHARS`] characters of `text`, and an ellipsis when it held more.

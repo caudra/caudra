@@ -25,6 +25,19 @@ const LOOPS: &str = concat!(
     "{\"kind\":\"link\",\"id\":\"l_3\",\"from\":\"o_a\",\"to\":\"o_a\",\"type\":\"lt:x/likes\"}\n",
     "{\"kind\":\"link\",\"id\":\"l_4\",\"from\":\"o_c\",\"to\":\"o_b\",\"type\":\"lt:x/knows\"}\n",
 );
+/// A direct link from Alpha to Gamma, one back, and two parallel links through Beta.
+const ROUTES: &str = concat!(
+    "{\"cgraph\":0}\n",
+    "{\"kind\":\"object\",\"id\":\"o_a\",\"label\":\"Alpha\"}\n",
+    "{\"kind\":\"object\",\"id\":\"o_b\",\"label\":\"Beta\"}\n",
+    "{\"kind\":\"object\",\"id\":\"o_c\",\"label\":\"Gamma\"}\n",
+    "{\"kind\":\"link\",\"id\":\"l_1\",\"from\":\"o_a\",\"to\":\"o_b\",\"type\":\"lt:x/knows\"}\n",
+    "{\"kind\":\"link\",\"id\":\"l_2\",\"from\":\"o_a\",\"to\":\"o_b\",\"type\":\"lt:x/likes\"}\n",
+    "{\"kind\":\"link\",\"id\":\"l_3\",\"from\":\"o_b\",\"to\":\"o_c\",\"type\":\"lt:x/knows\"}\n",
+    "{\"kind\":\"link\",\"id\":\"l_4\",\"from\":\"o_a\",\"to\":\"o_c\",\"type\":\"lt:x/knows\"}\n",
+    "{\"kind\":\"link\",\"id\":\"l_5\",\"from\":\"o_c\",\"to\":\"o_a\",\"type\":\"lt:x/knows\"}\n",
+    "{\"kind\":\"link\",\"id\":\"l_6\",\"from\":\"o_a\",\"to\":\"o_a\",\"type\":\"lt:x/likes\"}\n",
+);
 const KNOWS: &str = "lt:x/knows";
 const LIKES: &str = "lt:x/likes";
 const OBJECT_ROWS: &str =
@@ -267,6 +280,57 @@ fn paths_follow_links_both_ways_and_count_parallel_links() {
         ..request
     };
     assert_eq!(index.paths(&too_far), Err(IndexError::Hops(5)));
+}
+
+#[test_case(Direction::Out, 3, &[(1, 1), (2, 2)] ; "forward")]
+#[test_case(Direction::Both, 4, &[(1, 2), (2, 2)] ; "either_way")]
+fn routes_keep_every_parallel_link_and_its_direction(
+    direction: Direction,
+    total: usize,
+    lengths: &[(usize, usize)],
+) {
+    let index = GrafeoIndex::build(&document(ROUTES.as_bytes())).unwrap();
+    let request = Paths {
+        from: "o_a",
+        to: "o_c",
+        filter: Filter::any(direction),
+        max_hops: 3,
+        limit: usize::MAX,
+    };
+    let routes = index.routes(&request).unwrap();
+    let counted: Vec<(usize, usize)> = routes
+        .lengths
+        .iter()
+        .map(|length| (length.hops, length.total))
+        .collect();
+    assert_eq!(
+        (routes.page.total, counted.as_slice(), routes.exact),
+        (total, lengths, true)
+    );
+    let two_hops = [
+        vec![
+            step("o_a", "l_1", KNOWS, Way::Out, "o_b"),
+            step("o_b", "l_3", KNOWS, Way::Out, "o_c"),
+        ],
+        vec![
+            step("o_a", "l_2", LIKES, Way::Out, "o_b"),
+            step("o_b", "l_3", KNOWS, Way::Out, "o_c"),
+        ],
+    ];
+    assert_eq!(&routes.page.items[routes.page.items.len() - 2..], two_hops);
+    if direction == Direction::Both {
+        assert_eq!(
+            routes.page.items[1],
+            [step("o_a", "l_5", KNOWS, Way::In, "o_c")]
+        );
+    }
+    let first = index
+        .routes(&Paths {
+            limit: 1,
+            ..request
+        })
+        .unwrap();
+    assert_eq!((first.page.items.len(), first.page.truncated), (1, true));
 }
 
 #[test]

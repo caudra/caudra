@@ -9,7 +9,10 @@ use grafeo::NodeId;
 
 use crate::adapter::GrafeoIndex;
 use crate::error::IndexError;
-use crate::{Direction, Filter, Hop, MAX_DEPTH, MAX_HOPS, Neighbors, Page, Paths, Step, Way};
+use crate::{
+    Direction, Filter, Hop, Length, MAX_DEPTH, MAX_HOPS, Neighbors, Page, Paths, ROUTE_COUNT_CAP,
+    Routes, Step, Way,
+};
 
 const OUTGOING: [(grafeo::Direction, Way); 1] = [(grafeo::Direction::Outgoing, Way::Out)];
 const INCOMING: [(grafeo::Direction, Way); 1] = [(grafeo::Direction::Incoming, Way::In)];
@@ -132,6 +135,70 @@ impl GrafeoIndex {
         Ok(Page::counted(paths, counts[&to]))
     }
 
+    pub(crate) fn simple_paths(&self, request: &Paths<'_>) -> Result<Routes, IndexError> {
+        if !(1..=MAX_HOPS).contains(&request.max_hops) {
+            return Err(IndexError::Hops(request.max_hops));
+        }
+        let from = self.node(request.from)?;
+        let to = self.node(request.to)?;
+        if from == to {
+            return Ok(Routes {
+                page: Page::of(vec![Vec::new()], request.limit),
+                lengths: vec![Length { hops: 0, total: 1 }],
+                exact: true,
+            });
+        }
+        let names = self.via_names(&request.filter);
+        let reverse = Filter {
+            direction: match request.filter.direction {
+                Direction::Out => Direction::In,
+                Direction::In => Direction::Out,
+                Direction::Both => Direction::Both,
+            },
+            ..request.filter
+        };
+        let mut left_to_target = HashMap::from([(to, 0)]);
+        let mut frontier = vec![to];
+        for level in 1..request.max_hops {
+            let mut next = Vec::new();
+            for &node in &frontier {
+                for (other, _) in self.steps(node, &reverse, &names)? {
+                    left_to_target.entry(other).or_insert_with(|| {
+                        next.push(other);
+                        level
+                    });
+                }
+            }
+            frontier = next;
+        }
+        let mut search = RouteSearch {
+            index: self,
+            filter: &request.filter,
+            names: &names,
+            left_to_target: &left_to_target,
+            to,
+            limit: request.limit,
+            counted: 0,
+            paths: Vec::new(),
+        };
+        let mut lengths = Vec::new();
+        for hops in 1..=request.max_hops {
+            let before = search.counted;
+            search.walk(from, hops, &mut HashSet::from([from]), &mut Vec::new())?;
+            if search.counted > before {
+                lengths.push(Length {
+                    hops,
+                    total: search.counted - before,
+                });
+            }
+        }
+        Ok(Routes {
+            exact: search.counted < ROUTE_COUNT_CAP,
+            page: Page::counted(search.paths, search.counted),
+            lengths,
+        })
+    }
+
     fn via_names<'a>(&'a self, filter: &'a Filter<'_>) -> Vec<&'a str> {
         filter
             .via
@@ -184,5 +251,60 @@ impl GrafeoIndex {
             }
         }
         Ok(steps)
+    }
+}
+
+/// A depth-first walk for paths of one length, which steps only to objects that can still reach
+/// the target in the hops left.
+struct RouteSearch<'a> {
+    index: &'a GrafeoIndex,
+    filter: &'a Filter<'a>,
+    names: &'a [&'a str],
+    /// The fewest hops from each object to the target, for those within reach.
+    left_to_target: &'a HashMap<NodeId, usize>,
+    to: NodeId,
+    limit: usize,
+    counted: usize,
+    paths: Vec<Vec<Step>>,
+}
+
+impl RouteSearch<'_> {
+    fn walk(
+        &mut self,
+        node: NodeId,
+        left: usize,
+        visited: &mut HashSet<NodeId>,
+        path: &mut Vec<Step>,
+    ) -> Result<(), IndexError> {
+        let mut steps = self.index.steps(node, self.filter, self.names)?;
+        steps.sort_by(|left, right| left.1.cmp(&right.1));
+        for (other, step) in steps {
+            if self.counted >= ROUTE_COUNT_CAP {
+                return Ok(());
+            }
+            if left == 1 {
+                if other == self.to {
+                    self.counted += 1;
+                    if self.paths.len() < self.limit {
+                        let mut found = path.clone();
+                        found.push(step);
+                        self.paths.push(found);
+                    }
+                }
+                continue;
+            }
+            let reaches = self
+                .left_to_target
+                .get(&other)
+                .is_some_and(|&needed| needed < left);
+            if other == self.to || !reaches || !visited.insert(other) {
+                continue;
+            }
+            path.push(step);
+            self.walk(other, left - 1, visited, path)?;
+            path.pop();
+            visited.remove(&other);
+        }
+        Ok(())
     }
 }

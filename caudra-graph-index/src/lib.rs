@@ -25,6 +25,8 @@ pub const MAX_HOPS: usize = 4;
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 pub const QUERY_ROW_CAP: usize = 200;
 pub const QUERY_BYTE_CAP: usize = 256 * 1024;
+/// The most paths a route search counts. Past it, its counts are floors.
+pub const ROUTE_COUNT_CAP: usize = 10_000;
 
 /// What an index answers. Reads take `&self`; nothing but [`GraphIndex::apply`] changes it.
 pub trait GraphIndex {
@@ -42,6 +44,10 @@ pub trait GraphIndex {
 
     /// The shortest paths within `max_hops`, every parallel link making a path of its own.
     fn paths(&self, request: &Paths<'_>) -> Result<Page<Vec<Step>>, IndexError>;
+
+    /// Every path within `max_hops` that visits no object twice, shortest first, every parallel
+    /// link making a path of its own.
+    fn routes(&self, request: &Paths<'_>) -> Result<Routes, IndexError>;
 
     /// Objects whose label, aliases or identifiers match `text`, best first.
     fn search(&self, text: &str, limit: usize) -> Result<Page<Hit>, IndexError>;
@@ -145,6 +151,21 @@ pub struct Hop {
 pub struct Hit {
     pub id: String,
     pub score: f64,
+}
+
+/// The first `limit` paths a route search found, and how many it counted of each length. `exact`
+/// is false once it stopped counting at [`ROUTE_COUNT_CAP`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Routes {
+    pub page: Page<Vec<Step>>,
+    pub lengths: Vec<Length>,
+    pub exact: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Length {
+    pub hops: usize,
+    pub total: usize,
 }
 
 /// At most `limit` items of `total`.

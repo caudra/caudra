@@ -18,7 +18,7 @@ use crate::encode::Rows;
 use crate::error::IndexError;
 use crate::naming::{Naming, Properties, cell, search_text};
 use crate::{
-    Applied, Change, GraphIndex, Hit, Hop, Neighbors, Page, Paths, Query, QueryOutput, Step,
+    Applied, Change, GraphIndex, Hit, Hop, Neighbors, Page, Paths, Query, QueryOutput, Routes, Step,
 };
 
 const GQL: &str = "gql";
@@ -417,6 +417,10 @@ impl GraphIndex for GrafeoIndex {
 
     fn paths(&self, request: &Paths<'_>) -> Result<Page<Vec<Step>>, IndexError> {
         self.shortest_paths(request)
+    }
+
+    fn routes(&self, request: &Paths<'_>) -> Result<Routes, IndexError> {
+        self.simple_paths(request)
     }
 
     fn search(&self, text: &str, limit: usize) -> Result<Page<Hit>, IndexError> {
