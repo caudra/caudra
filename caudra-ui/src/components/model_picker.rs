@@ -8,6 +8,7 @@ use ratatui::layout::{Position, Rect};
 use caudra_agent::pstack::roles::{Kind, Seat};
 use caudra_config::ModelPolicy;
 use caudra_config::decisions::DecisionEndpoint;
+use caudra_config::embeddings::EmbeddingEndpoint;
 use caudra_config::images::ImageSpec;
 use caudra_config::named_endpoint::KeySource;
 use caudra_grab::grab_scope;
@@ -46,17 +47,27 @@ const UNAVAILABLE_PREFIX: &str = "Unavailable: ";
 const JOB_KEY_PREFIX: &str = "@job:";
 const PICKER_WIDTH_PERCENT: u16 = 90;
 const UNBIND_LABEL: &str = "R";
-const DECISIONS_ROW: &str = "Decisions";
-const DECISIONS_TITLE: &str = " Models · Decisions ";
-const DECISIONS_SECTION: &str = "Decision endpoint";
-const DECISIONS_OFF: &str = "off";
-const DECISIONS_OFF_DETAIL: &str = "no endpoint screens tool calls";
-const DECISION_OFF_ROW: &str = "Off";
-const DECISION_ADD_ROW: &str = "Add decision endpoint…";
-const DECISION_ADD_DETAIL: &str = "opens /login";
-const DECISION_INVALID: &str = "invalid";
-const DECISION_KEY_PREFIX: &str = "key: ";
-const DECISION_SPEC_PREFIX: &str = "@decision:";
+const ENDPOINT_OFF: &str = "off";
+const ENDPOINT_OFF_ROW: &str = "Off";
+const ENDPOINT_ADD_DETAIL: &str = "opens /login";
+const ENDPOINT_INVALID: &str = "invalid";
+const ENDPOINT_KEY_PREFIX: &str = "key: ";
+const DECISION_LABELS: EndpointLabels = EndpointLabels {
+    row: "Decisions",
+    title: " Models · Decisions ",
+    section: "Decision endpoint",
+    off_detail: "no endpoint screens tool calls",
+    add_row: "Add decision endpoint…",
+    spec_prefix: "@decision:",
+};
+const EMBEDDING_LABELS: EndpointLabels = EndpointLabels {
+    row: "Embeddings",
+    title: " Models · Embeddings ",
+    section: "Embedding endpoint",
+    off_detail: "no endpoint embeds text",
+    add_row: "Add embedding endpoint…",
+    spec_prefix: "@embedding:",
+};
 const IMAGES_ROW: &str = "Images";
 const IMAGES_TITLE: &str = " Models · Images ";
 const IMAGES_SECTION: &str = "Image model";
@@ -114,7 +125,7 @@ fn task_title(task_name: &str) -> String {
     format!("{TASK_TITLE_PREFIX}{task_name} ")
 }
 
-/// The Decisions and Images pages: one choice, then back.
+/// The Decisions, Images and Embeddings pages: one choice, then back.
 fn use_footer_line() -> Vec<Hint> {
     vec![Hint::bind(key::ENTER, "use"), Hint::bind(key::ESC, "back")]
 }
@@ -141,6 +152,9 @@ pub enum ModelPickerAction {
     /// The endpoint to screen with, `None` for off.
     SelectDecision(Option<String>),
     AddDecisionEndpoint,
+    /// The embedding endpoint to make active, `None` for off.
+    SelectEmbedding(Option<String>),
+    AddEmbeddingEndpoint,
     /// The image model to run, `None` for the default.
     SelectImage(Option<ImageSpec>),
     /// A pstack kind's seat, `seat: None` for a new one.
@@ -155,22 +169,91 @@ pub enum ModelPickerAction {
     Copy(String),
 }
 
-/// One `[decisions.<name>]` table as the Decisions page lists it, read once
-/// when the page opens.
-pub struct DecisionChoice {
+/// What a page shows of a named endpoint that resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointSummary {
+    pub name: String,
+    pub protocol: &'static str,
+    pub model: String,
+    pub host: String,
+}
+
+impl EndpointSummary {
+    pub fn decision(endpoint: &DecisionEndpoint) -> Self {
+        Self {
+            name: endpoint.name.clone(),
+            protocol: endpoint.protocol.as_str(),
+            model: endpoint.model.clone(),
+            host: endpoint.base_url.authority().to_owned(),
+        }
+    }
+
+    pub fn embedding(endpoint: &EmbeddingEndpoint) -> Self {
+        Self {
+            name: endpoint.name.clone(),
+            protocol: endpoint.protocol.as_str(),
+            model: endpoint.model.clone(),
+            host: endpoint.base_url.authority().to_owned(),
+        }
+    }
+}
+
+/// One `[decisions.<name>]` or `[embeddings.<name>]` table as its page lists
+/// it, read once when the page opens.
+pub struct EndpointChoice {
     pub name: String,
     /// Why the table does not resolve, shown in place of its details.
-    pub endpoint: Result<DecisionEndpoint, String>,
+    pub endpoint: Result<EndpointSummary, String>,
     pub key: Option<KeySource>,
 }
 
-type DecisionSource = Box<dyn Fn() -> Vec<DecisionChoice>>;
+type ChoiceSource = Box<dyn Fn() -> Vec<EndpointChoice>>;
+type ActiveSource = Box<dyn Fn() -> Option<EndpointSummary>>;
 type ImageSource = Box<dyn Fn() -> Vec<ImageChoice>>;
 type ImagePickSource = Box<dyn Fn() -> Option<ImageSpec>>;
 
+/// A class of named endpoints with a page of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointClass {
+    Decisions,
+    Embeddings,
+}
+
+struct EndpointLabels {
+    row: &'static str,
+    title: &'static str,
+    section: &'static str,
+    off_detail: &'static str,
+    add_row: &'static str,
+    spec_prefix: &'static str,
+}
+
+impl EndpointClass {
+    const fn labels(self) -> &'static EndpointLabels {
+        match self {
+            Self::Decisions => &DECISION_LABELS,
+            Self::Embeddings => &EMBEDDING_LABELS,
+        }
+    }
+
+    fn select(self, name: Option<String>) -> ModelPickerAction {
+        match self {
+            Self::Decisions => ModelPickerAction::SelectDecision(name),
+            Self::Embeddings => ModelPickerAction::SelectEmbedding(name),
+        }
+    }
+
+    fn add(self) -> ModelPickerAction {
+        match self {
+            Self::Decisions => ModelPickerAction::AddDecisionEndpoint,
+            Self::Embeddings => ModelPickerAction::AddEmbeddingEndpoint,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum DecisionRow {
-    /// The Home row that opens the Decisions page.
+enum EndpointRow {
+    /// The Home row that opens the class's page.
     Menu,
     Off,
     Endpoint(String),
@@ -195,7 +278,7 @@ struct ModelEntry {
     claimed_by: Vec<ModelPurpose>,
     binds: Option<Binding>,
     job: Option<ModelPurpose>,
-    decision: Option<DecisionRow>,
+    endpoint: Option<(EndpointClass, EndpointRow)>,
     image: Option<ImageRow>,
     selected: bool,
     free: bool,
@@ -220,8 +303,8 @@ impl ModelEntry {
     }
 
     fn identity(&self) -> RowIdentity {
-        if let Some(row) = &self.decision {
-            return RowIdentity::Decision(row.clone());
+        if let Some((class, row)) = &self.endpoint {
+            return RowIdentity::Endpoint(*class, row.clone());
         }
         if let Some(row) = &self.image {
             return RowIdentity::Image(row.clone());
@@ -295,7 +378,7 @@ enum PickerPage {
         kind: Kind,
         seat: Option<usize>,
     },
-    Decisions,
+    Endpoints(EndpointClass),
     Images,
     /// Plain models for one task, which the picker's `task_id` names.
     Task,
@@ -304,7 +387,7 @@ enum PickerPage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RowIdentity {
     Job(ModelPurpose),
-    Decision(DecisionRow),
+    Endpoint(EndpointClass, EndpointRow),
     Image(ImageRow),
     Binding(Option<ModelPurpose>),
     /// A row in Favorites or Recent, told apart by section because a model can
@@ -320,7 +403,7 @@ impl RowIdentity {
     fn model_spec(&self) -> Option<&str> {
         match self {
             Self::Shortlisted { spec, .. } | Self::ExactModel(spec) => Some(spec),
-            Self::Job(_) | Self::Decision(_) | Self::Image(_) | Self::Binding(_) => None,
+            Self::Job(_) | Self::Endpoint(..) | Self::Image(_) | Self::Binding(_) => None,
         }
     }
 }
@@ -346,9 +429,13 @@ pub struct ModelPicker {
     task_id: Option<String>,
     needs_rebuild: bool,
     anchor: Option<SelectionAnchor>,
-    active_decision: Option<DecisionEndpoint>,
-    decision_choices: Vec<DecisionChoice>,
-    decision_source: DecisionSource,
+    active_decision: Option<EndpointSummary>,
+    active_embedding: Option<EndpointSummary>,
+    /// The endpoints of the class whose page is open.
+    endpoint_choices: Vec<EndpointChoice>,
+    decision_source: ChoiceSource,
+    embedding_source: ChoiceSource,
+    active_embedding_source: ActiveSource,
     image_picked: Option<ImageSpec>,
     image_choices: Vec<ImageChoice>,
     image_source: ImageSource,
@@ -376,8 +463,11 @@ impl ModelPicker {
             needs_rebuild: false,
             anchor: None,
             active_decision: None,
-            decision_choices: Vec::new(),
+            active_embedding: None,
+            endpoint_choices: Vec::new(),
             decision_source: Box::new(Vec::new),
+            embedding_source: Box::new(Vec::new),
+            active_embedding_source: Box::new(|| None),
             image_picked: None,
             image_choices: Vec::new(),
             image_source: Box::new(Vec::new),
@@ -388,10 +478,30 @@ impl ModelPicker {
     /// Where the Decisions page reads its endpoints from when it opens.
     pub fn with_decision_source(
         mut self,
-        source: impl Fn() -> Vec<DecisionChoice> + 'static,
+        source: impl Fn() -> Vec<EndpointChoice> + 'static,
     ) -> Self {
         self.decision_source = Box::new(source);
         self
+    }
+
+    /// Where the Embeddings page reads its endpoints when it opens, and where
+    /// every open reads the active one.
+    pub fn with_embedding_source(
+        mut self,
+        choices: impl Fn() -> Vec<EndpointChoice> + 'static,
+        active: impl Fn() -> Option<EndpointSummary> + 'static,
+    ) -> Self {
+        self.embedding_source = Box::new(choices);
+        self.active_embedding_source = Box::new(active);
+        self
+    }
+
+    /// The endpoint just made active, so the open page shows it at once.
+    pub fn set_active_embedding(&mut self, active: Option<EndpointSummary>) {
+        self.active_embedding = active;
+        if self.picker.is_open() {
+            self.rebuild();
+        }
     }
 
     /// Where the Images page reads its models when it opens, and where every
@@ -442,7 +552,8 @@ impl ModelPicker {
     ) {
         self.current_model = Some(current_model.clone());
         self.model_policy = Some(model_policy.clone());
-        self.active_decision = active_decision;
+        self.active_decision = active_decision.as_ref().map(EndpointSummary::decision);
+        self.active_embedding = (self.active_embedding_source)();
         self.image_picked = (self.image_pick_source)();
         self.task_id = None;
         self.anchor = None;
@@ -512,7 +623,7 @@ impl ModelPicker {
         active_decision: Option<DecisionEndpoint>,
     ) {
         self.open(current_model, model_policy, active_decision);
-        self.open_decisions_page();
+        self.open_endpoints_page(EndpointClass::Decisions);
     }
 
     pub fn open_images(
@@ -546,15 +657,18 @@ impl ModelPicker {
         self.capture_anchor();
     }
 
-    fn open_decisions_page(&mut self) {
-        self.page = PickerPage::Decisions;
+    fn open_endpoints_page(&mut self, class: EndpointClass) {
+        self.page = PickerPage::Endpoints(class);
         self.binding = None;
         self.anchor = None;
-        self.decision_choices = (self.decision_source)();
+        self.endpoint_choices = match class {
+            EndpointClass::Decisions => (self.decision_source)(),
+            EndpointClass::Embeddings => (self.embedding_source)(),
+        };
         self.picker.set_footer_builder(use_footer_line);
         self.sync_empty_text();
         let entries = self.load_entries();
-        self.picker.open(entries, DECISIONS_TITLE);
+        self.picker.open(entries, class.labels().title);
         self.preselect_page();
         self.capture_anchor();
     }
@@ -623,7 +737,7 @@ impl ModelPicker {
 
     fn sync_empty_text(&mut self) {
         let models_listed = self.available.get().is_some()
-            || matches!(self.page, PickerPage::Decisions | PickerPage::Images);
+            || matches!(self.page, PickerPage::Endpoints(_) | PickerPage::Images);
         self.picker.set_empty_text(if models_listed {
             NO_MATCHES
         } else {
@@ -643,7 +757,7 @@ impl ModelPicker {
             PickerPage::Job(purpose) => binding_entries(purpose),
             PickerPage::Pstack { .. } => vec![inherit_entry()],
             PickerPage::Task => Vec::new(),
-            PickerPage::Decisions => return self.decision_entries(),
+            PickerPage::Endpoints(class) => return self.endpoint_entries(class),
             PickerPage::Images => return self.image_entries(),
         };
         for entry in &mut entries {
@@ -744,10 +858,18 @@ impl ModelPicker {
             .into_iter()
             .map(|purpose| job_entry(purpose, current_model, model_policy))
             .chain([
-                decisions_menu_entry(self.active_decision.as_ref()),
+                endpoint_menu_entry(EndpointClass::Decisions, self.active_decision.as_ref()),
                 images_menu_entry(self.image_picked.as_ref()),
+                endpoint_menu_entry(EndpointClass::Embeddings, self.active_embedding.as_ref()),
             ])
             .collect()
+    }
+
+    fn active_endpoint(&self, class: EndpointClass) -> Option<&EndpointSummary> {
+        match class {
+            EndpointClass::Decisions => self.active_decision.as_ref(),
+            EndpointClass::Embeddings => self.active_embedding.as_ref(),
+        }
     }
 
     /// Default, then every model of every backend, signed-in backends first.
@@ -770,27 +892,28 @@ impl ModelPicker {
 
     /// Off, every configured endpoint in name order, then the row that adds
     /// one. The active choice is the selected row.
-    fn decision_entries(&self) -> Vec<ModelEntry> {
+    fn endpoint_entries(&self, class: EndpointClass) -> Vec<ModelEntry> {
+        let labels = class.labels();
         let active = self
-            .active_decision
-            .as_ref()
+            .active_endpoint(class)
             .map(|endpoint| endpoint.name.as_str());
-        let off = decision_entry(
-            DecisionRow::Off,
-            DECISION_OFF_ROW,
+        let off = endpoint_entry(
+            class,
+            EndpointRow::Off,
+            ENDPOINT_OFF_ROW,
             None,
-            DECISIONS_OFF_DETAIL.into(),
+            labels.off_detail.into(),
             active.is_none(),
         );
-        let endpoints = self
-            .decision_choices
-            .iter()
-            .map(|choice| decision_choice_entry(choice, active == Some(choice.name.as_str())));
-        let add = decision_entry(
-            DecisionRow::Add,
-            DECISION_ADD_ROW,
+        let endpoints = self.endpoint_choices.iter().map(|choice| {
+            endpoint_choice_entry(class, choice, active == Some(choice.name.as_str()))
+        });
+        let add = endpoint_entry(
+            class,
+            EndpointRow::Add,
+            labels.add_row,
             None,
-            DECISION_ADD_DETAIL.into(),
+            ENDPOINT_ADD_DETAIL.into(),
             false,
         );
         std::iter::once(off).chain(endpoints).chain([add]).collect()
@@ -806,7 +929,7 @@ impl ModelPicker {
                 Some(model) => entry.spec == *model,
                 None => seat.is_some() && entry.spec == INHERIT_SPEC,
             },
-            PickerPage::Decisions | PickerPage::Images => false,
+            PickerPage::Endpoints(_) | PickerPage::Images => false,
         };
     }
 
@@ -834,7 +957,7 @@ impl ModelPicker {
                         .select_item_by(|entry| entry.job == Some(ModelPurpose::Chat));
                 }
             }
-            PickerPage::Job(_) | PickerPage::Decisions | PickerPage::Images => {
+            PickerPage::Job(_) | PickerPage::Endpoints(_) | PickerPage::Images => {
                 if let Some(spec) = self.bound_spec().map(str::to_owned) {
                     self.preselect_spec(&spec);
                 } else {
@@ -960,7 +1083,10 @@ impl ModelPicker {
             match self.page {
                 PickerPage::Job(purpose) => self.return_home(|entry| entry.job == Some(purpose)),
                 PickerPage::Images => self.return_home(|entry| entry.image == Some(ImageRow::Menu)),
-                _ => self.return_home(|entry| entry.decision == Some(DecisionRow::Menu)),
+                PickerPage::Endpoints(class) => {
+                    self.return_home(|entry| entry.endpoint == Some((class, EndpointRow::Menu)))
+                }
+                PickerPage::Home | PickerPage::Pstack { .. } | PickerPage::Task => {}
             }
             return ModelPickerAction::Consumed;
         }
@@ -994,16 +1120,16 @@ impl ModelPicker {
         match action {
             PickerAction::Consumed => ModelPickerAction::Consumed,
             PickerAction::Select(ModelEntry {
-                decision: Some(row),
+                endpoint: Some((class, row)),
                 ..
             }) => match row {
-                DecisionRow::Menu => {
-                    self.open_decisions_page();
+                EndpointRow::Menu => {
+                    self.open_endpoints_page(class);
                     ModelPickerAction::Consumed
                 }
-                DecisionRow::Off => ModelPickerAction::SelectDecision(None),
-                DecisionRow::Endpoint(name) => ModelPickerAction::SelectDecision(Some(name)),
-                DecisionRow::Add => ModelPickerAction::AddDecisionEndpoint,
+                EndpointRow::Off => class.select(None),
+                EndpointRow::Endpoint(name) => class.select(Some(name)),
+                EndpointRow::Add => class.add(),
             },
             PickerAction::Select(ModelEntry {
                 image: Some(row), ..
@@ -1016,7 +1142,7 @@ impl ModelPicker {
                 ImageRow::Model(spec) => ModelPickerAction::SelectImage(Some(spec)),
             },
             PickerAction::Select(entry) => match self.page {
-                PickerPage::Decisions | PickerPage::Images => ModelPickerAction::Consumed,
+                PickerPage::Endpoints(_) | PickerPage::Images => ModelPickerAction::Consumed,
                 PickerPage::Task => match self.task_id.take() {
                     Some(task_id) => ModelPickerAction::SelectForTask {
                         task_id,
@@ -1111,7 +1237,7 @@ fn job_entry_with_binding(
         claimed_by: Vec::new(),
         binds: binding,
         job: Some(purpose),
-        decision: None,
+        endpoint: None,
         image: None,
         selected: false,
         free: false,
@@ -1151,7 +1277,7 @@ fn binding_row(id: &str, detail: &str, binds: Option<Binding>) -> ModelEntry {
         claimed_by: Vec::new(),
         binds,
         job: None,
-        decision: None,
+        endpoint: None,
         image: None,
         selected: false,
         free: false,
@@ -1172,7 +1298,7 @@ fn inherit_entry() -> ModelEntry {
         claimed_by: Vec::new(),
         binds: None,
         job: None,
-        decision: None,
+        endpoint: None,
         image: None,
         selected: false,
         free: false,
@@ -1198,7 +1324,7 @@ fn saved_binding_entry(spec: &str) -> ModelEntry {
         claimed_by: Vec::new(),
         binds: Some(Binding::Exact(spec.to_string())),
         job: None,
-        decision: None,
+        endpoint: None,
         image: None,
         selected: true,
         free: false,
@@ -1207,23 +1333,21 @@ fn saved_binding_entry(spec: &str) -> ModelEntry {
     .with_search_text()
 }
 
-/// The Jobs row that opens the Decisions page: the active endpoint's name,
+/// The Jobs row that opens a class's page: the active endpoint's name,
 /// protocol and model, or off.
-fn decisions_menu_entry(active: Option<&DecisionEndpoint>) -> ModelEntry {
+fn endpoint_menu_entry(class: EndpointClass, active: Option<&EndpointSummary>) -> ModelEntry {
+    let labels = class.labels();
     let (suffix, detail) = match active {
         Some(endpoint) => (
             endpoint.name.clone(),
-            format!(
-                "{}{DETAIL_SEPARATOR}{}",
-                endpoint.protocol.as_str(),
-                endpoint.model
-            ),
+            format!("{}{DETAIL_SEPARATOR}{}", endpoint.protocol, endpoint.model),
         ),
-        None => (DECISIONS_OFF.to_owned(), DECISIONS_OFF_DETAIL.to_owned()),
+        None => (ENDPOINT_OFF.to_owned(), labels.off_detail.to_owned()),
     };
-    let mut entry = decision_entry(
-        DecisionRow::Menu,
-        DECISIONS_ROW,
+    let mut entry = endpoint_entry(
+        class,
+        EndpointRow::Menu,
+        labels.row,
         Some(suffix),
         detail,
         false,
@@ -1234,22 +1358,27 @@ fn decisions_menu_entry(active: Option<&DecisionEndpoint>) -> ModelEntry {
 }
 
 /// An endpoint that does not resolve still lists, its error in place of the
-/// details, so choosing it explains why it cannot screen.
-fn decision_choice_entry(choice: &DecisionChoice, selected: bool) -> ModelEntry {
+/// details, so choosing it explains why it cannot be used.
+fn endpoint_choice_entry(
+    class: EndpointClass,
+    choice: &EndpointChoice,
+    selected: bool,
+) -> ModelEntry {
     let (suffix, detail) = match &choice.endpoint {
         Ok(endpoint) => (
-            endpoint.protocol.as_str().to_owned(),
+            endpoint.protocol.to_owned(),
             format!(
-                "{}{DETAIL_SEPARATOR}{}{DETAIL_SEPARATOR}{DECISION_KEY_PREFIX}{}",
+                "{}{DETAIL_SEPARATOR}{}{DETAIL_SEPARATOR}{ENDPOINT_KEY_PREFIX}{}",
                 endpoint.model,
-                endpoint.base_url.authority(),
+                endpoint.host,
                 KeySource::label(choice.key)
             ),
         ),
-        Err(error) => (DECISION_INVALID.to_owned(), error.clone()),
+        Err(error) => (ENDPOINT_INVALID.to_owned(), error.clone()),
     };
-    decision_entry(
-        DecisionRow::Endpoint(choice.name.clone()),
+    endpoint_entry(
+        class,
+        EndpointRow::Endpoint(choice.name.clone()),
         &choice.name,
         Some(suffix),
         detail,
@@ -1257,24 +1386,26 @@ fn decision_choice_entry(choice: &DecisionChoice, selected: bool) -> ModelEntry 
     )
 }
 
-fn decision_entry(
-    row: DecisionRow,
+fn endpoint_entry(
+    class: EndpointClass,
+    row: EndpointRow,
     label: &str,
     suffix: Option<String>,
     detail: String,
     selected: bool,
 ) -> ModelEntry {
+    let labels = class.labels();
     ModelEntry {
-        spec: format!("{DECISION_SPEC_PREFIX}{label}"),
+        spec: format!("{}{label}", labels.spec_prefix),
         id: label.into(),
-        provider_display: DECISIONS_SECTION.into(),
+        provider_display: labels.section.into(),
         suffix,
         detail,
         search_text: String::new(),
         claimed_by: Vec::new(),
         binds: None,
         job: None,
-        decision: Some(row),
+        endpoint: Some((class, row)),
         image: None,
         selected,
         free: false,
@@ -1351,7 +1482,7 @@ fn image_entry(
         claimed_by: Vec::new(),
         binds: None,
         job: None,
-        decision: None,
+        endpoint: None,
         image: Some(row),
         selected,
         free: false,
@@ -1447,7 +1578,7 @@ fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
             claimed_by,
             binds: Some(Binding::Exact(spec.to_string())),
             job: None,
-            decision: None,
+            endpoint: None,
             image: None,
             selected: false,
             free,
@@ -2404,10 +2535,12 @@ mod tests {
     const BROKEN_ENDPOINT: &str = "broken";
     const ENDPOINT_URL: &str = "http://127.0.0.1:8080/v1";
     const ENDPOINT_AUTHORITY: &str = "127.0.0.1:8080";
+    const ENDPOINT_MODEL: &str = "embed-small";
     const BROKEN_ERROR: &str = "base_url must use https";
     const SAVED_KEY_DETAIL: &str = "key: saved";
     const OPENAI_PROTOCOL: &str = "openai";
-    const UNEXPECTED_DECISION_ACTION: &str = "unexpected action for the decision row";
+    const UNEXPECTED_ENDPOINT_ACTION: &str = "unexpected action for the endpoint row";
+    const EMBEDDINGS_HOME_OFFSET: usize = 2;
 
     fn endpoint(name: &str) -> DecisionEndpoint {
         DecisionEndpoint::new(
@@ -2417,193 +2550,284 @@ mod tests {
         )
     }
 
-    fn decision_choices() -> Vec<DecisionChoice> {
+    fn summary(name: &str) -> EndpointSummary {
+        EndpointSummary {
+            name: name.into(),
+            protocol: OPENAI_PROTOCOL,
+            model: ENDPOINT_MODEL.into(),
+            host: ENDPOINT_AUTHORITY.into(),
+        }
+    }
+
+    fn endpoint_choices() -> Vec<EndpointChoice> {
         vec![
-            DecisionChoice {
+            EndpointChoice {
                 name: BROKEN_ENDPOINT.into(),
                 endpoint: Err(BROKEN_ERROR.into()),
                 key: None,
             },
-            DecisionChoice {
+            EndpointChoice {
                 name: FIRST_ENDPOINT.into(),
-                endpoint: Ok(endpoint(FIRST_ENDPOINT)),
+                endpoint: Ok(summary(FIRST_ENDPOINT)),
                 key: Some(KeySource::Stored),
             },
-            DecisionChoice {
+            EndpointChoice {
                 name: SECOND_ENDPOINT.into(),
-                endpoint: Ok(endpoint(SECOND_ENDPOINT)),
+                endpoint: Ok(summary(SECOND_ENDPOINT)),
                 key: None,
             },
         ]
     }
 
-    fn decisions_picker() -> ModelPicker {
-        ModelPicker::new(test_models()).with_decision_source(decision_choices)
+    /// Both classes list the same endpoints; `active` is the active
+    /// embedding endpoint every open reads.
+    fn endpoints_picker(
+        models: Arc<ArcSwapOption<Vec<String>>>,
+        active: Option<&'static str>,
+    ) -> ModelPicker {
+        ModelPicker::new(models)
+            .with_decision_source(endpoint_choices)
+            .with_embedding_source(endpoint_choices, move || active.map(summary))
     }
 
-    fn open_decisions(picker: &mut ModelPicker, active: Option<&str>) {
-        picker.open_decisions(
+    fn open_endpoints(
+        picker: &mut ModelPicker,
+        class: EndpointClass,
+        active: Option<&'static str>,
+    ) {
+        let active_decision = match class {
+            EndpointClass::Decisions => active.map(endpoint),
+            EndpointClass::Embeddings => None,
+        };
+        picker.open(
             &current_model(SONNET_SPEC),
             &ModelPolicy::default(),
-            active.map(endpoint),
+            active_decision,
         );
+        if class == EndpointClass::Embeddings {
+            picker.set_active_embedding(active.map(summary));
+        }
+        picker.open_endpoints_page(class);
     }
 
-    fn decision_rows(picker: &ModelPicker) -> Vec<DecisionRow> {
+    fn endpoint_rows(picker: &ModelPicker, class: EndpointClass) -> Vec<EndpointRow> {
         picker
             .load_entries()
             .into_iter()
-            .filter_map(|entry| entry.decision)
+            .filter_map(|entry| entry.endpoint)
+            .filter(|(row_class, _)| *row_class == class)
+            .map(|(_, row)| row)
             .collect()
     }
 
-    fn selected_decision(picker: &ModelPicker) -> Option<DecisionRow> {
+    fn selected_endpoint(picker: &ModelPicker) -> Option<(EndpointClass, EndpointRow)> {
         picker
             .picker
             .selected_item()
-            .and_then(|entry| entry.decision.clone())
+            .and_then(|entry| entry.endpoint.clone())
     }
 
-    fn select_decision(picker: &mut ModelPicker, row: DecisionRow) {
+    fn select_endpoint(picker: &mut ModelPicker, class: EndpointClass, row: EndpointRow) {
         let selected = picker.track_anchor(|p| {
             p.picker
-                .select_item_by(|entry| entry.decision == Some(row.clone()))
+                .select_item_by(|entry| entry.endpoint == Some((class, row.clone())))
         });
         assert!(selected);
     }
 
-    #[test_case(None, DECISIONS_OFF, DECISIONS_OFF_DETAIL; "off")]
-    #[test_case(Some(SECOND_ENDPOINT), SECOND_ENDPOINT, OPENAI_PROTOCOL; "active")]
-    fn home_lists_the_decisions_row_after_the_jobs(
-        active: Option<&str>,
-        suffix: &str,
-        detail: &str,
+    #[test_case(EndpointClass::Decisions, None, 0; "decisions_off")]
+    #[test_case(EndpointClass::Decisions, Some(SECOND_ENDPOINT), 0; "decisions_active")]
+    #[test_case(EndpointClass::Embeddings, None, EMBEDDINGS_HOME_OFFSET; "embeddings_off")]
+    #[test_case(EndpointClass::Embeddings, Some(SECOND_ENDPOINT), EMBEDDINGS_HOME_OFFSET; "embeddings_active")]
+    fn home_lists_each_endpoint_row_after_the_jobs(
+        class: EndpointClass,
+        active: Option<&'static str>,
+        offset: usize,
     ) {
-        let mut p = decisions_picker();
+        let mut p = endpoints_picker(test_models(), active);
+        let active_decision = active
+            .filter(|_| class == EndpointClass::Decisions)
+            .map(endpoint);
         p.open(
             &current_model(SONNET_SPEC),
             &ModelPolicy::default(),
-            active.map(endpoint),
+            active_decision,
         );
 
         let entries = p.load_entries();
         let index = entries
             .iter()
-            .position(|entry| entry.decision == Some(DecisionRow::Menu))
+            .position(|entry| entry.endpoint == Some((class, EndpointRow::Menu)))
             .unwrap();
         let row = &entries[index];
-        assert_eq!(index, ModelPurpose::ALL.len());
+        let labels = class.labels();
+        let (suffix, detail) = match active {
+            Some(name) => (name, OPENAI_PROTOCOL),
+            None => (ENDPOINT_OFF, labels.off_detail),
+        };
+        assert_eq!(index, ModelPurpose::ALL.len() + offset);
         assert_eq!(row.section(), Some(JOBS_SECTION));
-        assert_eq!(row.label(), DECISIONS_ROW);
+        assert_eq!(row.label(), labels.row);
         assert_eq!(row.suffix(), Some(suffix));
         assert!(row.detail.starts_with(detail), "{}", row.detail);
     }
 
-    #[test]
-    fn the_decisions_row_opens_its_page_and_escape_returns_to_it() {
-        let mut p = decisions_picker();
+    #[test_case(EndpointClass::Decisions; "decisions")]
+    #[test_case(EndpointClass::Embeddings; "embeddings")]
+    fn an_endpoint_row_opens_its_page_and_escape_returns_to_it(class: EndpointClass) {
+        let mut p = endpoints_picker(test_models(), None);
         open_picker(&mut p, SONNET_SPEC);
-        select_decision(&mut p, DecisionRow::Menu);
+        select_endpoint(&mut p, class, EndpointRow::Menu);
 
         assert!(matches!(
             p.handle_key(key(KeyCode::Enter)),
             ModelPickerAction::Consumed
         ));
-        assert_eq!(p.page, PickerPage::Decisions);
-        assert!(render(&mut p).contains(DECISION_ADD_ROW));
+        assert_eq!(p.page, PickerPage::Endpoints(class));
+        assert!(render(&mut p).contains(class.labels().add_row));
 
         assert!(matches!(
             p.handle_key(key(KeyCode::Esc)),
             ModelPickerAction::Consumed
         ));
         assert_eq!(p.page, PickerPage::Home);
-        assert_eq!(selected_decision(&p), Some(DecisionRow::Menu));
+        assert_eq!(selected_endpoint(&p), Some((class, EndpointRow::Menu)));
     }
 
-    #[test_case(None, DecisionRow::Off; "off")]
-    #[test_case(Some(SECOND_ENDPOINT), DecisionRow::Endpoint(SECOND_ENDPOINT.into()); "active")]
-    fn the_page_lists_off_every_endpoint_and_add(active: Option<&str>, preselected: DecisionRow) {
-        let mut p = decisions_picker();
-        open_decisions(&mut p, active);
+    #[test_case(EndpointClass::Decisions, None, EndpointRow::Off; "decisions_off")]
+    #[test_case(EndpointClass::Decisions, Some(SECOND_ENDPOINT), EndpointRow::Endpoint(SECOND_ENDPOINT.into()); "decisions_active")]
+    #[test_case(EndpointClass::Embeddings, None, EndpointRow::Off; "embeddings_off")]
+    #[test_case(EndpointClass::Embeddings, Some(SECOND_ENDPOINT), EndpointRow::Endpoint(SECOND_ENDPOINT.into()); "embeddings_active")]
+    fn the_page_lists_off_every_endpoint_and_add(
+        class: EndpointClass,
+        active: Option<&'static str>,
+        preselected: EndpointRow,
+    ) {
+        let mut p = endpoints_picker(test_models(), None);
+        open_endpoints(&mut p, class, active);
 
         assert_eq!(
-            decision_rows(&p),
+            endpoint_rows(&p, class),
             [
-                DecisionRow::Off,
-                DecisionRow::Endpoint(BROKEN_ENDPOINT.into()),
-                DecisionRow::Endpoint(FIRST_ENDPOINT.into()),
-                DecisionRow::Endpoint(SECOND_ENDPOINT.into()),
-                DecisionRow::Add,
+                EndpointRow::Off,
+                EndpointRow::Endpoint(BROKEN_ENDPOINT.into()),
+                EndpointRow::Endpoint(FIRST_ENDPOINT.into()),
+                EndpointRow::Endpoint(SECOND_ENDPOINT.into()),
+                EndpointRow::Add,
             ]
         );
-        assert_eq!(selected_decision(&p), Some(preselected));
-        let marked: Vec<_> = p
+        assert_eq!(selected_endpoint(&p), Some((class, preselected)));
+        let marked = p
             .load_entries()
             .into_iter()
             .filter(|entry| entry.selected)
-            .filter_map(|entry| entry.decision)
-            .collect();
-        assert_eq!(marked.len(), 1);
+            .count();
+        assert_eq!(marked, 1);
     }
 
     #[test_case(FIRST_ENDPOINT, OPENAI_PROTOCOL, SAVED_KEY_DETAIL; "valid")]
-    #[test_case(BROKEN_ENDPOINT, DECISION_INVALID, BROKEN_ERROR; "invalid")]
+    #[test_case(BROKEN_ENDPOINT, ENDPOINT_INVALID, BROKEN_ERROR; "invalid")]
     fn endpoint_rows_say_how_they_connect(name: &str, suffix: &str, detail: &str) {
-        let mut p = decisions_picker();
-        open_decisions(&mut p, None);
+        let mut p = endpoints_picker(test_models(), None);
+        open_endpoints(&mut p, EndpointClass::Decisions, None);
 
         let row = p
             .load_entries()
             .into_iter()
-            .find(|entry| entry.decision == Some(DecisionRow::Endpoint(name.into())))
+            .find(|entry| {
+                entry.endpoint
+                    == Some((EndpointClass::Decisions, EndpointRow::Endpoint(name.into())))
+            })
             .unwrap();
         assert_eq!(row.suffix(), Some(suffix));
         assert!(row.detail.contains(detail), "{}", row.detail);
-        if row.suffix() != Some(DECISION_INVALID) {
+        if row.suffix() != Some(ENDPOINT_INVALID) {
             assert!(row.detail.contains(ENDPOINT_AUTHORITY), "{}", row.detail);
         }
     }
 
-    #[test_case(DecisionRow::Off, Some(None); "off")]
-    #[test_case(DecisionRow::Endpoint(SECOND_ENDPOINT.into()), Some(Some(SECOND_ENDPOINT)); "endpoint")]
-    #[test_case(DecisionRow::Add, None; "add")]
-    fn enter_on_a_decision_row_names_the_choice(row: DecisionRow, expected: Option<Option<&str>>) {
-        let mut p = decisions_picker();
-        open_decisions(&mut p, Some(FIRST_ENDPOINT));
-        select_decision(&mut p, row);
+    #[test_case(EndpointClass::Decisions, EndpointRow::Off, Some(None); "decisions_off")]
+    #[test_case(EndpointClass::Decisions, EndpointRow::Endpoint(SECOND_ENDPOINT.into()), Some(Some(SECOND_ENDPOINT)); "decisions_endpoint")]
+    #[test_case(EndpointClass::Decisions, EndpointRow::Add, None; "decisions_add")]
+    #[test_case(EndpointClass::Embeddings, EndpointRow::Off, Some(None); "embeddings_off")]
+    #[test_case(EndpointClass::Embeddings, EndpointRow::Endpoint(SECOND_ENDPOINT.into()), Some(Some(SECOND_ENDPOINT)); "embeddings_endpoint")]
+    #[test_case(EndpointClass::Embeddings, EndpointRow::Add, None; "embeddings_add")]
+    fn enter_on_an_endpoint_row_names_the_choice(
+        class: EndpointClass,
+        row: EndpointRow,
+        expected: Option<Option<&str>>,
+    ) {
+        let mut p = endpoints_picker(test_models(), None);
+        open_endpoints(&mut p, class, Some(FIRST_ENDPOINT));
+        select_endpoint(&mut p, class, row);
 
-        match (p.handle_key(key(KeyCode::Enter)), expected) {
-            (ModelPickerAction::SelectDecision(name), Some(expected)) => {
+        match (class, p.handle_key(key(KeyCode::Enter)), expected) {
+            (EndpointClass::Decisions, ModelPickerAction::SelectDecision(name), Some(expected))
+            | (
+                EndpointClass::Embeddings,
+                ModelPickerAction::SelectEmbedding(name),
+                Some(expected),
+            ) => {
                 assert_eq!(name.as_deref(), expected);
             }
-            (ModelPickerAction::AddDecisionEndpoint, None) => {}
-            _ => panic!("{UNEXPECTED_DECISION_ACTION}"),
+            (EndpointClass::Decisions, ModelPickerAction::AddDecisionEndpoint, None)
+            | (EndpointClass::Embeddings, ModelPickerAction::AddEmbeddingEndpoint, None) => {}
+            _ => panic!("{UNEXPECTED_ENDPOINT_ACTION}"),
         }
     }
 
     #[test]
-    fn the_decision_filter_narrows_the_page() {
-        let mut p = decisions_picker();
-        open_decisions(&mut p, None);
+    fn a_new_active_embedding_shows_on_the_open_page() {
+        let mut p = endpoints_picker(test_models(), None);
+        open_endpoints(&mut p, EndpointClass::Embeddings, None);
+
+        p.set_active_embedding(Some(summary(SECOND_ENDPOINT)));
+
+        let selected: Vec<_> = p
+            .load_entries()
+            .into_iter()
+            .filter(|entry| entry.selected)
+            .filter_map(|entry| entry.endpoint)
+            .collect();
+        assert_eq!(
+            selected,
+            [(
+                EndpointClass::Embeddings,
+                EndpointRow::Endpoint(SECOND_ENDPOINT.into())
+            )]
+        );
+    }
+
+    #[test]
+    fn the_endpoint_filter_narrows_the_page() {
+        let mut p = endpoints_picker(test_models(), None);
+        open_endpoints(&mut p, EndpointClass::Decisions, None);
 
         p.handle_paste(SECOND_ENDPOINT);
 
         assert_eq!(
-            selected_decision(&p),
-            Some(DecisionRow::Endpoint(SECOND_ENDPOINT.into()))
+            selected_endpoint(&p),
+            Some((
+                EndpointClass::Decisions,
+                EndpointRow::Endpoint(SECOND_ENDPOINT.into())
+            ))
         );
     }
 
-    #[test_case(true; "decisions_page")]
+    #[test_case(true; "endpoints_page")]
     #[test_case(false; "home_row")]
-    fn toggling_a_favorite_on_a_decision_row_does_nothing(on_page: bool) {
-        let mut p = decisions_picker();
+    fn toggling_a_favorite_on_an_endpoint_row_does_nothing(on_page: bool) {
+        let mut p = endpoints_picker(test_models(), None);
         if on_page {
-            open_decisions(&mut p, None);
-            select_decision(&mut p, DecisionRow::Endpoint(FIRST_ENDPOINT.into()));
+            open_endpoints(&mut p, EndpointClass::Decisions, None);
+            select_endpoint(
+                &mut p,
+                EndpointClass::Decisions,
+                EndpointRow::Endpoint(FIRST_ENDPOINT.into()),
+            );
         } else {
             open_picker(&mut p, SONNET_SPEC);
-            select_decision(&mut p, DecisionRow::Menu);
+            select_endpoint(&mut p, EndpointClass::Decisions, EndpointRow::Menu);
         }
 
         assert!(matches!(
@@ -2615,19 +2839,20 @@ mod tests {
     }
 
     #[test]
-    fn the_decision_selection_survives_a_refresh() {
+    fn the_endpoint_selection_survives_a_refresh() {
         let models = test_models();
-        let mut p = ModelPicker::new(Arc::clone(&models)).with_decision_source(decision_choices);
-        open_decisions(&mut p, None);
-        select_decision(&mut p, DecisionRow::Endpoint(SECOND_ENDPOINT.into()));
+        let mut p = endpoints_picker(Arc::clone(&models), None);
+        open_endpoints(&mut p, EndpointClass::Decisions, None);
+        let row = (
+            EndpointClass::Decisions,
+            EndpointRow::Endpoint(SECOND_ENDPOINT.into()),
+        );
+        select_endpoint(&mut p, row.0, row.1.clone());
 
         models.store(Some(Arc::new(vec![SWAPPED_SPEC.into()])));
         assert_eq!(p.refresh(), Dirty::YES);
 
-        assert_eq!(
-            selected_decision(&p),
-            Some(DecisionRow::Endpoint(SECOND_ENDPOINT.into()))
-        );
+        assert_eq!(selected_endpoint(&p), Some(row));
     }
 
     fn image_spec(spec: &str) -> ImageSpec {

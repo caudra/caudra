@@ -15,6 +15,7 @@ pub(crate) use btw::ASKED_FROM_PREFIX;
 mod command_sources;
 pub(crate) mod decisions;
 mod delegation;
+mod embeddings;
 mod env;
 mod extract;
 pub(crate) mod file_revert;
@@ -91,6 +92,7 @@ use crate::agent::ModelSlot;
 use crate::agent::SharedMode;
 use crate::agent::ToolsPreviewSource;
 use crate::app::decisions::decision_choices;
+use crate::app::embeddings::{active_embedding, embedding_choices};
 use crate::app::env::ShellEnvLink;
 use crate::app::prefs::Prefs;
 use crate::app::settings::SettingsLink;
@@ -1076,6 +1078,16 @@ impl App {
                     let storage = storage.clone();
                     move || decision_choices(&ProvidersConfig::load(), &storage)
                 })
+                .with_embedding_source(
+                    {
+                        let storage = storage.clone();
+                        move || embedding_choices(&ProvidersConfig::load(), &storage)
+                    },
+                    {
+                        let storage = storage.clone();
+                        move || active_embedding(&storage)
+                    },
+                )
                 .with_image_source(
                     {
                         let storage = storage.clone();
@@ -3502,6 +3514,15 @@ impl App {
             ModelPickerAction::AddDecisionEndpoint => {
                 self.model_picker.close();
                 self.login_picker.open_decisions(self.storage.clone());
+                vec![]
+            }
+            ModelPickerAction::SelectEmbedding(name) => {
+                self.select_embedding_endpoint(name, ProvidersConfig::load);
+                vec![]
+            }
+            ModelPickerAction::AddEmbeddingEndpoint => {
+                self.model_picker.close();
+                self.login_picker.open_embeddings(self.storage.clone());
                 vec![]
             }
             ModelPickerAction::Copy(text) => {

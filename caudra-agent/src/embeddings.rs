@@ -61,6 +61,16 @@ pub fn resolve_embedding_endpoint(
         .transpose()?)
 }
 
+/// `name`'s endpoint, or why it cannot be used: it has no table, or its
+/// table does not resolve.
+pub fn named_embedding_endpoint(
+    providers: &ProvidersConfig,
+    name: &str,
+) -> Result<EmbeddingEndpoint, EmbeddingsError> {
+    resolve_embedding_endpoint(providers, name)?
+        .ok_or_else(|| EmbeddingsError::UnknownEndpoint(name.into()))
+}
+
 /// The active endpoint. `providers` is only read when one is active. An
 /// active name whose table is gone answers `None` with a warning naming it.
 pub fn resolve_active_embedding_endpoint(
@@ -208,10 +218,7 @@ pub fn use_embedding_endpoint(
     providers: impl FnOnce() -> ProvidersConfig,
 ) -> Result<Option<EmbeddingEndpoint>, EmbeddingsError> {
     let endpoint = name
-        .map(|name| {
-            resolve_embedding_endpoint(&providers(), name)?
-                .ok_or_else(|| EmbeddingsError::UnknownEndpoint(name.into()))
-        })
+        .map(|name| named_embedding_endpoint(&providers(), name))
         .transpose()?;
     ACTIVE_EMBEDDING_ENDPOINT
         .persist(state_dir, name)

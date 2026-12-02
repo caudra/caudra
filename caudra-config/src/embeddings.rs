@@ -194,14 +194,12 @@ impl EmbeddingEndpointDef {
             name: name.into(),
             source,
         })?;
+        let base_url = self.resolve_base_url(name)?;
         let invalid = |field, message| EmbeddingEndpointError::Invalid {
             name: name.into(),
             field,
             message,
         };
-        let allow_http = self.allow_http.unwrap_or(false);
-        let base_url = parse_base_url(&self.base_url, self.protocol, allow_http)
-            .map_err(|(field, message)| invalid(field, message))?;
         if let Some(variable) = &self.api_key_env
             && !is_env_name(variable)
         {
@@ -223,7 +221,22 @@ impl EmbeddingEndpointDef {
             model: self.model.clone(),
             dimensions: self.dimensions,
             api_key_env: self.api_key_env.clone(),
-            allow_http,
+            allow_http: self.allow_http.unwrap_or(false),
+        })
+    }
+
+    /// `base_url` checked alone, so a form can flag it before the model is
+    /// filled in.
+    pub fn resolve_base_url(&self, name: &str) -> Result<Url, EmbeddingEndpointError> {
+        parse_base_url(
+            &self.base_url,
+            self.protocol,
+            self.allow_http.unwrap_or(false),
+        )
+        .map_err(|(field, message)| EmbeddingEndpointError::Invalid {
+            name: name.into(),
+            field,
+            message,
         })
     }
 

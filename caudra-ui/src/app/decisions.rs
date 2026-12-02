@@ -28,7 +28,7 @@ use crate::components::decisions_modal::{
     DecisionsAction, DecisionsFetchState, DecisionsModalContext, DecisionsScope, DecisionsSnapshot,
     RECENT_LIMIT, ScopeActivity,
 };
-use crate::components::model_picker::DecisionChoice;
+use crate::components::model_picker::{EndpointChoice, EndpointSummary};
 use crate::components::tool_display::format_timestamp_now;
 
 /// What the modal describes when no service is bound: the engine of an
@@ -46,7 +46,7 @@ type Scopes = [ScopeActivity; DecisionsScope::ALL.len()];
 pub(super) fn decision_choices(
     providers: &ProvidersConfig,
     state_dir: &StateDir,
-) -> Vec<DecisionChoice> {
+) -> Vec<EndpointChoice> {
     providers
         .decisions
         .iter()
@@ -59,9 +59,9 @@ pub(super) fn decision_choices(
                     .flatten()
                     .map(|key| key.source)
             });
-            DecisionChoice {
+            EndpointChoice {
                 name: name.clone(),
-                endpoint,
+                endpoint: endpoint.map(|endpoint| EndpointSummary::decision(&endpoint)),
                 key,
             }
         })

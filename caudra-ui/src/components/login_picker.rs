@@ -7,8 +7,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use caudra_agent::decisions::{DecisionsError, SavedDecisionEndpoint, save_decision_endpoint};
+use caudra_agent::embeddings::{EmbeddingsError, SavedEmbeddingEndpoint, save_embedding_endpoint};
 use caudra_config::decisions::{
     DECISION_PRESETS, DecisionEndpointDef, DecisionPreset, DecisionProtocol, DecisionsConfigError,
+};
+use caudra_config::embeddings::{
+    EMBEDDING_PRESETS, EmbeddingEndpointDef, EmbeddingEndpointError, EmbeddingPreset,
+    EmbeddingProtocol,
 };
 use caudra_config::providers::{
     self, Protocol, ProviderDef, ProviderSlugError, ProvidersConfig, ProvidersFile,
@@ -23,9 +28,11 @@ use caudra_storage::accounts::{
     AccountIdentity, AccountName, StoredAccount, StoredSecret, list_accounts,
 };
 use caudra_storage::auth::{
-    NameError, ProviderAuthKind, ProviderCredentials, load_decision_credentials, validate_name,
+    NameError, ProviderAuthKind, ProviderCredentials, load_decision_credentials,
+    load_embedding_credentials, validate_name,
 };
 use caudra_storage::decisions::read_active_decision_endpoint;
+use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 
 use crate::app::prefs::Prefs;
@@ -40,21 +47,31 @@ use crate::theme;
 
 const TITLE: &str = " Login ";
 const CATALOG_SECTION: &str = "Providers from Models.dev";
-const DECISION_SECTION: &str = "Decision models";
-const CUSTOM_DECISION_LABEL: &str = "Custom decision endpoint...";
 const DETAIL_ACTIVE: &str = "active";
 const DETAIL_SAVED_KEY: &str = "saved key";
 const DETAIL_ENV: &str = "env";
 const DETAIL_CONFIGURED: &str = "configured";
-const DECISION_NAME_TITLE: &str = " Decision endpoint name ";
-const DECISION_NAME_HINT: &str = "Lowercase letters, digits, - and _, then Enter";
+const ENDPOINT_NAME_HINT: &str = "Lowercase letters, digits, - and _, then Enter";
 const DECISION_PROTOCOL_TITLE: &str = " Decision protocol ";
-const DECISION_URL_TITLE: &str = " Decision base URL ";
-const DECISION_MODEL_HINT: &str = "Edit the model, then Enter";
+const ENDPOINT_MODEL_HINT: &str = "Edit the model, then Enter";
 const PLAIN_HTTP_TITLE: &str = " Plain HTTP ";
-const PLAIN_HTTP_PROMPT: &str =
-    "Send decision context over plain HTTP? Enter to allow, Esc to edit";
-const PLAIN_HTTP_WARNING: &str = "Plain HTTP sends decision context and the key unencrypted; use it only over a tunnel you trust.";
+const PLAIN_HTTP_PROMPT: &str = "Allow plain HTTP? Enter to allow, Esc to edit";
+const DECISION_LABELS: EndpointLabels = EndpointLabels {
+    section: "Decision models",
+    custom: "Custom decision endpoint...",
+    name_title: " Decision endpoint name ",
+    url_title: " Decision base URL ",
+    plain_http_warning: "Plain HTTP sends decision context and the key unencrypted; use it only over a tunnel you trust.",
+    saved: "Decision endpoint",
+};
+const EMBEDDING_LABELS: EndpointLabels = EndpointLabels {
+    section: "Embedding models",
+    custom: "Custom embedding endpoint...",
+    name_title: " Embedding endpoint name ",
+    url_title: " Embedding base URL ",
+    plain_http_warning: "Plain HTTP sends text and the key unencrypted; use it only over a tunnel you trust.",
+    saved: "Embedding endpoint",
+};
 const KEEPS_SAVED_KEY: &str = "Enter keeps the saved key";
 const SKIPS_KEY: &str = "Enter to skip";
 const NOT_ACTIVE: &str = "; saved, not active";
@@ -77,6 +94,15 @@ type SaveDecision = fn(
     Option<&str>,
 ) -> Result<SavedDecisionEndpoint, DecisionsError>;
 
+/// How an embedding endpoint is saved, [`save_embedding_endpoint`] outside
+/// tests.
+type SaveEmbedding = fn(
+    &StateDir,
+    &str,
+    EmbeddingEndpointDef,
+    Option<&str>,
+) -> Result<SavedEmbeddingEndpoint, EmbeddingsError>;
+
 const PROTOCOLS: &[(&str, &str)] = &[
     ("openai", "OpenAI Chat Completions"),
     ("openai-responses", "OpenAI Responses API"),
@@ -98,8 +124,17 @@ struct ProviderItem {
 #[derive(Clone)]
 enum ItemKind {
     Chat,
-    Decision { draft: DecisionDraft, active: bool },
-    CustomDecision,
+    Endpoint { draft: EndpointDraft, active: bool },
+    CustomEndpoint(EndpointClass),
+}
+
+impl ProviderItem {
+    fn endpoint_class(&self) -> Option<EndpointClass> {
+        match &self.kind {
+            ItemKind::Endpoint { draft, .. } => Some(draft.class()),
+            ItemKind::Chat | ItemKind::CustomEndpoint(_) => None,
+        }
+    }
 }
 
 impl PickerItem for ProviderItem {
@@ -112,7 +147,7 @@ impl PickerItem for ProviderItem {
     }
 
     fn detail(&self) -> Option<&str> {
-        if matches!(self.kind, ItemKind::Decision { active: true, .. }) {
+        if matches!(self.kind, ItemKind::Endpoint { active: true, .. }) {
             Some(DETAIL_ACTIVE)
         } else if self.stored_auth == Some(ProviderAuthKind::OAuth) {
             Some("oauth")
@@ -136,43 +171,231 @@ impl PickerItem for ProviderItem {
     }
 }
 
-/// A decision endpoint on its way to `providers.toml`.
-#[derive(Clone)]
-struct DecisionDraft {
-    name: String,
-    display_name: String,
-    def: DecisionEndpointDef,
+/// Which kind of named endpoint a `/login` row configures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointClass {
+    Decision,
+    Embedding,
 }
 
-impl DecisionDraft {
-    fn custom(name: String, protocol: DecisionProtocol) -> Self {
+struct EndpointLabels {
+    section: &'static str,
+    custom: &'static str,
+    name_title: &'static str,
+    url_title: &'static str,
+    plain_http_warning: &'static str,
+    /// What the done message calls a saved endpoint.
+    saved: &'static str,
+}
+
+impl EndpointClass {
+    const fn labels(self) -> &'static EndpointLabels {
+        match self {
+            Self::Decision => &DECISION_LABELS,
+            Self::Embedding => &EMBEDDING_LABELS,
+        }
+    }
+
+    fn stored_key(self, storage: &StateDir, name: &str) -> bool {
+        let stored = match self {
+            Self::Decision => load_decision_credentials(storage, name),
+            Self::Embedding => load_embedding_credentials(storage, name),
+        };
+        stored.ok().flatten().is_some()
+    }
+
+    fn active(self, storage: &StateDir) -> Option<String> {
+        match self {
+            Self::Decision => read_active_decision_endpoint(storage),
+            Self::Embedding => ACTIVE_EMBEDDING_ENDPOINT.read(storage),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum EndpointDef {
+    Decision(DecisionEndpointDef),
+    Embedding(EmbeddingEndpointDef),
+}
+
+/// A decision or embedding endpoint on its way to `providers.toml`.
+#[derive(Clone)]
+struct EndpointDraft {
+    name: String,
+    display_name: String,
+    def: EndpointDef,
+}
+
+impl EndpointDraft {
+    fn custom(name: String, def: EndpointDef) -> Self {
         Self {
             display_name: name.clone(),
             name,
-            def: DecisionEndpointDef {
+            def,
+        }
+    }
+
+    fn custom_decision(name: String, protocol: DecisionProtocol) -> Self {
+        Self::custom(
+            name,
+            EndpointDef::Decision(DecisionEndpointDef {
                 protocol,
                 base_url: String::new(),
                 model: None,
                 api_key_env: None,
                 allow_http: None,
                 images: None,
-            },
+            }),
+        )
+    }
+
+    fn custom_embedding(name: String) -> Self {
+        Self::custom(
+            name,
+            EndpointDef::Embedding(EmbeddingEndpointDef {
+                protocol: EmbeddingProtocol::OpenAI,
+                base_url: String::new(),
+                model: String::new(),
+                dimensions: None,
+                api_key_env: None,
+                allow_http: None,
+            }),
+        )
+    }
+
+    fn class(&self) -> EndpointClass {
+        match self.def {
+            EndpointDef::Decision(_) => EndpointClass::Decision,
+            EndpointDef::Embedding(_) => EndpointClass::Embedding,
+        }
+    }
+
+    fn base_url(&self) -> &str {
+        match &self.def {
+            EndpointDef::Decision(def) => &def.base_url,
+            EndpointDef::Embedding(def) => &def.base_url,
+        }
+    }
+
+    fn api_key_env(&self) -> Option<&str> {
+        match &self.def {
+            EndpointDef::Decision(def) => def.api_key_env.as_deref(),
+            EndpointDef::Embedding(def) => def.api_key_env.as_deref(),
+        }
+    }
+
+    /// The draft at `base_url`, consent to plain HTTP asked for again.
+    fn at(&self, base_url: &str, allow_http: Option<bool>) -> Self {
+        let mut draft = self.clone();
+        let base_url = base_url.trim().to_owned();
+        match &mut draft.def {
+            EndpointDef::Decision(def) => {
+                def.base_url = base_url;
+                def.allow_http = allow_http;
+            }
+            EndpointDef::Embedding(def) => {
+                def.base_url = base_url;
+                def.allow_http = allow_http;
+            }
+        }
+        draft
+    }
+
+    fn needs_allow_http(&self) -> bool {
+        match &self.def {
+            EndpointDef::Decision(def) => def.needs_allow_http(),
+            EndpointDef::Embedding(def) => def.needs_allow_http(),
+        }
+    }
+
+    /// The model the model step starts from: a decision protocol has a
+    /// default, an embedding server does not.
+    fn model(&self) -> &str {
+        match &self.def {
+            EndpointDef::Decision(def) => def
+                .model
+                .as_deref()
+                .unwrap_or_else(|| def.protocol.default_model()),
+            EndpointDef::Embedding(def) => &def.model,
+        }
+    }
+
+    /// The draft with `model`, or `None` while it is blank and the class
+    /// has no default to fall back on.
+    fn with_model(&self, model: &str) -> Option<Self> {
+        let model = model.trim();
+        let mut draft = self.clone();
+        match &mut draft.def {
+            EndpointDef::Decision(def) => def.model = (!model.is_empty()).then(|| model.into()),
+            EndpointDef::Embedding(_) if model.is_empty() => return None,
+            EndpointDef::Embedding(def) => def.model = model.into(),
+        }
+        Some(draft)
+    }
+
+    /// Why the draft would not save.
+    fn error(&self) -> Option<String> {
+        match &self.def {
+            EndpointDef::Decision(def) => def
+                .resolve(&self.name)
+                .err()
+                .as_ref()
+                .map(ToString::to_string),
+            EndpointDef::Embedding(def) => def
+                .resolve(&self.name)
+                .err()
+                .as_ref()
+                .map(ToString::to_string),
         }
     }
 
     /// Why `base_url` would never save, or `None` while it might: blank, valid,
     /// or plain HTTP that waits for consent.
     fn url_error(&self, base_url: &str) -> Option<String> {
-        let def = DecisionEndpointDef {
-            base_url: base_url.trim().into(),
-            allow_http: None,
-            ..self.def.clone()
-        };
-        if def.base_url.is_empty() || def.needs_allow_http() {
+        let draft = self.at(base_url, None);
+        if draft.base_url().is_empty() || draft.needs_allow_http() {
             return None;
         }
-        def.resolve(&self.name).err().map(inline_error)
+        match &draft.def {
+            EndpointDef::Decision(def) => def.resolve(&draft.name).err().map(inline_error),
+            EndpointDef::Embedding(def) => def
+                .resolve_base_url(&draft.name)
+                .err()
+                .map(inline_embedding_error),
+        }
     }
+
+    fn url_hint(&self) -> String {
+        let (example, path) = match &self.def {
+            EndpointDef::Decision(def) => {
+                (def.protocol.preset().base_url, def.protocol.endpoint_path())
+            }
+            EndpointDef::Embedding(def) => {
+                (EMBEDDING_PRESETS[0].base_url, def.protocol.endpoint_path())
+            }
+        };
+        format!("API base such as {example}, not the full endpoint: Caudra appends {path}")
+    }
+
+    /// Where to get a key, for a preset that names a page.
+    fn key_url(&self) -> Option<&'static str> {
+        match self.class() {
+            EndpointClass::Decision => {
+                DecisionPreset::find(&self.name).map(|preset| preset.key_url)
+            }
+            EndpointClass::Embedding => {
+                EmbeddingPreset::find(&self.name).and_then(|preset| preset.key_url)
+            }
+        }
+    }
+}
+
+/// What the done message reports of a saved endpoint.
+struct SavedEndpoint {
+    protocol: &'static str,
+    model: String,
+    active: bool,
+    allow_http: bool,
 }
 
 struct DecisionProtocolItem(DecisionProtocol);
@@ -270,14 +493,14 @@ struct ProviderKey {
 #[derive(Clone)]
 enum KeyTarget {
     Provider(ProviderKey),
-    Decision(DecisionDraft),
+    Endpoint(EndpointDraft),
 }
 
 impl KeyTarget {
     fn display_name(&self) -> &str {
         match self {
             Self::Provider(provider) => &provider.display_name,
-            Self::Decision(draft) => &draft.display_name,
+            Self::Endpoint(draft) => &draft.display_name,
         }
     }
 }
@@ -315,23 +538,24 @@ enum Step {
         slug: String,
         display_name: String,
     },
-    DecisionName {
+    EndpointName {
         input: TextField,
+        class: EndpointClass,
     },
     DecisionProtocol {
         picker: ListPicker<DecisionProtocolItem>,
         name: String,
     },
-    DecisionUrl {
+    EndpointUrl {
         input: TextField,
-        draft: DecisionDraft,
+        draft: EndpointDraft,
     },
-    DecisionHttp {
-        draft: DecisionDraft,
+    EndpointHttp {
+        draft: EndpointDraft,
     },
-    DecisionModel {
+    EndpointModel {
         input: TextField,
-        draft: DecisionDraft,
+        draft: EndpointDraft,
     },
     EnterKey {
         input: TextField,
@@ -372,22 +596,21 @@ enum StepAction {
         slug: String,
         display_name: String,
     },
-    GoDecisionName,
+    GoEndpointName(EndpointClass),
     GoDecisionProtocol {
         name: String,
     },
-    GoDecisionUrl(DecisionDraft),
-    GoDecisionHttp(DecisionDraft),
-    GoDecisionModel(DecisionDraft),
+    GoEndpointUrl(EndpointDraft),
+    GoEndpointHttp(EndpointDraft),
+    GoEndpointModel(EndpointDraft),
     GoDone {
         message: String,
         model_spec: Option<String>,
         slug: String,
     },
-    GoDecisionDone {
+    GoEndpointDone {
         message: String,
-        name: String,
-        activate: bool,
+        action: LoginPickerAction,
     },
     GoError {
         message: String,
@@ -402,6 +625,7 @@ pub struct LoginPicker {
     provider_items: Vec<ProviderItem>,
     storage: Option<caudra_storage::StateDir>,
     save_decision: SaveDecision,
+    save_embedding: SaveEmbedding,
     /// The account this sign-in refreshes; `None` adds one.
     account: Option<AccountName>,
 }
@@ -413,6 +637,7 @@ impl LoginPicker {
             provider_items: Vec::new(),
             storage: None,
             save_decision: save_decision_endpoint,
+            save_embedding: save_embedding_endpoint,
             account: None,
         }
     }
@@ -440,18 +665,37 @@ impl LoginPicker {
 
     /// The provider list with the cursor on the first decision endpoint.
     pub fn open_decisions(&mut self, storage: StateDir) {
+        self.open_at(storage, EndpointClass::Decision);
+    }
+
+    /// The provider list with the cursor on the first embedding endpoint.
+    pub fn open_embeddings(&mut self, storage: StateDir) {
+        self.open_at(storage, EndpointClass::Embedding);
+    }
+
+    fn open_at(&mut self, storage: StateDir, class: EndpointClass) {
         self.open(storage);
         if let Step::PickProvider(picker) = &mut self.step {
-            picker.select_item_by(|item| matches!(item.kind, ItemKind::Decision { .. }));
+            picker.select_item_by(|item| item.endpoint_class() == Some(class));
         }
     }
 
     #[cfg(test)]
     pub(crate) fn on_decision_row(&self) -> bool {
+        self.on_endpoint_row(EndpointClass::Decision)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_embedding_row(&self) -> bool {
+        self.on_endpoint_row(EndpointClass::Embedding)
+    }
+
+    #[cfg(test)]
+    fn on_endpoint_row(&self, class: EndpointClass) -> bool {
         matches!(
             &self.step,
             Step::PickProvider(list)
-                if matches!(list.selected_item().map(|item| &item.kind), Some(ItemKind::Decision { .. }))
+                if list.selected_item().and_then(ProviderItem::endpoint_class) == Some(class)
         )
     }
 
@@ -504,7 +748,7 @@ impl LoginPicker {
             });
         }
 
-        items.extend(decision_items(&config, &storage));
+        items.extend(endpoint_items(&config, &storage));
 
         let catalog = catalog_providers();
         let state_dir = StateDir::resolve().ok();
@@ -559,13 +803,13 @@ impl LoginPicker {
             | Step::CustomName { input }
             | Step::CustomUrl { input, .. }
             | Step::BuiltinUrl { input, .. }
-            | Step::DecisionName { input }
-            | Step::DecisionUrl { input, .. }
-            | Step::DecisionModel { input, .. } => {
+            | Step::EndpointName { input, .. }
+            | Step::EndpointUrl { input, .. }
+            | Step::EndpointModel { input, .. } => {
                 input.handle_text(text, paste);
                 true
             }
-            Step::Closed | Step::DecisionHttp { .. } | Step::Done { .. } => false,
+            Step::Closed | Step::EndpointHttp { .. } | Step::Done { .. } => false,
         }
     }
 
@@ -575,9 +819,9 @@ impl LoginPicker {
             Step::CustomName { .. }
                 | Step::CustomUrl { .. }
                 | Step::BuiltinUrl { .. }
-                | Step::DecisionName { .. }
-                | Step::DecisionUrl { .. }
-                | Step::DecisionModel { .. }
+                | Step::EndpointName { .. }
+                | Step::EndpointUrl { .. }
+                | Step::EndpointModel { .. }
                 | Step::EnterKey { .. }
         )
     }
@@ -644,11 +888,16 @@ impl LoginPicker {
                 KeyCode::Esc => StepAction::Back,
                 _ => return Self::edit(input, key),
             },
-            Step::DecisionName { input } => match key.code {
+            Step::EndpointName { input, class } => match key.code {
                 KeyCode::Enter => {
                     let name = input.text().trim().to_ascii_lowercase();
                     match validate_name(&name) {
-                        Ok(()) => StepAction::GoDecisionProtocol { name },
+                        Ok(()) => match class {
+                            EndpointClass::Decision => StepAction::GoDecisionProtocol { name },
+                            EndpointClass::Embedding => {
+                                StepAction::GoEndpointUrl(EndpointDraft::custom_embedding(name))
+                            }
+                        },
                         Err(NameError::Empty) => {
                             return LoginPickerAction::Consumed;
                         }
@@ -663,41 +912,37 @@ impl LoginPicker {
             Step::DecisionProtocol { picker, name } => {
                 Self::map_decision_protocol_action(picker.handle_key(key), name)
             }
-            Step::DecisionUrl { input, draft } => match key.code {
+            Step::EndpointUrl { input, draft } => match key.code {
                 KeyCode::Enter => {
-                    let base_url = input.text().trim().to_string();
-                    if base_url.is_empty() || draft.url_error(&base_url).is_some() {
+                    let base_url = input.text();
+                    if base_url.trim().is_empty() || draft.url_error(&base_url).is_some() {
                         return LoginPickerAction::Consumed;
                     }
-                    let mut draft = draft.clone();
-                    draft.def.base_url = base_url;
-                    draft.def.allow_http = None;
-                    if draft.def.needs_allow_http() {
-                        StepAction::GoDecisionHttp(draft)
+                    let draft = draft.at(&base_url, None);
+                    if draft.needs_allow_http() {
+                        StepAction::GoEndpointHttp(draft)
                     } else {
-                        StepAction::GoDecisionModel(draft)
+                        StepAction::GoEndpointModel(draft)
                     }
                 }
                 KeyCode::Esc => StepAction::Back,
                 _ => return Self::edit(input, key),
             },
-            Step::DecisionHttp { draft } => match key.code {
+            Step::EndpointHttp { draft } => match key.code {
                 KeyCode::Enter => {
-                    let mut draft = draft.clone();
-                    draft.def.allow_http = Some(true);
-                    StepAction::GoDecisionModel(draft)
+                    StepAction::GoEndpointModel(draft.at(draft.base_url(), Some(true)))
                 }
-                KeyCode::Esc => StepAction::GoDecisionUrl(draft.clone()),
+                KeyCode::Esc => StepAction::GoEndpointUrl(draft.clone()),
                 _ => StepAction::None,
             },
-            Step::DecisionModel { input, draft } => match key.code {
+            Step::EndpointModel { input, draft } => match key.code {
                 KeyCode::Enter => {
-                    let model = input.text().trim().to_string();
-                    let mut draft = draft.clone();
-                    draft.def.model = (!model.is_empty()).then_some(model);
-                    match draft.def.resolve(&draft.name) {
-                        Ok(_) => StepAction::GoEnterKey(KeyTarget::Decision(draft)),
-                        Err(error) => StepAction::GoError {
+                    let Some(draft) = draft.with_model(&input.text()) else {
+                        return LoginPickerAction::Consumed;
+                    };
+                    match draft.error() {
+                        None => StepAction::GoEnterKey(KeyTarget::Endpoint(draft)),
+                        Some(error) => StepAction::GoError {
                             message: format!("Error: {error}"),
                         },
                     }
@@ -722,9 +967,7 @@ impl LoginPicker {
                         KeyTarget::Provider(provider) => {
                             save_provider_key(&storage, provider, api_key, self.account.as_ref())
                         }
-                        KeyTarget::Decision(draft) => {
-                            self.save_decision_key(&storage, draft, &api_key)
-                        }
+                        KeyTarget::Endpoint(draft) => self.save_endpoint(&storage, draft, &api_key),
                     }
                 }
                 KeyCode::Esc => StepAction::Back,
@@ -805,10 +1048,10 @@ impl LoginPicker {
             | Step::CustomName { .. }
             | Step::CustomUrl { .. }
             | Step::BuiltinUrl { .. }
-            | Step::DecisionName { .. }
-            | Step::DecisionUrl { .. }
-            | Step::DecisionHttp { .. }
-            | Step::DecisionModel { .. }
+            | Step::EndpointName { .. }
+            | Step::EndpointUrl { .. }
+            | Step::EndpointHttp { .. }
+            | Step::EndpointModel { .. }
             | Step::EnterKey { .. }
             | Step::Done { .. } => return LoginPickerAction::Consumed,
         };
@@ -830,10 +1073,10 @@ impl LoginPicker {
             | Step::CustomName { .. }
             | Step::CustomUrl { .. }
             | Step::BuiltinUrl { .. }
-            | Step::DecisionName { .. }
-            | Step::DecisionUrl { .. }
-            | Step::DecisionHttp { .. }
-            | Step::DecisionModel { .. }
+            | Step::EndpointName { .. }
+            | Step::EndpointUrl { .. }
+            | Step::EndpointHttp { .. }
+            | Step::EndpointModel { .. }
             | Step::EnterKey { .. }
             | Step::Done { .. } => false,
         }
@@ -851,10 +1094,10 @@ impl LoginPicker {
             | Step::CustomName { .. }
             | Step::CustomUrl { .. }
             | Step::BuiltinUrl { .. }
-            | Step::DecisionName { .. }
-            | Step::DecisionUrl { .. }
-            | Step::DecisionHttp { .. }
-            | Step::DecisionModel { .. }
+            | Step::EndpointName { .. }
+            | Step::EndpointUrl { .. }
+            | Step::EndpointHttp { .. }
+            | Step::EndpointModel { .. }
             | Step::EnterKey { .. }
             | Step::Done { .. } => {}
         }
@@ -862,17 +1105,39 @@ impl LoginPicker {
 
     /// Saves the endpoint, then its key unless `api_key` is blank, which keeps
     /// the stored key or leaves the endpoint to its environment variable.
-    fn save_decision_key(
-        &self,
-        storage: &StateDir,
-        draft: DecisionDraft,
-        api_key: &str,
-    ) -> StepAction {
-        match (self.save_decision)(storage, &draft.name, draft.def, Some(api_key)) {
-            Ok(saved) => StepAction::GoDecisionDone {
-                message: decision_done_message(&saved),
-                name: draft.name,
-                activate: saved.active,
+    fn save_endpoint(&self, storage: &StateDir, draft: EndpointDraft, api_key: &str) -> StepAction {
+        let class = draft.class();
+        let EndpointDraft { name, def, .. } = draft;
+        let saved = match def {
+            EndpointDef::Decision(def) => (self.save_decision)(storage, &name, def, Some(api_key))
+                .map(|saved| SavedEndpoint {
+                    protocol: saved.endpoint.protocol.as_str(),
+                    model: saved.endpoint.model,
+                    active: saved.active,
+                    allow_http: saved.endpoint.allow_http,
+                })
+                .map_err(|error| error.to_string()),
+            EndpointDef::Embedding(def) => {
+                (self.save_embedding)(storage, &name, def, Some(api_key))
+                    .map(|saved| SavedEndpoint {
+                        protocol: saved.endpoint.protocol.as_str(),
+                        model: saved.endpoint.model,
+                        active: saved.active,
+                        allow_http: saved.endpoint.allow_http,
+                    })
+                    .map_err(|error| error.to_string())
+            }
+        };
+        match saved {
+            Ok(saved) => StepAction::GoEndpointDone {
+                message: done_message(class, &name, &saved),
+                action: match class {
+                    EndpointClass::Decision => LoginPickerAction::DecisionConfigured {
+                        name,
+                        activate: saved.active,
+                    },
+                    EndpointClass::Embedding => LoginPickerAction::Consumed,
+                },
             },
             Err(error) => StepAction::GoError {
                 message: format!("Error: {error}"),
@@ -888,10 +1153,10 @@ impl LoginPicker {
     ) -> StepAction {
         match action {
             PickerAction::Select(item) => {
-                if let ItemKind::Decision { draft, .. } = item.kind {
-                    StepAction::GoEnterKey(KeyTarget::Decision(draft))
-                } else if matches!(item.kind, ItemKind::CustomDecision) {
-                    StepAction::GoDecisionName
+                if let ItemKind::Endpoint { draft, .. } = item.kind {
+                    StepAction::GoEnterKey(KeyTarget::Endpoint(draft))
+                } else if let ItemKind::CustomEndpoint(class) = item.kind {
+                    StepAction::GoEndpointName(class)
                 } else if item.slug == "custom" {
                     StepAction::GoCustomName
                 } else {
@@ -1004,7 +1269,7 @@ impl LoginPicker {
     ) -> StepAction {
         match action {
             PickerAction::Select(item) => {
-                StepAction::GoDecisionUrl(DecisionDraft::custom(name.into(), item.0))
+                StepAction::GoEndpointUrl(EndpointDraft::custom_decision(name.into(), item.0))
             }
             PickerAction::Close => StepAction::Back,
             PickerAction::Copy(text) => StepAction::Copy(text),
@@ -1036,7 +1301,7 @@ impl LoginPicker {
                         }
                         .to_owned()
                     }
-                    KeyTarget::Decision(draft) => decision_key_hint(self.storage.as_ref(), draft),
+                    KeyTarget::Endpoint(draft) => endpoint_key_hint(self.storage.as_ref(), draft),
                 };
                 self.step = Step::EnterKey {
                     input: TextField::new(FieldKind::Line).secret(),
@@ -1045,9 +1310,10 @@ impl LoginPicker {
                 };
                 LoginPickerAction::Consumed
             }
-            StepAction::GoDecisionName => {
-                self.step = Step::DecisionName {
+            StepAction::GoEndpointName(class) => {
+                self.step = Step::EndpointName {
                     input: TextField::new(FieldKind::Line),
+                    class,
                 };
                 LoginPickerAction::Consumed
             }
@@ -1063,36 +1329,27 @@ impl LoginPicker {
                 self.step = Step::DecisionProtocol { picker, name };
                 LoginPickerAction::Consumed
             }
-            StepAction::GoDecisionUrl(draft) => {
-                self.step = Step::DecisionUrl {
-                    input: TextField::with_text(FieldKind::Line, &draft.def.base_url),
+            StepAction::GoEndpointUrl(draft) => {
+                self.step = Step::EndpointUrl {
+                    input: TextField::with_text(FieldKind::Line, draft.base_url()),
                     draft,
                 };
                 LoginPickerAction::Consumed
             }
-            StepAction::GoDecisionHttp(draft) => {
-                self.step = Step::DecisionHttp { draft };
+            StepAction::GoEndpointHttp(draft) => {
+                self.step = Step::EndpointHttp { draft };
                 LoginPickerAction::Consumed
             }
-            StepAction::GoDecisionModel(draft) => {
-                let model = draft
-                    .def
-                    .model
-                    .as_deref()
-                    .unwrap_or_else(|| draft.def.protocol.default_model());
-                self.step = Step::DecisionModel {
-                    input: TextField::with_text(FieldKind::Line, model),
+            StepAction::GoEndpointModel(draft) => {
+                self.step = Step::EndpointModel {
+                    input: TextField::with_text(FieldKind::Line, draft.model()),
                     draft,
                 };
                 LoginPickerAction::Consumed
             }
-            StepAction::GoDecisionDone {
-                message,
-                name,
-                activate,
-            } => {
+            StepAction::GoEndpointDone { message, action } => {
                 self.step = Step::Done { message };
-                LoginPickerAction::DecisionConfigured { name, activate }
+                action
             }
             StepAction::GoPickAuthMethod { provider } => {
                 let items = vec![
@@ -1273,31 +1530,35 @@ impl LoginPicker {
                 "Edit host URL, or Enter to confirm",
                 input,
             ),
-            Step::DecisionName { input } => {
-                render_prompt(frame, area, DECISION_NAME_TITLE, DECISION_NAME_HINT, input)
-            }
+            Step::EndpointName { input, class } => render_prompt(
+                frame,
+                area,
+                class.labels().name_title,
+                ENDPOINT_NAME_HINT,
+                input,
+            ),
             Step::DecisionProtocol { picker, .. } => picker.view(frame, area),
-            Step::DecisionUrl { input, draft } => {
+            Step::EndpointUrl { input, draft } => {
                 let hint = match draft.url_error(&input.text()) {
                     Some(error) => Span::styled(error, theme::current().error),
-                    None => Span::styled(
-                        decision_url_hint(&draft.def.protocol),
-                        theme::current().input_placeholder,
-                    ),
+                    None => Span::styled(draft.url_hint(), theme::current().input_placeholder),
                 };
-                render_prompt_line(frame, area, DECISION_URL_TITLE, hint, input)
+                render_prompt_line(frame, area, draft.class().labels().url_title, hint, input)
             }
-            Step::DecisionHttp { .. } => render_message(
+            Step::EndpointHttp { draft } => render_message(
                 frame,
                 area,
                 PLAIN_HTTP_TITLE,
-                &format!("{PLAIN_HTTP_WARNING}\n{PLAIN_HTTP_PROMPT}"),
+                &format!(
+                    "{}\n{PLAIN_HTTP_PROMPT}",
+                    draft.class().labels().plain_http_warning
+                ),
             ),
-            Step::DecisionModel { input, draft } => render_prompt(
+            Step::EndpointModel { input, draft } => render_prompt(
                 frame,
                 area,
                 &format!(" {} model ", draft.name),
-                DECISION_MODEL_HINT,
+                ENDPOINT_MODEL_HINT,
                 input,
             ),
             Step::EnterKey {
@@ -1619,102 +1880,125 @@ fn save_provider_key(
     }
 }
 
-/// The presets, each as configured when it is, every other configured
-/// endpoint, then the row that adds one.
-fn decision_items(config: &ProvidersConfig, storage: &StateDir) -> Vec<ProviderItem> {
-    let active = read_active_decision_endpoint(storage);
-    let presets = DECISION_PRESETS.iter().map(|preset| DecisionDraft {
+/// Each class's presets, each as configured when it is, every other
+/// configured endpoint, then the row that adds one.
+fn endpoint_items(config: &ProvidersConfig, storage: &StateDir) -> Vec<ProviderItem> {
+    let decision_presets = DECISION_PRESETS.iter().map(|preset| EndpointDraft {
         name: preset.name.into(),
         display_name: preset.display_name.into(),
-        def: config
-            .decisions
-            .get(preset.name)
-            .cloned()
-            .unwrap_or_else(|| preset.def()),
+        def: EndpointDef::Decision(
+            config
+                .decisions
+                .get(preset.name)
+                .cloned()
+                .unwrap_or_else(|| preset.def()),
+        ),
     });
-    let configured = config
+    let decisions = config
         .decisions
         .iter()
         .filter(|(name, _)| DecisionPreset::find(name).is_none())
-        .map(|(name, def)| DecisionDraft {
-            name: name.clone(),
-            display_name: name.clone(),
-            def: def.clone(),
+        .map(|(name, def)| EndpointDraft::custom(name.clone(), EndpointDef::Decision(def.clone())));
+    let embedding_presets = EMBEDDING_PRESETS.iter().map(|preset| EndpointDraft {
+        name: preset.name.into(),
+        display_name: preset.display_name.into(),
+        def: EndpointDef::Embedding(
+            config
+                .embeddings
+                .get(preset.name)
+                .cloned()
+                .unwrap_or_else(|| preset.def()),
+        ),
+    });
+    let embeddings = config
+        .embeddings
+        .iter()
+        .filter(|(name, _)| EmbeddingPreset::find(name).is_none())
+        .map(|(name, def)| {
+            EndpointDraft::custom(name.clone(), EndpointDef::Embedding(def.clone()))
         });
-    presets
-        .chain(configured)
+    let configured = |draft: &EndpointDraft| match draft.class() {
+        EndpointClass::Decision => config.decisions.contains_key(&draft.name),
+        EndpointClass::Embedding => config.embeddings.contains_key(&draft.name),
+    };
+    let mut items = endpoint_rows(
+        EndpointClass::Decision,
+        decision_presets.chain(decisions),
+        &configured,
+        storage,
+    );
+    items.extend(endpoint_rows(
+        EndpointClass::Embedding,
+        embedding_presets.chain(embeddings),
+        &configured,
+        storage,
+    ));
+    items
+}
+
+fn endpoint_rows(
+    class: EndpointClass,
+    drafts: impl Iterator<Item = EndpointDraft>,
+    configured: &impl Fn(&EndpointDraft) -> bool,
+    storage: &StateDir,
+) -> Vec<ProviderItem> {
+    let labels = class.labels();
+    let active = class.active(storage);
+    drafts
         .map(|draft| ProviderItem {
             slug: draft.name.clone(),
             display_name: draft.display_name.clone(),
-            stored_auth: load_decision_credentials(storage, &draft.name)
-                .ok()
-                .flatten()
-                .map(|_| ProviderAuthKind::ApiKey),
+            stored_auth: class
+                .stored_key(storage, &draft.name)
+                .then_some(ProviderAuthKind::ApiKey),
             has_env: draft
-                .def
-                .api_key_env
-                .as_deref()
+                .api_key_env()
                 .is_some_and(|variable| std::env::var_os(variable).is_some()),
-            configured: config.decisions.contains_key(&draft.name),
-            section: Some(DECISION_SECTION),
-            kind: ItemKind::Decision {
+            configured: configured(&draft),
+            section: Some(labels.section),
+            kind: ItemKind::Endpoint {
                 active: active.as_deref() == Some(draft.name.as_str()),
                 draft,
             },
         })
         .chain([ProviderItem {
             slug: String::new(),
-            display_name: CUSTOM_DECISION_LABEL.into(),
+            display_name: labels.custom.into(),
             stored_auth: None,
             has_env: false,
             configured: false,
-            section: Some(DECISION_SECTION),
-            kind: ItemKind::CustomDecision,
+            section: Some(labels.section),
+            kind: ItemKind::CustomEndpoint(class),
         }])
         .collect()
 }
 
 /// Where to get a key, and what a blank one does.
-fn decision_key_hint(storage: Option<&StateDir>, draft: &DecisionDraft) -> String {
-    let stored = storage.is_some_and(|storage| {
-        load_decision_credentials(storage, &draft.name)
-            .ok()
-            .flatten()
-            .is_some()
-    });
-    let blank = match (&draft.def.api_key_env, stored) {
+fn endpoint_key_hint(storage: Option<&StateDir>, draft: &EndpointDraft) -> String {
+    let stored = storage.is_some_and(|storage| draft.class().stored_key(storage, &draft.name));
+    let blank = match (draft.api_key_env(), stored) {
         (_, true) => KEEPS_SAVED_KEY.to_owned(),
         (Some(variable), false) => format!("Enter falls back to {variable}"),
         (None, false) => SKIPS_KEY.to_owned(),
     };
-    match DecisionPreset::find(&draft.name) {
-        Some(preset) => format!("Key from {}; {blank}", preset.key_url),
+    match draft.key_url() {
+        Some(url) => format!("Key from {url}; {blank}"),
         None => format!("Paste API key; {blank}"),
     }
 }
 
-fn decision_url_hint(protocol: &DecisionProtocol) -> String {
-    format!(
-        "API base such as {}, not the full endpoint: Caudra appends {}",
-        protocol.preset().base_url,
-        protocol.endpoint_path()
-    )
-}
-
-fn decision_done_message(saved: &SavedDecisionEndpoint) -> String {
-    let endpoint = &saved.endpoint;
+fn done_message(class: EndpointClass, name: &str, saved: &SavedEndpoint) -> String {
+    let labels = class.labels();
     let mut message = format!(
-        "Decision endpoint: {} ({} · {})",
-        endpoint.name,
-        endpoint.protocol.as_str(),
-        endpoint.model
+        "{}: {name} ({} · {})",
+        labels.saved, saved.protocol, saved.model
     );
     if !saved.active {
         message.push_str(NOT_ACTIVE);
     }
-    if endpoint.allow_http {
+    if saved.allow_http {
         message.push('\n');
-        message.push_str(PLAIN_HTTP_WARNING);
+        message.push_str(labels.plain_http_warning);
     }
     message
 }
@@ -1724,6 +2008,13 @@ fn inline_error(error: DecisionsConfigError) -> String {
     match error {
         DecisionsConfigError::Invalid { message, .. }
         | DecisionsConfigError::InvalidEndpoint { message, .. } => message.into(),
+        other => other.to_string(),
+    }
+}
+
+fn inline_embedding_error(error: EmbeddingEndpointError) -> String {
+    match error {
+        EmbeddingEndpointError::Invalid { message, .. } => message.into(),
         other => other.to_string(),
     }
 }
@@ -1988,10 +2279,12 @@ mod tests {
 
     const TUNNEL: &str = "tunnel";
     const TYPED_TUNNEL: &str = " Tunnel ";
+    const EMBEDDING_MODEL: &str = "embed-small";
     const REMOTE_HTTP_URL: &str = "http://100.64.0.2:8080/v1";
     const LOOPBACK_HTTP_URL: &str = "http://127.0.0.1:8080/v1";
-    const REMOTE_HTTPS_URL: &str = "https://decisions.example.test/v1";
-    const FULL_ENDPOINT_URL: &str = "https://api.openai.com/v1/decisions";
+    const REMOTE_HTTPS_URL: &str = "https://models.example.test/v1";
+    const FULL_DECISIONS_URL: &str = "https://api.openai.com/v1/decisions";
+    const FULL_EMBEDDINGS_URL: &str = "https://api.openai.com/v1/embeddings";
     const NOT_A_URL: &str = "decisions example";
     const SHOWN_ERROR_CHARS: usize = 24;
     const NOT_ON_URL: &str = "the flow left the base URL step";
@@ -2015,37 +2308,72 @@ mod tests {
         })
     }
 
-    /// The decision rows of an empty `providers.toml`, saving in memory.
-    fn decision_picker() -> (TempDir, LoginPicker) {
+    fn saved_embedding_in_memory(
+        _storage: &StateDir,
+        name: &str,
+        def: EmbeddingEndpointDef,
+        _api_key: Option<&str>,
+    ) -> Result<SavedEmbeddingEndpoint, EmbeddingsError> {
+        Ok(SavedEmbeddingEndpoint {
+            endpoint: def.resolve(name)?,
+            added: true,
+            active: true,
+        })
+    }
+
+    /// The endpoint rows of an empty `providers.toml`, saving in memory.
+    fn endpoint_picker() -> (TempDir, LoginPicker) {
         let tmp = TempDir::new().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let mut list = ListPicker::new();
-        list.open(decision_items(&ProvidersConfig::default(), &storage), TITLE);
+        list.open(endpoint_items(&ProvidersConfig::default(), &storage), TITLE);
         let mut picker = LoginPicker::new();
         picker.save_decision = saved_in_memory;
+        picker.save_embedding = saved_embedding_in_memory;
         picker.storage = Some(storage);
         picker.step = Step::PickProvider(list);
         (tmp, picker)
     }
 
-    /// A custom endpoint named and given the OpenAI protocol, at its URL.
-    fn at_custom_url() -> (TempDir, LoginPicker) {
-        let (tmp, mut picker) = decision_picker();
-        if let Step::PickProvider(list) = &mut picker.step {
-            list.select_item_by(|item| matches!(item.kind, ItemKind::CustomDecision));
-        }
+    fn select(picker: &mut LoginPicker, row: impl Fn(&ProviderItem) -> bool) {
+        let Step::PickProvider(list) = &mut picker.step else {
+            panic!("{NOT_LISTED}");
+        };
+        assert!(list.select_item_by(row));
+    }
+
+    /// A custom endpoint named, and for a decision endpoint given the OpenAI
+    /// protocol, at its URL.
+    fn at_custom_url(class: EndpointClass) -> (TempDir, LoginPicker) {
+        let (tmp, mut picker) = endpoint_picker();
+        select(
+            &mut picker,
+            |item| matches!(item.kind, ItemKind::CustomEndpoint(custom) if custom == class),
+        );
         picker.handle_key(enter());
-        assert!(matches!(picker.step, Step::DecisionName { .. }));
+        assert!(matches!(picker.step, Step::EndpointName { .. }));
         picker.handle_paste(TYPED_TUNNEL);
         picker.handle_key(enter());
-        assert!(matches!(&picker.step, Step::DecisionProtocol { name, .. } if name == TUNNEL));
-        picker.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        picker.handle_key(enter());
+        if class == EndpointClass::Decision {
+            assert!(matches!(&picker.step, Step::DecisionProtocol { name, .. } if name == TUNNEL));
+            picker.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            picker.handle_key(enter());
+        }
         assert!(matches!(
             &picker.step,
-            Step::DecisionUrl { draft, .. } if draft.def.protocol == DecisionProtocol::OpenAI
+            Step::EndpointUrl { draft, .. } if draft.class() == class && match &draft.def {
+                EndpointDef::Decision(def) => def.protocol == DecisionProtocol::OpenAI,
+                EndpointDef::Embedding(_) => true,
+            }
         ));
         (tmp, picker)
+    }
+
+    fn allow_http(draft: &EndpointDraft) -> Option<bool> {
+        match &draft.def {
+            EndpointDef::Decision(def) => def.allow_http,
+            EndpointDef::Embedding(def) => def.allow_http,
+        }
     }
 
     fn configured(action: LoginPickerAction) -> Option<(String, bool)> {
@@ -2055,65 +2383,80 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_preset_goes_straight_to_its_key() {
-        let (_tmp, mut picker) = decision_picker();
-        let preset = &DECISION_PRESETS[0];
+    #[test_case(EndpointClass::Decision, DECISION_PRESETS[0].name, DECISION_PRESETS[0].key_url; "decision")]
+    #[test_case(EndpointClass::Embedding, EMBEDDING_PRESETS[0].name, EMBEDDING_PRESETS[0].key_url.unwrap(); "embedding")]
+    fn a_preset_goes_straight_to_its_key(class: EndpointClass, name: &str, key_url: &str) {
+        let (_tmp, mut picker) = endpoint_picker();
+        select(&mut picker, |item| item.endpoint_class() == Some(class));
 
         picker.handle_key(enter());
         assert!(matches!(
             &picker.step,
-            Step::EnterKey { target: KeyTarget::Decision(draft), hint, .. }
-                if draft.name == preset.name && hint.contains(preset.key_url)
+            Step::EnterKey { target: KeyTarget::Endpoint(draft), hint, .. }
+                if draft.name == name && hint.contains(key_url)
         ));
         picker.handle_paste(API_KEY);
 
-        assert_eq!(
-            configured(picker.handle_key(enter())),
-            Some((preset.name.to_owned(), true))
-        );
-        assert!(matches!(picker.step, Step::Done { .. }));
+        let action = configured(picker.handle_key(enter()));
+        let expected = (class == EndpointClass::Decision).then(|| (name.to_owned(), true));
+        assert_eq!(action, expected);
+        assert!(matches!(
+            &picker.step,
+            Step::Done { message } if message.starts_with(class.labels().saved)
+        ));
     }
 
-    #[test_case(REMOTE_HTTP_URL, true; "remote_http_asks_first")]
-    #[test_case(LOOPBACK_HTTP_URL, false; "loopback_http")]
-    #[test_case(REMOTE_HTTPS_URL, false; "https")]
-    fn the_custom_flow_walks_every_step(url: &str, plain_http: bool) {
-        let (_tmp, mut picker) = at_custom_url();
+    #[test_case(EndpointClass::Decision, REMOTE_HTTP_URL, true; "decision_remote_http_asks_first")]
+    #[test_case(EndpointClass::Decision, LOOPBACK_HTTP_URL, false; "decision_loopback_http")]
+    #[test_case(EndpointClass::Decision, REMOTE_HTTPS_URL, false; "decision_https")]
+    #[test_case(EndpointClass::Embedding, REMOTE_HTTP_URL, true; "embedding_remote_http_asks_first")]
+    #[test_case(EndpointClass::Embedding, LOOPBACK_HTTP_URL, false; "embedding_loopback_http")]
+    #[test_case(EndpointClass::Embedding, REMOTE_HTTPS_URL, false; "embedding_https")]
+    fn the_custom_flow_walks_every_step(class: EndpointClass, url: &str, plain_http: bool) {
+        let (_tmp, mut picker) = at_custom_url(class);
         picker.handle_paste(url);
         picker.handle_key(enter());
         if plain_http {
-            assert!(matches!(picker.step, Step::DecisionHttp { .. }));
+            assert!(matches!(picker.step, Step::EndpointHttp { .. }));
             picker.handle_key(enter());
         }
 
-        let protocol = DecisionProtocol::OpenAI;
-        assert!(matches!(
-            &picker.step,
-            Step::DecisionModel { input, draft }
-                if input.text() == protocol.default_model()
-                    && draft.def.base_url == url
-                    && draft.def.allow_http == plain_http.then_some(true)
-        ));
+        let Step::EndpointModel { input, draft } = &picker.step else {
+            panic!("{NOT_ON_URL}");
+        };
+        assert_eq!(draft.base_url(), url);
+        assert_eq!(allow_http(draft), plain_http.then_some(true));
+        match class {
+            EndpointClass::Decision => {
+                assert_eq!(input.text(), DecisionProtocol::OpenAI.default_model());
+            }
+            EndpointClass::Embedding => {
+                assert!(input.text().is_empty());
+                picker.handle_key(enter());
+                assert!(matches!(picker.step, Step::EndpointModel { .. }));
+                picker.handle_paste(EMBEDDING_MODEL);
+            }
+        }
         picker.handle_key(enter());
         assert!(matches!(
             &picker.step,
-            Step::EnterKey { target: KeyTarget::Decision(draft), .. } if draft.name == TUNNEL
+            Step::EnterKey { target: KeyTarget::Endpoint(draft), .. } if draft.name == TUNNEL
         ));
 
-        assert_eq!(
-            configured(picker.handle_key(enter())),
-            Some((TUNNEL.to_owned(), true))
-        );
+        let action = configured(picker.handle_key(enter()));
+        let expected = (class == EndpointClass::Decision).then(|| (TUNNEL.to_owned(), true));
+        assert_eq!(action, expected);
+        let warning = class.labels().plain_http_warning;
         assert!(matches!(
             &picker.step,
-            Step::Done { message } if message.contains(PLAIN_HTTP_WARNING) == plain_http
+            Step::Done { message } if message.contains(warning) == plain_http
         ));
     }
 
-    #[test]
-    fn declining_plain_http_returns_to_the_url() {
-        let (_tmp, mut picker) = at_custom_url();
+    #[test_case(EndpointClass::Decision; "decision")]
+    #[test_case(EndpointClass::Embedding; "embedding")]
+    fn declining_plain_http_returns_to_the_url(class: EndpointClass) {
+        let (_tmp, mut picker) = at_custom_url(class);
         picker.handle_paste(REMOTE_HTTP_URL);
         picker.handle_key(enter());
 
@@ -2121,17 +2464,19 @@ mod tests {
 
         assert!(matches!(
             &picker.step,
-            Step::DecisionUrl { input, draft }
-                if input.text() == REMOTE_HTTP_URL && draft.def.allow_http.is_none()
+            Step::EndpointUrl { input, draft }
+                if input.text() == REMOTE_HTTP_URL && allow_http(draft).is_none()
         ));
     }
 
-    #[test_case(FULL_ENDPOINT_URL; "full_endpoint")]
-    #[test_case(NOT_A_URL; "not_a_url")]
-    fn a_bad_url_is_rejected_live(url: &str) {
-        let (_tmp, mut picker) = at_custom_url();
+    #[test_case(EndpointClass::Decision, FULL_DECISIONS_URL; "decision_full_endpoint")]
+    #[test_case(EndpointClass::Decision, NOT_A_URL; "decision_not_a_url")]
+    #[test_case(EndpointClass::Embedding, FULL_EMBEDDINGS_URL; "embedding_full_endpoint")]
+    #[test_case(EndpointClass::Embedding, NOT_A_URL; "embedding_not_a_url")]
+    fn a_bad_url_is_rejected_live(class: EndpointClass, url: &str) {
+        let (_tmp, mut picker) = at_custom_url(class);
         picker.handle_paste(url);
-        let Step::DecisionUrl { draft, .. } = &picker.step else {
+        let Step::EndpointUrl { draft, .. } = &picker.step else {
             panic!("{NOT_ON_URL}");
         };
         let error = draft.url_error(url).expect(NO_ERROR);
@@ -2142,24 +2487,29 @@ mod tests {
 
         picker.handle_key(enter());
         assert!(
-            matches!(picker.step, Step::DecisionUrl { .. }),
+            matches!(picker.step, Step::EndpointUrl { .. }),
             "{NOT_ON_URL}"
         );
     }
 
-    #[test]
-    fn open_decisions_lands_on_the_first_endpoint() {
+    #[test_case(EndpointClass::Decision, DECISION_PRESETS[0].name; "decisions")]
+    #[test_case(EndpointClass::Embedding, EMBEDDING_PRESETS[0].name; "embeddings")]
+    fn opening_a_section_lands_on_its_first_endpoint(class: EndpointClass, first: &str) {
         let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
         let mut picker = LoginPicker::new();
 
-        picker.open_decisions(StateDir::from_path(tmp.path().to_path_buf()));
+        match class {
+            EndpointClass::Decision => picker.open_decisions(storage),
+            EndpointClass::Embedding => picker.open_embeddings(storage),
+        }
 
         let Step::PickProvider(list) = &picker.step else {
             panic!("{NOT_LISTED}");
         };
         assert!(matches!(
             list.selected_item().map(|item| &item.kind),
-            Some(ItemKind::Decision { draft, .. }) if draft.name == DECISION_PRESETS[0].name
+            Some(ItemKind::Endpoint { draft, .. }) if draft.name == first && draft.class() == class
         ));
     }
 
@@ -2167,7 +2517,7 @@ mod tests {
     #[test_case(false, Some(ProviderAuthKind::ApiKey), true, Some(DETAIL_SAVED_KEY); "saved_key")]
     #[test_case(false, None, true, Some(DETAIL_ENV); "env")]
     #[test_case(false, None, false, Some(DETAIL_CONFIGURED); "configured")]
-    fn decision_rows_say_how_they_authenticate(
+    fn endpoint_rows_say_how_they_authenticate(
         active: bool,
         stored_auth: Option<ProviderAuthKind>,
         has_env: bool,
@@ -2180,12 +2530,12 @@ mod tests {
             stored_auth,
             has_env,
             configured: true,
-            section: Some(DECISION_SECTION),
-            kind: ItemKind::Decision {
-                draft: DecisionDraft {
+            section: Some(DECISION_LABELS.section),
+            kind: ItemKind::Endpoint {
+                draft: EndpointDraft {
                     name: preset.name.into(),
                     display_name: preset.display_name.into(),
-                    def: preset.def(),
+                    def: EndpointDef::Decision(preset.def()),
                 },
                 active,
             },
