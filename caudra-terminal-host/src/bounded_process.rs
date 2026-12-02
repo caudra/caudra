@@ -4,6 +4,8 @@
 
 mod apart;
 
+#[cfg(unix)]
+use std::fs;
 use std::io::{self, Read, Write};
 use std::panic;
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
@@ -25,6 +27,14 @@ pub use apart::{KillsIgnored, stderr_tail_of};
 
 /// How often [`run_fed`] asks whether to stop the process it waits for.
 const STOP_CHECK: Duration = Duration::from_millis(50);
+/// The directory that lists this process's open file descriptors.
+#[cfg(target_os = "linux")]
+const OWN_DESCRIPTORS: &str = "/proc/self/fd";
+#[cfg(all(unix, not(target_os = "linux")))]
+const OWN_DESCRIPTORS: &str = "/dev/fd";
+/// The first file descriptor past the standard streams.
+#[cfg(unix)]
+const FIRST_INHERITED: i32 = 3;
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
@@ -174,6 +184,24 @@ impl Drop for Reaping {
     }
 }
 
+/// Closes every file descriptor of this process past its standard streams: a parent that opened
+/// one without close-on-exec leaves it open in its children. Call it first thing in `main`,
+/// before the process starts a thread or opens a file.
+#[cfg(unix)]
+pub fn close_inherited_descriptors() -> io::Result<()> {
+    let inherited: Vec<i32> = fs::read_dir(OWN_DESCRIPTORS)?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|descriptor| *descriptor >= FIRST_INHERITED)
+        .collect();
+    for descriptor in inherited {
+        // SAFETY: as the caller promises, nothing in this process owns a descriptor past its
+        // standard streams yet, so none closed here is still in use. The listing's own was
+        // closed once it was read, and closing its number again fails harmlessly.
+        unsafe { libc::close(descriptor) };
+    }
+    Ok(())
+}
+
 /// The last [`STDERR_TAIL`] bytes `pipe` carries, read to its end.
 fn tail(pipe: Option<ChildStderr>) -> Vec<u8> {
     let mut tail = Vec::new();
@@ -277,7 +305,6 @@ fn end(child: &mut Child) {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::fs;
     use std::panic::AssertUnwindSafe;
 
     use super::*;

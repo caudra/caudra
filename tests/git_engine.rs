@@ -6,7 +6,9 @@
 use std::collections::HashSet;
 use std::env;
 #[cfg(target_os = "linux")]
-use std::fs;
+use std::fs::{self, File};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
@@ -250,9 +252,15 @@ fn the_engine_keeps_only_the_global_git_configuration_of_the_environment() {
     assert_eq!(git, KEPT_GIT_VARIABLES.map(str::to_owned).into());
 }
 
+/// A descriptor this process holds without close-on-exec, as one a library opened carelessly
+/// is, never stays open in the engine.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_engine_holds_no_descriptor_but_its_standard_streams() {
+    let inherited = File::open(BINARY).unwrap();
+    // SAFETY: clears the close-on-exec flag of a descriptor `inherited` owns for the whole call.
+    let cleared = unsafe { libc::fcntl(inherited.as_raw_fd(), libc::F_SETFD, 0) };
+    assert_eq!(cleared, 0);
     assert_eq!(
         engine(INTERACTIVE_LIMITS).descriptors().unwrap(),
         STANDARD_STREAMS

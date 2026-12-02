@@ -193,13 +193,28 @@ pub fn run_if_asked<E: EngineProcess>() -> Option<ExitCode> {
     env::args_os()
         .nth(1)
         .is_some_and(|command| command == E::SPEC.command)
-        .then(main::<E>)
+        .then(started::<E>)
+}
+
+/// The engine's process as this binary starts it: it closes every descriptor it inherited past
+/// its standard streams, which a parent that opened one without close-on-exec would leave open in
+/// it, then answers as [`main`] does.
+fn started<E: EngineProcess>() -> ExitCode {
+    #[cfg(unix)]
+    if let Err(error) = bounded_process::close_inherited_descriptors() {
+        return write_answer::<E>(Err(failed(error).into()));
+    }
+    main::<E>()
 }
 
 /// The engine's process: answers the request on standard input. What the engine's library
 /// prints goes out before the answer, which the asking process skips.
 pub fn main<E: EngineProcess>() -> ExitCode {
-    let (head, parts) = match respond::<E>() {
+    write_answer::<E>(respond::<E>())
+}
+
+fn write_answer<E: EngineProcess>(response: Response<E>) -> ExitCode {
+    let (head, parts) = match response {
         Ok((answer, parts)) => (Ok(answer), parts),
         Err(error) => (Err(error), Vec::new()),
     };
