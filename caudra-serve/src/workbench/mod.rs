@@ -22,6 +22,7 @@ mod upload;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::DefaultBodyLimit;
 use axum::response::{IntoResponse, Response};
@@ -296,6 +297,32 @@ async fn run<T: Send + 'static>(
     work: impl FnOnce(&Root, &Projects) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     run_busy_as(state, id, access, StatusCode::CONFLICT, work).await
+}
+
+/// [`run`] for reading work handed what tells it whether the request is gone, so a client that
+/// leaves ends the git engine the work started.
+async fn run_while_asked<T: Send + 'static>(
+    state: Arc<NodeState>,
+    id: String,
+    work: impl FnOnce(&Root, &dyn Fn() -> bool) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let asked = Asked::default();
+    let gone = Arc::clone(&asked.0);
+    run(state, id, Access::Read, move |root, _| {
+        work(root, &|| gone.load(Ordering::Relaxed))
+    })
+    .await
+}
+
+/// Lives as long as the request that holds it, and marks the request gone once dropped,
+/// answered or not.
+#[derive(Default)]
+struct Asked(Arc<AtomicBool>);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// [`run`], answering `busy` when the worktree is still busy after the wait.

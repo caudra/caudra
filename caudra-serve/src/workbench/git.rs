@@ -16,6 +16,7 @@ use caudra_diff::wire::{VERSION, content_hash};
 use caudra_diff::{ENGINE_REVISION, Effort};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
+use caudra_files::scm::engine::{Checked, Engine, Sides as ReadSides, SidesOf};
 use caudra_files::scm::ops::{
     self, AbortRequest, BranchRequest, CommitRequest, DeleteBranchRequest,
     DeleteRemoteBranchRequest, DeleteTagRequest, FetchRequest, GitOutput, MergeRequest, OpsError,
@@ -24,9 +25,9 @@ use caudra_files::scm::ops::{
 };
 use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
-    BlobSides, BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource,
-    HunkAction, HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Operation, Ref, RefKind,
-    Refs, Repo, ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
+    BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, HunkAction,
+    HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Operation, Ref, RefKind, Refs, Repo,
+    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
 };
 use caudra_storage::commit_origins::CommitOrigin;
 use caudra_storage::id::SessionId;
@@ -47,7 +48,7 @@ use super::compare;
 use super::diffs::StructureKey;
 use super::files::{WEAK_PREFIX, bytes_response, not_modified, preview_type};
 use super::sheets::{self, CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, blocking_with};
-use super::{Access, ApiError, run};
+use super::{Access, ApiError, run, run_while_asked};
 use crate::lifetime::Lifetime;
 use crate::media;
 use crate::node::NodeState;
@@ -459,6 +460,11 @@ pub(super) fn repository(root: &Root) -> Result<Repo, ApiError> {
     Ok(repo)
 }
 
+/// The repository at `root`, approved for the git engine to read.
+pub(super) fn checked(root: &Root) -> Result<Checked, ApiError> {
+    Ok(Checked::worktree(&repository(root)?)?)
+}
+
 pub(super) async fn status(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -639,10 +645,10 @@ pub(super) async fn commit_detail(
 ) -> Result<Json<CommitDetail>, ApiError> {
     ops::checked_id(&query.id)?;
     let node = Arc::clone(&state);
-    run(state, id, Access::Read, move |root, _| {
+    run_while_asked(state, id, move |root, stop| {
         let repo = repository(root)?;
-        let commit = repo.commit(&query.id)?;
-        let listed = repo.commit_files(&commit.id)?;
+        let (commit, listed) =
+            Engine::current().commit(&Checked::worktree(&repo)?, &query.id, stop)?;
         Ok(Json(CommitDetail {
             refs: refs_at(repo.refs()?, &commit.id),
             files: commit_files(listed.files),
@@ -664,8 +670,9 @@ pub(super) async fn range(
 ) -> Result<Json<RangeReply>, ApiError> {
     ops::checked_id(&query.base)?;
     ops::checked_id(&query.head)?;
-    run(state, id, Access::Read, move |root, _| {
-        let listed = repository(root)?.range_files(&query.base, &query.head)?;
+    run_while_asked(state, id, move |root, stop| {
+        let listed =
+            Engine::current().range_files(&checked(root)?, &query.base, &query.head, stop)?;
         Ok(Json(RangeReply {
             files: commit_files(listed.files),
             truncated: listed.truncated,
@@ -730,8 +737,8 @@ pub(super) async fn diff(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let diffs = Arc::clone(&state.diffs);
-    let (query, sides) = run(state, id, Access::Read, move |root, _| {
-        let sides = read_sides(root, &query)?;
+    let (query, sides) = run_while_asked(state, id, move |root, stop| {
+        let sides = read_sides(root, &query, stop)?;
         Ok((query, sides))
     })
     .await?;
@@ -808,14 +815,14 @@ pub(super) async fn preview(
     let diffs = Arc::clone(&state.diffs);
     let limiter = Arc::clone(&diffs);
     let worktree = id.clone();
-    let (request, sides) = run(state, id, Access::Read, move |root, _| {
+    let (request, sides) = run_while_asked(state, id, move |root, stop| {
         if !limiter.admit_preview(&worktree, Instant::now()) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 PREVIEW_LIMITED,
             ));
         }
-        let sides = read_sides(root, &request.query)?;
+        let sides = read_sides(root, &request.query, stop)?;
         Ok((request, sides))
     })
     .await?;
@@ -842,11 +849,11 @@ pub(super) async fn blob(
     Query(query): Query<BlobQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    run(state, id, Access::Read, move |root, _| {
-        let (old, new) = side_bytes(root, &query.query)?;
+    run_while_asked(state, id, move |root, stop| {
+        let sides = side_bytes(root, &query.query, false, stop)?;
         let bytes = match query.side {
-            Side::Old => old,
-            Side::New => new,
+            Side::Old => sides.old,
+            Side::New => sides.new,
         }
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SIDE))?;
         let etag = format!("\"{}\"", content_hash(&bytes));
@@ -873,12 +880,12 @@ pub(super) async fn summary(
         .ok()
         .and_then(Result::ok)
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, CONVERSIONS_BUSY))?;
-    let (permit, (old, new)) = run(state, id, Access::Read, move |root, _| {
-        Ok((permit, side_bytes(root, &query)?))
+    let (permit, sides) = run_while_asked(state, id, move |root, stop| {
+        Ok((permit, side_bytes(root, &query, false, stop)?))
     })
     .await?;
     blocking_with(permit, move || {
-        media_diff::summarize(kind, old.as_deref(), new.as_deref())
+        media_diff::summarize(kind, sides.old.as_deref(), sides.new.as_deref())
     })
     .await
     .map_err(sheets::failed)?
@@ -889,12 +896,16 @@ pub(super) async fn summary(
     })
 }
 
-fn read_sides(root: &Root, query: &DiffQuery) -> Result<Sides, ApiError> {
-    let (old, new) = side_bytes(root, query)?;
+fn read_sides(root: &Root, query: &DiffQuery, stop: &dyn Fn() -> bool) -> Result<Sides, ApiError> {
+    let ReadSides {
+        old,
+        new,
+        diff_unset,
+    } = side_bytes(root, query, true, stop)?;
     let hash = |side: &Option<Vec<u8>>| side.as_deref().map(content_hash).unwrap_or_default();
     let (old_hash, new_hash) = (hash(&old), hash(&new));
     let (old, new) = (text(old), text(new));
-    let marked_binary = old.is_ok() && new.is_ok() && repository(root)?.diff_unset(&query.path)?;
+    let marked_binary = old.is_ok() && new.is_ok() && diff_unset;
     Ok(match (old, new) {
         (Ok(old), Ok(new)) if !marked_binary => Sides {
             old: old.unwrap_or_default(),
@@ -936,7 +947,15 @@ fn bytes(side: Result<Option<String>, Vec<u8>>) -> Option<Vec<u8>> {
     side.map_or_else(Some, |text| text.map(String::into_bytes))
 }
 
-fn side_bytes(root: &Root, query: &DiffQuery) -> Result<BlobSides, ApiError> {
+/// The sides of the diff `query` names, read in the git engine, which `stop` ends, but for the
+/// worktree's file, read from disk. With `attributes`, they tell whether the repository's
+/// attributes keep the path out of text diffs.
+fn side_bytes(
+    root: &Root,
+    query: &DiffQuery,
+    attributes: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<ReadSides, ApiError> {
     if query.path.is_empty() {
         return Err(ApiError::bad(PATHS_REQUIRED));
     }
@@ -944,54 +963,52 @@ fn side_bytes(root: &Root, query: &DiffQuery) -> Result<BlobSides, ApiError> {
     if let Some(from) = &query.from {
         root.entry_path(from)?;
     }
-    let from = query.from.as_deref();
-    let before = from.unwrap_or(&query.path);
-    let repo = repository(root)?;
-    let (old, new) = match query.target {
-        DiffTarget::Working => (
-            repo.indexed_file(before)?.map(|file| file.bytes),
-            working_file(root, &query.path)?.map(|file| file.bytes),
-        ),
-        DiffTarget::Staged => (
-            repo.head_bytes(before)?,
-            repo.indexed_file(&query.path)?.map(|file| file.bytes),
-        ),
-        DiffTarget::Commit => repo.commit_bytes(
-            query
+    let path = query.path.clone();
+    let before = query.from.clone().unwrap_or_else(|| path.clone());
+    let sides = match query.target {
+        DiffTarget::Working => SidesOf::Index { before },
+        DiffTarget::Staged => SidesOf::Staged { before, path },
+        DiffTarget::Commit => SidesOf::Commit {
+            revision: query
                 .revision
-                .as_deref()
+                .clone()
                 .ok_or_else(|| ApiError::bad("A commit revision is required"))?,
-            &query.path,
-            from,
-        )?,
-        DiffTarget::Range => repo.range_sides(
-            query
+            path,
+            from: query.from.clone(),
+        },
+        DiffTarget::Range => SidesOf::Range {
+            base: query
                 .base
-                .as_deref()
+                .clone()
                 .ok_or_else(|| ApiError::bad("A base revision is required"))?,
-            query.revision.as_deref().unwrap_or("HEAD"),
-            &query.path,
-            from,
-        )?,
-        DiffTarget::Compare => repo.compare_bytes(
-            &SideAt {
+            head: query.revision.as_deref().unwrap_or("HEAD").to_owned(),
+            path,
+            from: query.from.clone(),
+        },
+        DiffTarget::Compare => SidesOf::Compare {
+            old: SideAt {
                 side: compare::side(query.base.as_deref())?,
-                path: before.to_owned(),
+                path: before,
             },
-            &SideAt {
+            new: SideAt {
                 side: compare::side(query.revision.as_deref())?,
-                path: query.path.clone(),
+                path,
             },
-        )?,
+        },
     };
-    if [&old, &new]
+    let attributes = attributes.then_some(query.path.as_str());
+    let mut read = Engine::current().sides(&checked(root)?, sides, attributes, stop)?;
+    if let DiffTarget::Working = query.target {
+        read.new = working_file(root, &query.path)?.map(|file| file.bytes);
+    }
+    if [&read.old, &read.new]
         .into_iter()
         .flatten()
         .any(|bytes| bytes.len() as u64 > MAX_FILE_BYTES)
     {
         return Err(confined::Error::TooLarge.into());
     }
-    Ok((old, new))
+    Ok(read)
 }
 
 enum Mutation {
@@ -1218,13 +1235,13 @@ pub(super) async fn templates(
 ) -> Result<Json<TemplatesReply>, ApiError> {
     let files = template_paths(query.files.as_deref())?;
     let directories = template_paths(query.directories.as_deref())?;
-    run(state, id, Access::Read, move |root, _| {
+    run_while_asked(state, id, move |root, stop| {
         let paths = TemplatePaths {
             files: &files,
             directories: &directories,
             preferred: query.preferred.as_deref(),
         };
-        let items = repository(root)?.change_request_templates(&query.base, &paths)?;
+        let items = Engine::current().templates(&checked(root)?, &query.base, &paths, stop)?;
         Ok(Json(TemplatesReply { items }))
     })
     .await

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use caudra_diff::{MergeRegion, merge3};
+use caudra_files::scm::engine::{Checked, Engine};
 use caudra_files::scm::repo::{
     Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
     ResolveError,
@@ -11,7 +12,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::git::repository;
-use super::{Access, ApiError, run};
+use super::{Access, ApiError, run, run_while_asked};
 use crate::node::NodeState;
 
 pub(super) const PATH_REQUIRED: &str = "Provide the path of a conflicted file";
@@ -69,11 +70,11 @@ pub(super) async fn conflict(
     if query.path.is_empty() {
         return Err(ApiError::bad(PATH_REQUIRED));
     }
-    run(state, id, Access::Read, move |root, _| {
+    run_while_asked(state, id, move |root, stop| {
         root.entry_path(&query.path)?;
         let repo = repository(root)?;
-        let sides = repo
-            .conflict_sides(&query.path)?
+        let sides = Engine::current()
+            .conflict_sides(&Checked::worktree(&repo)?, &query.path, stop)?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_CONFLICTED))?;
         let (result, result_hash) = match repo.working_result(root, &query.path)? {
             Some(file) => (

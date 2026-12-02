@@ -10,45 +10,23 @@ use axum::response::{IntoResponse, Response};
 use caudra_diff::ENGINE_REVISION;
 use caudra_diff::wire::content_hash;
 use caudra_files::fs::confined;
+use caudra_files::scm::engine::{Checked, Engine, MergePreview};
 use caudra_files::scm::ops;
-use caudra_files::scm::repo::{
-    Commit, CommitFiles, CommitRange, ConflictLabels, Resolved, Side, SideAt,
-};
+use caudra_files::scm::repo::{Commit, CompareRequest, ConflictLabels, Resolved, Side};
 use http::header::ETAG;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use super::conflict::{ConflictReply, PATH_REQUIRED};
 use super::files::{WEAK_PREFIX, not_modified};
-use super::git::{CommitFile, commit_files, repository};
+use super::git::{CommitFile, checked, commit_files, repository};
 use super::merges::MergeKey;
-use super::{Access, ApiError, run};
+use super::{ApiError, run_while_asked};
 use crate::node::NodeState;
 
 /// How long a mergeability request waits for the merge before it answers
 /// that the merge is still being checked.
 const MERGEABILITY_WAIT: Duration = Duration::from_secs(10);
-
-/// `base` and `head` are revision specs, each absent for the working tree.
-/// `base_path` and `head_path` pick a folder on each side, the whole tree
-/// when empty.
-#[derive(Deserialize)]
-pub(super) struct CompareQuery {
-    base: Option<String>,
-    head: Option<String>,
-    #[serde(default)]
-    base_path: String,
-    #[serde(default)]
-    head_path: String,
-    /// Diffs `base` against `head` itself rather than against where the two
-    /// met.
-    #[serde(default)]
-    direct: bool,
-    /// Lists only the files, leaving out the commits and how far apart the
-    /// sides are, which take a walk of the history.
-    #[serde(default)]
-    files_only: bool,
-}
 
 /// What `head` changed against `base`. Two whole revisions also list the
 /// commits `head` has that `base` lacks; a side that is `None` is the
@@ -74,76 +52,29 @@ pub(super) struct CompareReply {
     pub total: usize,
 }
 
-/// Two whole revisions read `head` against where it left `base`, unless
-/// `direct`. The working tree as `head` reads against where `HEAD` left
-/// `base`, which is what committing it would bring. Folders always compare
-/// as they are.
+/// What `head` changed against `base`, as [`Repo::compare`] reads it in the git engine.
 pub(super) async fn compare(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
-    Query(query): Query<CompareQuery>,
+    Query(query): Query<CompareRequest>,
 ) -> Result<Json<CompareReply>, ApiError> {
     confined::validate(&query.base_path)?;
     confined::validate(&query.head_path)?;
-    run(state, id, Access::Read, move |root, _| {
-        let repo = repository(root)?;
-        let resolve = |spec: &Option<String>| {
-            spec.as_deref()
-                .map(|spec| repo.resolve_revision(spec))
-                .transpose()
-        };
-        let (base, head) = (resolve(&query.base)?, resolve(&query.head)?);
-        let whole = query.base_path.is_empty() && query.head_path.is_empty();
-        let met = whole && !query.direct;
-        let range = match (&base, &head) {
-            (Some(base), Some(head)) if whole && !query.files_only => {
-                repo.compare_commits(&base.id, &head.id)?
-            }
-            _ => CommitRange::default(),
-        };
-        let merge_base = match (&base, &head) {
-            (Some(base), Some(head)) if whole => repo.merge_base(&base.id, &head.id)?,
-            (Some(base), None) if whole => match repo.head_commit()? {
-                Some(current) => repo.merge_base(&base.id, &current.id)?,
-                None => None,
-            },
-            _ => None,
-        };
-        let no_merge_base = met && base.is_some() && merge_base.is_none();
-        let old_id = base.as_ref().map(|base| {
-            merge_base
-                .clone()
-                .filter(|_| met)
-                .unwrap_or_else(|| base.id.clone())
-        });
-        let listed = match no_merge_base {
-            true => CommitFiles::default(),
-            false => repo.compare_files(
-                &SideAt {
-                    side: old_id.clone().map_or(Side::Working, Side::Commit),
-                    path: query.base_path,
-                },
-                &SideAt {
-                    side: head
-                        .as_ref()
-                        .map_or(Side::Working, |head| Side::Commit(head.id.clone())),
-                    path: query.head_path,
-                },
-            )?,
-        };
+    run_while_asked(state, id, move |root, stop| {
+        let compared = Engine::current().compare(&checked(root)?, &query, stop)?;
         Ok(Json(CompareReply {
-            base,
-            head,
-            merge_base,
-            no_merge_base,
-            ahead: range.ahead,
-            behind: range.behind,
-            commits: range.commits,
-            commits_truncated: range.truncated,
-            old_id,
-            files: commit_files(listed.files),
-            truncated: listed.truncated,
-            total: listed.total,
+            base: compared.base,
+            head: compared.head,
+            merge_base: compared.merge_base,
+            no_merge_base: compared.no_merge_base,
+            ahead: compared.range.ahead,
+            behind: compared.range.behind,
+            commits: compared.range.commits,
+            commits_truncated: compared.range.truncated,
+            old_id: compared.old_id,
+            files: commit_files(compared.files.files),
+            truncated: compared.files.truncated,
+            total: compared.files.total,
         }))
     })
     .await
@@ -189,14 +120,17 @@ pub(super) async fn mergeability(
     ops::checked_id(&query.base)?;
     ops::checked_id(&query.head)?;
     let merges = Arc::clone(&state.merges);
-    let (repo, key) = run(state, id, Access::Read, move |root, _| {
+    let (repository, key) = run_while_asked(state, id, move |root, stop| {
         let repo = repository(root)?;
+        let repository = Checked::worktree(&repo)?;
+        let [base, head] =
+            Engine::current().resolve(&repository, [&query.base, &query.head], stop)?;
         let key = MergeKey {
             worktree: repo.workdir().to_owned(),
-            base: repo.resolve_revision(&query.base)?.id,
-            head: repo.resolve_revision(&query.head)?.id,
+            base: base.id,
+            head: head.id,
         };
-        Ok((repo, key))
+        Ok((repository, key))
     })
     .await?;
     let etag = mergeability_etag(&key);
@@ -206,7 +140,7 @@ pub(super) async fn mergeability(
     let (base, head) = (key.base.clone(), key.head.clone());
     let known = merges
         .mergeability(key, MERGEABILITY_WAIT, move || {
-            Ok(repo.mergeability(&base, &head)?)
+            Ok(Engine::current().mergeability(&repository, &base, &head, &|| false)?)
         })
         .await?;
     Ok(match known {
@@ -248,18 +182,19 @@ pub(super) async fn conflict_preview(
     if let Some(from) = &query.from {
         confined::validate(from)?;
     }
-    run(state, id, Access::Read, move |root, _| {
-        let sides = repository(root)?.merge_preview(
-            &query.base,
-            &query.head,
-            &query.path,
-            query.from.as_deref(),
-            ConflictLabels {
+    run_while_asked(state, id, move |root, stop| {
+        let preview = MergePreview {
+            base: query.base,
+            head: query.head,
+            path: query.path,
+            from: query.from,
+            labels: ConflictLabels {
                 current: query.base_label,
                 incoming: query.head_label,
                 base: None,
             },
-        )?;
+        };
+        let sides = Engine::current().merge_preview(&checked(root)?, preview, stop)?;
         let reply = ConflictReply::new(sides);
         Ok(Json(ConflictReply {
             result: reply.auto_result.clone(),

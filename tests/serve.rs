@@ -892,3 +892,223 @@ fn an_input_sent_again_after_a_restart_runs_once() {
         socket.output
     );
 }
+
+/// The workbench's git routes, whose reads of a repository's objects run in the server's git
+/// engines.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+mod git_engine {
+    use std::iter;
+
+    use caudra_files::scm::engine::{
+        ENGINE_COMMAND, INTERACTIVE_LIMITS, MAX_ENGINES, MERGE_LIMITS,
+    };
+    use caudra_files::scm::repo::ScmError;
+    use gix::Repository;
+    use gix::object::Kind;
+    use gix::objs::Write as _;
+    use workcell_git::UNBOUNDED_VARIABLE;
+    use workcell_git::testing::{Link, write_pack};
+
+    use super::*;
+
+    const PROJECTS_API: &str = "/api/n/self/projects";
+    const WORKTREES_API: &str = "/api/n/self/worktrees";
+    const WORKTREES_FIELD: &str = "worktrees";
+    const REPOSITORY_FOLDER: &str = "repository";
+    const OBJECTS: &str = "objects";
+    const INDEX: &str = "index";
+    const HEAD: &str = "HEAD";
+    const TRACKED: &str = "tracked.txt";
+    const MKFIFO: &str = "mkfifo";
+    const MEBIBYTE: u64 = 1024 * 1024;
+    /// A delta chain's base, which [`DOUBLINGS`] swell to 4 GiB on the way to [`TIP`], past the
+    /// memory cap of every git engine.
+    const SWELLING_BASE: u64 = MEBIBYTE;
+    const DOUBLINGS: usize = 12;
+    const TIP: &[u8] = b"tip";
+    const FILE_MODE: &str = "100644";
+    const SIGNATURES: &str =
+        "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
+    /// Requests past those the git engines take, which wait for one and are refused.
+    const EXCESS: usize = 2;
+    /// How long a request may take to end its git engine once its page left: the engine hears
+    /// of it within a twentieth of a second.
+    const ENDED_PROMPTLY: Duration = Duration::from_secs(1);
+    const NO_ENGINE: &str = "the diff started no git engine";
+    const ENGINES_LEFT: &str = "a git engine outlived the request that started it";
+
+    /// A repository in `home`, with nothing committed.
+    fn repository(home: &Home) -> (PathBuf, Repository) {
+        let root = home.0.path().join(REPOSITORY_FOLDER);
+        let repo = gix::init(&root).expect("a repository");
+        (root.canonicalize().expect("a canonical root"), repo)
+    }
+
+    /// A repository in `home` whose `HEAD` holds [`TRACKED`] as a blob that deltas rebuild
+    /// through an object of 4 GiB, and that commit's id.
+    fn swollen_repository(home: &Home) -> (PathBuf, String) {
+        let (root, repo) = repository(home);
+        let chain: Vec<_> = iter::repeat_n(Link::Double, DOUBLINGS)
+            .chain(iter::once(Link::Insert(TIP)))
+            .collect();
+        let blob = write_pack(&repo.git_dir().join(OBJECTS), SWELLING_BASE, &chain);
+        let mut tree = format!("{FILE_MODE} {TRACKED}\0").into_bytes();
+        tree.extend(blob.as_bytes());
+        let tree = repo.objects.write_buf(Kind::Tree, &tree).expect("a tree");
+        let commit = format!("tree {tree}\n{SIGNATURES}\n\nswollen\n");
+        let commit = repo
+            .objects
+            .write_buf(Kind::Commit, commit.as_bytes())
+            .expect("a commit");
+        fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).expect("a HEAD");
+        (root, commit.to_string())
+    }
+
+    /// Has the index of the repository at `root` be a FIFO no one writes, which stalls the git
+    /// engine that reads it until that engine is ended.
+    fn stall_index(root: &Path) {
+        let made = Command::new(MKFIFO)
+            .arg(root.join(".git").join(INDEX))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "{made}");
+    }
+
+    /// The diff of [`TRACKED`] in the worktree `worktree` against its index.
+    fn working_diff(worktree: &str) -> String {
+        format!("{WORKTREES_API}/{worktree}/git/diff?path={TRACKED}&target=working")
+    }
+
+    /// The git engines the process `pid` runs.
+    fn engines(pid: u32) -> usize {
+        fs::read_dir(format!("/proc/{pid}/task"))
+            .expect("the server's threads")
+            .flat_map(|task| {
+                let children = task.expect("a thread").path().join("children");
+                let children = fs::read_to_string(children).unwrap_or_default();
+                children
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|child| {
+                fs::read(format!("/proc/{child}/cmdline")).is_ok_and(|cmdline| {
+                    cmdline
+                        .split(|&byte| byte == 0)
+                        .any(|argument| argument == ENGINE_COMMAND.as_bytes())
+                })
+            })
+            .count()
+    }
+
+    impl Browser {
+        /// The id of the main worktree of the project at `root`, which this page adds.
+        fn worktree(&self, root: &Path) -> String {
+            let project = self.json(Method::POST, PROJECTS_API, Some(json!({ "path": root })));
+            project[WORKTREES_FIELD][0][ID_FIELD]
+                .as_str()
+                .expect("a worktree id")
+                .to_owned()
+        }
+
+        /// A request for `path` sent on a connection of its own, which dropping closes, as a
+        /// page that leaves does.
+        fn hold(&self, path: &str) -> TcpStream {
+            let address = self.origin.strip_prefix(HTTP_SCHEME).expect(&self.origin);
+            let mut stream = TcpStream::connect(address).expect("connect to caudra serve");
+            write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nhost: {address}\r\norigin: {}\r\nauthorization: {BEARER}{}\r\n\r\n",
+                self.origin, self.token
+            )
+            .expect("send the request");
+            stream
+        }
+    }
+
+    /// A diff and a merge's preview of a file whose blob rebuilds past their engine's memory cap
+    /// are refused with that cap, and the server answers the next request.
+    #[test]
+    fn reads_past_the_git_engines_memory_cap_are_refused_while_the_server_answers_on() {
+        let home = Home::new();
+        let (root, commit) = swollen_repository(&home);
+        let mut serve = home.serve();
+        serve.env(UNBOUNDED_VARIABLE, "1");
+        let (_server, browser) = home.started(serve, None);
+        let worktree = browser.worktree(&root);
+        let reads = [
+            (
+                format!(
+                    "{WORKTREES_API}/{worktree}/git/diff?path={TRACKED}&target=commit&revision={commit}"
+                ),
+                INTERACTIVE_LIMITS.memory,
+            ),
+            (
+                format!(
+                    "{WORKTREES_API}/{worktree}/git/compare/conflict?base={commit}&head={commit}&path={TRACKED}"
+                ),
+                MERGE_LIMITS.memory,
+            ),
+        ];
+        for (read, cap) in reads {
+            let (status, body) = browser.send(Method::GET, &read, None);
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{read}: {body}");
+            let refusal = ScmError::MemoryLimit(cap / MEBIBYTE).to_string();
+            assert!(body.contains(&refusal), "{read}: {body}");
+        }
+        browser.json(
+            Method::GET,
+            &format!("{WORKTREES_API}/{worktree}/git/refs"),
+            None,
+        );
+    }
+
+    /// A diff whose page left while its engine reads ends that engine at once.
+    #[test]
+    fn a_diff_whose_page_left_ends_its_git_engine_promptly() {
+        let home = Home::new();
+        let (root, _) = repository(&home);
+        let (server, browser) = home.started(home.serve(), None);
+        let worktree = browser.worktree(&root);
+        stall_index(&root);
+        let request = browser.hold(&working_diff(&worktree));
+        let pid = server.child.id();
+        eventually(NO_ENGINE, || engines(pid) == 1);
+        drop(request);
+        let left = Instant::now();
+        eventually(ENGINES_LEFT, || engines(pid) == 0);
+        assert!(left.elapsed() < ENDED_PROMPTLY, "{:?}", left.elapsed());
+    }
+
+    /// Diffs past the engines a server runs at once wait for one, and are refused as busy once
+    /// none came free, while those running go on.
+    #[test]
+    fn diffs_past_the_git_engines_a_server_runs_are_refused_as_busy() {
+        let home = Home::new();
+        let (root, _) = repository(&home);
+        let (server, browser) = home.started(home.serve(), None);
+        let worktree = browser.worktree(&root);
+        stall_index(&root);
+        let diff = working_diff(&worktree);
+        let running: Vec<_> = (0..MAX_ENGINES).map(|_| browser.hold(&diff)).collect();
+        let pid = server.child.id();
+        eventually(NO_ENGINE, || engines(pid) == MAX_ENGINES);
+        let refused: Vec<_> = thread::scope(|scope| {
+            let excess: Vec<_> = (0..EXCESS)
+                .map(|_| scope.spawn(|| browser.send(Method::GET, &diff, None)))
+                .collect();
+            excess
+                .into_iter()
+                .map(|request| request.join().expect("a reply"))
+                .collect()
+        });
+        let busy = ScmError::Busy.to_string();
+        for (status, body) in refused {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.contains(&busy), "{body}");
+        }
+        assert_eq!(engines(pid), MAX_ENGINES);
+        drop(running);
+        eventually(ENGINES_LEFT, || engines(pid) == 0);
+    }
+}
