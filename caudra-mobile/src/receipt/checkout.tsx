@@ -4,6 +4,7 @@ import { fetchOverview } from "@/home/api"
 import { dirty, NOTES, readCheckout, readReview, type Checkout } from "@/receipt/review"
 import { useApp } from "@/store"
 import { workbenchClient } from "@/workbench/client"
+import { summarized } from "@/workbench/summary"
 import type { Worktree } from "@/projects/api"
 import type { NodeId } from "@/lib/node"
 import type { ServerConnection } from "~/servers/connection"
@@ -32,7 +33,13 @@ function GroupFiles({ git, local, draft }: { git: ReturnType<typeof workbenchCli
     {(["conflicts", "staged", "unstaged", "untracked"] as const).map(group => status[group].map(file =>
       <ReceiptFile key={`${group}:${file.path}`} path={file.path} label={`${file.path} · ${group}`} revision={`${local.head}, uncommitted, ${group}`} draft={draft} load={async () => {
         await verifyHead()
-        const { value } = await git.diff({ target: group === "staged" ? "staged" : "working", path: file.path, from: file.from })
+        const query = { target: group === "staged" ? "staged" as const : "working" as const, path: file.path, from: file.from }
+        if (summarized(file.path)) {
+          const { text } = await git.summary(query)
+          await verifyHead()
+          return { edits: [], incomplete: false, summary: text }
+        }
+        const { value } = await git.diff(query)
         await verifyHead()
         return { edits: value.structure ? [{ before: value.old, after: value.new, structure: value.structure }] : [], incomplete: !value.structure }
       }} />))}

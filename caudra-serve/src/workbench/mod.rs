@@ -376,6 +376,7 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/refs", get(git::refs))
         .route("/worktrees/{id}/git/stashes", get(git::stashes))
         .route("/worktrees/{id}/git/diff", get(git::diff))
+        .route("/worktrees/{id}/git/summary", get(git::summary))
         .route("/worktrees/{id}/git/diff/preview", post(git::preview))
         .route("/worktrees/{id}/git/range", get(git::range))
         .route("/worktrees/{id}/git/compare", get(compare::compare))

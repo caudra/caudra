@@ -4,18 +4,25 @@ import type { ChangeView } from "@/acp/changes"
 import { hunkPreviews } from "@/receipt/turn"
 import { NOTES } from "@/receipt/review"
 import { useApp } from "@/store"
+import { summaryBlock } from "@/workbench/summary"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 import { Notice } from "~/ui/notice"
 import { useRead } from "./read"
 
-type Diff = { edits: ChangeView[]; incomplete: boolean }
+/** A file's text hunks, or for a drawing or a workbook, its changes told as text. */
+type Diff = { edits: ChangeView[]; incomplete: boolean; summary?: string }
 type FileProps = { path: string; revision: string; load: () => Promise<Diff>; draft: (text: string) => void }
 
 function Hunks({ path, revision, load, draft }: FileProps) {
   const [read] = useState(() => load)
   const result = useRead(read)
   if (!result?.value) return <Notice tone={result?.error ? "danger" : "info"} text={result?.error ?? NOTES.loadingDiff} />
+  const { summary } = result.value
+  if (summary !== undefined) return <Pressable accessibilityRole="button" accessibilityLabel={`${NOTES.askAboutChanges} in ${path}`} className="gap-1 rounded bg-muted p-2" onPress={() => draft(summaryBlock(path, summary))}>
+    <Text className="text-sm font-medium text-foreground">{NOTES.askAboutChanges}</Text>
+    <Text className="font-mono text-xs text-foreground" testID="receipt-summary">{summary}</Text>
+  </Pressable>
   const hunks = result.value.edits.flatMap(hunkPreviews)
   return <>
     {hunks.map(({ line, side, text }, index) => <Pressable key={index} accessibilityRole="button" accessibilityHint={text.split("\n", 1)[0]} accessibilityLabel={`${NOTES.fix} for ${path} at line ${line}`} className="gap-1 rounded bg-muted p-2" onPress={() => draft(`Fix this change in ${path}:${line} (${side} side, ${revision}).\n${text}`)}>

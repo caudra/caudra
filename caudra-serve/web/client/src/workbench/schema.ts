@@ -147,6 +147,8 @@ export const diffSchema = z.strictObject({
   path: z.string(), from: z.string().optional(), old: z.string(), new: z.string(), binary: z.boolean(), structure: diffStructureSchema.nullable(),
   sides: binarySidesSchema.optional(),
 })
+/** A drawing's or a workbook's changes as the agent reads them. Quoted text in it comes from the file. */
+export const summarySchema = z.object({ text: z.string() })
 const commandFields = { stdout: z.string(), stderr: z.string(), truncated: z.boolean() }
 export const commandSchema = z.strictObject(commandFields)
 export const undoCommitSchema = z.strictObject({ ...commandFields, commit: commitSchema, pushed: z.boolean() })

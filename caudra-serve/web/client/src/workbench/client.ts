@@ -1,7 +1,7 @@
 import { z } from "zod"
 import {
   caudraMountsSchema, commandSchema, commitDetailSchema, compareSchema, conflictSchema, diffSchema, diffStructureSchema, errorSchema, eventSchema, graphSchema, hashSchema,
-  mergeabilitySchema, originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, streamSchema, ticketSchema,
+  mergeabilitySchema, originsSchema, quickOpenSchema, rangeSchema, refsSchema, replaceApplySchema, replacePreviewSchema, stashesSchema, statusSchema, streamSchema, summarySchema, ticketSchema,
   treeSchema, undoCommitSchema, uploadCheckSchema, VERSION_FIELD, versionHashSchema,
   type CommitOrigins, type CommitRequest, type CompareQuery, type DiffQuery, type MergePreviewQuery, type MergeRequest, type FetchRequest, type GraphQuery, type PullRequest, type PushRequest, type ReplaceApplyRequest, type ReplaceRequest, type ResolveRequest,
   type FileDiff, type GitOperation, type HunkRequest, type SearchInput, type StashEntry, type StashRequest, type Stream, type TagRequest, type UploadCheck, type WorkbenchEvent,
@@ -147,6 +147,8 @@ export function workbenchClient(id: string, options: Options) {
     /** One side's bytes of the diff `query` names, or `range` of them. */
     blob: (query: DiffQuery, side: "old" | "new", { range, signal }: { range?: string; signal?: AbortSignal } = {}) =>
       request(path("git/blob", { ...query, side }), { headers: range ? { Range: range } : {}, signal }),
+    /** What changed in the drawing or workbook of the diff `query` names, one line per change. */
+    summary: (query: DiffQuery) => get(summarySchema, "git/summary", { ...query }),
     conflict: (filePath: string) => get(conflictSchema, "git/conflict", { path: filePath }),
     async resolve(resolution: ResolveRequest) { await post("git/resolve", resolution) },
     async read(filePath: string, readOptions: ReadOptions = {}): Promise<FileRead> {

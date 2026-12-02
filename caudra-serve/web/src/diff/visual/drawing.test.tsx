@@ -24,6 +24,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const PATH = "scene.excalidraw"
 const HEX = "the hex view"
 const SOURCE = "the text diff"
+const SUMMARY = "the changes told as text"
 const SETTLE_TIMEOUT_MS = 5000
 const HOSTILE = '<img src="x" onerror="alert(1)">'
 const mounted: Root[] = []
@@ -47,10 +48,10 @@ afterEach(() => {
   drawingKind.compare = realCompare
 })
 
-async function render(source: BinarySource) {
+async function render(source: BinarySource, changes?: string) {
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
-  await act(async () => root.render(<VisualDiff kind="drawing" source={source} text={SOURCE} hex={() => HEX} />))
+  await act(async () => root.render(<VisualDiff kind="drawing" source={source} changes={changes} text={SOURCE} hex={() => HEX} />))
 }
 
 async function settled(check: () => unknown) {
@@ -165,6 +166,19 @@ test("diffFrame holds both sides' drawn areas and every listed change; zoomFor s
   })
   expect(frame).toEqual({ x: -4, y: 0, width: 64, height: 114 })
   expect([zoomFor({ x: 0, y: 0, width: 1000, height: 1000 }, frame!), zoomFor({ x: 0, y: 0, width: 0, height: 0 }, frame!), zoomFor({ x: 0, y: 0, width: 0, height: 0 }, { x: 0, y: 0, width: 1000, height: 1000 })]).toEqual([1, 4, 8])
+})
+
+test("Summary shows the changes told as text where a diff has them, and only there", async () => {
+  await render(textSource(PATH, OLD, NEW))
+  const options = () => [...document.querySelectorAll<HTMLElement>('[role="radiogroup"][aria-label="Diff view"] [role="radio"]')]
+  expect(options().map(option => option.textContent)).toEqual([DIFF_MODE_LABELS.visual, DIFF_MODE_LABELS.source, DIFF_MODE_LABELS.hex])
+  act(() => mounted.pop()!.unmount())
+
+  await render(textSource(PATH, OLD, NEW), SUMMARY)
+  await act(async () => options().find(option => option.textContent === DIFF_MODE_LABELS.summary)!.click())
+
+  expect(options().map(option => option.textContent)).toEqual([DIFF_MODE_LABELS.visual, DIFF_MODE_LABELS.summary, DIFF_MODE_LABELS.source, DIFF_MODE_LABELS.hex])
+  expect(document.body.textContent).toContain(SUMMARY)
 })
 
 test("Hex stays a click away and the choice is remembered", async () => {

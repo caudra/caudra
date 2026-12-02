@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_agent::media_diff::{self, MediaKind, Summary};
 use caudra_diff::wire::{VERSION, content_hash};
 use caudra_diff::{ENGINE_REVISION, Effort};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
@@ -39,11 +40,13 @@ use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use thiserror::Error;
+use tokio::time::timeout;
 use tracing::warn;
 
 use super::compare;
 use super::diffs::StructureKey;
 use super::files::{WEAK_PREFIX, bytes_response, not_modified, preview_type};
+use super::sheets::{self, CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, blocking_with};
 use super::{Access, ApiError, run};
 use crate::lifetime::Lifetime;
 use crate::media;
@@ -63,6 +66,7 @@ pub(super) const GRAPH_RANGE: &str =
 pub(super) const ORIGINS_RANGE: &str = "List 1 to 200 commit IDs, separated by commas";
 pub(super) const NO_TEXT_DIFF: &str = "A binary file has no text diff to preview";
 pub(super) const NO_SIDE: &str = "This side of the diff has no such file";
+pub(super) const NO_SUMMARY: &str = "Only drawings and workbooks have a change summary";
 const PREVIEW_LIMITED: &str = "Too many diff previews for this worktree. Try again shortly";
 pub(super) const REF_REQUIRED: &str = "Name the branch, remote branch or tag whose history to show";
 pub(super) const HIDDEN_REMOTES: &str = "List the remotes to hide as a JSON list of remote names";
@@ -850,6 +854,38 @@ pub(super) async fn blob(
         bytes_response(bytes, &headers, content_type, &etag)
     })
     .await
+}
+
+/// What changed between the sides of a drawing's or a workbook's diff, as the summary the agent
+/// and the TUI read. The sides are read under the worktree's claim and compared once it let go,
+/// a workbook in the sheet engine's process under its bounds, holding one of the conversions
+/// that bytes a viewer sends wait for.
+pub(super) async fn summary(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Query(query): Query<DiffQuery>,
+) -> Result<Json<Summary>, ApiError> {
+    let kind = MediaKind::of(&query.path)
+        .ok_or_else(|| ApiError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, NO_SUMMARY))?;
+    let (old, new) = run(state, id, Access::Read, move |root, _| {
+        side_bytes(root, &query)
+    })
+    .await?;
+    let permit = timeout(CONVERSION_WAIT, CONVERSIONS.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, CONVERSIONS_BUSY))?;
+    blocking_with(permit, move || {
+        media_diff::summarize(kind, old.as_deref(), new.as_deref())
+    })
+    .await
+    .map_err(sheets::failed)?
+    .map(Json)
+    .map_err(|error| {
+        let (status, message) = sheets::summary_refusal(&error);
+        ApiError::new(status, message)
+    })
 }
 
 fn read_sides(root: &Root, query: &DiffQuery) -> Result<Sides, ApiError> {

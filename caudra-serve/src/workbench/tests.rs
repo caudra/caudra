@@ -415,6 +415,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 #[test_case("git/origins?commits=abcd"; "origins")]
 #[test_case("git/diff?path=hello.txt"; "diff")]
 #[test_case("git/blob?path=hello.txt&side=old"; "blob")]
+#[test_case("git/summary?path=flow.excalidraw"; "summary")]
 #[test_case("git/refs"; "refs")]
 #[test_case("git/stashes"; "stashes")]
 #[test_case("git/commit?id=abcd"; "commit_detail")]

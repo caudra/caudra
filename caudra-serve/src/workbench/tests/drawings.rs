@@ -1,16 +1,22 @@
 use std::fs::{self, File};
 
+use caudra_agent::media_diff::{MediaKind, summarize};
 use caudra_files::fs::confined::{self, MAX_DRAWING_BYTES, MAX_FILE_BYTES};
 use http::StatusCode;
 use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::super::files::hash;
+use super::super::git::NO_SUMMARY;
 use super::write_bytes::write_bytes;
-use super::{FILE, Fixture};
+use super::{FILE, Fixture, git};
 use crate::test_server::Reply;
 
 const DRAWING: &str = "flow.excalidraw";
+const SUMMARY: &str = "git/summary";
+const TITLE_ID: &str = "title";
+const BEFORE: &str = "Sign in";
+const AFTER: &str = "Log in";
 const NEW_DRAWING: &str = "drawings/new.excalidraw";
 const HASH_HEADER: &str = "x-caudra-content-hash";
 /// A character JSON writes as `\u0001`.
@@ -122,6 +128,52 @@ fn new_text_files_hold_a_drawing_to_its_own_bound(path: &str, size: usize, statu
     } else {
         assert_eq!(refusal(&reply), confined::too_large(path).to_string());
         assert!(created.is_err());
+    }
+}
+
+fn scene(label: &str) -> String {
+    json!({
+        "type": "excalidraw",
+        "elements": [{"id": TITLE_ID, "type": "text", "x": 0, "y": 0, "text": label}],
+    })
+    .to_string()
+}
+
+/// The index holds [`BEFORE`], the working tree [`AFTER`].
+#[test_case("", BEFORE, AFTER; "working")]
+#[test_case("&target=staged", "", BEFORE; "staged")]
+fn a_drawing_diff_is_summarized_as_the_agent_summarizes_it(target: &str, old: &str, new: &str) {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join(DRAWING);
+    fs::write(&path, scene(BEFORE)).unwrap();
+    git(fixture.root.path(), &["add", DRAWING]);
+    fs::write(&path, scene(AFTER)).unwrap();
+    let side = |label: &str| (!label.is_empty()).then(|| scene(label));
+    let (old, new) = (side(old), side(new));
+
+    let reply = fixture.json(&format!("{SUMMARY}?path={DRAWING}{target}"));
+
+    let expected = summarize(
+        MediaKind::Drawing,
+        old.as_deref().map(str::as_bytes),
+        new.as_deref().map(str::as_bytes),
+    )
+    .unwrap();
+    assert!(expected.text.contains(BEFORE), "{}", expected.text);
+    assert_eq!(reply, serde_json::to_value(expected).unwrap());
+}
+
+#[test_case(DRAWING, "[]", StatusCode::UNPROCESSABLE_ENTITY; "a_side_that_is_no_drawing")]
+#[test_case(FILE, "", StatusCode::UNSUPPORTED_MEDIA_TYPE; "a_file_of_another_kind")]
+fn a_summary_is_refused_for_what_it_cannot_compare(path: &str, contents: &str, status: StatusCode) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(path), contents).unwrap();
+
+    let reply = fixture.get(&format!("{SUMMARY}?path={path}"));
+
+    assert_eq!(reply.status, status, "{}", reply.body);
+    if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+        assert_eq!(refusal(&reply), NO_SUMMARY);
     }
 }
 

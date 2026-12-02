@@ -6,9 +6,9 @@ import { previewKind, type PreviewKind } from "@/media/model"
 
 /** The file kinds whose diff draws its sides: images, workbooks, and drawings. */
 export type VisualKindName = "image" | "sheet" | "drawing"
-export const DIFF_MODES = ["visual", "source", "hex"] as const
+export const DIFF_MODES = ["visual", "summary", "source", "hex"] as const
 export type DiffMode = (typeof DIFF_MODES)[number]
-export const DIFF_MODE_LABELS: Record<DiffMode, string> = { visual: "Visual", source: "Source", hex: "Hex" }
+export const DIFF_MODE_LABELS: Record<DiffMode, string> = { visual: "Visual", summary: "Summary", source: "Source", hex: "Hex" }
 const MODE_KEY = "caudra-diff-view-"
 /** The preview kinds that draw as each visual kind. */
 const VISUAL_KINDS: Partial<Record<PreviewKind, VisualKindName>> = { image: "image", svg: "image", sheet: "sheet", drawing: "drawing" }

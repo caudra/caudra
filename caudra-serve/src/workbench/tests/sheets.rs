@@ -13,6 +13,7 @@ use caudra_agent::code::sheet::engine::testing::{
 };
 use caudra_agent::code::sheet::formula::MAX_FORMULA_NESTING;
 use caudra_agent::code::sheet::{MAX_ENGINE_BYTES, MAX_FILE_BYTES, SheetError, within_bound};
+use caudra_agent::media_diff::{MediaKind, summarize};
 use futures_util::{StreamExt, stream};
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH};
 use http::{Method, StatusCode};
@@ -26,7 +27,7 @@ use zip::{ZipArchive, ZipWriter};
 
 use super::super::BODY_LIMIT;
 use super::super::files::{STALE, hash};
-use super::{DOWNLOAD_TICKET, FILE, Fixture, ticket_url};
+use super::{DOWNLOAD_TICKET, FILE, Fixture, git, ticket_url};
 use crate::routes::NO_STORE;
 use crate::test_server::{RawReply, Reply, self_path};
 use crate::workbench::SHEET_CONVERT_PATH;
@@ -711,6 +712,65 @@ fn bytes_past_the_conversions_at_once_wait_unread_and_are_refused() {
 
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["error"], CONVERSIONS_BUSY);
+}
+
+/// [`workbook`] with the cost raised to [`RAISED_COST`], as `.xlsx` bytes.
+fn raised_xlsx() -> Vec<u8> {
+    let mut book = Book::load(&workbook()).unwrap();
+    book.set(0, COST.0, COST.1, &CellInput::Typed(RAISED_COST.to_owned()))
+        .unwrap();
+    book.evaluate().unwrap();
+    book.save().unwrap()
+}
+
+/// The index holds [`workbook`], the working tree `working`.
+fn summary_of(fixture: &Fixture, working: &[u8]) -> Reply {
+    let file = fixture.root.path().join(BOOK);
+    fs::write(&file, workbook()).unwrap();
+    git(fixture.root.path(), &["add", BOOK]);
+    fs::write(&file, working).unwrap();
+    fixture.get(&format!("git/summary?path={BOOK}"))
+}
+
+#[test]
+fn a_workbook_diff_is_summarized_in_the_engine_as_the_agent_summarizes_it() {
+    let fixture = Fixture::new();
+    let working = raised_xlsx();
+
+    let reply = summary_of(&fixture, &working);
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let expected = summarize(MediaKind::Workbook, Some(&workbook()), Some(&working)).unwrap();
+    assert!(expected.text.contains(RAISED_TOTAL), "{}", expected.text);
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply.body).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+    assert_eq!(CONVERSIONS.available_permits(), MAX_CONVERSIONS);
+}
+
+#[test]
+fn a_workbook_summary_past_the_engines_limits_is_refused() {
+    let fixture = Fixture::new();
+
+    let reply = summary_of(&fixture, &too_deep().save().unwrap());
+
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", reply.body);
+}
+
+#[test]
+fn a_workbook_summary_past_the_conversions_at_once_is_refused() {
+    let fixture = Fixture::new();
+    let _held = fixture
+        .server
+        .block_on(CONVERSIONS.acquire_many(MAX_CONVERSIONS as u32))
+        .unwrap();
+
+    let reply = summary_of(&fixture, &raised_xlsx());
+
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(body["error"], CONVERSIONS_BUSY);
 }
 

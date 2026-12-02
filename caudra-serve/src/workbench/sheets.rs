@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use caudra_agent::code::sheet::book::CellNumber;
 use caudra_agent::code::sheet::engine::Engine;
 use caudra_agent::code::sheet::{SheetError, require_xlsx, within_bound};
+use caudra_agent::media_diff::SummaryError;
 use caudra_files::fs::confined::{self, Root};
 use futures_util::StreamExt;
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
@@ -55,9 +56,9 @@ pub(super) const LOSSY: &str =
     "The save would drop features the viewer cannot keep, so it wrote nothing:";
 pub(super) const TAKEN: &str = "A file is already at this path, so the save wrote nothing";
 /// The conversions of bytes a viewer sends that hold their body at once: both sides of two diffs.
-pub(super) const MAX_CONVERSIONS: usize = 4;
-pub(super) const CONVERSION_WAIT: Duration = Duration::from_secs(5);
-pub(super) const CONVERSIONS_BUSY: &str =
+pub(crate) const MAX_CONVERSIONS: usize = 4;
+pub(crate) const CONVERSION_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const CONVERSIONS_BUSY: &str =
     "Too many workbooks are converting. Try again in a moment";
 /// How long an admitted conversion's body may take to arrive whole, so a slow upload never keeps
 /// one of [`CONVERSIONS`].
@@ -69,7 +70,7 @@ pub(super) const BODY_TOO_SLOW: &str = "The workbook took too long to arrive. Tr
 pub(super) const BODY_CUT: &str = "The workbook did not arrive whole. Try again";
 pub(crate) const WORKBOOK_FAILED: &str = "The workbook could not be converted or saved. Try again, and see the server log if it keeps failing";
 
-pub(super) static CONVERSIONS: Semaphore = Semaphore::const_new(MAX_CONVERSIONS);
+pub(crate) static CONVERSIONS: Semaphore = Semaphore::const_new(MAX_CONVERSIONS);
 
 /// A workbook in the engine's encoding. Never cached: a file changes in place, and the encoding
 /// of a stored version changes with the engine.
@@ -181,6 +182,16 @@ pub(crate) fn refusal(error: &SheetError) -> (StatusCode, String) {
     }
 }
 
+/// How a summary of two versions that could not be compared answers, and why: past a bound or a
+/// limit, or a side that is no drawing or workbook the engine reads.
+pub(crate) fn summary_refusal(error: &SummaryError) -> (StatusCode, String) {
+    match error {
+        SummaryError::Sheet(error) => refusal(error),
+        SummaryError::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, error.to_string()),
+        SummaryError::NotDrawing { .. } => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
+    }
+}
+
 fn failure(error: &dyn Display) -> (StatusCode, String) {
     tracing::error!(%error, "a workbook could not be converted or saved");
     (
@@ -194,7 +205,7 @@ fn refused(error: SheetError) -> ApiError {
     ApiError::new(status, message)
 }
 
-fn failed(error: JoinError) -> ApiError {
+pub(super) fn failed(error: JoinError) -> ApiError {
     let (status, message) = failure(&error);
     ApiError::new(status, message)
 }
@@ -262,7 +273,7 @@ async fn bounded_body(body: Body) -> Result<Vec<u8>, ApiError> {
 
 /// `work` run off the async runtime with `permit` held until it returns, however long the caller
 /// waits for it.
-pub(super) fn blocking_with<R: Send + 'static>(
+pub(crate) fn blocking_with<R: Send + 'static>(
     permit: SemaphorePermit<'static>,
     work: impl FnOnce() -> R + Send + 'static,
 ) -> JoinHandle<R> {

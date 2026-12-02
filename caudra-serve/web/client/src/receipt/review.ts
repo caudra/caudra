@@ -58,6 +58,7 @@ export const NOTES = {
   noChanges: "No recorded file changes.",
   missingChanges: "Some file changes are missing.",
   fix: "Draft a fix",
+  askAboutChanges: "Ask about these changes",
 } as const
 
 type Forge = Pick<ReturnType<typeof integrationsClient>, "changeRequests" | "checks" | "detail">

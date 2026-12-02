@@ -6,9 +6,11 @@ import { DiffPending } from "#web/diff/pending"
 import type { DiffViewProps } from "#web/diff/view"
 import { visualKindOf } from "#web/diff/visual/kind"
 import { workbenchBinarySource } from "./binary-source"
+import { DiffSummary } from "./diff-summary"
 import type { CachedDiff, workbenchClient } from "@/workbench/client"
 import { errorMessage } from "@/lib/error-message"
 import type { BinarySides, DiffQuery, FileDiff } from "@/workbench/schema"
+import { summarized } from "@/workbench/summary"
 
 const DiffView = lazy(() => import("./diff-view"))
 const BinaryDiff = lazy(async () => ({ default: (await import("#web/binary/diff")).BinaryDiff }))
@@ -65,7 +67,13 @@ export function DiffBody({ path, diff, origin, split = false, fit = false, reser
   if (!edit && value.old === value.new) return <p className="wb-empty">No changes in this file.</p>
   const text = <Suspense fallback={<DiffPending reserve={reserve} />}><DiffView path={path} old={value.old} next={value.new} structure={value.structure} split={split} fit={fit} reserve={reserve} {...edit} {...actions} /></Suspense>
   const kind = visualKindOf(path)
-  return kind ? <Suspense fallback={<DiffPending reserve={reserve} />}><TextVisualDiff kind={kind} path={path} old={value.old} next={edit?.next ?? value.new} text={text} hex={hexView} /></Suspense> : text
+  return kind ? <Suspense fallback={<DiffPending reserve={reserve} />}><TextVisualDiff kind={kind} path={path} old={value.old} next={edit?.next ?? value.new} changes={changesOf(origin, value)} text={text} hex={hexView} /></Suspense> : text
+}
+
+/** The summary of a drawing's or a workbook's diff read from `origin`, read again when `refresh`
+ * changes, or none for a file of another kind. */
+function changesOf(origin: DiffOrigin | undefined, refresh: unknown) {
+  return origin && summarized(origin.query.path) ? <DiffSummary client={origin.client} query={origin.query} refresh={refresh} /> : undefined
 }
 
 function WorkbenchBinaryDiff({ origin: { client, query }, sides }: { origin: DiffOrigin; sides: BinarySides }) {
@@ -73,7 +81,7 @@ function WorkbenchBinaryDiff({ origin: { client, query }, sides }: { origin: Dif
   const source = useMemo(() => workbenchBinarySource(client, JSON.parse(key) as DiffQuery, sides), [client, key, sides])
   const kind = visualKindOf(query.path, [sides.old?.kind, sides.new?.kind])
   const hex = source.read ? hexView : undefined
-  return <Suspense fallback={<DiffPending />}>{kind ? <VisualDiff kind={kind} source={source} hex={hex} summary />
+  return <Suspense fallback={<DiffPending />}>{kind ? <VisualDiff kind={kind} source={source} changes={changesOf({ client, query }, sides)} hex={hex} summary />
     : <BinaryDiff source={source} hex={hex} />}</Suspense>
 }
 

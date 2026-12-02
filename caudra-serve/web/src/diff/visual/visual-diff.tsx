@@ -23,6 +23,8 @@ const PANES: Record<VisualKindName, ComponentType<{ source: BinarySource }>> = {
 type VisualDiffProps = {
   kind: VisualKindName
   source: BinarySource
+  /** The changes told as text, offered as Summary. */
+  changes?: ReactNode
   /** The file's text diff, offered as Source. Without it, sides read whole are offered decoded. */
   text?: ReactNode
   /** A hex view of the sides, offered as Hex. */
@@ -31,13 +33,13 @@ type VisualDiffProps = {
   summary?: boolean
 }
 
-/** A file's change as its kind draws it, its text, or its bytes: Visual first, Source and Hex
- * where there are, and the last one chosen for the kind remembered. */
-export function VisualDiff({ kind, source, text, hex, summary }: VisualDiffProps) {
+/** A file's change as its kind draws it, told as text, its text, or its bytes: Visual first,
+ * Summary, Source and Hex where there are, and the last one chosen for the kind remembered. */
+export function VisualDiff({ kind, source, changes, text, hex, summary }: VisualDiffProps) {
   const [remembered, remember] = useDiffMode(kind)
   const Pane = PANES[kind]
   const sourceView = text ?? (readableAsText(source) ? <Suspense fallback={<p role="status" className={NOTE}>{LOADING_SIDES}</p>}><BinaryText source={source} /></Suspense> : undefined)
-  const modes: DiffMode[] = ["visual", ...sourceView ? ["source"] as const : [], ...hex ? ["hex"] as const : []]
+  const modes: DiffMode[] = ["visual", ...changes ? ["summary"] as const : [], ...sourceView ? ["source"] as const : [], ...hex ? ["hex"] as const : []]
   const mode = modes.includes(remembered) ? remembered : modes[0]
   return <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto" data-testid="visual-diff">
     <div className={`flex flex-wrap items-center gap-2 border-b pr-2 ${summary ? "" : "py-1 pl-3"}`}>
@@ -48,6 +50,7 @@ export function VisualDiff({ kind, source, text, hex, summary }: VisualDiffProps
       </ToggleGroup>}
     </div>
     {mode === "visual" ? <Suspense fallback={<p role="status" className={NOTE}>{LOADING_SIDES}</p>}><Pane source={source} /></Suspense>
+      : mode === "summary" ? changes
       : mode === "source" ? sourceView
       : mode === "hex" ? hex?.(source)
       : null}
