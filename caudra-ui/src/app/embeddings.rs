@@ -2,11 +2,13 @@
 //! `providers.toml` and the active row, which no session holds in memory.
 
 use caudra_agent::embeddings::{
-    embedding_api_key, named_embedding_endpoint, resolve_active_embedding_endpoint,
+    EmbeddingsError, embedding_api_key, named_embedding_endpoint, resolve_active_embedding_endpoint,
 };
+use caudra_agent::named_endpoints::{EmbeddingEndpoints, hub_selection, lent_names};
 use caudra_config::embeddings::EmbeddingEndpoint;
 use caudra_config::providers::ProvidersConfig;
 use caudra_storage::StateDir;
+use caudra_storage::active_endpoint::EndpointSelection;
 use tracing::warn;
 
 use super::App;
@@ -15,11 +17,30 @@ use crate::components::model_picker::{EndpointChoice, EndpointSummary};
 const EMBEDDINGS_OFF: &str = "Embeddings off";
 
 /// Every `[embeddings.<name>]` table in name order, with where its key comes
-/// from. A table that does not resolve lists with its error.
+/// from, then each one the managing hub lends. One that cannot be used lists
+/// with why.
 pub(super) fn embedding_choices(
     providers: &ProvidersConfig,
     state_dir: &StateDir,
 ) -> Vec<EndpointChoice> {
+    let lent = lent_names::<EmbeddingEndpoints>()
+        .into_iter()
+        .filter(|(_, name)| !providers.embeddings.contains_key(name))
+        .map(|(hub, name)| {
+            let endpoint = hub_selection::<EmbeddingEndpoints>(&hub, &name, false)
+                .map_err(|lapse| lapse.error::<EmbeddingEndpoints>(&name).to_string());
+            let key = endpoint
+                .as_ref()
+                .ok()
+                .and_then(|endpoint| embedding_api_key(endpoint, state_dir).ok().flatten())
+                .map(|key| key.source);
+            EndpointChoice {
+                endpoint: endpoint.map(|endpoint| EndpointSummary::embedding(&endpoint)),
+                key,
+                name,
+                hub: Some(hub),
+            }
+        });
     providers
         .embeddings
         .iter()
@@ -38,8 +59,10 @@ pub(super) fn embedding_choices(
                 name: name.clone(),
                 endpoint: endpoint.map(|endpoint| EndpointSummary::embedding(&endpoint)),
                 key,
+                hub: None,
             }
         })
+        .chain(lent)
         .collect()
 }
 
@@ -62,26 +85,35 @@ fn switched(endpoint: Option<&EmbeddingEndpoint>) -> String {
 }
 
 impl App {
-    /// Makes `name` the active embedding endpoint, or none for `None`. One
-    /// that does not resolve is flashed and changes nothing.
+    /// Makes `selection` the active embedding endpoint, or none for `None`.
+    /// One that cannot be used is flashed and changes nothing, and the
+    /// hub's resolves only as the hub lends it now.
     pub(super) fn select_embedding_endpoint(
         &mut self,
-        name: Option<String>,
+        selection: Option<EndpointSelection>,
         providers: impl FnOnce() -> ProvidersConfig,
     ) {
-        let endpoint = name
-            .as_deref()
-            .map(|name| named_embedding_endpoint(&providers(), name))
+        let endpoint = selection
+            .as_ref()
+            .map(|selection| match selection {
+                EndpointSelection::Own(name) => named_embedding_endpoint(&providers(), name),
+                EndpointSelection::Hub { hub, name } => {
+                    let defined_here = providers().embeddings.contains_key(name);
+                    hub_selection::<EmbeddingEndpoints>(hub, name, defined_here).map_err(|lapse| {
+                        EmbeddingsError::from(lapse.error::<EmbeddingEndpoints>(name))
+                    })
+                }
+            })
             .transpose();
         match endpoint {
             Ok(endpoint) => {
-                self.prefs.select_embedding_endpoint(name);
+                self.prefs.select_embedding_endpoint(selection);
                 self.flash(switched(endpoint.as_ref()));
                 self.model_picker
                     .set_active_embedding(endpoint.as_ref().map(EndpointSummary::embedding));
             }
             Err(error) => {
-                warn!(endpoint = name, %error, "embedding endpoint switch failed");
+                warn!(endpoint = selection.as_ref().map(EndpointSelection::name), %error, "embedding endpoint switch failed");
                 self.flash(error.to_string());
             }
         }
@@ -90,7 +122,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::embeddings::EmbeddingsError;
     use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
     use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
     use tempfile::TempDir;
@@ -133,6 +164,10 @@ mod tests {
         providers
     }
 
+    fn own(name: &str) -> EndpointSelection {
+        EndpointSelection::Own(name.to_owned())
+    }
+
     fn app() -> (TempDir, App) {
         let (tmp, _dir, _writer, app) = tempdir_app();
         (tmp, app)
@@ -161,7 +196,7 @@ mod tests {
             .persist(&app.storage, Some(BROKEN_ENDPOINT))
             .unwrap();
 
-        app.select_embedding_endpoint(name.map(Into::into), providers);
+        app.select_embedding_endpoint(name.map(own), providers);
 
         prefs::flushed().recv().unwrap();
         assert_eq!(
@@ -178,7 +213,7 @@ mod tests {
             .persist(&app.storage, Some(ENDPOINT))
             .unwrap();
 
-        app.select_embedding_endpoint(Some(UNKNOWN_ENDPOINT.into()), providers);
+        app.select_embedding_endpoint(Some(own(UNKNOWN_ENDPOINT)), providers);
 
         assert_eq!(
             ACTIVE_EMBEDDING_ENDPOINT.read(&app.storage).as_deref(),

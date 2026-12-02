@@ -86,6 +86,20 @@ pub enum Lapse {
     LeaseEnded,
 }
 
+impl Lapse {
+    /// Why `C`'s endpoint `name` is not used, as an error says it.
+    pub fn error<C: EndpointClass>(self, name: &str) -> EndpointsError {
+        match self {
+            Self::Missing => EndpointsError::Unknown {
+                class: C::CLASS,
+                name: name.to_owned(),
+            },
+            Self::NameTaken => name_taken::<C>(name),
+            Self::LeaseEnded => lease_ended::<C>(name),
+        }
+    }
+}
+
 /// A class of named endpoints: its `providers.toml` table, where its keys
 /// are saved, and its active row.
 pub trait EndpointClass {
@@ -748,6 +762,17 @@ fn lent_with_hub<C: EndpointClass>(name: &str) -> Option<(String, Lent<C::Endpoi
         .into_iter()
         .find(|lent| C::name_of(&lent.endpoint) == name)
         .map(|lent| (hub, lent))
+}
+
+/// The hub and name of each endpoint of the class the managing hub lends
+/// now.
+pub fn lent_names<C: EndpointClass>() -> Vec<(String, String)> {
+    let lent = lent_endpoints();
+    let hub = lent.hub.clone();
+    C::lent_of(lent)
+        .iter()
+        .map(|lent| (hub.clone(), C::name_of(&lent.endpoint).to_owned()))
+        .collect()
 }
 
 /// The endpoint `name` the hub lends now, while it can be called: keyless,

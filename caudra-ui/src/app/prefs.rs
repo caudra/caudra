@@ -207,10 +207,9 @@ impl Prefs {
         });
     }
 
-    /// The engine already runs on `name`, so this only remembers it for the
+    /// The engine already runs on `selection`, so this only remembers it for the
     /// sessions that start next. `None` turns decisions off.
-    pub(crate) fn select_decision_endpoint(&self, name: Option<&str>) {
-        let selection = name.map(|name| EndpointSelection::Own(name.to_owned()));
+    pub(crate) fn select_decision_endpoint(&self, selection: Option<EndpointSelection>) {
         self.submit(move |dir| {
             switch_active::<DecisionEndpoints>(dir, selection.as_ref())
                 .map_err(|error| error.to_string())
@@ -219,8 +218,7 @@ impl Prefs {
 
     /// No session holds the active embedding endpoint, so this only stores
     /// it. `None` leaves none active.
-    pub(crate) fn select_embedding_endpoint(&self, name: Option<String>) {
-        let selection = name.map(EndpointSelection::Own);
+    pub(crate) fn select_embedding_endpoint(&self, selection: Option<EndpointSelection>) {
         self.submit(move |dir| {
             switch_active::<EmbeddingEndpoints>(dir, selection.as_ref())
                 .map_err(|error| error.to_string())
@@ -362,8 +360,11 @@ mod tests {
     }
 
     fn switch_decisions(app: &mut App) {
-        app.switch_decision_endpoint(Some(ENDPOINT), decision_providers)
-            .unwrap();
+        app.switch_decision_endpoint(
+            Some(&EndpointSelection::Own(ENDPOINT.to_owned())),
+            decision_providers,
+        )
+        .unwrap();
     }
 
     fn decision_endpoint_stored(app: &App) -> bool {

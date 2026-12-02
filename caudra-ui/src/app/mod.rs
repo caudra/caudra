@@ -260,6 +260,7 @@ use caudra_providers::{
     ResolvedThinking, ThinkingConfig, TokenUsage, add_cost, project_messages,
 };
 use caudra_storage::StateDir;
+use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::background::JobKind;
 use caudra_storage::cache_warming::{CacheWarmLedger, WarmingSummary};
@@ -3835,7 +3836,7 @@ impl App {
                 account,
             }],
             LoginPickerAction::DecisionConfigured { name, activate } => activate
-                .then(|| Action::SetDecisionEndpoint(Some(name)))
+                .then(|| Action::SetDecisionEndpoint(Some(EndpointSelection::Own(name))))
                 .into_iter()
                 .collect(),
         };

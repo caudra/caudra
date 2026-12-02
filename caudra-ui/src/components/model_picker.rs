@@ -17,6 +17,7 @@ use caudra_providers::images::{ImageChoice, price_summary};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::ProviderKind;
 use caudra_providers::{Model, ModelPurpose};
+use caudra_storage::active_endpoint::EndpointSelection;
 
 use crate::components::docs_link::DocsTopic;
 use crate::components::keybindings::key;
@@ -51,6 +52,7 @@ const ENDPOINT_OFF: &str = "off";
 const ENDPOINT_OFF_ROW: &str = "Off";
 const ENDPOINT_ADD_DETAIL: &str = "opens /login";
 const ENDPOINT_INVALID: &str = "invalid";
+const ENDPOINT_FROM_HUB: &str = "from hub";
 const ENDPOINT_KEY_PREFIX: &str = "key: ";
 const DECISION_LABELS: EndpointLabels = EndpointLabels {
     row: "Decisions",
@@ -150,10 +152,10 @@ pub enum ModelPickerAction {
     Unbind(ModelPurpose),
     ToggleFavorite(String),
     /// The endpoint to screen with, `None` for off.
-    SelectDecision(Option<String>),
+    SelectDecision(Option<EndpointSelection>),
     AddDecisionEndpoint,
     /// The embedding endpoint to make active, `None` for off.
-    SelectEmbedding(Option<String>),
+    SelectEmbedding(Option<EndpointSelection>),
     AddEmbeddingEndpoint,
     /// The image model to run, `None` for the default.
     SelectImage(Option<ImageSpec>),
@@ -176,6 +178,8 @@ pub struct EndpointSummary {
     pub protocol: &'static str,
     pub model: String,
     pub host: String,
+    /// Whether the managing hub lends it.
+    pub lent: bool,
 }
 
 impl EndpointSummary {
@@ -185,6 +189,7 @@ impl EndpointSummary {
             protocol: endpoint.protocol.as_str(),
             model: endpoint.model.clone(),
             host: endpoint.base_url.authority().to_owned(),
+            lent: endpoint.lent,
         }
     }
 
@@ -194,17 +199,33 @@ impl EndpointSummary {
             protocol: endpoint.protocol.as_str(),
             model: endpoint.model.clone(),
             host: endpoint.base_url.authority().to_owned(),
+            lent: endpoint.lent,
         }
     }
 }
 
-/// One `[decisions.<name>]` or `[embeddings.<name>]` table as its page lists
-/// it, read once when the page opens.
+/// One `[decisions.<name>]` or `[embeddings.<name>]` table, or an endpoint
+/// the managing hub lends, as its page lists it, read once when the page
+/// opens.
 pub struct EndpointChoice {
     pub name: String,
-    /// Why the table does not resolve, shown in place of its details.
+    /// Why it cannot be used, shown in place of its details.
     pub endpoint: Result<EndpointSummary, String>,
     pub key: Option<KeySource>,
+    /// The hub that lends it, `None` for one of this machine's own.
+    pub hub: Option<String>,
+}
+
+impl EndpointChoice {
+    fn selection(&self) -> EndpointSelection {
+        match &self.hub {
+            Some(hub) => EndpointSelection::Hub {
+                hub: hub.clone(),
+                name: self.name.clone(),
+            },
+            None => EndpointSelection::Own(self.name.clone()),
+        }
+    }
 }
 
 type ChoiceSource = Box<dyn Fn() -> Vec<EndpointChoice>>;
@@ -236,10 +257,10 @@ impl EndpointClass {
         }
     }
 
-    fn select(self, name: Option<String>) -> ModelPickerAction {
+    fn select(self, selection: Option<EndpointSelection>) -> ModelPickerAction {
         match self {
-            Self::Decisions => ModelPickerAction::SelectDecision(name),
-            Self::Embeddings => ModelPickerAction::SelectEmbedding(name),
+            Self::Decisions => ModelPickerAction::SelectDecision(selection),
+            Self::Embeddings => ModelPickerAction::SelectEmbedding(selection),
         }
     }
 
@@ -256,7 +277,7 @@ enum EndpointRow {
     /// The Home row that opens the class's page.
     Menu,
     Off,
-    Endpoint(String),
+    Endpoint(EndpointSelection),
     Add,
 }
 
@@ -894,9 +915,7 @@ impl ModelPicker {
     /// one. The active choice is the selected row.
     fn endpoint_entries(&self, class: EndpointClass) -> Vec<ModelEntry> {
         let labels = class.labels();
-        let active = self
-            .active_endpoint(class)
-            .map(|endpoint| endpoint.name.as_str());
+        let active = self.active_endpoint(class);
         let off = endpoint_entry(
             class,
             EndpointRow::Off,
@@ -906,7 +925,10 @@ impl ModelPicker {
             active.is_none(),
         );
         let endpoints = self.endpoint_choices.iter().map(|choice| {
-            endpoint_choice_entry(class, choice, active == Some(choice.name.as_str()))
+            let selected = active.is_some_and(|active| {
+                active.name == choice.name && active.lent == choice.hub.is_some()
+            });
+            endpoint_choice_entry(class, choice, selected)
         });
         let add = endpoint_entry(
             class,
@@ -1128,7 +1150,7 @@ impl ModelPicker {
                     ModelPickerAction::Consumed
                 }
                 EndpointRow::Off => class.select(None),
-                EndpointRow::Endpoint(name) => class.select(Some(name)),
+                EndpointRow::Endpoint(selection) => class.select(Some(selection)),
                 EndpointRow::Add => class.add(),
             },
             PickerAction::Select(ModelEntry {
@@ -1364,9 +1386,13 @@ fn endpoint_choice_entry(
     choice: &EndpointChoice,
     selected: bool,
 ) -> ModelEntry {
+    let source = |label: &str| match choice.hub {
+        Some(_) => format!("{label}{DETAIL_SEPARATOR}{ENDPOINT_FROM_HUB}"),
+        None => label.to_owned(),
+    };
     let (suffix, detail) = match &choice.endpoint {
         Ok(endpoint) => (
-            endpoint.protocol.to_owned(),
+            source(endpoint.protocol),
             format!(
                 "{}{DETAIL_SEPARATOR}{}{DETAIL_SEPARATOR}{ENDPOINT_KEY_PREFIX}{}",
                 endpoint.model,
@@ -1374,11 +1400,11 @@ fn endpoint_choice_entry(
                 KeySource::label(choice.key)
             ),
         ),
-        Err(error) => (ENDPOINT_INVALID.to_owned(), error.clone()),
+        Err(error) => (source(ENDPOINT_INVALID), error.clone()),
     };
     endpoint_entry(
         class,
-        EndpointRow::Endpoint(choice.name.clone()),
+        EndpointRow::Endpoint(choice.selection()),
         &choice.name,
         Some(suffix),
         detail,
@@ -2533,6 +2559,7 @@ mod tests {
     const FIRST_ENDPOINT: &str = "local";
     const SECOND_ENDPOINT: &str = "tunnel";
     const BROKEN_ENDPOINT: &str = "broken";
+    const LENDER: &str = "hub-fingerprint";
     const ENDPOINT_URL: &str = "http://127.0.0.1:8080/v1";
     const ENDPOINT_AUTHORITY: &str = "127.0.0.1:8080";
     const ENDPOINT_MODEL: &str = "embed-small";
@@ -2556,7 +2583,12 @@ mod tests {
             protocol: OPENAI_PROTOCOL,
             model: ENDPOINT_MODEL.into(),
             host: ENDPOINT_AUTHORITY.into(),
+            lent: false,
         }
+    }
+
+    fn own(name: &str) -> EndpointRow {
+        EndpointRow::Endpoint(EndpointSelection::Own(name.into()))
     }
 
     fn endpoint_choices() -> Vec<EndpointChoice> {
@@ -2565,16 +2597,19 @@ mod tests {
                 name: BROKEN_ENDPOINT.into(),
                 endpoint: Err(BROKEN_ERROR.into()),
                 key: None,
+                hub: None,
             },
             EndpointChoice {
                 name: FIRST_ENDPOINT.into(),
                 endpoint: Ok(summary(FIRST_ENDPOINT)),
                 key: Some(KeySource::Stored),
+                hub: None,
             },
             EndpointChoice {
                 name: SECOND_ENDPOINT.into(),
                 endpoint: Ok(summary(SECOND_ENDPOINT)),
                 key: None,
+                hub: None,
             },
         ]
     }
@@ -2695,9 +2730,9 @@ mod tests {
     }
 
     #[test_case(EndpointClass::Decisions, None, EndpointRow::Off; "decisions_off")]
-    #[test_case(EndpointClass::Decisions, Some(SECOND_ENDPOINT), EndpointRow::Endpoint(SECOND_ENDPOINT.into()); "decisions_active")]
+    #[test_case(EndpointClass::Decisions, Some(SECOND_ENDPOINT), own(SECOND_ENDPOINT); "decisions_active")]
     #[test_case(EndpointClass::Embeddings, None, EndpointRow::Off; "embeddings_off")]
-    #[test_case(EndpointClass::Embeddings, Some(SECOND_ENDPOINT), EndpointRow::Endpoint(SECOND_ENDPOINT.into()); "embeddings_active")]
+    #[test_case(EndpointClass::Embeddings, Some(SECOND_ENDPOINT), own(SECOND_ENDPOINT); "embeddings_active")]
     fn the_page_lists_off_every_endpoint_and_add(
         class: EndpointClass,
         active: Option<&'static str>,
@@ -2710,9 +2745,9 @@ mod tests {
             endpoint_rows(&p, class),
             [
                 EndpointRow::Off,
-                EndpointRow::Endpoint(BROKEN_ENDPOINT.into()),
-                EndpointRow::Endpoint(FIRST_ENDPOINT.into()),
-                EndpointRow::Endpoint(SECOND_ENDPOINT.into()),
+                own(BROKEN_ENDPOINT),
+                own(FIRST_ENDPOINT),
+                own(SECOND_ENDPOINT),
                 EndpointRow::Add,
             ]
         );
@@ -2734,10 +2769,7 @@ mod tests {
         let row = p
             .load_entries()
             .into_iter()
-            .find(|entry| {
-                entry.endpoint
-                    == Some((EndpointClass::Decisions, EndpointRow::Endpoint(name.into())))
-            })
+            .find(|entry| entry.endpoint == Some((EndpointClass::Decisions, own(name))))
             .unwrap();
         assert_eq!(row.suffix(), Some(suffix));
         assert!(row.detail.contains(detail), "{}", row.detail);
@@ -2747,10 +2779,10 @@ mod tests {
     }
 
     #[test_case(EndpointClass::Decisions, EndpointRow::Off, Some(None); "decisions_off")]
-    #[test_case(EndpointClass::Decisions, EndpointRow::Endpoint(SECOND_ENDPOINT.into()), Some(Some(SECOND_ENDPOINT)); "decisions_endpoint")]
+    #[test_case(EndpointClass::Decisions, own(SECOND_ENDPOINT), Some(Some(SECOND_ENDPOINT)); "decisions_endpoint")]
     #[test_case(EndpointClass::Decisions, EndpointRow::Add, None; "decisions_add")]
     #[test_case(EndpointClass::Embeddings, EndpointRow::Off, Some(None); "embeddings_off")]
-    #[test_case(EndpointClass::Embeddings, EndpointRow::Endpoint(SECOND_ENDPOINT.into()), Some(Some(SECOND_ENDPOINT)); "embeddings_endpoint")]
+    #[test_case(EndpointClass::Embeddings, own(SECOND_ENDPOINT), Some(Some(SECOND_ENDPOINT)); "embeddings_endpoint")]
     #[test_case(EndpointClass::Embeddings, EndpointRow::Add, None; "embeddings_add")]
     fn enter_on_an_endpoint_row_names_the_choice(
         class: EndpointClass,
@@ -2768,12 +2800,65 @@ mod tests {
                 ModelPickerAction::SelectEmbedding(name),
                 Some(expected),
             ) => {
-                assert_eq!(name.as_deref(), expected);
+                assert_eq!(name.as_ref().map(EndpointSelection::name), expected);
             }
             (EndpointClass::Decisions, ModelPickerAction::AddDecisionEndpoint, None)
             | (EndpointClass::Embeddings, ModelPickerAction::AddEmbeddingEndpoint, None) => {}
             _ => panic!("{UNEXPECTED_ENDPOINT_ACTION}"),
         }
+    }
+
+    /// An endpoint the hub lends lists as the hub's, is marked while the
+    /// hub's is in use, and choosing it names the hub.
+    #[test]
+    fn a_lent_endpoint_lists_as_the_hubs_and_is_chosen_from_it() {
+        let lent = || {
+            vec![EndpointChoice {
+                name: SECOND_ENDPOINT.into(),
+                endpoint: Ok(EndpointSummary {
+                    lent: true,
+                    ..summary(SECOND_ENDPOINT)
+                }),
+                key: Some(KeySource::Hub),
+                hub: Some(LENDER.into()),
+            }]
+        };
+        let chosen = EndpointSelection::Hub {
+            hub: LENDER.into(),
+            name: SECOND_ENDPOINT.into(),
+        };
+        let mut p = ModelPicker::new(test_models()).with_embedding_source(lent, || None);
+        open_endpoints(&mut p, EndpointClass::Embeddings, None);
+        p.set_active_embedding(Some(EndpointSummary {
+            lent: true,
+            ..summary(SECOND_ENDPOINT)
+        }));
+
+        let row = p
+            .load_entries()
+            .into_iter()
+            .find(|entry| entry.selected && entry.endpoint.is_some())
+            .unwrap();
+        assert_eq!(
+            row.endpoint,
+            Some((
+                EndpointClass::Embeddings,
+                EndpointRow::Endpoint(chosen.clone())
+            ))
+        );
+        assert_eq!(
+            row.suffix(),
+            Some(format!("{OPENAI_PROTOCOL}{DETAIL_SEPARATOR}{ENDPOINT_FROM_HUB}").as_str())
+        );
+        select_endpoint(
+            &mut p,
+            EndpointClass::Embeddings,
+            EndpointRow::Endpoint(chosen.clone()),
+        );
+        assert!(matches!(
+            p.handle_key(key(KeyCode::Enter)),
+            ModelPickerAction::SelectEmbedding(Some(picked)) if picked == chosen
+        ));
     }
 
     #[test]
@@ -2791,10 +2876,7 @@ mod tests {
             .collect();
         assert_eq!(
             selected,
-            [(
-                EndpointClass::Embeddings,
-                EndpointRow::Endpoint(SECOND_ENDPOINT.into())
-            )]
+            [(EndpointClass::Embeddings, own(SECOND_ENDPOINT))]
         );
     }
 
@@ -2807,10 +2889,7 @@ mod tests {
 
         assert_eq!(
             selected_endpoint(&p),
-            Some((
-                EndpointClass::Decisions,
-                EndpointRow::Endpoint(SECOND_ENDPOINT.into())
-            ))
+            Some((EndpointClass::Decisions, own(SECOND_ENDPOINT)))
         );
     }
 
@@ -2820,11 +2899,7 @@ mod tests {
         let mut p = endpoints_picker(test_models(), None);
         if on_page {
             open_endpoints(&mut p, EndpointClass::Decisions, None);
-            select_endpoint(
-                &mut p,
-                EndpointClass::Decisions,
-                EndpointRow::Endpoint(FIRST_ENDPOINT.into()),
-            );
+            select_endpoint(&mut p, EndpointClass::Decisions, own(FIRST_ENDPOINT));
         } else {
             open_picker(&mut p, SONNET_SPEC);
             select_endpoint(&mut p, EndpointClass::Decisions, EndpointRow::Menu);
@@ -2843,10 +2918,7 @@ mod tests {
         let models = test_models();
         let mut p = endpoints_picker(Arc::clone(&models), None);
         open_endpoints(&mut p, EndpointClass::Decisions, None);
-        let row = (
-            EndpointClass::Decisions,
-            EndpointRow::Endpoint(SECOND_ENDPOINT.into()),
-        );
+        let row = (EndpointClass::Decisions, own(SECOND_ENDPOINT));
         select_endpoint(&mut p, row.0, row.1.clone());
 
         models.store(Some(Arc::new(vec![SWAPPED_SPEC.into()])));

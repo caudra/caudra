@@ -131,6 +131,7 @@ use caudra_providers::{
     TaskEventOrigin, compact_count,
 };
 use caudra_storage::accounts::AccountName;
+use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionRelocation;
 use caudra_storage::version::UpdateChannel;
@@ -1232,9 +1233,9 @@ pub enum Action {
     },
     Bind(ModelPurpose, Binding),
     Unbind(ModelPurpose),
-    /// Makes the named decision endpoint active in every open session, or
-    /// turns decisions off for `None`.
-    SetDecisionEndpoint(Option<String>),
+    /// Makes the decision endpoint active in every open session, or turns
+    /// decisions off for `None`.
+    SetDecisionEndpoint(Option<EndpointSelection>),
     /// Saves `mode` for `feature` in the global `caudra.toml`, which every
     /// open session then screens with.
     SetDecisionFeature {
