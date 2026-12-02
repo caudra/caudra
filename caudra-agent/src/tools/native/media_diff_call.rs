@@ -45,6 +45,9 @@ const AGAINST_SHAPE: &str =
     "against must be a path, a git revision, a version, or what an earlier call returned";
 const NOT_KEPT: &str = "is not a version this session shows";
 const TOO_LARGE: &str = "is larger than a diff reads:";
+const NOT_UTF8: &str = "is not a UTF-8 path, so its versions cannot be named";
+const REPOSITORY_CHANGED: &str =
+    "the repository holding the file reads its history from other places than when the call asked";
 const NO_STATE: &str = "the state directory is unavailable, so no version is kept";
 
 /// What a `diff` call compares the file with.
@@ -87,12 +90,13 @@ impl Against {
     }
 }
 
-/// The files a call reads, settled once before it asks: the file, and the other when it compares
-/// two.
+/// What a call reads, settled once before it asks: the file, the other when it compares two, and
+/// where the repository holding the file reads its objects from when it compares with a revision.
 #[derive(Clone, Debug)]
 struct Files {
     path: PathBuf,
     other: Option<PathBuf>,
+    objects: Vec<PathBuf>,
 }
 
 pub(crate) struct DiffCall {
@@ -127,12 +131,18 @@ impl DiffCall {
             ctx.permissions.project_cwd(),
         );
         let files = smol::unblock(move || {
+            let path = locate(kind, &raw, &cwd)?;
+            let objects = match &against {
+                Against::Revision(_) => repository(&path)?.object_sources().map_err(scm_error)?,
+                Against::File(_) | Against::Version(_) => Vec::new(),
+            };
             Ok::<_, ToolError>(Files {
-                path: locate(kind, &raw, &cwd)?,
                 other: match &against {
                     Against::File(named) => Some(locate(kind, named, &cwd)?),
                     Against::Revision(_) | Against::Version(_) => None,
                 },
+                path,
+                objects,
             })
         })
         .await?;
@@ -149,6 +159,31 @@ impl DiffCall {
             .cloned()
             .collect()
     }
+
+    fn scopes(&self) -> PermissionScopes {
+        PermissionScopes {
+            scopes: self
+                .read_resources()
+                .iter()
+                .map(|(_, path)| path.display().to_string())
+                .collect(),
+            ..PermissionScopes::default()
+        }
+    }
+
+    /// Each file and folder the call reads, as permission checks see it.
+    fn read_resources(&self) -> Vec<(PermissionResourceKind, PathBuf)> {
+        let objects = self.files.get().map_or(&[][..], |files| &files.objects);
+        self.read_paths()
+            .into_iter()
+            .map(|path| (PermissionResourceKind::File, path))
+            .chain(
+                objects
+                    .iter()
+                    .map(|folder| (PermissionResourceKind::Directory, folder.clone())),
+            )
+            .collect()
+    }
 }
 
 fn invalid(message: impl Into<String>) -> ToolError {
@@ -160,6 +195,9 @@ fn locate(kind: MediaKind, raw: &str, cwd: &Path) -> Result<PathBuf, ToolError> 
     let named = resolve_path(raw, cwd).map_err(invalid)?;
     let path = incremental_canonicalize(Path::new(&named))
         .ok_or_else(|| invalid(format!("{named} cannot be resolved")))?;
+    if path.to_str().is_none() {
+        return Err(invalid(format!("{} {NOT_UTF8}", path.display())));
+    }
     match kind {
         MediaKind::Drawing => require_excalidraw(&path).map_err(drawing::tool_error)?,
         MediaKind::Workbook => require_xlsx(&path).map_err(sheet::tool_error)?,
@@ -182,19 +220,31 @@ fn scm_error(error: ScmError) -> ToolError {
     ToolError::new(failure, error.to_string())
 }
 
-/// The bytes of the file at `path` in the commit `revision` names in the repository holding it,
-/// `None` when that commit has no such file.
-fn at_revision(path: &Path, revision: &str) -> Result<Option<Vec<u8>>, ToolError> {
-    let folder = path.parent().unwrap_or(path);
-    let repo = Repo::discover(folder).map_err(scm_error)?;
+/// The repository holding the file at `path`.
+fn repository(path: &Path) -> Result<Repo, ToolError> {
+    Repo::discover(path.parent().unwrap_or(path)).map_err(scm_error)
+}
+
+/// The bytes of `path`, which [`locate`] keeps UTF-8 so its name in git is exact, in the commit
+/// `revision` names, read from the repository holding it only while that repository still reads
+/// its objects from the `approved` places, `None` when that commit has no such file.
+fn at_revision(
+    path: &Path,
+    revision: &str,
+    approved: &[PathBuf],
+) -> Result<Option<Vec<u8>>, ToolError> {
+    let repo = repository(path)?;
+    if repo.object_sources().map_err(scm_error)? != approved {
+        return Err(ToolError::new(ToolFailure::Other, REPOSITORY_CHANGED));
+    }
     let workdir = fs::canonicalize(repo.workdir())
         .map_err(|error| ToolError::new(ToolFailure::Other, error.to_string()))?;
     let relative = path
         .strip_prefix(&workdir)
         .map_err(|_| scm_error(ScmError::NotARepository(path.to_path_buf())))?;
-    let relative: Vec<String> = relative
+    let relative: Vec<_> = relative
         .components()
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .map(|part| part.as_os_str().to_string_lossy())
         .collect();
     repo.revision_bytes(revision, &relative.join("/"))
         .map_err(scm_error)
@@ -258,19 +308,13 @@ impl ToolInvocation for DiffCall {
         &'a self,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Option<PermissionScopes>> {
-        let scopes = self.files.get().map(|_| PermissionScopes {
-            scopes: self
-                .read_paths()
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect(),
-            ..PermissionScopes::default()
-        });
+        let scopes = self.files.get().map(|_| self.scopes());
         Box::pin(std::future::ready(scopes))
     }
 
     /// Asks to read each file the call reads. A revision's side is read from the repository that
-    /// holds the file, and a version's from what an earlier call read.
+    /// holds the file, so it also asks to read each place that repository reads its objects from.
+    /// A version's side is read from what this session shows.
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
@@ -280,32 +324,24 @@ impl ToolInvocation for DiffCall {
                 return Err(ToolError::new(ToolFailure::Other, drawing::UNAVAILABLE));
             }
             self.files(ctx).await?;
-            let paths = self.read_paths();
             let cwd = ctx.permissions.project_cwd();
-            let resources = paths
-                .iter()
-                .map(|path| {
+            let resources = self
+                .read_resources()
+                .into_iter()
+                .map(|(kind, path)| {
                     filesystem_permission_resource(
-                        PermissionResourceKind::File,
-                        path,
+                        kind,
+                        &path,
                         PermissionResourceAccess::Read,
                         &cwd,
                     )
                 })
                 .collect();
-            let scopes = PermissionScopes {
-                scopes: paths
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect(),
-                ..PermissionScopes::default()
-            };
             Ok(Some(
-                PermissionIntent::new(scopes, resources, PermissionRisk::Low).with_authority(
-                    PermissionAuthorityProfile::Filesystem {
+                PermissionIntent::new(self.scopes(), resources, PermissionRisk::Low)
+                    .with_authority(PermissionAuthorityProfile::Filesystem {
                         input_pointers: Vec::new(),
-                    },
-                ),
+                    }),
             ))
         })
     }
@@ -336,7 +372,9 @@ impl ToolInvocation for DiffCall {
                         .as_deref()
                         .map(|other| read(self.kind, other))
                         .transpose()?,
-                    Against::Revision(revision) => at_revision(&files.path, revision)?,
+                    Against::Revision(revision) => {
+                        at_revision(&files.path, revision, &files.objects)?
+                    }
                     Against::Version(version) => {
                         Some(kept(self.kind, state.as_ref(), session, version)?)
                     }
@@ -458,9 +496,13 @@ mod tests {
         }
 
         fn git(&self, args: &[&str]) {
+            self.git_in(&self.root(), args);
+        }
+
+        fn git_in(&self, folder: &Path, args: &[&str]) {
             let status = Command::new("git")
                 .args(args)
-                .current_dir(self.root())
+                .current_dir(folder)
                 .env("GIT_CONFIG_GLOBAL", self.root().join(STATE))
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_AUTHOR_NAME", GIT_NAME)
@@ -602,6 +644,70 @@ mod tests {
         let refused = project.drawing_diff(json!(version.as_str())).unwrap_err();
 
         assert!(refused.contains(TOO_LARGE), "{refused}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_whose_name_is_not_utf8_is_refused_rather_than_read_as_a_lossy_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let project = Project::new();
+        project.git(&["init", "-q"]);
+        let lossy = format!("flow{}.excalidraw", char::REPLACEMENT_CHARACTER);
+        project.write(&lossy, &drawing(0));
+        project.git(&["add", &lossy]);
+        project.git(&["commit", "-q", "-m", "first"]);
+        let raw = OsStr::from_bytes(b"flow\xff.excalidraw");
+        fs::write(project.root().join(raw), drawing(40)).unwrap();
+        symlink(project.root().join(raw), project.root().join(FLOW)).unwrap();
+
+        let refused = project.drawing_diff(Value::Null).unwrap_err();
+
+        assert!(refused.ends_with(NOT_UTF8), "{refused}");
+    }
+
+    #[test]
+    fn a_revision_is_read_only_from_the_object_stores_the_call_asked_to_read() {
+        let project = Project::new();
+        let elsewhere = TempDir::new().unwrap();
+        let [lender, copy] = ["lender", "copy"].map(|name| elsewhere.path().join(name));
+        fs::create_dir(&lender).unwrap();
+        project.git_in(&lender, &["init", "-q"]);
+        fs::write(lender.join(FLOW), drawing(0)).unwrap();
+        project.git_in(&lender, &["add", FLOW]);
+        project.git_in(&lender, &["commit", "-q", "-m", "first"]);
+        let source = |repo: &Path| format!("{}", repo.join(".git").display());
+        project.git_in(elsewhere.path(), &["clone", "-q", &source(&lender), "copy"]);
+        project.git_in(
+            &project.root(),
+            &["clone", "-q", "--shared", &source(&lender), "."],
+        );
+        project.write(FLOW, &drawing(40));
+        let input = json!({"action": ACTION, PATH_FIELD: FLOW});
+        let call = DrawingTool.parse(&input).unwrap();
+
+        let intent = smol::block_on(call.preflight(&project.ctx))
+            .unwrap()
+            .unwrap();
+
+        let lent = lender.join(".git").join("objects").canonicalize().unwrap();
+        assert!(
+            intent.scopes.scopes.contains(&lent.display().to_string()),
+            "{:?}",
+            intent.scopes
+        );
+        let alternates = project.root().join(".git/objects/info/alternates");
+        fs::write(
+            alternates,
+            format!("{}\n", copy.join(".git/objects").display()),
+        )
+        .unwrap();
+        let refused = smol::block_on(call.execute(&project.ctx))
+            .output
+            .unwrap_err();
+        assert_eq!(refused, REPOSITORY_CHANGED);
     }
 
     #[test]

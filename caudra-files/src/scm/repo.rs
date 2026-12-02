@@ -476,6 +476,20 @@ impl Repo {
         self.open()?.common_dir().canonicalize().map_err(read_error)
     }
 
+    /// Where the repository reads its objects from, each canonical: the git
+    /// directory every worktree shares, its own object directory, then every
+    /// alternate object directory it borrows from.
+    pub fn object_sources(&self) -> Result<Vec<PathBuf>, ScmError> {
+        let repo = self.open()?;
+        let store = repo.objects.store_ref();
+        let alternates = store.alternate_db_paths().map_err(read_error)?;
+        [repo.common_dir(), store.path()]
+            .into_iter()
+            .chain(alternates.iter().map(PathBuf::as_path))
+            .map(|path| path.canonicalize().map_err(read_error))
+            .collect()
+    }
+
     /// Whether the repository is a shallow clone, missing the history past
     /// its edge.
     pub fn shallow(&self) -> Result<bool, ScmError> {
