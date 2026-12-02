@@ -6,6 +6,9 @@
   const ids = new WeakMap();
   const elements = new Map();
   let next = 0;
+  // Numbers each observation, and remembers the first in which each element was a candidate.
+  let scans = 0;
+  const firstSeen = new WeakMap();
   // Notes the page changing outside the field being typed into from before the typing, so
   // suggestions that appear before `settle` starts still count.
   let typing = null;
@@ -174,7 +177,8 @@
     const role = roleOf(element) ?? 'generic';
     const interactive = actionable(element, role, style, parentCursor);
     const { ops, disabled } = opsOf(element, role, interactive, scrollable(element, style));
-    const hidden = secret(element);
+    const field = fieldOf(element);
+    const hidden = secret(field);
     const x = rect.left + dx;
     const y = rect.top + dy;
     const row = {
@@ -191,7 +195,7 @@
       in_viewport: x + rect.width > 0 && y + rect.height > 0 && x < viewport.width && y < viewport.height,
       nearby: squash((element.parentElement ?? element.getRootNode().host)?.textContent, MAX_NEARBY),
     };
-    if (hidden) row.filled = element.value.length > 0;
+    if (hidden) row.filled = field.value.length > 0;
     if (element.localName === 'select') {
       row.options = Array.from(element.options).slice(0, MAX_OPTIONS).map((option) => ({ value: option.value, label: squash(option.label, MAX_LABEL), selected: option.selected }));
       if (element.options.length > MAX_OPTIONS) row.options_total = element.options.length;
@@ -217,7 +221,12 @@
     }
   }
 
+  // What the page lets the agent act on and reads in view, within `config`'s bounds. Every element
+  // whose label starts with `config.label` is kept past the bound on elements. Against an earlier
+  // observation, scan `config.since` that listed `config.known`, it names the known elements still
+  // on the page that it leaves out, and the ones it lists that the page already had then.
   function observe(config) {
+    const scan = ++scans;
     const viewport = { width: innerWidth, height: innerHeight };
     const candidates = [];
     const frames = [];
@@ -272,6 +281,7 @@
       const role = roleOf(element) ?? 'generic';
       if ((actionable(element, role, style, parentCursor) || scrollable(element, style)) && shown(element, rect)) {
         candidates.push({ element, rect, dx, dy, style, parentCursor });
+        if (!firstSeen.has(element)) firstSeen.set(element, scan);
       }
       if (element.localName === 'iframe' || element.localName === 'frame') {
         let inner = null;
@@ -295,9 +305,17 @@
       if (kept.size >= config.maxElements) break;
       kept.add(candidate);
     }
-    const rows = candidates
-      .filter((candidate) => kept.has(candidate))
-      .map(({ element, rect, dx, dy, style, parentCursor }) => ({ id: idOf(element), ...entry(element, rect, dx, dy, style, parentCursor, viewport) }));
+    const wanted = config.label?.trim().toLowerCase();
+    if (wanted) for (const candidate of candidates) if (labelOf(candidate.element).toLowerCase().startsWith(wanted)) kept.add(candidate);
+    const listed = candidates.filter((candidate) => kept.has(candidate));
+    const rows = listed.map(({ element, rect, dx, dy, style, parentCursor }) => ({ id: idOf(element), ...entry(element, rect, dx, dy, style, parentCursor, viewport) }));
+    const present = new Set(candidates.map((candidate) => candidate.element));
+    const listedNow = new Set(listed.map((candidate) => candidate.element));
+    const unlisted = (config.known ?? []).filter((id) => {
+      const element = find(id);
+      return element && present.has(element) && !listedNow.has(element);
+    });
+    const seen = config.since == null ? [] : listed.filter((candidate) => firstSeen.get(candidate.element) <= config.since).map((candidate) => idOf(candidate.element));
     const root = document.documentElement;
     return {
       doc,
@@ -308,6 +326,9 @@
       text: text.join(''),
       left_out: { elements: candidates.length - kept.size, text_chars: textLeftOut, frames: [...new Set(frames)], scan_cut: scanCut, behind_modal: !!modal },
       challenge: challenge(),
+      scan,
+      unlisted,
+      seen,
     };
   }
 
@@ -392,6 +413,7 @@
     return {
       id,
       ...row,
+      doc,
       url: location.href,
       center,
       covered: hit && !reaches(element, hit) ? describe(hit) : null,

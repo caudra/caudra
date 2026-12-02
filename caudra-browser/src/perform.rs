@@ -14,7 +14,7 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::agent::DIALOG_OPEN;
-use crate::observe::{self, Challenge, Element, Observation, Op, STALE_ELEMENT};
+use crate::observe::{self, Challenge, Element, Lens, Membership, Observation, Op, STALE_ELEMENT};
 use crate::tabs::{Browser, Settled};
 use crate::wire::{Dialog, Download, ServerMessage};
 
@@ -27,6 +27,7 @@ pub const LABEL_OR_ELEMENT: &str =
     "name the element by its id and guard, or by its label, not both";
 pub const NO_SUCH_LABEL: &str = "no element this op works on has the label";
 pub const AMBIGUOUS_LABEL: &str = "more than one element this op works on has the label; pass its role, or its element and guard from observe";
+pub const LABEL_UNSURE: &str = "the page is too large to tell whether one element alone has the label; pass its element and guard from observe";
 const NO_ELEMENTS: &str = "no element of the page";
 /// Most elements a refusal of a label lists.
 const MAX_CANDIDATES: usize = 20;
@@ -56,6 +57,8 @@ const CLEAR_KEY: &str = "Backspace";
 /// What starts a new line in a rich text editor: a line break wherever Enter alone would send a
 /// message.
 const LINE_BREAK: &str = "Shift+Enter";
+/// What Enter types.
+const RETURN: &str = "\r";
 const ALT: i64 = 1;
 const CONTROL: i64 = 2;
 const META: i64 = 4;
@@ -246,6 +249,7 @@ fn is_false(flag: &bool) -> bool {
 struct Resolved {
     #[serde(flatten)]
     element: Element,
+    doc: String,
     url: String,
     center: [f64; 2],
     covered: Option<String>,
@@ -273,8 +277,9 @@ struct Before {
     url: String,
     tabs: BTreeSet<String>,
     downloads: BTreeSet<String>,
-    /// The elements an observation listed just before the op, when it could observe the page.
-    elements: Option<Vec<Element>>,
+    /// The scan and the elements of an observation just before the op, when it could observe
+    /// the page.
+    observed: Option<(u64, Vec<Element>)>,
 }
 
 /// Runs `action` on tab `tab` of project `project`.
@@ -293,7 +298,7 @@ pub(crate) async fn perform(
         url,
         tabs: tab_ids(browser, project),
         downloads: download_ids(browser, project),
-        elements: observed.map(|observation| observation.elements),
+        observed: observed.map(|(observation, membership)| (membership.scan, observation.elements)),
     };
     let target = match &action.element {
         Some(id) => Some(target(browser, tab, id, action.guard.as_deref(), action.op).await?),
@@ -415,32 +420,39 @@ async fn named(
     browser: &Browser,
     tab: &str,
     action: Action,
-) -> Result<(Action, Option<Observation>), BrowserError> {
+) -> Result<(Action, Option<(Observation, Membership)>), BrowserError> {
     if browser.dialog_open(tab) {
         return Err(BrowserError::Refused(DIALOG_OPEN.to_owned()));
     }
-    let observing = observe::observe(browser, tab, false, &[]);
+    let lens = Lens {
+        label: action.label.as_deref(),
+        since: None,
+    };
+    let observing = observe::observe_through(browser, tab, &lens);
     let observed = match (&action.element, &action.label) {
         (Some(_), Some(_)) => return Err(BrowserError::Refused(LABEL_OR_ELEMENT.to_owned())),
         (None, Some(_)) => match observing.await? {
-            paused if paused.dialog.is_some() => {
+            (paused, _) if paused.dialog.is_some() => {
                 return Err(BrowserError::Refused(DIALOG_OPEN.to_owned()));
             }
-            observation => Some(observation),
+            observed => Some(observed),
         },
         (_, None) => observing
             .await
             .ok()
-            .filter(|observation| observation.dialog.is_none()),
+            .filter(|(observation, _)| observation.dialog.is_none()),
     };
     let (element, guard) = match (&action.label, &observed) {
-        (Some(label), Some(observation)) => {
+        (Some(label), Some((observation, _))) => {
             let named = by_label(
                 &observation.elements,
                 label,
                 action.role.as_deref(),
                 action.op,
             )?;
+            if observation.left_out.scan_cut {
+                return Err(BrowserError::Refused(LABEL_UNSURE.to_owned()));
+            }
             (Some(named.id.clone()), Some(named.guard.clone()))
         }
         _ => (action.element, action.guard),
@@ -499,7 +511,7 @@ async fn target(
         }
     };
     let resolved = resolve(false).await?;
-    if observe::guard(&resolved.url, &resolved.element) != guard {
+    if observe::guard(&resolved.doc, &resolved.url, &resolved.element) != guard {
         return Err(refused(id, STALE_ELEMENT));
     }
     let shown = matches!(op, Op::Click | Op::Type | Op::Select);
@@ -597,20 +609,32 @@ async fn aftermath(
         && let Ok(found) = agent_step(browser, tab, "resolve", json!([id, false])).await
         && let Ok(resolved) = serde_json::from_value::<Resolved>(found)
     {
-        outcome.guard = Some(observe::guard(&resolved.url, &resolved.element));
+        outcome.guard = Some(observe::guard(
+            &resolved.doc,
+            &resolved.url,
+            &resolved.element,
+        ));
     }
-    if let Some(earlier) = before.elements.filter(|_| !moved)
-        && let Ok(now) = observe::observe(browser, tab, false, &[]).await
-        && now.dialog.is_none()
-    {
-        (outcome.changes, outcome.changes_left_out) = changes(&earlier, &now.elements);
+    if let Some((scan, earlier)) = before.observed.filter(|_| !moved) {
+        let lens = Lens {
+            label: None,
+            since: Some((scan, &earlier)),
+        };
+        if let Ok((now, membership)) = observe::observe_through(browser, tab, &lens).await
+            && now.dialog.is_none()
+        {
+            (outcome.changes, outcome.changes_left_out) =
+                changes(&earlier, &now.elements, &membership);
+        }
     }
     outcome
 }
 
 /// What tells the elements `before` listed from the ones listed `after`: those whose state
 /// changed, then those added, then those removed, at most [`MAX_CHANGES`], and how many more.
-fn changes(before: &[Element], after: &[Element]) -> (Vec<Change>, usize) {
+/// One the page had before or still has, as `membership` tells, was not added or removed, only
+/// listed or left out.
+fn changes(before: &[Element], after: &[Element], membership: &Membership) -> (Vec<Change>, usize) {
     let earlier: HashMap<&str, &Element> = before
         .iter()
         .map(|element| (element.id.as_str(), element))
@@ -621,12 +645,12 @@ fn changes(before: &[Element], after: &[Element]) -> (Vec<Change>, usize) {
             .get(element.id.as_str())
             .is_some_and(|was| state(was) != state(element))
     });
-    let added = after
-        .iter()
-        .filter(|element| !earlier.contains_key(element.id.as_str()));
-    let removed = before
-        .iter()
-        .filter(|element| !later.contains(element.id.as_str()));
+    let added = after.iter().filter(|element| {
+        !earlier.contains_key(element.id.as_str()) && !membership.seen.contains(&element.id)
+    });
+    let removed = before.iter().filter(|element| {
+        !later.contains(element.id.as_str()) && !membership.unlisted.contains(&element.id)
+    });
     let mut listed: Vec<_> = changed
         .map(|element| Change::of(ChangeKind::Changed, element))
         .chain(added.map(|element| Change::of(ChangeKind::Added, element)))
@@ -781,6 +805,15 @@ fn split_press(press: &str) -> (&str, &str) {
     }
 }
 
+/// Whether a press of `press` types a character into the field it goes to.
+pub(crate) fn types_text(press: &str) -> bool {
+    key_events(press).is_ok_and(|[(_, down), _]| {
+        down["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty() && text != RETURN)
+    })
+}
+
 fn unknown_key(press: &str) -> BrowserError {
     BrowserError::Refused(format!("{UNKNOWN_KEY}; got {press:?}"))
 }
@@ -804,7 +837,7 @@ fn key_events(press: &str) -> Result<[(&'static str, Value); 2], BrowserError> {
         match NAMED_KEYS.iter().find(|(name, _, _)| *name == key) {
             Some((_, code, virtual_key)) => {
                 let text = match key {
-                    "Enter" => "\r",
+                    "Enter" => RETURN,
                     " " => " ",
                     _ => "",
                 };
@@ -1033,7 +1066,7 @@ mod tests {
         after.push(element("e6", "menuitem", "Delete"));
         after[3].ops = vec![Op::Type, Op::Click];
 
-        let (listed, left_out) = changes(&before, &after);
+        let (listed, left_out) = changes(&before, &after, &Membership::default());
 
         let summary: Vec<_> = listed
             .iter()
@@ -1051,13 +1084,33 @@ mod tests {
         assert_eq!(left_out, 0);
     }
 
+    /// The page scrolled: one element left the bounded listing and another came into it, though
+    /// the page has both all along.
+    #[test]
+    fn elements_only_listed_or_left_out_are_not_changes() {
+        let before = page();
+        let mut after = page();
+        after.remove(0);
+        after.push(element("e6", "button", "Older"));
+        let membership = Membership {
+            scan: 2,
+            unlisted: vec!["e1".to_owned()],
+            seen: vec!["e6".to_owned()],
+        };
+
+        let (listed, left_out) = changes(&before, &after, &membership);
+
+        assert!(listed.is_empty());
+        assert_eq!(left_out, 0);
+    }
+
     #[test]
     fn changes_beyond_the_most_are_counted() {
         let after: Vec<_> = (0..MAX_CHANGES + 3)
             .map(|index| element(&format!("e{index}"), "button", "Add"))
             .collect();
 
-        let (listed, left_out) = changes(&[], &after);
+        let (listed, left_out) = changes(&[], &after, &Membership::default());
 
         assert_eq!((listed.len(), left_out), (MAX_CHANGES, 3));
     }

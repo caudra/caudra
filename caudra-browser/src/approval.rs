@@ -109,9 +109,11 @@ impl Approval {
     /// The approval as the tab list shows it, before the server names the waiting session.
     pub(crate) fn summary(&self) -> TabApproval {
         let element = self.element.as_ref();
+        let secret = element.is_none_or(|element| element.sensitive);
+        let value = self.action.value.as_deref();
         let shown = match self.action.op {
-            Op::Press => true,
-            Op::Type | Op::Select => !element.is_some_and(|element| element.sensitive),
+            Op::Press => !secret || !value.is_some_and(perform::types_text),
+            Op::Type | Op::Select => !secret,
             _ => false,
         };
         TabApproval {
@@ -122,10 +124,7 @@ impl Approval {
             op: self.action.op,
             label: element.map(|element| element.label.clone()),
             role: element.map(|element| element.role.clone()),
-            value: self
-                .action
-                .value
-                .as_deref()
+            value: value
                 .filter(|_| shown)
                 .map(|value| codrive::clip(value, MAX_PREVIEW_CHARS)),
             rect: element.map(|element| element.bbox),
@@ -309,6 +308,9 @@ mod tests {
     const WAITER: &str = "s1";
     const REASON: &str = "Send the reply to Bianca";
     const NOTE: &str = "not yet";
+    const TYPED: &str = "Thanks!";
+    const ENTER: &str = "Enter";
+    const CHARACTER: &str = "Shift+K";
 
     fn element(sensitive: bool) -> Element {
         serde_json::from_value(json!({
@@ -342,12 +344,19 @@ mod tests {
         );
     }
 
-    #[test_case(Op::Type, false, Some("Thanks!") ; "typed_text_shows")]
-    #[test_case(Op::Type, true, None ; "a_sensitive_field_hides_it")]
-    #[test_case(Op::Click, false, None ; "a_click_types_nothing")]
-    #[test_case(Op::Press, true, Some("Thanks!") ; "a_key_shows_in_a_sensitive_field")]
-    fn the_user_sees_what_the_op_would_type(op: Op, sensitive: bool, shown: Option<&str>) {
-        let summary = asked(op, "Thanks!", sensitive).summary();
+    #[test_case(Op::Type, false, TYPED, Some(TYPED) ; "typed_text_shows")]
+    #[test_case(Op::Type, true, TYPED, None ; "a_sensitive_field_hides_it")]
+    #[test_case(Op::Click, false, TYPED, None ; "a_click_types_nothing")]
+    #[test_case(Op::Press, true, ENTER, Some(ENTER) ; "a_key_that_types_nothing_shows_in_a_sensitive_field")]
+    #[test_case(Op::Press, true, CHARACTER, None ; "a_character_hides_in_a_sensitive_field")]
+    #[test_case(Op::Press, false, CHARACTER, Some(CHARACTER) ; "a_character_shows_elsewhere")]
+    fn the_user_sees_what_the_op_would_type(
+        op: Op,
+        sensitive: bool,
+        value: &str,
+        shown: Option<&str>,
+    ) {
+        let summary = asked(op, value, sensitive).summary();
 
         assert_eq!(summary.value.as_deref(), shown);
         assert_eq!(summary.label.as_deref(), Some("Message"));

@@ -203,6 +203,31 @@ const LEAVING_PAGE: &str = r#"<!doctype html><title>Leaving</title><input aria-l
 <script>addEventListener('beforeunload', event => { if (document.querySelector('input').value) event.preventDefault() })</script>"#;
 const DRAFT: &str = "Draft";
 const BEFORE_UNLOAD: &str = "beforeunload";
+const RELOADING: &str = "/reloading";
+/// Reloads into the same page once another tab of its origin writes to local storage, titled
+/// [`RELOADED_TITLE`] from then on.
+const RELOADING_PAGE: &str = r#"<!doctype html><title>Lab</title>
+<button style="position:fixed;inset:0;width:100%;height:100%" onclick="document.title='clicked'">Go</button>
+<script>addEventListener('storage', () => location.reload()); if (sessionStorage.loaded) document.title = 'Reloaded'; sessionStorage.loaded = 1</script>"#;
+const RELOADED_TITLE: &str = "Reloaded";
+const RELOAD_OTHERS: &str = "localStorage.setItem('reload', '1'); 1";
+const CROWDED: &str = "/crowded";
+/// More buttons than an observation lists, between a Send at the top and another at the end of a
+/// page far taller than the viewport.
+const CROWDED_PAGE: &str = r#"<!doctype html><title>Crowded</title><style>button { display: block; height: 40px }</style>
+<button>Send</button><script>for (let i = 0; i < 300; i++) document.body.append(Object.assign(document.createElement('button'), { textContent: `Item ${i}` }));
+document.body.append(Object.assign(document.createElement('button'), { textContent: 'Send' }))</script>"#;
+const SEND: &str = "Send";
+const STACKED: &str = "/stacked";
+/// More buttons than an observation lists, stacked bottom up from the last, so the ones a scroll
+/// brings into view are not the next in the document.
+const STACKED_PAGE: &str = r#"<!doctype html><title>Stacked</title><style>body { height: 13000px } button { position: absolute; height: 40px }</style>
+<body><script>for (let i = 0; i <= 300; i++) document.body.append(Object.assign(document.createElement('button'), { textContent: `Item ${i}`, style: `top: ${(300 - i) * 40}px` }))</script>"#;
+const WRAPPED: &str = "/wrapped";
+/// A password field inside a text-role wrapper, which is what the label names.
+const WRAPPED_PAGE: &str = r#"<!doctype html><title>Wrapped</title><div role="textbox" aria-label="Passcode"><input type="password"></div>"#;
+const PASSCODE: &str = "Passcode";
+const PASSCODE_VALUE: &str = "hunter2";
 /// How soon the user's answer to a dialog closes it while the agent's action under way holds the
 /// tab: well before the 10.5 s their other input waits for that action.
 const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
@@ -583,6 +608,10 @@ fn page(request: &str) -> (&'static str, &'static str) {
         DOT => (SVG, DOT_SVG),
         ALERT => (HTML, ALERT_PAGE),
         LEAVING => (HTML, LEAVING_PAGE),
+        RELOADING => (HTML, RELOADING_PAGE),
+        WRAPPED => (HTML, WRAPPED_PAGE),
+        CROWDED => (HTML, CROWDED_PAGE),
+        STACKED => (HTML, STACKED_PAGE),
         SELECT => (HTML, SELECT_PAGE),
         ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
         FORM => (HTML, FORM_PAGE),
@@ -1109,6 +1138,30 @@ async fn perform_finds_an_element_by_its_label_and_lists_what_the_op_changed() {
         "{ambiguous}"
     );
     assert_eq!(evaluate(&lab, &tab, "document.title").await, PICKED);
+}
+
+/// The second Send is past the elements an observation lists, yet a label still names neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_label_two_elements_share_is_ambiguous_past_the_listed_elements() {
+    let Some(lab) = lab() else { return };
+    open(&lab, CROWDED).await;
+
+    let refused = act_on(&lab, Op::Click, SEND, None, None).await.unwrap_err();
+
+    assert!(refused.to_string().contains(AMBIGUOUS_LABEL), "{refused}");
+}
+
+/// Scrolling a page with more elements than an observation lists brings other elements into the
+/// listing, though the page holds the same ones throughout.
+#[tokio::test(flavor = "multi_thread")]
+async fn scrolling_past_the_listed_elements_changes_none() {
+    let Some(lab) = lab() else { return };
+    open(&lab, STACKED).await;
+
+    let scrolled = act(&lab, Op::ScrollDown, None, None).await.unwrap();
+
+    assert!(scrolled.scrolled.is_some());
+    assert_eq!(scrolled.changes.len(), 0, "{:?}", scrolled.changes);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1945,6 +1998,66 @@ async fn an_approved_op_whose_call_went_never_runs() {
     drop(acting);
 
     assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
+}
+
+/// The page reloads into one that looks the same while the user is asked, and element ids start
+/// again in the new document: the op the user approves for the old one never runs in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_never_runs_in_the_document_that_replaced_its_own() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, RELOADING).await;
+    let other = open(&lab, RELOADING).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+
+    assert_eq!(evaluate(&lab, &other, RELOAD_OTHERS).await, json!(1));
+    eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .any(|summary| summary.id == tab && summary.title == RELOADED_TITLE)
+            .then_some(())
+    })
+    .await;
+    browser.approve(&tab, &approval.id).unwrap();
+
+    assert!(answer(call).await.is_err());
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, RELOADED_TITLE);
+}
+
+/// The label names a wrapper around a password field: the field counts as sensitive, so the
+/// approval never shows what the op would type.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_to_type_into_a_wrapped_password_field_hides_the_text() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, WRAPPED).await;
+    let browser = lab.supervisor.current().unwrap();
+    let supervisor = Arc::clone(&lab.supervisor);
+    let request = AgentRequest::Perform {
+        tab: Some(tab.clone()),
+        op: Op::Type,
+        element: None,
+        guard: None,
+        value: Some(PASSCODE_VALUE.to_owned()),
+        label: Some(PASSCODE.to_owned()),
+        role: None,
+        approve: Some(APPROVAL_REASON.to_owned()),
+    };
+    let call =
+        tokio::spawn(async move { agent::run(&supervisor, PROJECT, Some(SESSION), request).await });
+
+    let approval = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.id == tab)
+            .and_then(|summary| summary.approval)
+    })
+    .await;
+    call.abort();
+
+    assert_eq!(approval.label.as_deref(), Some(PASSCODE));
+    assert_eq!(approval.value, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1169,7 +1169,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "What the page offers to act on, through open shadow roots and same-origin frames. Returns `{ tab, url, title, page_key, viewport, elements, text, left_out, challenge, dialog }`. Each element has `id`, `guard`, `role`, `label`, `value`, `checked`, `expanded`, `selected`, `disabled`, `ops` (what `perform` may do to it), `bbox` (`[x, y, width, height]` in CSS pixels), `in_viewport`, `nearby` text, and `options` for a `<select>`. Password and one-time code fields have `sensitive: true` and no value. `text` is the text in view, within a budget; `left_out` counts what did not fit, names frames from other sites, and says whether a modal hides the page behind it. `challenge` is `interstitial` or `captcha` when the page wants a human. `marks` and `crops` hold `{ path, mime, width, height }` of files saved in the scratch directory, for `view_image`. An id names the same element until the page navigates.",
+            page: "What the page offers to act on, through open shadow roots and same-origin frames. Returns `{ tab, url, title, page_key, viewport, elements, text, left_out, challenge, dialog }`. Each element has `id`, `guard`, `role`, `label`, `value`, `checked`, `expanded`, `selected`, `disabled`, `ops` (what `perform` may do to it), `bbox` (`[x, y, width, height]` in CSS pixels), `in_viewport`, `nearby` text, and `options` for a `<select>`. Password and one-time code fields have `sensitive: true` and no value. `text` is the text in view, within a budget; `left_out` counts what did not fit, names frames from other sites, and says whether a modal hides the page behind it. `challenge` is `interstitial` or `captcha` when the page wants a human. `marks` and `crops` hold `{ path, mime, width, height }` of files saved in the scratch directory, for `view_image`. An id names the same element until the page navigates or reloads.",
         },
         MemberDoc {
             name: "perform",
@@ -1201,7 +1201,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
                     LABEL_PARAM,
                     Type::Str,
                     Fallback::Null,
-                    "The element's `label`, in place of `element` and `guard`. The call acts on the one element the op works on with that label, or else the one whose label starts with it, ignoring case. It refuses and lists the candidates when none or several match.",
+                    "The element's `label`, in place of `element` and `guard`. The call acts on the one element the op works on with that label, or else the one whose label starts with it, ignoring case. It refuses and lists the candidates when none or several match, counting elements `observe` leaves out, and refuses on a page too large to scan whole.",
                 ),
                 Param::optional(
                     ROLE_PARAM,
