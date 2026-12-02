@@ -17,6 +17,7 @@ pub mod js;
 pub mod messaging;
 pub mod module;
 pub mod names;
+pub mod office;
 pub mod output;
 pub mod pdf;
 pub mod pstack;
