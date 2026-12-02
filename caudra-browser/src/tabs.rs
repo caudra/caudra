@@ -119,6 +119,15 @@ enum ContextUse {
 static ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
 /// Numbers holds across every browser, so no two holds of this process share an id.
 static HOLDS: AtomicU64 = AtomicU64::new(0);
+/// Numbers dialogs across every browser, so an answer names the one it meant.
+static DIALOGS: AtomicU64 = AtomicU64::new(0);
+
+/// A tab the user took over: the fence of the agent's action on it, and the document it showed.
+pub struct Taken {
+    pub fence: Arc<AsyncMutex<()>>,
+    pub(crate) tab: String,
+    pub(crate) document: String,
+}
 
 /// Who a tab [`Browser::open`] is creating belongs to, until the registry adopts it.
 struct Claim {
@@ -1003,18 +1012,54 @@ impl Browser {
     }
 
     /// Makes `id` the user's, from the agent too, whose session then waits for it in place of any
-    /// approval it waited for, and returns its fence: `None` when the tab is gone.
-    pub fn take_over(&self, id: &str) -> Option<Arc<AsyncMutex<()>>> {
-        let (fence, taken) = self.with_tab(id, |tab| {
-            let taken = tab.owner != Owner::User;
-            tab.take(None);
-            (Arc::clone(&tab.fence), taken)
-        })?;
-        if taken {
+    /// approval it waited for: `None` when the tab is gone.
+    pub fn take_over(&self, id: &str) -> Option<Taken> {
+        self.take_over_when(id, |_| true)
+    }
+
+    /// [`Self::take_over`] of `id` while `takes` its state: `None` when it does not.
+    fn take_over_when(&self, id: &str, takes: impl FnOnce(&Tab) -> bool) -> Option<Taken> {
+        let (taken, changed) = self
+            .with_tab(id, |tab| {
+                if !takes(tab) {
+                    return None;
+                }
+                let changed = tab.owner != Owner::User;
+                tab.take(None);
+                let taken = Taken {
+                    fence: Arc::clone(&tab.fence),
+                    tab: tab.id.clone(),
+                    document: tab.loader.clone(),
+                };
+                Some((taken, changed))
+            })
+            .flatten()?;
+        if changed {
             self.holds_changed(true);
             self.publish_tabs();
         }
-        Some(fence)
+        Some(taken)
+    }
+
+    /// Whether the tab `taken` names still shows the document it showed when the user took it.
+    pub fn shows(&self, taken: &Taken) -> bool {
+        self.with_tab(&taken.tab, |tab| tab.loader == taken.document)
+            .unwrap_or(false)
+    }
+
+    /// The user answers `id`'s dialog `dialog`, taking the tab over, unless that dialog closed.
+    pub async fn answer_user_dialog(
+        &self,
+        id: &str,
+        dialog: u64,
+        accept: bool,
+        text: &str,
+    ) -> Result<(), BrowserError> {
+        let open = |tab: &Tab| tab.dialog.as_ref().is_some_and(|open| open.id == dialog);
+        match self.take_over_when(id, open) {
+            Some(_) => self.answer_dialog(id, accept, text).await,
+            None => Ok(()),
+        }
     }
 
     /// The user hands `id` back with `note` for the session waiting for it, whose agent controls
@@ -1104,10 +1149,10 @@ impl Browser {
     /// waiting for it, and the input goes once the agent's action under way finished. Refused
     /// when that took longer than [`FENCE_WAIT`].
     pub async fn claim_for_user(&self, id: &str) -> Result<(), BrowserError> {
-        let fence = self
+        let taken = self
             .take_over(id)
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
-        time::timeout(FENCE_WAIT, fence.lock())
+        time::timeout(FENCE_WAIT, taken.fence.lock())
             .await
             .map(drop)
             .map_err(|_| refused(ACTION_STILL_RUNNING))
@@ -1918,6 +1963,7 @@ impl Browser {
                 }
                 "Page.javascriptDialogOpening" => {
                     tab.dialog = Some(Dialog {
+                        id: DIALOGS.fetch_add(1, Ordering::Relaxed) + 1,
                         kind: params["type"].as_str().unwrap_or_default().to_owned(),
                         message: params["message"].as_str().unwrap_or_default().to_owned(),
                         default_prompt: params["defaultPrompt"]
@@ -2224,6 +2270,24 @@ impl Browser {
         incognito: bool,
         naming: Naming<'_>,
     ) -> Result<String, BrowserError> {
+        let id = self
+            .open_blank(url, owner, project, incognito, naming)
+            .await?;
+        if url != BLANK {
+            self.navigate(&id, url).await?;
+        }
+        Ok(id)
+    }
+
+    /// [`Self::open`] short of loading `url`, which only names the tab: the blank tab's name.
+    pub(crate) async fn open_blank(
+        self: &Arc<Self>,
+        url: &str,
+        owner: Owner,
+        project: &str,
+        incognito: bool,
+        naming: Naming<'_>,
+    ) -> Result<String, BrowserError> {
         let name = match naming {
             Naming::Words => self.names.reserve([]),
             Naming::Agent(name) => {
@@ -2244,9 +2308,6 @@ impl Browser {
         locked(&self.registry).activate(project, &id);
         self.publish_tabs();
         self.sync_window(&id).await;
-        if url != BLANK {
-            self.navigate(&id, url).await?;
-        }
         Ok(id)
     }
 
@@ -2330,15 +2391,17 @@ impl Browser {
     pub async fn navigate(&self, id: &str, url: &str) -> Result<Option<Dialog>, BrowserError> {
         let session = self.session_of(id)?;
         let url = normalize_url(url);
-        if let Some(on) = self
-            .with_tab(id, |tab| tab.sources.stacks_at(&url))
-            .flatten()
-        {
-            self.record_stacks(id, on).await;
-        }
-        let call = self
-            .cdp
-            .call("Page.navigate", json!({ "url": url }), Some(&session));
+        let call = async {
+            if let Some(on) = self
+                .with_tab(id, |tab| tab.sources.stacks_at(&url))
+                .flatten()
+            {
+                self.record_stacks(id, on).await;
+            }
+            self.cdp
+                .call("Page.navigate", json!({ "url": url }), Some(&session))
+                .await
+        };
         let reply = match self.settle(id, call).await? {
             Settled::Dialog(dialog) => return Ok(Some(dialog)),
             Settled::Done(reply) => reply,

@@ -2485,6 +2485,7 @@ fn tab_summary() -> TabSummary {
         can_back: true,
         can_forward: false,
         dialog: Some(Dialog {
+            id: 7,
             kind: "prompt".to_owned(),
             message: "Your name?".to_owned(),
             default_prompt: "Ada".to_owned(),
@@ -2892,6 +2893,7 @@ fn client_messages() -> Vec<ClientMessage> {
         },
         ClientMessage::Pick { index: 1 },
         ClientMessage::Dialog {
+            id: 7,
             accept: true,
             text: "Ada".to_owned(),
         },

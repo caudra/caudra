@@ -24,6 +24,7 @@
           "canBack": true,
           "canForward": false,
           "dialog": {
+            "id": 7,
             "kind": "prompt",
             "message": "Your name?",
             "defaultPrompt": "Ada"
@@ -479,6 +480,7 @@
     },
     {
       "type": "dialog",
+      "id": 7,
       "accept": true,
       "text": "Ada"
     },
@@ -1083,6 +1085,7 @@
         "canBack": true,
         "canForward": false,
         "dialog": {
+          "id": 7,
           "kind": "prompt",
           "message": "Your name?",
           "defaultPrompt": "Ada"

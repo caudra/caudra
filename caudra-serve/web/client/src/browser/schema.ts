@@ -30,7 +30,7 @@ export const tabSchema = z.strictObject({
   active: z.boolean(),
   canBack: z.boolean(),
   canForward: z.boolean(),
-  dialog: z.strictObject({ kind: z.string(), message: z.string(), defaultPrompt: z.string() }).nullable(),
+  dialog: z.strictObject({ id: z.number().int(), kind: z.string(), message: z.string(), defaultPrompt: z.string() }).nullable(),
   fileChooser: z.strictObject({ mode: z.string() }).nullable(),
   /** The run that drives the tab: `Driving` in `caudra-browser/src/codrive.rs`. */
   driving: z.strictObject({
@@ -189,7 +189,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("grab"), on: z.boolean() }),
   z.strictObject({ type: z.literal("screenshot"), area: shotAreaSchema }),
   z.strictObject({ type: z.literal("pick"), index: z.number().int() }),
-  z.strictObject({ type: z.literal("dialog"), accept: z.boolean(), text: z.string().optional() }),
+  z.strictObject({ type: z.literal("dialog"), id: z.number().int(), accept: z.boolean(), text: z.string().optional() }),
   z.strictObject({ type: z.literal("files"), files: z.array(z.strictObject({ name: z.string(), data: z.string() })) }),
   z.strictObject({ type: z.literal("takeControl") }),
   z.strictObject({ type: z.literal("handBack"), note: z.string().max(MAX_NOTE_CHARS).nullable().optional() }),

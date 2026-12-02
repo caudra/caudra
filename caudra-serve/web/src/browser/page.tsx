@@ -681,7 +681,7 @@ function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !controlled) send({ type: "dialog", accept: false })
+        if (!open && !controlled) send({ type: "dialog", id: dialog.id, accept: false })
       }}
     >
       <DialogContent showCloseButton={false}>
@@ -722,14 +722,14 @@ function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
               {dialog.kind !== "alert" && (
                 <button
                   className="browser-button border"
-                  onClick={() => send({ type: "dialog", accept: false })}
+                  onClick={() => send({ type: "dialog", id: dialog.id, accept: false })}
                 >
                   Cancel
                 </button>
               )}
               <button
                 className="browser-button border"
-                onClick={() => send({ type: "dialog", accept: true, text })}
+                onClick={() => send({ type: "dialog", id: dialog.id, accept: true, text })}
               >
                 {dialog.kind === "beforeunload" ? "Leave page" : "OK"}
               </button>

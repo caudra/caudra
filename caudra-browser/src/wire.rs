@@ -94,6 +94,8 @@ pub struct TabHold {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Dialog {
+    /// Numbers the dialog, so an answer meant for one that closed reaches no other.
+    pub id: u64,
     /// `alert`, `confirm`, `prompt` or `beforeunload`.
     pub kind: String,
     pub message: String,
@@ -666,8 +668,9 @@ pub enum ClientMessage {
     Pick {
         index: i64,
     },
-    /// Answers the tab's open [`Dialog`].
+    /// Answers the tab's open [`Dialog`] `id`, unless it closed.
     Dialog {
+        id: u64,
         accept: bool,
         #[serde(default)]
         text: String,

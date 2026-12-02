@@ -40,7 +40,7 @@ use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
 use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files, Naming};
-use caudra_browser::viewer::{self, Outgoing, ProjectView};
+use caudra_browser::viewer::{self, Outgoing, PAGE_CHANGED, ProjectView};
 use caudra_browser::wire::{
     ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
     DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, RegionHeader,
@@ -195,6 +195,8 @@ const ALERT_TEXT: &str = "loading";
 /// How soon a viewer opening a page that alerts while loading shows the tab and its dialog: well
 /// before a call the dialog holds would time out.
 const DIALOG_WITHIN: Duration = Duration::from_secs(10);
+/// A page on no local host, which stops the tab recording node stacks.
+const ELSEWHERE: &str = "data:text/html,<title>Elsewhere</title>";
 const LEAVING: &str = "/leaving";
 /// Asks before it unloads once its draft holds text.
 const LEAVING_PAGE: &str = r#"<!doctype html><title>Leaving</title><input aria-label="Draft">
@@ -2021,7 +2023,8 @@ async fn input_during_the_agents_action_reaches_the_page_only_after_it() {
 }
 
 /// A page asking before it unloads holds the agent's navigation in a dialog: the call answers with
-/// it at once, and the user's answer reaches the page while an agent action holds the tab.
+/// it at once, and the user's answer reaches the page while an agent action holds the tab. Their
+/// input held back before the answer never reaches the page it leads to.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_page_asking_before_it_unloads_pauses_the_navigation_for_an_answer() {
     let Some(lab) = lab() else { return };
@@ -2046,18 +2049,25 @@ async fn a_page_asking_before_it_unloads_pauses_the_navigation_for_an_answer() {
     let browser = lab.supervisor.current().unwrap();
     let fence = browser.fence(&tab).unwrap();
     let _acting = fence.lock().await;
-    let (_outgoing, to_viewer) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
+    let (mut outgoing, to_viewer) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
     for message in [
         ClientMessage::Attach {
             id: Some(tab.clone()),
         },
+        ClientMessage::Key(key_a()),
         ClientMessage::Dialog {
+            id: paused["dialog"]["id"].as_u64().unwrap(),
             accept: true,
             text: String::new(),
         },
     ] {
         to_viewer.send(message).await.unwrap();
     }
+    next_text(
+        &mut outgoing,
+        |message| matches!(message, ServerMessage::Error { message } if message == PAGE_CHANGED),
+    )
+    .await;
     time::timeout(
         ANSWERED_WITHIN,
         eventually(|| async {
@@ -2073,6 +2083,56 @@ async fn a_page_asking_before_it_unloads_pauses_the_navigation_for_an_answer() {
     .await
     .expect("the answer waited for the agent's action");
     assert_eq!(browser.owner(&tab), Some(Owner::User));
+}
+
+/// Leaving a local page for one elsewhere stops recording node stacks first, which the page's
+/// open dialog would hold until it closed: the navigation answers with the dialog at once instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn navigating_away_from_a_local_page_with_a_dialog_open_answers_with_the_dialog() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, ALERT).await;
+    let navigate = AgentRequest::Navigate {
+        tab: Some(tab),
+        url: ELSEWHERE.to_owned(),
+        wait_for: None,
+    };
+
+    let paused = time::timeout(DIALOG_WITHIN, run(&lab, navigate))
+        .await
+        .expect("the navigation waited for the dialog")
+        .unwrap();
+
+    assert_eq!(paused["dialog"]["message"], ALERT_TEXT);
+}
+
+/// An answer to a dialog that closed already neither takes the tab from the agent nor answers
+/// another dialog.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_a_dialog_that_closed_leaves_the_tab_to_the_agent() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAVING).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (mut outgoing, to_viewer) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
+    for message in [
+        ClientMessage::Attach {
+            id: Some(tab.clone()),
+        },
+        ClientMessage::Dialog {
+            id: u64::MAX,
+            accept: true,
+            text: String::new(),
+        },
+        ClientMessage::Ping { t: 1.0 },
+    ] {
+        to_viewer.send(message).await.unwrap();
+    }
+
+    next_text(&mut outgoing, |message| {
+        matches!(message, ServerMessage::Pong { .. })
+    })
+    .await;
+
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
 }
 
 /// Where a step of a gesture points: the left edge of a character of `#first`, or the bottom edge
@@ -3531,10 +3591,12 @@ async fn a_viewer_shows_a_dialog_a_loading_page_opens(kind: ViewerKind) {
         shown.is_ok(),
         "viewport shown: {viewport}, dialog: {dialog:?}"
     );
-    assert_eq!(dialog.unwrap().message, ALERT_TEXT);
+    let dialog = dialog.unwrap();
+    assert_eq!(dialog.message, ALERT_TEXT);
 
     to_viewer
         .send(ClientMessage::Dialog {
+            id: dialog.id,
             accept: true,
             text: String::new(),
         })

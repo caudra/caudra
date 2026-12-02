@@ -471,30 +471,28 @@ pub async fn run(
             wait_for,
             ..
         } => {
+            let url = reachable(&url)?;
             let naming = Naming::Agent(name.as_deref());
             let tab = browser
-                .open(&reachable(&url)?, Owner::Agent, project, incognito, naming)
+                .open_blank(&url, Owner::Agent, project, incognito, naming)
                 .await?;
             let takeovers = browser.claim_for_agent(&tab, session)?;
-            Admitted {
+            let admitted = Admitted {
                 browser: &browser,
                 session,
                 tab,
                 takeovers,
+            };
+            match url == BLANK {
+                true => admitted.arrived(wait_for).await,
+                false => admitted.navigated(&url, wait_for).await,
             }
-            .arrived(wait_for)
-            .await
         }
         AgentRequest::Navigate { tab, url, wait_for } => {
             let url = reachable(&url)?;
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
-            match admitted
-                .acting(browser.navigate(&admitted.tab, &url))
-                .await?
-            {
-                Some(dialog) => Ok(paused(&admitted.tab, &dialog)),
-                None => admitted.arrived(wait_for).await,
-            }
+            agents(&browser, project, session, tab.as_deref())?
+                .navigated(&url, wait_for)
+                .await
         }
         AgentRequest::Observe {
             tab,
@@ -761,6 +759,15 @@ impl Admitted<'_> {
         Ok(
             json!({ "tab": self.tab, "url": info["url"], "title": info["title"], "loaded": complete, "untrusted": true }),
         )
+    }
+
+    /// Where the tab ended up once it loaded `url`, as [`Self::arrived`] says, or the dialog that
+    /// held the navigation.
+    async fn navigated(&self, url: &str, until: Option<Until>) -> Result<Value, BrowserError> {
+        match self.acting(self.browser.navigate(&self.tab, url)).await? {
+            Some(dialog) => Ok(paused(&self.tab, &dialog)),
+            None => self.arrived(until).await,
+        }
     }
 
     /// Where the tab ended up, as [`Self::loaded`] says, and then how the wait for `until` ended,
