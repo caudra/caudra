@@ -1,4 +1,4 @@
-{"cgraph":0,"blocking":["evidence"],"id":"research","namespaces":{"research":"urn:cgraph:research:"},"presets":[],"title":"research preset","version":"0.2.0"}
+{"cgraph":0,"blocking":["evidence"],"id":"research","namespaces":{"research":"urn:cgraph:research:"},"presets":[],"title":"Web research","version":"0.2.0"}
 {"kind":"type","id":"t:research/Claim","batch":"research-schema","equivalent":["https://schema.org/Claim"],"extends":["t:research/Entity"],"label":"Claim","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
 {"kind":"type","id":"t:research/Concept","batch":"research-schema","equivalent":["http://www.w3.org/2004/02/skos/core#Concept"],"extends":["t:research/Entity"],"label":"Concept","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
 {"kind":"type","id":"t:research/Document","batch":"research-schema","equivalent":["http://xmlns.com/foaf/0.1/Document"],"extends":["t:research/Entity"],"label":"Document","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}

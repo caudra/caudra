@@ -164,6 +164,15 @@ impl Record {
         self.field(name).and_then(Value::as_str)
     }
 
+    /// The strings of an array field, skipping members of any other shape.
+    pub fn strings(&self, name: &str) -> impl Iterator<Item = &str> {
+        let items = match self.field(name) {
+            Some(Value::Array(items)) => items.as_slice(),
+            _ => &[],
+        };
+        items.iter().filter_map(Value::as_str)
+    }
+
     /// Every id this record may name, in field order then evidence order.
     pub fn references(&self) -> Vec<Reference<'_>> {
         let mut found = Vec::new();

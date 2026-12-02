@@ -1,4 +1,4 @@
-{"cgraph":0,"id":"software","namespaces":{"software":"urn:cgraph:software:"},"presets":[],"title":"software preset","version":"0.1.0"}
+{"cgraph":0,"id":"software","namespaces":{"software":"urn:cgraph:software:"},"presets":[],"title":"Software dependencies","version":"0.1.0"}
 {"kind":"type","id":"t:software/Component","batch":"software-schema","extends":["t:software/Element"],"label":"Component","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
 {"kind":"type","id":"t:software/Container","batch":"software-schema","extends":["t:software/Element"],"label":"Container","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
 {"kind":"type","id":"t:software/Crate","batch":"software-schema","extends":["t:software/Package"],"label":"Crate","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}

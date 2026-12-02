@@ -176,6 +176,13 @@ impl Document {
         &self.records
     }
 
+    /// The records of one kind, in id order.
+    pub fn records_of(&self, kind: &Kind) -> &[Record] {
+        let start = self.records.partition_point(|record| record.kind() < kind);
+        let end = self.records.partition_point(|record| record.kind() <= kind);
+        &self.records[start..end]
+    }
+
     /// The canonical file: LF line endings, a final LF, manifest first, records in file order,
     /// keys in byte order after `kind` and `id`.
     pub fn to_canonical(&self) -> Vec<u8> {
@@ -284,10 +291,11 @@ mod tests {
     }
 
     #[test_case(include_bytes!("../tests/fixtures/research-eu-ai-act.cgraph") ; "research fixture")]
-    #[test_case(include_bytes!("../tests/fixtures/blank-0.1.0.cgraph") ; "blank preset")]
+    #[test_case(include_bytes!("../presets/blank-0.1.0.cgraph") ; "blank preset")]
     #[test_case(include_bytes!("../tests/fixtures/research-0.1.0.cgraph") ; "research preset 0.1.0")]
-    #[test_case(include_bytes!("../tests/fixtures/research-0.2.0.cgraph") ; "research preset 0.2.0")]
-    #[test_case(include_bytes!("../tests/fixtures/software-0.1.0.cgraph") ; "software preset")]
+    #[test_case(include_bytes!("../tests/fixtures/museum.cgraph") ; "museum fixture")]
+    #[test_case(include_bytes!("../presets/research-0.2.0.cgraph") ; "research preset 0.2.0")]
+    #[test_case(include_bytes!("../presets/software-0.1.0.cgraph") ; "software preset")]
     #[test_case(CANONICAL.as_bytes() ; "every kind and an unknown kind")]
     fn canonical_files_round_trip_byte_identical(bytes: &[u8]) {
         let parsed = Document::parse(bytes).unwrap();
