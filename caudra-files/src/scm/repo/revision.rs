@@ -1,7 +1,6 @@
 //! Reading a file as a commit holds it, through one repository handle whose object stores are
-//! loaded once and never refreshed, so every read comes from the stores the caller checked.
-
-use std::path::{Path, PathBuf};
+//! loaded once and never refreshed, so every read comes from the stores the caller checked. The
+//! git engine runs it, as [`crate::scm::engine::Engine::revision_bytes`].
 
 use gix::hash::{Kind as HashKind, Prefix};
 use gix::object::Kind;
@@ -10,8 +9,8 @@ use gix::refs::{FullName, Reference, Target};
 use gix::{ObjectId, Repository};
 
 use super::{
-    MAX_REVISION_BYTES, MAX_TAG_LINKS, OPTION_PREFIX, Repo, ScmError, checked_header,
-    nested_repository, read_error,
+    MAX_REVISION_BYTES, MAX_TAG_LINKS, OPTION_PREFIX, ScmError, checked_header, nested_repository,
+    read_error,
 };
 use crate::fs::confined::MAX_FILE_BYTES;
 
@@ -21,52 +20,23 @@ const REF_PREFIXES: [&str; 3] = ["refs/heads/", "refs/tags/", "refs/remotes/"];
 /// How many symbolic references, such as `HEAD` to its branch, a name may lead through.
 const MAX_SYMBOLIC_LINKS: usize = 4;
 
-/// A repository opened once to read files at revisions. Its object stores, the git directory's
-/// own and every alternate, are loaded when it opens and never looked up again, so
-/// [`Self::object_sources`] names every place a read takes objects from.
-pub struct RevisionReader {
+/// A repository opened to read files at revisions, whose object stores the opener loaded once
+/// and checked, never to be looked up again.
+pub(in crate::scm) struct RevisionReader {
     repo: Repository,
-    sources: Vec<PathBuf>,
-}
-
-impl Repo {
-    pub fn revision_reader(&self) -> Result<RevisionReader, ScmError> {
-        let mut repo = self.open()?;
-        repo.objects.refresh_never();
-        let store = repo.objects.store_ref();
-        let alternates = store.alternate_db_paths().map_err(read_error)?;
-        let sources = [repo.common_dir(), store.path()]
-            .into_iter()
-            .chain(alternates.iter().map(PathBuf::as_path))
-            .map(source)
-            .collect::<Result<_, _>>()?;
-        Ok(RevisionReader { repo, sources })
-    }
-}
-
-/// `path` canonical, refused when it is not UTF-8: a permission check names a folder by its text,
-/// so a name that text cannot spell exactly could stand for another folder.
-fn source(path: &Path) -> Result<PathBuf, ScmError> {
-    let canonical = path.canonicalize().map_err(read_error)?;
-    match canonical.to_str() {
-        Some(_) => Ok(canonical),
-        None => Err(ScmError::NotUtf8(canonical)),
-    }
 }
 
 impl RevisionReader {
-    /// Where every read takes objects from, each canonical: the git directory every worktree
-    /// shares, its own object directory, then every alternate object directory it borrows from.
-    pub fn object_sources(&self) -> &[PathBuf] {
-        &self.sources
-    }
-
-    pub fn workdir(&self) -> Option<&Path> {
-        self.repo.workdir()
+    pub(in crate::scm) fn new(repo: Repository) -> Self {
+        Self { repo }
     }
 
     /// The path's bytes in the commit `revision` names, `None` when that commit has no such file.
-    pub fn bytes(&self, revision: &str, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
+    pub(in crate::scm) fn bytes(
+        &self,
+        revision: &str,
+        relative: &str,
+    ) -> Result<Option<Vec<u8>>, ScmError> {
         self.read(&self.repo, revision, relative)
     }
 
@@ -76,7 +46,7 @@ impl RevisionReader {
         revision: &str,
         relative: &str,
     ) -> Result<Option<Vec<u8>>, ScmError> {
-        if let Some(workdir) = self.workdir() {
+        if let Some(workdir) = self.repo.workdir() {
             nested_repository(workdir, relative)?;
         }
         let hash = self.repo.object_hash();
@@ -277,6 +247,7 @@ mod tests {
     use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
     use super::*;
+    use crate::scm::repo::Repo;
 
     const FILE: &str = "tracked.txt";
     const CONTENT: &[u8] = b"one\n";
@@ -351,8 +322,14 @@ mod tests {
         git(dir, &["update-ref", "refs/remotes/origin/main", MAIN]);
         git(dir, &["branch", TWICE]);
         git(dir, &["tag", TWICE]);
-        let reader = Repo::discover(dir).unwrap().revision_reader().unwrap();
+        let reader = reader_of(&Repo::discover(dir).unwrap());
         (tmp, reader)
+    }
+
+    fn reader_of(repo: &Repo) -> RevisionReader {
+        let mut opened = repo.open().unwrap();
+        opened.objects.refresh_never();
+        RevisionReader::new(opened)
     }
 
     /// Writes a loose object `id` that holds only a header claiming `kind` and a size past the
@@ -508,7 +485,7 @@ mod tests {
         git(tmp.path(), &["update-ref", HEAD, &commit.to_string()]);
         let repo = Repo::discover(tmp.path()).unwrap();
 
-        let at_revision = repo.revision_reader().unwrap().bytes(HEAD, FILE);
+        let at_revision = reader_of(&repo).bytes(HEAD, FILE);
         let at_head = repo.head_bytes(FILE);
 
         assert!(at_revision.as_ref().is_err_and(refused), "{at_revision:?}");
