@@ -30,8 +30,8 @@ use smol::Timer;
 use workcell_mcp_web::MAX_EXTRACTED_TEXT_BYTES;
 
 use super::typst::{
-    MAX_PREVIEW_PAGES, WhenUnsettled, ask, canonical, field, filesystem_intent, invalid, keep,
-    listed_pages, partly_written,
+    MAX_PREVIEW_PAGES, UNWRITABLE_NAME, UntilStopped, WhenUnsettled, ask, canonical,
+    confined_relative, field, filesystem_intent, invalid, keep, listed_pages, partly_written,
 };
 use crate::code::pdf::engine::{Engine, PdfEngineError, Place};
 use crate::code::pdf::output::{IMAGE_NOUN, share};
@@ -321,6 +321,14 @@ fn locate(raw: &[String], out: Option<&str>, cwd: &Path) -> Result<Files, ToolEr
     if folder.as_ref().is_some_and(|folder| folder.is_file()) {
         return Err(ToolError::new(ToolFailure::InvalidInput, OUT_IS_FILE));
     }
+    if let Some(folder) = &folder
+        && confined_relative(folder, cwd).is_none()
+    {
+        return Err(ToolError::new(
+            ToolFailure::InvalidInput,
+            format!("{} {UNWRITABLE_NAME}", folder.display()),
+        ));
+    }
     Ok(Files { pdfs, folder })
 }
 
@@ -450,14 +458,19 @@ fn image_paths(folder: &Path, pdf: &Path, page: usize, images: &[PageImage]) -> 
 /// Writes each file of `files` as a new file in `folder`, which must still lead where it did when
 /// the files were approved, and keeps each in `store`. Each file is opened through the folders on
 /// its way from `/`, none of them followed if it became a link, so a folder swapped for a link
-/// after the check never takes a file. A write that fails names the files written before it.
+/// after the check never takes a file. A write that fails names the files written before it, and
+/// none is installed once `stop` answers true.
 fn write_images(
     folder: &Path,
     files: &[(PathBuf, Vec<u8>)],
     store: &MediaStore,
     cwd: &Path,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(Vec<String>, Vec<StoredMedia>), ToolError> {
-    let failed = |why: String| ToolError::new(ToolFailure::Other, format!("{WRITE_FAILED}: {why}"));
+    let failed = |why: String| match stop() {
+        true => engine_error(PdfEngineError::Cancelled),
+        false => ToolError::new(ToolFailure::Other, format!("{WRITE_FAILED}: {why}")),
+    };
     let why = |error: confined::Error, path: &Path| {
         let moved = incremental_canonicalize(folder).as_deref() != Some(folder);
         match moved {
@@ -478,7 +491,7 @@ fn write_images(
             .file_name()
             .and_then(OsStr::to_str)
             .ok_or(confined::Error::Path)
-            .and_then(|name| target.upload(name, bytes.as_slice(), false));
+            .and_then(|name| target.upload(name, UntilStopped { bytes, stop }, false));
         if let Err(error) = created {
             return Err(partly_written(failed(why(error, path)), &written, cwd));
         }
@@ -489,17 +502,12 @@ fn write_images(
 }
 
 /// Creates `folder` and the folders above it that are missing, below the project at `cwd`.
-fn create_folder(folder: &Path, cwd: &Path) -> Result<(), confined::Error> {
+pub(super) fn create_folder(folder: &Path, cwd: &Path) -> Result<(), confined::Error> {
     if folder.is_dir() {
         return Ok(());
     }
     let project = confined::Root::new(cwd)?;
-    let relative = folder
-        .strip_prefix(project.path())
-        .ok()
-        .and_then(Path::to_str)
-        .ok_or(confined::Error::Path)?
-        .replace('\\', "/");
+    let relative = confined_relative(folder, project.path()).ok_or(confined::Error::Path)?;
     project.create_parents(&relative)?;
     match project.create(&relative, true) {
         Err(confined::Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
@@ -805,9 +813,11 @@ impl PdfCall {
             .into_iter()
             .zip(images.into_iter().map(|image| image.bytes))
             .collect();
-        let root = cwd.to_path_buf();
-        (output.written, output.media) =
-            smol::unblock(move || write_images(&folder, &written, &store, &root)).await?;
+        let (root, cancel) = (cwd.to_path_buf(), ctx.cancel.clone());
+        (output.written, output.media) = smol::unblock(move || {
+            write_images(&folder, &written, &store, &root, &|| cancel.is_cancelled())
+        })
+        .await?;
         output.text = format!(
             "Wrote {} from page {page} of {named}.",
             counted(output.written.len(), IMAGE_NOUN)
@@ -863,6 +873,7 @@ fn invalid_input(message: &str) -> ToolError {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
     use std::fs;
     use std::io::Cursor;
@@ -1300,10 +1311,42 @@ mod tests {
         let folder = project.root.join(out);
         let store = crate::media::store_for(project.ctx.tool_output_store.as_deref()).unwrap();
         let files = [(folder.join(IMAGE_NAME), chart())];
-        let error = write_images(&folder, &files, &store, &project.root).unwrap_err();
+        let error = write_images(&folder, &files, &store, &project.root, &|| false).unwrap_err();
         refused_as(error, ToolFailure::Other, OUTPUT_MOVED);
         assert!(!target.join(IMAGE_NAME).exists());
         assert!(!target.join(FIGURES).join(IMAGE_NAME).exists());
+    }
+
+    /// A call cancelled while an image is being written installs none of it, and no temporary
+    /// file stays behind.
+    #[test]
+    fn a_cancelled_call_installs_no_image() {
+        let project = Project::new(&[]);
+        let folder = project.root.join(FIGURES);
+        let store = crate::media::store_for(project.ctx.tool_output_store.as_deref()).unwrap();
+        let files = [(folder.join(IMAGE_NAME), chart())];
+        let checks = Cell::new(0);
+        let stop = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        };
+        let error = write_images(&folder, &files, &store, &project.root, &stop).unwrap_err();
+        refused_as(
+            error,
+            ToolFailure::Cancelled,
+            &PdfEngineError::Cancelled.to_string(),
+        );
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn images_refuse_a_folder_name_with_a_backslash() {
+        let project = Project::new(&pages(&[FIRST]));
+        let error = project
+            .call(json!({"action": "images", "path": PDF, "page": 1, "out": "figures\\one"}))
+            .unwrap_err();
+        refused_as(error, ToolFailure::InvalidInput, UNWRITABLE_NAME);
     }
 
     #[test_case(json!(3), Some(vec![3]) ; "a_page_number")]

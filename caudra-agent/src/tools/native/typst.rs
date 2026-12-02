@@ -21,12 +21,14 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io::{self, Read};
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use caudra_config::ToolKey;
+use caudra_files::fs::confined;
 use caudra_files::fs::read::save;
 use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
@@ -134,6 +136,11 @@ const DOWNLOADED: &str = "Downloaded from Typst Universe:";
 const PLAN_TAKEN: &str = "the template's files were already created by this call";
 const TEMPLATE_REQUIRED: &str = "template is required: a name typst.templates() lists";
 const OUTPUT_MOVED: &str = "the output's path leads elsewhere than when it was approved";
+/// Why a file a stopped call was writing is left out.
+const STOPPED: &str = "the call was cancelled";
+/// Why a path [`confined_relative`] refuses is never written.
+pub(super) const UNWRITABLE_NAME: &str =
+    "cannot be written: a name on its way holds a backslash or a colon, or names a .git folder";
 const OUTPUT_OUTSIDE_FOLDER: &str = "a page's file leads outside the folder out names";
 const MANIFEST_WITHHELD: &str = "a rule denies reading its typst.toml";
 const TEMPLATES_FIELD: &str = "templates";
@@ -484,6 +491,38 @@ pub(super) fn canonical(named: &str) -> Result<PathBuf, ToolError> {
             format!("{named} cannot be resolved"),
         )
     })
+}
+
+/// `path` below `root` as the `/`-separated path a [`confined::Root`] at `root` takes, or `None`
+/// when a name on the way is one it never writes, such as a name that holds a backslash.
+pub(super) fn confined_relative(path: &Path, root: &Path) -> Option<String> {
+    let names = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<&str>>>()?;
+    let relative = names.join("/");
+    confined::validate(&relative).ok().map(|()| relative)
+}
+
+/// The bytes of a file being written, read until `stop` answers true. The read that finds their
+/// end comes right before the file is installed, so a call stopped by then installs nothing.
+pub(super) struct UntilStopped<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) stop: &'a dyn Fn() -> bool,
+}
+
+impl Read for UntilStopped<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if (self.stop)() {
+            return Err(io::Error::other(STOPPED));
+        }
+        self.bytes.read(buffer)
+    }
 }
 
 /// The files a call naming `raw` from `cwd` works on, every link and `..` resolved. The root is
@@ -885,8 +924,12 @@ impl TypstCall {
         let cwd = ctx.permissions.project_cwd();
         let action = self.action;
         let format = self.options.format;
+        let cancel = ctx.cancel.clone();
         let (mut output, mut value) = smol::unblock(move || {
-            finish(action, format, &target, compiled, &outputs, &store, &cwd)
+            let stop = || cancel.is_cancelled();
+            finish(
+                action, format, &target, compiled, &outputs, &store, &cwd, &stop,
+            )
         })
         .await?;
         if !downloaded.is_empty() {
@@ -1190,8 +1233,12 @@ fn plan_new(catalog: &Catalog, raw: &str, template: &str, cwd: &Path) -> Result<
     let main = Path::new(&named)
         .strip_prefix(cwd)
         .ok()
-        .and_then(Path::to_str)
-        .map(|main| main.replace('\\', "/"))
+        .and_then(|main| {
+            main.components()
+                .map(|name| name.as_os_str().to_str())
+                .collect::<Option<Vec<&str>>>()
+        })
+        .map(|names| names.join("/"))
         .ok_or_else(outside)?;
     catalog.plan(template, cwd, &main).map_err(template_error)
 }
@@ -1353,7 +1400,9 @@ fn imported_by(compiled: &Compiled, package: &PackageId, downloaded: &[PackageId
 }
 
 /// Writes what `compiled` produced to `outputs` and keeps it as `action` asks, and reports it. A
-/// write that fails names the files written before it.
+/// write that fails names the files written before it, and no file is written once `stop`
+/// answers true.
+#[allow(clippy::too_many_arguments)]
 fn finish(
     action: TypstAction,
     format: Format,
@@ -1362,6 +1411,7 @@ fn finish(
     outputs: &[PathBuf],
     store: &MediaStore,
     cwd: &Path,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(TypstOutput, Value), ToolError> {
     let shown = |path: &Path| relative_path(&path.to_string_lossy(), cwd);
     let errors = of_severity(&compiled.diagnostics, Severity::Error);
@@ -1391,6 +1441,9 @@ fn finish(
             if succeeded {
                 for (path, bytes) in outputs.iter().zip(&compiled.output) {
                     let failed = |error: ToolError| partly_written(error, &output.written, cwd);
+                    if stop() {
+                        return Err(failed(engine_error(TypstError::Cancelled)));
+                    }
                     write(path, bytes).map_err(failed)?;
                     output.written.push(path.display().to_string());
                     let media = keep(store, bytes)

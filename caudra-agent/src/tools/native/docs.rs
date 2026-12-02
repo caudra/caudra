@@ -7,6 +7,7 @@
 //! Typst engine's process.
 
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -18,8 +19,10 @@ use caudra_typst::OutputOptions;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::pdf::MAX_ANSWER_BYTES;
-use super::typst::{canonical, field, filesystem_intent, invalid};
+use super::pdf::{MAX_ANSWER_BYTES, create_folder};
+use super::typst::{
+    UNWRITABLE_NAME, UntilStopped, canonical, confined_relative, field, filesystem_intent, invalid,
+};
 use crate::code::office::engine::{Engine, OfficeEngineError, Place};
 use crate::code::office::{DocsAction, DocsFormat, DocsOutput, DocsTarget};
 use crate::code::typst::engine as typst_engine;
@@ -57,6 +60,7 @@ const EXISTS: &str =
     "already exists, and docs.convert never replaces a file. Name another file in out";
 const OUT_IS_DOCUMENT: &str = "out names the document itself";
 const WRITE_FAILED: &str = "writing the converted file failed";
+const FOLDER_MOVED: &str = "its folder leads elsewhere than when the call was approved";
 const NO_PDF: &str = "typesetting the document as a PDF failed";
 const NO_TEMPORARY: &str = "a temporary folder for typesetting the PDF could not be made";
 
@@ -239,6 +243,12 @@ fn locate(
     if out.symlink_metadata().is_ok() {
         return Err(invalid_input(format!("{} {EXISTS}", out.display())));
     }
+    if confined_relative(&out, cwd).is_none() {
+        return Err(invalid_input(format!(
+            "{} {UNWRITABLE_NAME}",
+            out.display()
+        )));
+    }
     Ok(Files {
         document,
         out: Some(out),
@@ -330,23 +340,42 @@ fn fit(mut text: String) -> (String, Option<String>) {
     (text, Some(note))
 }
 
-/// Writes `bytes` as the new file `out` in the project at `cwd`, through the folders on its way
-/// from the project without following a link, never replacing a file.
-fn write_new(out: &Path, bytes: &[u8], cwd: &Path) -> Result<(), ToolError> {
-    let failed = |why: String| ToolError::new(ToolFailure::Other, format!("{WRITE_FAILED}: {why}"));
-    let project = confined::Root::new(cwd).map_err(|error| failed(error.to_string()))?;
-    let relative = out
-        .strip_prefix(project.path())
-        .ok()
-        .and_then(Path::to_str)
-        .ok_or_else(|| failed(format!("{} {OUTSIDE_PROJECT}", out.display())))?
-        .replace('\\', "/");
-    match project.upload(&relative, bytes, false) {
+/// Writes `bytes` as the new file `out`, the path that was approved, never replacing a file. The
+/// folders it lacks are made below the project at `cwd`, and the file goes into its folder only
+/// while that folder still is the approved one, opened through the folders on its way from `/`
+/// without following a link. Nothing is installed once `stop` answers true.
+fn write_new(
+    out: &Path,
+    bytes: &[u8],
+    cwd: &Path,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), ToolError> {
+    let failed = |why: String| match stop() {
+        true => engine_error(OfficeEngineError::Cancelled),
+        false => ToolError::new(
+            ToolFailure::Other,
+            format!("{WRITE_FAILED}: {}: {why}", out.display()),
+        ),
+    };
+    let (Some(folder), Some(name)) = (out.parent(), out.file_name().and_then(OsStr::to_str)) else {
+        return Err(failed(UNWRITABLE_NAME.to_owned()));
+    };
+    let target = create_folder(folder, cwd)
+        .and_then(|()| confined::Root::new(folder))
+        .and_then(|target| match target.path() == folder {
+            true => Ok(target),
+            false => Err(confined::Error::Escape),
+        })
+        .map_err(|error| match error {
+            confined::Error::Escape => failed(FOLDER_MOVED.to_owned()),
+            error => failed(error.to_string()),
+        })?;
+    match target.upload(name, UntilStopped { bytes, stop }, false) {
         Ok(_) => Ok(()),
         Err(confined::Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => {
             Err(invalid_input(format!("{} {EXISTS}", out.display())))
         }
-        Err(error) => Err(failed(format!("{}: {error}", out.display()))),
+        Err(error) => Err(failed(error.to_string())),
     }
 }
 
@@ -586,8 +615,8 @@ impl DocsCall {
             }
             _ => (converted.into_bytes(), None),
         };
-        let (path, root) = (out.clone(), cwd.to_path_buf());
-        smol::unblock(move || write_new(&path, &bytes, &root)).await?;
+        let (path, root, cancel) = (out.clone(), cwd.to_path_buf(), ctx.cancel.clone());
+        smol::unblock(move || write_new(&path, &bytes, &root, &|| cancel.is_cancelled())).await?;
         let written = relative_path(&out.display().to_string(), cwd);
         let mut output = self.output(files, format.into());
         output.to = Some(target);
@@ -603,6 +632,8 @@ impl DocsCall {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use caudra_config::{Effect, PermissionRule, ToolKey};
     use caudra_pdf::TextOptions;
     use test_case::test_case;
@@ -630,6 +661,9 @@ mod tests {
     const MARKDOWN: &str = "contract.md";
     const PDF: &str = "contract.pdf";
     const ELSEWHERE: &str = "notes/contract.md";
+    const NOTES: &str = "notes";
+    const SOURCES: &str = "src";
+    const BACKSLASHED: &str = "notes\\contract.md";
     const OUTSIDE: &str = "outside.docx";
     const LINKED: &str = "linked.docx";
     const PROJECT: &str = "project";
@@ -796,6 +830,60 @@ mod tests {
             .unwrap();
         assert_eq!(value[OUT_FIELD], ELSEWHERE);
         assert!(project.root.join(ELSEWHERE).is_file());
+    }
+
+    /// A backslash is part of a name on Unix, so the file approved and the file written could
+    /// differ if it were read as a separator: such a name is refused before anything is asked.
+    #[cfg(unix)]
+    #[test]
+    fn convert_refuses_a_name_with_a_backslash() {
+        let project = Project::new(REVIEW);
+        let error = project
+            .call(json!({"action": "convert", "path": DOCUMENT, "to": "markdown", "out": BACKSLASHED}))
+            .unwrap_err();
+        refused_as(error, ToolFailure::InvalidInput, UNWRITABLE_NAME);
+        assert_eq!(fs::read_dir(&project.root).unwrap().count(), 1);
+    }
+
+    /// A folder on the way to `out` that became a link after the call was approved takes no file,
+    /// even when the link leads to another folder in the project.
+    #[cfg(unix)]
+    #[test]
+    fn convert_never_writes_through_a_folder_that_became_a_link() {
+        let project = Project::new(REVIEW);
+        let (notes, sources) = (project.root.join(NOTES), project.root.join(SOURCES));
+        fs::create_dir(&notes).unwrap();
+        fs::create_dir(&sources).unwrap();
+        let call = DocsCall::parse(
+            &json!({"action": "convert", "path": DOCUMENT, "to": "markdown", "out": ELSEWHERE}),
+        )
+        .unwrap();
+        smol::block_on(call.files(&project.ctx)).unwrap();
+        fs::remove_dir(&notes).unwrap();
+        std::os::unix::fs::symlink(&sources, &notes).unwrap();
+        let error = smol::block_on(call.run(&project.ctx)).unwrap_err();
+        refused_as(error, ToolFailure::Other, FOLDER_MOVED);
+        assert_eq!(fs::read_dir(&sources).unwrap().count(), 0);
+    }
+
+    /// A call cancelled while its file is being written installs nothing and leaves no
+    /// temporary file behind.
+    #[test]
+    fn a_cancelled_conversion_installs_nothing() {
+        let project = Project::new(REVIEW);
+        let out = project.root.join(MARKDOWN);
+        let checks = Cell::new(0);
+        let stop = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        };
+        let error = write_new(&out, KEPT, &project.root, &stop).unwrap_err();
+        refused_as(
+            error,
+            ToolFailure::Cancelled,
+            &OfficeEngineError::Cancelled.to_string(),
+        );
+        assert_eq!(fs::read_dir(&project.root).unwrap().count(), 1);
     }
 
     #[test]
