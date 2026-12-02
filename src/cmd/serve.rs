@@ -490,7 +490,8 @@ pub fn run(
         browser,
         paths::cache_dir().context("resolve the cache directory")?,
     )
-    .with_code_intel(code_intel);
+    .with_code_intel(code_intel)
+    .with_graphs(cli.startup.features.enabled(Feature::Graphs));
     #[cfg(unix)]
     let projects = projects.holding_terminals(terminal_holders.clone());
 
