@@ -24,8 +24,9 @@ const assignmentOf = ({ provider, account, kind }: Assignable): Assignment => (k
 const keyOf = (account: Assignable) => `${account.kind === "keyless" ? "keyless" : "account"}:${account.provider}/${account.account}`
 
 /** Every account the hub stores, the nodes that may use each, and what each node and the hub itself last read of
- * its quota. `refresh` asks the hub to read its subscriptions and its nodes to read theirs, and runs once on mount.
- * The list is read again while the hub reads, and the last list read stays meanwhile. A failed read of the list stops
+ * its quota. `refresh` asks the hub to read its subscriptions and its nodes to read theirs, and runs once per mount,
+ * once under StrictMode too. The list is read again while the hub says it reads or waits for a node's report, and the
+ * last list read stays meanwhile. A failed read of the list stops
  * that until the next `refresh`, and `refreshFailure` is what `refresh` itself last failed with, which no later read
  * of the list clears. */
 export function useFleetHubAccounts(pollMs = READING_POLL_MS) {
@@ -63,7 +64,9 @@ export function useFleetHubAccounts(pollMs = READING_POLL_MS) {
     }
   }, [client, reload])
   useEffect(() => {
-    void refresh()
+    let mounted = true
+    void Promise.resolve().then(() => { if (mounted) void refresh() })
+    return () => { mounted = false }
   }, [refresh])
   return { accounts: reply?.accounts ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
 }

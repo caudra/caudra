@@ -1,6 +1,6 @@
 import { afterEach, expect, jest, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
-import { act, type ReactNode } from "react"
+import { act, type ReactNode, StrictMode, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
@@ -188,6 +188,25 @@ test("opening the vault asks the hub once to read its own subscriptions, with no
   await click("hub-accounts-refresh")
 
   expect(refreshes).toHaveLength(2)
+})
+
+test("the vault asks for new readings once as it opens under StrictMode, and again each time it opens", async () => {
+  let reopen = () => {}
+  function Reopened() {
+    const [opened, setOpened] = useState(0)
+    reopen = () => setOpened((count) => count + 1)
+    return <HubAccountsPage key={opened} />
+  }
+  const { refreshes } = await mount(<StrictMode><Reopened /></StrictMode>, ({ path, method }) => {
+    if (path === FLEET_REFRESH_PATH && method === "POST") return new Response(null, { status: ACCEPTED })
+    return path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply(FLEET)) : undefined
+  })
+  const opened = refreshes.length
+
+  await act(async () => reopen())
+  await settled()
+
+  expect([opened, refreshes.length]).toEqual([1, 2])
 })
 
 test("the vault keeps the accounts it read on screen while it reads them again", async () => {
