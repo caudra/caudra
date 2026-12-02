@@ -739,6 +739,7 @@ fn comments(
                     thread: None,
                 });
             }
+            Event::Start(element) if element.local_name().as_ref() == TEXT => in_text = true,
             Event::Start(element) | Event::Empty(element) => {
                 let Some(comment) = current.as_mut() else {
                     continue;
@@ -748,7 +749,6 @@ fn comments(
                         comment.text.push_str(COMMENT_SEPARATOR);
                         comment.last_paragraph = attribute(&element, PARAGRAPH_ID)?;
                     }
-                    TEXT => in_text = true,
                     TAB | BREAK => comment.text.push_str(COMMENT_SEPARATOR),
                     _ => {}
                 }

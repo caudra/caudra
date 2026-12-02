@@ -164,6 +164,20 @@ fn a_reply_follows_the_comment_it_answers() {
     );
 }
 
+/// An empty text element, and a field's instruction after it, which is not text.
+#[test]
+fn an_empty_text_element_in_a_comment_holds_no_text() {
+    let comments = format!(
+        r#"<w:comments {WORD_NAMESPACES}><w:comment w:id="0" w:author="Carol Counsel"><w:p><w:r><w:t/><w:instrText>PAGE</w:instrText><w:t>Shown</w:t></w:r></w:p></w:comment></w:comments>"#
+    );
+    let docx = with_parts(REVIEW, &[(COMMENTS_PART, comments.as_bytes())]);
+    let markdown = markdown(&docx, Format::Docx);
+    assert!(
+        markdown.contains("{==EUR 4,000==}{>>Carol Counsel: Shown<<}"),
+        "{markdown}"
+    );
+}
+
 /// [`REVIEW`] with its main part and comments part where their relationships say, and stale parts
 /// where they were.
 #[test]
