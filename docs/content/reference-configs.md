@@ -298,7 +298,7 @@ version = 9
 # read = 3
 
 # Rows for `file_write`, `file_edit`, `file_apply_patch`, `image_generate`,
-# `memory`, `plan`, `sheet`, `drawing`.
+# `memory`, `plan`, `sheet`, `drawing`, `typst`, `pdf`, `docs`.
 # Type: usize, at least 1.
 # write = 7
 
@@ -1750,6 +1750,11 @@ version = 9
 # Type: boolean.
 # docs = true
 
+# Offer the builtin typst skill: Typst syntax, fixes for common errors, and
+# templates for reports, letters, invoices, CVs, slides, papers and math.
+# Type: boolean.
+# typst = true
+
 # Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:`
 # commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles,
 # and its scripts as `pstack` calls in `code`.
@@ -1772,7 +1777,7 @@ version = 9
 # marketing, legal, finance, data, HR, operations, design, research, small
 # business): the `knowledge-work` skill and the `/knowledge-work:` commands.
 # Type: boolean.
-# knowledge_work = false
+# knowledge_work = true
 
 [plugins.task]
 

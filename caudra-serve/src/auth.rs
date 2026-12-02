@@ -1225,7 +1225,9 @@ pub(crate) mod tests {
         TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
     };
     use crate::test_server::{PAGE_PATH, TestServer, own_acp_path, self_path};
-    use crate::workbench::{OVERVIEW_PATH, PUBLISH_PATH, SHEET_CONVERT_PATH, TEMPLATES_PATH};
+    use crate::workbench::{
+        OVERVIEW_PATH, PDF_DIFF_PATH, PUBLISH_PATH, SHEET_CONVERT_PATH, TEMPLATES_PATH,
+    };
 
     const WRONG_TOKEN: &str = "not-a-credential";
     const BROWSER_STATUS: &str = "/browser/project/status";
@@ -1351,7 +1353,7 @@ pub(crate) mod tests {
         (Method::GET, PAIRING_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
-    const NODE_ROUTES: [(Method, &str); 29] = [
+    const NODE_ROUTES: [(Method, &str); 30] = [
         (Method::GET, CAPABILITIES_PATH),
         (Method::GET, ACCOUNTS_PATH),
         (Method::POST, ACCOUNTS_REFRESH_PATH),
@@ -1371,6 +1373,7 @@ pub(crate) mod tests {
         (Method::GET, TEMPLATES_PATH),
         (Method::GET, OVERVIEW_PATH),
         (Method::POST, SHEET_CONVERT_PATH),
+        (Method::POST, PDF_DIFF_PATH),
         (Method::GET, PROJECT_SESSIONS_PATH),
         (Method::GET, WORKTREE_SESSIONS_PATH),
         (Method::GET, SESSION_PATH),

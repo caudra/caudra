@@ -114,11 +114,11 @@ HTML, PDF, search JSON, and image work run outside async executor threads behind
 semaphore. Caller deadlines and cancellation stop waiting and retain the semaphore permit until the
 blocking job actually completes, preventing unbounded detached concurrency.
 
-This is bounded in-process parsing, not hard containment. `pdf_oxide` does not expose a complete memory
+This is bounded in-process parsing, not hard containment. hayro does not expose a complete memory
 ceiling for compressed PDF objects, and `spawn_blocking` cannot kill a running parser. Hard CPU and
 memory termination requires a separately resource-limited worker process.
 
-Native `dom_smoothie` and `pdf_oxide` output can differ from TypeScript Readability/Turndown and
+Native `dom_smoothie` and hayro output can differ from TypeScript Readability/Turndown and
 `unpdf` for complex layouts or unusual metadata. MCP shapes, limits, error classes, and reviewed normal
 fixtures remain deterministic; parser-dependent output uses explicit invariants.
 

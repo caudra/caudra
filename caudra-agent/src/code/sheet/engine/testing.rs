@@ -13,11 +13,11 @@ use serde_json::{Map, Value, json};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-use super::process::{MEBIBYTE, STACK_BYTES};
-use super::{Act, CallJob, LIMITS, Limits};
+use super::{Act, CallJob, LIMITS, Limits, STACK_BYTES};
 use crate::code::sheet::depth::BROWSER_FORMULA_DEPTH;
 use crate::code::sheet::formula::{MAX_FORMULA_CHARS, at_the_limit};
 use crate::code::sheet::{Book, SheetError, edit};
+use crate::engine::MEBIBYTE;
 
 pub const SHEET: &str = "Q1";
 pub const PATH: &str = "budget.xlsx";

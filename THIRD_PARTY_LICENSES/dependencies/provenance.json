@@ -256,6 +256,151 @@
       "upstream_path": "LICENSE-MIT",
       "url": "https://raw.githubusercontent.com/SoftbearStudios/bitcode/f41da053c08178189aaee8c62f4c6e738add6eda/LICENSE-MIT",
       "git_blob_sha1": "2c1e018af7ad70c7aad672fbfaefeeaa7858da5e"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE",
+      "kind": "license",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "upstream_path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/typst/typst/9dfd3a08500b7896045f907433cf7b4b02434fad/LICENSE",
+      "git_blob_sha1": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE",
+      "kind": "copyright_and_license_notice",
+      "sha256": "1778244777547c281b6f5fa9fc0c18ab21f8d4491c803f64e09046800f5fcb26",
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "upstream_path": "NOTICE",
+      "url": "https://raw.githubusercontent.com/typst/typst/9dfd3a08500b7896045f907433cf7b4b02434fad/NOTICE",
+      "git_blob_sha1": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/comemo-0.5.1/LICENSE-APACHE",
+      "kind": "license",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "repository": "https://github.com/typst/comemo",
+      "revision": "0eaf0707f37032ad936d6d63bb60755fdd1d2cda",
+      "upstream_path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/typst/comemo/0eaf0707f37032ad936d6d63bb60755fdd1d2cda/LICENSE-APACHE",
+      "git_blob_sha1": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/comemo-0.5.1/LICENSE-MIT",
+      "kind": "license",
+      "sha256": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1",
+      "repository": "https://github.com/typst/comemo",
+      "revision": "0eaf0707f37032ad936d6d63bb60755fdd1d2cda",
+      "upstream_path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/typst/comemo/0eaf0707f37032ad936d6d63bb60755fdd1d2cda/LICENSE-MIT",
+      "git_blob_sha1": "9cf106272ac3b56b0c4c80218e8fc10a664ca5f4"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/krilla-0.8.2/LICENSE_APACHE",
+      "kind": "license",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "repository": "https://github.com/LaurenzV/krilla",
+      "revision": "3ffdf0588cf98050aad6edba51ca70162e1fb5b5",
+      "upstream_path": "LICENSE_APACHE",
+      "url": "https://raw.githubusercontent.com/LaurenzV/krilla/3ffdf0588cf98050aad6edba51ca70162e1fb5b5/LICENSE_APACHE",
+      "git_blob_sha1": "d645695673349e3947e8e5ae42332d0ac3164cd7"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/krilla-0.8.2/LICENSE_MIT",
+      "kind": "license",
+      "sha256": "9d1eb142840c7acfd5511b4dd298cece3f0053f5809228906445cd8a3365592f",
+      "repository": "https://github.com/LaurenzV/krilla",
+      "revision": "3ffdf0588cf98050aad6edba51ca70162e1fb5b5",
+      "upstream_path": "LICENSE_MIT",
+      "url": "https://raw.githubusercontent.com/LaurenzV/krilla/3ffdf0588cf98050aad6edba51ca70162e1fb5b5/LICENSE_MIT",
+      "git_blob_sha1": "63b1625f14ba62fb45f803b3d5d643f62bed7b31"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/krilla-0.8.2/NOTICE.md",
+      "kind": "copyright_and_license_notice",
+      "sha256": "7aa87a70e18c9c160b5a14e24b46a8e407858b21fed635920c701657b4bd7976",
+      "repository": "https://github.com/LaurenzV/krilla",
+      "revision": "3ffdf0588cf98050aad6edba51ca70162e1fb5b5",
+      "upstream_path": "NOTICE.md",
+      "url": "https://raw.githubusercontent.com/LaurenzV/krilla/3ffdf0588cf98050aad6edba51ca70162e1fb5b5/NOTICE.md",
+      "git_blob_sha1": "b4e73a7ca16b3eeb9edf4e4d06f8372d761c9382"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/roman-numerals-rs-3.1.0/LICENCE.rst",
+      "kind": "license",
+      "sha256": "c744ffc7e120b22e6620b613298dc003a2613c0ae489ee414fb1d473f24f916f",
+      "repository": "https://github.com/AA-Turner/roman-numerals",
+      "revision": "ec81337f99d8b557a6fce10f674c054050551444",
+      "upstream_path": "LICENCE.rst",
+      "url": "https://raw.githubusercontent.com/AA-Turner/roman-numerals/ec81337f99d8b557a6fce10f674c054050551444/LICENCE.rst",
+      "git_blob_sha1": "f320f922f74e2dea6d7dfb7dcea3c22990a68f77"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-APACHE",
+      "kind": "license",
+      "sha256": "f031c1608e4a19e8cbcc3394cdba838067e79189610227459e8ffcd669e6f52d",
+      "repository": "https://github.com/wasmi-labs/wasmi",
+      "revision": "8273dfb09d493971b7bb12fe614d740cdc857175",
+      "upstream_path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/wasmi-labs/wasmi/8273dfb09d493971b7bb12fe614d740cdc857175/LICENSE-APACHE",
+      "git_blob_sha1": "b35f96d23531d1d9108fdbfe418eba812d3f3fb7"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-MIT",
+      "kind": "license",
+      "sha256": "172bc1497507c1c363496bc23b0f16de8fa8e94befa85db6c8d9fa790e0a8657",
+      "repository": "https://github.com/wasmi-labs/wasmi",
+      "revision": "8273dfb09d493971b7bb12fe614d740cdc857175",
+      "upstream_path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/wasmi-labs/wasmi/8273dfb09d493971b7bb12fe614d740cdc857175/LICENSE-MIT",
+      "git_blob_sha1": "1399b075915d94e530b1aa7de1938139d713ab31"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/wasmparser-0.239.0/LICENSE-Apache-2.0_WITH_LLVM-exception",
+      "kind": "license",
+      "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+      "repository": "https://github.com/bytecodealliance/wasm-tools",
+      "revision": "35f8671bce74190ef0b00ce36c399b053b490374",
+      "upstream_path": "LICENSE-Apache-2.0_WITH_LLVM-exception",
+      "url": "https://raw.githubusercontent.com/bytecodealliance/wasm-tools/35f8671bce74190ef0b00ce36c399b053b490374/LICENSE-Apache-2.0_WITH_LLVM-exception",
+      "git_blob_sha1": "f9d81955f4bcb8f96a025e2ecc46f39ec536d465"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/wasmparser-0.239.0/LICENSE-APACHE",
+      "kind": "license",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "repository": "https://github.com/bytecodealliance/wasm-tools",
+      "revision": "35f8671bce74190ef0b00ce36c399b053b490374",
+      "upstream_path": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/bytecodealliance/wasm-tools/35f8671bce74190ef0b00ce36c399b053b490374/LICENSE-APACHE",
+      "git_blob_sha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/wasmparser-0.239.0/LICENSE-MIT",
+      "kind": "license",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "repository": "https://github.com/bytecodealliance/wasm-tools",
+      "revision": "35f8671bce74190ef0b00ce36c399b053b490374",
+      "upstream_path": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/bytecodealliance/wasm-tools/35f8671bce74190ef0b00ce36c399b053b490374/LICENSE-MIT",
+      "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/glidesort-0.1.2/NOTICE",
+      "kind": "source_license_notice",
+      "sha256": "a98ee5fc28aa6d6820d808bbf090c9a8ed0e4f3e8e1b4a24e8d72ae7ce235003",
+      "repository": "https://github.com/orlp/glidesort",
+      "revision": "c4df9518ec23a424a867b3d50967f0aaafe3c0fd",
+      "upstream_path": "README.md",
+      "url": "https://raw.githubusercontent.com/orlp/glidesort/c4df9518ec23a424a867b3d50967f0aaafe3c0fd/README.md",
+      "source_git_blob_sha1": "715a628ca1be0d3e25c2348418976bd048dc3e08",
+      "source_lines": [
+        120,
+        122
+      ],
+      "origin": "Verbatim License section of the pinned README, the only licensing statement in the repository at that revision. No copyright holder inferred."
     }
   ],
   "packages": [
@@ -1529,6 +1674,1007 @@
       "notes": [
         "The published package includes no license file. The MIT text is preserved byte-for-byte from the repository root at the crate's exact reported upstream revision, and matches the LICENSE-MIT that the bitcode 0.6.9 package ships.",
         "The repository at that revision holds no Apache-2.0 text, so the MIT alternative of the declared MIT OR Apache-2.0 expression is the one with evidence. No separate NOTICE or copyright notice was found in the pinned repository legal files or published source. The manifest authors are preserved as author metadata, not inferred copyright ownership."
+      ]
+    },
+    {
+      "name": "typst",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "d1cb79435d128de5d5443a058a983f6dcc16738760fa55ed703762bc278b1fd3",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "7e5eddded0081e20eef570b47ec05ec6dfe69fc2",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-eval",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "a8823e1822bd181d8bee47b05632d16bf3a0a8ab042e01d815826350d7ae16c3",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-eval",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-eval"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "d4fb0235b9a374f3267ba932a20908392e5cb4d2",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-html",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "f41bcfbe480b640c4447d8bf9bb59020da610f239aa032d53328651a03572c09",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-html",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-html"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "8f373ffe4f529bb479b8e9adf59c21735c3be97f",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-kit",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "27ee52e27dfab0da5ac3d19e7e43a21fbc7ff83af9301119468bae89fa857a8b",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-kit",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-kit"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "3e51ab095ef6fc2bdc061bfbcca646ab0b9239d1",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-layout",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "1916c407baf8f8815e5d50030eed6d5ac6a0702d927b3c156e38db7a618499e2",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-layout",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-layout"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "079b11c8a70f01ee9c6754fc2d81cdaaa234b240",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-library",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "12becd02464849f1507f3c4ef3f401a4d28d5938cc74b6acc6f1d703458bf393",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-library",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-library"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "1bee141ecb1d6e659b840232e2d0230b02e1ff73",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-macros",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "033626e6fd43dc09170a9237c55a4dd308005fd751456a0c81b5864f822a97df",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-macros",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-macros"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "b6b496cb371efabeccfbe8f1e86eb41a3f59103e",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-pdf",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "3aef841ff3e606542f3057ce5dd0ff264d53a439e00ed4a91ec00ec8568b3b7f",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-pdf",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-pdf"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "d6507ce344a4af86654d98fbc67f9365fd5e4e0c",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-realize",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "a8f2eb73ab25add88cab03b26effabc657977fe850ff81556b28c6b137ff4bf1",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-realize",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-realize"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "684d3e3daae22e703efaecae7c0851fc4f336c7d",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-render",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "de8a657a5fa5b9b7d3d458f482978674de910b54889d46f3bb55ca89f570f83e",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-render",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-render"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "347bec02511194bbad0bb16de0234bc8d2d97145",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-svg",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "5df6dc785695aae085678bd6657aa04a1d26058a76ed042e738658078bca681e",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-svg",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-svg"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "785c981aa14678d417f8a771c0847a93ea30b354",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-syntax",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "92a20d79df5d10c7fb0b4f7c18e4b2671edfc21e5ed9ad9894e18cccefd1c70f",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-syntax",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-syntax"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "8194684b2e389c9421a212f8334a50353f47a71c",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-timing",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "ab6ee5110f671a23164c61caa85dbc476043d503103dedd36f16d93f970f3f59",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-timing",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-timing"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "dbc2813c74a3728978c8a7ca16d8ab70ec0ef806",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "typst-utils",
+      "version": "0.15.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "b33ad1675497b45ae9d960a16e95207c35c2c46330d1a6249a9a977670c8c160",
+      "declared_license": "Apache-2.0",
+      "authors": [
+        "The Typst Project Developers"
+      ],
+      "repository": "https://github.com/typst/typst",
+      "revision": "9dfd3a08500b7896045f907433cf7b4b02434fad",
+      "path_in_vcs": "crates/typst-utils",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "9dfd3a08500b7896045f907433cf7b4b02434fad"
+        },
+        "path_in_vcs": "crates/typst-utils"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "242bae69a82a44139054f6b75970d84dd9d1f748",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/LICENSE"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/typst-0.15.1/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "NOTICE": "6d7e238afbef1e4f72f075a1367bb0cbb372a6ac"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE is the Apache-2.0 text of the declared license. NOTICE is kept as the repository's third-party notice: it records the terms of components the Typst crates adapt, such as MIT for the default colors, path diffing and lorem ipsum generator, the LaTeX Project Public License for the Babel- and Cleveref-derived translations, BSD-3-Clause for Skia's blending code and Apache-2.0 with LLVM Exceptions for the ported powi."
+      ]
+    },
+    {
+      "name": "comemo-macros",
+      "version": "0.5.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "a3c400139ba1389ef9e20ad2d87cda68b437a66483aa0da616bdf2cea7413853",
+      "declared_license": "MIT OR Apache-2.0",
+      "authors": [
+        "Laurenz <laurmaedje@gmail.com>"
+      ],
+      "repository": "https://github.com/typst/comemo",
+      "revision": "0eaf0707f37032ad936d6d63bb60755fdd1d2cda",
+      "path_in_vcs": "macros",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "0eaf0707f37032ad936d6d63bb60755fdd1d2cda"
+        },
+        "path_in_vcs": "macros"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "49a3916f60a3328ffdb1d35ce08c81d743dcdc78",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/comemo-0.5.1/LICENSE-APACHE",
+        "THIRD_PARTY_LICENSES/dependencies/comemo-0.5.1/LICENSE-MIT"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE-APACHE": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+        "LICENSE-MIT": "9cf106272ac3b56b0c4c80218e8fc10a664ca5f4"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE-MIT and LICENSE-APACHE match the two alternatives of the declared MIT OR Apache-2.0 expression."
+      ]
+    },
+    {
+      "name": "krilla",
+      "version": "0.8.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "27da593198b20eeba65caeb73c2bbeec3e53ab08fa549898312ce81c4fce5e33",
+      "declared_license": "MIT OR Apache-2.0",
+      "authors": [
+        "Laurenz Stampfl <laurenz.stampfl@gmail.com>"
+      ],
+      "repository": "https://github.com/LaurenzV/krilla",
+      "revision": "3ffdf0588cf98050aad6edba51ca70162e1fb5b5",
+      "path_in_vcs": "crates/krilla",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "3ffdf0588cf98050aad6edba51ca70162e1fb5b5"
+        },
+        "path_in_vcs": "crates/krilla"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "263d910b70ee70e6f50a18df6e98b20a94af32f4",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/krilla-0.8.2/LICENSE_APACHE",
+        "THIRD_PARTY_LICENSES/dependencies/krilla-0.8.2/LICENSE_MIT"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/krilla-0.8.2/NOTICE.md"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE_APACHE",
+        "LICENSE_MIT",
+        "NOTICE.md"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE_APACHE": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "LICENSE_MIT": "63b1625f14ba62fb45f803b3d5d643f62bed7b31",
+        "NOTICE.md": "b4e73a7ca16b3eeb9edf4e4d06f8372d761c9382"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE_MIT and LICENSE_APACHE match the two alternatives of the declared MIT OR Apache-2.0 expression. NOTICE.md is the repository's acknowledgement of code adapted from resvg, typst, svg2pdf and vello, kept verbatim. krilla's package also ships icc/LICENSE (CC0-1.0) for its embedded ICC profiles, which attribution retains from the package itself."
+      ]
+    },
+    {
+      "name": "krilla-svg",
+      "version": "0.8.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "1237d7c37b16ca9fbc2e72dde13a10d321f9a44aceee35c062bc0a43bfc7ce16",
+      "declared_license": "MIT OR Apache-2.0",
+      "authors": [
+        "Laurenz Stampfl <laurenz.stampfl@gmail.com>"
+      ],
+      "repository": "https://github.com/LaurenzV/krilla",
+      "revision": "3ffdf0588cf98050aad6edba51ca70162e1fb5b5",
+      "path_in_vcs": "crates/krilla-svg",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "3ffdf0588cf98050aad6edba51ca70162e1fb5b5"
+        },
+        "path_in_vcs": "crates/krilla-svg"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "46e865328d174b78fc778b845b026f8ca67f89cd",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/krilla-0.8.2/LICENSE_APACHE",
+        "THIRD_PARTY_LICENSES/dependencies/krilla-0.8.2/LICENSE_MIT"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/krilla-0.8.2/NOTICE.md"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE_APACHE",
+        "LICENSE_MIT",
+        "NOTICE.md"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE_APACHE": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+        "LICENSE_MIT": "63b1625f14ba62fb45f803b3d5d643f62bed7b31",
+        "NOTICE.md": "b4e73a7ca16b3eeb9edf4e4d06f8372d761c9382"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE_MIT and LICENSE_APACHE match the two alternatives of the declared MIT OR Apache-2.0 expression. NOTICE.md is the repository's acknowledgement of code adapted from resvg, typst, svg2pdf and vello, kept verbatim. krilla's package also ships icc/LICENSE (CC0-1.0) for its embedded ICC profiles, which attribution retains from the package itself."
+      ]
+    },
+    {
+      "name": "roman-numerals-rs",
+      "version": "3.1.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "c85cd47a33a4510b1424fe796498e174c6a9cf94e606460ef022a19f3e4ff85e",
+      "declared_license": "0BSD OR CC0-1.0",
+      "authors": [
+        "Adam Turner"
+      ],
+      "repository": "https://github.com/AA-Turner/roman-numerals",
+      "revision": "ec81337f99d8b557a6fce10f674c054050551444",
+      "path_in_vcs": "rust",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "ec81337f99d8b557a6fce10f674c054050551444"
+        },
+        "path_in_vcs": "rust"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "d01e27df70750d8a17eedde08896120ad0ba81ae",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/roman-numerals-rs-3.1.0/LICENCE.rst"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENCE.rst"
+      ],
+      "upstream_legal_blobs": {
+        "LICENCE.rst": "f320f922f74e2dea6d7dfb7dcea3c22990a68f77"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENCE.rst holds both alternatives of the declared 0BSD OR CC0-1.0 expression: the Zero-Clause BSD text with its copyright line, and the CC0 1.0 Universal text."
+      ]
+    },
+    {
+      "name": "wasmi",
+      "version": "1.1.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "2300d0f78cba12f14e29e8dd157ea64050c0a688179aefdb2050105805594a0c",
+      "declared_license": "MIT/Apache-2.0",
+      "authors": [
+        "Robin Freyler <robin.freyler@gmail.com>"
+      ],
+      "repository": "https://github.com/wasmi-labs/wasmi",
+      "revision": "8273dfb09d493971b7bb12fe614d740cdc857175",
+      "path_in_vcs": "crates/wasmi",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "8273dfb09d493971b7bb12fe614d740cdc857175"
+        },
+        "path_in_vcs": "crates/wasmi"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "47c5adf5b4f360a9601e1cdaede5214d3856ce2f",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-APACHE",
+        "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-MIT"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE-APACHE": "b35f96d23531d1d9108fdbfe418eba812d3f3fb7",
+        "LICENSE-MIT": "1399b075915d94e530b1aa7de1938139d713ab31"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE-MIT and LICENSE-APACHE match the two alternatives of the declared MIT/Apache-2.0 expression."
+      ]
+    },
+    {
+      "name": "wasmi_collections",
+      "version": "1.1.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "f8a8c42a2a76148d43097b1d7cc2a5bf33d5c23bd4dd69015fc887e311767884",
+      "declared_license": "MIT/Apache-2.0",
+      "authors": [
+        "Robin Freyler <robin.freyler@gmail.com>"
+      ],
+      "repository": "https://github.com/wasmi-labs/wasmi",
+      "revision": "8273dfb09d493971b7bb12fe614d740cdc857175",
+      "path_in_vcs": "crates/collections",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "8273dfb09d493971b7bb12fe614d740cdc857175"
+        },
+        "path_in_vcs": "crates/collections"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "87f3018289e44ecc41d3f34998d059c28e6a3d7a",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-APACHE",
+        "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-MIT"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE-APACHE": "b35f96d23531d1d9108fdbfe418eba812d3f3fb7",
+        "LICENSE-MIT": "1399b075915d94e530b1aa7de1938139d713ab31"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE-MIT and LICENSE-APACHE match the two alternatives of the declared MIT/Apache-2.0 expression."
+      ]
+    },
+    {
+      "name": "wasmi_core",
+      "version": "1.1.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "9013136083d988725953390bf668b64b7a218fabf26f8b913bbc59546b97ee27",
+      "declared_license": "MIT/Apache-2.0",
+      "authors": [
+        "Robin Freyler <robin.freyler@gmail.com>"
+      ],
+      "repository": "https://github.com/wasmi-labs/wasmi",
+      "revision": "8273dfb09d493971b7bb12fe614d740cdc857175",
+      "path_in_vcs": "crates/core",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "8273dfb09d493971b7bb12fe614d740cdc857175"
+        },
+        "path_in_vcs": "crates/core"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "16936ea6d1f3f87ed9e7bd1d0238266b936ce06a",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-APACHE",
+        "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-MIT"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE-APACHE": "b35f96d23531d1d9108fdbfe418eba812d3f3fb7",
+        "LICENSE-MIT": "1399b075915d94e530b1aa7de1938139d713ab31"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE-MIT and LICENSE-APACHE match the two alternatives of the declared MIT/Apache-2.0 expression."
+      ]
+    },
+    {
+      "name": "wasmi_ir",
+      "version": "1.1.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "ba1fa003f79156f406d62ef0e1464dc03e11ace37170e9fa7524299a75ad8f68",
+      "declared_license": "MIT/Apache-2.0",
+      "authors": [
+        "Robin Freyler <robin.freyler@gmail.com>"
+      ],
+      "repository": "https://github.com/wasmi-labs/wasmi",
+      "revision": "8273dfb09d493971b7bb12fe614d740cdc857175",
+      "path_in_vcs": "crates/ir",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "8273dfb09d493971b7bb12fe614d740cdc857175"
+        },
+        "path_in_vcs": "crates/ir"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "82cf659c8879e2b2df9f921dd44bb953d15fedf8",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-APACHE",
+        "THIRD_PARTY_LICENSES/dependencies/wasmi-1.1.0/LICENSE-MIT"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE-APACHE": "b35f96d23531d1d9108fdbfe418eba812d3f3fb7",
+        "LICENSE-MIT": "1399b075915d94e530b1aa7de1938139d713ab31"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE-MIT and LICENSE-APACHE match the two alternatives of the declared MIT/Apache-2.0 expression."
+      ]
+    },
+    {
+      "name": "wasmparser",
+      "version": "0.239.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "8c9d90bb93e764f6beabf1d02028c70a2156a6583e63ac4218dd07ef733368b0",
+      "declared_license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+      "authors": [
+        "Yury Delendik <ydelendik@mozilla.com>"
+      ],
+      "repository": "https://github.com/bytecodealliance/wasm-tools",
+      "revision": "35f8671bce74190ef0b00ce36c399b053b490374",
+      "path_in_vcs": "crates/wasmparser",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "35f8671bce74190ef0b00ce36c399b053b490374"
+        },
+        "path_in_vcs": "crates/wasmparser"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "275b6e2878a4dd44d327077705415f91b2c55cf9",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmparser-0.239.0/LICENSE-Apache-2.0_WITH_LLVM-exception",
+        "THIRD_PARTY_LICENSES/dependencies/wasmparser-0.239.0/LICENSE-APACHE",
+        "THIRD_PARTY_LICENSES/dependencies/wasmparser-0.239.0/LICENSE-MIT"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE-Apache-2.0_WITH_LLVM-exception",
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "upstream_legal_blobs": {
+        "LICENSE-Apache-2.0_WITH_LLVM-exception": "f9d81955f4bcb8f96a025e2ecc46f39ec536d465",
+        "LICENSE-APACHE": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+        "LICENSE-MIT": "31aa79387f27e730e33d871925e152e35e428031"
+      },
+      "notes": [
+        "The published package includes no license file. The repository's root legal files are preserved byte-for-byte at the crate's exact reported upstream revision and verified by Git blob SHA-1; the original manifest matches its Git blob there, and no other legal file sits in the crate's directory or its ancestors.",
+        "LICENSE-Apache-2.0_WITH_LLVM-exception, LICENSE-APACHE and LICENSE-MIT match the three alternatives of the declared Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT expression. The first is byte-identical to the wasmtime 50.0.1 LICENSE already collected."
+      ]
+    },
+    {
+      "name": "glidesort",
+      "version": "0.1.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "f2e102e6eb644d3e0b186fc161e4460417880a0a0b87d235f2e5b8fb30f2e9e0",
+      "declared_license": "MIT OR Apache-2.0",
+      "authors": [
+        "Orson Peters <orsonpeters@gmail.com>"
+      ],
+      "repository": "https://github.com/orlp/glidesort",
+      "revision": "c4df9518ec23a424a867b3d50967f0aaafe3c0fd",
+      "path_in_vcs": "",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c4df9518ec23a424a867b3d50967f0aaafe3c0fd"
+        },
+        "path_in_vcs": ""
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "eb9dce9626befd6d075dbdc077524f97daebf122",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/siphasher-1.0.3/LICENSE-APACHE.txt",
+        "THIRD_PARTY_LICENSES/dependencies/siphasher-1.0.3/LICENSE-MIT.txt"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/dependencies/glidesort-0.1.2/NOTICE"
+      ],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "inspected_ancestor_legal_paths": [],
+      "notes": [
+        "Neither the published package nor the repository at the reported revision (or its default branch) contains a license file. The README License section, kept verbatim as the notice, dual-licenses the crate under the Apache License, Version 2.0 and the MIT license.",
+        "The license texts are the canonical terms already collected for siphasher 1.0.3: the unmodified Apache-2.0 text from the Apache Software Foundation, re-fetched for this entry and byte-identical, and the MIT text extracted from the OSI page, whose copyright template stays unfilled. The manifest authors are preserved as author metadata, not inferred copyright ownership."
       ]
     }
   ]

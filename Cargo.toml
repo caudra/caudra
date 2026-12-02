@@ -84,6 +84,8 @@ workspace-hack.workspace = true
 [dev-dependencies]
 portable-pty = { workspace = true }
 async-lock = { workspace = true }
+caudra-office = { workspace = true }
+caudra-pdf = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
 test-case = { workspace = true }
 tokio-tungstenite = { workspace = true }
@@ -124,7 +126,9 @@ members = [
   "caudra-mattpocock",
   "caudra-mobile-transport",
   "caudra-models",
+  "caudra-office",
   "caudra-otel",
+  "caudra-pdf",
   "caudra-providers",
   "caudra-proxy",
   "caudra-pstack",
@@ -136,6 +140,7 @@ members = [
   "caudra-lua-macro",
   "caudra-terminal-host",
   "caudra-terminal-holder",
+  "caudra-typst",
   "caudra-ui",
   "caudra-workbench",
   "caudra-workcell",
@@ -153,6 +158,7 @@ members = [
   "workcell/crates/mcp-web",
   "workcell/crates/net",
   "workcell/crates/output-filter",
+  "workcell/crates/pdf-text",
   "workcell/crates/snapshot-store",
   "workcell/crates/source-icons",
   "workcell/crates/source-languages",
@@ -206,6 +212,7 @@ caudra-automation = { path = "caudra-automation" }
 caudra-storage = { path = "caudra-storage" }
 caudra-terminal-host = { path = "caudra-terminal-host" }
 caudra-terminal-holder = { path = "caudra-terminal-holder" }
+caudra-typst = { path = "caudra-typst" }
 caudra-ui = { path = "caudra-ui" }
 caudra-lua = { path = "caudra-lua" }
 caudra-config-macro = { path = "caudra-config-macro" }
@@ -222,7 +229,9 @@ caudra-emil = { path = "caudra-emil" }
 caudra-mattpocock = { path = "caudra-mattpocock" }
 caudra-mobile-transport = { path = "caudra-mobile-transport" }
 caudra-models = { path = "caudra-models" }
+caudra-office = { path = "caudra-office" }
 caudra-otel = { path = "caudra-otel" }
+caudra-pdf = { path = "caudra-pdf" }
 caudra-workbench = { path = "caudra-workbench" }
 caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
@@ -241,6 +250,7 @@ workcell-mcp-shell = { path = "workcell/crates/mcp-shell" }
 workcell-mcp-web = { path = "workcell/crates/mcp-web" }
 workcell-net = { path = "workcell/crates/net" }
 workcell-output-filter = { path = "workcell/crates/output-filter" }
+workcell-pdf-text = { path = "workcell/crates/pdf-text" }
 workcell-snapshot-store = { path = "workcell/crates/snapshot-store" }
 workcell-source-icons = { path = "workcell/crates/source-icons" }
 workcell-source-languages = { path = "workcell/crates/source-languages" }
@@ -394,7 +404,6 @@ hyper = { version = "1.12.0", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
 lru = "0.19.0"
 notify-8 = { package = "notify", version = "8.2.0", default-features = false, features = ["macos_kqueue"] }
-pdf_oxide = { version = "0.3.74", default-features = false }
 proptest = "1.11.0"
 wasm-encoder = "0.261"
 reqwest = { version = "0.13.4", default-features = false, features = ["http2", "json", "rustls", "socks", "stream"] }
@@ -410,6 +419,19 @@ zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
 ironcalc = "=0.9.1"
 bitcode = "0.6.9"
 quick-xml = "0.42.0"
+rayon = "1.12"
+tar = "0.4.46"
+hayro = { version = "=0.7.1", default-features = false }
+hayro-interpret = { version = "=0.7.0", default-features = false }
+kurbo = "=0.13.1"
+office_oxide = { version = "=0.1.15", default-features = false }
+typst = "=0.15.1"
+typst-assets = "=0.15.1"
+typst-kit = { version = "=0.15.1", default-features = false }
+typst-layout = "=0.15.1"
+typst-pdf = "=0.15.1"
+typst-render = "=0.15.1"
+typst-svg = "=0.15.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

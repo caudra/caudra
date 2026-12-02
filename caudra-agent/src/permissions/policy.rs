@@ -83,6 +83,20 @@ pub(super) const PROJECT_READ_TOOLS: &[&str] = &[
     "view_image",
 ];
 
+/// The file tools whose deny rules on a file also hold the tools that read files on their own,
+/// by the names rules give them and by their contracts.
+const FILE_READ_RULE_TOOLS: &[&str] = &["file_read", "read"];
+const FILE_READ_RULE_CONTRACTS: &[&str] = &["file.read.v1"];
+/// The file tools whose deny rules on a file also hold the tools that write files on their own.
+const FILE_WRITE_RULE_TOOLS: &[&str] = &[
+    "file_write",
+    "file_edit",
+    "file_apply_patch",
+    "write",
+    "edit",
+];
+const FILE_WRITE_RULE_CONTRACTS: &[&str] = &["file.write.v1", "file.edit.v1", "file.patch.v1"];
+
 /// Tools whose reach is fixed by their own construction rather than by an
 /// argument, so a scope would describe nothing a caller can steer.
 pub(super) const TRUSTED_UNSCOPED_TOOLS: &[&str] = &[
@@ -778,6 +792,72 @@ pub(super) fn compile_configured_rule(
     }))
 }
 
+/// Whether `tool` reads or writes files on its own, outside the file tools, so the denials those
+/// tools hold on a file hold it too.
+fn holds_file_denials(tool: &ToolKey) -> bool {
+    matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
+        && file_rule_access(tool).is_none()
+}
+
+/// The access to files that a configured rule of the file tool `tool` speaks for.
+fn file_rule_access(tool: &ToolKey) -> Option<PermissionResourceAccess> {
+    let ToolKey::Native(name) = tool else {
+        return None;
+    };
+    if FILE_READ_RULE_TOOLS.contains(&name.as_ref()) {
+        Some(PermissionResourceAccess::Read)
+    } else if FILE_WRITE_RULE_TOOLS.contains(&name.as_ref()) {
+        Some(PermissionResourceAccess::Write)
+    } else {
+        None
+    }
+}
+
+/// The access to files that a stored rule of the file tool `subject` speaks for.
+fn file_contract_access(subject: &PermissionSubject) -> Option<PermissionResourceAccess> {
+    let PermissionSubject::Native { owner, contract } = subject else {
+        return None;
+    };
+    if owner != WORKCELL_TOOL_OWNER {
+        None
+    } else if FILE_READ_RULE_CONTRACTS.contains(&contract.as_str()) {
+        Some(PermissionResourceAccess::Read)
+    } else if FILE_WRITE_RULE_CONTRACTS.contains(&contract.as_str()) {
+        Some(PermissionResourceAccess::Write)
+    } else {
+        None
+    }
+}
+
+/// The file tool's deny `rule` as it speaks to `request`: to its files and folders with `access`
+/// only, or `None` when it names none of them.
+fn file_denial(
+    mut rule: StructuredPermissionRule,
+    access: PermissionResourceAccess,
+    request: &PermissionRequest,
+) -> Option<StructuredPermissionRule> {
+    rule.resources.retain(|constraint| {
+        matches!(
+            constraint.kind,
+            PermissionResourceKind::File | PermissionResourceKind::Directory
+        ) && constraint
+            .access
+            .as_ref()
+            .is_none_or(|held| *held == access)
+    });
+    if rule.resources.is_empty() {
+        return None;
+    }
+    for constraint in &mut rule.resources {
+        constraint.access = Some(access.clone());
+    }
+    rule.subject = request.subject.clone();
+    rule.executor = request.executor.clone();
+    rule.arguments = PermissionArgumentConstraint::Unconstrained;
+    rule.family = None;
+    Some(rule)
+}
+
 /// One constraint per resource kind the request carries, because a configured
 /// rule names no kind of its own.
 ///
@@ -1355,6 +1435,10 @@ impl PermissionManager {
     ) -> Result<Vec<PolicyRule>, PermissionPolicyError> {
         let mut rules = self.applicable_structured_rules()?;
         rules.extend(self.configured_structured_rules(request, include_builtin_allows)?);
+        if holds_file_denials(&request.tool) {
+            let denials = self.file_tool_denials(request, &rules)?;
+            rules.extend(denials);
+        }
         if plan_scoped {
             rules.retain(|policy| {
                 policy.rule.effect != StructuredPermissionEffect::Allow
@@ -1365,6 +1449,62 @@ impl PermissionManager {
             });
         }
         Ok(rules)
+    }
+
+    /// The deny rules the file tools hold on files, as they speak to `request`: a configured or
+    /// plugin deny of `file_read` reaches its file reads, one of `file_write`, `file_edit` or
+    /// `file_apply_patch` its file writes, and so do the stored denials of those tools among
+    /// `rules`. A deny that names no file stays the file tool's own.
+    fn file_tool_denials(
+        &self,
+        request: &PermissionRequest,
+        rules: &[PolicyRule],
+    ) -> Result<Vec<PolicyRule>, PermissionPolicyError> {
+        let project = self.project_cwd();
+        let configured = self
+            .active_config_rules()
+            .into_iter()
+            .map(|rule| (RuleOrigin::Config, rule))
+            .chain(
+                self.plugin_rules
+                    .snapshot()
+                    .into_iter()
+                    .map(|rule| (RuleOrigin::Plugin, rule)),
+            );
+        let mut denials = Vec::new();
+        for (origin, rule) in configured {
+            let (Effect::Deny, Some(scope), Some(access)) = (
+                &rule.effect,
+                rule.scope.as_deref(),
+                file_rule_access(&rule.tool),
+            ) else {
+                continue;
+            };
+            let constraints = configured_constraints(Some(scope), None, request, &project)?;
+            let projected = StructuredPermissionRule {
+                subject: request.subject.clone(),
+                executor: request.executor.clone(),
+                resources: constraints,
+                arguments: PermissionArgumentConstraint::Unconstrained,
+                lifetime: PermissionLifetime::Project,
+                effect: StructuredPermissionEffect::Deny,
+                family: None,
+            };
+            denials.extend(
+                file_denial(projected, access, request).map(|rule| PolicyRule { origin, rule }),
+            );
+        }
+        denials.extend(rules.iter().filter_map(|policy| {
+            let access = file_contract_access(&policy.rule.subject)?;
+            (policy.rule.effect == StructuredPermissionEffect::Deny)
+                .then(|| file_denial(policy.rule.clone(), access, request))
+                .flatten()
+                .map(|rule| PolicyRule {
+                    origin: policy.origin,
+                    rule,
+                })
+        }));
+        Ok(denials)
     }
 
     pub(super) fn applicable_structured_rules(
@@ -1536,6 +1676,11 @@ mod tests {
         RuleOrigin, StructuredPermissionDecision, StructuredPermissionEffect, hex_encode,
         permission_rule_intersects_request,
     };
+    use crate::permissions::{
+        PermissionArgumentConstraint, PermissionResourceConstraint, PermissionResourceSelector,
+        PolicyRule, StructuredPermissionRule, filesystem_permission_resource,
+    };
+    use crate::tools::registry::{PermissionIntent, PermissionScopes};
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     #[cfg(unix)]
@@ -2377,6 +2522,112 @@ mod tests {
         );
         let request = legacy_request(&mgr, ToolKey::native("edit"), &[PLUGIN_EDIT_PATH]);
         assert!(denied_by_rule(&mgr, &request));
+    }
+
+    const OUTSIDE_DOCUMENT: &str = "/elsewhere/secret.docx";
+
+    /// A call of `tool` that touches [`OUTSIDE_DOCUMENT`] with `access`.
+    fn file_request(
+        manager: &PermissionManager,
+        tool: &str,
+        access: PermissionResourceAccess,
+    ) -> PermissionRequest {
+        let cwd = manager.project_cwd();
+        let resource = filesystem_permission_resource(
+            PermissionResourceKind::File,
+            Path::new(OUTSIDE_DOCUMENT),
+            access,
+            &cwd,
+        );
+        let intent = PermissionIntent::new(
+            PermissionScopes {
+                scopes: vec![OUTSIDE_DOCUMENT.to_owned()],
+                ..PermissionScopes::default()
+            },
+            vec![resource],
+            PermissionRisk::Low,
+        );
+        PermissionRequest::from_intent(
+            String::new(),
+            ToolKey::native(tool),
+            &intent,
+            serde_json::Value::Null,
+            &cwd,
+        )
+    }
+
+    fn file_rule(tool: &str, effect: Effect) -> PermissionRule {
+        PermissionRule {
+            tool: ToolKey::native(tool),
+            scope: Some(OUTSIDE_DOCUMENT.to_owned()),
+            effect,
+        }
+    }
+
+    #[test_case("file_read", "docs", PermissionResourceAccess::Read, true ; "a_read_deny_holds_a_read")]
+    #[test_case("file_read", "pdf", PermissionResourceAccess::Write, false ; "a_read_deny_leaves_a_write")]
+    #[test_case("file_write", "docs", PermissionResourceAccess::Write, true ; "a_write_deny_holds_a_write")]
+    #[test_case("file_edit", "typst", PermissionResourceAccess::Write, true ; "an_edit_deny_holds_a_write")]
+    #[test_case("file_write", "typst", PermissionResourceAccess::Read, false ; "a_write_deny_leaves_a_read")]
+    #[test_case("file_read", "view_image", PermissionResourceAccess::Read, false ; "a_tool_outside_the_family_keeps_its_own_rules")]
+    fn file_tool_denials_hold_the_tools_that_handle_files(
+        rule_tool: &str,
+        tool: &str,
+        access: PermissionResourceAccess,
+        denied: bool,
+    ) {
+        let manager = mgr_with(
+            make_config(vec![file_rule(rule_tool, Effect::Deny)]),
+            PathBuf::from(SHELL_WORKDIR),
+        );
+        let request = file_request(&manager, tool, access);
+        assert_eq!(denied_by_rule(&manager, &request), denied);
+    }
+
+    #[test]
+    fn file_tool_allows_never_cover_another_tool() {
+        let manager = mgr_with(
+            make_config(vec![file_rule("file_read", Effect::Allow)]),
+            PathBuf::from(SHELL_WORKDIR),
+        );
+        let request = file_request(&manager, "docs", PermissionResourceAccess::Read);
+        assert!(!allows_without_prompt(&manager, &request));
+    }
+
+    #[test]
+    fn a_stored_file_read_denial_holds_a_document_read() {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        let request = file_request(&manager, "docs", PermissionResourceAccess::Read);
+        let stored = PolicyRule {
+            origin: RuleOrigin::Project,
+            rule: StructuredPermissionRule {
+                subject: PermissionSubject::Native {
+                    owner: super::WORKCELL_TOOL_OWNER.into(),
+                    contract: "file.read.v1".into(),
+                },
+                executor: PermissionExecutorKind::Native,
+                resources: vec![PermissionResourceConstraint {
+                    kind: PermissionResourceKind::File,
+                    selector: PermissionResourceSelector::Exact {
+                        value: request.resources[0].value.clone(),
+                    },
+                    access: Some(PermissionResourceAccess::Read),
+                    protected: None,
+                    attributes: BTreeMap::new(),
+                }],
+                arguments: PermissionArgumentConstraint::Unconstrained,
+                lifetime: PermissionLifetime::Project,
+                effect: StructuredPermissionEffect::Deny,
+                family: None,
+            },
+        };
+        assert!(!permission_rule_intersects_request(&stored.rule, &request));
+        let denials = manager.file_tool_denials(&request, &[stored]).unwrap();
+        assert_eq!(denials.len(), 1);
+        assert!(permission_rule_intersects_request(
+            &denials[0].rule,
+            &request
+        ));
     }
 
     #[test]

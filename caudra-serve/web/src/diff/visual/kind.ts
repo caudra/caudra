@@ -4,14 +4,14 @@ import type { BinarySideName, BinarySource } from "#web/binary/source"
 import { choiceSetting, type ChoiceSetting } from "#web/lib/choice-setting"
 import { previewKind, type PreviewKind } from "@/media/model"
 
-/** The file kinds whose diff draws its sides: images, workbooks, and drawings. */
-export type VisualKindName = "image" | "sheet" | "drawing"
+/** The file kinds whose diff draws its sides: images, workbooks, drawings, and PDFs. */
+export type VisualKindName = "image" | "sheet" | "drawing" | "pdf"
 export const DIFF_MODES = ["visual", "summary", "source", "hex"] as const
 export type DiffMode = (typeof DIFF_MODES)[number]
 export const DIFF_MODE_LABELS: Record<DiffMode, string> = { visual: "Visual", summary: "Summary", source: "Source", hex: "Hex" }
 const MODE_KEY = "caudra-diff-view-"
 /** The preview kinds that draw as each visual kind. */
-const VISUAL_KINDS: Partial<Record<PreviewKind, VisualKindName>> = { image: "image", svg: "image", sheet: "sheet", drawing: "drawing" }
+const VISUAL_KINDS: Partial<Record<PreviewKind, VisualKindName>> = { image: "image", svg: "image", sheet: "sheet", drawing: "drawing", pdf: "pdf" }
 
 /** Both sides of a diff, null where the file is absent. */
 export type Sides<Side> = Record<BinarySideName, Side | null>
@@ -49,15 +49,17 @@ const MODE_SETTINGS: Record<VisualKindName, ChoiceSetting<DiffMode>> = {
   image: choiceSetting(`${MODE_KEY}image`, DIFF_MODES, "visual"),
   sheet: choiceSetting(`${MODE_KEY}sheet`, DIFF_MODES, "visual"),
   drawing: choiceSetting(`${MODE_KEY}drawing`, DIFF_MODES, "visual"),
+  pdf: choiceSetting(`${MODE_KEY}pdf`, DIFF_MODES, "visual"),
 }
 const useImageMode = MODE_SETTINGS.image.use
 const useSheetMode = MODE_SETTINGS.sheet.use
 const useDrawingMode = MODE_SETTINGS.drawing.use
+const usePdfMode = MODE_SETTINGS.pdf.use
 
 /** The mode this browser last chose for diffs of `kind`, Visual until one is chosen, and its
  * setter. Each kind's hook runs on every render, so a kind changing never changes their order. */
 export function useDiffMode(kind: VisualKindName): [DiffMode, (mode: DiffMode) => void] {
-  const modes: Record<VisualKindName, DiffMode> = { image: useImageMode(), sheet: useSheetMode(), drawing: useDrawingMode() }
+  const modes: Record<VisualKindName, DiffMode> = { image: useImageMode(), sheet: useSheetMode(), drawing: useDrawingMode(), pdf: usePdfMode() }
   return [modes[kind], MODE_SETTINGS[kind].set]
 }
 

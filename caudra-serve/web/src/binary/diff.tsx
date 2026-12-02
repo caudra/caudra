@@ -19,8 +19,8 @@ export const NO_PREVIEW = "No preview for this file type."
 export const LOADING = "Loading…"
 const PLAYED_KINDS: ReadonlySet<PreviewKind> = new Set(["audio", "video"])
 /** HTML never previews, nor does a drawing, which its viewer reads only as a stored version or a
- * worktree file. Images and workbooks draw in their visual diff instead. */
-const UNPREVIEWED_KINDS: ReadonlySet<PreviewKind> = new Set(["html", "drawing", "image", "svg", "sheet"])
+ * worktree file. Images, workbooks and PDFs draw in their visual diff instead. */
+const UNPREVIEWED_KINDS: ReadonlySet<PreviewKind> = new Set(["html", "drawing", "image", "svg", "sheet", "pdf"])
 /** Toolbar-sized options whose hit area still reaches 44px on a coarse pointer. */
 const OPTION = "h-7 px-2.5 text-xs pointer-coarse:min-h-11 pointer-coarse:px-3"
 const NOTE = "px-3 py-6 text-center text-xs text-muted-foreground"
@@ -132,7 +132,7 @@ function mediaItem(kind: PreviewKind, title: string, source: MediaSource): Media
   return { kind, title, source }
 }
 
-/** A side a media viewer shows: audio and video play from their URL, a PDF or a table opens
+/** A side a media viewer shows: audio and video play from their URL, and the rest open
  * in the viewer the source names it for. */
 function SidePreview({ source, kind, side, loaded }: { source: BinarySource; kind: PreviewKind; side: BinarySideName; loaded?: Loaded }) {
   const title = `${SIDE_LABELS[side]}: ${source.path}`

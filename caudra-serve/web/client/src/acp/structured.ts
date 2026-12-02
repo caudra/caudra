@@ -144,6 +144,30 @@ const imageSource = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("base64"), media_type: z.string(), data: z.string() }),
   z.strictObject({ type: z.literal("media"), media_type: z.string(), sha256: z.string(), bytes: count, width: count.optional(), height: count.optional() }),
 ])
+/** What a `typst` call did: `written` names the files a compilation or `new` wrote and `media` a
+ * compilation's versions, in the same order; `shown` names the pages a preview rendered and
+ * `previews` holds their images; `templates` lists what `templates` found. */
+const typstOutputSchema = z.strictObject({
+  action: z.enum(["compile", "check", "preview", "templates", "new"]), path: z.string(), written: strings.optional(), media: z.array(storedMediaSchema).optional(),
+  pages: count, shown: z.array(count).optional(), previews: z.array(imageSource).optional(),
+  templates: z.array(z.strictObject({ name: z.string(), description: z.string(), source: z.enum(["builtin", "user", "project"]) })).optional(),
+  errors: count, warnings: count, text: z.string(),
+})
+/** What a `pdf` call did: `other` is a diff's second PDF, `written` names the images `images` wrote and
+ * `media` their versions, `shown` names the pages a render drew and `previews` holds their images. */
+const pdfOutputSchema = z.strictObject({
+  action: z.enum(["info", "text", "render", "images", "diff"]), path: z.string(), other: z.string().optional(), pages: count,
+  written: strings.optional(), media: z.array(storedMediaSchema).optional(), shown: z.array(count).optional(),
+  previews: z.array(imageSource).optional(), changed_ratio: z.number().optional(), text: z.string(),
+})
+/** What a `docs` call did: `to` is what `read` gave or `convert` wrote, `written` the file `convert`
+ * wrote; the counts are what `info` found, the lines `read` gave, or the pages of a PDF. */
+const docsOutputSchema = z.strictObject({
+  action: z.enum(["info", "read", "convert"]), path: z.string(), format: z.enum(["docx", "doc", "pptx", "ppt", "xlsx", "xls"]),
+  to: z.enum(["markdown", "text", "pdf"]).optional(), written: z.string().optional(), pages: count.optional(),
+  slides: count.optional(), sheets: count.optional(), lines: count.optional(), comments: count.optional(),
+  changes: count.optional(), cut: z.boolean().optional(), text: z.string(),
+})
 
 export const toolOutputSchema = z.union([
   z.strictObject({ Plain: textOutput }), z.strictObject({ Markdown: textOutput }), z.strictObject({ ReadDir: textOutput }),
@@ -169,6 +193,9 @@ export const toolOutputSchema = z.union([
   z.strictObject({ HtmlRender: htmlRenderSchema }),
   z.strictObject({ Sheet: sheetOutputSchema }),
   z.strictObject({ Drawing: drawingOutputSchema }),
+  z.strictObject({ Typst: typstOutputSchema }),
+  z.strictObject({ Pdf: pdfOutputSchema }),
+  z.strictObject({ Docs: docsOutputSchema }),
   z.strictObject({ Tasks: z.array(taskCardSchema) }),
   z.strictObject({ Peers: peers }), z.strictObject({ Mcp: mcpOutput }), z.strictObject({ Code: codeOutput }),
 ])

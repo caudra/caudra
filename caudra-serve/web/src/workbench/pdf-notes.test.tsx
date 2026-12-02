@@ -79,7 +79,9 @@ function FakeViewer(props: ComponentProps<typeof PdfViewer>) {
   }, [version])
   return <div>{actions}</div>
 }
-void mock.module("#web/media/pdf-viewer", () => ({ default: FakeViewer }))
+/** Bun keeps one mock of a module across test files and cannot add exports to it, so every mock of
+ * the viewer names the same exports. */
+void mock.module("#web/media/pdf-viewer", () => ({ default: FakeViewer, PdfPage: () => null }))
 
 beforeEach(() => {
   viewer = null

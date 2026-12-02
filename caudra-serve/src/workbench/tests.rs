@@ -79,9 +79,13 @@ mod hunk;
 mod intel;
 mod merge;
 mod overview;
+#[cfg(debug_assertions)]
+mod pdfs;
 mod preview;
 #[cfg(debug_assertions)]
 mod sheets;
+#[cfg(debug_assertions)]
+mod typst;
 mod upload;
 mod write_bytes;
 

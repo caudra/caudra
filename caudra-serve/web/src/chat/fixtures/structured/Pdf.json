@@ -1,0 +1,12 @@
+{
+  "output": {
+    "Pdf": {
+      "action": "diff",
+      "path": "/project/report.pdf",
+      "other": "/project/report-v2.pdf",
+      "pages": 3,
+      "changed_ratio": 0.25,
+      "text": "Compared report.pdf with report-v2.pdf: 1 of 3 pages changed, 25.0% of their area."
+    }
+  }
+}

@@ -118,6 +118,13 @@ impl WebToolDependencies {
         self
     }
 
+    /// Has `webfetch` read PDFs with `pdf`, such as a reader the host isolates.
+    #[must_use]
+    pub fn with_pdf_extractor(mut self, pdf: Arc<dyn PdfExtractor>) -> Self {
+        self.pdf = pdf;
+        self
+    }
+
     #[must_use]
     pub fn with_source_icons_enabled(mut self, enabled: bool) -> Self {
         self.source_icons_enabled = enabled;

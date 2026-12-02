@@ -6,15 +6,17 @@ use std::{
 use tokio::sync::Mutex;
 
 use crate::{
-    FileResource, FileResourceAccess, FilesystemError, FilesystemLimits,
+    DocumentExtractor, FileResource, FileResourceAccess, FilesystemError, FilesystemLimits,
     path_policy::RootPathPolicy,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct FilesystemCore {
     pub(crate) policy: RootPathPolicy,
     pub(crate) allow_write: bool,
     pub(crate) limits: FilesystemLimits,
+    /// Converts the documents `file_read` shows as Markdown; none reads them as binary files.
+    pub(crate) documents: Option<Arc<dyn DocumentExtractor>>,
     /// All mutating calls through one clone share this lock. Planning belongs
     /// inside the critical section so a preview and commit cannot observe two
     /// different states due to another call from the same tool group.
@@ -33,6 +35,7 @@ impl FilesystemCore {
             policy,
             allow_write,
             limits,
+            documents: None,
             mutation: Arc::new(Mutex::new(())),
         })
     }
@@ -48,6 +51,7 @@ impl FilesystemCore {
             policy,
             allow_write,
             limits,
+            documents: None,
             mutation: Arc::new(Mutex::new(())),
         })
     }

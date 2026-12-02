@@ -30,6 +30,7 @@ impl FilesystemCore {
                 "No changes to apply: strings are identical",
             ));
         }
+        self.refuse_document(file_path, true).await?;
         let snapshot =
             read_text_snapshot_required(file_path, self.limits.max_file_bytes, token).await?;
         let old_content = &snapshot.content;

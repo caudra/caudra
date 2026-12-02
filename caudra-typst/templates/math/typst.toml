@@ -1,0 +1,14 @@
+[package]
+name = "math"
+version = "0.1.0"
+entrypoint = "template/main.typ"
+authors = ["Caudra"]
+license = "Apache-2.0"
+description = "A math cheat sheet: the common constructs of Typst math, each with the LaTeX it replaces."
+keywords = ["math", "latex"]
+categories = ["text"]
+compiler = "0.15.1"
+
+[template]
+path = "template"
+entrypoint = "main.typ"

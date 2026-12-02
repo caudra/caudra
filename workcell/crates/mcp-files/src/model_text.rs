@@ -49,6 +49,7 @@ impl ModelText for FileReadOutput {
                 total_lines,
                 truncated,
                 limit_clamped_to,
+                read_only_notice,
                 ..
             } => {
                 let notices = limit_clamped_to
@@ -66,7 +67,10 @@ impl ModelText for FileReadOutput {
                     }
                     text.push_str(&notice);
                 }
-                text
+                match read_only_notice {
+                    Some(notice) => Cow::Owned(format!("{notice}\n\n{text}")),
+                    None => text,
+                }
             }
             Self::Directory { entries, .. } => Cow::Owned(entries.join("\n")),
         }

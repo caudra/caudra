@@ -8,7 +8,7 @@ import { EditBody } from "#web/chat/tools/bodies/edit"
 import type { BodyProps } from "#web/chat/tools/bodies/kit"
 import { kindOf, type OutputKind, type OutputOf } from "@/chat/tools/output"
 import { McpBody } from "#web/chat/tools/bodies/mcp"
-import { DrawingBody, HtmlBody, ImageBody, SavedImageBody, SheetBody } from "#web/chat/tools/bodies/media"
+import { DocsBody, DrawingBody, HtmlBody, ImageBody, PdfBody, SavedImageBody, SheetBody, TypstBody } from "#web/chat/tools/bodies/media"
 import { FallbackBody } from "#web/chat/tools/bodies/output"
 import { IndexBody, ReadCodeBody } from "#web/chat/tools/bodies/read"
 import { GraphBody, GrepBody } from "#web/chat/tools/bodies/search"
@@ -51,6 +51,9 @@ const OUTPUTS: { [K in OutputKind]: OutputEntry<K> } = {
   HtmlRender: { label: "Rendered page", Body: HtmlBody },
   Sheet: { label: "Spreadsheet", Body: SheetBody, place: ({ path }) => ({ file: path }) },
   Drawing: { label: "Drawing", Body: DrawingBody, place: ({ path }) => ({ file: path }) },
+  Typst: { label: "Typst", Body: TypstBody, place: ({ path }) => ({ file: path }) },
+  Pdf: { label: "PDF", Body: PdfBody, place: ({ path }) => ({ file: path }) },
+  Docs: { label: "Document", Body: DocsBody, place: ({ path }) => ({ file: path }) },
   Tasks: { label: "Tasks", Body: TasksBody },
   Peers: { label: "Peers", Body: PeersBody },
   Mcp: { label: "MCP", Body: McpBody },

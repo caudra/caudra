@@ -44,7 +44,10 @@ use crate::autopilot::{
 use crate::code::drawing::DrawingOutput;
 use crate::code::hosted::Observed;
 use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
+use crate::code::office::DocsOutput;
+use crate::code::pdf::PdfOutput;
 use crate::code::sheet::SheetOutput;
+use crate::code::typst::TypstOutput;
 use crate::decisions::{DecisionNote, PendingDecision};
 use crate::mcp::kind::McpServerKind;
 use crate::mcp::output::McpOutput;
@@ -2408,6 +2411,15 @@ pub enum ToolOutput {
     /// What a `drawing` call did to a drawing; [`crate::code::drawing::output`] describes the
     /// shape.
     Drawing(DrawingOutput),
+    /// What a `typst` call compiled, checked or previewed; [`crate::code::typst::output`]
+    /// describes the shape.
+    Typst(TypstOutput),
+    /// What a `pdf` call read, rendered, wrote or compared; [`crate::code::pdf::output`]
+    /// describes the shape.
+    Pdf(PdfOutput),
+    /// What a `docs` call read, inspected or converted; [`crate::code::office::output`]
+    /// describes the shape.
+    Docs(DocsOutput),
     Tasks(TaskOutput),
     Peers(PeerOutput),
     /// An MCP tool's answer, block by block.
@@ -2526,6 +2538,19 @@ impl ToolOutput {
                 follows: sheet.follows,
             }),
             _ => None,
+        }
+    }
+
+    /// The images the model sees after this output's result: a viewed image, a preview's pages,
+    /// and the latest of those the hosted calls of a `code` run made, in the order the calls were
+    /// made.
+    pub fn images(&self) -> Vec<&ImageSource> {
+        match self {
+            Self::Image { source, .. } => vec![source],
+            Self::Typst(output) => output.previews.iter().collect(),
+            Self::Pdf(output) => output.previews.iter().collect(),
+            Self::Code(run) => run.images().0,
+            _ => Vec::new(),
         }
     }
 
@@ -2667,6 +2692,9 @@ impl ToolOutput {
             }
             Self::Environment { headline, .. } => Some(headline.clone().into()),
             Self::Drawing(output) => output.annotation().map(Into::into),
+            Self::Typst(output) => Some(output.annotation().into()),
+            Self::Pdf(output) => Some(output.annotation().into()),
+            Self::Docs(output) => Some(output.annotation().into()),
             Self::Mcp(output) => output.annotation(scale),
             Self::Code(output) => match (
                 output.annotation(),
@@ -3028,6 +3056,9 @@ impl ToolOutput {
             }
             Self::Sheet(output) => output.text.clone(),
             Self::Drawing(output) => output.text.clone(),
+            Self::Typst(output) => output.text.clone(),
+            Self::Pdf(output) => output.text.clone(),
+            Self::Docs(output) => output.text.clone(),
             Self::HtmlRender { media, title, .. } => json!({
                 "media": media, "url": crate::tools::native::html_render::url(media), "title": title
             })
@@ -3350,7 +3381,7 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
         }
         let mut result_content = r.model_output.take().unwrap_or_else(|| r.output.as_text());
         append_model_suffix(&mut result_content, r.model_suffix());
-        if let ToolOutput::Image { source, .. } = &r.output {
+        for source in r.output.images() {
             images.push(ContentBlock::Image {
                 source: source.clone(),
             });

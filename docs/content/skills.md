@@ -22,7 +22,7 @@ Project skills work the same way at each level of the walk from the session's di
 
 The `.claude`, `.opencode` and `.agents` directories are there so skills you already wrote for other agents keep working. Once you make a `.caudra/skills/` next to them, they stop being read. An empty `~/.config/caudra/skills/` counts as existing, so it switches the compatibility directories off. Delete it if you want them back.
 
-A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `caudra-automation-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
+A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `caudra-automation-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
 
 Run `caudra skills --dirs` or `/skills` to see every candidate directory and which one won.
 
@@ -93,6 +93,20 @@ It is on by default. It holds this manual as it was when your binary was built, 
 An address follows the site URL: a link to `/docs/permissions/#plan-mode` is `caudra-docs/permissions#plan-mode`. A search ignores case and matches inside words, so `config` finds `configuration`. A misspelt word of five or more letters also matches the closest words in the docs, and the result names the correction.
 
 Until the agent loads it, the skill costs one line in the `skill` tool's list. `/context` and `/skills` count every page and search it loads under `caudra-docs`. Nothing is written to disk, so the skill works the same in remote workspaces, headless runs and subagents. [`/docs`](/docs/commands/#docs) shows you the same pages in the TUI.
+
+### typst
+
+It is on by default. It teaches the agent to write [Typst](https://typst.app) 0.15.1, the version the [`typst` calls in `code`](/docs/code/#tools-reached-from-code) compile: markup, code and math syntax, set and show rules, tables, bibliographies, a LaTeX-to-Typst table, and the errors agents hit most often with their fixes. Seven complete templates and a guide to rebuilding a PDF load as pages:
+
+| Load | You get |
+|---|---|
+| `typst` | the guide and the list of templates |
+| `typst/report` | a report with a title page, contents, figures, tables and a bibliography |
+| `typst/letter`, `typst/invoice`, `typst/cv` | a business letter, an invoice that computes its totals, a one-page CV |
+| `typst/slides`, `typst/paper`, `typst/math` | a 16:9 slide deck, a two-column paper, a math cheat sheet |
+| `typst/from-pdf` | how to [rebuild a PDF as Typst](/docs/documents/#rebuild-a-pdf-as-typst), checked against the original with `pdf.diff` |
+
+Caudra's test suite compiles every Typst example in the skill and its pages with the built-in fonts, and fails on any error or warning.
 
 ### caudra-automation-dev
 
@@ -207,7 +221,7 @@ Caudra translates the skills and adapts them to how it works:
 
 ### knowledge-work
 
-It is off by default. [knowledge-work](https://github.com/anthropics/knowledge-work-plugins) is Anthropic's set of skills for work outside code, bundled under its Apache-2.0 license. Caudra ships the 178 skills of 15 areas. It leaves out the plugins that build Cowork plugins or view PDFs inside Cowork, and the partner-built ones. `knowledge_work = true` adds two things:
+It is on by default. [knowledge-work](https://github.com/anthropics/knowledge-work-plugins) is Anthropic's set of skills for work outside code, bundled under its Apache-2.0 license. Caudra ships the 178 skills of 15 areas. It leaves out the plugins that build Cowork plugins or view PDFs inside Cowork, and the partner-built ones. The pack adds two things, and `knowledge_work = false` removes both:
 
 - The `knowledge-work` skill, one line in the `skill` tool's list. Its description names the work that makes the agent reach for it, such as call prep, a contract review or a month-end close.
 - A `/knowledge-work:<area>-<skill>` command for each skill you can start. `/knowledge-work:sales-call-prep Acme, tomorrow at 10` tells the agent to load `knowledge-work/sales/call-prep` and follow it for that request.
@@ -250,10 +264,11 @@ Each builtin has a switch under `plugins.skill`:
 automation_dev = true
 docs = false
 emil = true
-knowledge_work = true
+knowledge_work = false
 mattpocock = true
 plugin_dev = true
 pstack = true
+typst = false
 ```
 
-`automation_dev` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.
+`automation_dev` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `typst = false` removes the skill, and the `typst` calls in `code` keep working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.
