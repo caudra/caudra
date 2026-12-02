@@ -32,13 +32,14 @@ use std::io::Write as _;
 use std::mem;
 
 use memchr::memmem::Finder;
+use office_oxide::core::markdown::escape_text;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::package::Package;
-use crate::{MAX_XML_DEPTH, OfficeError};
+use crate::{MAX_XML_DEPTH, OfficeError, Output};
 
 const PACKAGE_RELATIONSHIPS: &str = "_rels/.rels";
 const CONTENT_TYPES: &str = "[Content_Types].xml";
@@ -145,6 +146,19 @@ const RANGE_OPEN: &str = "{==";
 const RANGE_CLOSE: &str = "==}";
 const COMMENT_OPEN: &str = "{>>";
 const COMMENT_CLOSE: &str = "<<}";
+/// Each CriticMarkup delimiter, and it as text in a note: with a backslash before its brace.
+const CRITIC_DELIMITERS: &[(&str, &str)] = &[
+    ("{++", "\\{++"),
+    ("{--", "\\{--"),
+    ("{==", "\\{=="),
+    ("{>>", "\\{>>"),
+    ("{~~", "\\{~~"),
+    ("++}", "++\\}"),
+    ("--}", "--\\}"),
+    ("==}", "==\\}"),
+    ("<<}", "<<\\}"),
+    ("~~}", "~~\\}"),
+];
 const PARAGRAPH_BREAK: &str = "\n\n";
 const COMMENT_SEPARATOR: &str = " ";
 
@@ -436,9 +450,9 @@ impl Marked {
 }
 
 impl Marks {
-    /// `converted`, what office_oxide made of a marked document, with each marker replaced by
-    /// what it stands for, and the comments no marker placed after it.
-    pub(crate) fn render(&self, converted: &str) -> String {
+    /// `converted`, what office_oxide made of a marked document as `output`, with each marker
+    /// replaced by what it stands for, and the comments no marker placed after it.
+    pub(crate) fn render(&self, converted: &str, output: Output) -> String {
         let mut rendered = String::with_capacity(converted.len());
         let mut replies = vec![Vec::new(); self.comments.len()];
         for (index, comment) in self.comments.iter().enumerate() {
@@ -453,18 +467,20 @@ impl Marks {
                 Token::Marker(Marker::Open(index)) => {
                     rendered.push_str(self.changes[index].kind.open());
                 }
-                Token::Marker(Marker::Close(index)) => self.changes[index].close(&mut rendered),
+                Token::Marker(Marker::Close(index)) => {
+                    self.changes[index].close(&mut rendered, output);
+                }
                 Token::Marker(Marker::RangeStart(index)) if self.starts_thread(index) => {
                     rendered.push_str(RANGE_OPEN);
                 }
                 Token::Marker(Marker::RangeEnd(index)) if self.starts_thread(index) => {
                     rendered.push_str(RANGE_CLOSE);
-                    self.thread(&mut rendered, index, &replies, &mut shown);
+                    self.thread(&mut rendered, index, &replies, &mut shown, output);
                 }
                 Token::Marker(Marker::Reference(index))
                     if self.starts_thread(index) && !shown[index] =>
                 {
-                    self.thread(&mut rendered, index, &replies, &mut shown);
+                    self.thread(&mut rendered, index, &replies, &mut shown, output);
                 }
                 Token::Marker(_) => {}
             }
@@ -472,7 +488,7 @@ impl Marks {
         for index in 0..self.comments.len() {
             if self.starts_thread(index) && !shown[index] {
                 rendered.push_str(PARAGRAPH_BREAK);
-                self.thread(&mut rendered, index, &replies, &mut shown);
+                self.thread(&mut rendered, index, &replies, &mut shown, output);
             }
         }
         rendered
@@ -557,9 +573,10 @@ impl Marks {
         index: usize,
         replies: &[Vec<usize>],
         shown: &mut [bool],
+        output: Output,
     ) {
         for &comment in [index].iter().chain(&replies[index]) {
-            self.comments[comment].show(rendered, comment != index);
+            self.comments[comment].show(rendered, comment != index, output);
             shown[comment] = true;
         }
     }
@@ -622,10 +639,12 @@ impl Change {
         self.kind == other.kind && self.author == other.author && self.day == other.day
     }
 
-    /// Who made the change and when, as far as the file says.
-    fn attribution(&self) -> Option<String> {
+    /// Who made the change and when, as far as the file says, shown as `output`.
+    fn attribution(&self, output: Output) -> Option<String> {
         let verb = self.kind.verb();
-        match (&self.author, &self.day) {
+        let author = self.author.as_deref().map(|author| shown(author, output));
+        let day = self.day.as_deref().map(|day| shown(day, output));
+        match (author, day) {
             (Some(author), Some(day)) => Some(format!("{verb} by {author}, {day}")),
             (Some(author), None) => Some(format!("{verb} by {author}")),
             (None, Some(day)) => Some(format!("{verb} on {day}")),
@@ -633,23 +652,43 @@ impl Change {
         }
     }
 
-    fn close(&self, rendered: &mut String) {
+    fn close(&self, rendered: &mut String, output: Output) {
         rendered.push_str(self.kind.close());
-        if let Some(attribution) = self.attribution() {
+        if let Some(attribution) = self.attribution(output) {
             let _ = write!(rendered, "{COMMENT_OPEN}{attribution}{COMMENT_CLOSE}");
         }
     }
 }
 
 impl Comment {
-    fn show(&self, rendered: &mut String, reply: bool) {
-        let _ = match (&self.author, reply) {
+    fn show(&self, rendered: &mut String, reply: bool, output: Output) {
+        let author = self.author.as_deref().map(|author| shown(author, output));
+        let _ = match (author, reply) {
             (Some(author), true) => write!(rendered, "{COMMENT_OPEN}{author}{REPLY}: "),
             (Some(author), false) => write!(rendered, "{COMMENT_OPEN}{author}: "),
             (None, _) => write!(rendered, "{COMMENT_OPEN}"),
         };
-        let _ = write!(rendered, "{}{COMMENT_CLOSE}", self.text);
+        let _ = write!(rendered, "{}{COMMENT_CLOSE}", shown(&self.text, output));
     }
+}
+
+/// `text` from the file as a note shows it as `output`: on one line, escaped in Markdown as
+/// office_oxide escapes a document's text, so that it cannot end a table cell, a code span or the
+/// note, and with a backslash before the brace of each CriticMarkup delimiter it holds.
+fn shown(text: &str, output: Output) -> String {
+    let line = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(COMMENT_SEPARATOR);
+    let escaped = match output {
+        Output::Markdown => escape_text(&line),
+        Output::Text => line,
+    };
+    CRITIC_DELIMITERS
+        .iter()
+        .fold(escaped, |text, (delimiter, defused)| {
+            text.replace(delimiter, defused)
+        })
 }
 
 impl Marker {
@@ -795,13 +834,6 @@ fn comments(
             }
             _ => {}
         }
-    }
-    for comment in &mut comments {
-        comment.text = comment
-            .text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(COMMENT_SEPARATOR);
     }
     if let Some((part, extended)) = extended {
         thread(&mut comments, &parents(part, extended)?);

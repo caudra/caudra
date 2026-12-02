@@ -270,7 +270,7 @@ pub fn convert(bytes: Vec<u8>, format: Format, output: Output) -> Result<String,
         Output::Text => document.plain_text(),
     };
     let converted = match marks {
-        Some(marks) => marks.render(&converted),
+        Some(marks) => marks.render(&converted, output),
         None => converted,
     };
     match converted.len() as u64 > MAX_OUTPUT_BYTES {

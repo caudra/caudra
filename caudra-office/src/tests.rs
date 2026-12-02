@@ -8,6 +8,11 @@ use super::*;
 
 /// Made with LibreOffice 26.8.3 from `review.fodt`: two comments, one insertion, one deletion.
 const REVIEW: &[u8] = include_bytes!("../fixtures/review.docx");
+/// Made from `review.docx` with its main part and comments part written by hand: a comment in a
+/// table cell that holds `|`; one across two paragraphs by an author whose name holds a line break
+/// and a code fence, with CriticMarkup closers in its text; one whose range ends between
+/// paragraphs; and an insertion by an author like the first around a deletion.
+const REVIEW_EDGES: &[u8] = include_bytes!("../fixtures/review-edges.docx");
 /// Made with LibreOffice 26.8.3 from `rich.fodt`, as DOCX and as Word 97: headings, lists, a
 /// table, an image, notes and a link.
 const RICH_DOCX: &[u8] = include_bytes!("../fixtures/rich.docx");
@@ -141,6 +146,15 @@ fn neighbouring_changes_by_one_person_read_as_one() {
         "{markdown}"
     );
     assert_eq!(markdown.matches("{--").count(), 2, "{markdown}");
+}
+
+#[test_case(Output::Markdown, "| Hosting | {==EUR 40==}{>>Carol Counsel: per month \\| per seat<<} |" ; "a_table_cell_in_markdown")]
+#[test_case(Output::Markdown, "{>>Eve \\`\\`\\`x: Does this close \\<\\<} early? ==\\} too<<}" ; "closers_and_a_fence_in_markdown")]
+#[test_case(Output::Markdown, "{>>inserted by Fay \\`\\`\\`y, 2026-11-30<<}" ; "a_change_author_in_markdown")]
+#[test_case(Output::Text, "{>>Eve ```x: Does this close <<\\} early? ==\\} too<<}" ; "closers_in_text")]
+fn notes_cannot_break_out_of_where_they_stand(output: Output, note: &str) {
+    let converted = convert(REVIEW_EDGES.to_vec(), Format::Docx, output).unwrap();
+    assert!(converted.contains(note), "{converted}");
 }
 
 #[test]
