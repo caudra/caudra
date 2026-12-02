@@ -120,6 +120,7 @@ members = [
   "caudra-files",
   "caudra-grab",
   "caudra-graph",
+  "caudra-graph-index",
   "caudra-h3",
   "caudra-highlight",
   "caudra-integrations",
@@ -239,6 +240,7 @@ caudra-office = { path = "caudra-office" }
 caudra-otel = { path = "caudra-otel" }
 caudra-pdf = { path = "caudra-pdf" }
 caudra-graph = { path = "caudra-graph" }
+caudra-graph-index = { path = "caudra-graph-index" }
 caudra-workbench = { path = "caudra-workbench" }
 caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
@@ -441,6 +443,8 @@ typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
 typst-render = "=0.15.1"
 typst-svg = "=0.15.1"
+# 0.7 makes `Config` fields private. `parallel` starts a rayon pool, and the default `embedded` brings Tokio.
+grafeo = { version = "=0.6.3", default-features = false, features = ["gql", "vector-index", "text-index", "hybrid-search", "algos", "spill"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -73,7 +73,7 @@ pub enum Reason {
     ReservedIdPrefix,
     #[error("a conflict id must start with '!'")]
     ConflictIdPrefix,
-    #[error("unresolved merge conflict: resolve it and delete the conflict record")]
+    #[error("this merge conflict is unresolved. Resolve it and delete the conflict record")]
     UnresolvedConflict,
     #[error("duplicate id (first on line {first_line})")]
     DuplicateId { first_line: usize },
@@ -81,7 +81,7 @@ pub enum Reason {
         "a typed value has exactly a string \"@value\" and one string \"@type\" or \"@language\""
     )]
     TypedValueShape,
-    #[error("unknown value type \"{0}\" (known: date, datetime, decimal, duration)")]
+    #[error("unknown value type \"{0}\". Use date, datetime, decimal or duration")]
     UnknownDatatype(String),
     #[error("vectors and embeddings are derived data and never stored in a .cgraph file")]
     VectorValue,
