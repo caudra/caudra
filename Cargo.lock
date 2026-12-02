@@ -1534,7 +1534,7 @@ dependencies = [
 name = "caudra-graph"
 version = "0.2.0-preview.17"
 dependencies = [
- "jiff",
+ "jiff 0.2.38",
  "ryu",
  "test-case",
  "thiserror 2.0.21",

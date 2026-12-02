@@ -25,6 +25,8 @@ use caudra_agent::code::office::engine as office_engine;
 use caudra_agent::code::pdf::engine as pdf_engine;
 use caudra_agent::code::sheet::engine as sheet_engine;
 use caudra_agent::code::typst::engine as typst_engine;
+#[cfg(debug_assertions)]
+use caudra_agent::engine::session::testing as session_test_engine;
 use caudra_config::FeatureFlags;
 use caudra_config::settings::CommandLine;
 use caudra_files::scm::engine as git_engine;
@@ -56,6 +58,10 @@ const PROMPT_HINT: &str = "tip: to open a session with a message, use `caudra --
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> ExitCode {
+    #[cfg(debug_assertions)]
+    if let Some(code) = session_test_engine::run_if_asked() {
+        return code;
+    }
     if let Some(code) = sheet_engine::run_if_asked()
         .or_else(typst_engine::run_if_asked)
         .or_else(pdf_engine::run_if_asked)

@@ -971,6 +971,13 @@ impl Group {
     }
 }
 
+/// A job holding `child` that kills it once the handle given back closes,
+/// as it does when this process ends.
+#[cfg(windows)]
+pub fn killed_on_close(child: &Child) -> io::Result<OwnedHandle> {
+    Group::confine(child).map(|group| group.0)
+}
+
 /// Holds this process to `bytes` of committed memory from now on, through a
 /// job it joins on the first call, so a commit past the cap fails. A later
 /// call lowers the cap and never raises it.

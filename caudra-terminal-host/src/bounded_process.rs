@@ -16,14 +16,14 @@ use thiserror::Error;
 use tracing::warn;
 use wait_timeout::ChildExt;
 
-#[cfg(windows)]
-pub use apart::cap_memory;
 use apart::{CHUNK, keep_end};
 pub use apart::{
     GroupHandle, MAX_IN_FLIGHT, OUTPUT_LIMIT, ProcessGroups, STDERR_TAIL, run_apart, run_detached,
 };
 #[cfg(debug_assertions)]
 pub use apart::{KillsIgnored, stderr_tail_of};
+#[cfg(windows)]
+pub use apart::{cap_memory, killed_on_close};
 
 /// How often [`run_fed`] asks whether to stop the process it waits for.
 const STOP_CHECK: Duration = Duration::from_millis(50);
@@ -202,8 +202,19 @@ pub fn close_inherited_descriptors() -> io::Result<()> {
     Ok(())
 }
 
+/// The status of `child` once it exits within `within`, or once it is killed after.
+pub fn reap_within(child: &mut Child, within: Duration) -> io::Result<ExitStatus> {
+    if let Some(status) = child.wait_timeout(within)? {
+        return Ok(status);
+    }
+    if let Err(error) = child.kill() {
+        warn!(%error, "failed to stop child");
+    }
+    child.wait()
+}
+
 /// The last [`STDERR_TAIL`] bytes `pipe` carries, read to its end.
-fn tail(pipe: Option<ChildStderr>) -> Vec<u8> {
+pub fn tail(pipe: Option<ChildStderr>) -> Vec<u8> {
     let mut tail = Vec::new();
     let Some(mut pipe) = pipe else {
         return tail;
