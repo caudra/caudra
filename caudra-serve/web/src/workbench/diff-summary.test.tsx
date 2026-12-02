@@ -7,7 +7,7 @@ import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { workbenchClient } from "@/workbench/client"
 import type { DiffQuery } from "@/workbench/schema"
-import { summaryBlock, summaryName } from "@/workbench/summary"
+import { SENT_SUMMARY_NAME, summaryBlock, summaryName } from "@/workbench/summary"
 import { ADD_SUMMARY, COPY_SUMMARY, SUMMARIZING } from "#web/media/summary-words"
 import { DiffSummary } from "./diff-summary"
 
@@ -71,7 +71,7 @@ test("a summary shows the server's text and adds it to the chat as data about th
   expect(host.querySelector("pre")?.textContent).toBe(SUMMARY)
   await act(async () => button(host, ADD_SUMMARY).click())
 
-  expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: summaryName(PATH), text: summaryBlock(PATH, SUMMARY) }])
+  expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: summaryName(PATH), sentName: SENT_SUMMARY_NAME, text: summaryBlock(PATH, SUMMARY) }])
 })
 
 test("Copy summary copies the server's text", async () => {

@@ -1,8 +1,11 @@
+import { type Attachment, textAttachment } from "@/composer/draft"
 import { clip } from "@/lib/clip"
 
 /** How much of the file's path the block quotes. */
 const MAX_PATH_CHARS = 1024
 const NAME_SUFFIX = " changes"
+/** The name the model reads above a summary, which says nothing the file chose. */
+export const SENT_SUMMARY_NAME = "Diff summary.txt"
 /** The files the server summarizes: drawings and workbooks. */
 const SUMMARIZED = /\.(excalidraw|xlsx)$/i
 const BACKTICK_RUNS = /`+/g
@@ -32,4 +35,10 @@ export function summaryBlock(path: string, summary: string): string {
 /** The name the chat shows for the summary of the file at `path`. */
 export function summaryName(path: string): string {
   return `${path.slice(path.lastIndexOf("/") + 1)}${NAME_SUFFIX}`
+}
+
+/** The chat attachment for the summary of the file at `path`: named by its file in the chat, and
+ * by `SENT_SUMMARY_NAME` in what the model reads, so the file's name reaches it only fenced. */
+export function summaryAttachment(path: string, summary: string): Extract<Attachment, { kind: "text" }> {
+  return { ...textAttachment(summaryBlock(path, summary)), name: summaryName(path), sentName: SENT_SUMMARY_NAME }
 }

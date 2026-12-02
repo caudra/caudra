@@ -6,11 +6,10 @@ import { useCopied } from "#web/hooks/use-copied"
 import { ADD_SUMMARY, COPY_SUMMARY, SUMMARIZING } from "#web/media/summary-words"
 import { usePanel } from "#web/router"
 import { useAddToChat } from "./open"
-import { textAttachment } from "@/composer/draft"
 import { errorMessage } from "@/lib/error-message"
 import type { workbenchClient } from "@/workbench/client"
 import type { DiffQuery } from "@/workbench/schema"
-import { summaryBlock, summaryName } from "@/workbench/summary"
+import { summaryAttachment } from "@/workbench/summary"
 
 const SUMMARY_COPIED = "Summary"
 const NOTE = "px-3 py-6 text-center text-xs text-muted-foreground"
@@ -42,7 +41,7 @@ export function DiffSummary({ client, query, refresh }: { client: ReturnType<typ
       <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" aria-label={copied.said ?? COPY_SUMMARY} onClick={() => void copied.copy(text, SUMMARY_COPIED)}>
         <CopyIcon />{COPY_SUMMARY}
       </Button>
-      <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={!sessionId} onClick={() => addToChat({ ...textAttachment(summaryBlock(query.path, text)), name: summaryName(query.path) })}>
+      <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={!sessionId} onClick={() => addToChat(summaryAttachment(query.path, text))}>
         <MessageSquareQuoteIcon />{ADD_SUMMARY}
       </Button>
     </div>

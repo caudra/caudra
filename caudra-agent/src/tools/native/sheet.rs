@@ -1296,6 +1296,8 @@ mod tests {
     use crate::code::sheet::output::{CellBefore, MAX_LISTED_CELLS, PREVIEW_COLUMNS, PREVIEW_ROWS};
     use crate::code::sheet::{MAX_NEW_SHEET_NAME_CHARS, MAX_NEW_SHEETS};
     use crate::code::versions::retraced;
+    use crate::media_diff::MediaKind;
+    use crate::media_diff::tests::{BREAKOUT, BREAKOUT_INSTRUCTION, assert_fenced, xlsx_named};
     use crate::tools::CODE_TOOL_NAME;
     use crate::tools::native::code::{CODE_FIELD, TIMEOUT_FIELD};
     use crate::tools::test_support::stub_ctx_in;
@@ -1314,6 +1316,11 @@ mod tests {
     const MAX_CALL_OUTPUT_BYTES: usize = 1024 * 1024;
     const BOOK: &str = "budget.xlsx";
     const COPY: &str = "budget.edited.xlsx";
+    /// Names, a sheet name among them, that close a fence a summary's text sits in.
+    const FENCED_BOOK: &str = "budget ````` end.xlsx";
+    const FENCED_DRAWING: &str = "flow ````` end.excalidraw";
+    const OTHER_DRAWING: &str = "flow.excalidraw";
+    const FENCED_NAME: &str = "Q1 ````` end";
     /// A workbook the agent has not seen.
     const PROBE: &str = "probe.xlsx";
     const SECRET: &str = "secret";
@@ -2361,6 +2368,54 @@ await Promise.all([
             steps,
             [(Some(0), None), (Some(1), Some(0)), (Some(2), Some(1))]
         );
+    }
+
+    /// A snippet that hands back a diff's summary alone still hands the model the fenced text,
+    /// so a label, sheet name or cell that closes a fence stays inside it.
+    #[test_case(MediaKind::Drawing ; "a_drawing")]
+    #[test_case(MediaKind::Workbook ; "a_workbook")]
+    fn a_snippet_returning_a_diff_summary_alone_returns_it_fenced(kind: MediaKind) {
+        let project = Project::new();
+        let (module, path, other, new, old, quoted) = match kind {
+            MediaKind::Drawing => {
+                let labelled = json!({
+                    "type": "excalidraw",
+                    "elements": [{"id": BREAKOUT, "type": "text", "text": BREAKOUT}],
+                });
+                let empty = json!({"type": "excalidraw", "elements": []});
+                (
+                    "drawing",
+                    FENCED_DRAWING,
+                    OTHER_DRAWING,
+                    labelled.to_string().into_bytes(),
+                    empty.to_string().into_bytes(),
+                    vec![BREAKOUT_INSTRUCTION],
+                )
+            }
+            MediaKind::Workbook => (
+                "sheet",
+                FENCED_BOOK,
+                COPY,
+                xlsx_named(FENCED_NAME, &[(1, 1, BREAKOUT)]),
+                xlsx_named(FENCED_NAME, &[]),
+                vec![FENCED_NAME, BREAKOUT_INSTRUCTION],
+            ),
+        };
+        fs::write(project.path(path), new).unwrap();
+        fs::write(project.path(other), old).unwrap();
+        let snippet = format!(
+            "return (await {module}.diff({}, {})).summary;",
+            json!(path),
+            json!(other)
+        );
+
+        let done = project.snippet(&snippet, SNIPPET_SECS);
+
+        let ToolOutput::Code(run) = &done.output else {
+            panic!("a code card, got {:?}", done.output);
+        };
+        assert_eq!(run.outcome, CodeOutcome::Completed, "{run:?}");
+        assert_fenced(run.result.as_deref().unwrap(), &quoted);
     }
 
     /// An edit and a read run at once after an open, and whichever leaves the file last, the

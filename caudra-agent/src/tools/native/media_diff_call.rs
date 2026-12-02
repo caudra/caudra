@@ -386,7 +386,7 @@ impl ToolInvocation for DiffCall {
                     PATH_FIELD: shown,
                     AGAINST_FIELD: self.against.shown(),
                     UNTRUSTED_FIELD: true,
-                    SUMMARY_FIELD: summary.text,
+                    SUMMARY_FIELD: &text,
                     COUNTS_FIELD: summary.counts,
                 });
                 Ok::<_, ToolError>((value, text))

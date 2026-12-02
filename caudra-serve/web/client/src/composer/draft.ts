@@ -72,7 +72,14 @@ export type Attachment = { id: string; name: string; size: number } & (
       /** What the model reads beside the image, such as what a picture of a drawing leaves out. */
       note?: string
     }
-  | { kind: "text"; text: string; inline?: true }
+  | {
+      kind: "text"
+      text: string
+      inline?: true
+      /** The name the model reads in its heading in place of `name`, when `name` comes from a
+       * file and so belongs only inside `text`. */
+      sentName?: string
+    }
   | { kind: "context"; text: string; source?: ContextSource }
   | { kind: "resource"; block: Exclude<ContentBlock, { type: "text" | "image" }> }
 )
@@ -181,7 +188,7 @@ export function promptBlocks(draft: Draft): ContentBlock[] {
         case "context":
           return [textResource(contextUri(attachment), attachment.text)]
         case "text":
-          return attachment.inline ? [{ type: "text", text: attachment.text }] : [textResource(attachmentUri(attachment.id, attachment.name), attachment.text)]
+          return attachment.inline ? [{ type: "text", text: attachment.text }] : [textResource(attachmentUri(attachment.id, attachment.sentName ?? attachment.name), attachment.text)]
         case "image": {
           const marks = marksText(attachment)
           return [
