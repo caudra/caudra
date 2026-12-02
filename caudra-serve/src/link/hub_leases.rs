@@ -57,6 +57,10 @@ pub(super) const LEASE_TERM: Duration = Duration::from_secs(15 * 60);
 const RENEW_BEFORE: Duration = Duration::from_secs(5 * 60);
 /// How often a link checks the terms of what its hub lent.
 pub(super) const TERMS_CHECKED_EVERY: Duration = Duration::from_secs(30);
+/// How long after a busy hub's first refusal of an endpoint key the node
+/// asks again, doubling with each refusal after up to [`BUSY_RETRY_MAX`].
+const BUSY_RETRY_FIRST: Duration = TERMS_CHECKED_EVERY;
+const BUSY_RETRY_MAX: Duration = Duration::from_secs(8 * 60);
 /// The code a request gets once what it asked for was withdrawn, or its
 /// link ended, before the hub answered.
 pub(crate) const LEASE_WITHDRAWN: &str = "withdrawn";
@@ -97,6 +101,25 @@ struct Asked {
     waiter: Option<SyncSender<LeaseOutcome>>,
 }
 
+/// How often a busy hub refused a key in a row, and when the node asks
+/// again, in Unix milliseconds.
+struct Backoff {
+    refusals: u32,
+    next_ms: u64,
+}
+
+impl Backoff {
+    fn after(refusals: u32, now_ms: u64) -> Self {
+        let delay = BUSY_RETRY_FIRST
+            .saturating_mul(1 << refusals.saturating_sub(1).min(u32::BITS - 1))
+            .min(BUSY_RETRY_MAX);
+        Self {
+            refusals,
+            next_ms: now_ms.saturating_add(millis(delay)),
+        }
+    }
+}
+
 struct Held {
     lease: Lease,
     /// Unix milliseconds, when the node stops using it.
@@ -117,6 +140,9 @@ struct Leasing {
     generations: HashMap<String, u64>,
     asked: HashMap<String, Asked>,
     held: HashMap<Key, Held>,
+    /// Each endpoint key a busy hub refused, which the node holds none of
+    /// and asks for again once its backoff ends.
+    busy: HashMap<Key, Backoff>,
     /// The hub whose provider definitions this process holds, in memory
     /// only, while it lists accounts of theirs, and their slugs, whose
     /// accounts the file never keeps either.
@@ -217,6 +243,49 @@ impl Leasing {
         self.defined
             .as_ref()
             .is_some_and(|(defining, _)| defining == hub)
+    }
+
+    /// What to ask `hub` for at `now_ms`: each lease whose term ends within
+    /// [`RENEW_BEFORE`], and each endpoint key a busy hub refused once its
+    /// backoff ended, while the node holds none and asks for none.
+    fn due(&mut self, hub: &str, now_ms: u64) -> Vec<(String, String)> {
+        let renew_from = now_ms.saturating_add(millis(RENEW_BEFORE));
+        let asking: HashSet<(&str, &str)> = self
+            .asked
+            .values()
+            .filter(|asked| asked.hub == hub)
+            .map(|asked| (asked.provider.as_str(), asked.account.as_str()))
+            .collect();
+        let lent = self.lent_by(hub);
+        let mut stale = Vec::new();
+        let retried = self.busy.iter().filter_map(|(key, backoff)| {
+            let (lender, class, name) = key;
+            let wanted = lent.is_some_and(|lent| lent.key_definition(class, name).is_some())
+                && !self.held.contains_key(key);
+            if lender == hub && !wanted {
+                stale.push(key.clone());
+            }
+            (lender == hub
+                && wanted
+                && backoff.next_ms <= now_ms
+                && !asking.contains(&(class.as_str(), name.as_str())))
+            .then(|| (class.clone(), name.clone()))
+        });
+        let due = self
+            .held
+            .iter()
+            .filter(|((lender, provider, account), held)| {
+                lender == hub
+                    && held.until_ms <= renew_from
+                    && !asking.contains(&(provider.as_str(), account.as_str()))
+            })
+            .map(|((_, provider, account), _)| (provider.clone(), account.clone()))
+            .chain(retried)
+            .collect();
+        for key in stale {
+            self.busy.remove(&key);
+        }
+        due
     }
 
     /// Whether `hub` told its accounts or endpoints in `tenure`.
@@ -734,6 +803,7 @@ impl HubLeases {
                         .as_ref()
                         .is_some_and(|tenure| leasing.told_in(hub, tenure)) =>
                 {
+                    leasing.busy.remove(&key);
                     leasing.held.insert(
                         key,
                         Held {
@@ -754,6 +824,16 @@ impl HubLeases {
                 LeaseOutcome::Refused { code } => {
                     if code != LEASE_BUSY {
                         leasing.held.remove(&key);
+                    } else if current
+                        && asked.definition.is_some()
+                        && !leasing.held.contains_key(&key)
+                    {
+                        let refusals = leasing
+                            .busy
+                            .get(&key)
+                            .map_or(1, |backoff| backoff.refusals.saturating_add(1));
+                        tracing::info!(%hub, class = %asked.provider, endpoint = %asked.account, refusals, "a busy hub refused a model endpoint's key; asking again later");
+                        leasing.busy.insert(key, Backoff::after(refusals, now_ms));
                     }
                     LeaseOutcome::Refused { code }
                 }
@@ -791,10 +871,9 @@ impl HubLeases {
         }
     }
 
-    /// Asks `hub` again for each lease whose term ends within
-    /// [`RENEW_BEFORE`] of `now_ms`, and drops each whose term ended.
+    /// Asks `hub` for what is [`Leasing::due`] at `now_ms`, and drops each
+    /// lease whose term ended.
     fn renew(&self, hub: &str, now_ms: u64) {
-        let renew_from = now_ms.saturating_add(millis(RENEW_BEFORE));
         let (expired, due, control) = {
             let mut leasing = self.leasing();
             let mut expired = HashSet::new();
@@ -805,22 +884,7 @@ impl HubLeases {
                 }
                 !ended
             });
-            let asking: HashSet<(&str, &str)> = leasing
-                .asked
-                .values()
-                .filter(|asked| asked.hub == hub)
-                .map(|asked| (asked.provider.as_str(), asked.account.as_str()))
-                .collect();
-            let due: Vec<(String, String)> = leasing
-                .held
-                .iter()
-                .filter(|((lender, provider, account), held)| {
-                    lender == hub
-                        && held.until_ms <= renew_from
-                        && !asking.contains(&(provider.as_str(), account.as_str()))
-                })
-                .map(|((_, provider, account), _)| (provider.clone(), account.clone()))
-                .collect();
+            let due = leasing.due(hub, now_ms);
             (
                 expired,
                 due,
@@ -1340,8 +1404,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Asked, HubLeases, LEASE_BUSY, LEASE_TERM, LEASE_WITHDRAWN, millis, screen,
-        screen_endpoints, withdrawn,
+        Asked, BUSY_RETRY_FIRST, BUSY_RETRY_MAX, HubLeases, LEASE_BUSY, LEASE_TERM,
+        LEASE_WITHDRAWN, millis, screen, screen_endpoints, withdrawn,
     };
     use crate::manage::Managers;
     use crate::test_server::private_dir;
@@ -1980,6 +2044,36 @@ mod tests {
                 .lent_key(EndpointClass::Embeddings, LENT, &endpoint.digest())
                 .is_none()
         );
+    }
+
+    /// A busy hub's refusal of an endpoint key is asked for again once a
+    /// backoff that doubles with each refusal ends, and a grant ends it.
+    #[test]
+    fn a_busy_hub_is_asked_again_for_an_endpoint_key_after_a_backoff() {
+        let node = Node::managed();
+        node.told_endpoints(vec![lent(ModelClass::Embeddings, LENT, true)]);
+        let class = ModelClass::Embeddings.as_str();
+        let busy = || LeaseOutcome::Refused {
+            code: LEASE_BUSY.to_owned(),
+        };
+        let due = |at: u64| node.leases.leasing().due(&node.hub, at);
+        let wanted = vec![(class.to_owned(), LENT.to_owned())];
+        let first = millis(BUSY_RETRY_FIRST);
+
+        node.asking_for(class, LENT);
+        node.answered(0, busy());
+        assert!(due(NOW_MS + first - 1).is_empty());
+        assert_eq!(due(NOW_MS + first), wanted);
+        node.asking_for(class, LENT);
+        assert!(due(NOW_MS + first).is_empty());
+        node.answered(0, busy());
+        assert!(due(NOW_MS + 2 * first - 1).is_empty());
+        assert_eq!(due(NOW_MS + 2 * first), wanted);
+        node.asking_for(class, LENT);
+        node.answered(0, node.granted());
+
+        assert!(due(NOW_MS + millis(BUSY_RETRY_MAX)).is_empty());
+        assert!(node.leases.leasing().busy.is_empty());
     }
 
     #[test]
