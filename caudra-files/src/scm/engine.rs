@@ -15,6 +15,8 @@ use std::fs;
 use std::hint;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+#[cfg(debug_assertions)]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use caudra_engine::frame::{Layout, MAGIC_START};
@@ -26,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 pub use caudra_engine::Limits;
 
-use super::repo::{Repo, ScmError, bounded_blob, object_sources_of, read_error};
+use super::repo::{Repo, RevisionReader, ScmError, bounded_blob, object_sources_of, read_error};
 use crate::fs::confined::MAX_FILE_BYTES;
 
 /// The hidden subcommand that runs the engine.
@@ -85,6 +87,16 @@ pub const REPOSITORY_CHANGED: &str =
 const OWN_DESCRIPTORS: &str = "/proc/self/fd";
 
 static SLOTS: Slots = Slots::reserving(MAX_ENGINES, RESERVED_FOR_INTERACTIVE);
+#[cfg(debug_assertions)]
+static STARTED_FROM: OnceLock<(PathBuf, Limits)> = OnceLock::new();
+
+/// Has [`Engine::current`] run every job of this process in the engine of the `caudra` binary at
+/// `binary`, held to `limits`, for tests that reach the engine through its callers. The first
+/// call holds. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn start_from(binary: PathBuf, limits: Limits) {
+    STARTED_FROM.get_or_init(|| (binary, limits));
+}
 
 /// What a job costs at most, which sets its limits and the places it may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,16 +128,39 @@ impl Class {
     }
 }
 
-/// A repository as the asking process checked it: the git directory the engine opens, its
+/// A repository as the asking process approved it: the git directory the engine opens, its
 /// worktree, and every place it may read objects from, each canonical.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Checked {
+pub struct Checked {
     git_dir: PathBuf,
     workdir: Option<PathBuf>,
     sources: Vec<PathBuf>,
 }
 
 impl Checked {
+    pub fn workdir(&self) -> Option<&Path> {
+        self.workdir.as_deref()
+    }
+
+    /// Every place the repository reads objects from: the git directory every worktree shares,
+    /// its own object directory, then every alternate object directory it borrows from.
+    pub fn object_sources(&self) -> &[PathBuf] {
+        &self.sources
+    }
+
+    /// The repository with a worktree that holds `folder`, as it stands now.
+    fn holding(folder: &Path) -> Result<Self, ScmError> {
+        let repo = workcell_git::discover(folder).map_err(read_error)?;
+        let workdir = repo
+            .workdir()
+            .ok_or_else(|| ScmError::NotARepository(folder.to_path_buf()))?;
+        Ok(Self {
+            git_dir: repo.git_dir().to_path_buf(),
+            workdir: Some(canonical(workdir)?),
+            sources: object_sources_of(&repo)?,
+        })
+    }
+
     /// `repo` as approved to read objects from `approved` and nowhere else. Reads none of the
     /// repository's files, so no file there can stall or swell the asking process.
     fn of(repo: &Repo, approved: &[PathBuf]) -> Result<Self, ScmError> {
@@ -235,8 +270,17 @@ enum Job {
     Noop,
     /// Names every place the repository at `git_dir` reads objects from, each canonical.
     Sources { git_dir: PathBuf },
+    /// Finds the repository whose worktree holds `folder`.
+    Locate { folder: PathBuf },
     /// Reads the blob `id`, refused past [`MAX_FILE_BYTES`]. Gives its bytes.
     Blob { repository: Checked, id: String },
+    /// Reads the file at `relative` in the commit `revision` names exactly. Gives its bytes, or
+    /// nothing when that commit has no such file.
+    RevisionBytes {
+        repository: Checked,
+        revision: String,
+        relative: String,
+    },
     /// Computes as a job of the class given until a limit ends it.
     #[cfg(debug_assertions)]
     Spin(Class),
@@ -255,8 +299,11 @@ enum Job {
 enum Answer {
     Done,
     Sources(Vec<PathBuf>),
+    Located(Checked),
     /// Gives the blob's bytes.
     Blob,
+    /// Gives the file's bytes, or nothing when the commit has no such file.
+    Revision,
     #[cfg(debug_assertions)]
     Names(Vec<String>),
     #[cfg(debug_assertions)]
@@ -266,7 +313,11 @@ enum Answer {
 impl Job {
     fn class(&self) -> Class {
         match self {
-            Self::Noop | Self::Sources { .. } | Self::Blob { .. } => Class::Interactive,
+            Self::Noop
+            | Self::Sources { .. }
+            | Self::Locate { .. }
+            | Self::Blob { .. }
+            | Self::RevisionBytes { .. } => Class::Interactive,
             #[cfg(debug_assertions)]
             Self::Spin(class) => *class,
             #[cfg(debug_assertions)]
@@ -280,11 +331,17 @@ impl Job {
 type Response = Result<(Answer, Vec<Vec<u8>>), ScmError>;
 
 impl Engine {
-    /// Where this process runs jobs: in the engine's process, or itself in a test that said so.
+    /// Where this process runs jobs: in the engine's process, or where a test said, through
+    /// [`start_from`] or in itself.
     pub fn current() -> Self {
         #[cfg(debug_assertions)]
-        if cfg!(test) || engine::in_process() {
-            return Self::InProcess;
+        {
+            if let Some((binary, limits)) = STARTED_FROM.get() {
+                return Self::Binary(binary.clone(), limits.clone());
+            }
+            if cfg!(test) || engine::in_process() {
+                return Self::InProcess;
+            }
         }
         Self::Own
     }
@@ -331,6 +388,41 @@ impl Engine {
         };
         match self.run(job, stop)? {
             (Answer::Blob, files) => files.into_iter().next().ok_or_else(mismatched),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The repository whose worktree holds `folder`, found by the engine, so none of its files
+    /// reach this process. Refused once `stop` answers true.
+    pub fn locate(&self, folder: &Path, stop: &dyn Fn() -> bool) -> Result<Checked, ScmError> {
+        let job = Job::Locate {
+            folder: folder.to_path_buf(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Located(repository), _) => Ok(repository),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The bytes of the file at `relative` in the commit `revision` names exactly in
+    /// `repository`, which [`Self::locate`] found when the caller approved its object stores,
+    /// `None` when that commit has no such file. Read only while the repository's worktree and
+    /// object stores are still those, and refused past [`MAX_FILE_BYTES`] or once `stop` answers
+    /// true.
+    pub fn revision_bytes(
+        &self,
+        repository: &Checked,
+        revision: &str,
+        relative: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<u8>>, ScmError> {
+        let job = Job::RevisionBytes {
+            repository: repository.clone(),
+            revision: revision.to_owned(),
+            relative: relative.to_owned(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Revision, files) if files.len() <= 1 => Ok(files.into_iter().next()),
             _ => Err(mismatched()),
         }
     }
@@ -429,11 +521,20 @@ fn answer(job: Job) -> Response {
             let repo = workcell_git::open(git_dir).map_err(read_error)?;
             Ok((Answer::Sources(object_sources_of(&repo)?), Vec::new()))
         }
+        Job::Locate { folder } => Ok((Answer::Located(Checked::holding(&folder)?), Vec::new())),
         Job::Blob { repository, id } => {
             let repo = repository.open()?;
             let id =
                 ObjectId::from_hex(id.as_bytes()).map_err(|_| ScmError::InvalidRevision(id))?;
             Ok((Answer::Blob, vec![bounded_blob(&repo, id)?]))
+        }
+        Job::RevisionBytes {
+            repository,
+            revision,
+            relative,
+        } => {
+            let bytes = RevisionReader::new(repository.open()?).bytes(&revision, &relative)?;
+            Ok((Answer::Revision, bytes.into_iter().collect()))
         }
         #[cfg(debug_assertions)]
         Job::Spin(_) => loop {

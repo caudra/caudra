@@ -74,7 +74,7 @@ pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
 pub use merge::{MERGE_CONFLICT_FILES, MergeConflict, MergeConflictKind, Mergeability};
-pub use revision::RevisionReader;
+pub(in crate::scm) use revision::RevisionReader;
 pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 
 pub const NOT_UTF8_SOURCE: &str = "is not a UTF-8 path, so a permission check cannot name it";
@@ -171,8 +171,8 @@ pub enum ScmError {
     NotAFolder(String),
     #[error("{TOO_LARGE_TO_COMPARE}")]
     TooLargeToCompare,
-    #[error("{} {NOT_UTF8_SOURCE}", .0.display())]
-    NotUtf8(PathBuf),
+    #[error("{0} {NOT_UTF8_SOURCE}")]
+    NotUtf8(String),
     #[error("Reading the repository took longer than the {0}-second limit")]
     TimeLimit(u64),
     #[error("Reading the repository needed more than {0} MiB of memory")]
@@ -514,13 +514,6 @@ impl Repo {
     /// which names the repository whichever worktree it is opened from.
     pub fn common_dir(&self) -> Result<PathBuf, ScmError> {
         self.open()?.common_dir().canonicalize().map_err(read_error)
-    }
-
-    /// Where the repository reads its objects from, each canonical: the git
-    /// directory every worktree shares, its own object directory, then every
-    /// alternate object directory it borrows from.
-    pub fn object_sources(&self) -> Result<Vec<PathBuf>, ScmError> {
-        object_sources_of(&self.open()?)
     }
 
     /// Whether the repository is a shallow clone, missing the history past
@@ -1511,15 +1504,26 @@ fn head_label(repo: &Repository) -> Option<String> {
     }
 }
 
-/// Where `repo` reads its objects from, as [`Repo::object_sources`] tells.
+/// Where `repo` reads its objects from, each canonical: the git directory every worktree shares,
+/// its own object directory, then every alternate object directory it borrows from.
 pub(super) fn object_sources_of(repo: &Repository) -> Result<Vec<PathBuf>, ScmError> {
     let store = repo.objects.store_ref();
     let alternates = store.alternate_db_paths().map_err(read_error)?;
     [repo.common_dir(), store.path()]
         .into_iter()
         .chain(alternates.iter().map(PathBuf::as_path))
-        .map(|path| path.canonicalize().map_err(read_error))
+        .map(object_source)
         .collect()
+}
+
+/// `path` canonical, refused when it is not UTF-8: a permission check names a folder by its text,
+/// so a name that text cannot spell exactly could stand for another folder.
+fn object_source(path: &Path) -> Result<PathBuf, ScmError> {
+    let canonical = path.canonicalize().map_err(read_error)?;
+    match canonical.to_str() {
+        Some(_) => Ok(canonical),
+        None => Err(ScmError::NotUtf8(canonical.display().to_string())),
+    }
 }
 
 pub(super) fn read_error(error: impl Error + 'static) -> ScmError {
@@ -2438,6 +2442,7 @@ mod tests {
         MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, lane_name, mirrored,
         split_remote_branch,
     };
+    use crate::scm::engine::Engine;
     use crate::scm::graph::RowKind;
     use gix::bstr::BString;
     use gix::zlib::Compression;
@@ -2562,6 +2567,17 @@ mod tests {
     /// answers `index()` from the snapshot it took beforehand.
     fn commit(workdir: &Path, message: &str) {
         commit_to(workdir, "HEAD", message);
+    }
+
+    /// The bytes of `relative` at `revision`, read by the engine from the repository it found.
+    fn at_revision(
+        repo: &Repo,
+        revision: &str,
+        relative: &str,
+    ) -> Result<Option<Vec<u8>>, ScmError> {
+        let engine = Engine::current();
+        let located = engine.locate(repo.workdir(), &|| false)?;
+        engine.revision_bytes(&located, revision, relative, &|| false)
     }
 
     fn commit_to(workdir: &Path, reference: &str, message: &str) {
@@ -3203,7 +3219,7 @@ mod tests {
         commit(tmp.path(), "second");
 
         let first = git(tmp.path(), &["rev-parse", "HEAD~1"]);
-        let at = |revision, relative| repo.revision_reader().unwrap().bytes(revision, relative);
+        let at = |revision, relative| at_revision(&repo, revision, relative);
 
         assert_eq!(
             at(first.trim(), "tracked.txt").unwrap(),
@@ -3226,10 +3242,7 @@ mod tests {
         git(tmp.path(), &["tag", "-a", "-m", "release", "v1"]);
 
         assert_eq!(
-            repo.revision_reader()
-                .unwrap()
-                .bytes("v1", "tracked.txt")
-                .unwrap(),
+            at_revision(&repo, "v1", "tracked.txt").unwrap(),
             Some(b"one\ntwo\n".to_vec())
         );
     }
@@ -3261,9 +3274,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    repo.revision_reader()
-                        .unwrap()
-                        .bytes(revision, "tracked.txt"),
+                    at_revision(&repo, revision, "tracked.txt"),
                     Err(ScmError::UnknownCommit(_))
                 ),
                 "{revision}"

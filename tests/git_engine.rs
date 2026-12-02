@@ -13,13 +13,26 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use caudra_agent::tools::ToolContext;
+use caudra_agent::tools::native::drawing::DrawingTool;
+#[cfg(target_os = "linux")]
+use caudra_agent::tools::registry::ToolFailure;
+use caudra_agent::tools::registry::{Tool, ToolInvocation};
+use caudra_agent::tools::test_support::stub_ctx;
+use caudra_agent::{AgentMode, CancelToken};
 use caudra_files::scm::engine::{
     Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, REPOSITORY_CHANGED,
+    start_from,
 };
 use caudra_files::scm::repo::{Repo, ScmError};
+use gix::object::Kind;
+use gix::objs::Write as _;
+use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
 use workcell_git::MAX_DELTA_CHAIN;
@@ -80,6 +93,13 @@ const STANDARD_STREAMS: [&str; 3] = ["0", "1", "2"];
 const PEAK_FIELD: &str = "VmHWM:";
 #[cfg(target_os = "linux")]
 const KIBIBYTE: u64 = 1024;
+const DRAWING: &str = "flow.excalidraw";
+const DRAWN: &str = r#"{"type":"excalidraw","elements":[]}"#;
+const DIFF: &str = "diff";
+const HEAD: &str = "HEAD";
+const FILE_MODE: &str = "100644";
+const SIGNATURES: &str =
+    "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
 
 fn engine(limits: Limits) -> Engine {
     Engine::Binary(PathBuf::from(BINARY), limits)
@@ -127,6 +147,60 @@ impl Packed {
     fn alternates(&self) -> PathBuf {
         self.objects.join(ALTERNATES)
     }
+}
+
+/// A repository whose `HEAD` holds [`DRAWING`] as a blob that a delta rebuilds over a zero base
+/// of `base_size` bytes, with a drawing in its worktree, for the agent's `drawing` tool to diff
+/// against `HEAD` through the binary's engine.
+struct Drawn {
+    dir: TempDir,
+}
+
+impl Drawn {
+    fn new(base_size: u64) -> Self {
+        start_from(PathBuf::from(BINARY), SMALL);
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let blob = write_pack(
+            &repo.git_dir().join(OBJECTS),
+            base_size,
+            &[Link::Insert(TIP)],
+        );
+        let mut tree = format!("{FILE_MODE} {DRAWING}\0").into_bytes();
+        tree.extend(blob.as_bytes());
+        let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+        let commit = format!("tree {tree}\n{SIGNATURES}\n\ndrawn\n");
+        let commit = repo
+            .objects
+            .write_buf(Kind::Commit, commit.as_bytes())
+            .unwrap();
+        fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+        fs::write(dir.path().join(DRAWING), DRAWN).unwrap();
+        Self { dir }
+    }
+
+    fn call(&self) -> Box<dyn ToolInvocation> {
+        let path = self.dir.path().join(DRAWING);
+        DrawingTool
+            .parse(&json!({"action": DIFF, "path": path}))
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn alternates(&self) -> PathBuf {
+        gix::open(self.dir.path())
+            .unwrap()
+            .git_dir()
+            .join(OBJECTS)
+            .join(ALTERNATES)
+    }
+}
+
+/// A session's context for a tool call that `cancel` stops.
+fn context(cancel: CancelToken) -> ToolContext {
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.cancel = cancel;
+    ctx
 }
 
 fn never() -> bool {
@@ -196,6 +270,63 @@ fn a_blob_past_the_longest_delta_chain_is_refused_before_it_is_rebuilt() {
         Packed::new(SMALL_BASE, &chain).read(&engine(INTERACTIVE_LIMITS)),
         Err(ScmError::DeltaChainTooLong)
     ));
+}
+
+/// The agent's diff of a drawing against a revision whose blob rebuilds past the memory cap is
+/// refused with that cap, and the asking process, which never held the base, starts the next
+/// engine.
+#[test]
+fn a_drawing_diff_against_a_revision_rebuilt_past_the_memory_cap_is_refused() {
+    let drawn = Drawn::new(HUGE_BASE);
+    #[cfg(target_os = "linux")]
+    let peak = peak_memory();
+    let refused = smol::block_on(drawn.call().execute(&context(CancelToken::none())));
+    assert_eq!(
+        refused.output.unwrap_err(),
+        ScmError::MemoryLimit(SMALL_MEBIBYTES).to_string()
+    );
+    #[cfg(target_os = "linux")]
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+    Engine::current().noop().unwrap();
+}
+
+/// A diff cancelled while the engine finds the repository holding the drawing, or reads its
+/// revision once the call's object stores were approved, ends that engine at once and waits for
+/// it. The engine stalls on an alternates file that is a FIFO no one writes, which the asking
+/// process never opens.
+#[cfg(target_os = "linux")]
+#[test_case(false ; "while_it_finds_the_repository")]
+#[test_case(true ; "while_it_reads_the_revision")]
+fn a_cancelled_drawing_diff_ends_its_engine_at_once(approved_first: bool) {
+    let drawn = Drawn::new(SMALL_BASE);
+    let (trigger, cancel) = CancelToken::new();
+    let ctx = context(cancel);
+    let call = drawn.call();
+    if approved_first {
+        smol::block_on(call.preflight(&ctx)).unwrap();
+    }
+    let made = Command::new(MKFIFO)
+        .arg(drawn.alternates())
+        .status()
+        .unwrap();
+    assert!(made.success(), "{made}");
+    let ended = AtomicBool::new(false);
+    let (refused, cancelled) = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while children() == 0 && !ended.load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            trigger.cancel();
+            Instant::now()
+        });
+        let refused = smol::block_on(call.execute(&ctx));
+        ended.store(true, Ordering::Relaxed);
+        (refused, watcher.join().unwrap())
+    });
+    assert_eq!(refused.failure, Some(ToolFailure::Cancelled));
+    assert_eq!(refused.output.unwrap_err(), ScmError::Cancelled.to_string());
+    assert!(cancelled.elapsed() < PROMPTLY, "{:?}", cancelled.elapsed());
+    assert_eq!(children(), 0);
 }
 
 /// A repository that borrows objects from another store since its stores were approved is
