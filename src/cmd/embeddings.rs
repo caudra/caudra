@@ -347,7 +347,7 @@ fn prompt_custom() -> Result<(String, EmbeddingEndpointDef)> {
             Err(error) => println!("  {error}"),
         }
     }
-    loop {
+    while def.takes_dimensions() {
         let dimensions = prompt_line(&format!(
             "  Dimensions (Enter for the {MODEL_DEFAULT_WIDTH}): "
         ))?;

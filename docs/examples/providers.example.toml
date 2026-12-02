@@ -396,7 +396,9 @@ version = 2
 
 # Vector width to ask for, sent as `dimensions` and checked against each
 # answer. Unset takes the model's own width. Set it only for a model that takes
-# it, such as `text-embedding-3-small`.
+# it, such as `text-embedding-3-small`. An endpoint at Voyage AI's address
+# refuses it, because Voyage AI reads its width from a field Caudra does not
+# send.
 # Type: integer, 1 to 65536. Default: unset.
 # dimensions = <integer>
 

@@ -7,7 +7,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::named_endpoint::{
-    self, ApiKey, BaseUrlError, INVALID_BASE_URL_MESSAGE, is_env_name, resolve_api_key,
+    self, ApiKey, BaseUrlError, Destination, INVALID_BASE_URL_MESSAGE, is_env_name, resolve_api_key,
 };
 use crate::{ConfigField, ConfigValue};
 
@@ -22,6 +22,7 @@ const PLAIN_HTTP_MESSAGE: &str = "non-loopback HTTP endpoints send text and cred
 const API_KEY_ENV_MESSAGE: &str = "must be an environment variable name, not a credential";
 const MODEL_MESSAGE: &str = "must be nonempty and contain no control characters";
 const DIMENSIONS_MESSAGE: &str = "must be between 1 and 65536";
+const NO_DIMENSIONS_MESSAGE: &str = "is not taken at this address: the server reads its width from a field of its own, which Caudra does not send, so remove dimensions to get the model's own width";
 const BASE_URL_FIELD: &str = "base_url";
 const ALLOW_HTTP_FIELD: &str = "allow_http";
 const API_KEY_ENV_FIELD: &str = "api_key_env";
@@ -222,6 +223,9 @@ impl EmbeddingEndpointDef {
         {
             return Err(invalid(DIMENSIONS_FIELD, DIMENSIONS_MESSAGE));
         }
+        if self.dimensions.is_some() && !self.takes_dimensions() {
+            return Err(invalid(DIMENSIONS_FIELD, NO_DIMENSIONS_MESSAGE));
+        }
         Ok(EmbeddingEndpoint {
             name: name.into(),
             protocol: self.protocol,
@@ -230,6 +234,23 @@ impl EmbeddingEndpointDef {
             dimensions: self.dimensions,
             api_key_env: self.api_key_env.clone(),
             allow_http: self.allow_http.unwrap_or(false),
+        })
+    }
+
+    /// Whether the server takes `dimensions`: every one but a preset's that
+    /// reads its width from another field, such as Voyage AI's.
+    pub fn takes_dimensions(&self) -> bool {
+        let destination = Destination {
+            protocol: self.protocol.as_str(),
+            base_url: &self.base_url,
+        };
+        !EMBEDDING_PRESETS.iter().any(|preset| {
+            !preset.takes_dimensions
+                && Destination {
+                    protocol: preset.protocol.as_str(),
+                    base_url: preset.base_url,
+                }
+                .same_as(&destination)
         })
     }
 
@@ -299,7 +320,7 @@ impl EmbeddingEndpoint {
             max: Some(MAX_DIMENSIONS as u64),
             env: None,
             choices: &[],
-            description: "Vector width to ask for, sent as `dimensions` and checked against each answer. Unset takes the model's own width. Set it only for a model that takes it, such as `text-embedding-3-small`.",
+            description: "Vector width to ask for, sent as `dimensions` and checked against each answer. Unset takes the model's own width. Set it only for a model that takes it, such as `text-embedding-3-small`. An endpoint at Voyage AI's address refuses it, because Voyage AI reads its width from a field Caudra does not send.",
             ..ConfigField::GLOBAL
         },
         ConfigField {
@@ -380,7 +401,7 @@ mod tests {
     use super::{
         DIMENSIONS_MESSAGE, EMBEDDING_PRESETS, EmbeddingEndpointDef, EmbeddingEndpointError,
         EmbeddingPreset, EmbeddingProtocol, FULL_ENDPOINT_MESSAGE, MODEL_MESSAGE,
-        PLAIN_HTTP_MESSAGE,
+        NO_DIMENSIONS_MESSAGE, PLAIN_HTTP_MESSAGE,
     };
     use crate::named_endpoint::{INVALID_CREDENTIAL_MESSAGE, KeySource};
 
@@ -455,6 +476,14 @@ mod tests {
     fn dimensions_stay_in_range(dimensions: Option<u32>, expected: Option<&str>) {
         let mut def = def(OPENAI_BASE);
         def.dimensions = dimensions;
+        assert_eq!(def.resolve(NAME).err().map(message), expected);
+    }
+
+    #[test_case("https://api.voyageai.com/v1/", Some(NO_DIMENSIONS_MESSAGE) ; "at_voyage")]
+    #[test_case(OPENAI_BASE, None ; "at_openai")]
+    fn a_server_that_reads_no_dimensions_refuses_a_width(base_url: &str, expected: Option<&str>) {
+        let mut def = def(base_url);
+        def.dimensions = Some(256);
         assert_eq!(def.resolve(NAME).err().map(message), expected);
     }
 
