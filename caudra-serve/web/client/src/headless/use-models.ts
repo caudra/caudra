@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
-import { MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, type Choice, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
+import { MODEL_CLASSES, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, type Choice, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
 import { changedNotice, NOW_IN_USE, refusalOf, refusedPlainHttp, refusedStale, REMOVED, SAVED, TURNED_OFF, type TestState } from "@/models/form"
 import { useApp } from "@/store"
 
@@ -18,10 +18,19 @@ export type ModelsView =
 export type SaveOutcome = { saved: true } | { saved: false; message: string; plainHttp: boolean; stale: boolean }
 
 export const testKey = (kind: ModelClass, name: string) => `${kind}/${name}`
+/** How often, and how many times, the page reads the list again while the node takes up what the hub lends. */
+export const LENT_POLL_MS = 500
+export const LENT_POLL_TRIES = 10
+
+/** Whether the hub's endpoints `reply` lists are exactly `lent`, each as `class/name`. */
+const lists = (reply: ModelsReply, lent: ReadonlySet<string>) => {
+  const listed = MODEL_CLASSES.flatMap((kind) => reply[kind].endpoints.filter((endpoint) => endpoint.source === "hub").map((endpoint) => testKey(kind, endpoint.name)))
+  return listed.length === lent.size && listed.every((key) => lent.has(key))
+}
 
 /** The decision and embedding models of `node`. Every write goes against the revision the page read, and the
  * list is read again after it, so the page never shows what it guessed. */
-export function useNodeModels(node: NodeId) {
+export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
   const client = useApp((state) => state.modelsClient)
   const capabilities = useApp((state) => state.settingsClient)
   const [view, setView] = useState<ModelsView>({ state: "loading" })
@@ -30,6 +39,7 @@ export function useNodeModels(node: NodeId) {
   const [busy, setBusy] = useState(false)
   const [tests, setTests] = useState<Record<string, TestState>>({})
   const [generation, setGeneration] = useState(0)
+  const [awaited, setAwaited] = useState<{ lent: ReadonlySet<string>; tries: number } | null>(null)
 
   useEffect(() => {
     const cancel = new AbortController()
@@ -47,6 +57,25 @@ export function useNodeModels(node: NodeId) {
   }, [capabilities, client, node, generation])
 
   const reread = useCallback(() => setGeneration((current) => current + 1), [])
+
+  useEffect(() => {
+    if (awaited === null || view.state !== "ready") return
+    if (lists(view.reply, awaited.lent) || awaited.tries >= LENT_POLL_TRIES) {
+      setAwaited(null)
+      return
+    }
+    const timer = setTimeout(() => {
+      setAwaited({ ...awaited, tries: awaited.tries + 1 })
+      reread()
+    }, pollMs)
+    return () => clearTimeout(timer)
+  }, [awaited, view, pollMs, reread])
+
+  /** Reads the list again until it holds just `lent`, the hub's endpoints as `class/name`, or a few reads pass. */
+  const awaitLent = useCallback((lent: ReadonlySet<string>) => {
+    setAwaited({ lent, tries: 0 })
+    reread()
+  }, [reread])
   /** Drops a test result that no longer describes the endpoint. */
   const forget = (kind: ModelClass, name: string) => setTests((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== testKey(kind, name))))
   const revision = view.state === "ready" ? view.reply.revision : null
@@ -110,7 +139,7 @@ export function useNodeModels(node: NodeId) {
 
   const canWrite = view.state === "ready" && view.canWrite
   const canTest = view.state === "ready" && view.canTest
-  return { view, revision, canWrite, canTest, notice, failure, busy, tests, activate, remove, save, test, testSaved, reread }
+  return { view, revision, canWrite, canTest, notice, failure, busy, tests, activate, remove, save, test, testSaved, reread, awaitLent }
 }
 
 export type NodeModels = ReturnType<typeof useNodeModels>

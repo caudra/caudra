@@ -16,7 +16,7 @@ import { NodeHubModels } from "#web/hub-accounts/node-models"
 import { testKey, useNodeModels, type NodeModels } from "@/headless/use-models"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { MODEL_CLASSES, type ClassReply, type Endpoint, type ModelClass } from "@/models/api"
-import { CLASS_DETAILS, CLASS_EMPTY, CLASS_TITLES, FROM_HUB, hostOf, IN_USE, isChosen, KEY_LABELS, LAPSED_NOTICES, MODELS_DETAIL, OFF, protocolLabel, type FormTarget } from "@/models/form"
+import { CHOSEN_BUT_OFF, CLASS_DETAILS, CLASS_EMPTY, CLASS_TITLES, FROM_HUB, hostOf, IN_USE, isChosen, KEY_LABELS, LAPSED_NOTICES, MODELS_DETAIL, OFF, protocolLabel, type FormTarget } from "@/models/form"
 
 export const LOADING_MODELS = "Loading models…"
 export const MODELS_UNSUPPORTED = "This node runs a Caudra that does not serve its models to this page. Update it to manage them here."
@@ -61,12 +61,13 @@ function ActivePicker({ kind, reply, models }: { kind: ModelClass; reply: ClassR
 }
 
 function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: ModelClass; reply: ClassReply; endpoint: Endpoint; models: NodeModels; edit: () => void; remove: () => void }) {
-  const active = isChosen(reply, endpoint)
+  const chosen = isChosen(reply, endpoint)
+  const active = chosen && reply.lapsed === undefined
   const test = models.tests[testKey(kind, endpoint.name)]
   const preset = reply.presets.find((shown) => shown.name === endpoint.preset)
   const own = endpoint.source === "own"
   const runTest = () => void models.testSaved(kind, endpoint.name)
-  const toggleUse: RowAction = active
+  const toggleUse: RowAction = chosen
     ? { label: STOP_USING, icon: PowerOffIcon, onSelect: () => void models.activate(kind, null), disabled: models.busy, testId: "model-stop" }
     : { label: USE, icon: PowerIcon, onSelect: () => void models.activate(kind, { name: endpoint.name, source: endpoint.source }), disabled: models.busy, testId: "model-use" }
   const actions: RowAction[] = [
@@ -85,6 +86,7 @@ function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: M
     <>
       <StatusPill size="sm" label={preset?.label ?? protocolLabel(endpoint.protocol)} />
       {active && <StatusPill size="sm" tone="ok" label={IN_USE} data-testid="model-in-use" />}
+      {chosen && !active && <StatusPill size="sm" tone="warn" label={CHOSEN_BUT_OFF} data-testid="model-chosen-off" />}
       {!own && <StatusPill size="sm" label={FROM_HUB} data-testid="model-from-hub" />}
       {endpoint.problem !== null && <StatusPill size="sm" tone="warn" label={NEEDS_FIX} />}
     </>
@@ -182,7 +184,7 @@ export function ModelsPage({ node }: { node: NodeId }) {
       {view.state === "unsupported" && <Notice tone="info" data-testid="models-unsupported">{MODELS_UNSUPPORTED}</Notice>}
       {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="models-unreadable">{view.message}</Notice>}
       {view.state === "ready" && MODEL_CLASSES.map((kind) => <ClassSection key={kind} node={node} kind={kind} reply={view.reply[kind]} models={models} />)}
-      {view.state === "ready" && node !== SELF_NODE && <NodeHubModels node={node} />}
+      {view.state === "ready" && node !== SELF_NODE && <NodeHubModels node={node} onLent={models.awaitLent} />}
     </section>
   )
 }

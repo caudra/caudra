@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 
 import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-accounts"
 import { endpointRefusedBecause, NEVER_LENT } from "../client/src/hub-accounts/text"
-import { changedNotice, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
+import { changedNotice, CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
 
 const exec = promisify(execFile)
 const MODELS_PAGE = "/nodes/self/models"
@@ -147,11 +147,11 @@ test("the Models tab adds, tests, picks, and removes a node's decision and embed
 function lentListing(ended: boolean) {
   const empty = { protocols: ["openai"], presets: [], applies: "now" }
   const judge = {
-    name: LENT, protocol: "openai", base_url: "https://judge.example.com/v1", model: "gpt-judge", dimensions: null, key: "hub", allow_http: false, preset: null, source: "hub", problem: ended ? LEASE_ENDED : null,
+    name: LENT, protocol: "openai", base_url: "https://judge.example.com/v1", model: "gpt-judge", dimensions: null, key: ended ? "lease_ended" : "hub", allow_http: false, preset: null, source: "hub", problem: ended ? LEASE_ENDED : null,
   }
   return {
     revision: "1",
-    decisions: { ...empty, applies: "new_session", active: LENT, ...(ended ? { lapsed: { name: LENT, reason: "lease_ended" } } : {}), endpoints: [judge] },
+    decisions: { ...empty, applies: "new_session", active: LENT, active_source: "hub", ...(ended ? { lapsed: { name: LENT, reason: "lease_ended" } } : {}), endpoints: [judge] },
     embeddings: { ...empty, active: null, endpoints: [] },
   }
 }
@@ -213,7 +213,11 @@ test("a node's Models tab uses a model the hub lends, chooses the hub's models, 
   await expect(row("embeddings/vectors").getByTestId("node-hub-model-refused")).toHaveText(endpointRefusedBecause("vectors", "name_taken"))
 
   ended = true
-  await page.reload()
+  await row("embeddings/vectors").getByRole("checkbox").uncheck()
+  await card.getByTestId("save-hub-models").click()
   await expect(page.getByTestId("models-lapsed-decisions")).toHaveText(LAPSED_NOTICES.lease_ended(LENT))
   await expect(judge).toContainText(LEASE_ENDED)
+  await expect(judge.getByTestId("model-key-state")).toContainText(KEY_LABELS.lease_ended)
+  await expect(judge.getByTestId("model-chosen-off")).toHaveText(CHOSEN_BUT_OFF)
+  await expect(judge.getByTestId("model-in-use")).toHaveCount(0)
 })

@@ -17,7 +17,7 @@ export const CLASS_EMPTY: Record<ModelClass, string> = {
   decisions: "No decision model yet, so this node's decision engine stays off.",
   embeddings: "No embedding model yet, so nothing on this node turns text into vectors.",
 }
-export const KEY_LABELS: Record<KeyState, string> = { stored: "Key saved", env: "Key from environment", hub: "Key leased from hub", none: "No key" }
+export const KEY_LABELS: Record<KeyState, string> = { stored: "Key saved", env: "Key from environment", hub: "Key leased from hub", lease_ended: "Lease ended", none: "No key" }
 /** Whether `endpoint` is the one chosen for its class: the same name from the same source. */
 export const isChosen = (reply: ClassReply, endpoint: Endpoint) => reply.active === endpoint.name && (reply.active_source ?? "own") === endpoint.source
 /** Why a class is off although a model is chosen for it. */
@@ -40,6 +40,8 @@ export const changedNotice = (changed: string, applies: Applies) => [changed, WH
 export const MODELS_DETAIL = "The decision and embedding models this node calls. Their keys never come back to this page."
 export const OFF = "Off"
 export const IN_USE = "In use"
+/** On a chosen endpoint the class does not use now, which the class's notice explains. */
+export const CHOSEN_BUT_OFF = "Chosen, off"
 export const FROM_HUB = "From hub"
 export const NAME_EMPTY = "Enter a name."
 export const NAME_TAKEN = "Another model here has this name."

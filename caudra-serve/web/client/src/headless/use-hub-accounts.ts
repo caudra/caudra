@@ -125,10 +125,11 @@ const MODELS: Lending<HubModelsReply, ListedHubEndpoint, EndpointAssignment> = {
 /** Which of the hub's accounts `node` may use. A save replaces the list against the revision the page read. */
 export const useNodeHubAccounts = (node: NodeId) => useLending(node, ACCOUNTS)
 
-/** Which of the hub's decision and embedding endpoints `node` may use, saved as the accounts are. */
-export const useNodeHubModels = (node: NodeId) => useLending(node, MODELS)
+/** Which of the hub's decision and embedding endpoints `node` may use, saved as the accounts are. `onSaved` hears the
+ * reply to each save. */
+export const useNodeHubModels = (node: NodeId, onSaved?: (reply: HubModelsReply) => void) => useLending(node, MODELS, onSaved)
 
-function useLending<Reply extends { revision: string }, Item extends { assigned: boolean }, Sent>(node: NodeId, lending: Lending<Reply, Item, Sent>) {
+function useLending<Reply extends { revision: string }, Item extends { assigned: boolean }, Sent>(node: NodeId, lending: Lending<Reply, Item, Sent>, onSaved?: (reply: Reply) => void) {
   const client = useApp((state) => state.hubAccountsClient)
   const [view, setView] = useState<AssignmentView<Reply>>({ state: "loading" })
   const [edited, setEdited] = useState<ReadonlySet<string> | null>(null)
@@ -185,6 +186,7 @@ function useLending<Reply extends { revision: string }, Item extends { assigned:
       setEdited(null)
       setWithKey(new Set())
       setNotice(lending.saved)
+      onSaved?.(reply)
     } catch (error) {
       setFailure(error instanceof Refused && error.status === STALE_STATUS ? lending.stale : messageOf(error))
     } finally {

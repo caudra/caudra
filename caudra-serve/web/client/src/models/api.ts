@@ -19,8 +19,8 @@ export const endpointPath = (node: NodeId, kind: ModelClass, name: string) => `$
 export const classPath = (node: NodeId, kind: ModelClass) => `${modelsPath(node)}/${kind}`
 export const testPath = (node: NodeId, kind: ModelClass, name: string) => `${endpointPath(node, kind, name)}/test`
 
-/** `hub`: the hub leases the key, which the node holds in memory only. */
-export const keyStateSchema = z.enum(["stored", "env", "hub", "none"])
+/** `hub`: the hub leases the key, which the node holds in memory only. `lease_ended`: the hub lends one, but no lease is held now. */
+export const keyStateSchema = z.enum(["stored", "env", "hub", "lease_ended", "none"])
 export type KeyState = z.infer<typeof keyStateSchema>
 
 export const endpointSourceSchema = z.enum(["own", "hub"])

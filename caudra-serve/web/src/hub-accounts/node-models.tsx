@@ -9,7 +9,7 @@ import { Label } from "#web/components/ui/label"
 import { HelpButton } from "#web/docs/help-button"
 import { RELOAD_ASSIGNMENT, SaveBar } from "#web/hub-accounts/node-assignment"
 import { useNodeHubModels } from "@/headless/use-hub-accounts"
-import type { ListedHubEndpoint, RefusedEndpoint } from "@/hub-accounts/api"
+import type { HubModelsReply, ListedHubEndpoint, RefusedEndpoint } from "@/hub-accounts/api"
 import { ENDPOINT_CLASS_LABELS, endpointRefusedBecause, NEVER_LENT, REFUSED, sendsTo } from "@/hub-accounts/text"
 import type { NodeId } from "@/lib/node"
 import { KEY_LABELS, protocolLabel } from "@/models/form"
@@ -26,9 +26,13 @@ export const KEY_ON_SAVE = "The key goes with it once you save."
 
 const refusalOf = (refused: readonly RefusedEndpoint[], endpoint: ListedHubEndpoint) => refused.find((refusal) => refusal.class === endpoint.class && refusal.name === endpoint.name)
 
-/** Which of the hub's own decision and embedding endpoints a paired node may use. */
-export function NodeHubModels({ node }: { node: NodeId }) {
-  const form = useNodeHubModels(node)
+/** The hub's endpoints `reply` lends the node, each as `class/name`, but for those the node refused. */
+const lentBy = (reply: HubModelsReply) => new Set(reply.endpoints.filter((endpoint) => endpoint.assigned && !refusalOf(reply.refused ?? [], endpoint)).map((endpoint) => `${endpoint.class}/${endpoint.name}`))
+
+/** Which of the hub's own decision and embedding endpoints a paired node may use. `onLent` hears what a save lends,
+ * each as `class/name`. */
+export function NodeHubModels({ node, onLent }: { node: NodeId; onLent?: (lent: ReadonlySet<string>) => void }) {
+  const form = useNodeHubModels(node, onLent && ((reply) => onLent(lentBy(reply))))
   const { view } = form
   if (view.state === "loading") return <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_MODELS}</p>
   if (view.state === "unpaired") return <p className="text-sm text-muted-foreground" data-testid="node-hub-models-unpaired">{MODELS_NOT_PAIRED}</p>

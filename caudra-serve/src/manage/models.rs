@@ -241,6 +241,8 @@ enum KeyState {
     Env,
     /// Leased by the hub, in memory only.
     Hub,
+    /// The hub lends it with a key, but holds no lease of it now.
+    LeaseEnded,
     None,
 }
 
@@ -583,7 +585,11 @@ fn lent_row<C: EndpointClass>(
         base_url: Some(base_url.to_owned()),
         model,
         dimensions,
-        key: if keyed { KeyState::Hub } else { KeyState::None },
+        key: match (keyed, leased) {
+            (false, _) => KeyState::None,
+            (true, true) => KeyState::Hub,
+            (true, false) => KeyState::LeaseEnded,
+        },
         allow_http,
         preset: None,
         source: EndpointSource::Hub,
@@ -1961,6 +1967,7 @@ mod tests {
         let ended = node.list();
         assert_eq!(lapsed_reason(&ended), LEASE_ENDED_REASON);
         assert_eq!(listed(&ended, LENT)["problem"], LEASE_ENDED);
+        assert_eq!(listed(&ended, LENT)["key"], "lease_ended");
         *hub.lending.lock().unwrap_or_else(PoisonError::into_inner) = false;
         let gone = node.list();
         assert_eq!(lapsed_reason(&gone), MISSING_REASON);
