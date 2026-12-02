@@ -119,6 +119,7 @@ members = [
   "caudra-engine",
   "caudra-files",
   "caudra-grab",
+  "caudra-graph",
   "caudra-h3",
   "caudra-highlight",
   "caudra-integrations",
@@ -237,6 +238,7 @@ caudra-models = { path = "caudra-models" }
 caudra-office = { path = "caudra-office" }
 caudra-otel = { path = "caudra-otel" }
 caudra-pdf = { path = "caudra-pdf" }
+caudra-graph = { path = "caudra-graph" }
 caudra-workbench = { path = "caudra-workbench" }
 caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
@@ -267,6 +269,7 @@ workcell-workspace-snapshot = { path = "workcell/crates/workspace-snapshot" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_path_to_error = "0.1"
+ryu = "1"
 semver = "1.0.28"
 rusqlite = { version = "0.41", default-features = false, features = ["backup", "bundled", "cache", "hooks", "limits"] }
 bs58 = "0.5"
