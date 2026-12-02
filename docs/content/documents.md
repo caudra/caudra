@@ -153,7 +153,7 @@ In a `.docx` file, tracked changes and comments show where they are, in [CriticM
 | `{==text==}{>>Ana Lima: Check this figure<<}` | A comment on the marked text |
 | `{>>Ben Ode (reply): Fixed<<}` | A reply, after the comment it answers |
 
-Neighbouring changes of one kind by the same person on the same day show as one. Formatting changes are only counted by `docs.info`. Tracked changes in headers, footers and footnotes show as accepted, and a comment in one of them follows the document in a paragraph of its own.
+Neighbouring changes of one kind by the same person on the same day show as one. Formatting changes are only counted by `docs.info`. Tracked changes in headers, footers and footnotes show as accepted, and a comment in one of them follows the document in a paragraph of its own. When Caudra cannot read the comments and tracked changes of a damaged file, it reads the document without them under a note that says so, and `docs.info` gives the reason.
 
 ### Converting to PDF
 

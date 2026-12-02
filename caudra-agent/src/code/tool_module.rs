@@ -971,7 +971,7 @@ Example: `const doc = await docs.info(\"specs/plan.docx\")`, then `const { text 
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ format, pages, slides, sheets, metadata, review }`. `format` is `\"docx\"`, `\"doc\"`, `\"pptx\"`, `\"ppt\"`, `\"xlsx\"` or `\"xls\"`. `pages` is the page count a Word document saved, `slides` a deck's slides and `sheets` a workbook's sheets, each `null` where it does not apply or the file does not say. `metadata` is `{ title, author, created, modified }`, with dates in ISO 8601 and `null` for what the file leaves out. For a `.docx` file, `review` is `{ comments, insertions, deletions, formatting_changes }`, and `null` for other formats.",
+            page: "Returns `{ format, pages, slides, sheets, metadata, review, review_unreadable }`. `format` is `\"docx\"`, `\"doc\"`, `\"pptx\"`, `\"ppt\"`, `\"xlsx\"` or `\"xls\"`. `pages` is the page count a Word document saved, `slides` a deck's slides and `sheets` a workbook's sheets, each `null` where it does not apply or the file does not say. `metadata` is `{ title, author, created, modified }`, with dates in ISO 8601 and `null` for what the file leaves out. For a `.docx` file, `review` is `{ comments, insertions, deletions, formatting_changes }`, and `null` for other formats. When a damaged `.docx` hides its comments and tracked changes, `review` is `null` and `review_unreadable` says why.",
         },
         MemberDoc {
             name: "convert",

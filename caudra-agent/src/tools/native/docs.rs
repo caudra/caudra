@@ -527,6 +527,7 @@ impl DocsCall {
                     "sheets": info.sheets,
                     "metadata": info.metadata,
                     "review": info.review,
+                    "review_unreadable": info.review_unreadable,
                 });
                 Ok((output, value))
             }
