@@ -4,10 +4,13 @@
 //! file it reads.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use caudra_files::scm::repo::{Repo, ScmError};
+use caudra_storage::StateDir;
+use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::paths::incremental_canonicalize;
 use serde_json::{Value, json};
@@ -20,12 +23,13 @@ use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
 };
+use crate::session::shown_media::session_shows_file;
+use crate::tools::native::{drawing, sheet};
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PermissionScopes, PlanModeAccess, ToolEffect, ToolError, ToolExecResult, ToolFailure,
     ToolInvocation,
 };
-use crate::tools::native::{drawing, sheet};
 use crate::tools::{ToolContext, relative_path, resolve_path};
 use crate::types::{TextOutput, ToolOutput};
 
@@ -39,7 +43,8 @@ const COUNTS_FIELD: &str = "counts";
 const DEFAULT_AGAINST: &str = "HEAD";
 const AGAINST_SHAPE: &str =
     "against must be a path, a git revision, a version, or what an earlier call returned";
-const NOT_KEPT: &str = "is not a version this machine keeps";
+const NOT_KEPT: &str = "is not a version this session shows";
+const TOO_LARGE: &str = "is larger than a diff reads:";
 const NO_STATE: &str = "the state directory is unavailable, so no version is kept";
 
 /// What a `diff` call compares the file with.
@@ -195,12 +200,33 @@ fn at_revision(path: &Path, revision: &str) -> Result<Option<Vec<u8>>, ToolError
         .map_err(scm_error)
 }
 
-fn kept(store: Option<&MediaStore>, version: &MediaHash) -> Result<Vec<u8>, ToolError> {
-    let store = store.ok_or_else(|| ToolError::new(ToolFailure::Other, NO_STATE))?;
-    fs::read(store.path(version))
-        .ok()
-        .filter(|bytes| MediaHash::of(bytes) == *version)
-        .ok_or_else(|| invalid(format!("{version} {NOT_KEPT}")))
+/// The stored `version` of a file of `kind`, which `session` must already show: knowing a hash
+/// grants nothing. A version over the kind's limit is refused before it is read whole.
+fn kept(
+    kind: MediaKind,
+    state: Option<&StateDir>,
+    session: Option<SessionId>,
+    version: &MediaHash,
+) -> Result<Vec<u8>, ToolError> {
+    let state = state.ok_or_else(|| ToolError::new(ToolFailure::Other, NO_STATE))?;
+    let not_kept = || invalid(format!("{version} {NOT_KEPT}"));
+    let session = session.ok_or_else(not_kept)?;
+    if !session_shows_file(state, session, version) {
+        return Err(not_kept());
+    }
+    let file = fs::File::open(MediaStore::new(state).path(version)).map_err(|_| not_kept())?;
+    let max = kind.max_bytes();
+    let mut bytes = Vec::new();
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| not_kept())?;
+    if bytes.len() as u64 > max {
+        return Err(invalid(format!("{version} {TOO_LARGE} {max} bytes")));
+    }
+    match MediaHash::of(&bytes) == *version {
+        true => Ok(bytes),
+        false => Err(not_kept()),
+    }
 }
 
 impl ToolInvocation for DiffCall {
@@ -268,7 +294,10 @@ impl ToolInvocation for DiffCall {
                 })
                 .collect();
             let scopes = PermissionScopes {
-                scopes: paths.iter().map(|path| path.display().to_string()).collect(),
+                scopes: paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect(),
                 ..PermissionScopes::default()
             };
             Ok(Some(
@@ -289,7 +318,11 @@ impl ToolInvocation for DiffCall {
             };
             editors::saved_before(ctx, &self.raw_path, files.path.clone(), files.other.clone())
                 .await;
-            let store = crate::media::store_for(ctx.tool_output_store.as_deref());
+            let state = ctx
+                .tool_output_store
+                .as_deref()
+                .map(|outputs| outputs.state_dir().clone());
+            let session = ctx.session_id.as_ref().map(SessionRef::id);
             let shown = relative_path(
                 &files.path.to_string_lossy(),
                 &ctx.permissions.project_cwd(),
@@ -304,7 +337,9 @@ impl ToolInvocation for DiffCall {
                         .map(|other| read(self.kind, other))
                         .transpose()?,
                     Against::Revision(revision) => at_revision(&files.path, revision)?,
-                    Against::Version(version) => Some(kept(store.as_ref(), version)?),
+                    Against::Version(version) => {
+                        Some(kept(self.kind, state.as_ref(), session, version)?)
+                    }
                 };
                 let summary = summarize(self.kind, old.as_deref(), Some(&new))
                     .map_err(|error| invalid(error.to_string()))?;
@@ -336,17 +371,19 @@ mod tests {
     use std::process::Command;
     use std::sync::Arc;
 
-    use caudra_storage::StateDir;
+    use caudra_storage::media::StoredMedia;
     use caudra_storage::tool_outputs::ToolOutputStore;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
     use crate::media_diff::tests::xlsx;
+    use crate::session::live_media::LiveMedia;
     use crate::tools::native::drawing::DrawingTool;
     use crate::tools::native::sheet::SheetTool;
     use crate::tools::registry::Tool;
     use crate::tools::test_support::stub_ctx_in;
+    use crate::types::{AgentEvent, Envelope, ToolDoneEvent};
 
     const FLOW: &str = "flow.excalidraw";
     const OTHER: &str = "other.excalidraw";
@@ -359,6 +396,8 @@ mod tests {
     const UNKNOWN_COMMIT: &str = "no commit is named";
     const GIT_NAME: &str = "Caudra Test";
     const GIT_EMAIL: &str = "test@caudra.invalid";
+    const SHOWN_CALL: &str = "render-1";
+    const SHOWN_TOOL: &str = "render";
 
     struct Project {
         dir: TempDir,
@@ -372,11 +411,46 @@ mod tests {
             let mut ctx = stub_ctx_in(&root, Vec::new());
             let state = StateDir::from_path(root.join(STATE));
             ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state)));
+            ctx.session_id = Some(SessionRef::from_id(SessionId::generate()));
             Self { dir, ctx }
         }
 
         fn root(&self) -> PathBuf {
             self.dir.path().canonicalize().unwrap()
+        }
+
+        fn state(&self) -> StateDir {
+            StateDir::from_path(self.root().join(STATE))
+        }
+
+        fn session(&self) -> SessionId {
+            self.ctx.session_id.as_ref().unwrap().id()
+        }
+
+        /// Has `session` show `version`, as a call's result it ran does, while the answer lives.
+        fn shown_to(&self, session: SessionId, version: &MediaHash) -> LiveMedia {
+            let live = LiveMedia::new(self.state(), session);
+            let output = ToolOutput::HtmlRender {
+                media: StoredMedia {
+                    sha256: version.clone(),
+                    bytes: 1,
+                    width: None,
+                    height: None,
+                },
+                title: None,
+                bytes: 1,
+            };
+            let done = ToolDoneEvent {
+                output,
+                ..ToolDoneEvent::success(SHOWN_CALL.into(), Arc::from(SHOWN_TOOL), "")
+            };
+            live.observe(&Envelope {
+                event: AgentEvent::ToolDone(Box::new(done)),
+                subagent: None,
+                run_id: 1,
+                task: None,
+            });
+            live
         }
 
         fn write(&self, name: &str, bytes: &[u8]) {
@@ -435,7 +509,9 @@ mod tests {
         let input = json!({"action": ACTION, PATH_FIELD: FLOW, AGAINST_FIELD: OTHER});
         let call = DrawingTool.parse(&input).unwrap();
 
-        let intent = smol::block_on(call.preflight(&project.ctx)).unwrap().unwrap();
+        let intent = smol::block_on(call.preflight(&project.ctx))
+            .unwrap()
+            .unwrap();
 
         let both = vec![project.root().join(FLOW), project.root().join(OTHER)];
         assert_eq!(call.read_targets(&project.ctx), both);
@@ -467,17 +543,65 @@ mod tests {
     #[test]
     fn a_drawing_is_compared_with_a_version_an_earlier_call_returned() {
         let project = Project::new();
-        let store = crate::media::store_for(project.ctx.tool_output_store.as_deref()).unwrap();
-        let before = store.put(&drawing(0)).unwrap().sha256;
+        let before = MediaStore::new(&project.state())
+            .put(&drawing(0))
+            .unwrap()
+            .sha256;
         project.write(FLOW, &drawing(40));
+        let _shown = project.shown_to(project.session(), &before);
 
         let handle = json!({PATH_FIELD: FLOW, VERSION_FIELD: before.as_str()});
         let summary = project.drawing_diff(handle).unwrap();
 
         assert!(summary.contains(MOVED), "{summary}");
         let forgotten = MediaHash::of(b"never kept");
+        let _forgotten_shown = project.shown_to(project.session(), &forgotten);
         let refused = project.drawing_diff(json!(forgotten.as_str())).unwrap_err();
         assert!(refused.ends_with(NOT_KEPT), "{refused}");
+        let stored = MediaStore::new(&project.state()).path(&forgotten);
+        fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        fs::write(stored, drawing(0)).unwrap();
+        let altered = project.drawing_diff(json!(forgotten.as_str())).unwrap_err();
+        assert!(altered.ends_with(NOT_KEPT), "{altered}");
+    }
+
+    #[test]
+    fn a_version_another_session_shows_is_refused_by_hash_and_by_handle_until_this_one_shows_it() {
+        let mut project = Project::new();
+        let before = MediaStore::new(&project.state())
+            .put(&drawing(0))
+            .unwrap()
+            .sha256;
+        project.write(FLOW, &drawing(40));
+        let _other = project.shown_to(SessionId::generate(), &before);
+        let bare = json!(before.as_str());
+        let forged = json!({PATH_FIELD: OTHER, VERSION_FIELD: before.as_str()});
+
+        for against in [&bare, &forged] {
+            let refused = project.drawing_diff(against.clone()).unwrap_err();
+            assert!(refused.ends_with(NOT_KEPT), "{refused}");
+        }
+        let _shown = project.shown_to(project.session(), &before);
+        assert!(project.drawing_diff(bare.clone()).unwrap().contains(MOVED));
+        project.ctx.session_id = None;
+        let unknown = project.drawing_diff(bare).unwrap_err();
+        assert!(unknown.ends_with(NOT_KEPT), "{unknown}");
+    }
+
+    #[test]
+    fn a_shown_version_over_the_limit_is_refused_before_it_is_read_whole() {
+        let project = Project::new();
+        let version = MediaHash::of(&drawing(0));
+        let stored = MediaStore::new(&project.state()).path(&version);
+        fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        let file = fs::File::create(&stored).unwrap();
+        file.set_len(MediaKind::Drawing.max_bytes() * 2).unwrap();
+        project.write(FLOW, &drawing(40));
+        let _shown = project.shown_to(project.session(), &version);
+
+        let refused = project.drawing_diff(json!(version.as_str())).unwrap_err();
+
+        assert!(refused.contains(TOO_LARGE), "{refused}");
     }
 
     #[test]
