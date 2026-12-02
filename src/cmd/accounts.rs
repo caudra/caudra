@@ -505,7 +505,9 @@ mod tests {
             strategy: SwitchStrategy::Ordered,
             switch_below: 5,
             prefer_below: 20,
+            windows: None,
             accounts,
+            next: None,
         }
     }
 

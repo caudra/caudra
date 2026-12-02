@@ -34,9 +34,10 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 14] = [
+const OPERATIONS: [&str; 15] = [
     accounts::READ_OPERATION,
     accounts::REFRESH_OPERATION,
+    accounts::WRITE_OPERATION,
     logins::CHOICES_OPERATION,
     logins::BEGIN_OPERATION,
     logins::READ_OPERATION,
@@ -54,7 +55,7 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 18] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 20] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (
         Method::GET,
@@ -65,6 +66,16 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 18] = [
         Method::POST,
         accounts::ACCOUNTS_REFRESH_PATH,
         accounts::REFRESH_OPERATION,
+    ),
+    (
+        Method::PUT,
+        accounts::SWITCHING_PATH,
+        accounts::WRITE_OPERATION,
+    ),
+    (
+        Method::PATCH,
+        accounts::PROVIDER_PATH,
+        accounts::WRITE_OPERATION,
     ),
     (
         Method::GET,
@@ -289,6 +300,7 @@ pub(crate) fn writes_key(operation: &str, key: &str) -> bool {
     match operation {
         settings::WRITE_OPERATION => SettingKey::find(key).is_some(),
         limits::WRITE_OPERATION => link_limits::KEYS.contains(&key),
+        accounts::WRITE_OPERATION => accounts::WRITE_FIELDS.contains(&key),
         _ => false,
     }
 }
@@ -354,9 +366,10 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 14] = [
+    const OPERATIONS: [&str; 15] = [
         "accounts.read",
         "accounts.refresh",
+        "accounts.write",
         "logins.choices",
         "logins.begin",
         "logins.read",
@@ -421,6 +434,9 @@ mod tests {
     #[test_case(Method::GET, "manage/capabilities", "capabilities.read" ; "capabilities")]
     #[test_case(Method::GET, "/manage/accounts", "accounts.read" ; "accounts")]
     #[test_case(Method::POST, "manage/accounts/refresh", "accounts.refresh" ; "refresh")]
+    #[test_case(Method::PATCH, "manage/accounts/anthropic", "accounts.write" ; "accounts_change")]
+    #[test_case(Method::PUT, "manage/accounts/switching", "accounts.write" ; "accounts_across")]
+    #[test_case(Method::PATCH, "manage/accounts/refresh/x", UNKNOWN ; "accounts_change_too_deep")]
     #[test_case(Method::PATCH, "manage/settings", "settings.write" ; "settings_write")]
     #[test_case(Method::GET, "manage/settings/schema", "settings.read" ; "settings_schema")]
     #[test_case(Method::PATCH, "manage/limits", "limits.write" ; "limits_write")]

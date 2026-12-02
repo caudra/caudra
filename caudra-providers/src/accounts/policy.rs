@@ -192,6 +192,24 @@ pub fn alternatives(input: &PolicyInput, current: usize) -> Vec<usize> {
         .collect()
 }
 
+/// The account Auto gives a new conversation now, whatever `input` selects,
+/// `None` while every account is spent or unusable.
+pub fn next_up(input: &PolicyInput) -> Option<usize> {
+    let new = PolicyInput {
+        selection: Selection::Auto,
+        lineage: Lineage::New { parent: None },
+        ..input.clone()
+    };
+    match decide(&new) {
+        Decision::Use {
+            index,
+            exhausted: false,
+            ..
+        } => Some(index),
+        Decision::Use { .. } | Decision::NoAccount { .. } => None,
+    }
+}
+
 fn counted<'w>(
     windows: &'w [QuotaWindow],
     watched: Option<&[&str]>,
@@ -790,6 +808,46 @@ mod tests {
         assert_eq!(
             run(&accounts, Selection::Auto, Strategy::Drain, lineage),
             expected
+        );
+    }
+
+    /// What a new conversation gets ignores the pin and the lineage asked
+    /// about, and follows the strategy.
+    #[test_case(Strategy::Drain, Some(1) ; "drain_takes_the_sooner_reset")]
+    #[test_case(Strategy::Ordered, Some(0) ; "ordered_takes_the_first_in_order")]
+    fn next_up_follows_the_strategy(strategy: Strategy, expected: Option<usize>) {
+        let accounts = [
+            sub(PRIMARY).with(weekly_in(10.0, 6)),
+            sub(SECONDARY).with(weekly_in(70.0, 2)),
+            sub(SPARE),
+        ];
+        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+        let pinned = input(
+            &candidates,
+            Selection::Pinned(SPARE),
+            strategy,
+            Lineage::Warm { current: SPARE },
+        );
+
+        assert_eq!(next_up(&pinned), expected);
+    }
+
+    #[test]
+    fn next_up_is_none_once_every_account_is_spent() {
+        let accounts = [
+            sub(PRIMARY).with(five_hour(97.0)),
+            sub(SECONDARY).with(five_hour(99.0)),
+        ];
+        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+
+        assert_eq!(
+            next_up(&input(
+                &candidates,
+                Selection::Auto,
+                Strategy::Drain,
+                Lineage::New { parent: None }
+            )),
+            None
         );
     }
 

@@ -22,7 +22,8 @@ use caudra_link::{HubTrust, Management};
 use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{HubCredentials, Lease};
 use caudra_providers::accounts::{
-    AccountCredential, AccountSecret, CredentialSource, QuotaWindow, WindowKind,
+    AccountCredential, AccountSecret, CredentialSource, PoolChange, PoolChangeError, PoolChanged,
+    QuotaWindow, WindowKind,
 };
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
@@ -935,6 +936,33 @@ impl AccountSource for ProviderQuota {
 
     fn tell_hub(&self, _: &str, _: &str) -> Result<(), AgentError> {
         Ok(())
+    }
+
+    fn revision(&self, _: &StateDir) -> String {
+        String::new()
+    }
+
+    fn across(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn change(
+        &self,
+        _: &StateDir,
+        _: &str,
+        _: &str,
+        _: &PoolChange,
+    ) -> Result<PoolChanged, PoolChangeError> {
+        Err(PoolChangeError::Stale)
+    }
+
+    fn change_across(
+        &self,
+        _: &StateDir,
+        _: &str,
+        _: &[String],
+    ) -> Result<String, PoolChangeError> {
+        Err(PoolChangeError::Stale)
     }
 }
 

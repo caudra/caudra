@@ -28,7 +28,9 @@ use tracing::warn;
 use super::credential::{AccountCredential, AccountSecret, CredentialSource, SourceKind};
 use super::health::{HealthBook, QuotaSource};
 use super::hub::{HubAccountKind, HubAssignment, Lease, hub_credentials};
-use super::policy::{Strategy, Thresholds, Unusable};
+use super::policy::{
+    Candidate, Lineage, PolicyInput, Selection, Strategy, Thresholds, Unusable, assess, next_up,
+};
 use super::quota::{QuotaWindow, WindowKind};
 use super::route::{AccountTier, SelectionMode};
 use crate::AgentError;
@@ -1183,7 +1185,12 @@ pub struct PoolStatus {
     pub strategy: SwitchStrategy,
     pub switch_below: u8,
     pub prefer_below: u8,
+    /// The windows the thresholds watch, `None` for every window.
+    pub windows: Option<Vec<QuotaWindowName>>,
     pub accounts: Vec<AccountStatus>,
+    /// The account Auto gives a new conversation now, `None` while every
+    /// one is spent or unusable.
+    pub next: Option<String>,
 }
 
 /// Where every account of the slug stands, as of the latest readings.
@@ -1195,21 +1202,43 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
     let snapshot = state.snapshot();
     let now_ms = now_millis();
     let model_id = model_id.unwrap_or_default();
+    let healths: Vec<_> = snapshot
+        .accounts
+        .iter()
+        .map(|slot| state.health.get(slot.name.as_str()))
+        .collect();
+    let candidates: Vec<Candidate> = snapshot
+        .accounts
+        .iter()
+        .zip(&healths)
+        .map(|(slot, health)| Candidate {
+            name: slot.name.as_str(),
+            billing: slot.billing(),
+            fallback: slot.fallback,
+            unusable: state.unusable(slot, model_id),
+            windows: &health.windows,
+            blocked_until: health.blocked_until,
+        })
+        .collect();
+    let next = next_up(&PolicyInput {
+        candidates: &candidates,
+        selection: Selection::Auto,
+        strategy: snapshot.strategy,
+        thresholds: snapshot.thresholds,
+        watched: snapshot.watched.as_deref(),
+        model_id,
+        lineage: Lineage::New { parent: None },
+        now_ms,
+    })
+    .map(|index| snapshot.accounts[index].name.to_string());
     let accounts = snapshot
         .accounts
         .iter()
-        .map(|slot| {
-            let health = state.health.get(slot.name.as_str());
-            let candidate = super::policy::Candidate {
-                name: slot.name.as_str(),
-                billing: slot.billing(),
-                fallback: slot.fallback,
-                unusable: state.unusable(slot, model_id),
-                windows: &health.windows,
-                blocked_until: health.blocked_until,
-            };
-            let assessment = super::policy::assess(
-                &candidate,
+        .zip(&candidates)
+        .zip(&healths)
+        .map(|((slot, candidate), health)| {
+            let assessment = assess(
+                candidate,
                 snapshot.thresholds,
                 snapshot.watched.as_deref(),
                 model_id,
@@ -1241,7 +1270,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
                         | CredentialSource::Config
                         | CredentialSource::Hub { .. } => None,
                     }),
-                windows: health.windows,
+                windows: health.windows.clone(),
                 observed_at: health.observed_at,
                 read_at: health.read_at,
                 blocked_until: health.blocked_until.filter(|until| *until > now_ms),
@@ -1262,7 +1291,9 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
         strategy: switching.strategy,
         switch_below: switching.switch_below,
         prefer_below: switching.prefer_below,
+        windows: switching.windows,
         accounts,
+        next,
     })
 }
 

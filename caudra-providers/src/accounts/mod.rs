@@ -24,8 +24,9 @@ pub use login::{
     LoginCredential, LoginTarget, SavedLogin, login_target, save_login, suggest_account_name,
 };
 pub use manage::{
-    SignedOut, forget_account, move_account, rename_account, set_provider_order, set_strategy,
-    set_thresholds, sign_out,
+    PoolChange, PoolChangeError, PoolChanged, SignedOut, accounts_revision, change_pool,
+    change_provider_order, forget_account, move_account, orderable, rename_account,
+    set_provider_order, set_strategy, set_thresholds, sign_out, takes_fallback,
 };
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{
