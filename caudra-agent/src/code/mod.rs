@@ -46,8 +46,7 @@ use crate::tools::CODE_TOOL_NAME;
 pub const CODE_LANGUAGE: &str = "typescript";
 
 /// Every host module, in the order the `code` tool's description and `help()` list them. The
-/// list is the same for every session; what a session can reach shows in `help()`. The `graph`
-/// module is left out: a run has it only while the `graphs` experiment is on.
+/// list is the same for every session; what a session can reach shows in `help()`.
 pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &history::DOC,
     &board::DOC,
@@ -58,6 +57,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &tool_module::RENDER_DOC,
     &tool_module::SHEET_DOC,
     &tool_module::DRAWING_DOC,
+    &tool_module::GRAPH_DOC,
     &tool_module::TYPST_DOC,
     &tool_module::PDF_DOC,
     &tool_module::DOCS_DOC,

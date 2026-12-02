@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use async_lock::Mutex as AsyncMutex;
-use caudra_config::{CODE_TOOL_NAME, Feature, ToolKey};
+use caudra_config::{CODE_TOOL_NAME, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 use futures_lite::future;
@@ -32,7 +32,7 @@ use super::module::{
     AbsentModule, CallFailure, DurablePlan, HostCallPlan, HostModule, MemberDoc, ModuleDoc,
     Prepared, ToolCallPlan,
 };
-use super::names::{DRAWING_MODULE, HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
+use super::names::{HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
 use super::output::{
     CALL_SOURCE, CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent,
     HostedResult, written_call,
@@ -290,6 +290,7 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(ToolModule::render(ctx)),
         Arc::new(ToolModule::sheet(ctx)),
         Arc::new(ToolModule::drawing(ctx)),
+        Arc::new(ToolModule::graph(ctx)),
         Arc::new(ToolModule::typst(ctx)),
         Arc::new(ToolModule::pdf(ctx)),
         Arc::new(ToolModule::docs(ctx)),
@@ -297,13 +298,6 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(ToolModule::automation(ctx)),
         Arc::new(ToolModule::browser(ctx)),
     ];
-    if ctx.config.features.enabled(Feature::Graphs) {
-        let after_drawing = modules
-            .iter()
-            .position(|module| module.doc().namespace == DRAWING_MODULE)
-            .map_or(modules.len(), |index| index + 1);
-        modules.insert(after_drawing, Arc::new(ToolModule::graph(ctx)));
-    }
     if ctx.config.builtin_skills.pstack {
         modules.push(Arc::new(PstackModule::for_session(ctx)));
     }

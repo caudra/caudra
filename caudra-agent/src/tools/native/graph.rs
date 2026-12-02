@@ -47,6 +47,7 @@ use crate::types::ToolOutput;
 pub const NAME: &str = "graph";
 pub const DESCRIPTION: &str =
     "Creates, reads and patches .cgraph graph files for the `graph` module of the `code` tool.";
+pub const EXPERIMENT_OFF: &str = "graph is unavailable because the `graphs` experiment is off. Set `graphs = true` under [experimental] in caudra.toml to turn it on";
 pub const UNAVAILABLE: &str = "graph is unavailable in this session. It works on this machine's files, so it needs the session's tools to run here and the `files` tool group turned on in the profile and `disabled_tools`";
 /// What names a graph in the project's private folder rather than in the project.
 pub const PRIVATE_PREFIX: &str = "private:";
@@ -1222,20 +1223,30 @@ return {
         assert_eq!(project.root.join(DEPS).exists(), existing);
     }
 
-    #[test_case(FeatureFlags::NONE, false ; "off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Graphs), true ; "on")]
-    fn a_run_has_the_graph_module_only_while_its_experiment_is_on(
+    #[test_case(FeatureFlags::NONE, Some(EXPERIMENT_OFF) ; "off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Graphs), None ; "on")]
+    fn the_graph_module_is_unavailable_while_its_experiment_is_off(
         features: FeatureFlags,
-        present: bool,
+        reason: Option<&str>,
     ) {
         let project = Project::under(Vec::new(), features);
         let modules = builtin_modules(&project.ctx);
-        assert_eq!(
-            modules
-                .iter()
-                .any(|module| module.doc().namespace == GRAPH_MODULE),
-            present
-        );
+        let graph = modules
+            .iter()
+            .find(|module| module.doc().namespace == GRAPH_MODULE)
+            .unwrap();
+        assert_eq!(graph.unavailable().as_deref(), reason);
+    }
+
+    #[test]
+    fn a_call_is_refused_while_the_experiment_is_off() {
+        let project = Project::under(Vec::new(), FeatureFlags::NONE);
+        let done = project.snippet(&format!("return await graph.create({DEPS:?});"));
+        let ToolOutput::Code(run) = &done.output else {
+            panic!("a code card, got {:?}", done.output);
+        };
+        assert_ne!(run.outcome, CodeOutcome::Completed, "{run:?}");
+        assert!(!project.root.join(DEPS).exists());
     }
 
     #[test]

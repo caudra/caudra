@@ -1,8 +1,9 @@
-//! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `typst`, `pdf`,
-//! `docs`, `host`, `automation` and `browser`.
+//! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `graph`, `typst`,
+//! `pdf`, `docs`, `host`, `automation` and `browser`.
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
+use caudra_config::Feature;
 use serde_json::{Map, Value, json};
 
 use super::args::bind;
@@ -2122,8 +2123,15 @@ impl ToolModule {
         Self::of(ctx, &DRAWING, drawing::UNAVAILABLE, drawing::available(ctx))
     }
 
+    /// Listed for every session, and unavailable while the `graphs` experiment is off.
     pub fn graph(ctx: &ToolContext) -> Self {
-        Self::of(ctx, &GRAPH, graph::UNAVAILABLE, graph::available(ctx))
+        match ctx.config.features.enabled(Feature::Graphs) {
+            true => Self::of(ctx, &GRAPH, graph::UNAVAILABLE, graph::available(ctx)),
+            false => Self {
+                backing: &GRAPH,
+                unavailable: Some(graph::EXPERIMENT_OFF.to_owned()),
+            },
+        }
     }
 
     pub fn typst(ctx: &ToolContext) -> Self {
