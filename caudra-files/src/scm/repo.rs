@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
+use caudra_engine::{MEBIBYTE, process};
 use gix::ObjectId;
 use gix::Repository;
 use gix::attrs::StateRef;
@@ -137,7 +138,7 @@ const MAX_REVISION_BYTES: usize = 256;
 const MAX_TAG_LINKS: usize = 4;
 const MIB: usize = 1024 * 1024;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, Serialize, Deserialize)]
 pub enum ScmError {
     #[error("{0} is not inside a git repository")]
     NotARepository(PathBuf),
@@ -172,6 +173,18 @@ pub enum ScmError {
     TooLargeToCompare,
     #[error("{} {NOT_UTF8_SOURCE}", .0.display())]
     NotUtf8(PathBuf),
+    #[error("Reading the repository took longer than the {0}-second limit")]
+    TimeLimit(u64),
+    #[error("Reading the repository needed more than {0} MiB of memory")]
+    MemoryLimit(u64),
+    #[error("Git reads stayed busy with other requests. Try again shortly")]
+    Busy,
+    #[error(
+        "the Caudra binary on disk is missing or a different version from the one running. Restart Caudra to read the repository"
+    )]
+    Restart,
+    #[error("reading the repository was cancelled")]
+    Cancelled,
 }
 
 /// An operation git stopped partway through, which it either finishes or
@@ -493,6 +506,10 @@ impl Repo {
         &self.workdir
     }
 
+    pub(super) fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
     /// The canonical git directory every worktree of the repository shares,
     /// which names the repository whichever worktree it is opened from.
     pub fn common_dir(&self) -> Result<PathBuf, ScmError> {
@@ -503,14 +520,7 @@ impl Repo {
     /// directory every worktree shares, its own object directory, then every
     /// alternate object directory it borrows from.
     pub fn object_sources(&self) -> Result<Vec<PathBuf>, ScmError> {
-        let repo = self.open()?;
-        let store = repo.objects.store_ref();
-        let alternates = store.alternate_db_paths().map_err(read_error)?;
-        [repo.common_dir(), store.path()]
-            .into_iter()
-            .chain(alternates.iter().map(PathBuf::as_path))
-            .map(|path| path.canonicalize().map_err(read_error))
-            .collect()
+        object_sources_of(&self.open()?)
     }
 
     /// Whether the repository is a shallow clone, missing the history past
@@ -1160,7 +1170,7 @@ impl Repo {
                     IndexKind::Executable => Mode::FILE_EXECUTABLE,
                     IndexKind::Symlink => Mode::SYMLINK,
                 };
-                Ok((id, mode, Stat::default()))
+                Ok::<_, ScmError>((id, mode, Stat::default()))
             })
             .transpose()?;
         self.update_index(&repo, relative, file)
@@ -1501,9 +1511,25 @@ fn head_label(repo: &Repository) -> Option<String> {
     }
 }
 
-fn read_error(error: impl Error + 'static) -> ScmError {
+/// Where `repo` reads its objects from, as [`Repo::object_sources`] tells.
+pub(super) fn object_sources_of(repo: &Repository) -> Result<Vec<PathBuf>, ScmError> {
+    let store = repo.objects.store_ref();
+    let alternates = store.alternate_db_paths().map_err(read_error)?;
+    [repo.common_dir(), store.path()]
+        .into_iter()
+        .chain(alternates.iter().map(PathBuf::as_path))
+        .map(|path| path.canonicalize().map_err(read_error))
+        .collect()
+}
+
+pub(super) fn read_error(error: impl Error + 'static) -> ScmError {
     if workcell_git::is_over_limit(&error) {
         return ScmError::ObjectTooLarge;
+    }
+    if workcell_git::is_out_of_memory(&error)
+        && let Some(limits) = process::confined_to()
+    {
+        return ScmError::MemoryLimit(limits.memory / MEBIBYTE);
     }
     ScmError::Read(error.to_string())
 }
@@ -2298,7 +2324,7 @@ fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u
     id.map(|id| bounded_blob(repo, id)).transpose()
 }
 
-fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
+pub(super) fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
     let header = checked_header(repo, id)?;
     if header.size() > MAX_FILE_BYTES {
         return Err(ScmError::TooLarge);

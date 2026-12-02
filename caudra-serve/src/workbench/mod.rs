@@ -182,13 +182,15 @@ impl From<ProjectError> for ApiError {
 impl From<ScmError> for ApiError {
     fn from(error: ScmError) -> Self {
         let status = match error {
-            ScmError::TooLarge | ScmError::ObjectTooLarge | ScmError::TooLargeToCompare => {
-                StatusCode::PAYLOAD_TOO_LARGE
-            }
+            ScmError::TooLarge
+            | ScmError::ObjectTooLarge
+            | ScmError::TooLargeToCompare
+            | ScmError::MemoryLimit(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) | ScmError::NoSuchPath(_) => {
                 StatusCode::NOT_FOUND
             }
             ScmError::InvalidRevision(_) | ScmError::NotAFolder(_) => StatusCode::BAD_REQUEST,
+            ScmError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         };
         Self::new(status, error)

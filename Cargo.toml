@@ -42,6 +42,7 @@ caudra-automation = { workspace = true }
 caudra-acp = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
+caudra-files = { workspace = true }
 caudra-sandbox = { workspace = true }
 caudra-providers = { workspace = true }
 caudra-serve = { workspace = true }
@@ -87,8 +88,10 @@ async-lock = { workspace = true }
 caudra-office = { workspace = true }
 caudra-pdf = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
+gix = { workspace = true }
 test-case = { workspace = true }
 tokio-tungstenite = { workspace = true }
+workcell-git = { workspace = true }
 
 [workspace]
 exclude = [

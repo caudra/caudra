@@ -11,6 +11,7 @@ rust-version.workspace = true
 [dependencies]
 async-trait.workspace = true
 caudra-diff.workspace = true
+caudra-engine.workspace = true
 caudra-workspace.workspace = true
 flume.workspace = true
 gix.workspace = true

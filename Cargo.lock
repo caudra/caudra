@@ -1038,6 +1038,7 @@ dependencies = [
  "caudra-browser",
  "caudra-config",
  "caudra-docs",
+ "caudra-files",
  "caudra-lua",
  "caudra-office",
  "caudra-otel",
@@ -1057,6 +1058,7 @@ dependencies = [
  "flume",
  "futures-lite",
  "futures-util",
+ "gix",
  "http",
  "include_dir",
  "indicatif",
@@ -1081,6 +1083,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wait-timeout",
+ "workcell-git",
  "workcell-syntax-runtime",
  "workspace-hack",
 ]
@@ -1464,6 +1467,7 @@ version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
  "caudra-diff",
+ "caudra-engine",
  "caudra-workspace",
  "flume",
  "getrandom 0.4.3",

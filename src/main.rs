@@ -27,6 +27,7 @@ use caudra_agent::code::sheet::engine as sheet_engine;
 use caudra_agent::code::typst::engine as typst_engine;
 use caudra_config::FeatureFlags;
 use caudra_config::settings::CommandLine;
+use caudra_files::scm::engine as git_engine;
 #[cfg(unix)]
 use caudra_terminal_holder::{HOLD_COMMAND, ZYGOTE_COMMAND, hold_main, zygote_main};
 use clap::error::ErrorKind;
@@ -59,6 +60,7 @@ fn main() -> ExitCode {
         .or_else(typst_engine::run_if_asked)
         .or_else(pdf_engine::run_if_asked)
         .or_else(office_engine::run_if_asked)
+        .or_else(git_engine::run_if_asked)
     {
         return code;
     }

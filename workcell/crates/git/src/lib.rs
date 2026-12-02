@@ -6,6 +6,8 @@
 //! entry, a delta chain or a delta result declares before it allocates for it, and refuses the
 //! read with an allocation-limit error otherwise.
 
+#[cfg(debug_assertions)]
+use std::env;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -27,12 +29,22 @@ pub const MAX_OBJECT_ALLOCATION_BYTES: usize = 256 * 1024 * 1024;
 /// 5.8 ms for each 64 MiB measured, so this keeps such a read under a minute. `git pack-objects` never writes a
 /// longer chain, and the packs measured hold none past 50.
 pub const MAX_DELTA_CHAIN: u32 = 4095;
+/// Set in a debug build's environment, it has every repository opened here read objects without
+/// gix's allocation limit, as gix 0.92 reads them, for tests of what else bounds a read.
+#[cfg(debug_assertions)]
+pub const UNBOUNDED_VARIABLE: &str = "WORKCELL_GIT_UNBOUNDED";
 const ALLOC_LIMIT_KEY: &str = "gitoxide.objects.allocLimit";
 const ALLOCATION_LIMIT: Class = Class::ResourceExhaustion(ResourceExhaustionKind::AllocationLimit);
+const ALLOCATION_FAILURE: Class =
+    Class::ResourceExhaustion(ResourceExhaustionKind::AllocationFailure);
 
 /// `options` with every object read bounded by [`MAX_OBJECT_ALLOCATION_BYTES`]. It sets the
 /// options' API configuration overrides, which outrank every configuration file.
 pub fn bounded(options: Options) -> Options {
+    #[cfg(debug_assertions)]
+    if env::var_os(UNBOUNDED_VARIABLE).is_some() {
+        return options;
+    }
     options.config_overrides([format!("{ALLOC_LIMIT_KEY}={MAX_OBJECT_ALLOCATION_BYTES}")])
 }
 
@@ -62,6 +74,12 @@ pub fn chain_too_long(header: &Header) -> bool {
 /// is over [`MAX_OBJECT_ALLOCATION_BYTES`].
 pub fn is_over_limit(error: &(dyn Error + 'static)) -> bool {
     classify(error).has(ALLOCATION_LIMIT)
+}
+
+/// Whether `error` comes from an allocation for an object that the system refused, as one past
+/// a process's memory cap is refused.
+pub fn is_out_of_memory(error: &(dyn Error + 'static)) -> bool {
+    classify(error).has(ALLOCATION_FAILURE)
 }
 
 #[cfg(test)]

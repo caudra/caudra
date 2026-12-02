@@ -10,7 +10,7 @@ use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitCode, ExitStatus};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,9 @@ const STACK_OVERFLOW: u32 = 0xC000_00FD;
 const CALL_INPUT: &str = "the call's input";
 #[cfg(not(target_os = "linux"))]
 const NOT_ABSOLUTE: &str = "the path of the running Caudra binary is not absolute";
+
+/// The limits this process runs an engine's job within, once it read the request.
+static CONFINED: OnceLock<Limits> = OnceLock::new();
 
 #[derive(Serialize, Deserialize)]
 struct RequestHead<J> {
@@ -213,6 +216,7 @@ fn respond<E: EngineProcess>() -> Response<E> {
     let RequestHead::<E::Job> { limits, job } =
         serde_json::from_slice(&request.head).map_err(failed)?;
     confine(&limits, Some(watched))?;
+    CONFINED.get_or_init(|| within(&limits, &spec.limits));
     let parts = request.parts;
     thread::Builder::new()
         .name(spec.thread.to_owned())
@@ -221,6 +225,12 @@ fn respond<E: EngineProcess>() -> Response<E> {
         .map_err(failed)?
         .join()
         .map_err(|_| EngineError::Failed(spec.panicked.to_owned()))?
+}
+
+/// The limits this process runs an engine's job within, for a job that tells an allocation it
+/// could not make apart from other failures; none in any other process.
+pub fn confined_to() -> Option<&'static Limits> {
+    CONFINED.get()
 }
 
 /// Holds this process to `limits` from now on: its memory on Linux and Windows, its CPU time on
