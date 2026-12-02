@@ -1145,8 +1145,10 @@ fn a_refresh_asks_at_most_four_nodes_at_once() {
     assert_eq!(started.load(Ordering::SeqCst), MANY_NODES);
 }
 
+/// A node given a subscription it never leased has no reading to take, so
+/// a refresh asks only the node that borrowed it.
 #[test]
-fn a_refresh_asks_a_managed_node_given_a_subscription_to_read_its_quota() {
+fn a_refresh_asks_only_a_node_that_holds_a_subscriptions_lease() {
     let rig = reading_hub(ProviderQuota::answering(Ok(None)));
     vault(&rig);
     let leased = Arc::new(Probe::default());
@@ -1156,8 +1158,9 @@ fn a_refresh_asks_a_managed_node_given_a_subscription_to_read_its_quota() {
     let other = TestNode::probing(Arc::clone(&idle));
     let open = other.pair(&linked.rig.invite()).unwrap();
     manage(&linked.rig, &other, &open);
-    let listed = read(&linked.rig, &linked.id);
-    let given = put(&linked.rig, &linked.id, Some(&etag(&listed)), work());
+    borrow_work(&linked.rig, &linked.id);
+    let listed = read(&linked.rig, &other.id());
+    let given = put(&linked.rig, &other.id(), Some(&etag(&listed)), work());
     assert_eq!(given.status, StatusCode::OK, "{}", given.body);
 
     refresh_and_wait(&linked.rig);

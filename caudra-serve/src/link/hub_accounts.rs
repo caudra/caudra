@@ -10,7 +10,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -42,6 +42,7 @@ use tokio::sync::watch;
 use tokio::{task, time};
 
 use super::hub_endpoints::{self, EndpointAssignment, EndpointExports};
+use super::hub_leases::LEASE_TERM;
 use super::hub_providers::{self, Exports, HUB_PROVIDERS_PATH};
 use super::lease_work::Lent;
 use super::vault_quota::HubReading;
@@ -201,6 +202,16 @@ pub(crate) struct HubAccountsStore {
     /// The hub's custom providers and model endpoints each node last
     /// refused.
     refusals: Mutex<HashMap<String, Refusals>>,
+    /// The leases of accounts the hub granted each node, in memory only.
+    grants: Mutex<BTreeMap<(String, Assignment), Grant>>,
+}
+
+/// A lease the hub granted a node, held while the tenure it was granted in
+/// lasts and until its term ends.
+struct Grant {
+    tenure: Locator,
+    /// Unix milliseconds.
+    until_ms: u64,
 }
 
 /// One node's latest reading of an account's quota.
@@ -232,7 +243,40 @@ impl HubAccountsStore {
             readings: Mutex::default(),
             generations: Mutex::default(),
             refusals: Mutex::default(),
+            grants: Mutex::default(),
         })
+    }
+
+    fn grants(&self) -> MutexGuard<'_, BTreeMap<(String, Assignment), Grant>> {
+        self.grants.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that node `id` was lent `assignment` in `tenure` at `now_ms`.
+    fn note_grant(&self, id: &str, assignment: Assignment, tenure: Locator, now_ms: u64) {
+        self.grants().insert(
+            (id.to_owned(), assignment),
+            Grant {
+                tenure,
+                until_ms: now_ms.saturating_add(LEASE_TERM.as_millis() as u64),
+            },
+        );
+    }
+
+    /// The accounts each node holds a lease of at `now_ms`, of those lent
+    /// in the tenure `tenures` names.
+    fn borrowed(&self, tenures: &Tenures, now_ms: u64) -> BTreeMap<String, Vec<Assignment>> {
+        let mut grants = self.grants();
+        grants.retain(|_, grant| grant.until_ms > now_ms);
+        let mut borrowed: BTreeMap<String, Vec<Assignment>> = BTreeMap::new();
+        for ((node, assignment), grant) in grants.iter() {
+            if tenures.get(node) == Some(&grant.tenure) {
+                borrowed
+                    .entry(node.clone())
+                    .or_default()
+                    .push(assignment.clone());
+            }
+        }
+        borrowed
     }
 
     /// Keeps which of the hub's custom providers and model endpoints node
@@ -475,6 +519,8 @@ impl HubAccountsStore {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .retain(|(node, held), _| node != id || assigned.contains(held));
+            self.grants()
+                .retain(|(node, held), _| node != id || assigned.contains(held));
         }
         Ok(saved)
     }
@@ -534,6 +580,7 @@ impl HubAccountsStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(node, _), _| node != id);
+        self.grants().retain(|(node, _), _| node != id);
         self.update(|stored| stale(stored).then(|| drop(stored.nodes.remove(id))))
             .map(drop)
     }
@@ -808,25 +855,30 @@ pub(super) fn lend(
             return refused(code);
         }
     }
-    match lent {
-        Lent::Lease(Lease::Access(tokens)) => LeaseOutcome::Granted {
-            grant: LeaseGrant::Access {
-                access: LeasedSecret::new(tokens.access),
-                expires_ms: tokens.expires,
-                account_id: tokens.account_id,
-            },
-            tenure,
+    let grant = match lent {
+        Lent::Lease(Lease::Access(tokens)) => LeaseGrant::Access {
+            access: LeasedSecret::new(tokens.access),
+            expires_ms: tokens.expires,
+            account_id: tokens.account_id,
         },
-        Lent::Lease(Lease::ApiKey { key, host }) => LeaseOutcome::Granted {
-            grant: LeaseGrant::ApiKey {
-                key: LeasedSecret::new(key),
-                host,
-            },
-            tenure,
+        Lent::Lease(Lease::ApiKey { key, host }) => LeaseGrant::ApiKey {
+            key: LeasedSecret::new(key),
+            host,
         },
-        Lent::SignedOut => refused(LEASE_SIGNED_OUT),
-        Lent::Failed => refused(LEASE_FAILED),
-    }
+        Lent::SignedOut => return refused(LEASE_SIGNED_OUT),
+        Lent::Failed => return refused(LEASE_FAILED),
+    };
+    links.hub_accounts.note_grant(
+        id,
+        Assignment {
+            provider: provider.to_owned(),
+            account: name,
+            keyless: false,
+        },
+        tenure.clone(),
+        now_millis(),
+    );
+    LeaseOutcome::Granted { grant, tenure }
 }
 
 /// One of the hub's accounts, as a node's page lists it.
@@ -1016,7 +1068,7 @@ async fn refresh_fleet(
             .map(|account| Assignment::of(&account))
             .collect();
         let lessees = lessees(
-            links.hub_accounts.current(&tenures(&links)?)?,
+            links.hub_accounts.borrowed(&tenures(&links)?, now_millis()),
             &subscriptions,
         );
         Ok((subscriptions, lessees))
@@ -1050,13 +1102,13 @@ async fn refresh_fleet(
     StatusCode::ACCEPTED.into_response()
 }
 
-/// The managed nodes `assigned` lets use any of `subscriptions` now, which
+/// The nodes `borrowed` says hold a lease of any of `subscriptions`, which
 /// read its quota for the hub as they use it.
 pub(super) fn lessees(
-    assigned: BTreeMap<String, Vec<Assignment>>,
+    borrowed: BTreeMap<String, Vec<Assignment>>,
     subscriptions: &[Assignment],
 ) -> Vec<String> {
-    assigned
+    borrowed
         .into_iter()
         .filter(|(_, held)| held.iter().any(|account| subscriptions.contains(account)))
         .map(|(node, _)| node)
