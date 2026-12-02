@@ -82,6 +82,12 @@ pub trait EngineProcess: 'static {
 
     const SPEC: Spec;
 
+    /// The most `job` may take, within [`Spec::limits`]: those limits, unless the engine tells
+    /// its jobs apart.
+    fn limits(_job: &Self::Job) -> Limits {
+        Self::SPEC.limits
+    }
+
     /// Runs `job` on `parts`, which it owns: what the engine's process does with a request.
     fn answer(job: Self::Job, parts: Vec<Vec<u8>>) -> Response<Self>;
 }

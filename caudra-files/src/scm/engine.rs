@@ -87,7 +87,7 @@ const OWN_DESCRIPTORS: &str = "/proc/self/fd";
 static SLOTS: Slots = Slots::reserving(MAX_ENGINES, RESERVED_FOR_INTERACTIVE);
 
 /// What a job costs at most, which sets its limits and the places it may take.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Class {
     /// A read a person waits on: a status, a file's sides, a commit's files.
     Interactive,
@@ -176,6 +176,10 @@ impl EngineProcess for Git {
         panicked: PANICKED,
     };
 
+    fn limits(job: &Job) -> Limits {
+        job.class().limits()
+    }
+
     fn answer(job: Job, _: Vec<Vec<u8>>) -> engine::Response<Self> {
         answer(job)
     }
@@ -229,9 +233,12 @@ enum Job {
     Noop,
     /// Reads the blob `id`, refused past [`MAX_FILE_BYTES`]. Gives its bytes.
     Blob { repository: Checked, id: String },
-    /// Computes until a limit ends it.
+    /// Computes as a job of the class given until a limit ends it.
     #[cfg(debug_assertions)]
-    Spin,
+    Spin(Class),
+    /// Tells the limits the engine holds itself to.
+    #[cfg(debug_assertions)]
+    Confined,
     /// Names the variables of the engine's environment.
     #[cfg(debug_assertions)]
     Environment,
@@ -247,6 +254,22 @@ enum Answer {
     Blob,
     #[cfg(debug_assertions)]
     Names(Vec<String>),
+    #[cfg(debug_assertions)]
+    Confined(Option<Limits>),
+}
+
+impl Job {
+    fn class(&self) -> Class {
+        match self {
+            Self::Noop | Self::Blob { .. } => Class::Interactive,
+            #[cfg(debug_assertions)]
+            Self::Spin(class) => *class,
+            #[cfg(debug_assertions)]
+            Self::Confined | Self::Environment => Class::Interactive,
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            Self::Descriptors => Class::Interactive,
+        }
+    }
 }
 
 type Response = Result<(Answer, Vec<Vec<u8>>), ScmError>;
@@ -263,7 +286,7 @@ impl Engine {
 
     /// Starts an engine that does nothing, as a measure of what one costs.
     pub fn noop(&self) -> Result<(), ScmError> {
-        match self.run(Class::Interactive, Job::Noop, &never)? {
+        match self.run(Job::Noop, &never)? {
             (Answer::Done, files) if files.is_empty() => Ok(()),
             _ => Err(mismatched()),
         }
@@ -281,7 +304,7 @@ impl Engine {
             repository: Checked::of(repo)?,
             id: id.to_owned(),
         };
-        match self.run(Class::Interactive, job, stop)? {
+        match self.run(job, stop)? {
             (Answer::Blob, files) => files.into_iter().next().ok_or_else(mismatched),
             _ => Err(mismatched()),
         }
@@ -291,7 +314,21 @@ impl Engine {
     /// only.
     #[cfg(debug_assertions)]
     pub fn spin(&self, class: Class, stop: &dyn Fn() -> bool) -> Result<(), ScmError> {
-        self.run(class, Job::Spin, stop).map(|_| ())
+        self.run(Job::Spin(class), stop).map(|_| ())
+    }
+
+    /// The limits the engine of [`Self::Binary`] holds its job to when the request asks for
+    /// `asked`, sent as asked, through none of the places. Debug builds only.
+    #[cfg(debug_assertions)]
+    pub fn confined(&self, asked: &Limits) -> Result<Option<Limits>, ScmError> {
+        let Self::Binary(binary, _) = self else {
+            return Err(mismatched());
+        };
+        let command = at_root(process::engine_command::<Git>(binary));
+        match process::run::<Git>(command, asked, Job::Confined, &[], &never)? {
+            (Answer::Confined(limits), _) => Ok(limits),
+            _ => Err(mismatched()),
+        }
     }
 
     /// The names of the variables the engine's process starts with. Debug builds only.
@@ -309,15 +346,16 @@ impl Engine {
 
     #[cfg(debug_assertions)]
     fn names(&self, job: Job) -> Result<Vec<String>, ScmError> {
-        match self.run(Class::Interactive, job, &never)? {
+        match self.run(job, &never)? {
             (Answer::Names(names), _) => Ok(names),
             _ => Err(mismatched()),
         }
     }
 
-    /// Runs `job` as a job of `class`, once a place is free, ending a child process that runs it
-    /// once `stop` answers true.
-    fn run(&self, class: Class, job: Job, stop: &dyn Fn() -> bool) -> Response {
+    /// Runs `job` once a place for its class is free, ending a child process that runs it once
+    /// `stop` answers true.
+    fn run(&self, job: Job, stop: &dyn Fn() -> bool) -> Response {
+        let class = job.class();
         let (command, limits) = match self {
             Self::Own => (process::own_command::<Git>()?, class.limits()),
             #[cfg(debug_assertions)]
@@ -369,9 +407,14 @@ fn answer(job: Job) -> Response {
             Ok((Answer::Blob, vec![bounded_blob(&repo, id)?]))
         }
         #[cfg(debug_assertions)]
-        Job::Spin => loop {
+        Job::Spin(_) => loop {
             hint::spin_loop();
         },
+        #[cfg(debug_assertions)]
+        Job::Confined => Ok((
+            Answer::Confined(process::confined_to().cloned()),
+            Vec::new(),
+        )),
         #[cfg(debug_assertions)]
         Job::Environment => Ok((
             Answer::Names(

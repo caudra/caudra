@@ -235,8 +235,9 @@ fn respond<E: EngineProcess>() -> Response<E> {
     let request = frame::read(&mut io::stdin().lock(), &spec.frame).map_err(refusal)?;
     let RequestHead::<E::Job> { limits, job } =
         serde_json::from_slice(&request.head).map_err(failed)?;
+    let limits = held_to::<E>(&limits, &job);
     confine(&limits, Some(watched))?;
-    CONFINED.get_or_init(|| within(&limits, &spec.limits));
+    CONFINED.get_or_init(|| limits);
     let parts = request.parts;
     thread::Builder::new()
         .name(spec.thread.to_owned())
@@ -398,8 +399,8 @@ fn held<E: EngineProcess>(
     held_with::<E>(command, &E::SPEC.limits, job, parts, stop)
 }
 
-/// Runs `job` in the child process `command` starts, held to `limits` but never past its spec's
-/// own, in a place the caller holds, and ends it once `stop` answers true.
+/// Runs `job` in the child process `command` starts, held to `limits` but never past what its
+/// engine allows the job, in a place the caller holds, and ends it once `stop` answers true.
 pub fn held_with<E: EngineProcess>(
     command: Command,
     limits: &Limits,
@@ -410,9 +411,15 @@ pub fn held_with<E: EngineProcess>(
     if stop() {
         return Err(EngineError::Cancelled.into());
     }
-    let limits = within(limits, &E::SPEC.limits);
+    let limits = held_to::<E>(limits, &job);
     let head = request::<E>(&limits, job)?;
     exchange::<E>(command, &limits, &head, parts, stop)
+}
+
+/// `limits`, lowered to what `E` lets `job` take, so neither process holds a job to more than its
+/// engine allows it whatever a request asks.
+fn held_to<E: EngineProcess>(limits: &Limits, job: &E::Job) -> Limits {
+    within(limits, &within(&E::limits(job), &E::SPEC.limits))
 }
 
 /// `limits`, each lowered to `ceiling`'s where it is past it.
@@ -651,7 +658,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::MEBIBYTE;
+    use crate::frame::{Layout, MAGIC_START};
+    use crate::{MEBIBYTE, Spec};
 
     const BINARY: &str = "caudra";
     const MISSING_INTERPRETER: &str = "#!/nonexistent/interpreter\n";
@@ -670,6 +678,58 @@ mod tests {
     /// How long a job stopped while it waits may take to end: far less than [`LONG_WAIT`], even
     /// on a busy machine.
     const PROMPTLY: Duration = Duration::from_secs(10);
+    const LIGHT: Limits = Limits {
+        time: SHORTER,
+        memory: SMALLER,
+    };
+    static TIERED_SLOTS: Slots = Slots::new(MAX_ENGINES);
+
+    /// An engine whose light jobs may take less than its spec allows.
+    struct Tiered;
+
+    #[derive(Serialize, Deserialize)]
+    struct Refused;
+
+    impl From<EngineError> for Refused {
+        fn from(_: EngineError) -> Self {
+            Self
+        }
+    }
+
+    impl EngineProcess for Tiered {
+        /// Whether the job is light.
+        type Job = bool;
+        type Answer = ();
+        type Error = Refused;
+
+        const SPEC: Spec = Spec {
+            command: "__tiered-engine",
+            name: "the tiered engine",
+            thread: "tiered-engine",
+            limits: CEILING,
+            stack_bytes: 0,
+            environment: &[],
+            slots: &TIERED_SLOTS,
+            frame: Layout {
+                magic: [MAGIC_START, b'T', b'I', b'R'],
+                max_head_bytes: 0,
+                max_frame_bytes: 0,
+                max_parts: 0,
+            },
+            panicked: "the tiered engine panicked",
+        };
+
+        fn limits(light: &bool) -> Limits {
+            match light {
+                true => LIGHT,
+                false => CEILING,
+            }
+        }
+
+        fn answer(_: bool, _: Vec<Vec<u8>>) -> Response<Self> {
+            Ok(((), Vec::new()))
+        }
+    }
 
     /// A start that finds nothing at the engine's path asks for a restart. A file there that
     /// fails to start answers `NotFound` too, as execve(2) does for a missing script or ELF
@@ -750,6 +810,21 @@ mod tests {
     ) {
         let held = within(&Limits { time, memory }, &CEILING);
         assert_eq!((held.time, held.memory), (held_time, held_memory));
+    }
+
+    #[test_case(true, LIGHT.time, LIGHT.memory ; "to_the_jobs_own_limits")]
+    #[test_case(false, CEILING.time, CEILING.memory ; "to_its_specs_limits")]
+    fn a_request_asking_for_more_is_held_to_what_its_engine_allows_the_job(
+        light: bool,
+        time: Duration,
+        memory: u64,
+    ) {
+        let asked = Limits {
+            time: LONGER,
+            memory: LARGER,
+        };
+        let held = held_to::<Tiered>(&asked, &light);
+        assert_eq!((held.time, held.memory), (time, memory));
     }
 
     /// A job stopped while every place is taken stops waiting at once, long before the time it

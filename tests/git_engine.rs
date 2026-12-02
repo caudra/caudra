@@ -15,7 +15,9 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use caudra_files::scm::engine::{Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES};
+use caudra_files::scm::engine::{
+    Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS,
+};
 use caudra_files::scm::repo::{Repo, ScmError};
 use gix::ObjectId;
 use tempfile::TempDir;
@@ -168,6 +170,20 @@ fn a_job_past_its_time_limit_is_refused_within_a_second_of_it() {
         started.elapsed() < SHORT.time + TIME_LIMIT_GRACE,
         "{:?}",
         started.elapsed()
+    );
+}
+
+/// A request for an interactive job that asks for a merge's limits is held to an interactive
+/// job's, which the engine tells from the job it reads.
+#[test]
+fn a_request_asking_past_its_jobs_class_is_held_to_the_class() {
+    let held = engine(INTERACTIVE_LIMITS)
+        .confined(&MERGE_LIMITS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (held.time, held.memory),
+        (INTERACTIVE_LIMITS.time, INTERACTIVE_LIMITS.memory)
     );
 }
 
