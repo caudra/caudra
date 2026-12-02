@@ -66,6 +66,9 @@ impl AccountStore {
             CredentialSource::Stored => {
                 Ok(Some(Self::new(StateDir::resolve()?, account.id.clone())))
             }
+            CredentialSource::StoredAt(store) => {
+                Ok(Some(Self::new(store.clone(), account.id.clone())))
+            }
             CredentialSource::Hub { hub, account: lent } => Ok(Some(Self::Hub {
                 hub: hub.clone(),
                 provider: account.id.provider.clone(),
@@ -321,6 +324,31 @@ mod tests {
                 .iter()
                 .all(|tokens| tokens.refresh == "new-refresh")
         );
+    }
+
+    #[test]
+    fn an_account_stored_at_a_root_renews_into_that_root() {
+        let (_temp, storage) = storage();
+        save_tokens(&storage, &tokens("old", "old-refresh", 0));
+        let stored = load_account(&storage, &account()).unwrap().unwrap();
+        let credential = AccountCredential::stored_at(storage.clone(), account(), stored);
+        let renewed = AccountStore::for_account(&credential)
+            .unwrap()
+            .unwrap()
+            .refresh(RefreshReason::Proactive, |_| {
+                Ok(tokens(
+                    "new",
+                    "new-refresh",
+                    now_millis().saturating_add(3_600_000),
+                ))
+            })
+            .unwrap();
+
+        assert_eq!(renewed.access, "new");
+        assert!(matches!(
+            load_account(&storage, &account()).unwrap().unwrap().secret,
+            StoredSecret::OAuth(saved) if saved.access == "new"
+        ));
     }
 
     #[test]

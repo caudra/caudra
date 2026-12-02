@@ -8,12 +8,16 @@ const JSON_TYPE = "application/json"
 export const LOGINS_PATH = `${nodePrefix(SELF_NODE)}/manage/logins`
 const NOTICE_STATUS = 409
 export const FLEET_HUB_ACCOUNTS_PATH = "/api/hub-accounts"
+export const FLEET_REFRESH_PATH = "/api/hub-accounts/refresh"
+export const HUB_PROVIDERS_PATH = "/api/hub-accounts/providers"
 
 export const hubAccountsPath = (node: NodeId) => `/api/nodes/${node}/hub-accounts`
+export const LOGIN_CHOICES_PATH = `${LOGINS_PATH}/choices`
 export const loginPath = (id: string) => `${LOGINS_PATH}/${id}`
 export const loginFinishPath = (id: string) => `${loginPath(id)}/finish`
 
-const kindSchema = z.enum(["subscription", "api_key"])
+/** `keyless`: one of the hub's custom providers that takes no key, which a node uses with no lease. */
+const kindSchema = z.enum(["subscription", "api_key", "keyless"])
 
 const windowSchema = z.object({
   label: z.string(),
@@ -30,26 +34,47 @@ const readingSchema = z.object({
   windows: z.array(windowSchema),
 })
 
+/** The hub's own share-left thresholds for the provider, which colour a reading's bars. */
+const thresholds = { switch_below: z.number(), prefer_below: z.number() }
+
+/** What the hub read itself of a subscription it stores. `reading` while a read is under way. */
+const hubReadingSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("not_read"), reading: z.boolean() }),
+  z.object({ state: z.literal("read"), reading: z.boolean(), observed_at_ms: z.number(), stale: z.boolean(), windows: z.array(windowSchema) }),
+  z.object({ state: z.literal("unsupported"), reading: z.boolean() }),
+  z.object({ state: z.literal("failed"), reading: z.boolean(), reason: z.string() }),
+])
+
 const listedSchema = z.object({
   provider: z.string(),
   account: z.string(),
   kind: kindSchema,
-  /** Whether the hub may lend it at all: never a Copilot account. */
+  /** Whether the hub may lend it at all: a Copilot account only once the hub signed in with GitHub itself. */
   leasable: z.boolean(),
+  /** Why the hub may not lend it: `token_origin` for a Copilot token, or why a custom provider's definition stays on the hub. */
+  unlendable: z.string().optional(),
   /** The node may use it. */
   assigned: z.boolean(),
   /** How many other nodes may use it. */
   shared_with: z.number(),
   usage: readingSchema.optional(),
+  ...thresholds,
+  /** Where one of the hub's custom providers sends its requests. */
+  base_url: z.string().optional(),
+  /** The provider's notice, while the node uses this consumer subscription and another machine signs in with it too. */
+  warning: z.string().optional(),
 })
+
+/** A custom provider of the hub's that the node refused, and the code that says why. */
+const refusedSchema = z.object({ slug: z.string(), code: z.string() })
 
 export const hubAccountsReplySchema = z.object({
   revision: z.string(),
   /** Whether this hub manages the node, without which it lends it nothing. */
   managed: z.boolean(),
   accounts: z.array(listedSchema),
-  /** The provider's notice, while a consumer subscription this node uses signs in on another machine too. */
-  warning: z.string().optional(),
+  /** The hub's custom providers the node last refused. */
+  refused: z.array(refusedSchema).optional(),
 })
 
 const fleetAccountSchema = z.object({
@@ -57,17 +82,43 @@ const fleetAccountSchema = z.object({
   account: z.string(),
   kind: kindSchema,
   leasable: z.boolean(),
+  unlendable: z.string().optional(),
   nodes: z.array(z.string()),
   readings: z.array(readingSchema),
+  hub_reading: hubReadingSchema.optional(),
+  ...thresholds,
+  base_url: z.string().optional(),
 })
 
-export const fleetReplySchema = z.object({ accounts: z.array(fleetAccountSchema) })
+export const fleetReplySchema = z.object({
+  accounts: z.array(fleetAccountSchema),
+  /** The hub is reading its subscriptions' quota, from before it lists them until the last provider answers. */
+  refreshing: z.boolean(),
+})
 
 const challengeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("device_code"), verification_uri: z.string(), user_code: z.string() }),
   z.object({ kind: z.literal("paste"), authorize_url: z.string() }),
   z.object({ kind: z.literal("api_key"), env_hint: z.string() }),
 ])
+
+const methodSchema = z.enum(["subscription", "device", "browser", "api_key"])
+
+/** A provider the hub may sign in to, built-in ones first, and the ways each offers. */
+const choiceSchema = z.object({
+  provider: z.string(),
+  name: z.string(),
+  source: z.enum(["built_in", "custom", "catalog"]),
+  methods: z.array(methodSchema),
+  /** The provider runs without a key, so a key is optional. */
+  key_optional: z.boolean(),
+  /** A login names the GitHub Enterprise host it signs in at. */
+  needs_host: z.boolean(),
+})
+
+export const loginChoicesSchema = z.object({ providers: z.array(choiceSchema) })
+
+const addedSchema = z.object({ provider: z.string() })
 
 export const loginSchema = z.object({
   id: z.string(),
@@ -82,33 +133,54 @@ export const loginSchema = z.object({
 
 export type HubAccountKind = z.infer<typeof kindSchema>
 export type QuotaReading = z.infer<typeof readingSchema>
+export type HubReading = z.infer<typeof hubReadingSchema>
 export type ListedHubAccount = z.infer<typeof listedSchema>
 export type HubAccountsReply = z.infer<typeof hubAccountsReplySchema>
 export type FleetHubAccount = z.infer<typeof fleetAccountSchema>
+export type FleetReply = z.infer<typeof fleetReplySchema>
 export type Login = z.infer<typeof loginSchema>
-export type LoginMethod = "subscription" | "api_key"
+export type LoginMethod = z.infer<typeof methodSchema>
+export type LoginChoice = z.infer<typeof choiceSchema>
+/** `keyless` assigns a custom provider's definition alone, which a key stored later under the same name never replaces. */
 export interface Assignment {
   provider: string
   account: string
+  keyless?: true
 }
 export type LoginAnswer = { pasted: string } | { api_key: string }
+export type RefusedProvider = z.infer<typeof refusedSchema>
+/** A custom provider to add to the hub. With no `models`, nodes ask the endpoint. `keyed` when a key follows. */
+export interface NewProvider {
+  name: string
+  protocol: string
+  base_url: string
+  models: string[]
+  keyed: boolean
+}
 
 export interface HubAccountsClient {
-  fleet: (signal?: AbortSignal) => Promise<FleetHubAccount[]>
+  fleet: (signal?: AbortSignal) => Promise<FleetReply>
+  /** Asks the hub to read every subscription it stores. It answers before the providers do. */
+  refreshFleet: () => Promise<void>
   read: (node: NodeId, signal?: AbortSignal) => Promise<HubAccountsReply>
   /** Replaces the accounts `node` may use, while the hub's list is still at `revision`. */
   write: (node: NodeId, revision: string, assigned: Assignment[]) => Promise<HubAccountsReply>
-  begin: (provider: string, method: LoginMethod, noticeAccepted: boolean) => Promise<Login>
+  choices: (signal?: AbortSignal) => Promise<LoginChoice[]>
+  /** `host` is the GitHub Enterprise host a `copilot-enterprise` login signs in at. */
+  begin: (provider: string, method: LoginMethod, noticeAccepted: boolean, host?: string) => Promise<Login>
   login: (id: string) => Promise<Login>
   finish: (id: string, answer: LoginAnswer) => Promise<Login>
   cancel: (id: string) => Promise<void>
+  /** Saves a custom provider in the hub's providers.toml and answers its slug. */
+  addProvider: (provider: NewProvider) => Promise<string>
 }
 
 export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccountsClient {
   const send = signedIn(fetch, storage)
   const post = (path: string, body: unknown) => send(path, { method: "POST", headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify(body) })
   return {
-    fleet: async (signal) => fleetReplySchema.parse(await (await send(FLEET_HUB_ACCOUNTS_PATH, { signal })).json()).accounts,
+    fleet: async (signal) => fleetReplySchema.parse(await (await send(FLEET_HUB_ACCOUNTS_PATH, { signal })).json()),
+    refreshFleet: async () => { await send(FLEET_REFRESH_PATH, { method: "POST" }) },
     read: async (node, signal) => hubAccountsReplySchema.parse(await (await send(hubAccountsPath(node), { signal })).json()),
     write: async (node, revision, assigned) => {
       const written = await send(hubAccountsPath(node), {
@@ -118,10 +190,12 @@ export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccou
       })
       return hubAccountsReplySchema.parse(await written.json())
     },
-    begin: async (provider, method, noticeAccepted) => loginSchema.parse(await (await post(LOGINS_PATH, { provider, method, notice_accepted: noticeAccepted })).json()),
+    choices: async (signal) => loginChoicesSchema.parse(await (await send(LOGIN_CHOICES_PATH, { signal })).json()).providers,
+    begin: async (provider, method, noticeAccepted, host) => loginSchema.parse(await (await post(LOGINS_PATH, { provider, method, notice_accepted: noticeAccepted, ...(host === undefined ? {} : { host }) })).json()),
     login: async (id) => loginSchema.parse(await (await send(loginPath(id))).json()),
     finish: async (id, answer) => loginSchema.parse(await (await post(loginFinishPath(id), answer)).json()),
     cancel: async (id) => { await send(loginPath(id), { method: "DELETE" }) },
+    addProvider: async (provider) => addedSchema.parse(await (await post(HUB_PROVIDERS_PATH, provider)).json()).provider,
   }
 }
 

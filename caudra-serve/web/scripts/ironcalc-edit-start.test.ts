@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
-import { editStart, ironcalcEditStart, NEVER_EDITED, REFERENCES } from "./ironcalc-edit-start"
+import { editStart, ironcalcEditStart, NEVER_EDITED, REFERENCES, SELECTION_REFERENCES } from "./ironcalc-edit-start"
 
 const ENTRY = resolve(import.meta.dirname, "../node_modules/@ironcalc/workbook/dist/ironcalc.js")
 /** Where a later version might put the entry, which the edit does not recognise. */
@@ -17,6 +17,8 @@ const ENTRY_POINTS = ["t, a", "z, a", "r, n"]
 const LEFT_EMPTY = 1
 /** How the formula bar redraws the grid once it starts the edit, as F2 and a double-click do. */
 const REDRAWN = "}), e.onTextUpdated(), t.stopPropagation();"
+/** Where the grid reads the references it boxes. */
+const DRAWN_RANGES = "let n = this.workbookState.getActiveRanges(), r = this.ctx;"
 
 const entry = () => readFileSync(ENTRY, "utf8")
 const count = (code: string, found: string) => code.split(found).length - 1
@@ -30,12 +32,20 @@ test("the pinned IronCalc fills the reference list at every entry point to editi
   expect(count(edited, REDRAWN)).toBe(1)
 })
 
+test("the grid boxes the selected cell's references inside the read-only attribute, and the edited cell's elsewhere", () => {
+  const edited = editStart(entry())
+  expect(count(edited, DRAWN_RANGES)).toBe(0)
+  expect(count(edited, `this.canvas.closest("[${SELECTION_REFERENCES}]") ? ${REFERENCES}(this.model, this.model.getCellContent(...this.model.getSelectedCell())).activeRanges : this.workbookState.getActiveRanges()`)).toBe(1)
+})
+
 test.each([
   ["F2", "onCellEditStart: () => {"],
   ["double-click", "onDoubleClick: (t) => {\n\t\t\t\t\tif (!ue) return;"],
   ["formula bar", "if (!e.canEdit) return;\n\t\t\t\t\t\tlet [i, a, s] = r.getSelectedCell()"],
   ["keystroke", "o.setEditingCell(t), o.setActiveRanges(a.activeRanges)"],
   ["formula bar props", "onTextUpdated: a, workbookState: o } = e,"],
+  ["grid's reference boxes", DRAWN_RANGES],
+  ["grid's model and canvas", "this.canvas = e.elements.canvas,"],
 ])("an IronCalc that moved its %s code fails the edit", (_, code) => {
   expect(() => editStart(entry().replace(code, ""))).toThrow("IronCalc no longer")
 })

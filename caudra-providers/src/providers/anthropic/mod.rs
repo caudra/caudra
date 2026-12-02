@@ -1012,6 +1012,15 @@ impl Anthropic {
         parse_usage(&self.do_oauth_get(auth, USAGE_PATH).await?)
     }
 
+    async fn usage_without_plan(&self) -> Result<Option<ProviderUsage>, AgentError> {
+        if !usage_eligible(&self.current_auth(), self.resolved_base_url.as_deref()) {
+            return Ok(None);
+        }
+        self.with_oauth_retry(|auth, _| async move { self.do_fetch_usage(&auth).await })
+            .await
+            .map(Some)
+    }
+
     async fn do_fetch_profile_plan(
         &self,
         auth: &super::ResolvedAuth,
@@ -1344,14 +1353,23 @@ impl Provider for Anthropic {
 
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async move {
-            if !usage_eligible(&self.current_auth(), self.resolved_base_url.as_deref()) {
+            let Some(mut usage) = self.usage_without_plan().await? else {
                 return Ok(None);
-            }
-            let mut usage = self
-                .with_oauth_retry(|auth, _| async move { self.do_fetch_usage(&auth).await })
-                .await?;
+            };
             usage.plan = self.cached_profile_plan().await;
             Ok(Some(usage))
+        })
+    }
+
+    fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<Vec<QuotaWindow>>, AgentError>> {
+        Box::pin(async move {
+            Ok(self.usage_without_plan().await?.map(|usage| {
+                usage
+                    .limits
+                    .iter()
+                    .filter_map(UsageLimit::quota_window)
+                    .collect()
+            }))
         })
     }
 

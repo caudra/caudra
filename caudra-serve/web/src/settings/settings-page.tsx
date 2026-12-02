@@ -1,18 +1,49 @@
-import { useEffect, useId, useState } from "react"
+import { useEffect, useId, useState, type ReactNode } from "react"
 import { Link, useNavigate } from "@tanstack/react-router"
-import { PlusIcon, RotateCcwIcon, SettingsIcon, XIcon } from "lucide-react"
+import { LockIcon, MessageSquarePlusIcon, PlusIcon, RotateCcwIcon, RotateCwIcon, SettingsIcon, XIcon, type LucideIcon } from "lucide-react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "#web/components/ui/card"
+import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
+import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { Switch } from "#web/components/ui/switch"
+import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
+import { HelpButton } from "#web/docs/help-button"
 import { useNodeSettings, type SettingsForm } from "@/headless/use-settings"
 import type { NodeId } from "@/lib/node"
 import type { NodeInstance } from "@/nodes/api"
-import type { Envelope, SettingField, SettingsSection, Source } from "@/settings/api"
-import { APPLIES_TEXT, ignoredNote, initialInput, NO_PROJECT, overrideNote, secretState, type Draft, type Input as DraftInput } from "@/settings/form"
+import type { Applies, Envelope, SettingField, SettingsSection, SettingsTable, Stored } from "@/settings/api"
+import {
+  APPLIES_LABELS,
+  APPLIES_TEXT,
+  codeSpans,
+  compactControl,
+  fieldLabel,
+  GLOBAL_ONLY,
+  GLOBAL_ONLY_DETAIL,
+  ignoredNote,
+  initialInput,
+  lockedBy,
+  NO_PROJECT,
+  overrideNote,
+  PROJECT_ONLY_ANNOTATES,
+  secretState,
+  segmented,
+  shownDefault,
+  SOURCE_DETAIL,
+  SOURCE_LABELS,
+  storedText,
+  summaryOf,
+  tableTitle,
+  type Draft,
+  type Input as DraftInput,
+} from "@/settings/form"
 import { useApp } from "@/store"
 import { projectsOf } from "@/store/projects"
 
@@ -20,21 +51,28 @@ export const LOADING_SETTINGS = "Loading settings…"
 export const SETTINGS_UNSUPPORTED = "This node's Caudra does not serve its settings to the hub. Update Caudra on the node to change them here."
 export const NO_SUCH_SECTION = "This node has no settings page with that name."
 export const SAVE = "Save"
-export const DISCARD = "Discard changes"
+export const DISCARD = "Discard"
 export const RELOAD = "Reload"
 export const RESET = "Reset to default"
 export const REPLACE = "Replace"
 export const CLEAR = "Clear"
+export const UNDO = "Undo"
 export const RESETS_ON_SAVE = "Resets to the default when you save."
 export const SETTINGS_DETAIL = "The global caudra.toml on this node, the file /settings edits in its terminal UI."
 export const READING_PROJECT = "Reading the project's settings…"
+export const SECTIONS = "Settings sections"
+export const PROJECT = "Project"
+export const CHANGED = "Changed"
+export const DEFAULT_IS = "Default"
+export const MORE = "More"
+export const LESS = "Less"
+export const unsaved = (count: number) => `${count} unsaved ${count === 1 ? "change" : "changes"}`
 /** What the project picker holds while no project is chosen, which no project root can be. */
 const NO_PROJECT_VALUE = "none"
-const SOURCE_LABELS: Record<Source, string> = { default: "Default", global: "Global", project: "Project", env: "Environment", cli: "Command line" }
+const APPLIES_ICONS: Record<Exclude<Applies, "now">, LucideIcon> = { new_session: MessageSquarePlusIcon, restart: RotateCwIcon }
 const SECTION_LINK =
-  "flex min-h-8 shrink-0 items-center rounded-md px-2.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:bg-accent aria-[current=page]:font-medium aria-[current=page]:text-foreground"
-const SWITCH =
-  "relative h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-input transition-colors before:absolute before:top-0.5 before:left-0.5 before:size-4 before:rounded-full before:bg-background before:shadow before:transition-transform checked:bg-primary checked:before:translate-x-4 focus-visible:outline-2 focus-visible:outline-ring motion-reduce:transition-none motion-reduce:before:transition-none"
+  "flex min-h-8 items-center rounded-md px-2.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:bg-accent aria-[current=page]:font-medium aria-[current=page]:text-foreground"
+const NOTE = "text-xs text-amber-700 dark:text-amber-400"
 
 /** A node's settings, one section at a time, saved together. Without `section` it opens the first. */
 export function SettingsPage({ node, section, instances }: { node: NodeId; section: string | undefined; instances: readonly NodeInstance[] }) {
@@ -57,55 +95,84 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
         </Notice>
       )
     case "ready": {
-      const shown = view.schema.sections.find((candidate) => candidate.id === section)
+      const { sections } = view.schema
+      const shown = sections.find((candidate) => candidate.id === section)
+      const project = form.project?.state === "ready" ? form.project.reply.settings : null
       return (
-        <section aria-label="Settings" className="flex flex-col gap-4" data-testid="node-settings">
-          <p className="text-sm text-muted-foreground">{SETTINGS_DETAIL}</p>
-          <ProjectPicker node={node} form={form} />
-          <nav aria-label="Settings sections" className="flex flex-wrap gap-1">
-            {view.schema.sections.map((listed) => (
-              <Link key={listed.id} to="/nodes/$node/settings/$section" params={{ node, section: listed.id }} className={SECTION_LINK} data-testid={`settings-section-${listed.id}`}>
-                {listed.title}
-              </Link>
-            ))}
-          </nav>
-          <SaveBar form={form} />
-          {shown ? <SectionForm key={shown.id} section={shown} form={form} settings={form.project?.state === "ready" ? form.project.reply.settings : view.reply.settings} /> : section !== undefined && <p role="status" className="text-muted-foreground">{NO_SUCH_SECTION}</p>}
+        <section aria-label="Settings" className="@container" data-testid="node-settings">
+          <div className="flex flex-col gap-4 @2xl:flex-row @2xl:items-start @2xl:gap-6">
+            <nav aria-label={SECTIONS} className="flex flex-col gap-0.5 @max-2xl:hidden @2xl:sticky @2xl:top-0 @2xl:w-40 @2xl:shrink-0">
+              {sections.map((listed) => (
+                <Link key={listed.id} to="/nodes/$node/settings/$section" params={{ node, section: listed.id }} className={SECTION_LINK} data-testid={`settings-section-${listed.id}`}>
+                  {listed.title}
+                </Link>
+              ))}
+            </nav>
+            <div className="flex min-w-0 flex-1 flex-col gap-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <SectionPicker node={node} sections={sections} current={shown?.id} />
+                <h2 className="text-base font-semibold @max-2xl:sr-only">{shown?.title}</h2>
+                <ProjectPicker node={node} form={form} />
+              </div>
+              <p className="text-sm text-muted-foreground">{form.project ? PROJECT_ONLY_ANNOTATES : SETTINGS_DETAIL}</p>
+              {form.project?.state === "failed" && <Notice tone="danger" data-testid="settings-project-failed">{form.project.message}</Notice>}
+              {shown ? (
+                <SectionForm key={shown.id} section={shown} form={form} settings={view.reply.settings} project={project} />
+              ) : (
+                section !== undefined && <p role="status" className="text-muted-foreground">{NO_SUCH_SECTION}</p>
+              )}
+              <SaveBar form={form} />
+            </div>
+          </div>
         </section>
       )
     }
   }
 }
 
-/** A project of the node whose `.caudra/caudra.toml` counts when the page says where each value comes from. */
+/** The sections as a menu, in place of the list where the page is narrow. */
+function SectionPicker({ node, sections, current }: { node: NodeId; sections: readonly SettingsSection[]; current: string | undefined }) {
+  const navigate = useNavigate()
+  return (
+    <Select value={current} onValueChange={(section) => void navigate({ to: "/nodes/$node/settings/$section", params: { node, section } })}>
+      <SelectTrigger aria-label={SECTIONS} className="min-w-40 font-medium @2xl:hidden pointer-coarse:min-h-11" data-testid="settings-section-picker">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {sections.map((listed) => <SelectItem key={listed.id} value={listed.id}>{listed.title}</SelectItem>)}
+      </SelectContent>
+    </Select>
+  )
+}
+
+/** A project of the node whose `.caudra/caudra.toml` the page shows beside each key it sets. */
 function ProjectPicker({ node, form }: { node: NodeId; form: SettingsForm }) {
   const projects = useApp((state) => projectsOf(state, node)) ?? []
   const { project } = form
+  const labelId = useId()
   return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-sm text-muted-foreground" id="settings-project-label">Project</span>
-        <Select value={project?.root ?? NO_PROJECT_VALUE} onValueChange={(root) => form.chooseProject(root === NO_PROJECT_VALUE ? null : root)}>
-          <SelectTrigger size="sm" aria-labelledby="settings-project-label" className="min-w-48 pointer-coarse:min-h-11" data-testid="settings-project">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value={NO_PROJECT_VALUE}>{NO_PROJECT}</SelectItem>
-            {projects.map((listed) => <SelectItem key={listed.id} value={listed.root}>{listed.name}</SelectItem>)}
-          </SelectContent>
-        </Select>
-        {project?.state === "loading" && <span role="status" className="text-xs text-muted-foreground">{READING_PROJECT}</span>}
-      </div>
-      {project?.state === "failed" && <Notice tone="danger" data-testid="settings-project-failed">{project.message}</Notice>}
+    <div className="ml-auto flex items-center gap-2">
+      {project?.state === "loading" && <span role="status" className="text-xs text-muted-foreground">{READING_PROJECT}</span>}
+      <span className="text-sm text-muted-foreground" id={labelId}>{PROJECT}</span>
+      <Select value={project?.root ?? NO_PROJECT_VALUE} onValueChange={(root) => form.chooseProject(root === NO_PROJECT_VALUE ? null : root)}>
+        <SelectTrigger size="sm" aria-labelledby={labelId} className="min-w-36 pointer-coarse:min-h-11" data-testid="settings-project">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={NO_PROJECT_VALUE}>{NO_PROJECT}</SelectItem>
+          {projects.map((listed) => <SelectItem key={listed.id} value={listed.root}>{listed.name}</SelectItem>)}
+        </SelectContent>
+      </Select>
     </div>
   )
 }
 
-/** Saving and its outcome: one write of every change, a conflict that asks to reload, and what the change needs. */
+/** The changes waiting to be saved and what the last save did, held at the bottom of the page while there are any. */
 function SaveBar({ form }: { form: SettingsForm }) {
   const changed = Object.keys(form.drafts).length
+  if (changed === 0 && !form.failure && !form.notice) return null
   return (
-    <div className="flex flex-col gap-2">
+    <div className="sticky bottom-0 z-10 -mx-1 flex flex-col gap-2 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80" data-testid="settings-save-bar">
       {form.failure &&
         (form.failure.kind === "stale" ? (
           <Notice tone="warning" data-testid="settings-conflict" action={<Button size="sm" variant="outline" onClick={form.reload} data-testid="settings-reload">{RELOAD}</Button>}>
@@ -115,90 +182,256 @@ function SaveBar({ form }: { form: SettingsForm }) {
           <Notice tone="danger" data-testid="settings-error">{form.failure.message}</Notice>
         ))}
       {form.notice && <Notice tone="info" data-testid="settings-saved">{form.notice}</Notice>}
-      <div className="flex items-center gap-2">
-        <Button size="sm" disabled={changed === 0 || form.saving} onClick={() => void form.save()} className="pointer-coarse:min-h-11" data-testid="settings-save">
-          {SAVE}
-          {changed > 0 && <Badge variant="secondary">{changed}</Badge>}
-        </Button>
-        {changed > 0 && (
-          <Button size="sm" variant="ghost" disabled={form.saving} onClick={form.reload} className="pointer-coarse:min-h-11" data-testid="settings-discard">
+      {changed > 0 && (
+        <div className="flex items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
+          <span className="text-sm font-medium" role="status">{unsaved(changed)}</span>
+          <Button size="sm" variant="ghost" disabled={form.saving} onClick={form.reload} className="ml-auto pointer-coarse:min-h-11" data-testid="settings-discard">
             {DISCARD}
           </Button>
-        )}
-      </div>
+          <Button size="sm" disabled={form.saving} onClick={() => void form.save()} className="pointer-coarse:min-h-11" data-testid="settings-save">
+            {SAVE}
+            <Badge variant="secondary">{changed}</Badge>
+          </Button>
+        </div>
+      )}
     </div>
   )
 }
 
-function SectionForm({ section, form, settings }: { section: SettingsSection; form: SettingsForm; settings: Record<string, Envelope> }) {
+interface SectionProps {
+  section: SettingsSection
+  form: SettingsForm
+  settings: Record<string, Envelope>
+  /** The chosen project's reply, null without one. */
+  project: Record<string, Envelope> | null
+}
+
+function SectionForm({ section, form, settings, project }: SectionProps) {
   return (
-    <div className="flex flex-col gap-6">
-      {section.tables.map((table, index) => (
-        <section key={table.path.join(".")} aria-label={index === 0 ? section.title : table.path.join(".")} className="flex flex-col gap-3">
-          {index > 0 && <h2 className="font-mono text-sm font-medium">[{table.path.join(".")}]</h2>}
-          {table.fields.map((field) => (
-            <FieldRow key={field.key} field={field} envelope={settings[field.key]} draft={form.drafts[field.key]} problem={form.problems[field.key]} edit={(draft) => form.edit(field.key, draft)} />
-          ))}
-        </section>
+    <div className="flex flex-col gap-4">
+      {section.tables.map((table) => (
+        <TableCard key={table.path.join(".")} table={table} form={form} settings={settings} project={project} />
       ))}
     </div>
   )
 }
 
-/** One key: its control, where its value in force comes from, when a change applies, and a reset to its default. */
-function FieldRow({ field, envelope, draft, problem, edit }: { field: SettingField; envelope: Envelope | undefined; draft: Draft | undefined; problem: string | undefined; edit: (draft: Draft | null) => void }) {
+/** One table of caudra.toml: its name, what it holds, its docs, and a row for each key. */
+function TableCard({ table, form, settings, project }: Omit<SectionProps, "section"> & { table: SettingsTable }) {
+  const title = tableTitle(table)
+  const path = table.path.length > 0 ? `[${table.path.join(".")}]` : null
+  return (
+    <Card size="sm" aria-label={title} role="group" data-testid={`settings-table-${table.path.join(".") || "top"}`}>
+      <CardHeader className="border-b">
+        <CardTitle className="flex flex-wrap items-baseline gap-x-2">
+          {title}
+          {path && <code className="text-xs font-normal text-muted-foreground">{path}</code>}
+        </CardTitle>
+        {table.summary && <CardDescription>{table.summary}</CardDescription>}
+        {table.docs && (
+          <CardAction>
+            <HelpButton address={table.docs} label={title} className="pointer-coarse:size-11" />
+          </CardAction>
+        )}
+      </CardHeader>
+      <CardContent className="flex flex-col divide-y">
+        {table.fields.map((field) => (
+          <FieldRow
+            key={field.key}
+            field={field}
+            envelope={settings[field.key]}
+            projectSets={project?.[field.key]?.project}
+            projectChosen={project !== null}
+            draft={form.drafts[field.key]}
+            problem={form.problems[field.key]}
+            edit={(draft) => form.edit(field.key, draft)}
+          />
+        ))}
+      </CardContent>
+    </Card>
+  )
+}
+
+/** `text` with the code it names set as code. */
+function WithCode({ text }: { text: string }) {
+  return codeSpans(text).map((span, index) => (span.code ? <code key={index} className="rounded bg-muted px-1 py-px text-[0.8125rem] text-foreground">{span.text}</code> : span.text))
+}
+
+/** A key's description: its first sentence, and the rest once asked for. */
+function Description({ text }: { text: string }) {
+  const [open, setOpen] = useState(false)
+  const { summary, rest } = summaryOf(text)
+  return (
+    <p className="text-sm text-pretty text-muted-foreground @lg/field:col-span-2" data-testid="settings-description" data-dense>
+      <WithCode text={open || rest === "" ? text : summary} />
+      {rest !== "" && (
+        <>
+          {" "}
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="relative rounded-sm font-medium text-foreground underline-offset-2 after:absolute after:-inset-x-2 after:-inset-y-3 hover:underline" data-testid="settings-description-more">
+            {open ? LESS : MORE}
+          </button>
+        </>
+      )}
+    </p>
+  )
+}
+
+/** A short mark whose meaning a tooltip gives. */
+function Hint({ children, detail }: { children: ReactNode; detail: string }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span tabIndex={0} className="inline-flex rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">{children}</span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-64">{detail}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+/** When a change to a key applies, where that is later than at once. */
+function AppliesBadge({ applies }: { applies: Exclude<Applies, "now"> }) {
+  const Icon = APPLIES_ICONS[applies]
+  return (
+    <Hint detail={APPLIES_TEXT[applies]}>
+      <Badge variant="outline" className="text-muted-foreground" data-testid="settings-applies">
+        <Icon aria-hidden />
+        {APPLIES_LABELS[applies]}
+      </Badge>
+    </Hint>
+  )
+}
+
+interface FieldRowProps {
+  field: SettingField
+  envelope: Envelope | undefined
+  /** What the chosen project's file sets for the key, undefined when it sets nothing or none is chosen. */
+  projectSets: Stored | undefined
+  projectChosen: boolean
+  draft: Draft | undefined
+  problem: string | undefined
+  edit: (draft: Draft | null) => void
+}
+
+/** One key: its name, the file's spelling of it and its default, where its value in force comes from, when a change
+ * applies, its control, and a reset to its default. A small control sits beside the name where the row is wide, and
+ * a changed key is marked at its edge. */
+function FieldRow({ field, envelope, projectSets, projectChosen, draft, problem, edit }: FieldRowProps) {
   const id = useId()
+  const labelId = `${id}-label`
   const override = overrideNote(field, envelope)
   const ignored = ignoredNote(field, envelope)
   const input = draft?.op === "set" ? draft.input : initialInput(field, envelope)
   const set = (next: DraftInput) => edit({ op: "set", input: next })
   const resettable = draft?.op !== "unset" && (envelope?.stored !== null || draft !== undefined)
+  const locked = envelope?.locked_by ?? null
+  const compact = compactControl(field) && draft?.op !== "unset"
+  const applies = field.applies === "now" ? null : field.applies
+  const fallback = shownDefault(field)
+  const control = field.secret ? (
+    <SecretControl id={id} envelope={envelope} draft={draft} edit={edit} />
+  ) : draft?.op === "unset" ? (
+    <p className="text-sm text-muted-foreground" data-testid="settings-resets">
+      {RESETS_ON_SAVE}{" "}
+      <Button size="xs" variant="link" onClick={() => edit(null)}>{UNDO}</Button>
+    </p>
+  ) : (
+    <ValueControl id={id} labelId={labelId} field={field} input={input} invalid={problem !== undefined} disabled={locked !== null} set={set} />
+  )
+  const reset = resettable && !field.secret && locked === null ? (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button size="icon-sm" variant="ghost" aria-label={RESET} className="shrink-0 text-muted-foreground pointer-coarse:size-11" onClick={() => edit({ op: "unset" })} data-testid="settings-reset">
+          <RotateCcwIcon />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{RESET}</TooltipContent>
+    </Tooltip>
+  ) : null
   return (
-    <div className="flex flex-col gap-1.5 border-b pb-3" data-testid={`settings-field-${field.key}`}>
-      <div className="flex flex-wrap items-center gap-2">
-        <label htmlFor={id} className="font-mono text-sm font-medium">{field.name}</label>
-        {envelope && <Badge variant="outline" data-testid="settings-source">{SOURCE_LABELS[envelope.source]}</Badge>}
-        {draft && <Badge variant="secondary">Changed</Badge>}
-        {resettable && !field.secret && (
-          <Button size="xs" variant="ghost" className="ml-auto pointer-coarse:min-h-11" onClick={() => edit({ op: "unset" })} data-testid="settings-reset">
-            <RotateCcwIcon />
-            {RESET}
-          </Button>
+    <div className="group/field relative @container/field flex flex-col gap-2 py-3 first:pt-1 last:pb-0" data-testid={`settings-field-${field.key}`} data-changed={draft ? "" : undefined}>
+      {draft && <span aria-hidden className="absolute inset-y-3 -left-3 w-0.5 rounded-full bg-primary group-first/field:top-1 group-last/field:bottom-0" />}
+      <div className="grid gap-x-6 gap-y-1.5 @lg/field:grid-cols-[minmax(0,1fr)_auto]">
+        <Label id={labelId} htmlFor={id} className="min-w-0 text-sm font-medium @lg/field:self-center">
+          {fieldLabel(field)}
+          {draft && <span className="sr-only">({CHANGED})</span>}
+        </Label>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground @lg/field:col-span-2">
+          <code>{field.key}</code>
+          {fallback !== null && <span>{DEFAULT_IS}: <code>{fallback}</code></span>}
+          {envelope && envelope.source !== "default" && (
+            <Hint detail={SOURCE_DETAIL[envelope.source]}>
+              <Badge variant="outline" data-testid="settings-source">{SOURCE_LABELS[envelope.source]}</Badge>
+            </Hint>
+          )}
+          {applies && <AppliesBadge applies={applies} />}
+          {projectChosen && field.scope === "global" && (
+            <Hint detail={GLOBAL_ONLY_DETAIL}>
+              <Badge variant="outline" className="text-muted-foreground">{GLOBAL_ONLY}</Badge>
+            </Hint>
+          )}
+          {locked && (
+            <Badge variant="outline" data-testid="settings-locked">
+              <LockIcon aria-hidden />
+              {lockedBy(locked)}
+            </Badge>
+          )}
+        </div>
+        {field.description && <Description text={field.description} />}
+        {compact && (
+          <div className="flex items-center gap-1 max-@lg/field:mt-1 @lg/field:col-start-2 @lg/field:row-start-1 @lg/field:justify-end">
+            {control}
+            {reset ?? <span aria-hidden className="size-7 shrink-0 max-@lg/field:hidden pointer-coarse:size-11" />}
+          </div>
         )}
       </div>
-      {field.description && <p className="text-xs text-muted-foreground">{field.description}</p>}
-      {field.secret ? (
-        <SecretControl id={id} envelope={envelope} draft={draft} edit={edit} />
-      ) : draft?.op === "unset" ? (
-        <p className="text-sm text-muted-foreground" data-testid="settings-resets">
-          {RESETS_ON_SAVE}{" "}
-          <Button size="xs" variant="link" onClick={() => edit(null)}>Undo</Button>
-        </p>
-      ) : (
-        <ValueControl id={id} field={field} input={input} invalid={problem !== undefined} set={set} />
+      {!compact && (
+        <div className="flex items-start gap-1">
+          <div className="min-w-0 flex-1">{control}</div>
+          {reset}
+        </div>
       )}
       {problem && <p role="alert" className="text-xs text-destructive" data-testid="settings-problem">{problem}</p>}
-      {override && <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="settings-override">{override}</p>}
-      {ignored && <p className="text-xs text-amber-700 dark:text-amber-400" data-testid="settings-ignored">{ignored}</p>}
-      <p className="text-xs text-muted-foreground" data-testid="settings-applies">{APPLIES_TEXT[field.applies]}</p>
+      {projectSets && (
+        <p className="flex flex-wrap items-center gap-1.5 text-xs" data-testid="settings-project-value">
+          <Badge variant="outline">{PROJECT}</Badge>
+          <code className="break-all">{storedText(projectSets)}</code>
+        </p>
+      )}
+      {override && <p className={NOTE} data-testid="settings-override">{override}</p>}
+      {ignored && <p className={NOTE} data-testid="settings-ignored">{ignored}</p>}
     </div>
   )
 }
 
-function ValueControl({ id, field, input, invalid, set }: { id: string; field: SettingField; input: DraftInput; invalid: boolean; set: (input: DraftInput) => void }) {
+interface ValueControlProps {
+  id: string
+  /** The key's name, which names a control made of several. */
+  labelId: string
+  field: SettingField
+  input: DraftInput
+  invalid: boolean
+  disabled: boolean
+  set: (input: DraftInput) => void
+}
+
+function ValueControl({ id, labelId, field, input, invalid, disabled, set }: ValueControlProps) {
   switch (field.kind) {
     case "bool":
-      return <input id={id} type="checkbox" role="switch" className={SWITCH} checked={input === true} onChange={(event) => set(event.target.checked)} />
+      return <Switch id={id} checked={input === true} disabled={disabled} onCheckedChange={set} />
     case "integer":
     case "float":
       return (
         <Input id={id} type="number" inputMode={field.kind === "integer" ? "numeric" : "decimal"} step={field.kind === "integer" ? 1 : "any"} min={field.min ?? undefined} max={field.max ?? undefined}
-          aria-invalid={invalid} value={String(input)} onChange={(event) => set(event.target.value)} className="max-w-48" />
+          aria-invalid={invalid} disabled={disabled} value={String(input)} onChange={(event) => set(event.target.value)} className="w-32 pointer-coarse:min-h-11" />
       )
     case "choice":
-      return (
-        <Select value={String(input)} onValueChange={set}>
-          <SelectTrigger id={id} size="sm" aria-invalid={invalid} className="min-w-40 pointer-coarse:min-h-11">
+      return segmented(field) ? (
+        <ToggleGroup id={id} aria-labelledby={labelId} type="single" variant="outline" size="sm" spacing={0} disabled={disabled} value={String(input)} onValueChange={(chosen) => { if (chosen) set(chosen) }} aria-invalid={invalid} className="flex-wrap">
+          {field.choices.map((choice) => <ToggleGroupItem key={choice} value={choice} className="px-3 text-muted-foreground data-[state=on]:bg-primary data-[state=on]:text-primary-foreground pointer-coarse:min-h-11">{choice}</ToggleGroupItem>)}
+        </ToggleGroup>
+      ) : (
+        <Select value={String(input)} disabled={disabled} onValueChange={set}>
+          <SelectTrigger id={id} size="sm" aria-invalid={invalid} className="min-w-48 pointer-coarse:min-h-11">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -207,21 +440,25 @@ function ValueControl({ id, field, input, invalid, set }: { id: string; field: S
         </Select>
       )
     case "list":
-      return <ListControl id={id} field={field} items={Array.isArray(input) ? input : []} set={set} />
+      return <ListControl id={id} labelId={labelId} field={field} items={Array.isArray(input) ? input : []} disabled={disabled} set={set} />
     case "text":
-      return <Input id={id} aria-invalid={invalid} value={String(input)} onChange={(event) => set(event.target.value)} />
+      return <Input id={id} aria-invalid={invalid} disabled={disabled} value={String(input)} onChange={(event) => set(event.target.value)} className="max-w-md" />
   }
 }
 
 /** A list: a box for each choice when the key names its choices, else its items with a way to add and remove one. */
-function ListControl({ id, field, items, set }: { id: string; field: SettingField; items: string[]; set: (items: string[]) => void }) {
+function ListControl({ id, labelId, field, items, disabled, set }: { id: string; labelId: string; field: SettingField; items: string[]; disabled: boolean; set: (items: string[]) => void }) {
   const [adding, setAdding] = useState("")
   if (field.choices.length > 0) {
     return (
-      <div id={id} role="group" className="flex flex-wrap gap-x-4 gap-y-1">
+      <div id={id} role="group" aria-labelledby={labelId} className="grid grid-cols-[repeat(auto-fill,minmax(9rem,1fr))] gap-x-4 gap-y-1">
         {field.choices.map((choice) => (
           <label key={choice} className="flex min-h-8 items-center gap-2 text-sm pointer-coarse:min-h-11">
-            <input type="checkbox" checked={items.includes(choice)} onChange={(event) => set(event.target.checked ? field.choices.filter((listed) => listed === choice || items.includes(listed)) : items.filter((item) => item !== choice))} />
+            <Checkbox
+              checked={items.includes(choice)}
+              disabled={disabled}
+              onCheckedChange={(checked) => set(checked === true ? field.choices.filter((listed) => listed === choice || items.includes(listed)) : items.filter((item) => item !== choice))}
+            />
             {choice}
           </label>
         ))}
@@ -234,18 +471,18 @@ function ListControl({ id, field, items, set }: { id: string; field: SettingFiel
     setAdding("")
   }
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className="flex max-w-md flex-col gap-1.5">
       {items.map((item, index) => (
         <div key={index} className="flex items-center gap-1.5">
-          <Input aria-label={`Item ${index + 1}`} value={item} onChange={(event) => set(items.map((listed, at) => (at === index ? event.target.value : listed)))} />
-          <Button size="icon-sm" variant="ghost" aria-label={`Remove item ${index + 1}`} className="pointer-coarse:size-11" onClick={() => set(items.filter((_, at) => at !== index))}>
+          <Input aria-label={`Item ${index + 1}`} disabled={disabled} value={item} onChange={(event) => set(items.map((listed, at) => (at === index ? event.target.value : listed)))} />
+          <Button size="icon-sm" variant="ghost" aria-label={`Remove item ${index + 1}`} disabled={disabled} className="pointer-coarse:size-11" onClick={() => set(items.filter((_, at) => at !== index))}>
             <XIcon />
           </Button>
         </div>
       ))}
       <div className="flex items-center gap-1.5">
-        <Input id={id} placeholder="Add an item" value={adding} onChange={(event) => setAdding(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") add() }} />
-        <Button size="icon-sm" variant="outline" aria-label="Add item" className="pointer-coarse:size-11" onClick={add}>
+        <Input id={id} placeholder="Add an item" disabled={disabled} value={adding} onChange={(event) => setAdding(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") add() }} />
+        <Button size="icon-sm" variant="outline" aria-label="Add item" disabled={disabled} className="pointer-coarse:size-11" onClick={add}>
           <PlusIcon />
         </Button>
       </div>
@@ -258,7 +495,7 @@ function SecretControl({ id, envelope, draft, edit }: { id: string; envelope: En
   const stored = envelope?.stored !== null && envelope?.stored !== undefined
   if (draft?.op === "set") {
     return (
-      <div className="flex items-center gap-1.5">
+      <div className="flex max-w-md items-center gap-1.5">
         <Input id={id} type="password" autoComplete="off" autoFocus placeholder="New value, or {env:NAME}" value={String(draft.input)} onChange={(event) => edit({ op: "set", input: event.target.value })} data-testid="settings-secret-input" />
         <Button size="sm" variant="ghost" onClick={() => edit(null)}>Cancel</Button>
       </div>
@@ -266,10 +503,10 @@ function SecretControl({ id, envelope, draft, edit }: { id: string; envelope: En
   }
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <span id={id} className="font-mono text-sm" data-testid="settings-secret-state">{draft?.op === "unset" ? RESETS_ON_SAVE : secretState(envelope)}</span>
+      <code id={id} className="rounded-md bg-muted px-2 py-1 text-sm" data-testid="settings-secret-state">{draft?.op === "unset" ? RESETS_ON_SAVE : secretState(envelope)}</code>
       <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => edit({ op: "set", input: "" })} data-testid="settings-secret-replace">{REPLACE}</Button>
       {stored && draft === undefined && <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => edit({ op: "unset" })} data-testid="settings-secret-clear">{CLEAR}</Button>}
-      {draft?.op === "unset" && <Button size="sm" variant="ghost" onClick={() => edit(null)}>Undo</Button>}
+      {draft?.op === "unset" && <Button size="sm" variant="ghost" onClick={() => edit(null)}>{UNDO}</Button>}
     </div>
   )
 }

@@ -1,15 +1,16 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, jest, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
-import { NodeHubAccounts, NOT_MANAGED_NOTICE } from "#web/hub-accounts/node-assignment"
-import { NEVER_LENT_DETAIL } from "@/hub-accounts/text"
+import { NodeHubAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-accounts/node-assignment"
+import { COPILOT_REVOKE_NOTE, HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING, unlendableDetail } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
-import { FLEET_HUB_ACCOUNTS_PATH, hubAccountsPath, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login } from "@/hub-accounts/api"
+import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
+import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo } from "@/hub-accounts/text"
 import { nodeIdSchema } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
@@ -28,21 +29,37 @@ const WARNING = "Sharing a consumer subscription across machines may break the p
 const STALE_STATUS = 412
 const NOTICE_STATUS = 409
 const READING = { observed_at_ms: Date.now(), windows: [{ label: "5h", used_percent: 40 }] }
+const THRESHOLDS = { switch_below: 5, prefer_below: 20 }
 const FLEET: FleetHubAccount[] = [{
-  provider: "anthropic", account: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS],
+  provider: "anthropic", account: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS], ...THRESHOLDS,
   readings: [{ node: GPU, ...READING }, { node: NAS, ...READING, windows: [{ label: "5h", used_percent: 70 }] }],
 }]
+const fleetReply = (accounts: FleetHubAccount[], refreshing = false) => ({ accounts, refreshing })
 const LISTING: HubAccountsReply = {
   revision: "3",
   managed: true,
   accounts: [
-    { provider: "anthropic", account: "work", kind: "subscription", leasable: true, assigned: false, shared_with: 1 },
-    { provider: "openai", account: "key", kind: "api_key", leasable: true, assigned: true, shared_with: 0, usage: { node: GPU, ...READING } },
-    { provider: "copilot", account: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0 },
+    { provider: "anthropic", account: "work", kind: "subscription", leasable: true, assigned: false, shared_with: 1, ...THRESHOLDS },
+    { provider: "openai", account: "key", kind: "api_key", leasable: true, assigned: true, shared_with: 0, usage: { node: GPU, ...READING }, ...THRESHOLDS },
+    { provider: "copilot", account: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0, ...THRESHOLDS },
   ],
 }
+const CHOICES: LoginChoice[] = [
+  { provider: "anthropic", name: "Anthropic", source: "built_in", methods: ["subscription", "api_key"], key_optional: false, needs_host: false },
+  { provider: "copilot-enterprise", name: "Copilot Enterprise", source: "built_in", methods: ["subscription"], key_optional: false, needs_host: true },
+  { provider: "ninfer", name: "Ninfer", source: "custom", methods: ["api_key"], key_optional: true, needs_host: false },
+  { provider: "groq", name: "Groq", source: "catalog", methods: ["api_key"], key_optional: false, needs_host: false },
+]
+const ENTERPRISE_HOST = "acme.ghe.com"
 const TOO_MANY = "The list must fit in one link message. Assign fewer accounts"
 const TOO_MANY_STATUS = 422
+const READING_POLL_MS = 1_000
+const MICROTASK_TURNS = 20
+const SERVER_ERROR = 500
+const NOT_FOUND_STATUS = 404
+const LIST_FAILED = "The hub's accounts could not be read."
+const REFRESH_FAILED = "The hub could not start a read."
+const FAILED_READING = "The provider refused the account's sign-in. Sign in to it again on this server."
 
 interface Sent {
   path: string
@@ -55,10 +72,13 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
 afterEach(() => {
+  jest.useRealTimers()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
 })
 
+/** Runs the promises a fetch answer starts, for tests whose timers are fake. */
+const drained = () => act(async () => { for (let turn = 0; turn < MICROTASK_TURNS; turn++) await Promise.resolve() })
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 
 const apiKeyLogin = (state: Login["state"], extra: Partial<Login> = {}): Login => ({
@@ -73,6 +93,7 @@ async function mount(page: ReactNode, answer: (sent: Sent) => Response | undefin
     fetch: async (requested, init) => {
       const request = { path: String(requested), method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
       if (request.path === NODES_PATH) return Response.json([NODE])
+      if (request.path === LOGIN_CHOICES_PATH) return Response.json({ providers: CHOICES })
       if (request.method !== "GET") sent.push(request)
       return answer(request) ?? new Promise<Response>(() => undefined)
     },
@@ -105,8 +126,8 @@ async function click(id: string) {
   await settled()
 }
 
-async function type(text: string) {
-  const field = testId("login-secret") as HTMLInputElement
+async function type(text: string, id = "login-secret") {
+  const field = testId(id) as HTMLInputElement
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, text)
     field.dispatchEvent(new Event("input", { bubbles: true }))
@@ -114,7 +135,7 @@ async function type(text: string) {
 }
 
 test("the vault lists each node's quota reading on its own line, never added up", async () => {
-  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json({ accounts: FLEET }) : undefined))
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply(FLEET)) : undefined))
 
   const readings = [...document.querySelectorAll('[data-testid="hub-account-reading"]')].map((reading) => reading.textContent)
   expect(readings).toHaveLength(2)
@@ -124,10 +145,85 @@ test("the vault lists each node's quota reading on its own line, never added up"
   expect(testId("hub-account")?.textContent).toContain("Lent to gpu")
 })
 
+test("Refresh asks the hub to read its own subscriptions, with no node linked, and shows the reading", async () => {
+  const own = (hub_reading: FleetHubAccount["hub_reading"]): FleetHubAccount => ({ ...FLEET[0]!, nodes: [], readings: [], hub_reading })
+  let refreshed = false
+  const { sent } = await mount(<HubAccountsPage />, ({ path, method }) => {
+    if (path === FLEET_REFRESH_PATH && method === "POST") {
+      refreshed = true
+      return new Response(null, { status: 202 })
+    }
+    if (path !== FLEET_HUB_ACCOUNTS_PATH) return undefined
+    return Response.json(fleetReply([own(refreshed ? { state: "read", reading: false, stale: false, ...READING } : { state: "not_read", reading: false })]))
+  })
+  expect(testId("hub-own-reading")?.textContent).toContain(HUB_READING_STATES.not_read)
+
+  await click("hub-accounts-refresh")
+
+  expect(sent.map(({ method, path }) => [method, path])).toEqual([["POST", FLEET_REFRESH_PATH]])
+  const reading = testId("hub-own-reading")!
+  expect(reading.textContent).toContain(HUB_READER)
+  expect(reading.textContent).toContain("5h · 40% used")
+  expect(reading.querySelector('[role="progressbar"]')?.getAttribute("data-tier")).toBe("healthy")
+  expect(testId("hub-account")?.textContent).not.toContain(NO_READING)
+})
+
+test("a failed hub reading shows its reason", async () => {
+  const failed: FleetHubAccount = { ...FLEET[0]!, hub_reading: { state: "failed", reading: false, reason: FAILED_READING } }
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([failed])) : undefined))
+
+  expect(testId("hub-own-reading")?.textContent).toContain(FAILED_READING)
+})
+
+test("a failed read while the hub reads its quota stops reading the list and leaves Refresh to retry", async () => {
+  const reading: FleetHubAccount = { ...FLEET[0]!, hub_reading: { state: "not_read", reading: true } }
+  let reads = 0
+  let failing = false
+  await mount(<HubAccountsPage />, ({ path, method }) => {
+    if (path === FLEET_REFRESH_PATH && method === "POST") return new Response(null, { status: 202 })
+    if (path !== FLEET_HUB_ACCOUNTS_PATH) return undefined
+    reads++
+    if (failing) return Response.json({ error: LIST_FAILED }, { status: SERVER_ERROR })
+    return Response.json(reads === 1 ? fleetReply(FLEET) : fleetReply([reading], true))
+  })
+  jest.useFakeTimers()
+  await act(async () => testId("hub-accounts-refresh")!.click())
+  await drained()
+  expect((testId("hub-accounts-refresh") as HTMLButtonElement).disabled).toBe(true)
+  failing = true
+
+  await act(async () => jest.advanceTimersByTime(READING_POLL_MS))
+  await drained()
+  const failedAt = reads
+  expect(failedAt).toBe(3)
+  await act(async () => jest.advanceTimersByTime(READING_POLL_MS * 3))
+  await drained()
+
+  expect(testId("hub-accounts-failed")?.textContent).toBe(LIST_FAILED)
+  expect(reads).toBe(failedAt)
+  expect((testId("hub-accounts-refresh") as HTMLButtonElement).disabled).toBe(false)
+})
+
+test("a refused Refresh keeps its reason after the list is read again", async () => {
+  let reads = 0
+  await mount(<HubAccountsPage />, ({ path, method }) => {
+    if (path === FLEET_REFRESH_PATH && method === "POST") return Response.json({ error: REFRESH_FAILED }, { status: SERVER_ERROR })
+    if (path !== FLEET_HUB_ACCOUNTS_PATH) return undefined
+    reads++
+    return Response.json(fleetReply(FLEET))
+  })
+
+  await click("hub-accounts-refresh")
+
+  expect(reads).toBe(2)
+  expect(testId("hub-accounts-refresh-failed")?.textContent).toBe(REFRESH_FAILED)
+  expect(testId("hub-accounts-failed")).toBeNull()
+})
+
 test("an API key login sends the key once, keeps it out of storage, and lists the saved account", async () => {
   let listed = 0
   const { sent, stored } = await mount(<HubAccountsPage />, ({ path, method }) => {
-    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: listed++ === 0 ? [] : FLEET })
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply(listed++ === 0 ? [] : FLEET))
     if (path === LOGINS_PATH && method === "POST") return Response.json(apiKeyLogin("pending"), { status: 201 })
     if (path === loginFinishPath(LOGIN_ID)) return Response.json(apiKeyLogin("done", { account: "work" }))
     return undefined
@@ -151,7 +247,7 @@ test("an API key login sends the key once, keeps it out of storage, and lists th
 
 test("a login with a provider notice begins only once the notice is accepted", async () => {
   const { sent } = await mount(<HubAccountsPage />, ({ path, body }) => {
-    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: [] })
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply([]))
     if (path !== LOGINS_PATH) return undefined
     if (!(body as { notice_accepted: boolean }).notice_accepted) return Response.json({ error: "notice", kind: "notice_required", notice: NOTICE }, { status: NOTICE_STATUS })
     return Response.json({ ...apiKeyLogin("pending"), challenge: { kind: "paste", authorize_url: "https://example.invalid/authorize" } }, { status: 201 })
@@ -169,7 +265,7 @@ test("a login with a provider notice begins only once the notice is accepted", a
 
 test("starting again cancels the login still waiting", async () => {
   const { sent } = await mount(<HubAccountsPage />, ({ path, method }) => {
-    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: [] })
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply([]))
     if (path === LOGINS_PATH) return Response.json(apiKeyLogin("pending"), { status: 201 })
     if (path === loginPath(LOGIN_ID) && method === "DELETE") return new Response(null, { status: 204 })
     return undefined
@@ -187,11 +283,11 @@ test("a node's assignment saves the checked accounts against the revision read, 
     if (path !== hubAccountsPath(GPU)) return undefined
     if (method === "GET") return Response.json(LISTING)
     const assigned = (body as { assigned: { provider: string; account: string }[] }).assigned
-    return Response.json({ revision: "4", managed: true, accounts: LISTING.accounts.map((account) => ({ ...account, assigned: assigned.some((held) => held.account === account.account) })), warning: WARNING })
+    return Response.json({ revision: "4", managed: true, accounts: LISTING.accounts.map((account) => ({ ...account, assigned: assigned.some((held) => held.account === account.account), ...(account.account === "work" ? { warning: WARNING } : {}) })) })
   })
   expect(testId("node-hub-accounts-warning")).toBeNull()
 
-  await act(async () => document.querySelector<HTMLInputElement>('input[data-account="anthropic/work"]')!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-account="anthropic/work"]')!.click())
   await click("save-hub-accounts")
 
   expect(sent).toEqual([{
@@ -200,7 +296,23 @@ test("a node's assignment saves the checked accounts against the revision read, 
   }])
   expect(testId("node-hub-accounts-saved")?.textContent).toBe(ASSIGNMENT_SAVED)
   expect(testId("node-hub-accounts-warning")?.textContent).toBe(WARNING)
-  expect(document.querySelector<HTMLInputElement>('input[data-account="anthropic/work"]')?.checked).toBe(true)
+  expect(document.querySelector('[data-account="anthropic/work"]')?.getAttribute("aria-checked")).toBe("true")
+})
+
+test("a keyless account saves as keyless, apart from a key stored under the same name", async () => {
+  const listing: HubAccountsReply = {
+    ...LISTING,
+    accounts: [
+      { provider: "ninfer", account: "default", kind: "keyless", leasable: true, assigned: true, shared_with: 0, ...THRESHOLDS },
+      { provider: "ninfer", account: "default", kind: "api_key", leasable: true, assigned: false, shared_with: 0, ...THRESHOLDS },
+    ],
+  }
+  const { sent } = await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json(listing) : undefined))
+
+  await act(async () => document.querySelectorAll<HTMLButtonElement>('[data-account="ninfer/default"]')[1]!.click())
+  await click("save-hub-accounts")
+
+  expect(sent[0]?.body).toEqual({ assigned: [{ provider: "ninfer", account: "default", keyless: true }, { provider: "ninfer", account: "default" }] })
 })
 
 test("an assignment saved over another change says to reload", async () => {
@@ -210,20 +322,40 @@ test("an assignment saved over another change says to reload", async () => {
     return Response.json({ error: "stale", kind: "stale_revision" }, { status: STALE_STATUS })
   })
 
-  await act(async () => document.querySelector<HTMLInputElement>('input[data-account="openai/key"]')!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-account="openai/key"]')!.click())
   await click("save-hub-accounts")
 
   expect(testId("node-hub-accounts-failure")?.textContent).toBe(STALE_ASSIGNMENT)
 })
 
-const checkbox = (account: string) => document.querySelector<HTMLInputElement>(`input[data-account="${account}"]`)!
+const checkbox = (account: string) => document.querySelector<HTMLButtonElement>(`[data-account="${account}"]`)!
 
-test("a Copilot account is listed but never offered to a node", async () => {
+test("the save bar shows only while the checked accounts differ from what the node was given", async () => {
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json(LISTING) : undefined))
+  expect(testId("node-hub-accounts-save-bar")).toBeNull()
+
+  await act(async () => checkbox("openai/key").click())
+  expect(testId("save-hub-accounts")).not.toBeNull()
+
+  await act(async () => checkbox("openai/key").click())
+  expect(testId("node-hub-accounts-save-bar")).toBeNull()
+})
+
+test("a Copilot token the server did not sign in for is listed but never offered to a node", async () => {
   await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json(LISTING) : undefined))
 
   expect(checkbox("copilot/github").disabled).toBe(true)
   expect(checkbox("anthropic/work").disabled).toBe(false)
   expect(testId("node-hub-accounts")?.textContent).toContain(NEVER_LENT_DETAIL)
+  expect(testId("node-hub-account-revoke-note")).toBeNull()
+})
+
+test("a Copilot account the server signed in to is offered, with what revoking its token does", async () => {
+  const accounts = LISTING.accounts.map((account) => (account.provider === "copilot" ? { ...account, leasable: true } : account))
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json({ ...LISTING, accounts }) : undefined))
+
+  expect(checkbox("copilot/github").disabled).toBe(false)
+  expect(testId("node-hub-account-revoke-note")?.textContent).toBe(COPILOT_REVOKE_NOTE)
 })
 
 test("a node this server does not manage says so and offers nothing new", async () => {
@@ -232,6 +364,13 @@ test("a node this server does not manage says so and offers nothing new", async 
   expect(testId("node-hub-accounts-unmanaged")?.textContent).toBe(NOT_MANAGED_NOTICE)
   expect(checkbox("anthropic/work").disabled).toBe(true)
   expect(checkbox("openai/key").disabled).toBe(false)
+})
+
+test("a node this server has no pairing with says why it borrows nothing, with no error", async () => {
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU) ? Response.json({ error: "No node with this id is paired with this server", kind: "unknown_node" }, { status: NOT_FOUND_STATUS }) : undefined))
+
+  expect(testId("node-hub-accounts-unpaired")?.textContent).toContain(NOT_PAIRED_NOTICE)
+  expect(testId("node-hub-accounts-failed")).toBeNull()
 })
 
 test("a list too large for the link shows the hub's reason", async () => {
@@ -247,9 +386,100 @@ test("a list too large for the link shows the hub's reason", async () => {
   expect(testId("node-hub-accounts-failure")?.textContent).toBe(TOO_MANY)
 })
 
-test("the vault marks a Copilot account as never lent", async () => {
-  const copilot: FleetHubAccount = { provider: "copilot", account: "github", kind: "subscription", leasable: false, nodes: [], readings: [] }
-  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json({ accounts: [copilot] }) : undefined))
+test.each([
+  { leasable: false, shown: NEVER_LENT_DETAIL },
+  { leasable: true, shown: COPILOT_REVOKE_NOTE },
+])("the vault says whether it lends a Copilot account (lendable: $leasable)", async ({ leasable, shown }) => {
+  const copilot: FleetHubAccount = { provider: "copilot", account: "github", kind: "subscription", leasable, nodes: [], readings: [], ...THRESHOLDS }
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([copilot])) : undefined))
 
-  expect(testId("hub-account")?.textContent).toContain(NEVER_LENT_DETAIL)
+  expect(testId("hub-account")?.textContent).toContain(shown)
+})
+
+test("the vault says why it keeps a custom provider's definition to itself", async () => {
+  const gateway: FleetHubAccount = { provider: "gateway", account: "work", kind: "api_key", leasable: false, unlendable: "reference", nodes: [], readings: [], ...THRESHOLDS }
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([gateway])) : undefined))
+
+  expect(testId("hub-account")?.textContent).toContain(unlendableDetail("reference"))
+  expect(unlendableDetail("reference")).not.toBe(NEVER_LENT_DETAIL)
+})
+
+test("the sign-in picker lists built-in providers first and narrows to what the search names", async () => {
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_ACCOUNTS_PATH ? Response.json(fleetReply([])) : undefined))
+  await click("hub-sign-in")
+  const listed = () => [...document.querySelectorAll('[data-testid="login-choice"]')].map((row) => row.querySelector(".font-mono")?.textContent)
+  expect(listed()).toEqual(CHOICES.map((choice) => choice.provider))
+
+  await type("nin", "login-search")
+
+  expect(listed()).toEqual(["ninfer"])
+  expect(testId("login-choices")?.textContent).toContain("Custom")
+  await type("no such provider", "login-search")
+  expect(testId("login-no-match")).not.toBeNull()
+})
+
+test("a GitHub Enterprise login asks for its host, refuses public GitHub, and sends the host it was given", async () => {
+  const { sent } = await mount(<HubAccountsPage />, ({ path }) => {
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply([]))
+    if (path === LOGINS_PATH) return Response.json({ id: LOGIN_ID, provider: "copilot-enterprise", state: "pending", challenge: { kind: "device_code", verification_uri: `https://${ENTERPRISE_HOST}/login/device`, user_code: "ABCD-1234" } }, { status: 201 })
+    return undefined
+  })
+  await click("hub-sign-in")
+  await click("login-copilot-enterprise-subscription")
+  expect(testId("login-host-form")).not.toBeNull()
+
+  await type("github.com", "login-host")
+  await act(async () => (testId("login-host-form") as HTMLFormElement).requestSubmit())
+  expect(testId("login-host-hint")?.textContent).toBe(ENTERPRISE_HOST_PUBLIC)
+  expect(sent).toEqual([])
+
+  await type(ENTERPRISE_HOST, "login-host")
+  await act(async () => (testId("login-host-form") as HTMLFormElement).requestSubmit())
+  await settled()
+
+  expect(sent.map(({ path, body }) => [path, body])).toEqual([[LOGINS_PATH, { provider: "copilot-enterprise", method: "subscription", notice_accepted: false, host: ENTERPRISE_HOST }]])
+  expect(testId("login-user-code")).not.toBeNull()
+})
+
+const CUSTOM_URL = "https://ninfer.example.com/v1"
+
+test("a custom provider is added with its key saved as an account, after the form refuses a URL that would carry a secret", async () => {
+  const { sent } = await mount(<HubAccountsPage />, ({ path }) => {
+    if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json(fleetReply([]))
+    if (path === HUB_PROVIDERS_PATH) return Response.json({ provider: "ninfer" }, { status: 201 })
+    if (path === LOGINS_PATH) return Response.json({ ...apiKeyLogin("pending"), provider: "ninfer" }, { status: 201 })
+    if (path === loginFinishPath(LOGIN_ID)) return Response.json({ ...apiKeyLogin("done"), provider: "ninfer", account: "default" })
+    return undefined
+  })
+  await click("hub-add-provider")
+  const form = () => testId("hub-provider-form")!.querySelector("form")!
+
+  await type("Ninfer", "provider-name")
+  await type(`${CUSTOM_URL}?key=sk`, "provider-base-url")
+  await act(async () => form().requestSubmit())
+  expect(testId("hub-provider-form")?.textContent).toContain(BASE_URL_SECRET)
+  expect(sent).toEqual([])
+
+  await type(CUSTOM_URL, "provider-base-url")
+  await type("large, small", "provider-models")
+  await type(API_KEY, "provider-key")
+  await act(async () => form().requestSubmit())
+  await settled()
+
+  expect(sent.map(({ path, body }) => [path, body])).toEqual([
+    [HUB_PROVIDERS_PATH, { name: "Ninfer", protocol: "openai", base_url: CUSTOM_URL, models: ["large", "small"], keyed: true }],
+    [LOGINS_PATH, { provider: "ninfer", method: "api_key", notice_accepted: false }],
+    [loginFinishPath(LOGIN_ID), { api_key: API_KEY }],
+  ])
+  expect(testId("hub-provider-form")).toBeNull()
+})
+
+test("an account of a custom provider shows where it sends, and the node's page says why the node refused it", async () => {
+  const custom = { provider: "ninfer", account: "default", kind: "keyless", leasable: true, ...THRESHOLDS, base_url: CUSTOM_URL } as const
+  await mount(<NodeHubAccounts node={GPU} />, ({ path }) => (path === hubAccountsPath(GPU)
+    ? Response.json({ ...LISTING, accounts: [{ ...custom, assigned: true, shared_with: 0 }], refused: [{ slug: "ninfer", code: "slug_taken" }] })
+    : undefined))
+
+  expect(testId("node-hub-account-base-url")?.textContent).toBe(sendsTo(CUSTOM_URL))
+  expect(testId("node-hub-provider-refused")?.textContent).toBe(refusedBecause("ninfer", "slug_taken"))
 })

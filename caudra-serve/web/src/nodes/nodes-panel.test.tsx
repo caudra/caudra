@@ -24,6 +24,7 @@ import { countdown } from "#web/lib/countdown"
 import { PAIR_INTERFACE_KEY } from "@/lib/pair-interface"
 import { EXPIRED, PairDialog, SHELL_HISTORY } from "#web/nodes/pair-dialog"
 import { createAppStore, DEVICE_TOKEN, listedNodes, StoreContext, useApp, type AppStore } from "@/store"
+import { Routed } from "#web/test/router"
 
 const HUB_VERSION = "0.2.0"
 const OLDER_VERSION = "0.1.9"
@@ -169,7 +170,7 @@ function mount(store: AppStore, element: ReactNode): HTMLElement {
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(<StoreContext.Provider value={store}>{element}</StoreContext.Provider>))
+  act(() => root.render(<StoreContext.Provider value={store}><Routed>{element}</Routed></StoreContext.Provider>))
   return container
 }
 

@@ -631,6 +631,7 @@ fn api_key_credential(key: &str) -> Result<LoginCredential, LoginError> {
         secret: StoredSecret::ApiKey(ProviderCredentials {
             api_key: key.to_owned(),
             host: None,
+            origin: None,
         }),
         identity: AccountIdentity::default(),
     })
@@ -1055,6 +1056,7 @@ mod tests {
                 secret: StoredSecret::ApiKey(ProviderCredentials {
                     api_key: API_KEY.into(),
                     host: None,
+                    origin: None,
                 }),
                 identity: AccountIdentity::default(),
             }
@@ -1106,6 +1108,7 @@ mod tests {
                 secret: StoredSecret::ApiKey(ProviderCredentials {
                     api_key: CANARY.into(),
                     host: None,
+                    origin: None,
                 }),
                 identity: signed_in,
             },

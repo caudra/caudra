@@ -8,7 +8,8 @@ import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader } from "#web/components/ui/dialog"
+import { DialogHelpTitle } from "#web/docs/help-button"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import type { Device } from "@/devices/api"
 import { formatTime, lastUsed, NOT_SAVED, pushText, UNSAVED_SIGN_OUTS } from "@/devices/text"
@@ -104,7 +105,7 @@ function DeviceDetails({ device, onOpenChange }: { device: Device | undefined; o
           <>
             <DialogHeader>
               <div className="flex flex-wrap items-center gap-2">
-                <DialogTitle>{device.label}</DialogTitle>
+                <DialogHelpTitle topic="devices">{device.label}</DialogHelpTitle>
                 {device.current && <StatusPill size="sm" label={THIS_DEVICE} />}
               </div>
               <DialogDescription>{DEVICE_LIFETIME}</DialogDescription>

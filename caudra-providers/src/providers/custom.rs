@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use flume::Sender;
@@ -48,12 +49,33 @@ fn is_builtin_slug(slug: &str) -> bool {
     ManifestRegistry::get(slug).is_some()
 }
 
+/// `slug`'s entry in `config` when it is a custom provider of this
+/// machine's own: one no built-in, dynamic, or hub-defined provider answers
+/// to, with a protocol and a base URL.
+pub(crate) fn own_definition<'a>(
+    slug: &str,
+    config: &'a ProvidersConfig,
+) -> Option<&'a ProviderDef> {
+    if is_builtin_slug(slug)
+        || ProviderKind::from_str(slug).is_ok()
+        || super::dynamic::display_name(slug).is_some()
+        || config.is_hub_defined(slug)
+    {
+        return None;
+    }
+    config
+        .get(slug)
+        .filter(|definition| definition.protocol.is_some() && definition.base_url.is_some())
+}
+
 pub fn base_kind(slug: &str) -> Option<ProviderKind> {
     let config = ProvidersConfig::load();
     Some(protocol_kind(config.get(slug)?.protocol?))
 }
 
-/// An endpoint that needs no key gets no `authorization` header at all.
+/// An endpoint that needs no key gets no `authorization` header at all. A
+/// provider the managing hub defined sends only to the base URL the hub
+/// gave, never to a `<SLUG>_BASE_URL` override.
 pub fn create(
     slug: &str,
     account: &AccountCredential,
@@ -64,8 +86,13 @@ pub fn create(
     })?;
     let config = ProvidersConfig::load();
     let def = config.get(slug);
+    let base_url = if config.is_hub_defined(slug) {
+        def.and_then(|def| def.base_url.clone())
+    } else {
+        resolve_base_url(slug, def)
+    };
     let auth = Arc::new(Mutex::new(ResolvedAuth {
-        base_url: resolve_base_url(slug, def),
+        base_url,
         headers: account
             .optional_api_key()
             .map(|key| ResolvedAuth::bearer(key).headers)

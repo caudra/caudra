@@ -38,11 +38,14 @@ use crate::{
     WIRE_VERSION,
     clock::{Clock, SystemClock},
     control::{
-        Counter, Heartbeat, Hello, Holder, HubAccount, HubAccountKind, Inventory, InventorySession,
-        LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeasedSecret,
-        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, MoveOutcome, MoveWhen,
-        NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading, StatusActivity,
-        StatusShell, StatusSubagent, read_json, write_json,
+        Counter, HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubAccount, HubAccountKind,
+        HubProvider, Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE,
+        LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_MODEL_ID_CHARS, MAX_HUB_PROVIDER_MODELS,
+        MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_INVENTORY_ENTRIES,
+        MAX_LABEL_CHARS, Message, MessageQueue, MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL,
+        Policy, ProcessKind, QuotaWindowReading, REFUSED_BASE_URL, REFUSED_MODELS,
+        REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION, RefusedProvider,
+        StatusActivity, StatusShell, StatusSubagent, read_json, write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
@@ -108,6 +111,10 @@ const LEASED_ACCESS: &str = "sk-ant-oat-leased-canary";
 const LEASED_KEY: &str = "sk-leased-key-canary";
 const LEASED_WINDOW: &str = "5h";
 const LEASED_USED_PERCENT: f32 = 42.0;
+const DEFINED_PROVIDER: &str = "ninfer";
+const DEFINED_PROTOCOL: &str = "openai";
+const DEFINED_BASE_URL: &str = "https://ninfer.example.com/v1";
+const DEFINED_MODEL: &str = "ninfer-large";
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
 const ENDED_UNADVISED: &str = "an unadvised end must wait for the close advisory";
@@ -1284,8 +1291,30 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                     account: LEASED_ACCOUNT.into(),
                     kind: HubAccountKind::Subscription,
                 }],
+                providers: Vec::new(),
             },
             "hub_accounts",
+        ),
+        (
+            Message::HubAccounts {
+                tenure: Some(tenure.clone()),
+                accounts: vec![HubAccount {
+                    provider: DEFINED_PROVIDER.into(),
+                    account: LEASED_ACCOUNT.into(),
+                    kind: HubAccountKind::Keyless,
+                }],
+                providers: vec![defined_provider()],
+            },
+            "hub_accounts",
+        ),
+        (
+            Message::HubProvidersRefused {
+                refused: vec![RefusedProvider {
+                    slug: DEFINED_PROVIDER.into(),
+                    code: REFUSED_TAKEN.into(),
+                }],
+            },
+            "hub_providers_refused",
         ),
         (
             Message::LeaseRequest {
@@ -1361,6 +1390,38 @@ fn hub_account_messages_round_trip_and_never_print_a_secret() {
             assert!(!printed.contains(secret), "{printed}");
         }
     }
+}
+
+fn defined_provider() -> HubProvider {
+    HubProvider {
+        version: HUB_PROVIDER_VERSION,
+        slug: DEFINED_PROVIDER.into(),
+        name: DEFINED_PROVIDER.into(),
+        protocol: DEFINED_PROTOCOL.into(),
+        base_url: DEFINED_BASE_URL.into(),
+        models: vec![DEFINED_MODEL.into()],
+    }
+}
+
+#[test_case(|_| {}, None ; "within_bounds")]
+#[test_case(|defined| defined.version += 1, Some(REFUSED_VERSION) ; "newer_shape")]
+#[test_case(|defined| defined.slug = "Ninfer".into(), Some(REFUSED_SLUG) ; "uppercase_slug")]
+#[test_case(|defined| defined.slug = "n".repeat(MAX_HUB_PROVIDER_SLUG_CHARS + 1), Some(REFUSED_SLUG) ; "long_slug")]
+#[test_case(|defined| defined.protocol = "bedrock".into(), Some(REFUSED_PROTOCOL) ; "unknown_protocol")]
+#[test_case(|defined| defined.base_url = "file:///etc/passwd".into(), Some(REFUSED_BASE_URL) ; "file_url")]
+#[test_case(|defined| defined.base_url = "https://user:sk@ninfer.example.com/v1".into(), Some(REFUSED_BASE_URL) ; "credentials_in_url")]
+#[test_case(|defined| defined.base_url = format!("{DEFINED_BASE_URL}?key=sk"), Some(REFUSED_BASE_URL) ; "query_in_url")]
+#[test_case(|defined| defined.base_url = format!("{DEFINED_BASE_URL}/{}", "v".repeat(MAX_HUB_PROVIDER_URL_CHARS)), Some(REFUSED_BASE_URL) ; "long_url")]
+#[test_case(|defined| defined.models = vec![DEFINED_MODEL.into(); MAX_HUB_PROVIDER_MODELS + 1], Some(REFUSED_MODELS) ; "too_many_models")]
+#[test_case(|defined| defined.models = vec!["m".repeat(MAX_HUB_MODEL_ID_CHARS + 1)], Some(REFUSED_MODELS) ; "long_model")]
+fn a_node_takes_a_hub_provider_only_within_bounds(
+    change: fn(&mut HubProvider),
+    expected: Option<&str>,
+) {
+    let mut defined = defined_provider();
+    change(&mut defined);
+
+    assert_eq!(defined.problem(), expected);
 }
 
 #[test]

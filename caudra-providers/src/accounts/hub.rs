@@ -4,9 +4,14 @@
 //! [`HubCredentials`] its link client installs, and only the hub ever
 //! refreshes a token.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use caudra_config::providers::{
+    Protocol, ProvidersConfig, builtin_provider, custom_provider_def, replace_hub_defined,
+};
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
     AccountId, AccountName, StoredAccountHealth, StoredSecret, list_account_providers,
@@ -17,15 +22,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::credential::AccountSecret;
+use super::registry::KEYLESS_ACCOUNT;
 use crate::AgentError;
-use crate::providers::copilot::auth::CopilotIdentity;
+use crate::model_data::current;
+use crate::provider::ProviderKind;
+use crate::providers::copilot::auth::{self as copilot, CopilotIdentity};
 use crate::providers::oauth::{RefreshReason, refresh_from_storage};
 use crate::providers::{anthropic, openai, xai};
+use crate::providers::{custom, dynamic};
 
 type Refresh = fn(&OAuthTokens) -> Result<OAuthTokens, AgentError>;
 
-const NOT_LEASABLE: &str =
-    "a Copilot account signs in with the GitHub token itself, which a hub never lends";
+const NOT_LEASABLE: &str = "a hub lends a Copilot account only when its own GitHub sign-in got the token, never one from gh, the environment, or a paste";
 
 /// How a hub account signs in, which is all a node learns of it before a
 /// lease.
@@ -34,6 +42,9 @@ const NOT_LEASABLE: &str =
 pub enum HubAccountKind {
     Subscription,
     ApiKey,
+    /// A custom provider of the hub's that runs with no key, which needs no
+    /// lease.
+    Keyless,
 }
 
 /// One account the hub stores, without its secret.
@@ -45,13 +56,97 @@ pub struct VaultAccount {
     /// A digest of an API key and its host, which moves when the key is
     /// replaced, so the hub withdraws what it lent of the old one.
     pub key_digest: Option<String>,
+    /// Whether the hub may lend it at all.
+    pub leasable: bool,
 }
 
-/// Whether a hub may lend `provider`'s accounts. Copilot signs every
-/// request with the GitHub token it stores, and Caudra has no short-lived
-/// Copilot token to lend in its place, so a Copilot account stays on the hub.
-pub fn leasable(provider: &str) -> bool {
+/// Whether a hub may lend an account of `provider` that signs in with
+/// `secret`. Copilot signs every request with the GitHub token itself, so
+/// the hub lends one only when Caudra's own device sign-in got it with no
+/// scope beyond `read:user`.
+pub fn leasable(provider: &str, secret: &StoredSecret) -> bool {
     CopilotIdentity::from_slug(provider).is_none()
+        || matches!(secret, StoredSecret::ApiKey(credentials) if copilot::lendable(credentials))
+}
+
+/// Whether the hub whose store is `dir` may lend `provider`'s `account`,
+/// which it may when it stores no such account, as lending one finds out.
+pub fn stored_leasable(
+    dir: &StateDir,
+    provider: &str,
+    account: &AccountName,
+) -> Result<bool, AgentError> {
+    Ok(
+        load_account(dir, &AccountId::new(provider, account.clone()))?
+            .is_none_or(|stored| leasable(provider, &stored.secret)),
+    )
+}
+
+/// A custom provider of the hub's own, as a node it lends the provider's
+/// accounts to builds them: everything but a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomProvider {
+    pub slug: String,
+    pub name: String,
+    pub protocol: Protocol,
+    pub base_url: String,
+    /// The models it declares, none when the node asks the endpoint.
+    pub models: Vec<String>,
+}
+
+/// `provider` as one of the custom providers `config` defines, `None` for
+/// one Caudra or the catalog knows, or one a hub defined.
+pub fn custom_provider(config: &ProvidersConfig, provider: &str) -> Option<CustomProvider> {
+    let definition = custom::own_definition(provider, config)?;
+    Some(CustomProvider {
+        slug: provider.to_owned(),
+        name: definition
+            .display_name
+            .clone()
+            .unwrap_or_else(|| provider.to_owned()),
+        protocol: definition.protocol?,
+        base_url: definition.base_url.clone()?,
+        models: definition
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect(),
+    })
+}
+
+/// Whether this machine answers to `slug` without a hub: a built-in, a
+/// catalog provider, or one its own `providers.toml` names.
+pub fn names_own_provider(slug: &str) -> bool {
+    let config = ProvidersConfig::load();
+    ProviderKind::from_str(slug).is_ok()
+        || dynamic::display_name(slug).is_some()
+        || builtin_provider(slug).is_some()
+        || current().catalog.provider(slug).is_some()
+        || (config.get(slug).is_some() && !config.is_hub_defined(slug))
+}
+
+/// Makes `defined` the providers the managing hub defines, in this
+/// process's memory only, and answers the slugs that came or went, whose
+/// pools the caller rebuilds with [`super::invalidate`]. Each signs in only
+/// with what the hub lends, never with a key of this machine's.
+pub fn define_hub_providers(defined: Vec<CustomProvider>) -> HashSet<String> {
+    let defined: BTreeMap<_, _> = defined
+        .into_iter()
+        .map(|provider| {
+            let definition = custom_provider_def(
+                &provider.slug,
+                provider.name,
+                provider.protocol,
+                provider.base_url,
+                provider.models,
+                false,
+            );
+            (provider.slug, definition)
+        })
+        .collect();
+    let mut slugs: HashSet<String> = defined.keys().cloned().collect();
+    slugs.extend(replace_hub_defined(defined).into_keys());
+    slugs
 }
 
 /// One of a hub's accounts this node may use, as the node keeps it: by the
@@ -137,26 +232,50 @@ pub(crate) fn hub_credentials() -> Option<Arc<dyn HubCredentials>> {
         .clone()
 }
 
-/// Every account stored in `dir`, by provider then name. A Copilot token
-/// signs in to a subscription just as a login does.
+/// Every account stored in `dir`, by provider then name, and the one
+/// account of each of this machine's own custom providers that runs with
+/// no key. A Copilot token signs in to a subscription just as a login does.
 pub fn vault(dir: &StateDir) -> Result<Vec<VaultAccount>, AgentError> {
     let mut listed = Vec::new();
-    for provider in list_account_providers(dir)? {
+    let stored = list_account_providers(dir)?;
+    let config = ProvidersConfig::load();
+    let mut keyless: Vec<&String> = config
+        .providers
+        .iter()
+        .filter(|(slug, definition)| {
+            definition.api_key.is_none()
+                && definition.api_key_env.is_none()
+                && definition.accounts.is_empty()
+                && !stored.contains(slug)
+                && custom::own_definition(slug, &config).is_some()
+        })
+        .map(|(slug, _)| slug)
+        .collect();
+    keyless.sort();
+    if let Ok(account) = AccountName::new(KEYLESS_ACCOUNT) {
+        listed.extend(keyless.into_iter().map(|provider| VaultAccount {
+            provider: provider.clone(),
+            account: account.clone(),
+            kind: HubAccountKind::Keyless,
+            key_digest: None,
+            leasable: true,
+        }));
+    }
+    for provider in stored {
         for (account, stored) in list_accounts(dir, &provider)? {
             let (kind, key_digest) = match &stored.secret {
                 StoredSecret::OAuth(_) => (HubAccountKind::Subscription, None),
-                StoredSecret::ApiKey(_) if !leasable(&provider) => {
-                    (HubAccountKind::Subscription, None)
+                StoredSecret::ApiKey(credentials) => {
+                    let kind = match CopilotIdentity::from_slug(&provider) {
+                        Some(_) => HubAccountKind::Subscription,
+                        None => HubAccountKind::ApiKey,
+                    };
+                    let digest = key_digest(&credentials.api_key, credentials.host.as_deref());
+                    (kind, Some(digest))
                 }
-                StoredSecret::ApiKey(credentials) => (
-                    HubAccountKind::ApiKey,
-                    Some(key_digest(
-                        &credentials.api_key,
-                        credentials.host.as_deref(),
-                    )),
-                ),
             };
             listed.push(VaultAccount {
+                leasable: leasable(&provider, &stored.secret),
                 provider: provider.clone(),
                 account,
                 kind,
@@ -192,11 +311,6 @@ pub fn lend(
     account: &AccountName,
     rejected: Option<&str>,
 ) -> Result<Option<Lease>, AgentError> {
-    if !leasable(provider) {
-        return Err(AgentError::Config {
-            message: NOT_LEASABLE.into(),
-        });
-    }
     let refresh: Option<Refresh> = match provider {
         anthropic::PROVIDER => Some(anthropic::auth::refresh_tokens),
         openai::auth::PROVIDER => Some(openai::auth::refresh_tokens),
@@ -220,6 +334,11 @@ fn lend_with(
     let Some(stored) = load_account(dir, id)? else {
         return Ok(None);
     };
+    if !leasable(&id.provider, &stored.secret) {
+        return Err(AgentError::Config {
+            message: NOT_LEASABLE.into(),
+        });
+    }
     let tokens = match stored.secret {
         StoredSecret::ApiKey(credentials) => {
             return Ok(Some(Lease::ApiKey {
@@ -253,12 +372,18 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
+    use caudra_config::providers::{base_url_env_var, save_custom_provider};
     use caudra_storage::accounts::{AccountIdentity, StoredAccount, save_account};
-    use caudra_storage::auth::ProviderCredentials;
+    use caudra_storage::auth::{KeyOrigin, ProviderCredentials};
+    use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::RequestOptions;
+    use crate::accounts::credential::{AccountCredential, CredentialSource};
+    use crate::accounts::registry::hub_accounts_join;
+    use crate::providers::Timeouts;
 
     const CREATED_AT: u64 = 1_767_225_600_000;
     const ACCOUNT: &str = "work";
@@ -278,6 +403,15 @@ mod tests {
     const LENDER_TEST: &str =
         "accounts::hub::tests::separate_processes_and_the_hubs_own_session_renew_a_token_once";
     const REFRESH_LOG_FILE: &str = "refreshes.log";
+    const BOUND_ENV: &str = "CAUDRA_TEST_HUB_BOUND_CONFIG";
+    const BOUND_TEST: &str = "accounts::hub::tests::a_hub_provider_sends_only_where_the_hub_said";
+    const BOUND_DONE: &str = "the hub provider sent only where the hub said";
+    const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+    const HUB_SLUG: &str = "ninfer-bound";
+    const HUB_URL: &str = "https://ninfer.example.com/v1";
+    const OVERRIDE_URL: &str = "https://override.example.com/v1";
+    const OWN_URL: &str = "https://own.example.com/v1";
+    const MODEL: &str = "ninfer-large";
 
     static REFRESHES: AtomicUsize = AtomicUsize::new(0);
     static REFRESH_LOG: OnceLock<PathBuf> = OnceLock::new();
@@ -303,6 +437,7 @@ mod tests {
         StoredSecret::ApiKey(ProviderCredentials {
             api_key: KEY.into(),
             host: None,
+            origin: None,
         })
     }
 
@@ -321,7 +456,7 @@ mod tests {
 
     #[test_case("anthropic", oauth(), HubAccountKind::Subscription, false ; "login")]
     #[test_case(KEY_PROVIDER, key(), HubAccountKind::ApiKey, true ; "key")]
-    #[test_case(COPILOT, key(), HubAccountKind::Subscription, false ; "copilot_token")]
+    #[test_case(COPILOT, key(), HubAccountKind::Subscription, true ; "copilot_token")]
     fn the_vault_lists_each_account_by_how_it_signs_in(
         provider: &str,
         secret: StoredSecret,
@@ -340,14 +475,44 @@ mod tests {
         assert_eq!(listed[0].key_digest.is_some(), digested);
     }
 
-    /// Caudra's Copilot provider signs each request with the stored GitHub
-    /// token, so lending one would hand the node that token.
-    #[test]
-    fn a_copilot_account_is_never_lent() {
-        let (_temp, dir, name) = saved(COPILOT, key());
+    fn signed_in_copilot(scope: &str) -> StoredSecret {
+        StoredSecret::ApiKey(ProviderCredentials {
+            api_key: KEY.into(),
+            host: Some(HOST.into()),
+            origin: Some(KeyOrigin::DeviceSignIn {
+                scope: scope.into(),
+            }),
+        })
+    }
 
-        assert!(!leasable(COPILOT));
-        assert!(lend(&dir, COPILOT, &name, None).is_err());
+    /// Caudra's Copilot provider signs each request with the stored GitHub
+    /// token, so a hub lends only one its own device sign-in got for
+    /// `read:user`, never one imported, pasted, or granted more.
+    #[test_case(key(), false ; "imported_or_pasted")]
+    #[test_case(oauth(), false ; "login_shaped")]
+    #[test_case(signed_in_copilot("read:user,repo"), false ; "wider_scope")]
+    #[test_case(signed_in_copilot("read:user"), true ; "device_sign_in")]
+    fn a_copilot_account_is_lent_only_from_a_read_user_device_sign_in(
+        secret: StoredSecret,
+        expected: bool,
+    ) {
+        let (_temp, dir, name) = saved(COPILOT, secret.clone());
+
+        assert_eq!(leasable(COPILOT, &secret), expected);
+        assert_eq!(stored_leasable(&dir, COPILOT, &name).unwrap(), expected);
+        assert_eq!(vault(&dir).unwrap()[0].leasable, expected);
+        let lent = lend(&dir, COPILOT, &name, None);
+        if expected {
+            assert_eq!(
+                lent.unwrap(),
+                Some(Lease::ApiKey {
+                    key: KEY.into(),
+                    host: Some(HOST.into()),
+                })
+            );
+        } else {
+            assert!(lent.is_err());
+        }
     }
 
     #[test]
@@ -525,5 +690,82 @@ mod tests {
         };
 
         assert!(!format!("{lease:?}").contains(KEY));
+    }
+
+    /// Where a request with a key the hub lent goes: to the hub's base URL
+    /// whatever `<SLUG>_BASE_URL` says, and nowhere once this machine's own
+    /// `providers.toml` defines the slug, which refuses the hub's provider.
+    /// Runs in a process of its own, with a config directory no other test
+    /// shares and the override set.
+    #[test]
+    fn a_hub_provider_sends_only_where_the_hub_said() {
+        if env::var_os(BOUND_ENV).is_none() {
+            let config = TempDir::new().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", BOUND_TEST, "--nocapture"])
+                .env(BOUND_ENV, config.path())
+                .env(CONFIG_HOME_ENV, config.path())
+                .env(base_url_env_var(HUB_SLUG), OVERRIDE_URL)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(BOUND_DONE),
+                "{output:?}"
+            );
+            return;
+        }
+        define_hub_providers(vec![CustomProvider {
+            slug: HUB_SLUG.into(),
+            name: HUB_SLUG.into(),
+            protocol: Protocol::Openai,
+            base_url: HUB_URL.into(),
+            models: vec![MODEL.into()],
+        }]);
+        let lent = AccountCredential {
+            id: AccountId::new(HUB_SLUG, AccountName::new(ACCOUNT).unwrap()),
+            secret: AccountSecret::ApiKey {
+                key: KEY.into(),
+                host: None,
+            },
+            source: CredentialSource::Hub {
+                hub: HUB_SLUG.into(),
+                account: AccountName::new(ACCOUNT).unwrap(),
+            },
+            identity: AccountIdentity::default(),
+        };
+        let provider = custom::create(HUB_SLUG, &lent, Timeouts::default()).unwrap();
+        let model = custom::lookup_model(HUB_SLUG, MODEL).unwrap();
+        let sent = provider
+            .wire_request(
+                &model,
+                &[],
+                "",
+                &Value::Null,
+                &RequestOptions::default(),
+                None,
+            )
+            .unwrap();
+        assert!(sent.url.starts_with(HUB_URL), "{}", sent.url);
+        assert!(hub_accounts_join(&ProvidersConfig::load(), HUB_SLUG));
+
+        save_custom_provider(
+            HUB_SLUG.into(),
+            custom_provider_def(
+                HUB_SLUG,
+                HUB_SLUG.into(),
+                Protocol::Openai,
+                OWN_URL.into(),
+                Vec::new(),
+                false,
+            ),
+        )
+        .unwrap();
+
+        let config = ProvidersConfig::load();
+        assert!(config.refuses_hub_provider(HUB_SLUG));
+        assert!(!hub_accounts_join(&config, HUB_SLUG));
+        assert!(names_own_provider(HUB_SLUG));
+        println!("{BOUND_DONE}");
     }
 }

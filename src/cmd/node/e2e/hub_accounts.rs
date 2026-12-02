@@ -39,8 +39,8 @@ use crate::cmd::acp;
 use crate::setup;
 use crate::startup::Startup;
 
-const PROVIDER: &str = "fixture";
-const MODEL: &str = "fixture/model";
+const PROVIDER: &str = "tensorx";
+const MODEL: &str = "tensorx/z-ai/glm-5.2";
 const WORK: &str = "work";
 const LENT_SLOT: &str = "work-hub";
 const CANARY: &str = "sk-fixture-canary-0b5e7f";
@@ -127,8 +127,10 @@ fn header(head: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The `fixture` provider at `base_url`, which has no key of its own, and a
-/// log that keeps every level.
+/// A built-in provider at `base_url`, with no key of the node's own, and a
+/// log that keeps every level. Hub and node share this process's
+/// `providers.toml`, where a custom provider would be the node's own and
+/// refuse the hub's definition of it.
 fn configure(base_url: &str) {
     let config = paths::config_dir_path().unwrap();
     fs::create_dir_all(&config).unwrap();
@@ -142,15 +144,7 @@ fn configure(base_url: &str) {
         format!(
             r#"version = {}
 [{PROVIDER}]
-protocol = "openai"
 base_url = "{base_url}"
-api_key_env = "FIXTURE_API_KEY"
-discover_models = false
-default_model = "model"
-[[{PROVIDER}.models]]
-id = "model"
-context_window = 65536
-max_output_tokens = 1024
 "#,
             PROVIDERS_FORMAT.latest
         ),
@@ -158,7 +152,7 @@ max_output_tokens = 1024
     .unwrap();
 }
 
-/// Stores [`CANARY`] in the hub's vault as its `fixture` account.
+/// Stores [`CANARY`] in the hub's vault as its [`PROVIDER`] account.
 fn vault(hub_state: &StateDir) {
     save_account(
         hub_state,
@@ -167,6 +161,7 @@ fn vault(hub_state: &StateDir) {
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key: CANARY.into(),
                 host: None,
+                origin: None,
             }),
             identity: AccountIdentity::default(),
             created_at: CREATED_AT,

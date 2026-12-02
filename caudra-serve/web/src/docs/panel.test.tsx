@@ -93,7 +93,7 @@ async function serveDocs(path: string): Promise<Response> {
   return page ? Response.json(page) : new Promise(() => undefined)
 }
 
-async function mount(children: ReactNode, connection: "online" | "signed-out" = "online") {
+async function mount(children: ReactNode, connection: "online" | "signed-out" = "online", at = "/") {
   globalThis.fetch = serveDocs as typeof globalThis.fetch
   const store: AppStore = createAppStore({
     fetch: serveDocs,
@@ -105,7 +105,7 @@ async function mount(children: ReactNode, connection: "online" | "signed-out" = 
     setTimeout: () => () => undefined,
   })
   store.setState({ connection })
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
+  const router = appRouter(createMemoryHistory({ initialEntries: [at] }))
   await router.load()
   const container = document.createElement("div")
   document.body.append(container)
@@ -298,6 +298,46 @@ test("a help button opens the Docs panel at its topic's section", async () => {
   await click(button("Help with devices"))
   expect(store.getState().docsPlace).toEqual({ doc: "serve", section: "devices" })
   expect(router.state.location.search).toMatchObject({ panel: "docs", doc: "serve", section: "devices" })
+})
+
+test("a help button opened after a search shows its section, not the search", async () => {
+  const { store, router } = await mount(
+    <>
+      <HelpButton topic="devices" label="devices" />
+      <HelpButton address="permissions#modes" label="modes" />
+      <WhileOpen />
+    </>
+  )
+  const results = () => document.querySelector('[aria-label="Docs search results"]')
+  await click(button("Help with devices"))
+  await settled(() => shown().includes("Each signed-in browser."))
+  search(SEARCHED)
+  await settled(() => results() !== null)
+  await act(async () => router.navigate({ to: "/", search: (previous) => ({ ...previous, panel: "chat" }), replace: true }))
+
+  await click(button("Help with modes"))
+  await settled(() => shown().includes("Ask, auto and plan."))
+  expect(store.getState().docsQuery).toBe("")
+  expect(results()).toBeNull()
+})
+
+test.each([
+  ["the workspace", "/"],
+  ["a server page, which stays", "/hub/devices"],
+])("a help button with an address opens the Docs panel from %s", async (_, at) => {
+  const { store, router } = await mount(<HelpButton address="permissions#modes" label="modes" />, "online", at)
+  await click(button("Help with modes"))
+  expect(store.getState().docsPlace).toEqual({ doc: "permissions", section: "modes" })
+  expect(router.state.location).toMatchObject({ pathname: at, search: { panel: "docs", doc: "permissions", section: "modes" } })
+})
+
+test("the Docs panel closing beside a server page leaves its place in the link and stays closed", async () => {
+  const { router } = await mount(<DocsPanel />, "online", "/hub/devices?panel=docs&doc=serve&section=devices")
+  await settled(() => shown().includes("Each signed-in browser."))
+  await act(async () => router.navigate({ to: ".", search: { doc: "serve", section: "devices" } }))
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 0)))
+  expect(router.state.location).toMatchObject({ pathname: "/hub/devices", search: { doc: "serve", section: "devices" } })
+  expect(router.state.location.search).not.toHaveProperty("panel")
 })
 
 test.each([

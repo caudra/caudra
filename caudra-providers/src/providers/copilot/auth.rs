@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine;
 use caudra_config::client::{HttpClient, Response};
 use caudra_storage::accounts::{AccountIdentity, StoredSecret};
-use caudra_storage::auth::ProviderCredentials;
+use caudra_storage::auth::{KeyOrigin, ProviderCredentials};
 use http::Request;
 use keyring::Entry;
 use serde::Deserialize;
@@ -71,6 +71,8 @@ const MAX_LOGIN_DURATION: Duration = Duration::from_secs(900);
 const MAX_DEVICE_CODE_LEN: usize = 256;
 const MAX_USER_CODE_LEN: usize = 32;
 const MAX_VERIFICATION_URI_LEN: usize = 512;
+/// The longest scope list a token reply may name and still count.
+const MAX_SCOPE_LEN: usize = 256;
 const MAX_ACCESS_TOKEN_LEN: usize = 4096;
 const MAX_ERROR_CODE_LEN: usize = 64;
 const UNKNOWN_ERROR_CODE: &str = "unknown_error";
@@ -383,19 +385,29 @@ pub(crate) fn finish(
     pending: &PendingDevice,
     cancel: &LoginCancel,
 ) -> Result<LoginCredential, LoginError> {
-    let token = device_token(&NetworkIo::new()?, pending, cancel)?;
-    Ok(signed_in(&pending.account, token))
+    let granted = device_token(&NetworkIo::new()?, pending, cancel)?;
+    let origin = KeyOrigin::DeviceSignIn {
+        scope: granted.scope,
+    };
+    Ok(signed_in(&pending.account, granted.token, Some(origin)))
 }
 
 fn device_token(
     io: &impl DeviceFlowIo,
     pending: &PendingDevice,
     cancel: &LoginCancel,
-) -> Result<String, LoginError> {
+) -> Result<DeviceToken, LoginError> {
     let host = pending.account.host();
     poll_for_token(io, host, &pending.challenge, pending.deadline, cancel).inspect_err(|error| {
         warn!(%error, host, "Copilot device authorization failed");
     })
+}
+
+/// Whether a hub may lend `credentials`: a token Caudra's own device
+/// sign-in got with no scope beyond `read:user`, never one pasted or
+/// imported from `gh`, a Copilot client, or a keyring.
+pub fn lendable(credentials: &ProviderCredentials) -> bool {
+    matches!(&credentials.origin, Some(KeyOrigin::DeviceSignIn { scope }) if scope == OAUTH_SCOPE)
 }
 
 pub fn import(account: &CopilotAccount) -> Result<LoginCredential, AgentError> {
@@ -412,26 +424,32 @@ pub fn import(account: &CopilotAccount) -> Result<LoginCredential, AgentError> {
         )));
     };
     println!("Copilot token for {host} imported from gh CLI / Copilot client / system keyring.");
-    Ok(signed_in(account, token))
+    Ok(signed_in(account, token, None))
 }
 
-fn signed_in(account: &CopilotAccount, token: String) -> LoginCredential {
+fn signed_in(
+    account: &CopilotAccount,
+    token: String,
+    origin: Option<KeyOrigin>,
+) -> LoginCredential {
     let identity = fetch_identity(account, &token).unwrap_or_else(|error| {
         warn!(%error, host = account.host(), "could not read which GitHub user the token belongs to");
         AccountIdentity::default()
     });
-    login_credential(account, token, identity)
+    login_credential(account, token, identity, origin)
 }
 
 fn login_credential(
     account: &CopilotAccount,
     token: String,
     identity: AccountIdentity,
+    origin: Option<KeyOrigin>,
 ) -> LoginCredential {
     LoginCredential {
         secret: StoredSecret::ApiKey(ProviderCredentials {
             api_key: token,
             host: account.stored_host(),
+            origin,
         }),
         identity,
     }
@@ -558,10 +576,18 @@ struct TokenReply {
     access_token: Option<String>,
     error: Option<String>,
     interval: Option<u64>,
+    scope: Option<String>,
+}
+
+/// The token a device sign-in granted, and the scopes GitHub named for it.
+#[derive(Debug, PartialEq, Eq)]
+struct DeviceToken {
+    token: String,
+    scope: String,
 }
 
 enum PollOutcome {
-    Token(String),
+    Token(DeviceToken),
     Pending,
     SlowDown(Option<u64>),
 }
@@ -641,7 +667,7 @@ fn poll_for_token(
     challenge: &DeviceChallenge,
     deadline: Instant,
     cancel: &LoginCancel,
-) -> Result<String, LoginError> {
+) -> Result<DeviceToken, LoginError> {
     let url = oauth_url(host, ACCESS_TOKEN_PATH);
     let body = json!({
         "client_id": CLIENT_ID,
@@ -686,8 +712,16 @@ fn poll_outcome(reply: &HttpReply) -> Result<PollOutcome, LoginError> {
         _ if reply.status != HTTP_OK => Err(LoginError::rejected(reply.status)),
         Some(TokenReply {
             access_token: Some(token),
+            scope,
             ..
-        }) if is_bounded_token(&token, MAX_ACCESS_TOKEN_LEN) => Ok(PollOutcome::Token(token)),
+        }) if is_bounded_token(&token, MAX_ACCESS_TOKEN_LEN) => {
+            Ok(PollOutcome::Token(DeviceToken {
+                token,
+                scope: scope
+                    .filter(|scope| scope.len() <= MAX_SCOPE_LEN)
+                    .unwrap_or_default(),
+            }))
+        }
         _ => Err(LoginErrorKind::InvalidResponse.into()),
     }
 }
@@ -1220,7 +1254,7 @@ mod tests {
     fn granted() -> (u16, JsonValue) {
         (
             HTTP_OK,
-            json!({"access_token": ACCESS_TOKEN, "token_type": "bearer"}),
+            json!({"access_token": ACCESS_TOKEN, "token_type": "bearer", "scope": OAUTH_SCOPE}),
         )
     }
 
@@ -1232,12 +1266,12 @@ mod tests {
         }
     }
 
-    fn run(io: &FakeIo, host: &str) -> Result<String, LoginError> {
+    fn run(io: &FakeIo, host: &str) -> Result<DeviceToken, LoginError> {
         let (_, pending) = begin_with(io, account_on(host))?;
         device_token(io, &pending, &LoginCancel::default())
     }
 
-    fn kind(result: Result<String, LoginError>) -> LoginErrorKind {
+    fn kind(result: Result<DeviceToken, LoginError>) -> LoginErrorKind {
         result.unwrap_err().kind().clone()
     }
 
@@ -1251,7 +1285,7 @@ mod tests {
             granted(),
         ]);
 
-        assert_eq!(run(&io, HOST).unwrap(), ACCESS_TOKEN);
+        assert_eq!(run(&io, HOST).unwrap().token, ACCESS_TOKEN);
 
         assert_eq!(io.sleep_secs(), [8, 8, 13, 13]);
         let requests = io.requests.borrow();
@@ -1276,7 +1310,7 @@ mod tests {
             granted(),
         ]);
 
-        assert_eq!(run(&io, PUBLIC_HOST).unwrap(), ACCESS_TOKEN);
+        assert_eq!(run(&io, PUBLIC_HOST).unwrap().token, ACCESS_TOKEN);
         assert_eq!(io.sleep_secs(), [8, 13, 13]);
     }
 
@@ -1414,16 +1448,50 @@ mod tests {
         let io = FakeIo::new(vec![(HTTP_OK, challenge(host)), granted()]);
 
         let (_, pending) = begin_with(&io, account.clone()).unwrap();
-        let token = device_token(&io, &pending, &LoginCancel::default()).unwrap();
-        let login = login_credential(&account, token, AccountIdentity::default());
+        let granted = device_token(&io, &pending, &LoginCancel::default()).unwrap();
+        let origin = KeyOrigin::DeviceSignIn {
+            scope: granted.scope,
+        };
+        let login = login_credential(
+            &account,
+            granted.token,
+            AccountIdentity::default(),
+            Some(origin.clone()),
+        );
 
         assert_eq!(
             login.secret,
             StoredSecret::ApiKey(ProviderCredentials {
                 api_key: ACCESS_TOKEN.into(),
                 host: stored_host.map(str::to_owned),
+                origin: Some(origin),
             })
         );
+    }
+
+    #[test_case(Some(OAUTH_SCOPE), true ; "device_sign_in_with_read_user")]
+    #[test_case(Some("read:user,repo"), false ; "device_sign_in_with_more_scopes")]
+    #[test_case(Some(""), false ; "device_sign_in_with_no_scope_named")]
+    #[test_case(None, false ; "pasted_or_imported")]
+    fn only_a_read_user_device_sign_in_is_lendable(scope: Option<&str>, expected: bool) {
+        let credentials = ProviderCredentials {
+            api_key: ACCESS_TOKEN.into(),
+            host: None,
+            origin: scope.map(|scope| KeyOrigin::DeviceSignIn {
+                scope: scope.into(),
+            }),
+        };
+
+        assert_eq!(lendable(&credentials), expected);
+    }
+
+    #[test]
+    fn an_oversized_scope_list_counts_as_none() {
+        let mut reply = granted();
+        reply.1["scope"] = json!("a".repeat(MAX_SCOPE_LEN + 1));
+        let io = FakeIo::new(vec![(HTTP_OK, challenge(HOST)), reply]);
+
+        assert_eq!(run(&io, HOST).unwrap().scope, "");
     }
 
     #[test]

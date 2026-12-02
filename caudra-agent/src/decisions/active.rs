@@ -94,7 +94,7 @@ pub fn save_decision_endpoint(
 
 fn save_endpoint_in(
     file: &mut ProvidersFile,
-    persist: impl FnOnce(&ProvidersFile) -> Result<(), ProvidersFileError>,
+    persist: impl FnOnce(&mut ProvidersFile) -> Result<(), ProvidersFileError>,
     state_dir: &StateDir,
     name: &str,
     def: DecisionEndpointDef,
@@ -139,7 +139,7 @@ pub fn remove_decision_endpoint(
 
 fn remove_endpoint_in(
     file: &mut ProvidersFile,
-    persist: impl FnOnce(&ProvidersFile) -> Result<(), ProvidersFileError>,
+    persist: impl FnOnce(&mut ProvidersFile) -> Result<(), ProvidersFileError>,
     state_dir: &StateDir,
     name: &str,
 ) -> Result<RemovedDecisionEndpoint, DecisionsError> {

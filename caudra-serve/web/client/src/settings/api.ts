@@ -36,6 +36,8 @@ const fieldSchema = z.object({
   /** The dotted path an edit names the key by. */
   key: z.string(),
   name: z.string(),
+  /** What the page calls the key. A node older than labels sends none, and the page shows `name`. */
+  label: z.string().optional(),
   kind: fieldKindSchema,
   /** Null when only `default_text` states it, or the key is secret. */
   default: settingValueSchema.nullable(),
@@ -53,7 +55,8 @@ const fieldSchema = z.object({
   applies: appliesSchema,
 })
 
-const tableSchema = z.object({ path: z.array(z.string()), docs: z.string(), fields: z.array(fieldSchema) })
+/** `title` and `summary` are missing from a node older than them. */
+const tableSchema = z.object({ path: z.array(z.string()), docs: z.string(), title: z.string().optional(), summary: z.string().optional(), fields: z.array(fieldSchema) })
 const sectionSchema = z.object({ id: z.string(), title: z.string(), tables: z.array(tableSchema) })
 export const settingsSchemaSchema = z.object({ version: z.number(), sections: z.array(sectionSchema) })
 

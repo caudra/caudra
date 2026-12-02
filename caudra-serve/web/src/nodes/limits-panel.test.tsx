@@ -9,6 +9,7 @@ import { LIMITS_UNSUPPORTED, NodeLimits, OWN_LIMITS_HOLD } from "#web/nodes/limi
 import type { Management } from "@/nodes/fleet"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
+import { Routed } from "#web/test/router"
 
 const GPU = nodeIdSchema.parse("g".repeat(43))
 const REVISION = "4"
@@ -63,7 +64,7 @@ async function mount(
   mounted.push(root)
   await act(async () => root.render(
     <StoreContext.Provider value={store}>
-      <NodeLimits node={GPU} managed={managed} />
+      <Routed><NodeLimits node={GPU} managed={managed} /></Routed>
     </StoreContext.Provider>,
   ))
   await settled()

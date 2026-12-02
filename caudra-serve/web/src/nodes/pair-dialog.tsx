@@ -14,9 +14,9 @@ import {
   DialogDescription,
   DialogFooter,
   DialogHeader,
-  DialogTitle,
   DialogTrigger,
 } from "#web/components/ui/dialog"
+import { DialogHelpTitle } from "#web/docs/help-button"
 import { invitationChoices, linkCommand, type Invitation } from "@/nodes/api"
 import { useApp } from "@/store"
 import { useNow } from "#web/lib/countdown"
@@ -109,7 +109,7 @@ export function PairDialog() {
       </DialogTrigger>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Pair a node</DialogTitle>
+          <DialogHelpTitle topic="pair-node">Pair a node</DialogHelpTitle>
           <DialogDescription>{PAIR_DETAIL}</DialogDescription>
         </DialogHeader>
         {pairing?.kind === "minting" && (

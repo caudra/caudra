@@ -917,9 +917,13 @@ async fn hear(
                     node.hub_signed_in(hub, devices);
                 }
             }
-            Ok(Message::HubAccounts { tenure, accounts }) => {
+            Ok(Message::HubAccounts {
+                tenure,
+                accounts,
+                providers,
+            }) => {
                 if let Some(leases) = leases {
-                    leases.told(hub, tenure, accounts);
+                    leases.told(hub, tenure, accounts, providers);
                 }
             }
             Ok(Message::Lease { request, outcome }) => {

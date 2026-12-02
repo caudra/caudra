@@ -318,6 +318,19 @@ pub struct ProviderCredentials {
     pub api_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// How Caudra came by the key, `None` for one pasted, imported, or
+    /// saved before Caudra recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<KeyOrigin>,
+}
+
+/// How Caudra came by a stored key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "via", rename_all = "snake_case")]
+pub enum KeyOrigin {
+    /// Caudra's own device sign-in, which the provider granted `scope`, as
+    /// it named the scopes.
+    DeviceSignIn { scope: String },
 }
 
 impl fmt::Debug for ProviderCredentials {
@@ -326,6 +339,7 @@ impl fmt::Debug for ProviderCredentials {
             .debug_struct("ProviderCredentials")
             .field(API_KEY_FIELD, &REDACTED)
             .field("host", &self.host)
+            .field("origin", &self.origin)
             .finish()
     }
 }
@@ -415,6 +429,7 @@ fn save_named_credentials(
     let credentials = ProviderCredentials {
         api_key: api_key.to_owned(),
         host: None,
+        origin: None,
     };
     save_auth(&named_auth_path(dir, kind, name, "json")?, &credentials)
 }
@@ -751,12 +766,26 @@ mod tests {
         let credentials = ProviderCredentials {
             api_key: "api-key".into(),
             host: None,
+            origin: None,
         };
         save_auth(&auth_path(&dir, TEST_PROVIDER), &credentials).unwrap();
         assert_eq!(
             legacy_auth(&dir, TEST_PROVIDER).unwrap(),
             Some(ProviderAuth::ApiKey(credentials))
         );
+    }
+
+    #[test_case(r#"{"api_key":"key"}"#, None ; "saved_before_origins")]
+    #[test_case(
+        r#"{"api_key":"key","origin":{"via":"device_sign_in","scope":"read:user"}}"#,
+        Some(KeyOrigin::DeviceSignIn { scope: "read:user".into() })
+        ; "device_sign_in"
+    )]
+    fn a_key_keeps_how_caudra_came_by_it(saved: &str, expected: Option<KeyOrigin>) {
+        let credentials: ProviderCredentials = serde_json::from_str(saved).unwrap();
+
+        assert_eq!(credentials.origin, expected);
+        assert_eq!(serde_json::to_string(&credentials).unwrap(), saved);
     }
 
     #[test]
@@ -858,6 +887,7 @@ mod tests {
         let key = ProviderCredentials {
             api_key: KEY.into(),
             host: None,
+            origin: None,
         };
 
         let printed = format!(

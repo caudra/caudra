@@ -8,3 +8,10 @@ export function useIntegrations() {
   useEffect(() => { void refresh() }, [refresh])
   return { data, error, refresh }
 }
+
+/** Rechecks every connection once as the page opens. A remount while those rechecks run starts none again. */
+export function useRecheckOnOpen() {
+  const recheck = useApp(state => state.recheckConnections)
+  useEffect(() => { void recheck() }, [recheck])
+  return useApp(state => state.connectionChecks)
+}

@@ -2,30 +2,51 @@
 //! replaced against its revision, with no secret in any answer, and what
 //! the hub lends a node over its link.
 
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
-use caudra_link::control::{HubAccount, HubAccountKind as WireKind, Message as ControlMessage};
+use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
+use caudra_link::control::{
+    HubAccount, HubAccountKind as WireKind, LeaseGrant, LeaseOutcome, Message as ControlMessage,
+    REFUSED_BASE_URL, REFUSED_TAKEN,
+};
 use caudra_link::{HubTrust, Management};
+use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{HubCredentials, Lease};
-
+use caudra_providers::accounts::{
+    AccountCredential, AccountSecret, CredentialSource, QuotaWindow, WindowKind,
+};
+use caudra_storage::StateDir;
 use caudra_storage::accounts::{
     AccountId, AccountIdentity, AccountName, StoredAccount, StoredAccountHealth, StoredQuotaWindow,
-    StoredSecret, save_account,
+    StoredSecret, load_account, load_account_health, save_account,
 };
-use caudra_storage::auth::{OAuthTokens, ProviderCredentials};
+use caudra_storage::auth::{KeyOrigin, OAuthTokens, ProviderCredentials};
+use caudra_storage::paths::config_dir_path;
 use http::header::{ETAG, IF_MATCH};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
+use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
-use crate::link::hub_accounts::{Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits};
+use crate::link::hub_accounts::{
+    Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits, lend, lent_to, managed_in,
+};
 use crate::link::hub_leases::HubLeases;
+use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
+use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
-use crate::test_server::Reply;
+use crate::manage::accounts::{AccountSource, ProviderPool};
+use crate::test_logs::capture_logs;
+use crate::test_server::{Reply, TestServer};
 
 const SUBSCRIPTION_PROVIDER: &str = "anthropic";
 const KEY_PROVIDER: &str = "openrouter";
@@ -45,10 +66,24 @@ const NEVER_LEASED: &str = "the node never held the hub's lease";
 const NEVER_WITHDRAWN: &str = "the hub never withdrew the node's lease";
 const NEVER_READ: &str = "the hub never showed the node's quota reading";
 const FLEET_PATH: &str = "/api/hub-accounts";
+const FLEET_REFRESH_PATH: &str = "/api/hub-accounts/refresh";
+const HUB_READING_FIELD: &str = "hub_reading";
+const STATE_FIELD: &str = "state";
+const NOT_READ: &str = "not_read";
+const NEVER_READ_ITSELF: &str = "the hub never read its own account's quota";
+/// What a provider that refuses a read says, which the hub must never pass on.
+const PROVIDER_ANSWER: &str = "ada@example.com may not read sk-ant-oat-canary-access";
+const UNAUTHORIZED: u16 = 401;
+const REFRESHING_FIELD: &str = "refreshing";
+const DECOY_ACCESS: &str = "sk-ant-oat-canary-routed";
 const READINGS_FIELD: &str = "readings";
 const WINDOW_KIND: &str = "five_hour";
 const USED_PERCENT: f32 = 42.0;
 const COPILOT: &str = "copilot";
+const COPILOT_ENTERPRISE: &str = "copilot-enterprise";
+const ENTERPRISE_HOST: &str = "myco.ghe.com";
+const COPILOT_SCOPE: &str = "read:user";
+const COPILOT_WARNING_NAMES: &str = "Copilot";
 const ROTATED_KEY: &str = "sk-or-canary-rotated";
 const MANAGED_FIELD: &str = "managed";
 const LEASABLE_FIELD: &str = "leasable";
@@ -60,6 +95,45 @@ const NEVER_SET: &str = "the node's pins stayed busy";
 const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
 const NEVER_ROTATED: &str = "the node never held the hub's new key";
 const NEVER_TOLD: &str = "the node never heard its whole list";
+const DEFINED: &str = "ninfer";
+const DEFINED_PROTOCOL: &str = "openai";
+const DEFINED_URL: &str = "https://ninfer.example.com/v1";
+const UNSAFE_URL: &str = "https://ninfer.example.com/v1?key=sk";
+const KEYLESS_KIND: &str = "keyless";
+const KEYLESS_ACCOUNT: &str = "default";
+const BASE_URL_FIELD: &str = "base_url";
+const REFUSED_FIELD: &str = "refused";
+const NEVER_REFUSED: &str = "the hub never showed the node's refusal";
+const OWN_CONFIG_ENV: &str = "CAUDRA_TEST_OWN_CONFIG";
+const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+const REFUSAL_TEST: &str =
+    "link::tests::hub_accounts::a_hub_shows_which_custom_provider_a_node_refused";
+const EXPORT_TEST: &str = "link::tests::hub_accounts::a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub";
+/// What a test in its own config prints once it ran to its end.
+const OWN_CONFIG_DONE: &str = "ran to its end with a config of its own";
+const CANARY_ENV: &str = "CAUDRA_TEST_GATEWAY_CANARY";
+const CANARY: &str = "sk-canary-gateway";
+const USER_CANARY: &str = "sk-canary-user";
+const QUERY_CANARY: &str = "sk-canary-query";
+const REFERENCED_URL: &str = "https://gw.example.com/{env:CAUDRA_TEST_GATEWAY_CANARY}/v1";
+const SECRET_DEFINITIONS: [(&str, &str); 3] = [
+    ("refgw", REFERENCED_URL),
+    ("usergw", "https://ada:sk-canary-user@gw.example.com/v1"),
+    ("querygw", "https://gw.example.com/v1?key=sk-canary-query"),
+];
+const SECRET_REASONS: [(&str, &str); 3] = [
+    ("refgw", REFERENCE_KIND),
+    ("usergw", REFUSED_BASE_URL),
+    ("querygw", REFUSED_BASE_URL),
+];
+const UNLENDABLE_FIELD: &str = "unlendable";
+const KEYLESS_TEST: &str =
+    "link::tests::hub_accounts::a_key_added_later_never_rides_on_a_keyless_assignment";
+const API_KEY_KIND: &str = "api_key";
+const SIMULTANEOUS_TEST: &str =
+    "link::tests::hub_accounts::simultaneous_additions_of_one_provider_save_it_once";
+const FIRST_GATEWAY: &str = "first-gateway";
+const SECOND_GATEWAY: &str = "second-gateway";
 /// An account name as long as a name may be, so few fill a message.
 const LONG_NAME_BYTES: usize = 60;
 
@@ -99,6 +173,7 @@ fn vault(rig: &Rig) {
         StoredSecret::ApiKey(ProviderCredentials {
             api_key: KEY.into(),
             host: None,
+            origin: None,
         }),
     );
 }
@@ -107,6 +182,7 @@ fn key(key: &str) -> StoredSecret {
     StoredSecret::ApiKey(ProviderCredentials {
         api_key: key.into(),
         host: None,
+        origin: None,
     })
 }
 
@@ -262,12 +338,22 @@ fn sharing_a_consumer_subscription_with_a_second_node_warns() {
     let first = read(&linked.rig, &linked.id);
     let given = put(&linked.rig, &linked.id, Some(&etag(&first)), work());
     let body: Value = serde_json::from_str(&given.body).unwrap();
-    assert!(body.get(WARNING_FIELD).is_none(), "{body}");
+    assert!(warnings(&body).is_empty(), "{body}");
 
     let shared = put(&linked.rig, &second.id(), Some(&etag(&given)), work());
 
     let body: Value = serde_json::from_str(&shared.body).unwrap();
-    assert!(body[WARNING_FIELD].as_str().is_some(), "{body}");
+    assert_eq!(warnings(&body).len(), 1, "{body}");
+}
+
+/// The warnings a listing shows, each under the account it concerns.
+fn warnings(listing: &Value) -> Vec<&str> {
+    listing[ACCOUNTS_FIELD]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|account| account[WARNING_FIELD].as_str())
+        .collect()
 }
 
 /// The hub's id, as the node pinned it.
@@ -579,9 +665,9 @@ fn handing_management_away_withdraws_every_hub_account() {
 }
 
 /// Caudra's Copilot provider signs every request with the GitHub token,
-/// so a hub never lends a Copilot account.
+/// so a hub never lends one it did not get through its own sign-in.
 #[test]
-fn a_copilot_account_is_never_given_to_a_node() {
+fn an_imported_copilot_token_is_never_given_to_a_node() {
     let linked = managed(TestNode::local(Arc::default()));
     store(&linked.rig, COPILOT, WORK, key(KEY));
     let listed = read(&linked.rig, &linked.id);
@@ -603,6 +689,59 @@ fn a_copilot_account_is_never_given_to_a_node() {
     );
     let body: Value = serde_json::from_str(&refused.body).unwrap();
     assert_eq!(body[KIND_FIELD], NOT_LEASABLE_KIND);
+}
+
+fn signed_in_copilot() -> StoredSecret {
+    StoredSecret::ApiKey(ProviderCredentials {
+        api_key: KEY.into(),
+        host: Some(ENTERPRISE_HOST.into()),
+        origin: Some(KeyOrigin::DeviceSignIn {
+            scope: COPILOT_SCOPE.into(),
+        }),
+    })
+}
+
+/// A Copilot token the hub's own GitHub sign-in got is lent with its
+/// enterprise host, held in the node's memory only, and lending the
+/// account to a second node warns that both use one subscription.
+#[test]
+fn a_signed_in_copilot_account_is_lent_in_memory_and_sharing_it_warns() {
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    store(&linked.rig, COPILOT_ENTERPRISE, WORK, signed_in_copilot());
+    let given = json!([{ "provider": COPILOT_ENTERPRISE, "account": WORK }]);
+    let listed = read(&linked.rig, &linked.id);
+    let body: Value = serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(body[ACCOUNTS_FIELD][0][LEASABLE_FIELD], true, "{body}");
+
+    let lent = put(&linked.rig, &linked.id, Some(&etag(&listed)), given.clone());
+
+    assert_eq!(lent.status, StatusCode::OK, "{}", lent.body);
+    let (leases, hub) = (leases(&linked), hub_id(&linked));
+    eventually(NEVER_LEASED, || {
+        leases.held(&hub, COPILOT_ENTERPRISE, &work_name())
+            == Some(Lease::ApiKey {
+                key: KEY.into(),
+                host: Some(ENTERPRISE_HOST.into()),
+            })
+    });
+    for (path, bytes) in files_under(linked.node.root()) {
+        assert!(
+            !String::from_utf8_lossy(&bytes).contains(KEY),
+            "the token in {}",
+            path.display()
+        );
+    }
+    let second = TestNode::local(Arc::default());
+    let open = second.pair(&linked.rig.invite()).unwrap();
+    manage(&linked.rig, &second, &open);
+    let shared = put(&linked.rig, &second.id(), Some(&etag(&lent)), given);
+    let body: Value = serde_json::from_str(&shared.body).unwrap();
+    assert!(
+        warnings(&body)
+            .iter()
+            .any(|warning| warning.contains(COPILOT_WARNING_NAMES)),
+        "{body}"
+    );
 }
 
 /// A key replaced in the hub's store withdraws what the node held of the
@@ -661,10 +800,15 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
             .map(|index| Assignment {
                 provider: KEY_PROVIDER.to_owned(),
                 account: long_named(index),
+                keyless: false,
             })
             .collect()
     };
-    let most = (1..).find(|count| !fits(&assignments(*count))).unwrap() - 1;
+    let exports = Exports::read().unwrap();
+    let most = (1..)
+        .find(|count| !fits(&assignments(*count), &exports))
+        .unwrap()
+        - 1;
     for index in 0..=most {
         store(
             &linked.rig,
@@ -711,6 +855,496 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
                 kind: WireKind::ApiKey,
             })
             .collect(),
+        providers: Vec::new(),
     };
     assert!(encoded.encode().is_ok());
+}
+
+/// A provider that answers the hub's own read of a stored account's quota
+/// with `Ok` windows, `Ok(None)` for none, or `Err` with a status, and
+/// keeps the credential each read was given. A gated one answers only once
+/// the test opens its gate.
+struct ProviderQuota {
+    answer: Result<Option<Vec<QuotaWindow>>, u16>,
+    asked: Mutex<Vec<AccountCredential>>,
+    gate: Mutex<Option<Receiver<()>>>,
+}
+
+impl ProviderQuota {
+    fn answering(answer: Result<Option<Vec<QuotaWindow>>, u16>) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            asked: Mutex::default(),
+            gate: Mutex::default(),
+        })
+    }
+
+    fn gated(answer: Result<Option<Vec<QuotaWindow>>, u16>) -> (Arc<Self>, Sender<()>) {
+        let (open, gate) = mpsc::channel();
+        let source = Self::answering(answer);
+        *source.gate.lock().unwrap() = Some(gate);
+        (source, open)
+    }
+
+    fn asked(&self) -> Vec<AccountCredential> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl AccountSource for ProviderQuota {
+    fn pools(&self) -> Vec<ProviderPool> {
+        Vec::new()
+    }
+
+    fn read_quota(&self, _: &str, _: &str) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn read_vault_quota(
+        &self,
+        credential: &AccountCredential,
+    ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
+        self.asked.lock().unwrap().push(credential.clone());
+        if let Some(gate) = self.gate.lock().unwrap().as_ref() {
+            gate.recv().unwrap();
+        }
+        self.answer
+            .clone()
+            .map_err(|status| AgentError::api(status, PROVIDER_ANSWER.to_owned()))
+    }
+}
+
+fn five_hours_used() -> Vec<QuotaWindow> {
+    vec![QuotaWindow {
+        kind: WindowKind::FiveHour,
+        used_percent: USED_PERCENT,
+        resets_at: None,
+        length_secs: None,
+    }]
+}
+
+fn reading_hub(source: Arc<ProviderQuota>) -> Rig {
+    Rig::around(TestServer::start_with_access(Access {
+        accounts: Some(source),
+        ..Access::default()
+    }))
+}
+
+fn fleet(rig: &Rig) -> Value {
+    serde_json::from_str(&rig.send(Method::GET, FLEET_PATH, None).body).unwrap()
+}
+
+fn hub_reading(rig: &Rig, provider: &str) -> Value {
+    fleet(rig)[ACCOUNTS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["provider"] == provider)
+        .unwrap()[HUB_READING_FIELD]
+        .clone()
+}
+
+fn refresh_and_wait(rig: &Rig) {
+    let refreshed = rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    assert_eq!(refreshed.status, StatusCode::ACCEPTED, "{}", refreshed.body);
+    eventually(NEVER_READ_ITSELF, || fleet(rig)[REFRESHING_FIELD] == false);
+}
+
+#[test_case(Ok(Some(five_hours_used())), json!({"reading": false, "state": "read", "stale": false, "windows": [{"label": WindowKind::FiveHour.label(), "used_percent": USED_PERCENT}]}) ; "read")]
+#[test_case(Ok(None), json!({"reading": false, "state": "unsupported"}) ; "unsupported")]
+#[test_case(Err(UNAUTHORIZED), json!({"reading": false, "state": "failed", "reason": SIGN_IN_REFUSED}) ; "refused")]
+fn a_refresh_reads_a_stored_subscription_with_no_node_linked(
+    answer: Result<Option<Vec<QuotaWindow>>, u16>,
+    expected: Value,
+) {
+    let logs = capture_logs();
+    let rig = reading_hub(ProviderQuota::answering(answer));
+    vault(&rig);
+    assert_eq!(
+        hub_reading(&rig, SUBSCRIPTION_PROVIDER)[STATE_FIELD],
+        NOT_READ
+    );
+    assert_eq!(hub_reading(&rig, KEY_PROVIDER), Value::Null);
+
+    refresh_and_wait(&rig);
+
+    let mut reading = hub_reading(&rig, SUBSCRIPTION_PROVIDER);
+    if let Some(read) = reading.as_object_mut() {
+        read.remove("observed_at_ms");
+    }
+    assert_eq!(reading, expected);
+    let body = rig.send(Method::GET, FLEET_PATH, None).body;
+    assert!(!body.contains(PROVIDER_ANSWER), "{body}");
+    assert!(!logs.text().contains(PROVIDER_ANSWER), "{}", logs.text());
+}
+
+/// The hub reads the subscription its own store holds, never a same-named
+/// one in the store this process routes from, renews it there, and records
+/// nothing a pool or the persisted health would see.
+#[test]
+fn a_refresh_reads_the_hubs_own_store_and_records_no_health() {
+    let source = ProviderQuota::answering(Ok(Some(five_hours_used())));
+    let rig = reading_hub(Arc::clone(&source));
+    vault(&rig);
+    let routed = StateDir::resolve().unwrap();
+    let id = AccountId::new(SUBSCRIPTION_PROVIDER, work_name());
+    save_account(
+        &routed,
+        &id,
+        &StoredAccount {
+            secret: StoredSecret::OAuth(OAuthTokens {
+                access: DECOY_ACCESS.into(),
+                refresh: DECOY_ACCESS.into(),
+                expires: u64::MAX,
+                account_id: None,
+            }),
+            identity: AccountIdentity::default(),
+            created_at: CREATED_AT,
+        },
+    )
+    .unwrap();
+    let health = || {
+        (
+            load_account_health(&rig.hub.state_dir).unwrap(),
+            load_account_health(&routed).unwrap(),
+        )
+    };
+    let before = health();
+
+    refresh_and_wait(&rig);
+
+    let asked = source.asked();
+    let [credential] = asked.as_slice() else {
+        panic!("{} reads", asked.len());
+    };
+    let CredentialSource::StoredAt(store) = &credential.source else {
+        panic!("read from {:?}", credential.source);
+    };
+    let renewed_from = load_account(store, &id).unwrap().unwrap().secret;
+    for secret in [credential.secret.clone(), renewed_from.into()] {
+        assert!(
+            matches!(secret, AccountSecret::OAuth(tokens) if tokens.access == ACCESS),
+            "not the hub's own account"
+        );
+    }
+    assert_eq!(health(), before);
+}
+
+#[test]
+fn simultaneous_refreshes_share_one_scan_that_the_list_shows_until_it_ends() {
+    let (source, open) = ProviderQuota::gated(Ok(Some(five_hours_used())));
+    let rig = reading_hub(Arc::clone(&source));
+    vault(&rig);
+
+    let first = rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    eventually(NEVER_READ_ITSELF, || source.asked().len() == 1);
+    let second = rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    let during = fleet(&rig);
+    open.send(()).unwrap();
+
+    assert_eq!(
+        (first.status, second.status),
+        (StatusCode::ACCEPTED, StatusCode::ACCEPTED)
+    );
+    assert_eq!(during[REFRESHING_FIELD], true);
+    eventually(NEVER_READ_ITSELF, || fleet(&rig)[REFRESHING_FIELD] == false);
+    assert_eq!(source.asked().len(), 1);
+}
+
+/// Runs `test` again in a process of its own, with a config directory no
+/// other test shares and `vars` set, as it writes `providers.toml`, and
+/// fails unless the test printed [`OWN_CONFIG_DONE`] there at its end.
+fn in_own_config(test: &str, vars: &[(&str, &str)]) {
+    let config = TempDir::new().unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(OWN_CONFIG_ENV, config.path())
+        .env(CONFIG_HOME_ENV, config.path())
+        .envs(vars.iter().copied())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{test} failed in its own process: {output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(OWN_CONFIG_DONE),
+        "{test} never ran to its end: {output:?}"
+    );
+}
+
+fn add_provider(rig: &Rig, base_url: &str) -> Reply {
+    rig.send(
+        Method::POST,
+        HUB_PROVIDERS_PATH,
+        Some(json!({ "name": DEFINED, "protocol": DEFINED_PROTOCOL, "base_url": base_url })),
+    )
+}
+
+fn fleet_account(rig: &Rig, provider: &str) -> Value {
+    fleet(rig)[ACCOUNTS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["provider"] == provider)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// A keyless custom provider the hub adds lists as one account a node may
+/// use, with where it sends. This node shares the hub's `providers.toml`,
+/// so a provider of its own already answers to the slug: it refuses the
+/// definition, and the hub's page shows why.
+#[test]
+fn a_hub_shows_which_custom_provider_a_node_refused() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(REFUSAL_TEST, &[]);
+        return;
+    }
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+
+    let added = add_provider(&linked.rig, DEFINED_URL);
+    let again = add_provider(&linked.rig, DEFINED_URL);
+    let unsafe_url = add_provider(&linked.rig, UNSAFE_URL);
+
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(unsafe_url.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = serde_json::from_str(&unsafe_url.body).unwrap();
+    assert_eq!(body[KIND_FIELD], REFUSED_BASE_URL);
+    let listed = fleet_account(&linked.rig, DEFINED);
+    assert_eq!(listed["kind"], KEYLESS_KIND);
+    assert_eq!(listed[BASE_URL_FIELD], DEFINED_URL);
+    let before = read(&linked.rig, &linked.id);
+    let given = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&before)),
+        keyless_default(),
+    );
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    eventually(NEVER_REFUSED, || {
+        let body: Value = serde_json::from_str(&read(&linked.rig, &linked.id).body).unwrap();
+        body[REFUSED_FIELD] == json!([{ "slug": DEFINED, "code": REFUSED_TAKEN }])
+    });
+    println!("{OWN_CONFIG_DONE}");
+}
+
+fn keyless_default() -> Value {
+    json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT, "keyless": true }])
+}
+
+/// A key stored later under the name of a keyless provider's one account
+/// never takes the keyless assignment's place: the hub lends it only once
+/// the key's account is assigned itself.
+#[test]
+fn a_key_added_later_never_rides_on_a_keyless_assignment() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(KEYLESS_TEST, &[]);
+        return;
+    }
+    let linked = managed(TestNode::local(Arc::default()));
+    let added = add_provider(&linked.rig, DEFINED_URL);
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let before = read(&linked.rig, &linked.id);
+    let given = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&before)),
+        keyless_default(),
+    );
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    store(&linked.rig, DEFINED, KEYLESS_ACCOUNT, key(KEY));
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+
+    let before_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None);
+    let listed = read(&linked.rig, &linked.id);
+    let keyed = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&listed)),
+        json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT }]),
+    );
+    let after_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None);
+
+    assert_eq!(
+        before_assigned,
+        LeaseOutcome::Refused {
+            code: LEASE_NOT_ASSIGNED.to_owned()
+        }
+    );
+    let listed: Value = serde_json::from_str(&listed.body).unwrap();
+    let mut rows: Vec<(String, bool)> = listed[ACCOUNTS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|account| account["provider"] == DEFINED)
+        .map(|account| {
+            (
+                account["kind"].as_str().unwrap().to_owned(),
+                account["assigned"] == true,
+            )
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            (API_KEY_KIND.to_owned(), false),
+            (KEYLESS_KIND.to_owned(), true)
+        ]
+    );
+    assert_eq!(keyed.status, StatusCode::OK, "{}", keyed.body);
+    assert!(
+        matches!(
+            after_assigned,
+            LeaseOutcome::Granted {
+                grant: LeaseGrant::ApiKey { .. },
+                ..
+            }
+        ),
+        "{after_assigned:?}"
+    );
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// Two forms that add a provider under one name at once save it once:
+/// the second finds the name taken. Under another name, both save.
+#[test]
+fn simultaneous_additions_of_one_provider_save_it_once() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(SIMULTANEOUS_TEST, &[]);
+        return;
+    }
+    let rig = Rig::start();
+    let add_named = |name: &str| {
+        rig.send(
+            Method::POST,
+            HUB_PROVIDERS_PATH,
+            Some(json!({ "name": name, "protocol": DEFINED_PROTOCOL, "base_url": DEFINED_URL })),
+        )
+        .status
+    };
+
+    let mut same = thread::scope(|scope| {
+        let first = scope.spawn(|| add_named(DEFINED));
+        let second = scope.spawn(|| add_named(DEFINED));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    let others = thread::scope(|scope| {
+        let first = scope.spawn(|| add_named(FIRST_GATEWAY));
+        let second = scope.spawn(|| add_named(SECOND_GATEWAY));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+
+    same.sort();
+    assert_eq!(same, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    assert_eq!(others, [StatusCode::CREATED, StatusCode::CREATED]);
+    let file = ProvidersFile::load().unwrap();
+    for slug in [DEFINED, FIRST_GATEWAY, SECOND_GATEWAY] {
+        assert!(file.get(slug).is_some(), "{slug} was not saved");
+    }
+    println!("{OWN_CONFIG_DONE}");
+}
+
+fn account_in<'a>(listed: &'a Value, provider: &str) -> &'a Value {
+    listed[ACCOUNTS_FIELD]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["provider"] == provider)
+        .unwrap()
+}
+
+/// A custom provider written into the hub's `providers.toml` by hand,
+/// whose definition reads a variable or carries a secret in its base URL,
+/// is listed as not lendable with why, and its definition reaches no
+/// answer, log line, or message to a node, even once assigned behind the
+/// list's back. The form refuses a reference before it saves anything.
+#[test]
+fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(EXPORT_TEST, &[(CANARY_ENV, CANARY)]);
+        return;
+    }
+    let logs = capture_logs();
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    let added = add_provider(&linked.rig, DEFINED_URL);
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+    let referenced = add_provider(&linked.rig, REFERENCED_URL);
+    assert_eq!(referenced.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = serde_json::from_str(&referenced.body).unwrap();
+    assert_eq!(body[KIND_FIELD], REFERENCE_KIND);
+    let file = config_dir_path().unwrap().join(PROVIDERS_FILE);
+    let mut written = fs::read_to_string(&file).unwrap();
+    for (slug, base_url) in SECRET_DEFINITIONS {
+        written.push_str(&format!(
+            "\n[{slug}]\nprotocol = \"{DEFINED_PROTOCOL}\"\nbase_url = \"{base_url}\"\n"
+        ));
+        store(&linked.rig, slug, WORK, key(KEY));
+    }
+    fs::write(&file, written).unwrap();
+    let assigned: Vec<Assignment> = SECRET_DEFINITIONS
+        .iter()
+        .map(|(slug, _)| Assignment {
+            provider: (*slug).to_owned(),
+            account: work_name(),
+            keyless: false,
+        })
+        .collect();
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let tenure = managed_in(&links, &linked.id).unwrap();
+    let before = read(&linked.rig, &linked.id);
+    let revision: u64 = etag(&before).trim_matches('"').parse().unwrap();
+
+    let refused = put(
+        &linked.rig,
+        &linked.id,
+        Some(&etag(&before)),
+        serde_json::to_value(&assigned).unwrap(),
+    );
+    links
+        .hub_accounts
+        .replace(&linked.id, revision, tenure.as_ref(), assigned)
+        .unwrap()
+        .unwrap();
+    let Ok(lending) = lent_to(&links, &linked.id) else {
+        panic!("the hub could not say what it lends");
+    };
+
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = serde_json::from_str(&refused.body).unwrap();
+    assert_eq!(body[KIND_FIELD], NOT_LEASABLE_KIND);
+    assert!(lending.accounts.is_empty() && lending.providers.is_empty());
+    let told = ControlMessage::HubAccounts {
+        tenure: lending.tenure.clone(),
+        accounts: lending.accounts,
+        providers: lending.providers,
+    }
+    .encode()
+    .unwrap();
+    let node_page = read(&linked.rig, &linked.id).body;
+    let fleet_page = linked.rig.send(Method::GET, FLEET_PATH, None).body;
+    for page in [&node_page, &fleet_page] {
+        let listed: Value = serde_json::from_str(page).unwrap();
+        for (slug, reason) in SECRET_REASONS {
+            let account = account_in(&listed, slug);
+            assert_eq!(account[LEASABLE_FIELD], false, "{account}");
+            assert_eq!(account[UNLENDABLE_FIELD], reason, "{account}");
+            assert!(account.get(BASE_URL_FIELD).is_none(), "{account}");
+        }
+        assert_eq!(account_in(&listed, DEFINED)[BASE_URL_FIELD], DEFINED_URL);
+    }
+    let said = [
+        node_page,
+        fleet_page,
+        String::from_utf8_lossy(&told).into_owned(),
+        logs.text(),
+    ];
+    for text in said {
+        for secret in [CANARY, USER_CANARY, QUERY_CANARY, CANARY_ENV] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+    println!("{OWN_CONFIG_DONE}");
 }
