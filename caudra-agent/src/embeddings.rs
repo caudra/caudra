@@ -62,8 +62,9 @@ pub fn named_embedding_endpoint(
         .ok_or_else(|| EmbeddingsError::UnknownEndpoint(name.into()))
 }
 
-/// The active endpoint. `providers` is only read when one is active. An
-/// active name whose table is gone answers `None` with a warning naming it.
+/// The active endpoint: the node's own of that name, else the one the
+/// managing hub lends now with its key. `providers` is only read when one is active. An
+/// active name neither defines answers `None` with a warning naming it.
 pub fn resolve_active_embedding_endpoint(
     state_dir: &StateDir,
     providers: impl FnOnce() -> ProvidersConfig,
@@ -71,18 +72,27 @@ pub fn resolve_active_embedding_endpoint(
     let Some(name) = ACTIVE_EMBEDDING_ENDPOINT.read(state_dir) else {
         return Ok(None);
     };
-    let endpoint = resolve_embedding_endpoint(&providers(), &name)?;
+    let endpoint = match resolve_embedding_endpoint(&providers(), &name)? {
+        Some(own) => Some(own),
+        None => named_endpoints::lent_in_use::<EmbeddingEndpoints>(&name),
+    };
     if endpoint.is_none() {
-        warn!(endpoint = %name, "active embedding endpoint is not in providers.toml; none is active");
+        warn!(endpoint = %name, "active embedding endpoint is neither in providers.toml nor lent by a hub with its key; none is active");
     }
     Ok(endpoint)
 }
 
-/// The saved key for `endpoint`, else the global value of its `api_key_env`.
+/// The key `endpoint` sends: for one the hub lends, its lease alone, else
+/// the saved key, else the global value of its `api_key_env`.
 pub fn embedding_api_key(
     endpoint: &EmbeddingEndpoint,
     state_dir: &StateDir,
 ) -> Result<Option<ApiKey>, EmbeddingsError> {
+    if endpoint.lent {
+        return Ok(named_endpoints::lent_api_key::<EmbeddingEndpoints>(
+            &endpoint.name,
+        )?);
+    }
     let stored = load_embedding_credentials(state_dir, &endpoint.name)?;
     Ok(endpoint.api_key(stored.map(|credentials| credentials.api_key))?)
 }

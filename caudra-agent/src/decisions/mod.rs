@@ -6,6 +6,7 @@ pub(crate) mod dialect;
 #[cfg(test)]
 mod eval;
 pub(crate) mod learning_salience;
+mod lent;
 pub mod memory_dream;
 pub(crate) mod memory_nudge;
 pub mod memory_scope;
@@ -67,6 +68,7 @@ pub use active::{
 use admission::{Admission, EngineLimits, Lane, Settled};
 pub use chip::{ChipWords, Tone};
 pub use content::{ContentVerdict, Flag, Screening, ScreeningVerdict, Unscreened, Withholding};
+use lent::LentEngine;
 pub use note::{
     DecisionNote, NoteAnchor, NoteDraft, NoteOutcome, NoteSink, PendingDecision, PendingNote,
     PendingPhase, counted, placement, score_line,
@@ -586,11 +588,19 @@ impl Decisions {
                 let api_key = endpoint_api_key(endpoint, state_dir)?;
                 let client = http_client(endpoint, api_key.as_ref().map(|key| key.value.as_str()))?
                     .with_images(endpoint.takes_images());
-                (
-                    Some(Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
-                        as Arc<dyn DecisionEngine>),
-                    api_key.map(|key| key.source),
-                )
+                let cached = Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
+                    as Arc<dyn DecisionEngine>;
+                let source = api_key.as_ref().map(|key| key.source);
+                let engine = if endpoint.lent {
+                    Arc::new(LentEngine::new(
+                        endpoint.clone(),
+                        api_key.map(|key| key.value),
+                        cached,
+                    )) as Arc<dyn DecisionEngine>
+                } else {
+                    cached
+                };
+                (Some(engine), source)
             }
             None => (None, None),
         };

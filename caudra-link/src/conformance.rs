@@ -38,14 +38,16 @@ use crate::{
     WIRE_VERSION,
     clock::{Clock, SystemClock},
     control::{
-        Counter, HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubAccount, HubAccountKind,
-        HubProvider, Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE,
-        LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_MODEL_ID_CHARS, MAX_HUB_PROVIDER_MODELS,
-        MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_INVENTORY_ENTRIES,
-        MAX_LABEL_CHARS, Message, MessageQueue, MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL,
-        Policy, ProcessKind, QuotaWindowReading, REFUSED_BASE_URL, REFUSED_MODELS,
-        REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION, RefusedProvider,
-        StatusActivity, StatusShell, StatusSubagent, read_json, write_json,
+        Counter, HUB_ENDPOINT_VERSION, HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubAccount,
+        HubAccountKind, HubEndpoint, HubProvider, Inventory, InventorySession, LIVENESS_TIMEOUT,
+        LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_MODEL_ID_CHARS,
+        MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
+        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome,
+        MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading,
+        REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME, REFUSED_MODELS,
+        REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION,
+        RefusedEndpoint, RefusedProvider, StatusActivity, StatusShell, StatusSubagent, read_json,
+        write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
@@ -115,6 +117,8 @@ const DEFINED_PROVIDER: &str = "ninfer";
 const DEFINED_PROTOCOL: &str = "openai";
 const DEFINED_BASE_URL: &str = "https://ninfer.example.com/v1";
 const DEFINED_MODEL: &str = "ninfer-large";
+const LENT_ENDPOINT: &str = "tunnel";
+const LENT_PROTOCOL: &str = "openai";
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
 const ENDED_UNADVISED: &str = "an unadvised end must wait for the close advisory";
@@ -1292,6 +1296,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                     kind: HubAccountKind::Subscription,
                 }],
                 providers: Vec::new(),
+                endpoints: Vec::new(),
             },
             "hub_accounts",
         ),
@@ -1304,6 +1309,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                     kind: HubAccountKind::Keyless,
                 }],
                 providers: vec![defined_provider()],
+                endpoints: vec![lent_endpoint()],
             },
             "hub_accounts",
         ),
@@ -1313,8 +1319,22 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                     slug: DEFINED_PROVIDER.into(),
                     code: REFUSED_TAKEN.into(),
                 }],
+                endpoints: vec![RefusedEndpoint {
+                    class: ModelClass::Embeddings,
+                    name: LENT_ENDPOINT.into(),
+                    code: REFUSED_NAME_TAKEN.into(),
+                }],
             },
             "hub_providers_refused",
+        ),
+        (
+            Message::LeaseRequest {
+                request: request.clone(),
+                provider: ModelClass::Decisions.as_str().into(),
+                account: LENT_ENDPOINT.into(),
+                rejected: None,
+            },
+            "lease_request",
         ),
         (
             Message::LeaseRequest {
@@ -1422,6 +1442,50 @@ fn a_node_takes_a_hub_provider_only_within_bounds(
     change(&mut defined);
 
     assert_eq!(defined.problem(), expected);
+}
+
+fn lent_endpoint() -> HubEndpoint {
+    HubEndpoint {
+        version: HUB_ENDPOINT_VERSION,
+        class: ModelClass::Decisions,
+        name: LENT_ENDPOINT.into(),
+        protocol: LENT_PROTOCOL.into(),
+        base_url: DEFINED_BASE_URL.into(),
+        model: DEFINED_MODEL.into(),
+        dimensions: None,
+        images: None,
+        allow_http: false,
+        keyed: true,
+    }
+}
+
+/// A model endpoint's class names its key's lease, and the wire spells it
+/// as `providers.toml` names its table.
+#[test_case(ModelClass::Decisions, "decisions" ; "decisions")]
+#[test_case(ModelClass::Embeddings, "embeddings" ; "embeddings")]
+fn a_model_class_is_spelled_as_its_table(class: ModelClass, table: &str) {
+    assert_eq!(class.as_str(), table);
+    assert_eq!(ModelClass::of(table), Some(class));
+    assert_eq!(serde_json::to_value(class).unwrap(), table);
+}
+
+#[test_case(|_| {}, None ; "within_bounds")]
+#[test_case(|lent| lent.version += 1, Some(REFUSED_VERSION) ; "newer_shape")]
+#[test_case(|lent| lent.name = "Tunnel".into(), Some(REFUSED_ENDPOINT_NAME) ; "uppercase_name")]
+#[test_case(|lent| lent.name = String::new(), Some(REFUSED_ENDPOINT_NAME) ; "empty_name")]
+#[test_case(|lent| lent.base_url = "https://user:sk@ninfer.example.com/v1".into(), Some(REFUSED_BASE_URL) ; "credentials_in_url")]
+#[test_case(|lent| lent.base_url = format!("{DEFINED_BASE_URL}?key=sk"), Some(REFUSED_BASE_URL) ; "query_in_url")]
+#[test_case(|lent| lent.base_url = format!("{DEFINED_BASE_URL}#sk"), Some(REFUSED_BASE_URL) ; "fragment_in_url")]
+#[test_case(|lent| lent.model = String::new(), Some(REFUSED_DEFINITION) ; "no_model")]
+#[test_case(|lent| lent.model = "m".repeat(MAX_HUB_MODEL_ID_CHARS + 1), Some(REFUSED_DEFINITION) ; "long_model")]
+fn a_node_takes_a_hub_endpoint_only_within_bounds(
+    change: fn(&mut HubEndpoint),
+    expected: Option<&str>,
+) {
+    let mut lent = lent_endpoint();
+    change(&mut lent);
+
+    assert_eq!(lent.problem(), expected);
 }
 
 #[test]

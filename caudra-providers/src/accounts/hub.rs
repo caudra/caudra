@@ -9,6 +9,9 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use caudra_config::decisions::DecisionEndpoint;
+use caudra_config::embeddings::EmbeddingEndpoint;
+use caudra_config::named_endpoint::ModelClass;
 use caudra_config::providers::{
     Protocol, ProvidersConfig, builtin_provider, custom_provider_def, replace_hub_defined,
 };
@@ -213,6 +216,44 @@ pub trait HubCredentials: Send + Sync {
         account: &AccountName,
         reading: &StoredAccountHealth,
     );
+
+    /// The decision and embedding endpoints the managing hub lends now.
+    fn lent_endpoints(&self) -> LentEndpoints {
+        LentEndpoints::default()
+    }
+
+    /// The key the hub leases for `class`'s lent endpoint `name` now,
+    /// without asking, `None` once its lease ended.
+    fn lent_key(&self, _class: ModelClass, _name: &str) -> Option<String> {
+        None
+    }
+}
+
+/// A decision or embedding endpoint the managing hub lends, as this process
+/// holds it in memory: its definition, marked [`DecisionEndpoint::lent`] or
+/// [`EmbeddingEndpoint::lent`], and whether the hub leases a key for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lent<E> {
+    pub endpoint: E,
+    pub keyed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LentEndpoints {
+    pub decisions: Vec<Lent<DecisionEndpoint>>,
+    pub embeddings: Vec<Lent<EmbeddingEndpoint>>,
+}
+
+/// What the installed [`HubCredentials`] lends, none without one.
+pub fn lent_endpoints() -> LentEndpoints {
+    hub_credentials()
+        .map(|hub| hub.lent_endpoints())
+        .unwrap_or_default()
+}
+
+/// The key the hub leases now for `class`'s lent endpoint `name`.
+pub fn lent_key(class: ModelClass, name: &str) -> Option<String> {
+    hub_credentials().and_then(|hub| hub.lent_key(class, name))
 }
 
 static HUB_CREDENTIALS: RwLock<Option<Arc<dyn HubCredentials>>> = RwLock::new(None);
@@ -286,7 +327,9 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultAccount>, AgentError> {
     Ok(listed)
 }
 
-fn key_digest(key: &str, host: Option<&str>) -> String {
+/// A digest of `key` for `host`, which moves when the key is replaced and
+/// never shows it.
+pub fn key_digest(key: &str, host: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(key.as_bytes());
     if let Some(host) = host {

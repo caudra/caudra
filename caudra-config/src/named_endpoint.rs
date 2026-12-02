@@ -96,6 +96,15 @@ pub(crate) fn is_env_name(variable: &str) -> bool {
 pub enum KeySource {
     Stored,
     Environment,
+    /// Leased by the hub that manages this machine, in memory only.
+    Hub,
+}
+
+/// The classes of named model endpoint: decisions and embeddings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelClass {
+    Decisions,
+    Embeddings,
 }
 
 impl KeySource {
@@ -105,13 +114,14 @@ impl KeySource {
         match source {
             Some(Self::Stored) => "saved",
             Some(Self::Environment) => "env",
+            Some(Self::Hub) => "hub",
             None => "none",
         }
     }
 
     const fn field(self) -> &'static str {
         match self {
-            Self::Stored => STORED_KEY_FIELD,
+            Self::Stored | Self::Hub => STORED_KEY_FIELD,
             Self::Environment => API_KEY_ENV_FIELD,
         }
     }

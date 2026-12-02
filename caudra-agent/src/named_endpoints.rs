@@ -10,8 +10,9 @@ use std::fs::File;
 use caudra_config::atomic_file::Locking;
 use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
-use caudra_config::named_endpoint::ApiKey;
+use caudra_config::named_endpoint::{ApiKey, KeySource, ModelClass};
 use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile, ProvidersFileError};
+use caudra_providers::accounts::hub::{Lent, LentEndpoints, lent_endpoints, lent_key};
 use caudra_storage::active_endpoint::{
     ActiveEndpoint, advance_key_generation, key_generation, lock_endpoints,
 };
@@ -61,6 +62,8 @@ pub enum EndpointsError {
     },
     #[error("lock the model endpoints against other editors: {0}")]
     Lock(#[source] StorageError),
+    #[error("the hub holds no key lease for its {class} endpoint `{name}` now, so it is not used")]
+    LeaseEnded { class: &'static str, name: String },
 }
 
 /// A class of named endpoints: its `providers.toml` table, where its keys
@@ -73,6 +76,7 @@ pub trait EndpointClass {
     const ACTIVE: ActiveEndpoint;
     /// Whether a new endpoint becomes the one in use even while another is.
     const NEW_REPLACES_ACTIVE: bool;
+    const MODEL_CLASS: ModelClass;
 
     fn resolve(def: &Self::Def, name: &str) -> Result<Self::Endpoint, String>;
 
@@ -85,6 +89,11 @@ pub trait EndpointClass {
     fn save_key(dir: &StateDir, name: &str, key: &str) -> Result<(), StorageError>;
 
     fn delete_key(dir: &StateDir, name: &str) -> Result<bool, StorageError>;
+
+    /// The endpoints of the class among those the hub lends.
+    fn lent_of(lent: LentEndpoints) -> Vec<Lent<Self::Endpoint>>;
+
+    fn name_of(endpoint: &Self::Endpoint) -> &str;
 }
 
 pub struct DecisionEndpoints;
@@ -97,6 +106,7 @@ impl EndpointClass for DecisionEndpoints {
     const CLASS: &'static str = "decision";
     const ACTIVE: ActiveEndpoint = ACTIVE_DECISION_ENDPOINT;
     const NEW_REPLACES_ACTIVE: bool = true;
+    const MODEL_CLASS: ModelClass = ModelClass::Decisions;
 
     fn resolve(def: &Self::Def, name: &str) -> Result<Self::Endpoint, String> {
         def.resolve(name).map_err(|error| error.to_string())
@@ -120,6 +130,14 @@ impl EndpointClass for DecisionEndpoints {
     fn delete_key(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
         delete_decision_credentials(dir, name)
     }
+
+    fn lent_of(lent: LentEndpoints) -> Vec<Lent<Self::Endpoint>> {
+        lent.decisions
+    }
+
+    fn name_of(endpoint: &Self::Endpoint) -> &str {
+        &endpoint.name
+    }
 }
 
 impl EndpointClass for EmbeddingEndpoints {
@@ -128,6 +146,7 @@ impl EndpointClass for EmbeddingEndpoints {
     const CLASS: &'static str = "embedding";
     const ACTIVE: ActiveEndpoint = ACTIVE_EMBEDDING_ENDPOINT;
     const NEW_REPLACES_ACTIVE: bool = false;
+    const MODEL_CLASS: ModelClass = ModelClass::Embeddings;
 
     fn resolve(def: &Self::Def, name: &str) -> Result<Self::Endpoint, String> {
         def.resolve(name).map_err(|error| error.to_string())
@@ -150,6 +169,14 @@ impl EndpointClass for EmbeddingEndpoints {
 
     fn delete_key(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
         delete_embedding_credentials(dir, name)
+    }
+
+    fn lent_of(lent: LentEndpoints) -> Vec<Lent<Self::Endpoint>> {
+        lent.embeddings
+    }
+
+    fn name_of(endpoint: &Self::Endpoint) -> &str {
+        &endpoint.name
     }
 }
 
@@ -315,7 +342,8 @@ pub fn remove<C: EndpointClass>(
     })
 }
 
-/// Makes `name` the one of its class in use once it resolves, or none.
+/// Makes `name` the one of its class in use once it resolves, one of its
+/// own or one the hub lends now, or none.
 pub fn activate<C: EndpointClass>(
     state_dir: &StateDir,
     expected: Option<&str>,
@@ -323,20 +351,35 @@ pub fn activate<C: EndpointClass>(
     name: Option<&str>,
 ) -> Result<Committed<Option<C::Endpoint>>, EndpointsError> {
     edit(state_dir, expected, locking, |file| {
-        let endpoint = name.map(|name| usable::<C>(file, name)).transpose()?;
+        let endpoint = name
+            .map(|name| {
+                usable::<C>(file, name).or_else(|unusable| match (&unusable, lent::<C>(name)) {
+                    (EndpointsError::Unknown { .. }, Some(lent)) => Ok(lent.endpoint),
+                    _ => Err(unusable),
+                })
+            })
+            .transpose()?;
         persist_active::<C>(state_dir, name)?;
         Ok(endpoint)
     })
 }
 
 /// The endpoint a test of `name` as saved calls, with its references
-/// expanded, and the key it sends: the saved one, else its variable's.
+/// expanded, and the key it sends: the saved one, else its variable's. One
+/// the hub lends sends only the key the hub leases for it.
 pub fn saved_probe<C: EndpointClass>(
     file: &ProvidersFile,
     state_dir: &StateDir,
     name: &str,
 ) -> Result<(C::Endpoint, Option<String>), EndpointsError> {
-    let endpoint = usable::<C>(file, name)?;
+    let endpoint = match usable::<C>(file, name) {
+        Err(unusable @ EndpointsError::Unknown { .. }) => {
+            let lent = lent::<C>(name).ok_or(unusable)?;
+            let key = lent_api_key::<C>(name)?;
+            return Ok((lent.endpoint, key.map(|key| key.value)));
+        }
+        endpoint => endpoint?,
+    };
     let stored = C::load_key(state_dir, name).map_err(credential::<C>)?;
     let key = C::api_key(&endpoint, stored).map_err(EndpointsError::Invalid)?;
     Ok((endpoint, key.map(|key| key.value)))
@@ -577,6 +620,42 @@ fn roll_back(
     if let Err(failure) = persist(changed) {
         error!(%failure, "a key change failed, and so did taking back the providers.toml edit before it");
     }
+}
+
+/// The endpoint `name` of the class that the managing hub lends now.
+pub fn lent<C: EndpointClass>(name: &str) -> Option<Lent<C::Endpoint>> {
+    C::lent_of(lent_endpoints())
+        .into_iter()
+        .find(|lent| C::name_of(&lent.endpoint) == name)
+}
+
+/// The endpoint `name` the hub lends now, while it can be called: keyless,
+/// or with its key leased. Otherwise none, so its class turns off.
+pub fn lent_in_use<C: EndpointClass>(name: &str) -> Option<C::Endpoint> {
+    let lent = lent::<C>(name)?;
+    (!lent.keyed || lent_key(C::MODEL_CLASS, name).is_some()).then_some(lent.endpoint)
+}
+
+/// The key a lent endpoint sends: only what the hub leases for it now,
+/// never a key or variable of this machine's. A keyed endpoint whose lease
+/// ended is refused, so nothing calls it without the hub's say.
+pub fn lent_api_key<C: EndpointClass>(name: &str) -> Result<Option<ApiKey>, EndpointsError> {
+    let ended = || EndpointsError::LeaseEnded {
+        class: C::CLASS,
+        name: name.to_owned(),
+    };
+    let lent = lent::<C>(name).ok_or_else(ended)?;
+    if !lent.keyed {
+        return Ok(None);
+    }
+    lent_key(C::MODEL_CLASS, name)
+        .map(|value| {
+            Some(ApiKey {
+                value,
+                source: KeySource::Hub,
+            })
+        })
+        .ok_or_else(ended)
 }
 
 /// `name`'s endpoint as a caller uses it: its references expanded from a

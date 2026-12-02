@@ -1,0 +1,215 @@
+//! A decision endpoint the managing hub lends. Its engine answers only while
+//! the hub still lends the endpoint as it was built, with the same key, so a
+//! session that started with it stops calling it once the lease ends.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use caudra_config::decisions::DecisionEndpoint;
+use caudra_decision::{
+    Capabilities, Deadlines, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse,
+    Meter,
+};
+
+use crate::named_endpoints::{self, DecisionEndpoints};
+
+const LEASE_ENDED: &str = "the hub no longer lends this endpoint or its key";
+
+pub(super) struct LentEngine {
+    endpoint: DecisionEndpoint,
+    key: Option<String>,
+    inner: Arc<dyn DecisionEngine>,
+}
+
+impl LentEngine {
+    pub(super) fn new(
+        endpoint: DecisionEndpoint,
+        key: Option<String>,
+        inner: Arc<dyn DecisionEngine>,
+    ) -> Self {
+        Self {
+            endpoint,
+            key,
+            inner,
+        }
+    }
+
+    fn still_lent(&self) -> Result<(), DecisionError> {
+        let name = &self.endpoint.name;
+        let same = named_endpoints::lent::<DecisionEndpoints>(name)
+            .is_some_and(|lent| lent.endpoint == self.endpoint)
+            && named_endpoints::lent_api_key::<DecisionEndpoints>(name)
+                .is_ok_and(|key| key.map(|key| key.value) == self.key);
+        if same {
+            Ok(())
+        } else {
+            tracing::warn!(endpoint = %name, "skipped a decision: the hub no longer lends its endpoint or key");
+            Err(DecisionError::Rejected(LEASE_ENDED))
+        }
+    }
+}
+
+#[async_trait]
+impl DecisionEngine for LentEngine {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    async fn decide(
+        &self,
+        request: &DecisionRequest,
+        deadline: Instant,
+    ) -> Result<DecisionResponse, DecisionError> {
+        self.still_lent()?;
+        self.inner.decide(request, deadline).await
+    }
+
+    async fn decide_metered(
+        &self,
+        request: &DecisionRequest,
+        deadlines: Deadlines,
+        meter: &dyn Meter,
+    ) -> Result<DecisionResponse, DecisionError> {
+        self.still_lent()?;
+        self.inner.decide_metered(request, deadlines, meter).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol, DecisionsConfig};
+    use caudra_config::named_endpoint::{KeySource, ModelClass};
+    use caudra_config::providers::ProvidersConfig;
+    use caudra_decision::{DecisionEngine, DecisionError};
+    use caudra_providers::AgentError;
+    use caudra_providers::accounts::hub::{
+        HubAssignment, HubCredentials, Lease, Lent, LentEndpoints, install_hub_credentials,
+    };
+    use caudra_storage::StateDir;
+    use caudra_storage::accounts::{AccountName, StoredAccountHealth};
+    use caudra_storage::auth::save_decision_credentials;
+    use caudra_storage::decisions::persist_active_decision_endpoint;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::LEASE_ENDED;
+    use crate::decisions::probe::tests::serve;
+    use crate::decisions::probe::{TEST_QUESTION, test_request};
+    use crate::decisions::{Decisions, resolve_active_decisions};
+
+    const NAME: &str = "tunnel";
+    const MODEL: &str = "jev-lent";
+    const HUB_KEY: &str = "hub-key-canary";
+    const LOCAL_KEY: &str = "local-key-canary";
+    const STATUS_OK: u16 = 200;
+    const WAIT: Duration = Duration::from_secs(30);
+    const UNREACHABLE: &str = "no hub in this test lends accounts";
+
+    /// A hub that lends this node one decision endpoint, keyed, while
+    /// `key` holds its lease.
+    struct LendingHub {
+        endpoint: DecisionEndpoint,
+        key: Mutex<Option<String>>,
+    }
+
+    impl HubCredentials for LendingHub {
+        fn assigned(&self) -> Vec<HubAssignment> {
+            Vec::new()
+        }
+
+        fn held(&self, _: &str, _: &str, _: &AccountName) -> Option<Lease> {
+            None
+        }
+
+        fn lease(
+            &self,
+            _: &str,
+            _: &str,
+            _: &AccountName,
+            _: Option<&str>,
+        ) -> Result<Lease, AgentError> {
+            Err(AgentError::Config {
+                message: UNREACHABLE.to_owned(),
+            })
+        }
+
+        fn report_quota(&self, _: &str, _: &str, _: &AccountName, _: &StoredAccountHealth) {}
+
+        fn lent_endpoints(&self) -> LentEndpoints {
+            LentEndpoints {
+                decisions: vec![Lent {
+                    endpoint: self.endpoint.clone(),
+                    keyed: true,
+                }],
+                embeddings: Vec::new(),
+            }
+        }
+
+        fn lent_key(&self, class: ModelClass, name: &str) -> Option<String> {
+            (class == ModelClass::Decisions && name == NAME)
+                .then(|| {
+                    self.key
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                })
+                .flatten()
+        }
+    }
+
+    /// The active lent endpoint calls the hub's address with the hub's key
+    /// alone, though this node saved a key of its own under the same name,
+    /// and once the lease ends it calls nothing and the next session finds
+    /// decisions off.
+    #[test]
+    fn a_lent_endpoint_sends_only_the_hubs_key_to_the_hubs_address_until_its_lease_ends() {
+        let reply = json!({
+            "model": MODEL,
+            "answers": {TEST_QUESTION: {"type": "noul", "noul": 0.9}},
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+        let (base_url, requests) = serve(STATUS_OK, &reply.to_string());
+        let mut endpoint =
+            DecisionEndpoint::new(NAME, DecisionProtocol::TypeSafe, base_url.parse().unwrap());
+        endpoint.model = MODEL.to_owned();
+        endpoint.lent = true;
+        let hub = Arc::new(LendingHub {
+            endpoint,
+            key: Mutex::new(Some(HUB_KEY.to_owned())),
+        });
+        install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
+        let root = TempDir::new().unwrap();
+        let dir = StateDir::from_path(root.path().into());
+        save_decision_credentials(&dir, NAME, LOCAL_KEY).unwrap();
+        persist_active_decision_endpoint(&dir, Some(NAME)).unwrap();
+
+        let config =
+            resolve_active_decisions(&DecisionsConfig::default(), &dir, ProvidersConfig::default)
+                .unwrap();
+        let decisions = Decisions::new(config, &dir).unwrap();
+        let engine = decisions.0.engine.clone().unwrap();
+        smol::block_on(engine.decide(&test_request(MODEL), Instant::now() + WAIT)).unwrap();
+        let sent = requests.recv_timeout(WAIT).unwrap().to_ascii_lowercase();
+
+        assert_eq!(decisions.key_source(), Some(KeySource::Hub));
+        assert!(
+            sent.contains(&format!("authorization: bearer {HUB_KEY}")),
+            "{sent}"
+        );
+        assert!(!sent.contains(LOCAL_KEY), "{sent}");
+        *hub.key.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let ended = smol::block_on(engine.decide(&test_request(MODEL), Instant::now() + WAIT));
+        assert!(
+            matches!(ended, Err(DecisionError::Rejected(reason)) if reason == LEASE_ENDED),
+            "{ended:?}"
+        );
+        let off =
+            resolve_active_decisions(&DecisionsConfig::default(), &dir, ProvidersConfig::default)
+                .unwrap();
+        assert!(off.endpoint.is_none());
+    }
+}

@@ -182,11 +182,11 @@ fn key(key: &str) -> StoredSecret {
 
 /// Lets the hub manage the node, as `caudra link manage` does, and waits
 /// until the hub heard it.
-fn manage(rig: &Rig, node: &TestNode, open: &OpenLink) {
+pub(super) fn manage(rig: &Rig, node: &TestNode, open: &OpenLink) {
     tell_management(rig, node, open, Management::Managing);
 }
 
-fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, management: Management) {
+pub(super) fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, management: Management) {
     let pin = node.trust.list().unwrap().pop().unwrap();
     eventually(NEVER_SET, || {
         node.trust.set_management(&pin.id, management).is_ok()
@@ -800,7 +800,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
     };
     let exports = Exports::read().unwrap();
     let most = (1..)
-        .find(|count| !fits(&assignments(*count), &exports))
+        .find(|count| !fits(&assignments(*count), &exports, Vec::new()))
         .unwrap()
         - 1;
     for index in 0..=most {
@@ -850,6 +850,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
             })
             .collect(),
         providers: Vec::new(),
+        endpoints: Vec::new(),
     };
     assert!(encoded.encode().is_ok());
 }
@@ -1292,6 +1293,7 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
         tenure: lending.tenure.clone(),
         accounts: lending.accounts,
         providers: lending.providers,
+        endpoints: lending.endpoints,
     }
     .encode()
     .unwrap();

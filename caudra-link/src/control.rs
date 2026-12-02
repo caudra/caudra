@@ -1,5 +1,6 @@
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use caudra_storage::auth::validate_name;
 use caudra_terminal_host::status::PaneMode;
 use futures::{
     future::poll_fn,
@@ -77,6 +78,15 @@ pub const REFUSED_BASE_URL: &str = "invalid_base_url";
 pub const REFUSED_MODELS: &str = "invalid_models";
 pub const REFUSED_TOO_MANY: &str = "too_many_providers";
 pub const REFUSED_TAKEN: &str = "slug_taken";
+/// The shape of [`HubEndpoint`] this build reads.
+pub const HUB_ENDPOINT_VERSION: u32 = 1;
+/// The most model endpoints one [`Message::HubAccounts`] defines.
+pub const MAX_HUB_ENDPOINTS: usize = 8;
+/// The codes a node refuses a [`HubEndpoint`] with, beside
+/// [`REFUSED_VERSION`], [`REFUSED_BASE_URL`] and [`REFUSED_TOO_MANY`].
+pub const REFUSED_ENDPOINT_NAME: &str = "invalid_endpoint_name";
+pub const REFUSED_DEFINITION: &str = "invalid_definition";
+pub const REFUSED_NAME_TAKEN: &str = "name_taken";
 /// The comma between two entries of a JSON list.
 const SEPARATOR_BYTES: usize = 1;
 
@@ -534,14 +544,6 @@ impl HubProvider {
         let slug_chars = |character: char| {
             character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
         };
-        let base_url_takes = Url::parse(&self.base_url).is_ok_and(|url| {
-            HUB_PROVIDER_SCHEMES.contains(&url.scheme())
-                && url.has_host()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-        });
         let model_takes =
             |model: &String| !model.is_empty() && model.chars().count() <= MAX_HUB_MODEL_ID_CHARS;
         if self.version != HUB_PROVIDER_VERSION {
@@ -555,7 +557,9 @@ impl HubProvider {
             Some(REFUSED_NAME)
         } else if !HUB_PROVIDER_PROTOCOLS.contains(&self.protocol.as_str()) {
             Some(REFUSED_PROTOCOL)
-        } else if self.base_url.chars().count() > MAX_HUB_PROVIDER_URL_CHARS || !base_url_takes {
+        } else if self.base_url.chars().count() > MAX_HUB_PROVIDER_URL_CHARS
+            || !base_url_takes(&self.base_url)
+        {
             Some(REFUSED_BASE_URL)
         } else if self.models.len() > MAX_HUB_PROVIDER_MODELS
             || !self.models.iter().all(model_takes)
@@ -572,6 +576,100 @@ impl HubProvider {
 pub struct RefusedProvider {
     pub slug: String,
     pub code: String,
+}
+
+/// A class of model endpoint a hub lends. Its name is also the `provider`
+/// of a [`Message::LeaseRequest`] or [`Message::LeaseRevoked`] for one of
+/// its endpoints' keys, whose `account` names the endpoint: no provider
+/// answers to either name, as `providers.toml` keeps both tables for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelClass {
+    Decisions,
+    Embeddings,
+}
+
+impl ModelClass {
+    pub const ALL: [Self; 2] = [Self::Decisions, Self::Embeddings];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Decisions => "decisions",
+            Self::Embeddings => "embeddings",
+        }
+    }
+
+    /// The class a lease request's `provider` names, if any.
+    pub fn of(provider: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|class| class.as_str() == provider)
+    }
+}
+
+/// A decision or embedding endpoint of the hub's own `providers.toml`,
+/// which a node it lends it to keeps in memory only and calls at
+/// `base_url` alone. It holds no secret and no reference to a file or a
+/// variable. `keyed` says the hub leases a key for it, which a node asks
+/// for as it would an account's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubEndpoint {
+    pub version: u32,
+    pub class: ModelClass,
+    pub name: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<bool>,
+    #[serde(default)]
+    pub allow_http: bool,
+    pub keyed: bool,
+}
+
+impl HubEndpoint {
+    /// The code a node refuses this definition with on its face, `None`
+    /// when it is one this build reads: its own shape, a valid name, and an
+    /// `http` or `https` base URL with no credentials, query, or fragment.
+    /// The node checks the rest as it builds the endpoint.
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.version != HUB_ENDPOINT_VERSION {
+            Some(REFUSED_VERSION)
+        } else if validate_name(&self.name).is_err() {
+            Some(REFUSED_ENDPOINT_NAME)
+        } else if self.base_url.chars().count() > MAX_HUB_PROVIDER_URL_CHARS
+            || !base_url_takes(&self.base_url)
+        {
+            Some(REFUSED_BASE_URL)
+        } else if self.model.is_empty() || self.model.chars().count() > MAX_HUB_MODEL_ID_CHARS {
+            Some(REFUSED_DEFINITION)
+        } else {
+            None
+        }
+    }
+}
+
+/// A hub endpoint a node refused, and the code that says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedEndpoint {
+    pub class: ModelClass,
+    pub name: String,
+    pub code: String,
+}
+
+/// Whether `base_url` is an `http` or `https` URL with a host and no
+/// credentials, query, or fragment.
+fn base_url_takes(base_url: &str) -> bool {
+    Url::parse(base_url).is_ok_and(|url| {
+        HUB_PROVIDER_SCHEMES.contains(&url.scheme())
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
 }
 
 /// What a hub lends a node for one of its accounts: a subscription's
@@ -750,23 +848,30 @@ pub enum Message {
     /// hub's management, told when a link opens and each time the list
     /// changes. A lease for an account the list no longer names ends with
     /// it, and a node in another tenure takes the list as empty. `providers`
-    /// defines the custom providers the accounts belong to, which hold only
-    /// as long as the list does.
+    /// defines the custom providers the accounts belong to, and `endpoints`
+    /// the hub's decision and embedding endpoints the node may use, which
+    /// hold only as long as the list does.
     HubAccounts {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenure: Option<Locator>,
         accounts: Vec<HubAccount>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         providers: Vec<HubProvider>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        endpoints: Vec<HubEndpoint>,
     },
-    /// The hub-defined providers of the last [`Message::HubAccounts`] that
-    /// the node refused, none once it took them all.
+    /// The hub-defined providers and endpoints of the last
+    /// [`Message::HubAccounts`] that the node refused, none once it took
+    /// them all.
     HubProvidersRefused {
         refused: Vec<RefusedProvider>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        endpoints: Vec<RefusedEndpoint>,
     },
-    /// Asks the hub to lend one of its accounts. `rejected` is the access
-    /// token the provider refused, which the hub renews only while it is
-    /// still the current one.
+    /// Asks the hub to lend one of its accounts, or the key of one of its
+    /// model endpoints when `provider` names a [`ModelClass`]. `rejected`
+    /// is the access token the provider refused, which the hub renews only
+    /// while it is still the current one.
     LeaseRequest {
         request: Locator,
         provider: String,

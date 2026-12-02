@@ -2,7 +2,9 @@
 //! it manages may use. It names accounts and never holds a secret: the
 //! credentials stay in the hub's account store, and a node only ever holds
 //! a lease in memory. `GET` and `PUT /api/nodes/{id}/hub-accounts` read and
-//! replace one node's list, against the revision it was read at.
+//! replace one node's list, against the revision it was read at. The same
+//! file names the hub's model endpoints each node may use, which
+//! [`super::hub_endpoints`] serves.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -18,8 +20,9 @@ use axum::{Extension, Json, Router};
 use caudra_config::providers::{ProvidersConfig, ProvidersFileError};
 use caudra_link::LinkError;
 use caudra_link::control::{
-    HubAccount, HubAccountKind as WireKind, HubProvider, LeaseGrant, LeaseOutcome, LeasedSecret,
-    MAX_CONTROL_MESSAGE, MAX_HUB_PROVIDERS, Message, QuotaWindowReading, RefusedProvider,
+    HubAccount, HubAccountKind as WireKind, HubEndpoint, HubProvider, LeaseGrant, LeaseOutcome,
+    LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_ENDPOINTS, MAX_HUB_PROVIDERS, Message, ModelClass,
+    QuotaWindowReading, RefusedEndpoint, RefusedProvider,
 };
 use caudra_link::identity::{Encoded, Locator};
 use caudra_providers::accounts::hub::{
@@ -36,6 +39,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::task;
 
+use super::hub_endpoints::{self, EndpointAssignment, EndpointExports};
 use super::hub_providers::{self, Exports, HUB_PROVIDERS_PATH};
 use super::lease_work::Lent;
 use super::vault_quota::HubReading;
@@ -73,6 +77,8 @@ const NOT_EXPORTABLE: &str = "This server keeps this custom provider's definitio
 /// What [`unlendable`] says of a Copilot token the hub's own GitHub
 /// sign-in did not get.
 const UNLENDABLE_TOKEN: &str = "token_origin";
+const UNKNOWN_ENDPOINT: &str = "The hub has no model endpoint by that name";
+const UNKNOWN_ENDPOINT_KIND: &str = "unknown_endpoint";
 const TOO_MANY: &str = "The list must fit in one link message. Assign fewer accounts";
 const TOO_MANY_KIND: &str = "too_many_accounts";
 const LIMIT_FIELD: &str = "limit_bytes";
@@ -121,13 +127,51 @@ struct Stored {
     nodes: BTreeMap<String, Given>,
 }
 
-/// The accounts a node was given while it let this hub manage it in the
-/// tenure `tenure`, which hold only while that tenure lasts.
+/// The accounts and model endpoints a node was given while it let this hub
+/// manage it in the tenure `tenure`, which hold only while that tenure
+/// lasts.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Given {
     tenure: Locator,
     assigned: Vec<Assignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    endpoints: Vec<EndpointAssignment>,
+}
+
+impl Given {
+    fn new(tenure: Locator) -> Self {
+        Self {
+            tenure,
+            assigned: Vec::new(),
+            endpoints: Vec::new(),
+        }
+    }
+}
+
+/// Sets what node `id` was given in `tenure` to what `change` makes of it,
+/// from nothing when it was given in another, and takes it all off the
+/// node once it holds nothing or `tenure` is `None`.
+fn give(stored: &mut Stored, id: &str, tenure: Option<&Locator>, change: impl FnOnce(&mut Given)) {
+    let kept = stored
+        .nodes
+        .remove(id)
+        .filter(|given| Some(&given.tenure) == tenure);
+    let Some(tenure) = tenure else {
+        return;
+    };
+    let mut given = kept.unwrap_or_else(|| Given::new(tenure.clone()));
+    change(&mut given);
+    if !given.assigned.is_empty() || !given.endpoints.is_empty() {
+        stored.nodes.insert(id.to_owned(), given);
+    }
+}
+
+/// The hub's custom providers and model endpoints a node last refused.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Refusals {
+    pub providers: Vec<RefusedProvider>,
+    pub endpoints: Vec<RefusedEndpoint>,
 }
 
 /// The tenure in which each node lets this hub manage it, by node id.
@@ -146,8 +190,9 @@ pub(crate) struct HubAccountsStore {
     /// Moves each time a node's accounts change or are taken off it, so a
     /// lease authorized before the change is checked again before it goes.
     generations: Mutex<HashMap<String, u64>>,
-    /// The hub's custom providers each node last refused.
-    refusals: Mutex<HashMap<String, Vec<RefusedProvider>>>,
+    /// The hub's custom providers and model endpoints each node last
+    /// refused.
+    refusals: Mutex<HashMap<String, Refusals>>,
 }
 
 /// One node's latest reading of an account's quota.
@@ -182,19 +227,31 @@ impl HubAccountsStore {
         })
     }
 
-    /// Keeps which of the hub's custom providers node `id` refused last,
-    /// in memory only.
-    pub(crate) fn note_refused(&self, id: &str, mut refused: Vec<RefusedProvider>) {
-        refused.truncate(MAX_HUB_PROVIDERS);
+    /// Keeps which of the hub's custom providers and model endpoints node
+    /// `id` refused last, in memory only.
+    pub(crate) fn note_refused(
+        &self,
+        id: &str,
+        mut providers: Vec<RefusedProvider>,
+        mut endpoints: Vec<RefusedEndpoint>,
+    ) {
+        providers.truncate(MAX_HUB_PROVIDERS);
+        endpoints.truncate(MAX_HUB_ENDPOINTS);
         let mut refusals = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
-        if refused.is_empty() {
+        if providers.is_empty() && endpoints.is_empty() {
             refusals.remove(id);
         } else {
-            refusals.insert(id.to_owned(), refused);
+            refusals.insert(
+                id.to_owned(),
+                Refusals {
+                    providers,
+                    endpoints,
+                },
+            );
         }
     }
 
-    fn refused(&self, id: &str) -> Vec<RefusedProvider> {
+    pub(super) fn refused(&self, id: &str) -> Refusals {
         self.refusals
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -231,6 +288,23 @@ impl HubAccountsStore {
 
     pub(crate) fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    /// Whether node `id` may be lent the key of `class`'s endpoint `name`
+    /// in `tenure`, which no keyless assignment allows.
+    pub(crate) fn allows_endpoint(
+        &self,
+        id: &str,
+        tenure: &Locator,
+        class: ModelClass,
+        name: &str,
+    ) -> bool {
+        self.endpoints(id, Some(tenure))
+            .is_ok_and(|(_, endpoints)| {
+                endpoints
+                    .iter()
+                    .any(|held| !held.keyless && held.class == class && held.name == name)
+            })
     }
 
     /// Whether node `id` may be lent `provider`'s `account` in `tenure`,
@@ -283,14 +357,57 @@ impl HubAccountsStore {
         id: &str,
         tenure: Option<&Locator>,
     ) -> Result<(u64, Vec<Assignment>), StoreError> {
-        let stored = self.read()?;
-        let assigned = stored
+        let (revision, given) = self.given(id, tenure)?;
+        Ok((
+            revision,
+            given.map(|given| given.assigned).unwrap_or_default(),
+        ))
+    }
+
+    /// The store's revision and node `id`'s model endpoints, those it was
+    /// given in `tenure` only, none without one.
+    pub(super) fn endpoints(
+        &self,
+        id: &str,
+        tenure: Option<&Locator>,
+    ) -> Result<(u64, Vec<EndpointAssignment>), StoreError> {
+        let (revision, given) = self.given(id, tenure)?;
+        Ok((
+            revision,
+            given.map(|given| given.endpoints).unwrap_or_default(),
+        ))
+    }
+
+    /// The store's revision and what node `id` was given in `tenure`, from
+    /// one read, nothing without a tenure.
+    fn given(
+        &self,
+        id: &str,
+        tenure: Option<&Locator>,
+    ) -> Result<(u64, Option<Given>), StoreError> {
+        let mut stored = self.read()?;
+        let given = stored
             .nodes
-            .get(id)
-            .filter(|given| Some(&given.tenure) == tenure)
-            .map(|given| given.assigned.clone())
-            .unwrap_or_default();
-        Ok((stored.revision, assigned))
+            .remove(id)
+            .filter(|given| Some(&given.tenure) == tenure);
+        Ok((stored.revision, given))
+    }
+
+    /// Each node's model endpoints, of those given in the tenure `tenures`
+    /// names.
+    pub(super) fn current_endpoints(
+        &self,
+        tenures: &Tenures,
+    ) -> Result<BTreeMap<String, Vec<EndpointAssignment>>, StoreError> {
+        Ok(self
+            .read()?
+            .nodes
+            .into_iter()
+            .filter(|(node, given)| {
+                tenures.get(node) == Some(&given.tenure) && !given.endpoints.is_empty()
+            })
+            .map(|(node, given)| (node, given.endpoints))
+            .collect())
     }
 
     /// Each node's accounts, of those given in the tenure `tenures` names.
@@ -301,6 +418,7 @@ impl HubAccountsStore {
             .into_iter()
             .filter(|(node, given)| tenures.get(node) == Some(&given.tenure))
             .map(|(node, given)| (node, given.assigned))
+            .filter(|(_, assigned)| !assigned.is_empty())
             .collect())
     }
 
@@ -338,20 +456,9 @@ impl HubAccountsStore {
             if stored.revision != expected {
                 return None;
             }
-            match tenure.filter(|_| !assigned.is_empty()) {
-                Some(tenure) => {
-                    stored.nodes.insert(
-                        id.to_owned(),
-                        Given {
-                            tenure: tenure.clone(),
-                            assigned: assigned.clone(),
-                        },
-                    );
-                }
-                None => {
-                    stored.nodes.remove(id);
-                }
-            }
+            give(stored, id, tenure, |given| {
+                given.assigned = assigned.clone()
+            });
             Some(())
         })?;
         if saved.is_some() {
@@ -364,7 +471,35 @@ impl HubAccountsStore {
         Ok(saved)
     }
 
-    /// Takes every account off node `id`, as a revoke does.
+    /// Replaces node `id`'s model endpoints with `endpoints`, given in
+    /// `tenure`, when the store is still at `expected`, answering the new
+    /// revision, `None` when it moved on. No endpoints need no tenure.
+    pub(super) fn replace_endpoints(
+        &self,
+        id: &str,
+        expected: u64,
+        tenure: Option<&Locator>,
+        mut endpoints: Vec<EndpointAssignment>,
+    ) -> Result<Option<u64>, StoreError> {
+        endpoints.sort();
+        endpoints.dedup();
+        let saved = self.update(|stored| {
+            if stored.revision != expected {
+                return None;
+            }
+            give(stored, id, tenure, |given| {
+                given.endpoints = endpoints.clone()
+            });
+            Some(())
+        })?;
+        if saved.is_some() {
+            self.moved_on(id);
+        }
+        Ok(saved)
+    }
+
+    /// Takes every account and model endpoint off node `id`, as a revoke
+    /// does.
     pub(crate) fn forget(&self, id: &str) -> Result<(), StoreError> {
         self.forget_unless(id, None)
     }
@@ -451,6 +586,9 @@ pub(super) struct Lending {
     pub keys: BTreeMap<(String, String), String>,
     /// The hub's own custom providers `accounts` belong to.
     pub providers: Vec<HubProvider>,
+    /// The hub's model endpoints the node may use, whose key digests
+    /// `keys` holds by class and name.
+    pub endpoints: Vec<HubEndpoint>,
 }
 
 /// What node `id` may use now, as its links tell it: nothing while this
@@ -459,7 +597,9 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
     let Some(tenure) = managed_in(links, id)? else {
         return Ok(Lending::default());
     };
-    let (_, assigned) = links.hub_accounts.assigned(id, Some(&tenure))?;
+    let (_, given) = links.hub_accounts.given(id, Some(&tenure))?;
+    let (assigned, endpoints) =
+        given.map_or_else(Default::default, |given| (given.assigned, given.endpoints));
     let stored = vault(&links.store)?;
     let exports = Exports::read()?;
     let mut lending = Lending {
@@ -485,6 +625,18 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
         });
     }
     lending.providers = definitions(&lending.accounts, &exports);
+    let endpoint_exports = EndpointExports::read(&links.store)?;
+    for held in &endpoints {
+        if let Some((endpoint, digest)) = endpoint_exports.lendable(held) {
+            if let Some(digest) = digest {
+                lending.keys.insert(
+                    (held.class.as_str().to_owned(), held.name.clone()),
+                    digest.to_owned(),
+                );
+            }
+            lending.endpoints.push(endpoint.clone());
+        }
+    }
     Ok(lending)
 }
 
@@ -522,7 +674,7 @@ fn definitions(accounts: &[HubAccount], exports: &Exports) -> Vec<HubProvider> {
 
 /// The tenure in which each paired node lets this hub manage it, as it
 /// last told.
-fn tenures(links: &LinkHub) -> Result<Tenures, LinkError> {
+pub(super) fn tenures(links: &LinkHub) -> Result<Tenures, LinkError> {
     Ok(links
         .pairing
         .registry
@@ -538,10 +690,14 @@ pub(super) fn managed_in(links: &LinkHub, id: &str) -> Result<Option<Locator>, L
     Ok(tenures(links)?.remove(id))
 }
 
-/// Whether node `id`'s list of `assigned` fits in one control message, with
-/// each account told as the kind that takes the most room, so a change of
-/// kind never pushes it over.
-pub(super) fn fits(assigned: &[Assignment], exports: &Exports) -> bool {
+/// Whether node `id`'s list of `assigned` and `endpoints` fits in one
+/// control message, with each account told as the kind that takes the most
+/// room, so a change of kind never pushes it over.
+pub(super) fn fits(
+    assigned: &[Assignment],
+    exports: &Exports,
+    endpoints: Vec<HubEndpoint>,
+) -> bool {
     let accounts: Vec<HubAccount> = assigned
         .iter()
         .map(|held| HubAccount {
@@ -552,10 +708,12 @@ pub(super) fn fits(assigned: &[Assignment], exports: &Exports) -> bool {
         .collect();
     let providers = definitions(&accounts, exports);
     providers.len() <= MAX_HUB_PROVIDERS
+        && endpoints.len() <= MAX_HUB_ENDPOINTS
         && Message::HubAccounts {
             tenure: Some(MEASURED_TENURE),
             accounts,
             providers,
+            endpoints,
         }
         .encode()
         .is_ok()
@@ -593,6 +751,9 @@ pub(super) fn lend(
     account: &str,
     rejected: Option<&LeasedSecret>,
 ) -> LeaseOutcome {
+    if let Some(class) = ModelClass::of(provider) {
+        return hub_endpoints::lend(links, id, class, account);
+    }
     let refused = |code: &str| LeaseOutcome::Refused {
         code: code.to_owned(),
     };
@@ -855,7 +1016,7 @@ async fn refresh_fleet(
     StatusCode::ACCEPTED.into_response()
 }
 
-fn unreadable(error: &dyn Display) -> Response {
+pub(super) fn unreadable(error: &dyn Display) -> Response {
     tracing::error!(%error, "could not read the hub's accounts");
     refused(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -872,6 +1033,9 @@ pub(super) enum Failure {
     NotManaging,
     /// Why, as [`unlendable`] says it.
     NotLeasable(&'static str),
+    UnknownEndpoint,
+    /// Why, as [`EndpointExports`] says it.
+    EndpointNotLendable(&'static str),
     TooMany,
     Unreadable(String),
 }
@@ -895,6 +1059,16 @@ impl IntoResponse for Failure {
                     NOT_EXPORTABLE
                 },
                 NOT_LEASABLE_KIND,
+            ),
+            Self::UnknownEndpoint => refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                UNKNOWN_ENDPOINT,
+                UNKNOWN_ENDPOINT_KIND,
+            ),
+            Self::EndpointNotLendable(reason) => refused(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                hub_endpoints::unlendable_message(reason),
+                reason,
             ),
             Self::TooMany => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -982,7 +1156,9 @@ async fn replace(
                     return Err(Failure::NotLeasable(reason));
                 }
             }
-            if !fits(&assigned, &exports) {
+            let (_, endpoints) = links.hub_accounts.endpoints(&id, tenure.as_ref())?;
+            let endpoints = EndpointExports::read(&links.store)?.lendable_all(&endpoints);
+            if !fits(&assigned, &exports, endpoints) {
                 return Err(Failure::TooMany);
             }
             let count = assigned.len();
@@ -1010,7 +1186,7 @@ fn answer(answered: Result<Result<HubAccountsReply, Failure>, LinkError>) -> Res
     }
 }
 
-fn known_node(links: &LinkHub, id: &str) -> Result<(), Failure> {
+pub(super) fn known_node(links: &LinkHub, id: &str) -> Result<(), Failure> {
     links
         .pairing
         .registry
@@ -1070,7 +1246,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubAccountsReply, Failure> {
         revision: revision.to_string(),
         managed: tenures.contains_key(id),
         accounts,
-        refused: links.hub_accounts.refused(id),
+        refused: links.hub_accounts.refused(id).providers,
     })
 }
 

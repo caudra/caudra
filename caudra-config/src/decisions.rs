@@ -964,6 +964,7 @@ impl DecisionEndpointDef {
             protocol: self.protocol.clone(),
             allow_http,
             images: self.images,
+            lent: false,
         };
         endpoint.validate()?;
         Ok(endpoint)
@@ -998,6 +999,9 @@ pub struct DecisionEndpoint {
     pub allow_http: bool,
     /// `None` sends images when the protocol takes them.
     pub images: Option<bool>,
+    /// Lent by the hub that manages this machine, so its key comes only
+    /// from the hub's lease, never from this machine's keys or variables.
+    pub lent: bool,
 }
 
 impl DecisionEndpoint {
@@ -1083,6 +1087,7 @@ impl DecisionEndpoint {
             api_key_env: None,
             allow_http: false,
             images: None,
+            lent: false,
         }
     }
 

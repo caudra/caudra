@@ -2393,6 +2393,7 @@ mod connect;
 mod directory;
 mod headless;
 mod hub_accounts;
+mod hub_endpoints;
 mod limits;
 #[cfg(unix)]
 mod mail;

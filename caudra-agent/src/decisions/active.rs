@@ -32,9 +32,10 @@ pub fn resolve_decision_endpoint(
         .transpose()?)
 }
 
-/// `config` with the active endpoint injected. `providers` is only read when
-/// an endpoint is active. An active name whose table is gone turns decisions
-/// off with a warning naming it.
+/// `config` with the active endpoint injected: the node's own of that name,
+/// else the one the managing hub lends now with its key. `providers` is only read when an
+/// endpoint is active. An active name neither defines turns decisions off
+/// with a warning naming it.
 pub fn resolve_active_decisions(
     config: &DecisionsConfig,
     state_dir: &StateDir,
@@ -42,9 +43,12 @@ pub fn resolve_active_decisions(
 ) -> Result<DecisionsConfig, DecisionsError> {
     let endpoint = match read_active_decision_endpoint(state_dir) {
         Some(name) => {
-            let endpoint = resolve_decision_endpoint(&providers(), &name)?;
+            let endpoint = match resolve_decision_endpoint(&providers(), &name)? {
+                Some(own) => Some(own),
+                None => named_endpoints::lent_in_use::<DecisionEndpoints>(&name),
+            };
             if endpoint.is_none() {
-                warn!(endpoint = %name, "active decision endpoint is not in providers.toml; decisions are off");
+                warn!(endpoint = %name, "active decision endpoint is neither in providers.toml nor lent by a hub with its key; decisions are off");
             }
             endpoint
         }
@@ -53,11 +57,17 @@ pub fn resolve_active_decisions(
     Ok(config.clone().with_endpoint(endpoint))
 }
 
-/// The saved key for `endpoint`, else the global value of its `api_key_env`.
+/// The key `endpoint` sends: for one the hub lends, its lease alone, else
+/// the saved key, else the global value of its `api_key_env`.
 pub fn endpoint_api_key(
     endpoint: &DecisionEndpoint,
     state_dir: &StateDir,
 ) -> Result<Option<ApiKey>, DecisionsError> {
+    if endpoint.lent {
+        return Ok(named_endpoints::lent_api_key::<DecisionEndpoints>(
+            &endpoint.name,
+        )?);
+    }
     let stored = load_decision_credentials(state_dir, &endpoint.name)?;
     Ok(endpoint.api_key(stored.map(|credentials| credentials.api_key))?)
 }

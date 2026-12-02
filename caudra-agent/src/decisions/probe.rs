@@ -13,7 +13,7 @@ use super::{DecisionsError, http_client};
 
 /// How long a connection test waits for its answer.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
-const TEST_QUESTION: &str = "statement_is_true";
+pub(super) const TEST_QUESTION: &str = "statement_is_true";
 const TEST_STATEMENT: &str = "Paris is the capital of France.";
 const TEST_INSTRUCTIONS: &str = "Is the sentence in `statement` true?";
 
@@ -57,7 +57,7 @@ pub async fn test_decision_endpoint(
     Ok(result?)
 }
 
-fn test_request(model: &str) -> DecisionRequest {
+pub(super) fn test_request(model: &str) -> DecisionRequest {
     DecisionRequest {
         model: model.into(),
         state: json!({"statement": TEST_STATEMENT}),
@@ -75,7 +75,7 @@ fn test_request(model: &str) -> DecisionRequest {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::{self, Receiver};
@@ -98,7 +98,9 @@ mod tests {
     const STATUS_UNAUTHORIZED: u16 = 401;
     const REFUSED: &str = "this key was refused:";
 
-    fn serve(status: u16, body: &str) -> (String, Receiver<String>) {
+    /// A server that answers one request with `status` and `body`, at the
+    /// base URL it returns, and hands over the request it read.
+    pub(in crate::decisions) fn serve(status: u16, body: &str) -> (String, Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let reply = format!(

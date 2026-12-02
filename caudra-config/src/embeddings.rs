@@ -195,6 +195,9 @@ pub struct EmbeddingEndpoint {
     pub dimensions: Option<u32>,
     pub api_key_env: Option<String>,
     pub allow_http: bool,
+    /// Lent by the hub that manages this machine, so its key comes only
+    /// from the hub's lease, never from this machine's keys or variables.
+    pub lent: bool,
 }
 
 impl EmbeddingEndpointDef {
@@ -234,6 +237,7 @@ impl EmbeddingEndpointDef {
             dimensions: self.dimensions,
             api_key_env: self.api_key_env.clone(),
             allow_http: self.allow_http.unwrap_or(false),
+            lent: false,
         })
     }
 

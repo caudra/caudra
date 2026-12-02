@@ -12,6 +12,7 @@ mod dial;
 mod directory;
 mod headless;
 mod hub_accounts;
+mod hub_endpoints;
 mod hub_leases;
 mod hub_providers;
 mod lease_work;
@@ -807,28 +808,36 @@ impl LinkHub {
             match blocking(move || hub_accounts::lent_to(&links, &node)).await {
                 Ok(Ok(lending)) if told.as_ref() != Some(&lending) => {
                     let before = told.take().unwrap_or_default();
-                    let withdrawn = before.accounts.iter().filter(|held| {
+                    let accounts = before.accounts.iter().filter_map(|held| {
                         let key = (held.provider.clone(), held.account.clone());
-                        !lending.accounts.contains(held)
-                            || lending.keys.get(&key) != before.keys.get(&key)
+                        (!lending.accounts.contains(held)
+                            || lending.keys.get(&key) != before.keys.get(&key))
+                        .then_some(key)
                     });
-                    let messages = withdrawn
-                        .map(|held| Message::LeaseRevoked {
-                            provider: held.provider.clone(),
-                            account: held.account.clone(),
-                        })
+                    let endpoints = before.endpoints.iter().filter_map(|held| {
+                        let key = (held.class.as_str().to_owned(), held.name.clone());
+                        (held.keyed
+                            && (!lending.endpoints.contains(held)
+                                || lending.keys.get(&key) != before.keys.get(&key)))
+                        .then_some(key)
+                    });
+                    let messages = accounts
+                        .chain(endpoints)
+                        .map(|(provider, account)| Message::LeaseRevoked { provider, account })
                         .chain(
                             (before.accounts != lending.accounts
                                 || before.tenure != lending.tenure
-                                || before.providers != lending.providers)
+                                || before.providers != lending.providers
+                                || before.endpoints != lending.endpoints)
                                 .then(|| Message::HubAccounts {
                                     tenure: lending.tenure.clone(),
                                     accounts: lending.accounts.clone(),
                                     providers: lending.providers.clone(),
+                                    endpoints: lending.endpoints.clone(),
                                 }),
                         );
-                    if lending.providers.is_empty() {
-                        self.hub_accounts.note_refused(id, Vec::new());
+                    if lending.providers.is_empty() && lending.endpoints.is_empty() {
+                        self.hub_accounts.note_refused(id, Vec::new(), Vec::new());
                     }
                     for message in messages {
                         if let Err(error) = link.link.control().send(message) {
@@ -1485,8 +1494,8 @@ impl LinkHub {
                     });
                     Ok(())
                 }
-                Ok(Message::HubProvidersRefused { refused }) => {
-                    self.hub_accounts.note_refused(id, refused);
+                Ok(Message::HubProvidersRefused { refused, endpoints }) => {
+                    self.hub_accounts.note_refused(id, refused, endpoints);
                     Ok(())
                 }
                 Ok(Message::QuotaReading {
