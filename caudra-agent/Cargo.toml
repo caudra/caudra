@@ -14,6 +14,7 @@ caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
 caudra-decision = { workspace = true }
 caudra-diff = { workspace = true }
+caudra-engine = { workspace = true }
 caudra-files = { workspace = true }
 caudra-otel = { workspace = true }
 caudra-emil = { workspace = true }
@@ -83,9 +84,6 @@ unicode-normalization = { workspace = true }
 tempfile = { workspace = true }
 shell-words = { workspace = true }
 workspace-hack.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }

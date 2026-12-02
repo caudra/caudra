@@ -80,31 +80,70 @@ struct RequestHead<J> {
     job: J,
 }
 
-/// The places for an engine's processes that run at once.
+/// The places for an engine's processes that run at once, some of them kept for jobs that take
+/// any place.
 pub struct Slots {
     max: usize,
-    running: Mutex<usize>,
+    reserved: usize,
+    running: Mutex<Running>,
     ended: Condvar,
 }
 
+/// How many places are taken, and how many of them by jobs that leave the reserved ones free.
+struct Running {
+    all: usize,
+    unreserved: usize,
+}
+
 /// A place among [`Slots`], given back when dropped.
-pub struct Slot<'a>(&'a Slots);
+pub struct Slot<'a> {
+    slots: &'a Slots,
+    unreserved: bool,
+}
 
 impl Slots {
     pub const fn new(max: usize) -> Self {
+        Self::reserving(max, 0)
+    }
+
+    /// `max` places, `reserved` of them only for jobs that take any place with [`Self::take`].
+    pub const fn reserving(max: usize, reserved: usize) -> Self {
         Self {
             max,
-            running: Mutex::new(0),
+            reserved,
+            running: Mutex::new(Running {
+                all: 0,
+                unreserved: 0,
+            }),
             ended: Condvar::new(),
         }
     }
 
-    /// A place once one is free, refused as [`EngineError::Busy`] when none is within `wait`, or
+    /// Any place once one is free, refused as [`EngineError::Busy`] when none is within `wait`, or
     /// as [`EngineError::Cancelled`] once `stop` answers true.
     pub fn take(&self, wait: Duration, stop: &dyn Fn() -> bool) -> Result<Slot<'_>, EngineError> {
+        self.claim(false, wait, stop)
+    }
+
+    /// A place that leaves the reserved ones free, once one is, refused as [`Self::take`] refuses.
+    pub fn take_unreserved(
+        &self,
+        wait: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Slot<'_>, EngineError> {
+        self.claim(true, wait, stop)
+    }
+
+    fn claim(
+        &self,
+        unreserved: bool,
+        wait: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Slot<'_>, EngineError> {
         let deadline = Instant::now() + wait;
+        let unreserved_max = self.max.saturating_sub(self.reserved);
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        while *running >= self.max {
+        while running.all >= self.max || (unreserved && running.unreserved >= unreserved_max) {
             if stop() {
                 return Err(EngineError::Cancelled);
             }
@@ -118,19 +157,25 @@ impl Slots {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        *running += 1;
-        Ok(Slot(self))
+        running.all += 1;
+        running.unreserved += usize::from(unreserved);
+        Ok(Slot {
+            slots: self,
+            unreserved,
+        })
     }
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        *self
-            .0
+        let mut running = self
+            .slots
             .running
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) -= 1;
-        self.0.ended.notify_one();
+            .unwrap_or_else(PoisonError::into_inner);
+        running.all -= 1;
+        running.unreserved -= usize::from(self.unreserved);
+        self.slots.ended.notify_all();
     }
 }
 
@@ -320,12 +365,32 @@ fn held<E: EngineProcess>(
     parts: &[&[u8]],
     stop: &dyn Fn() -> bool,
 ) -> Response<E> {
+    held_with::<E>(command, &E::SPEC.limits, job, parts, stop)
+}
+
+/// Runs `job` in the child process `command` starts, held to `limits` but never past its spec's
+/// own, in a place the caller holds, and ends it once `stop` answers true.
+pub fn held_with<E: EngineProcess>(
+    command: Command,
+    limits: &Limits,
+    job: E::Job,
+    parts: &[&[u8]],
+    stop: &dyn Fn() -> bool,
+) -> Response<E> {
     if stop() {
         return Err(EngineError::Cancelled.into());
     }
-    let limits = &E::SPEC.limits;
-    let head = request::<E>(limits, job)?;
-    exchange::<E>(command, limits, &head, parts, stop)
+    let limits = within(limits, &E::SPEC.limits);
+    let head = request::<E>(&limits, job)?;
+    exchange::<E>(command, &limits, &head, parts, stop)
+}
+
+/// `limits`, each lowered to `ceiling`'s where it is past it.
+fn within(limits: &Limits, ceiling: &Limits) -> Limits {
+    Limits {
+        time: limits.time.min(ceiling.time),
+        memory: limits.memory.min(ceiling.memory),
+    }
 }
 
 /// Runs `job` on `parts` in a child process that `command` starts, held to `limits`, for tests.
@@ -492,7 +557,7 @@ fn failed(error: impl ToString) -> EngineError {
 
 /// The command that starts this binary's engine of `E`. On Linux it names the running binary
 /// itself, which still works once the file on disk was replaced or deleted.
-fn own_command<E: EngineProcess>() -> Result<Command, EngineError> {
+pub fn own_command<E: EngineProcess>() -> Result<Command, EngineError> {
     Ok(engine_command::<E>(executable()?))
 }
 
@@ -556,10 +621,20 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::MEBIBYTE;
 
     const BINARY: &str = "caudra";
     const MISSING_INTERPRETER: &str = "#!/nonexistent/interpreter\n";
     const MAX_ENGINES: usize = 2;
+    const RESERVED: usize = 1;
+    const CEILING: Limits = Limits {
+        time: Duration::from_secs(30),
+        memory: 1024 * MEBIBYTE,
+    };
+    const SHORTER: Duration = Duration::from_secs(1);
+    const LONGER: Duration = Duration::from_secs(60);
+    const SMALLER: u64 = 128 * MEBIBYTE;
+    const LARGER: u64 = 2048 * MEBIBYTE;
     const STOP_AFTER: Duration = Duration::from_millis(100);
     const LONG_WAIT: Duration = Duration::from_secs(600);
     /// How long a job stopped while it waits may take to end: far less than [`LONG_WAIT`], even
@@ -608,6 +683,45 @@ mod tests {
         slots.take(Duration::ZERO, &never).unwrap();
     }
 
+    /// Jobs that leave the reserved place free never take it, and one that takes any place finds
+    /// it while they hold every other.
+    #[test]
+    fn a_reserved_place_stays_free_for_a_job_that_takes_any() {
+        let slots = Slots::reserving(MAX_ENGINES, RESERVED);
+        let unreserved: Vec<Slot> = (0..MAX_ENGINES - RESERVED)
+            .map(|_| slots.take_unreserved(Duration::ZERO, &never).unwrap())
+            .collect();
+        assert_eq!(
+            slots.take_unreserved(Duration::ZERO, &never).err(),
+            Some(EngineError::Busy)
+        );
+        let any = slots.take(Duration::ZERO, &never).unwrap();
+        assert_eq!(
+            slots.take(Duration::ZERO, &never).err(),
+            Some(EngineError::Busy)
+        );
+        drop(any);
+        assert_eq!(
+            slots.take_unreserved(Duration::ZERO, &never).err(),
+            Some(EngineError::Busy)
+        );
+        drop(unreserved);
+        slots.take_unreserved(Duration::ZERO, &never).unwrap();
+    }
+
+    #[test_case(SHORTER, SMALLER, SHORTER, SMALLER ; "within_its_spec")]
+    #[test_case(LONGER, LARGER, CEILING.time, CEILING.memory ; "past_its_spec")]
+    #[test_case(LONGER, SMALLER, CEILING.time, SMALLER ; "partly_past_its_spec")]
+    fn a_job_is_held_to_no_more_than_its_spec_allows(
+        time: Duration,
+        memory: u64,
+        held_time: Duration,
+        held_memory: u64,
+    ) {
+        let held = within(&Limits { time, memory }, &CEILING);
+        assert_eq!((held.time, held.memory), (held_time, held_memory));
+    }
+
     /// A job stopped while every place is taken stops waiting at once, long before the time it
     /// may wait.
     #[test]
@@ -630,7 +744,7 @@ mod tests {
         use test_case::test_case;
 
         use super::*;
-        use crate::engine::frame::{Layout, MAGIC_START};
+        use crate::frame::{Layout, MAGIC_START};
 
         const STACK_BYTES: usize = 64 * 1024 * 1024;
         static SLOTS: Slots = Slots::new(MAX_ENGINES);

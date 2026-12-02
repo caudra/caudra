@@ -113,6 +113,7 @@ members = [
   "caudra-docgen",
   "caudra-docs",
   "caudra-emil",
+  "caudra-engine",
   "caudra-files",
   "caudra-grab",
   "caudra-h3",
@@ -226,6 +227,7 @@ caudra-language = { path = "caudra-language" }
 caudra-link = { path = "caudra-link" }
 caudra-markdown = { path = "caudra-markdown" }
 caudra-emil = { path = "caudra-emil" }
+caudra-engine = { path = "caudra-engine" }
 caudra-mattpocock = { path = "caudra-mattpocock" }
 caudra-mobile-transport = { path = "caudra-mobile-transport" }
 caudra-models = { path = "caudra-models" }

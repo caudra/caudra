@@ -64,7 +64,7 @@ impl From<io::Error> for FrameError {
 
 /// What tells this build's frames from another's: its version and commit.
 pub fn stamp() -> &'static str {
-    caudra_config::user_agent()
+    caudra_proxy::user_agent()
 }
 
 /// Writes a frame of this build in `layout` holding `head` and `parts`.
