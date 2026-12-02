@@ -1,7 +1,7 @@
 //! The query index over a graph document.
 //!
 //! [`GraphIndex`] is what the graph engine asks: read-only GQL, bounded traversals and BM25 label
-//! search. The index holds objects and links only (SPEC-v1): claims, sources, notes and reviews
+//! search. The index holds objects and links only (`adr/graph-documents.md` §2): claims, sources, notes and reviews
 //! are the document's own to answer through [`caudra_graph::Timeline`]. The `.cgraph` file stays
 //! the only record, so an index is built from a [`Document`], patched as the document changes, and
 //! thrown away after any error. [`GrafeoIndex`] is the one implementation, on Grafeo.

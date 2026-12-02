@@ -1,4 +1,4 @@
-//! Bitemporal reading of a document (SPEC-v1 decision 4).
+//! Bitemporal reading of a document (`adr/graph-documents.md` §5).
 //!
 //! Valid time is the half-open `[valid_from, valid_to)` of a claim or link; a date bound is the
 //! first instant of that day in UTC. Known time is the receipt `recorded_at`: a [`View`] with a

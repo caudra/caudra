@@ -1,4 +1,4 @@
-//! The open-world validator (SPEC-v1 decision 4, the catalogue in the S4 MODEL.md).
+//! The open-world validator (`adr/graph-documents.md` §5).
 //!
 //! Unknown kinds, types, link types and props warn, so an agent can record a relation before
 //! the schema catches up. Broken ids, dangling instance references, wrong shapes, bad values,

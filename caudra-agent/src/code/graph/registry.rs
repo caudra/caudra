@@ -42,7 +42,8 @@ pub const BUDGET: u64 = 2048 * MEBIBYTE;
 pub const IDLE_TIME: Duration = Duration::from_secs(10 * 60);
 /// How long a call waits for its graph's engine, or for room for it, before it is refused.
 pub const ADMISSION_TIME: Duration = Duration::from_secs(30);
-/// How long a load may take. S2 measured the core of a 15 MB graph ready in 0.4 s from spawn.
+/// How long a load may take. A trial measured a 15 MB graph ready in 0.4 s from spawn
+/// (`adr/graph-documents.md` §7).
 pub const LOAD_TIME: Duration = Duration::from_secs(60);
 /// The CPU time an engine may spend, its load included, before the next call starts another.
 pub const LIFETIME_CPU: Duration = Duration::from_secs(10 * 60);

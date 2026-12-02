@@ -1,5 +1,5 @@
 //! Patches, applied in the process that writes the file: typed upserts and removals on a
-//! document, stamped as SPEC-v1 asks every record the host writes, then checked by the
+//! document, stamped as `adr/graph-documents.md` §5 asks of every record the host writes, then checked by the
 //! validator against what the file held before.
 
 use std::collections::{BTreeMap, HashSet};
@@ -17,7 +17,7 @@ const BATCH: &str = "batch";
 const BATCH_PREFIX: &str = "b";
 /// Records the file keeps once written: their changes are `review` records.
 const IMMUTABLE: [Kind; 3] = [Kind::Claim, Kind::Review, Kind::Note];
-/// Crockford's base 32 in lowercase, which SPEC-v1's generated ids write a ULID in.
+/// Crockford's base 32 in lowercase, which generated ids write a ULID in (`adr/graph-documents.md` §4).
 const ULID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const ULID_CHARS: u32 = 26;
 const ULID_TIME_BITS: u32 = 48;
@@ -157,7 +157,7 @@ fn kind_for(asked: Option<&str>, existing: Option<&Record>) -> Result<Option<Kin
     }
 }
 
-/// The kind an id's prefix names, as SPEC-v1's generated ids and the presets write them.
+/// The kind an id's prefix names, as generated ids and the presets write them.
 fn kind_of_id(id: &str) -> Option<Kind> {
     let (prefix, _) = id.split_once(['_', ':'])?;
     Some(match prefix {
