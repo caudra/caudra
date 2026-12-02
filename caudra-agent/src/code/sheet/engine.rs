@@ -84,8 +84,9 @@ impl EngineProcess for Sheets {
         panicked: PANICKED,
     };
 
-    fn answer(job: Job, workbooks: &[&[u8]]) -> engine::Response<Self> {
-        answer(job, workbooks).map(|(answer, workbook)| (answer, workbook.into_iter().collect()))
+    fn answer(job: Job, workbooks: Vec<Vec<u8>>) -> engine::Response<Self> {
+        let workbooks: Vec<&[u8]> = workbooks.iter().map(Vec::as_slice).collect();
+        answer(job, &workbooks).map(|(answer, workbook)| (answer, workbook.into_iter().collect()))
     }
 }
 

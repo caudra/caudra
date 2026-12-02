@@ -7,9 +7,9 @@
 //! process with a time and memory cap: a limit here bounds what a call asks for, not how long
 //! hayro takes.
 //!
-//! Positions and sizes are in PDF points (1/72 inch) on the page as displayed: the origin is the
-//! page's top-left corner after its `/Rotate`, x grows to the right and y grows downwards. Pages
-//! are numbered from 1.
+//! Positions and sizes are in PDF points (1/72 inch) on the page as displayed: scaled by the
+//! page's `/UserUnit`, the origin is its top-left corner after its `/Rotate`, x grows to the right
+//! and y grows downwards. Pages are numbered from 1.
 
 mod diff;
 mod fonts;
@@ -23,12 +23,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use workcell_pdf_text::OpenError;
 
-pub use diff::{Diff, DiffBox, DiffOptions, PageDiff, PagePair, TextChange, diff};
+pub use diff::{
+    Diff, DiffBox, DiffOptions, MAX_CHANGE_CHARS, MAX_DIFF_TEXT_BYTES, PageDiff, PagePair,
+    PageSize, TextChange, diff,
+};
 pub use fonts::FontInfo;
 pub use images::{ImageFormat, PageImage, images};
 pub use info::{Info, Metadata, OutlineEntry, PageInfo, info};
-pub use render::{RenderOptions, RenderedPage, render};
-pub use text::{Block, PageText, Run, TextOptions, text};
+pub use render::{RenderOptions, RenderPages, RenderedPage, render};
+pub use text::{Block, PageText, Run, TextOptions, TextPages, text};
 
 const MEBIBYTE: u64 = 1024 * 1024;
 /// The largest PDF file read.
@@ -56,6 +59,8 @@ pub const MAX_DIFF_PAGES: usize = 200;
 const POINTS_PER_INCH: f32 = 72.0;
 /// Positions and sizes are rounded to this many steps per point.
 const ROUNDING: f64 = 100.0;
+/// Shares are rounded to this many steps.
+const RATIO_ROUNDING: f64 = 1_000_000.0;
 
 /// Why a PDF could not be read as asked.
 #[derive(Clone, Debug, Error, PartialEq, Serialize, Deserialize)]
@@ -119,7 +124,7 @@ impl From<OpenError> for PdfError {
 }
 
 /// Opens `bytes` within [`MAX_INPUT_BYTES`] and [`MAX_PAGES`].
-fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
+fn open(bytes: Vec<u8>) -> Result<Pdf, PdfError> {
     let size = bytes.len() as u64;
     if size > MAX_INPUT_BYTES {
         return Err(PdfError::TooLarge {
@@ -127,7 +132,7 @@ fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
             limit: MAX_INPUT_BYTES,
         });
     }
-    let pdf = workcell_pdf_text::open(bytes.to_vec())?;
+    let pdf = workcell_pdf_text::open(bytes)?;
     let pages = pdf.pages().len();
     if pages > MAX_PAGES {
         return Err(PdfError::TooManyPages {
@@ -142,6 +147,12 @@ fn open(bytes: &[u8]) -> Result<Pdf, PdfError> {
 /// none are named; at most `limit` of them.
 fn selected(pages: Option<&[usize]>, count: usize, limit: usize) -> Result<Vec<usize>, PdfError> {
     let indices: Vec<usize> = match pages {
+        None if count > limit => {
+            return Err(PdfError::TooManyPages {
+                pages: count,
+                limit,
+            });
+        }
         None => (0..count).collect(),
         Some(pages) => pages
             .iter()
@@ -173,6 +184,12 @@ fn count_output(total: &mut u64, bytes: usize) -> Result<(), PdfError> {
 
 fn round(value: f64) -> f64 {
     (value * ROUNDING).round() / ROUNDING
+}
+
+/// `ratio`, a share from 0 to 1, rounded finely enough that a change of a few points on a page
+/// still shows.
+fn round_ratio(ratio: f64) -> f64 {
+    (ratio * RATIO_ROUNDING).round() / RATIO_ROUNDING
 }
 
 fn scale(ppi: f32) -> f32 {

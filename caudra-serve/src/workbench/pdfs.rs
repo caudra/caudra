@@ -1,8 +1,8 @@
 //! The visual diff of two PDFs a viewer already holds, such as the sides of a git diff or of two
-//! files compared: pages aligned by their text, each pair's text changes, and boxes around the
-//! areas that changed, in points from the page's top-left corner. The PDF engine's bounded child
-//! process compares them, off the async runtime and with no claim on a worktree. Nothing is
-//! stored.
+//! files compared: pages aligned by their text with each side's size, each pair's text changes,
+//! and boxes around the areas that changed, in points from the page's top-left corner as
+//! displayed. The PDF engine's bounded child process compares them, off the async runtime and
+//! with no claim on a worktree, and bounds the text changes. Nothing is stored.
 //!
 //! A request's body is the old PDF's bytes, as many as `old_bytes` says, then the new PDF's.
 
@@ -32,14 +32,9 @@ pub(super) const MAX_SIDE_BYTES: u64 = 64 * MEBIBYTE;
 /// The diffs that hold their bodies at once: as many as the PDF engines this process runs.
 pub(super) const MAX_DIFFS: usize = 2;
 const DIFF_WAIT: Duration = Duration::from_secs(5);
-/// The most characters a text change keeps of either of its sides.
-pub(super) const MAX_CHANGE_CHARS: usize = 400;
-/// The most bytes of text changes a reply carries, over all its pages. The rest count as omitted.
-pub(super) const MAX_TEXT_BYTES: usize = MEBIBYTE as usize;
 /// How far into a file its `%PDF-` header may start, as readers allow.
 const HEADER_REACH: usize = 1024;
 const PDF_HEADER: &[u8] = b"%PDF-";
-const SHORTENED: char = '…';
 pub(super) const DIFFS_BUSY: &str = "Too many PDFs are being compared. Try again in a moment";
 pub(super) const BODY_TOO_SLOW: &str = "The PDFs took too long to arrive. Try again";
 const BODY_CUT: &str = "The PDFs did not arrive whole. Try again";
@@ -49,6 +44,7 @@ pub(super) const NEW_NOT_PDF: &str = "After: the file is not a PDF";
 pub(super) const NOT_COMPARED: &str = "The PDFs could not be compared";
 const DIFF_FAILED: &str =
     "The PDFs could not be compared. Try again, and see the server log if it keeps failing";
+pub(super) const TOO_COMPLEX: &str = "These PDFs are too large or complex to compare here";
 
 static DIFFS: Semaphore = Semaphore::const_new(MAX_DIFFS);
 
@@ -111,14 +107,15 @@ pub(super) async fn diff(
     let stopped = Arc::clone(&ended.0);
     let diff = blocking_with(permit, move || {
         let (old, new) = body.split_at(split);
-        Engine::current().diff(old, new, DiffOptions::default(), &|| {
-            stopped.load(Ordering::Relaxed)
-        })
+        let stop = || stopped.load(Ordering::Relaxed);
+        Engine::current()
+            .place(&stop)?
+            .diff(old, new, DiffOptions::default(), &stop)
     })
     .await
     .map_err(failed)?
     .map_err(refused)?;
-    Ok(Json(bounded(diff)))
+    Ok(Json(diff))
 }
 
 /// `body` whole, refused once it passes `limit` bytes.
@@ -127,10 +124,10 @@ async fn bounded_body(body: Body, limit: u64) -> Result<Vec<u8>, ApiError> {
     let mut read = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk: Bytes = chunk.map_err(|_| ApiError::bad(BODY_CUT))?;
-        read.extend_from_slice(&chunk);
-        if read.len() as u64 > limit {
+        if chunk.len() as u64 > limit - read.len() as u64 {
             return Err(too_large());
         }
+        read.extend_from_slice(&chunk);
     }
     Ok(read)
 }
@@ -163,40 +160,14 @@ pub(super) fn refused(error: PdfEngineError) -> ApiError {
         }
         _ => StatusCode::UNPROCESSABLE_ENTITY,
     };
-    ApiError::new(status, format!("{NOT_COMPARED}: {error}"))
+    let advice = match error.over_a_limit() {
+        true => format!(". {TOO_COMPLEX}"),
+        false => String::new(),
+    };
+    ApiError::new(status, format!("{NOT_COMPARED}: {error}{advice}"))
 }
 
 fn failed(error: JoinError) -> ApiError {
     tracing::error!(%error, "a PDF comparison stopped");
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, DIFF_FAILED)
-}
-
-/// `diff` with each text change cut to [`MAX_CHANGE_CHARS`] a side, and the changes kept in page
-/// order until one passes [`MAX_TEXT_BYTES`] in all, it and every later one counted as omitted.
-pub(super) fn bounded(mut diff: Diff) -> Diff {
-    let mut room = MAX_TEXT_BYTES;
-    for page in &mut diff.pages {
-        let mut kept = 0;
-        for change in &mut page.text_changes {
-            shorten(&mut change.removed);
-            shorten(&mut change.added);
-            let size = change.removed.len() + change.added.len();
-            if size > room {
-                room = 0;
-                break;
-            }
-            room -= size;
-            kept += 1;
-        }
-        page.omitted_text_changes += page.text_changes.len() - kept;
-        page.text_changes.truncate(kept);
-    }
-    diff
-}
-
-fn shorten(text: &mut String) {
-    if let Some((cut, _)) = text.char_indices().nth(MAX_CHANGE_CHARS) {
-        text.truncate(cut);
-        text.push(SHORTENED);
-    }
 }

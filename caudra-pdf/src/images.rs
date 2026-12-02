@@ -2,13 +2,14 @@
 //! PDF holds when they can pass through as they are.
 
 use std::io::Cursor;
+use std::ops::RangeInclusive;
 
 use hayro_interpret::font::Glyph;
 use hayro_interpret::hayro_syntax::Filter;
 use hayro_interpret::hayro_syntax::object::{Array, Name, Stream};
 use hayro_interpret::{
     BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, ImageData, InterpreterCache,
-    LumaData, Paint, PathDrawMode, RasterImage, SoftMask, TransformExt, interpret_page,
+    LumaData, Paint, PathDrawMode, RasterImage, SoftMask, interpret_page,
 };
 use image::{
     DynamicImage, GrayAlphaImage, GrayImage, ImageFormat as Encoding, RgbImage, RgbaImage,
@@ -25,6 +26,23 @@ const PLAIN_COMPONENTS: &[u32] = &[1, 3];
 /// Entries that change how a JPEG's pixels show on the page, so that its file alone would show
 /// them otherwise.
 const ALTERING_KEYS: [&[u8]; 3] = [b"SMask", b"Mask", b"Decode"];
+/// What starts a JPEG file: a marker's prefix, then start of image.
+const JPEG_START: &[u8] = &[MARKER_PREFIX, 0xD8];
+const MARKER_PREFIX: u8 = 0xFF;
+/// Markers that stand alone, with no length or segment after them.
+const STANDALONE_MARKERS: [u8; 9] = [0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7];
+/// The markers of a frame header, which declares the image's size: `SOF0` to `SOF15`, short of
+/// the three in their range that mark something else.
+const FRAME_MARKERS: RangeInclusive<u8> = 0xC0..=0xCF;
+const NOT_FRAME_MARKERS: [u8; 3] = [0xC4, 0xC8, 0xCC];
+/// Start of scan and end of image: past either, no frame header comes first.
+const DATA_MARKERS: [u8; 2] = [0xDA, 0xD9];
+/// The bytes of a segment's length.
+const LENGTH_BYTES: usize = 2;
+/// Where a frame header's height starts, past its length and sample precision, and the bytes of
+/// its height and width.
+const FRAME_HEIGHT_AT: usize = 3;
+const FRAME_SIZE_BYTES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,16 +67,16 @@ pub struct PageImage {
 }
 
 /// The raster images page `page` places, in drawing order, each time it places one.
-pub fn images(bytes: &[u8], page: usize) -> Result<Vec<PageImage>, PdfError> {
+pub fn images(bytes: Vec<u8>, page: usize) -> Result<Vec<PageImage>, PdfError> {
     let pdf = open(bytes)?;
     let pages = pdf.pages();
     let index = selected(Some(&[page]), pages.len(), 1)?[0];
     let page = &pages[index];
     let cache = InterpreterCache::new();
-    let (width, height) = page.render_dimensions();
+    let (transform, bounds) = workcell_pdf_text::displayed(page);
     let mut context = Context::new(
-        page.initial_transform(true).to_kurbo(),
-        Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+        transform,
+        bounds,
         &cache,
         page.xref(),
         workcell_pdf_text::settings(),
@@ -102,11 +120,14 @@ impl Collector {
         }
         let placed =
             transform.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
-        let (format, bytes, width_px, height_px) = match passed_through(raster.stream()) {
+        let jpeg =
+            passed_through(raster.stream()).filter(|jpeg| jpeg_size(jpeg) == Some((width, height)));
+        let (format, bytes, width_px, height_px) = match jpeg {
             Some(jpeg) => (ImageFormat::Jpeg, jpeg, width, height),
             None => {
+                let page = self.page;
                 let mut encoded = None;
-                raster.with_rgba(|data, alpha| encoded = Some(png(data, alpha)), None);
+                raster.with_rgba(|data, alpha| encoded = Some(png(page, data, alpha)), None);
                 let Some(encoded) = encoded else {
                     return Ok(());
                 };
@@ -182,9 +203,50 @@ fn passed_through(stream: &Stream<'_>) -> Option<Vec<u8>> {
     plain.then(|| stream.raw_data().into_owned())
 }
 
-/// `data` with `alpha`, when it matches in size, as a PNG file, and its size in pixels.
-fn png(data: ImageData, alpha: Option<LumaData>) -> Result<(Vec<u8>, u32, u32), PdfError> {
+/// The width and height the frame header of `jpeg` declares, when it is a JPEG file with one
+/// before its image data.
+pub(crate) fn jpeg_size(jpeg: &[u8]) -> Option<(u32, u32)> {
+    let mut rest = jpeg.strip_prefix(JPEG_START)?;
+    loop {
+        let fill = rest
+            .iter()
+            .take_while(|&&byte| byte == MARKER_PREFIX)
+            .count();
+        let marker = *rest.get(fill).filter(|_| fill > 0)?;
+        rest = &rest[fill + 1..];
+        if STANDALONE_MARKERS.contains(&marker) {
+            continue;
+        }
+        if DATA_MARKERS.contains(&marker) {
+            return None;
+        }
+        let length = usize::from(u16::from_be_bytes([*rest.first()?, *rest.get(1)?]));
+        if FRAME_MARKERS.contains(&marker) && !NOT_FRAME_MARKERS.contains(&marker) {
+            let size = rest.get(FRAME_HEIGHT_AT..FRAME_HEIGHT_AT + FRAME_SIZE_BYTES)?;
+            let height = u16::from_be_bytes([size[0], size[1]]);
+            let width = u16::from_be_bytes([size[2], size[3]]);
+            return Some((width.into(), height.into()));
+        }
+        rest = rest.get(length.max(LENGTH_BYTES)..)?;
+    }
+}
+
+/// `data` with `alpha`, when it matches in size, as a PNG file, and its size in pixels, refused
+/// past [`MAX_IMAGE_PIXELS`] as an image of page `page`.
+fn png(
+    page: usize,
+    data: ImageData,
+    alpha: Option<LumaData>,
+) -> Result<(Vec<u8>, u32, u32), PdfError> {
     let (width, height) = (data.width(), data.height());
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+        return Err(PdfError::ImageTooLarge {
+            page,
+            width: width.into(),
+            height: height.into(),
+            limit: MAX_IMAGE_PIXELS,
+        });
+    }
     let alpha = alpha.filter(|alpha| (alpha.width, alpha.height) == (width, height));
     let image = match (data, alpha) {
         (ImageData::Rgb(rgb), None) => {

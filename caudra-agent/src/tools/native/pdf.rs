@@ -18,7 +18,7 @@ use std::time::Duration;
 use caudra_files::fs::confined;
 use caudra_pdf::{
     DiffOptions, ImageFormat, MAX_INPUT_BYTES, MAX_PAGES, PageImage, PdfError, RenderOptions,
-    TextOptions,
+    RenderPages, TextOptions,
 };
 use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
@@ -33,8 +33,8 @@ use super::typst::{
     MAX_PREVIEW_PAGES, WhenUnsettled, ask, canonical, field, filesystem_intent, invalid, keep,
     listed_pages, partly_written,
 };
-use crate::code::pdf::engine::{Engine, PdfEngineError};
-use crate::code::pdf::output::{IMAGE_NOUN, PERCENT};
+use crate::code::pdf::engine::{Engine, PdfEngineError, Place};
+use crate::code::pdf::output::{IMAGE_NOUN, share};
 use crate::code::pdf::{PdfAction, PdfOutput};
 use crate::code::typst::output::{PAGE_NOUN, counted};
 use crate::permissions::{PermissionResourceAccess, PermissionResourceKind};
@@ -102,6 +102,7 @@ const WRITE_FAILED: &str = "writing an image failed";
 const STORE_FAILED: &str = "keeping a page image in the media store failed";
 const NO_ANSWER: &str = "the PDF engine's answer could not be read";
 const CANCELLED: &str = "the call was cancelled";
+const ASK_FOR_LESS: &str = ". Ask for fewer pages, or a lower resolution";
 
 pub struct PdfTool;
 
@@ -213,14 +214,14 @@ fn page_number(number: Option<u64>) -> Option<usize> {
     number.and_then(|number| usize::try_from(number).ok())
 }
 
-/// The pages `"1-3,5"` names, in order, or none when a range is malformed, runs backwards, or the
-/// ranges name more than [`MAX_PAGES`] pages.
+/// The pages `"1-3,5"` names, in order, or none when a range is malformed, starts at 0, runs
+/// backwards, or the ranges name more than [`MAX_PAGES`] pages.
 fn page_ranges(text: &str) -> Option<Vec<usize>> {
     let mut pages = Vec::new();
     for range in text.split(PAGES_SEPARATOR) {
         let (first, last) = range.split_once(RANGE_SEPARATOR).unwrap_or((range, range));
         let (first, last): (usize, usize) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
-        if first > last || pages.len() + (last - first) >= MAX_PAGES {
+        if first == 0 || first > last || last - first >= MAX_PAGES - pages.len() {
             return None;
         }
         pages.extend(first..=last);
@@ -353,18 +354,34 @@ fn engine_error(error: PdfEngineError) -> ToolError {
         PdfEngineError::Cancelled => ToolFailure::Cancelled,
         _ => ToolFailure::Other,
     };
-    ToolError::new(failure, error.to_string())
+    let mut message = error.to_string();
+    if error.over_a_limit() {
+        message.push_str(ASK_FOR_LESS);
+    }
+    ToolError::new(failure, message)
 }
 
-/// Runs `job` on the engine off the executor, stopping it once the call is cancelled.
+/// Takes a place on the engine, then reads the PDFs at `paths` and runs `job` on them there, off
+/// the executor, stopping once the call is cancelled. The place comes first, so a call waiting
+/// for the engine holds none of its PDFs' bytes.
 async fn on_engine<T: Send + 'static>(
     ctx: &ToolContext,
-    job: impl FnOnce(&Engine, &dyn Fn() -> bool) -> Result<T, PdfEngineError> + Send + 'static,
+    paths: Vec<PathBuf>,
+    job: impl FnOnce(&Place, Vec<Vec<u8>>, &dyn Fn() -> bool) -> Result<T, PdfEngineError>
+    + Send
+    + 'static,
 ) -> Result<T, ToolError> {
     let cancel = ctx.cancel.clone();
-    smol::unblock(move || job(&Engine::current(), &|| cancel.is_cancelled()))
-        .await
-        .map_err(engine_error)
+    smol::unblock(move || {
+        let stop = || cancel.is_cancelled();
+        let place = Engine::current().place(&stop).map_err(engine_error)?;
+        let pdfs = paths
+            .iter()
+            .map(|path| read_pdf(path))
+            .collect::<Result<_, _>>()?;
+        job(&place, pdfs, &stop).map_err(engine_error)
+    })
+    .await
 }
 
 fn answer_value(answer: &impl Serialize) -> Result<Value, ToolError> {
@@ -545,10 +562,6 @@ impl ToolInvocation for PdfCall {
 impl PdfCall {
     async fn run(&self, ctx: &ToolContext) -> Result<(PdfOutput, Value), ToolError> {
         let files = self.files(ctx).await?.clone();
-        let mut pdfs = Vec::new();
-        for path in files.pdfs.clone() {
-            pdfs.push(smol::unblock(move || read_pdf(&path)).await?);
-        }
         let cwd = ctx.permissions.project_cwd();
         let shown = |path: &Path| relative_path(&path.display().to_string(), &cwd);
         let mut output = PdfOutput {
@@ -556,6 +569,7 @@ impl PdfCall {
             path: files.pdfs[0].display().to_string(),
             other: files.pdfs.get(1).map(|path| path.display().to_string()),
             pages: 0,
+            changed_pages: None,
             written: Vec::new(),
             media: Vec::new(),
             shown: Vec::new(),
@@ -564,10 +578,13 @@ impl PdfCall {
             text: String::new(),
         };
         let named = shown(&files.pdfs[0]);
-        let pdf = pdfs.swap_remove(0);
+        let paths = files.pdfs.clone();
         let value = match self.action {
             PdfAction::Info => {
-                let info = on_engine(ctx, move |engine, stop| engine.info(&pdf, stop)).await?;
+                let info = on_engine(ctx, paths, |place, mut pdfs, stop| {
+                    place.info(&pdfs.swap_remove(0), stop)
+                })
+                .await?;
                 let mut value = answer_value(&info)?;
                 let (_, cut) = fit_pages(&mut value, false);
                 let scanned = info.pages.iter().filter(|page| page.scanned).count();
@@ -586,46 +603,27 @@ impl PdfCall {
                 }
                 value
             }
-            PdfAction::Text => {
-                let options = TextOptions {
-                    pages: self.options.pages.clone(),
-                    positions: self.options.positions,
-                    blocks: self.options.blocks,
-                };
-                let pages =
-                    on_engine(ctx, move |engine, stop| engine.text(&pdf, options, stop)).await?;
-                let mut value = json!({PAGES_FIELD: answer_value(&pages)?});
-                let (kept, cut) = fit_pages(&mut value, true);
-                output.pages = kept;
-                output.text = format!("Read the text of {} of {named}.", counted(kept, PAGE_NOUN));
-                if let Some(note) = cut {
-                    output.text.push_str(&format!(" {note}"));
-                }
-                value
-            }
-            PdfAction::Render => self.render(ctx, pdf, &named, &mut output).await?,
-            PdfAction::Images => {
-                self.images(ctx, &files, pdf, &named, &mut output, &cwd)
-                    .await?
-            }
+            PdfAction::Text => self.text(ctx, paths, &named, &mut output).await?,
+            PdfAction::Render => self.render(ctx, paths, &named, &mut output).await?,
+            PdfAction::Images => self.images(ctx, &files, &named, &mut output, &cwd).await?,
             PdfAction::Diff => {
-                let other = pdfs.swap_remove(0);
                 let options = DiffOptions {
                     a_pages: self.options.pages.clone(),
                     b_pages: self.options.other_pages.clone(),
                 };
-                let diff = on_engine(ctx, move |engine, stop| {
-                    engine.diff(&pdf, &other, options, stop)
+                let diff = on_engine(ctx, paths, |place, pdfs, stop| {
+                    place.diff(&pdfs[0], &pdfs[1], options, stop)
                 })
                 .await?;
                 output.pages = diff.alignment.len();
+                output.changed_pages = Some(diff.pages.len());
                 output.changed_ratio = Some(diff.changed_ratio);
                 output.text = format!(
-                    "Compared {named} with {}: {} of {} changed, {:.1}% of their area.",
+                    "Compared {named} with {}: {} of {} changed, {} of their area.",
                     shown(&files.pdfs[1]),
                     diff.pages.len(),
                     counted(diff.alignment.len(), PAGE_NOUN),
-                    diff.changed_ratio * PERCENT
+                    share(diff.changed_ratio)
                 );
                 answer_value(&diff)?
             }
@@ -633,51 +631,77 @@ impl PdfCall {
         Ok((output, value))
     }
 
+    /// Reads the text of the pages the call names, or of every page, until the next page would
+    /// take the answer past [`MAX_ANSWER_BYTES`].
+    async fn text(
+        &self,
+        ctx: &ToolContext,
+        paths: Vec<PathBuf>,
+        named: &str,
+        output: &mut PdfOutput,
+    ) -> Result<Value, ToolError> {
+        let options = TextOptions {
+            pages: self.options.pages.clone(),
+            positions: self.options.positions,
+            blocks: self.options.blocks,
+            budget: Some(MAX_ANSWER_BYTES),
+        };
+        let read = on_engine(ctx, paths, |place, mut pdfs, stop| {
+            place.text(&pdfs.swap_remove(0), options, stop)
+        })
+        .await?;
+        let mut value = json!({PAGES_FIELD: answer_value(&read.pages)?});
+        let (kept, cut) = fit_pages(&mut value, true);
+        let cut = cut.or_else(|| {
+            let page = read.stopped_before?;
+            let note = match kept {
+                0 if self.options.positions || self.options.blocks => format!(
+                    "Page {page} alone is over {} MiB with its positions and blocks. Ask for it without positions or blocks.",
+                    MAX_ANSWER_BYTES / MEBIBYTE
+                ),
+                _ => format!(
+                    "The pages from page {page} on are left out: one answer carries at most {} MiB of pages. Ask for them with pages.",
+                    MAX_ANSWER_BYTES / MEBIBYTE
+                ),
+            };
+            value[CUT_FIELD] = json!(note);
+            Some(note)
+        });
+        output.pages = kept;
+        output.text = format!("Read the text of {} of {named}.", counted(kept, PAGE_NOUN));
+        if let Some(note) = cut {
+            output.text.push_str(&format!(" {note}"));
+        }
+        Ok(value)
+    }
+
     /// Draws the pages the call names, or the first [`MAX_SHOWN_PAGES`], and keeps their images
     /// for the model.
     async fn render(
         &self,
         ctx: &ToolContext,
-        pdf: Vec<u8>,
+        paths: Vec<PathBuf>,
         named: &str,
         output: &mut PdfOutput,
     ) -> Result<Value, ToolError> {
-        let requested = self.options.pages.clone();
-        if let Some(pages) = requested
-            .as_ref()
-            .filter(|pages| pages.len() > MAX_SHOWN_PAGES)
-        {
-            return Err(ToolError::new(
-                ToolFailure::InvalidInput,
-                format!(
-                    "pdf.render shows at most {MAX_SHOWN_PAGES} pages a call, and pages names {}. Ask for fewer pages",
-                    pages.len()
-                ),
-            ));
-        }
+        let pages = match self.options.pages.clone() {
+            Some(pages) if pages.len() > MAX_SHOWN_PAGES => {
+                return Err(ToolError::new(
+                    ToolFailure::InvalidInput,
+                    format!(
+                        "pdf.render shows at most {MAX_SHOWN_PAGES} pages a call, and pages names {}. Ask for fewer pages",
+                        pages.len()
+                    ),
+                ));
+            }
+            Some(pages) => RenderPages::Listed(pages),
+            None => RenderPages::First(MAX_SHOWN_PAGES),
+        };
         let store = crate::media::store_for(ctx.tool_output_store.as_deref())
             .ok_or_else(|| ToolError::new(ToolFailure::Other, NO_STATE))?;
         let ppi = self.options.ppi;
-        let rendered = on_engine(ctx, move |engine, stop| {
-            let render = |pages: Vec<usize>| {
-                engine.render(
-                    &pdf,
-                    RenderOptions {
-                        pages: Some(pages),
-                        ppi,
-                    },
-                    stop,
-                )
-            };
-            match requested {
-                Some(pages) => render(pages),
-                None => match render((1..=MAX_SHOWN_PAGES).collect()) {
-                    Err(PdfEngineError::Pdf(PdfError::NoSuchPage { pages, .. })) => {
-                        render((1..=pages).collect())
-                    }
-                    rendered => rendered,
-                },
-            }
+        let rendered = on_engine(ctx, paths, move |place, mut pdfs, stop| {
+            place.render(&pdfs.swap_remove(0), RenderOptions { pages, ppi }, stop)
         })
         .await?;
         let previews = smol::unblock(move || {
@@ -709,7 +733,6 @@ impl PdfCall {
         &self,
         ctx: &ToolContext,
         files: &Files,
-        pdf: Vec<u8>,
         named: &str,
         output: &mut PdfOutput,
         cwd: &Path,
@@ -719,7 +742,10 @@ impl PdfCall {
             .folder
             .clone()
             .ok_or_else(|| invalid_input(OUT_REQUIRED))?;
-        let images = on_engine(ctx, move |engine, stop| engine.images(&pdf, page, stop)).await?;
+        let images = on_engine(ctx, files.pdfs.clone(), move |place, mut pdfs, stop| {
+            place.images(&pdfs.swap_remove(0), page, stop)
+        })
+        .await?;
         if images.is_empty() {
             output.text = format!("Page {page} of {named} {NO_IMAGES}");
             return Ok(json!([]));
@@ -819,7 +845,9 @@ mod tests {
 
     use super::*;
     use crate::agent::tool_dispatch::{self, Emit};
+    use crate::cancel::CancelToken;
     use crate::code::hosted::HostedCall;
+    use crate::code::pdf::engine::take_every_place;
     use crate::tools::test_support::stub_ctx_in;
     use crate::types::ToolDoneEvent;
 
@@ -846,6 +874,9 @@ mod tests {
         "#set page(paper: \"a5\", margin: 2cm)\n#image(\"chart.png\", width: 4cm)\n";
     const CHART_PIXELS: u32 = 40;
     const NINE_PAGES: &str = "1-9";
+    const SMALL_SQUARE: &str =
+        "#place(top + left, dx: 3cm, dy: 3cm, square(size: 6pt, fill: black))\n";
+    const SMALL_CHANGE: &str = "under 0.1% changed";
 
     /// The PDF Typst compiles `source` to, with `files` beside it.
     fn typst(source: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1095,14 +1126,62 @@ mod tests {
         let (output, value) = project
             .call(json!({"action": "diff", "a": PDF, "b": REVISED}))
             .unwrap();
-        assert_eq!(
-            value["alignment"],
-            json!([{"a": 1, "b": 1}, {"a": null, "b": 2}, {"a": 2, "b": 3}])
+        let pairs: Vec<Value> = value["alignment"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| json!([pair["a"], pair["b"]]))
+            .collect();
+        assert_eq!(pairs, [json!([1, 1]), json!([null, 2]), json!([2, 3])]);
+        let inserted = &value["alignment"][1];
+        assert_eq!(inserted["a_size"], Value::Null);
+        assert!(
+            inserted["b_size"]["width"].as_f64().unwrap()
+                < inserted["b_size"]["height"].as_f64().unwrap()
         );
         let ratio = value["changed_ratio"].as_f64().unwrap();
         assert!(ratio > 0.0 && ratio < 1.0, "{ratio}");
         assert_eq!(value[PAGES_FIELD][0]["b"], 2);
         assert_eq!(output.changed_ratio, Some(ratio));
+    }
+
+    #[test]
+    fn a_small_drawing_alone_shows_as_a_change_on_the_card() {
+        let project = Project::new(&typst(LAYOUT, &[]));
+        fs::write(
+            project.root.join(REVISED),
+            typst(&format!("{LAYOUT}{SMALL_SQUARE}"), &[]),
+        )
+        .unwrap();
+        let (output, value) = project
+            .call(json!({"action": "diff", "a": PDF, "b": REVISED}))
+            .unwrap();
+        assert_eq!(value[PAGES_FIELD].as_array().unwrap().len(), 1);
+        assert_eq!(output.changed_pages, Some(1));
+        assert_eq!(output.annotation(), SMALL_CHANGE);
+    }
+
+    /// A call takes its place on the engine before it reads its PDF: cancelled while every place
+    /// is taken, it ends cancelled, never having read a PDF that became a link meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_waits_for_the_engine_before_it_reads_the_pdf() {
+        let mut project = Project::new(&pages(&[FIRST]));
+        fs::write(project.root.join(REVISED), pages(&[SECOND])).unwrap();
+        let call = PdfCall::parse(&json!({"action": "text", "path": PDF})).unwrap();
+        smol::block_on(call.files(&project.ctx)).unwrap();
+        fs::remove_file(project.root.join(PDF)).unwrap();
+        std::os::unix::fs::symlink(REVISED, project.root.join(PDF)).unwrap();
+        let (trigger, cancel) = CancelToken::new();
+        drop(trigger);
+        project.ctx.cancel = cancel;
+        let _places = take_every_place();
+        let error = smol::block_on(call.run(&project.ctx)).unwrap_err();
+        refused_as(
+            error,
+            ToolFailure::Cancelled,
+            &PdfEngineError::Cancelled.to_string(),
+        );
     }
 
     #[test_case(json!({"action": "info", "path": PDF}) ; "info")]
@@ -1148,6 +1227,9 @@ mod tests {
     #[test_case(json!([2, 4]), Some(vec![2, 4]) ; "a_list")]
     #[test_case(json!("1-3,5"), Some(vec![1, 2, 3, 5]) ; "ranges")]
     #[test_case(json!("3-1"), None ; "a_range_that_runs_backwards")]
+    #[test_case(json!("0-2"), None ; "a_range_from_page_zero")]
+    #[test_case(json!(format!("1-5,1-{}", usize::MAX)), None ; "a_range_to_the_largest_number_after_another")]
+    #[test_case(json!(format!("1-{}", MAX_PAGES)), Some((1..=MAX_PAGES).collect()) ; "ranges_up_to_the_limit")]
     #[test_case(json!("1-"), None ; "an_open_range")]
     #[test_case(json!([1.5]), None ; "a_fraction")]
     fn pages_are_numbers_lists_or_ranges(pages: Value, expected: Option<Vec<usize>>) {

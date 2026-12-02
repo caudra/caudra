@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use self::frame::Layout;
-pub use self::process::{Slots, run_if_asked};
+pub use self::process::{Slot, Slots, run_if_asked};
 
 pub const MEBIBYTE: u64 = 1024 * 1024;
 
@@ -82,8 +82,8 @@ pub trait EngineProcess: 'static {
 
     const SPEC: Spec;
 
-    /// Runs `job` on `parts`: what the engine's process does with a request.
-    fn answer(job: Self::Job, parts: &[&[u8]]) -> Response<Self>;
+    /// Runs `job` on `parts`, which it owns: what the engine's process does with a request.
+    fn answer(job: Self::Job, parts: Vec<Vec<u8>>) -> Response<Self>;
 }
 
 /// An answer and the parts it gives, or why the job was refused.

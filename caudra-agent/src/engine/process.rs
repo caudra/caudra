@@ -172,10 +172,7 @@ fn respond<E: EngineProcess>() -> Response<E> {
     thread::Builder::new()
         .name(spec.thread.to_owned())
         .stack_size(spec.stack_bytes)
-        .spawn(move || {
-            let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
-            E::answer(job, &parts)
-        })
+        .spawn(move || E::answer(job, parts))
         .map_err(failed)?
         .join()
         .map_err(|_| EngineError::Failed(spec.panicked.to_owned()))?
@@ -296,12 +293,38 @@ pub fn placed<E: EngineProcess>(
     parts: &[&[u8]],
     stop: &dyn Fn() -> bool,
 ) -> Response<E> {
-    let limits = &E::SPEC.limits;
-    let head = request::<E>(limits, job)?;
-    let _slot = slots.take(limits.time, stop)?;
+    let _slot = slots.take(E::SPEC.limits.time, stop)?;
+    held::<E>(command, job, parts, stop)
+}
+
+/// A place among `E`'s own engines, once one is free, refused as [`Slots::take`] refuses, for a
+/// caller that holds it through [`run_own_in`] while it gathers the job's parts.
+pub fn take_own<E: EngineProcess>(stop: &dyn Fn() -> bool) -> Result<Slot<'static>, EngineError> {
+    E::SPEC.slots.take(E::SPEC.limits.time, stop)
+}
+
+/// Runs `job` on `parts` in this binary's engine, held to its spec's limits, in a place the
+/// caller took with [`take_own`] and holds, and ends it once `stop` answers true.
+pub fn run_own_in<E: EngineProcess>(
+    job: E::Job,
+    parts: &[&[u8]],
+    stop: &dyn Fn() -> bool,
+) -> Response<E> {
+    held::<E>(own_command::<E>()?, job, parts, stop)
+}
+
+/// Runs `job` in the child process `command` starts, in a place the caller holds.
+fn held<E: EngineProcess>(
+    command: Command,
+    job: E::Job,
+    parts: &[&[u8]],
+    stop: &dyn Fn() -> bool,
+) -> Response<E> {
     if stop() {
         return Err(EngineError::Cancelled.into());
     }
+    let limits = &E::SPEC.limits;
+    let head = request::<E>(limits, job)?;
     exchange::<E>(command, limits, &head, parts, stop)
 }
 

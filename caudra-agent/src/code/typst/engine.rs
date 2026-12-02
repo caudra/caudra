@@ -121,7 +121,7 @@ impl EngineProcess for Typst {
         panicked: PANICKED,
     };
 
-    fn answer(request: Request, parts: &[&[u8]]) -> engine::Response<Self> {
+    fn answer(request: Request, parts: Vec<Vec<u8>>) -> engine::Response<Self> {
         if !parts.is_empty() {
             return Err(TypstError::EngineFailed(UNEXPECTED_PARTS.to_owned()));
         }
@@ -199,7 +199,7 @@ impl Engine {
         let (mut compiled, output) = match self {
             Self::Own => process::run_own::<Typst>(request, &[], stop),
             #[cfg(debug_assertions)]
-            Self::InProcess => Typst::answer(request, &[]),
+            Self::InProcess => Typst::answer(request, Vec::new()),
             #[cfg(debug_assertions)]
             Self::Binary(binary, limits) => process::run::<Typst>(
                 process::engine_command::<Typst>(binary),

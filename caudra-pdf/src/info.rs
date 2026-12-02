@@ -8,14 +8,14 @@ use hayro_interpret::hayro_syntax::object::{
     Array, DateTime, Dict, FromBytes, Name, ObjRef, Object, ObjectIdentifier, String as PdfString,
 };
 use hayro_interpret::hayro_syntax::page::Rotation;
-use hayro_interpret::hayro_syntax::{Pdf, PdfVersion};
+use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, PdfVersion};
 use hayro_interpret::{
     BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, Paint,
-    PathDrawMode, SoftMask, TransformExt, interpret_page,
+    PathDrawMode, SoftMask, interpret_page,
 };
 use kurbo::{Affine, BezPath, Rect};
 use serde::{Deserialize, Serialize};
-use workcell_pdf_text::decode_text;
+use workcell_pdf_text::{CROSS_REFERENCE_TABLE, decode_text, displayed, last_cross_reference};
 
 use crate::fonts::{FontInfo, listed, page_fonts};
 use crate::{PdfError, open, round};
@@ -30,7 +30,11 @@ const MAX_OUTLINE_ENTRIES: usize = 2_000;
 const MAX_OUTLINE_DEPTH: usize = 32;
 /// The most name-tree nodes one named destination's lookup visits.
 const MAX_NAME_TREE_NODES: usize = 4_096;
-const ENCRYPT_KEY: &[u8] = b"/Encrypt";
+const ENCRYPT_KEY: &[u8] = b"Encrypt";
+const TRAILER: &[u8] = b"trailer";
+const DICTIONARY_START: &[u8] = b"<<";
+/// A password no PDF's owner chose, which opens only a PDF that is not encrypted.
+const PROBE_PASSWORD: &str = "\u{0}caudra-probe\u{0}";
 const GO_TO: &str = "GoTo";
 const AES_128: &str = "AESV2";
 const AES_256: &str = "AESV3";
@@ -94,7 +98,7 @@ pub struct PageInfo {
 }
 
 /// What `bytes` holds.
-pub fn info(bytes: &[u8]) -> Result<Info, PdfError> {
+pub fn info(bytes: Vec<u8>) -> Result<Info, PdfError> {
     let pdf = open(bytes)?;
     let cache = InterpreterCache::new();
     let settings = workcell_pdf_text::settings();
@@ -103,15 +107,9 @@ pub fn info(bytes: &[u8]) -> Result<Info, PdfError> {
         .iter()
         .enumerate()
         .map(|(index, page)| {
-            let (width, height) = page.render_dimensions();
-            let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
-            let mut context = Context::new(
-                page.initial_transform(true).to_kurbo(),
-                bounds,
-                &cache,
-                page.xref(),
-                settings.clone(),
-            );
+            let (transform, bounds) = displayed(page);
+            let mut context =
+                Context::new(transform, bounds, &cache, page.xref(), settings.clone());
             let mut survey = Survey {
                 bounds,
                 chars: 0,
@@ -242,22 +240,22 @@ fn iso_8601(date: DateTime) -> String {
     )
 }
 
-/// The encryption the last trailer's `/Encrypt` entry describes.
+/// The encryption the `/Encrypt` entry of the trailer that the last `startxref` leads to
+/// describes. A PDF hayro repaired has no such trailer, and only whether a wrong password opens
+/// it tells whether it is encrypted.
 fn encryption(pdf: &Pdf) -> Option<String> {
-    let data = pdf.data().as_ref();
-    let entry = data
-        .windows(ENCRYPT_KEY.len())
-        .enumerate()
-        .rev()
-        .filter(|(_, window)| *window == ENCRYPT_KEY)
-        .map(|(at, _)| &data[at + ENCRYPT_KEY.len()..])
-        .find(|rest| {
-            rest.first()
-                .is_some_and(|next| next.is_ascii_whitespace() || *next == b'<')
-        })?
-        .trim_ascii_start();
-    let dict = Dict::from_bytes(entry).or_else(|| {
-        ObjRef::from_bytes(entry).and_then(|reference| pdf.xref().get::<Dict<'_>>(reference.into()))
+    let Some(trailer) = trailer(pdf) else {
+        let probed = Pdf::new_with_password(pdf.data().clone(), PROBE_PASSWORD);
+        return matches!(probed, Err(LoadPdfError::Decryption(_)))
+            .then(|| algorithm(None, None, None));
+    };
+    if !trailer.contains_key(ENCRYPT_KEY) {
+        return None;
+    }
+    let dict = trailer.get::<Dict<'_>>(ENCRYPT_KEY).or_else(|| {
+        trailer
+            .get_ref(ENCRYPT_KEY)
+            .and_then(|reference| pdf.xref().get::<Dict<'_>>(reference.into()))
     });
     let Some(dict) = dict else {
         return Some(algorithm(None, None, None));
@@ -272,6 +270,22 @@ fn encryption(pdf: &Pdf) -> Option<String> {
         dict.get::<u32>(b"Length"),
         method.as_deref(),
     ))
+}
+
+/// The trailer dictionary of the cross-reference table or stream the last `startxref` leads to.
+fn trailer(pdf: &Pdf) -> Option<Dict<'_>> {
+    let section = last_cross_reference(pdf.data().as_ref())?;
+    let dictionary = match section.strip_prefix(CROSS_REFERENCE_TABLE) {
+        Some(table) => &table[find(table, TRAILER)? + TRAILER.len()..],
+        None => &section[find(section, DICTIONARY_START)?..],
+    };
+    Dict::from_bytes(dictionary.trim_ascii_start())
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn algorithm(version: Option<u32>, length: Option<u32>, method: Option<&str>) -> String {

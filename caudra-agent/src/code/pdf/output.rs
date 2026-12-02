@@ -2,12 +2,13 @@
 //! replay read, kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Pdf` carries one [`PdfOutput`]. Its JSON is
-//! `{ action, path, other?, pages, written?, media?, shown?, previews?, changed_ratio?, text }`:
-//! `path` is the PDF read, and for a diff the first one, with `other` the second. `pages` counts
-//! the pages the call read, rendered or compared. `written` names the image files `images` wrote
-//! and `media` their versions in the media store, in the same order. `shown` names the pages a
-//! render drew, and `previews` holds their images, kept in the media store, which the model sees
-//! after the call's result. `changed_ratio` is a diff's share of the area that changed.
+//! `{ action, path, other?, pages, changed_pages?, written?, media?, shown?, previews?,
+//! changed_ratio?, text }`: `path` is the PDF read, and for a diff the first one, with `other` the
+//! second. `pages` counts the pages the call read, rendered or compared, and `changed_pages` the
+//! pairs a diff found changed. `written` names the image files `images` wrote and `media` their
+//! versions in the media store, in the same order. `shown` names the pages a render drew, and
+//! `previews` holds their images, kept in the media store, which the model sees after the call's
+//! result. `changed_ratio` is a diff's share of the area that changed.
 
 use caudra_providers::ImageSource;
 use caudra_storage::media::StoredMedia;
@@ -16,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use crate::code::typst::output::{PAGE_NOUN, counted};
 
 pub(crate) const IMAGE_NOUN: (&str, &str) = ("image", "images");
-pub(crate) const PERCENT: f64 = 100.0;
+const PERCENT: f64 = 100.0;
+/// The smallest share [`share`] writes as a number; a smaller one that is not zero reads as
+/// under it.
+const SMALLEST_SHOWN_SHARE: f64 = 0.001;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +70,8 @@ pub struct PdfOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other: Option<String>,
     pub pages: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_pages: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub written: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -82,16 +88,30 @@ pub struct PdfOutput {
 
 impl PdfOutput {
     /// What a card's header says: the pages read or drawn, the images written, or how much of a
-    /// diff changed.
+    /// diff changed. A diff changed when it found changed pages, however small their share, or,
+    /// as sessions from before it counted them tell, when its share is above zero.
     pub fn annotation(&self) -> String {
-        match (self.action, self.changed_ratio) {
-            (PdfAction::Images, _) => counted(self.written.len(), IMAGE_NOUN),
-            (PdfAction::Diff, Some(ratio)) if ratio > 0.0 => {
-                format!("{:.1}% changed", ratio * PERCENT)
+        let changed = match self.changed_pages {
+            Some(pages) => pages > 0,
+            None => self.changed_ratio.is_some_and(|ratio| ratio > 0.0),
+        };
+        match self.action {
+            PdfAction::Images => counted(self.written.len(), IMAGE_NOUN),
+            PdfAction::Diff if changed => {
+                format!("{} changed", share(self.changed_ratio.unwrap_or_default()))
             }
-            (PdfAction::Diff, _) => "no change".to_owned(),
+            PdfAction::Diff => "no change".to_owned(),
             _ => counted(self.pages, PAGE_NOUN),
         }
+    }
+}
+
+/// `ratio`, a share from 0 to 1, as a percentage, with a share too small to write as one tenth
+/// of a percent written as under it.
+pub(crate) fn share(ratio: f64) -> String {
+    match ratio > 0.0 && ratio < SMALLEST_SHOWN_SHARE {
+        true => format!("under {:.1}%", SMALLEST_SHOWN_SHARE * PERCENT),
+        false => format!("{:.1}%", ratio * PERCENT),
     }
 }
 
@@ -131,6 +151,9 @@ mod tests {
     #[test_case(json!({"action": "images", "pages": 0, "written": ["/p/a.png", "/p/b.jpg"]}), "2 images" ; "images_written")]
     #[test_case(json!({"action": "diff", "other": "/p/b.pdf", "changed_ratio": 0.125}), "12.5% changed" ; "a_diff_that_changed")]
     #[test_case(json!({"action": "diff", "other": "/p/b.pdf", "changed_ratio": 0.0}), "no change" ; "a_diff_without_change")]
+    #[test_case(json!({"action": "diff", "other": "/p/b.pdf", "changed_pages": 1, "changed_ratio": 0.0002}), "under 0.1% changed" ; "a_diff_with_a_small_change")]
+    #[test_case(json!({"action": "diff", "other": "/p/b.pdf", "changed_pages": 1, "changed_ratio": 0.0}), "0.0% changed" ; "a_diff_whose_only_change_is_its_words")]
+    #[test_case(json!({"action": "diff", "other": "/p/b.pdf", "changed_pages": 0, "changed_ratio": 0.0}), "no change" ; "a_diff_that_found_no_changed_page")]
     fn a_card_header_counts_what_the_call_did(fields: Value, annotation: &str) {
         assert_eq!(output(fields).annotation(), annotation);
     }

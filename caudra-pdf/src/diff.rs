@@ -15,7 +15,12 @@ use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffTag, capture_diff_slices_deadline};
 
 use crate::render::pixmap;
-use crate::{MAX_DIFF_PAGES, MAX_PAGE_CHARS, PdfError, open, round, selected};
+use crate::{MAX_DIFF_PAGES, MAX_PAGE_CHARS, PdfError, open, round, round_ratio, selected};
+
+/// The most characters a text change keeps of either of its sides.
+pub const MAX_CHANGE_CHARS: usize = 400;
+/// The most bytes of text changes a diff carries, over all its pages. The rest count as omitted.
+pub const MAX_DIFF_TEXT_BYTES: usize = 1024 * 1024;
 
 /// The resolution pages are compared at: coarse, so that a diff stays fast, and fine enough for
 /// cells of a few points.
@@ -39,6 +44,7 @@ const MAX_TEXT_CHANGES: usize = 200;
 const TEXT_DIFF_TIME: Duration = Duration::from_secs(2);
 const WHITE: [u8; 3] = [u8::MAX; 3];
 const WORD_SEPARATOR: &str = " ";
+const SHORTENED: char = '…';
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DiffOptions {
@@ -48,11 +54,20 @@ pub struct DiffOptions {
     pub b_pages: Option<Vec<usize>>,
 }
 
-/// Two pages that align, or a page on one side only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Two pages that align, or a page on one side only, with the size of each as displayed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PagePair {
     pub a: Option<usize>,
     pub b: Option<usize>,
+    pub a_size: Option<PageSize>,
+    pub b_size: Option<PageSize>,
+}
+
+/// A page's size as displayed, in points: after its `/Rotate` and scaled by its `/UserUnit`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageSize {
+    pub width: f64,
+    pub height: f64,
 }
 
 /// Words removed from the first page and the words added in their place, either possibly empty.
@@ -76,8 +91,10 @@ pub struct DiffBox {
 pub struct PageDiff {
     pub a: Option<usize>,
     pub b: Option<usize>,
+    /// At most [`MAX_CHANGE_CHARS`] of each side, and in all pages at most
+    /// [`MAX_DIFF_TEXT_BYTES`].
     pub text_changes: Vec<TextChange>,
-    /// Text changes left out past [`MAX_TEXT_CHANGES`].
+    /// Text changes left out past [`MAX_TEXT_CHANGES`] or [`MAX_DIFF_TEXT_BYTES`].
     pub omitted_text_changes: usize,
     pub boxes: Vec<DiffBox>,
     /// The share of the page inside the boxes, from 0 to 1; 1 for a page on one side only.
@@ -94,8 +111,8 @@ pub struct Diff {
     pub changed_ratio: f64,
 }
 
-/// What changed from `a` to `b`.
-pub fn diff(a: &[u8], b: &[u8], options: &DiffOptions) -> Result<Diff, PdfError> {
+/// What changed from `a` to `b`: every pair with a changed area or changed words, however small.
+pub fn diff(a: Vec<u8>, b: Vec<u8>, options: &DiffOptions) -> Result<Diff, PdfError> {
     let (pdf_a, pdf_b) = (open(a)?, open(b)?);
     let side_a = Side::read(&pdf_a, options.a_pages.as_deref())?;
     let side_b = Side::read(&pdf_b, options.b_pages.as_deref())?;
@@ -109,11 +126,16 @@ pub fn diff(a: &[u8], b: &[u8], options: &DiffOptions) -> Result<Diff, PdfError>
     for (left, right) in align(&side_a.pages, &side_b.pages) {
         let left = left.map(|index| &side_a.pages[index]);
         let right = right.map(|index| &side_b.pages[index]);
-        let pair = PagePair {
-            a: left.map(|page| page.index + 1),
-            b: right.map(|page| page.index + 1),
-        };
-        alignment.push(pair);
+        let (a, b) = (
+            left.map(|page| page.index + 1),
+            right.map(|page| page.index + 1),
+        );
+        alignment.push(PagePair {
+            a,
+            b,
+            a_size: left.map(SidePage::size),
+            b_size: right.map(SidePage::size),
+        });
         let page = match (left, right) {
             (Some(left), Some(right)) => {
                 let image_a = pixmap(
@@ -139,20 +161,20 @@ pub fn diff(a: &[u8], b: &[u8], options: &DiffOptions) -> Result<Diff, PdfError>
                 total_area += area;
                 let (text_changes, omitted_text_changes) = text_changes(&left.words, &right.words);
                 PageDiff {
-                    a: pair.a,
-                    b: pair.b,
+                    a,
+                    b,
                     text_changes,
                     omitted_text_changes,
                     boxes: boxes.iter().map(PixelBox::points).collect(),
-                    changed_ratio: round(ratio),
+                    changed_ratio: round_ratio(ratio),
                 }
             }
             (Some(only), None) | (None, Some(only)) => {
                 changed_area += only.area;
                 total_area += only.area;
                 PageDiff {
-                    a: pair.a,
-                    b: pair.b,
+                    a,
+                    b,
                     text_changes: Vec::new(),
                     omitted_text_changes: 0,
                     boxes: vec![DiffBox {
@@ -166,18 +188,49 @@ pub fn diff(a: &[u8], b: &[u8], options: &DiffOptions) -> Result<Diff, PdfError>
             }
             (None, None) => continue,
         };
-        if page.changed_ratio > 0.0 || !page.text_changes.is_empty() {
+        if !page.boxes.is_empty() || !page.text_changes.is_empty() {
             pages.push(page);
         }
     }
+    bound(&mut pages);
     Ok(Diff {
         alignment,
         pages,
         changed_ratio: match total_area > 0.0 {
-            true => round(changed_area / total_area),
+            true => round_ratio(changed_area / total_area),
             false => 0.0,
         },
     })
+}
+
+/// Cuts each text change of `pages` to [`MAX_CHANGE_CHARS`] a side, and keeps the changes in page
+/// order until one passes [`MAX_DIFF_TEXT_BYTES`] in all, it and every later one counted as
+/// omitted.
+pub(crate) fn bound(pages: &mut [PageDiff]) {
+    let mut room = MAX_DIFF_TEXT_BYTES;
+    for page in pages {
+        let mut kept = 0;
+        for change in &mut page.text_changes {
+            shorten(&mut change.removed);
+            shorten(&mut change.added);
+            let size = change.removed.len() + change.added.len();
+            if size > room {
+                room = 0;
+                break;
+            }
+            room -= size;
+            kept += 1;
+        }
+        page.omitted_text_changes += page.text_changes.len() - kept;
+        page.text_changes.truncate(kept);
+    }
+}
+
+fn shorten(text: &mut String) {
+    if let Some((cut, _)) = text.char_indices().nth(MAX_CHANGE_CHARS) {
+        text.truncate(cut);
+        text.push(SHORTENED);
+    }
 }
 
 /// One side's pages as a diff compares them.
@@ -216,8 +269,8 @@ impl Side {
                     text.text().split_whitespace().map(str::to_owned).collect();
                 let mut hashes: Vec<u64> = words.iter().map(|word| hash(word)).collect();
                 hashes.sort_unstable();
-                let (width, height) = page.render_dimensions();
-                let (width, height) = (f64::from(width), f64::from(height));
+                let (_, bounds) = workcell_pdf_text::displayed(page);
+                let (width, height) = (bounds.width(), bounds.height());
                 Ok(SidePage {
                     index,
                     words,
@@ -229,6 +282,15 @@ impl Side {
             })
             .collect::<Result<_, _>>()?;
         Ok(Self { pages })
+    }
+}
+
+impl SidePage {
+    fn size(&self) -> PageSize {
+        PageSize {
+            width: round(self.width),
+            height: round(self.height),
+        }
     }
 }
 

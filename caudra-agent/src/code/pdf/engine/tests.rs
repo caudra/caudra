@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::process::Command;
 use std::time::Instant;
 
-use caudra_pdf::{MAX_PPI, MAX_RENDER_PAGES};
+use caudra_pdf::{MAX_PPI, MAX_RENDER_PAGES, RenderPages};
 use caudra_typst::{Format, Now, OutputOptions, PackageDirs, Request};
 use image::{ImageFormat, Rgb, RgbImage};
 use tempfile::TempDir;
@@ -106,7 +106,7 @@ fn never() -> bool {
 #[derive(Debug, PartialEq)]
 enum Given {
     Info(Box<Info>),
-    Text(Vec<PageText>),
+    Text(TextPages),
     Rendered(Vec<RenderedPage>),
     Images(Vec<PageImage>),
     Diff(Diff),
@@ -122,6 +122,7 @@ enum Kind {
 }
 
 fn give(engine: &Engine, kind: Kind, pdf: &[u8], changed: &[u8]) -> Result<Given, PdfEngineError> {
+    let engine = engine.place(&never)?;
     Ok(match kind {
         Kind::Info => Given::Info(Box::new(engine.info(pdf, &never)?)),
         Kind::Text => Given::Text(engine.text(
@@ -130,13 +131,14 @@ fn give(engine: &Engine, kind: Kind, pdf: &[u8], changed: &[u8]) -> Result<Given
                 pages: None,
                 positions: true,
                 blocks: true,
+                budget: None,
             },
             &never,
         )?),
         Kind::Render => Given::Rendered(engine.render(
             pdf,
             RenderOptions {
-                pages: None,
+                pages: RenderPages::First(MAX_RENDER_PAGES),
                 ppi: PPI,
             },
             &never,
@@ -162,9 +164,9 @@ fn a_job_in_the_engine_process_gives_what_it_gives_in_process(kind: Kind) {
 #[test]
 fn files_come_back_beside_their_pages_and_images() {
     let pdf = document(SECOND);
-    let engine = Engine::Entry(LIMITS);
+    let engine = Engine::Entry(LIMITS).place(&never).unwrap();
     let options = RenderOptions {
-        pages: None,
+        pages: RenderPages::First(MAX_RENDER_PAGES),
         ppi: PPI,
     };
     let pages = engine.render(&pdf, options, &never).unwrap();
@@ -177,6 +179,8 @@ fn files_come_back_beside_their_pages_and_images() {
 #[test]
 fn the_changed_page_of_a_diff_comes_back() {
     let diff = Engine::Entry(LIMITS)
+        .place(&never)
+        .unwrap()
         .diff(
             &document(SECOND),
             &document(CHANGED),
@@ -193,6 +197,22 @@ fn the_changed_page_of_a_diff_comes_back() {
     assert_eq!(changed, [(Some(2), Some(2))]);
 }
 
+/// Web fetch's reading of a PDF, its text or why it could not read it, crosses from the engine
+/// process as web fetch's own reader gives it.
+#[test_case(document(SECOND) ; "a_pdf")]
+#[test_case(truncated() ; "a_truncated_pdf")]
+fn web_text_crosses_from_the_engine_process(pdf: Vec<u8>) {
+    let place = Engine::Entry(LIMITS).place(&never).unwrap();
+    let Ok((Answer::WebText(read), _)) = place.run(Job::WebText, &[&pdf], &never) else {
+        panic!("the engine answered another job");
+    };
+    assert_eq!(read, NativePdfExtractor.extract(&pdf));
+    let Ok((Answer::WebPageCount(pages), _)) = place.run(Job::WebPageCount, &[&pdf], &never) else {
+        panic!("the engine answered another job");
+    };
+    assert_eq!(pages, NativePdfExtractor.page_count(&pdf));
+}
+
 fn truncated() -> Vec<u8> {
     let mut pdf = document(SECOND);
     pdf.truncate(pdf.len() * KEPT_PERCENT / 100);
@@ -203,7 +223,9 @@ fn truncated() -> Vec<u8> {
 #[test_case(truncated(), PdfError::Truncated ; "truncated")]
 fn why_a_file_cannot_be_read_crosses_from_the_engine_process(pdf: Vec<u8>, error: PdfError) {
     assert_eq!(
-        Engine::Entry(LIMITS).info(&pdf, &never),
+        Engine::Entry(LIMITS)
+            .place(&never)
+            .and_then(|place| place.info(&pdf, &never)),
         Err(PdfEngineError::Pdf(error))
     );
 }
@@ -211,10 +233,13 @@ fn why_a_file_cannot_be_read_crosses_from_the_engine_process(pdf: Vec<u8>, error
 fn render_every_large_page(engine: &Engine, stop: &dyn Fn() -> bool) -> PdfEngineError {
     let pages = vec![LARGE_PAGE; MAX_RENDER_PAGES].join("#pagebreak()\n");
     let options = RenderOptions {
-        pages: None,
+        pages: RenderPages::First(MAX_RENDER_PAGES),
         ppi: MAX_PPI,
     };
-    engine.render(&typst(&pages), options, stop).unwrap_err()
+    engine
+        .place(&never)
+        .and_then(|place| place.render(&typst(&pages), options, stop))
+        .unwrap_err()
 }
 
 #[test]

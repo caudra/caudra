@@ -27,6 +27,16 @@ pub struct TextOptions {
     pub positions: bool,
     /// Adds each page's lines grouped into blocks.
     pub blocks: bool,
+    /// Stops before a page that would take the answer past this many bytes, counted as
+    /// [`crate::MAX_OUTPUT_BYTES`] counts them, rather than refusing past that bound.
+    pub budget: Option<usize>,
+}
+
+/// The pages [`text`] read, and the page it stopped before to keep within its budget.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TextPages {
+    pub pages: Vec<PageText>,
+    pub stopped_before: Option<usize>,
 }
 
 /// One page's text: lines in drawing order, joined by line breaks.
@@ -70,44 +80,51 @@ pub struct Block {
 }
 
 /// The text of the pages `options` names.
-pub fn text(bytes: &[u8], options: &TextOptions) -> Result<Vec<PageText>, PdfError> {
+pub fn text(bytes: Vec<u8>, options: &TextOptions) -> Result<TextPages, PdfError> {
     let pdf = open(bytes)?;
     let pages = pdf.pages();
     let indices = selected(options.pages.as_deref(), pages.len(), MAX_PAGES)?;
     let settings = workcell_pdf_text::settings();
     let cache = InterpreterCache::new();
-    let mut total = 0;
-    indices
-        .into_iter()
-        .map(|index| {
-            let page = &pages[index];
-            let extracted = workcell_pdf_text::page_text(page, &cache, &settings);
-            if extracted.cut {
-                return Err(PdfError::TooMuchText {
-                    page: index + 1,
-                    limit: MAX_PAGE_CHARS,
-                });
-            }
-            let text = extracted.text();
-            count_output(&mut total, text.len())?;
-            let runs = options.positions.then(|| runs(&extracted.lines));
-            let blocks = options
-                .blocks
-                .then(|| blocks(&extracted.lines, &page_fonts(page)));
-            for item in runs.iter().flatten().map(|run| &run.text) {
-                count_output(&mut total, item.len() + ITEM_BYTES)?;
-            }
-            for item in blocks.iter().flatten().map(|block| &block.text) {
-                count_output(&mut total, item.len() + ITEM_BYTES)?;
-            }
-            Ok(PageText {
+    let mut read = TextPages::default();
+    let mut total = 0_u64;
+    for index in indices {
+        let page = &pages[index];
+        let extracted = workcell_pdf_text::page_text(page, &cache, &settings);
+        if extracted.cut {
+            return Err(PdfError::TooMuchText {
                 page: index + 1,
-                text,
-                runs,
-                blocks,
-            })
-        })
-        .collect()
+                limit: MAX_PAGE_CHARS,
+            });
+        }
+        let text = extracted.text();
+        let runs = options.positions.then(|| runs(&extracted.lines));
+        let blocks = options
+            .blocks
+            .then(|| blocks(&extracted.lines, &page_fonts(page)));
+        let items = runs
+            .iter()
+            .flatten()
+            .map(|run| &run.text)
+            .chain(blocks.iter().flatten().map(|block| &block.text))
+            .map(|item| item.len() + ITEM_BYTES);
+        let size = items.fold(text.len(), usize::saturating_add);
+        if options
+            .budget
+            .is_some_and(|budget| total.saturating_add(size as u64) > budget as u64)
+        {
+            read.stopped_before = Some(index + 1);
+            break;
+        }
+        count_output(&mut total, size)?;
+        read.pages.push(PageText {
+            page: index + 1,
+            text,
+            runs,
+            blocks,
+        });
+    }
+    Ok(read)
 }
 
 fn runs(lines: &[Line]) -> Vec<Run> {

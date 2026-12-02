@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 
-use caudra_pdf::{Diff, DiffBox, PageDiff, PagePair, TextChange};
+use caudra_agent::code::pdf::engine::PdfEngineError;
+use caudra_pdf::{Diff, TextChange};
 use caudra_typst::{Format, Now, OutputOptions, PackageDirs, Request};
 use futures_util::{StreamExt, stream};
 use http::header::CONTENT_LENGTH;
@@ -20,8 +21,7 @@ use super::Fixture;
 use crate::test_server::{RawReply, self_path};
 use crate::workbench::PDF_DIFF_PATH;
 use crate::workbench::pdfs::{
-    MAX_CHANGE_CHARS, MAX_SIDE_BYTES, MAX_TEXT_BYTES, NEW_NOT_PDF, NOT_COMPARED, OLD_NOT_PDF,
-    OLD_PAST_BODY, bounded,
+    MAX_SIDE_BYTES, NEW_NOT_PDF, NOT_COMPARED, OLD_NOT_PDF, OLD_PAST_BODY, TOO_COMPLEX, refused,
 };
 
 const MAIN: &str = "main.typ";
@@ -42,7 +42,6 @@ const A5: (f64, f64) = (419.53, 595.28);
 const POINT_TOLERANCE: f64 = 0.5;
 const ERROR_FIELD: &str = "error";
 const NOT_A_PDF: &[u8] = b"PK\x03\x04 a workbook, not a PDF";
-const SHORTENED: char = '…';
 const PDF_START: &[u8] = b"%PDF-";
 /// Long enough for a reply the server sends before it reads the body, which never ends.
 const UNREAD_TIMEOUT: Duration = Duration::from_secs(20);
@@ -120,16 +119,19 @@ fn an_inserted_page_aligns_and_the_changes_are_boxed_in_points() {
         String::from_utf8_lossy(&reply.body)
     );
     let diff: Diff = serde_json::from_slice(&reply.body).unwrap();
-    let pair = |a, b| PagePair { a, b };
+    let pairs: Vec<_> = diff.alignment.iter().map(|pair| (pair.a, pair.b)).collect();
     assert_eq!(
-        diff.alignment,
+        pairs,
         [
-            pair(Some(1), Some(1)),
-            pair(None, Some(2)),
-            pair(Some(2), Some(3)),
-            pair(Some(3), Some(4)),
+            (Some(1), Some(1)),
+            (None, Some(2)),
+            (Some(2), Some(3)),
+            (Some(3), Some(4)),
         ]
     );
+    let inserted = &diff.alignment[1];
+    let size = inserted.b_size.as_ref().unwrap();
+    assert!(inserted.a_size.is_none() && near(size.width, A5.0) && near(size.height, A5.1));
     let [inserted, changed] = diff.pages.as_slice() else {
         panic!("{:?}", diff.pages);
     };
@@ -239,66 +241,31 @@ fn a_side_past_the_bound_is_refused_unread(old_bytes: u64, declared: u64) {
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-fn changed_page(changes: usize, text: &str) -> PageDiff {
-    PageDiff {
-        a: Some(1),
-        b: Some(1),
-        text_changes: vec![
-            TextChange {
-                removed: text.to_owned(),
-                added: String::new(),
-            };
-            changes
-        ],
-        omitted_text_changes: 0,
-        boxes: vec![DiffBox {
-            x: 0.0,
-            y: 0.0,
-            w: 1.0,
-            h: 1.0,
-        }],
-        changed_ratio: 0.1,
-    }
+/// A body sent in chunks, with no length declared, is refused once a chunk would take it past
+/// the bound, before that chunk is kept.
+#[test]
+fn a_chunked_body_past_the_bound_is_refused() {
+    let fixture = Fixture::new();
+    let past = Bytes::from(vec![b' '; MAX_SIDE_BYTES as usize]);
+    let chunks = stream::iter([Bytes::from_static(PDF_START), past]).map(Ok::<_, Infallible>);
+    let reply = fixture.server.send_raw(
+        Some(fixture.server.origin()),
+        Method::POST,
+        &format!("{}?old_bytes=0", self_path(PDF_DIFF_PATH)),
+        |request| {
+            request
+                .bearer_auth(&fixture.token)
+                .body(Body::wrap_stream(chunks))
+        },
+    );
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-/// Text changes keep in page order while they fit, and the rest count as omitted.
-#[test]
-fn text_changes_past_the_reply_s_room_count_as_omitted() {
-    let word = "a".repeat(MAX_CHANGE_CHARS);
-    let fit = MAX_TEXT_BYTES / word.len();
-    let first = fit / 2;
-    let diff = Diff {
-        alignment: Vec::new(),
-        pages: vec![
-            changed_page(first, &word),
-            changed_page(fit, &word),
-            changed_page(1, "b"),
-        ],
-        changed_ratio: 0.1,
-    };
-
-    let kept = bounded(diff);
-
-    let counts: Vec<_> = kept
-        .pages
-        .iter()
-        .map(|page| (page.text_changes.len(), page.omitted_text_changes))
-        .collect();
-    assert_eq!(counts, [(first, 0), (fit - first, first), (0, 1)]);
-}
-
-#[test]
-fn a_long_text_change_is_cut_short() {
-    let long = "a".repeat(MAX_CHANGE_CHARS + 1);
-    let diff = Diff {
-        alignment: Vec::new(),
-        pages: vec![changed_page(1, &long)],
-        changed_ratio: 0.1,
-    };
-
-    let kept = bounded(diff);
-
-    let removed = &kept.pages[0].text_changes[0].removed;
-    assert_eq!(removed.chars().count(), MAX_CHANGE_CHARS + 1);
-    assert!(removed.ends_with(SHORTENED));
+/// A comparison past the engine's time limit or memory cap tells the browser's user the PDFs are
+/// too much to compare here, not what a caller of the engine could ask for instead.
+#[test_case(PdfEngineError::TimeLimit(60) ; "time")]
+#[test_case(PdfEngineError::MemoryLimit(2048) ; "memory")]
+fn a_comparison_past_a_limit_says_the_pdfs_are_too_much(error: PdfEngineError) {
+    let message = refused(error).message;
+    assert!(message.ends_with(TOO_COMPLEX), "{message}");
 }

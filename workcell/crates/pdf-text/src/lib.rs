@@ -44,7 +44,8 @@ const HEADER_WINDOW: usize = 1024;
 /// How far before its end a complete file holds its last `startxref` and `%%EOF`. Past it, a
 /// file may still end in padding, after a last `startxref` that leads to a cross-reference.
 const TRAILER_WINDOW: usize = 8 * 1024;
-const CROSS_REFERENCE_TABLE: &[u8] = b"xref";
+/// What starts a cross-reference table, as against a stream.
+pub const CROSS_REFERENCE_TABLE: &[u8] = b"xref";
 const DECIMAL: usize = 10;
 const USER_UNIT: &[u8] = b"UserUnit";
 const END_OF_FILE: &[u8] = b"%%EOF";
@@ -86,7 +87,7 @@ pub fn open(bytes: Vec<u8>) -> Result<Pdf, OpenError> {
         return Err(OpenError::NotPdf);
     }
     let tail = &bytes[bytes.len().saturating_sub(TRAILER_WINDOW)..];
-    let cross_reference = contains(tail, START_XREF) || leads_to_cross_reference(&bytes);
+    let cross_reference = contains(tail, START_XREF) || last_cross_reference(&bytes).is_some();
     let complete = cross_reference || contains(tail, END_OF_FILE);
     match Pdf::new(Arc::new(bytes)) {
         Ok(_) if !complete => Err(OpenError::Truncated),
@@ -100,15 +101,12 @@ pub fn open(bytes: Vec<u8>) -> Result<Pdf, OpenError> {
     }
 }
 
-/// Whether the last `startxref` of `bytes` names an offset inside them where a cross-reference
-/// table or stream starts.
-fn leads_to_cross_reference(bytes: &[u8]) -> bool {
-    let Some(at) = bytes
+/// The bytes from where the last `startxref` of `bytes` leads, when a cross-reference table or
+/// stream starts at that offset inside them.
+pub fn last_cross_reference(bytes: &[u8]) -> Option<&[u8]> {
+    let at = bytes
         .windows(START_XREF.len())
-        .rposition(|window| window == START_XREF)
-    else {
-        return false;
-    };
+        .rposition(|window| window == START_XREF)?;
     let offset = bytes[at + START_XREF.len()..]
         .trim_ascii_start()
         .iter()
@@ -117,11 +115,11 @@ fn leads_to_cross_reference(bytes: &[u8]) -> bool {
             offset
                 .checked_mul(DECIMAL)?
                 .checked_add(usize::from(digit - b'0'))
-        });
-    offset
-        .and_then(|offset| bytes.get(offset..))
+        })?;
+    bytes
+        .get(offset..)
         .map(<[u8]>::trim_ascii_start)
-        .is_some_and(|target| {
+        .filter(|target| {
             target.starts_with(CROSS_REFERENCE_TABLE)
                 || target.first().is_some_and(u8::is_ascii_digit)
         })

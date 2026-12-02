@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use caudra_agent::code::pdf::engine::{Engine, LIMITS};
 use caudra_agent::code::typst::engine::{self as typst_engine, request};
-use caudra_pdf::{RenderOptions, TextOptions};
+use caudra_pdf::{MAX_RENDER_PAGES, RenderOptions, RenderPages, TextOptions};
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
@@ -44,20 +44,23 @@ fn two_pages() -> Vec<u8> {
 #[test]
 fn a_pdf_reads_through_the_binarys_engine() {
     let pdf = two_pages();
-    let engine = Engine::Binary(PathBuf::from(BINARY), LIMITS);
-    assert_eq!(engine.info(&pdf, &never).unwrap().page_count, 2);
-    let texts: Vec<_> = engine
+    let place = Engine::Binary(PathBuf::from(BINARY), LIMITS)
+        .place(&never)
+        .unwrap();
+    assert_eq!(place.info(&pdf, &never).unwrap().page_count, 2);
+    let texts: Vec<_> = place
         .text(&pdf, TextOptions::default(), &never)
         .unwrap()
+        .pages
         .into_iter()
         .map(|page| page.text)
         .collect();
     assert_eq!(texts, [FIRST, SECOND]);
     let options = RenderOptions {
-        pages: None,
+        pages: RenderPages::First(MAX_RENDER_PAGES),
         ppi: PPI,
     };
-    let rendered = engine.render(&pdf, options, &never).unwrap();
+    let rendered = place.render(&pdf, options, &never).unwrap();
     assert_eq!(rendered.len(), 2);
     assert!(rendered.iter().all(|page| page.png.starts_with(PNG_MAGIC)));
 }

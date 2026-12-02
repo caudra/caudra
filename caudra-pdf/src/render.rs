@@ -14,10 +14,18 @@ use crate::{
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderOptions {
-    /// The pages to draw, numbered from 1; every page when none.
-    pub pages: Option<Vec<usize>>,
+    pub pages: RenderPages,
     /// Pixels per inch: 72 draws one pixel per point.
     pub ppi: f32,
+}
+
+/// The pages a render draws, at most [`MAX_RENDER_PAGES`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RenderPages {
+    /// These pages, numbered from 1, each of which must exist.
+    Listed(Vec<usize>),
+    /// The first this many pages, or every page of a PDF with fewer.
+    First(usize),
 }
 
 /// A page drawn on white.
@@ -32,11 +40,17 @@ pub struct RenderedPage {
 }
 
 /// The pages `options` names drawn as PNG files.
-pub fn render(bytes: &[u8], options: &RenderOptions) -> Result<Vec<RenderedPage>, PdfError> {
+pub fn render(bytes: Vec<u8>, options: &RenderOptions) -> Result<Vec<RenderedPage>, PdfError> {
     check_ppi(options.ppi)?;
     let pdf = open(bytes)?;
     let pages = pdf.pages();
-    let indices = selected(options.pages.as_deref(), pages.len(), MAX_RENDER_PAGES)?;
+    let indices = match &options.pages {
+        RenderPages::Listed(listed) => selected(Some(listed), pages.len(), MAX_RENDER_PAGES)?,
+        RenderPages::First(first) => {
+            let first: Vec<usize> = (1..=(*first).min(pages.len())).collect();
+            selected(Some(&first), pages.len(), MAX_RENDER_PAGES)?
+        }
+    };
     let settings = workcell_pdf_text::settings();
     let cache = RenderCache::new();
     let mut total = 0;
@@ -70,7 +84,8 @@ pub(crate) fn check_ppi(ppi: f32) -> Result<(), PdfError> {
     }
 }
 
-/// `page`, the page at `index`, drawn on white at `ppi` within [`MAX_RENDER_PIXELS`].
+/// `page`, the page at `index`, drawn on white at `ppi` as displayed, its `/UserUnit` applied,
+/// within [`MAX_RENDER_PIXELS`].
 pub(crate) fn pixmap<'a>(
     page: &'a Page<'a>,
     index: usize,
@@ -79,9 +94,10 @@ pub(crate) fn pixmap<'a>(
     settings: &InterpreterSettings,
 ) -> Result<Pixmap, PdfError> {
     let factor = scale(ppi);
-    let (width, height) = page.render_dimensions();
-    let pixels = |points: f32| (points * factor).floor().max(0.0) as u64;
-    let (width, height) = (pixels(width), pixels(height));
+    let (_, bounds) = workcell_pdf_text::displayed(page);
+    let pixels = |points: f64| (points * f64::from(factor)).floor().max(0.0) as u64;
+    let (width, height) = (pixels(bounds.width()), pixels(bounds.height()));
+    let unit = workcell_pdf_text::user_unit(page) as f32;
     let side = u64::from(u16::MAX);
     if width == 0 || height == 0 {
         return Err(PdfError::Malformed);
@@ -95,8 +111,8 @@ pub(crate) fn pixmap<'a>(
         });
     }
     let render_settings = RenderSettings {
-        x_scale: factor,
-        y_scale: factor,
+        x_scale: factor * unit,
+        y_scale: factor * unit,
         bg_color: WHITE,
         ..RenderSettings::default()
     };
