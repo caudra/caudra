@@ -104,6 +104,8 @@ impl FilesystemCore {
                     "Patch references a path more than once: {hunk_path}"
                 )));
             }
+            self.refuse_document(&file_path, !matches!(hunk, PatchHunk::Add { .. }))
+                .await?;
             match hunk {
                 PatchHunk::Add { contents, .. } => {
                     if exists(&file_path).await {
@@ -200,6 +202,7 @@ impl FilesystemCore {
                         None => None,
                     };
                     if let Some((requested_move, target)) = &move_path {
+                        self.refuse_document(target, false).await?;
                         if used.contains(target) {
                             return Err(FilesystemError::invalid(format!(
                                 "Patch target conflicts with another path: {requested_move}"

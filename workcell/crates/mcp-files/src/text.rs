@@ -83,12 +83,16 @@ pub(crate) async fn read_bounded(
         .map_err(|error| FilesystemError::io_path("Cannot read", path, error))?;
     check_cancelled(token)?;
     if bytes.len() > maximum {
-        return Err(FilesystemError::invalid(format!(
-            "File exceeds maximum size of {maximum} bytes: {}",
-            path.to_string_lossy()
-        )));
+        return Err(exceeds_maximum(path, maximum));
     }
     Ok(bytes)
+}
+
+pub(crate) fn exceeds_maximum(path: &Path, maximum: usize) -> FilesystemError {
+    FilesystemError::invalid(format!(
+        "File exceeds maximum size of {maximum} bytes: {}",
+        path.to_string_lossy()
+    ))
 }
 
 pub(crate) fn reject_binary(path: &Path, bytes: &[u8]) -> Result<(), FilesystemError> {

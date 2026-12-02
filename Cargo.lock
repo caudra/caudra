@@ -2212,6 +2212,8 @@ dependencies = [
  "caudra-config",
  "caudra-decision",
  "caudra-files",
+ "caudra-office",
+ "caudra-pdf",
  "caudra-proxy",
  "caudra-storage",
  "caudra-terminal-host",

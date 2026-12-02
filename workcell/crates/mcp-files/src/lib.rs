@@ -10,6 +10,7 @@ mod catalog;
 mod diff;
 #[cfg(unix)]
 mod directory_publication;
+mod document;
 mod error;
 mod gitignore;
 mod glob;
@@ -40,6 +41,9 @@ pub use binary::{
 pub use catalog::specs;
 #[cfg(unix)]
 pub use directory_publication::{DirectoryPublicationStaging, PreparedDirectoryPublication};
+pub use document::{
+    CONVERTED_READ_NOTICE, DocumentExtractionError, DocumentExtractor, DocumentKind, document_kind,
+};
 pub use error::FilesystemError;
 pub use group::FileToolGroup;
 #[cfg(feature = "index")]

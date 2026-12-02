@@ -7,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 use crate::model_text::ModelText;
 use crate::mutation_operations::PlannedChangeType;
 use crate::{
-    FilesystemError, FilesystemLimits, PreparedFileEdit, PreparedFileGlob, PreparedFileGrep,
-    PreparedFilePatch, PreparedFileRead, PreparedFileWrite,
+    DocumentExtractor, FilesystemError, FilesystemLimits, PreparedFileEdit, PreparedFileGlob,
+    PreparedFileGrep, PreparedFilePatch, PreparedFileRead, PreparedFileWrite,
     glob::GlobMatcher,
     operations::FilesystemCore,
     patch::{PatchHunk, parse_patch},
@@ -98,6 +98,15 @@ impl FileToolGroup {
             ),
             workspace: Arc::new(crate::workspace::WorkspaceState::default()),
         })
+    }
+
+    /// Has `file_read` show Office documents and PDFs as Markdown through `extractor`, and the
+    /// mutation tools refuse to change them. Set it before preparing any call: a call prepared
+    /// earlier no longer matches this group.
+    #[must_use]
+    pub fn with_document_extractor(mut self, extractor: Arc<dyn DocumentExtractor>) -> Self {
+        Arc::make_mut(&mut self.core).documents = Some(extractor);
+        self
     }
 
     pub fn root(&self) -> &Path {

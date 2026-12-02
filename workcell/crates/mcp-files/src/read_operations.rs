@@ -11,7 +11,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     FilesystemError,
     operations::FilesystemCore,
-    text::{check_cancelled, decode_text, read_bounded, split_text_lines, truncate_line},
+    text::{
+        check_cancelled, decode_text, exceeds_maximum, read_bounded, reject_binary,
+        split_text_lines, truncate_line,
+    },
     types::{
         DirectoryEntryDetail, FileEntryKind, FileReadOutput, FileResource, FileResourceAccess,
     },
@@ -60,9 +63,22 @@ impl FilesystemCore {
                 requested_path
             )));
         }
-        let bytes = read_bounded(&file_path, self.limits.max_file_bytes, token).await?;
-        crate::text::reject_binary(&file_path, &bytes)?;
-        let lines = split_text_lines(&decode_text(&bytes));
+        let document = self.document(&file_path);
+        let bytes = read_bounded(&file_path, self.read_maximum(document.as_ref()), token).await?;
+        let (text, read_only_notice) = match document.filter(|(_, file)| file.holds(&bytes)) {
+            Some(document) => {
+                let converted = self.convert(document, bytes, &file_path, token).await?;
+                (converted.text, Some(converted.notice))
+            }
+            None => {
+                if bytes.len() > self.limits.max_file_bytes {
+                    return Err(exceeds_maximum(&file_path, self.limits.max_file_bytes));
+                }
+                reject_binary(&file_path, &bytes)?;
+                (decode_text(&bytes), None)
+            }
+        };
+        let lines = split_text_lines(&text);
         let mut selected = Vec::new();
         let mut numbered = Vec::new();
         let mut output_bytes = 0usize;
@@ -93,6 +109,7 @@ impl FilesystemCore {
             total_lines: lines.len(),
             truncated,
             limit_clamped_to: None,
+            read_only_notice,
         })
     }
 
