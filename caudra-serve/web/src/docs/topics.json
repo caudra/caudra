@@ -11,6 +11,7 @@
   "node-scopes": "serve#node-scopes",
   "link-limits": "serve#link-limits",
   "quota-readings": "accounts#quota-readings",
+  "node-accounts": "accounts#in-the-web-ui",
   "account-selection": "accounts#choose-the-account",
   "account-thresholds": "accounts#how-auto-switches",
   "account-strategies": "accounts#strategies",

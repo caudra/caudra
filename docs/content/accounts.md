@@ -193,6 +193,18 @@ When the pinned account is spent, or every account is spent on Auto, a card asks
 
 `/usage` lists every account of the provider with its quota, the current one first. Press `g` for lifetime spend, which has a **Per account** section.
 
+## In the web UI
+
+A machine's **Accounts** tab under **Nodes** in [`caudra serve`](/docs/serve/#nodes-in-the-web-ui) shows a card for each provider, on this server or on a node it [manages](/docs/serve/#manage-a-node). The card makes the same changes as `/accounts` in the TUI:
+
+- **Selection** chooses **Auto**, or **Pinned** and the account to pin.
+- **How Auto chooses** sets the strategy. **Use the quota that resets soonest first** is `drain`, **Keep to my order** is `ordered`, and **Spread use evenly** is `paced`.
+- **When a conversation moves** sets `prefer_below` and `switch_below` in percent left. Each quota bar marks both, and the marks move as you type.
+- **Order** moves an account when you drag its handle. From the keyboard, focus the handle, press `Space`, move the account with the arrow keys, and press `Space` again. `Esc` puts it back. Accounts from a hub and keys with no `providers.toml` entry stay below the others, as the TUI lists them.
+- A switch on each saved API key sets its `fallback`.
+
+**Next up** names the account Auto gives a new conversation now. With two or more providers, **Across providers** sets the [order across providers](#across-providers). A bar at the bottom of the page counts the unsaved changes and saves them together. When the accounts changed elsewhere since the page read them, it saves nothing more and offers **Reload**. When the server runs with `--account` or `CAUDRA_ACCOUNT`, the card says that a new selection reaches the server only once it runs without them. Every other change applies at once.
+
 ## Configuration
 
 Accounts and switching live in the global `providers.toml`, next to the provider's other settings:
