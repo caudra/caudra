@@ -100,12 +100,13 @@ const diff = await pdf.diff("original.pdf", "rebuild.pdf", { a_pages: "1-3", b_p
 - `boxes` are areas whose pixels differ. Look at one box on both sides with `pdf.render("original.pdf", { pages: 2, ppi: 144 })` and `typst.preview("rebuild.typ", { pages: "2", ppi: 144 })`.
 - A box that starts at a line and runs to the bottom of the page means the line breaks or spacing drifted from there. Fix the first box on a page first: the boxes below it often go away with it.
 - A page on one side only, with `null` on the other side in `alignment`, means content moved onto another page. Check the spacing and the page margins.
+- Lines that sit even 1pt off differ in their pixels, so dense text where every line drifts a little boxes the whole text area. To find where the drift starts, read `pdf.text` with `positions` for the same page of both PDFs and compare the `y` of each line.
 
-Repeat until `changed_ratio` stops falling, or for about 3 rounds a chunk. Then move to the next chunk. Text set in a substituted font never matches pixel for pixel, so do not spend rounds on the last few percent.
+Repeat until `changed_ratio` stops falling, or for about 3 rounds a chunk, then move to the next chunk. When a round raises `changed_ratio`, undo that round's edits: a change that shifts every line below it makes the whole rest of the page differ. Text set in a substituted font never matches pixel for pixel, so do not spend rounds on the last few percent.
 
 ## 5. Finish and report
 
-Call `typst.check` and fix every error and warning, then `typst.compile` the whole document. Tell the user what the rebuild approximates:
+Call `typst.check` and fix every error and warning, then `typst.compile` the whole document and compare it once more with `pdf.diff`. Tell the user what the rebuild approximates:
 
 - Each font that was substituted, and by which font.
 - Figures placed as images or cut from the original PDF, and figures redrawn.
