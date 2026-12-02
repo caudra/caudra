@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
-    self, AgentRequest, DownloadedFile, NO_DOWNLOAD, NO_MATCH, PageHtml, SCHEME_REFUSED, Until,
-    Waited,
+    self, AgentRequest, DownloadedFile, NO_DOWNLOAD, NO_MATCH, ONE_CONDITION, PageHtml,
+    SCHEME_REFUSED, Until, Waited,
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::cookies::{self, Cookies};
@@ -33,7 +33,7 @@ use caudra_browser::marks::PNG;
 use caudra_browser::names::TAB_ID_SHAPE;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{
-    AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, OCCLUDED, Outcome, Settle,
+    AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED, Outcome, Settle,
 };
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
@@ -228,6 +228,9 @@ const WRAPPED: &str = "/wrapped";
 const WRAPPED_PAGE: &str = r#"<!doctype html><title>Wrapped</title><div role="textbox" aria-label="Passcode"><input type="password"></div>"#;
 const PASSCODE: &str = "Passcode";
 const PASSCODE_VALUE: &str = "hunter2";
+const HIDDEN_FIELD: &str = "/hidden-field";
+/// A text-role wrapper whose only field is hidden, beside a field that takes typing.
+const HIDDEN_FIELD_PAGE: &str = r#"<!doctype html><title>Hidden</title><div role="textbox" aria-label="Note" style="height:20px"><input type="hidden" id="note"></div><input aria-label="Other" id="other">"#;
 /// How soon the user's answer to a dialog closes it while the agent's action under way holds the
 /// tab: well before the 10.5 s their other input waits for that action.
 const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
@@ -393,6 +396,14 @@ const LATE_PAGE: &str = r#"<!doctype html><title>Late</title><script>addEventLis
 const LATE_TEXT: &str = "Rendered late";
 /// How long a wait for what never shows waits.
 const BRIEF_WAIT_MS: u64 = 200;
+const INVALID_SELECTOR: &str = "main[";
+const SYNTAX_ERROR: &str = "SyntaxError";
+const NEVER_SHOWN_SELECTOR: &str = "#never-shown";
+const MAIN: &str = "main";
+const BUSY: &str = "/busy";
+const BUSY_MS: u64 = 5000;
+/// Keeps its renderer busy for [`BUSY_MS`] just after it loads, so it answers nothing meanwhile.
+const BUSY_PAGE: &str = "<!doctype html><title>Busy</title><script>addEventListener('load', () => setTimeout(() => { const end = Date.now() + 5000; while (Date.now() < end); }, 100))</script>";
 const FILTER_LIST_PATH: &str = "/filters.txt";
 /// Blocks the ad page's script and pixel and hides its ad box, on any site.
 const FILTER_LIST: &str = "! Title: Lab filters\n/ads/banner.js\n/ads/pixel.svg\n##.ad-box\n";
@@ -610,6 +621,8 @@ fn page(request: &str) -> (&'static str, &'static str) {
         LEAVING => (HTML, LEAVING_PAGE),
         RELOADING => (HTML, RELOADING_PAGE),
         WRAPPED => (HTML, WRAPPED_PAGE),
+        BUSY => (HTML, BUSY_PAGE),
+        HIDDEN_FIELD => (HTML, HIDDEN_FIELD_PAGE),
         CROWDED => (HTML, CROWDED_PAGE),
         STACKED => (HTML, STACKED_PAGE),
         SELECT => (HTML, SELECT_PAGE),
@@ -1202,7 +1215,7 @@ async fn typing_replaces_a_rich_editors_text_and_a_shortcut_selects_a_fields() {
         .await
         .unwrap();
     let name = element(&observe(&lab, false, &[]).await, "Name");
-    act(&lab, Op::Press, Some(&name), Some("Control+A"))
+    act(&lab, Op::Press, Some(&name), Some("ControlOrMeta+A"))
         .await
         .unwrap();
     act(&lab, Op::Press, Some(&name), Some("Backspace"))
@@ -1215,6 +1228,27 @@ async fn typing_replaces_a_rich_editors_text_and_a_shortcut_selects_a_fields() {
     );
     assert_eq!(evaluate(&lab, &tab, LINES_OF_POST).await, json!(POST_LINES));
     assert_eq!(evaluate(&lab, &tab, "field.value").await, "");
+}
+
+/// Typing into a wrapper whose only field is hidden is refused, and nothing reaches the field that
+/// had the focus.
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_into_a_wrapper_of_a_hidden_field_types_nowhere() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HIDDEN_FIELD).await;
+    let observed = observe(&lab, false, &[]).await;
+    let other = element(&observed, "Other");
+    act(&lab, Op::Type, Some(&other), Some(TYPED))
+        .await
+        .unwrap();
+
+    let note = element(&observed, "Note");
+    let refused = act(&lab, Op::Type, Some(&note), Some(DRAFT))
+        .await
+        .unwrap_err();
+
+    assert!(refused.to_string().contains(NOT_EDITABLE), "{refused}");
+    assert_eq!(evaluate(&lab, &tab, "other.value").await, TYPED);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1331,6 +1365,83 @@ async fn navigate_waits_for_what_the_page_renders_and_a_missed_wait_says_so() {
         missed["waited_ms"].as_u64() >= Some(BRIEF_WAIT_MS),
         "{missed}"
     );
+}
+
+fn waiting_for(selector: Option<&str>, url: Option<&str>) -> AgentRequest {
+    AgentRequest::WaitFor {
+        tab: None,
+        text: None,
+        selector: selector.map(str::to_owned),
+        url: url.map(str::to_owned),
+        timeout_ms: Some(2 * DEADLINE.as_millis() as u64),
+    }
+}
+
+/// A selector the page cannot parse and a wait for two things end the wait at once with why,
+/// rather than as a wait whose time ran out.
+#[test_case(Some(INVALID_SELECTOR), None, SYNTAX_ERROR ; "a_selector_that_is_not_one")]
+#[test_case(Some(MAIN), Some(LAB), ONE_CONDITION ; "two_conditions")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_that_cannot_be_met_is_refused(
+    selector: Option<&str>,
+    url: Option<&str>,
+    why: &str,
+) {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+
+    let refused = time::timeout(DEADLINE, run(&lab, waiting_for(selector, url)))
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert!(refused.to_string().contains(why), "{refused}");
+}
+
+/// A page too busy to answer still ends a brief wait on time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_ends_on_time_while_the_page_does_not_answer() {
+    let Some(lab) = lab() else { return };
+    open(&lab, BUSY).await;
+    let brief = AgentRequest::WaitFor {
+        tab: None,
+        text: Some(NEVER_SHOWN.to_owned()),
+        selector: None,
+        url: None,
+        timeout_ms: Some(BRIEF_WAIT_MS),
+    };
+
+    let missed = run(&lab, brief).await.unwrap();
+
+    assert_eq!(missed["met"], false, "{missed}");
+    assert!(missed["waited_ms"].as_u64() < Some(BUSY_MS), "{missed}");
+}
+
+/// A dialog that opens while the agent waits ends the wait with the dialog, well before the wait's
+/// own time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialog_ends_a_wait_with_the_dialog() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let supervisor = Arc::clone(&lab.supervisor);
+    let waiting = tokio::spawn(async move {
+        agent::run(
+            &supervisor,
+            PROJECT,
+            Some(SESSION),
+            waiting_for(Some(NEVER_SHOWN_SELECTOR), None),
+        )
+        .await
+    });
+    let alerted = AgentRequest::Evaluate {
+        tab: Some(tab),
+        expression: format!("alert('{DIALOG_TEXT}')"),
+    };
+    run(&lab, alerted).await.unwrap();
+
+    let paused = answer(waiting).await.unwrap();
+
+    assert_eq!(paused["dialog"]["message"], DIALOG_TEXT, "{paused}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

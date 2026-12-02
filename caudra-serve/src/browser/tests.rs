@@ -2607,6 +2607,7 @@ fn approval_tab_summary() -> TabSummary {
             label: Some("Place order".to_owned()),
             role: Some("button".to_owned()),
             value: None,
+            clipped: false,
             rect: Some([640, 512, 180, 40]),
             since: 1_764_400_000_000,
         }),

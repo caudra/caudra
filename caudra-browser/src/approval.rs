@@ -116,6 +116,7 @@ impl Approval {
             Op::Type | Op::Select => !secret,
             _ => false,
         };
+        let preview = value.filter(|_| shown);
         TabApproval {
             id: self.id.clone(),
             session: self.waiter.clone(),
@@ -124,9 +125,8 @@ impl Approval {
             op: self.action.op,
             label: element.map(|element| element.label.clone()),
             role: element.map(|element| element.role.clone()),
-            value: value
-                .filter(|_| shown)
-                .map(|value| codrive::clip(value, MAX_PREVIEW_CHARS)),
+            value: preview.map(|value| value.chars().take(MAX_PREVIEW_CHARS).collect()),
+            clipped: preview.is_some_and(|value| value.chars().nth(MAX_PREVIEW_CHARS).is_some()),
             rect: element.map(|element| element.bbox),
             since: self.since,
         }
@@ -311,6 +311,7 @@ mod tests {
     const TYPED: &str = "Thanks!";
     const ENTER: &str = "Enter";
     const CHARACTER: &str = "Shift+K";
+    const SPACED: &str = "  indented\nlast line\n";
 
     fn element(sensitive: bool) -> Element {
         serde_json::from_value(json!({
@@ -364,12 +365,21 @@ mod tests {
     }
 
     #[test]
-    fn a_long_value_is_clipped() {
+    fn a_long_value_is_clipped_and_says_so() {
         let long = "x".repeat(MAX_PREVIEW_CHARS + 10);
 
-        let shown = asked(Op::Type, &long, false).summary().value.unwrap();
+        let summary = asked(Op::Type, &long, false).summary();
 
-        assert_eq!(shown.chars().count(), MAX_PREVIEW_CHARS);
+        assert_eq!(summary.value.unwrap().chars().count(), MAX_PREVIEW_CHARS);
+        assert!(summary.clipped);
+    }
+
+    #[test]
+    fn a_value_shows_as_typed() {
+        let summary = asked(Op::Type, SPACED, false).summary();
+
+        assert_eq!(summary.value.as_deref(), Some(SPACED));
+        assert!(!summary.clipped);
     }
 
     #[test_case(None ; "unanswered")]

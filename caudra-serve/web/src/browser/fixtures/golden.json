@@ -108,6 +108,7 @@
             "label": "Place order",
             "role": "button",
             "value": null,
+            "clipped": false,
             "rect": [
               640,
               512,

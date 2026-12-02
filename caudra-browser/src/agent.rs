@@ -31,6 +31,7 @@ pub const SCHEME_REFUSED: &str = "the agent may open http, https, data: and abou
 pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or did not answer; wait for it with browser.wait_for() and try again";
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
 pub const NO_MATCH: &str = "no element of the page matches the selector";
+pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
 pub const AGENT_PROTOCOL_VERSION: u32 = 11;
@@ -92,17 +93,21 @@ pub struct Until {
 }
 
 impl Until {
-    /// The expression that is true in the page once the wait is over.
-    fn condition(&self) -> String {
-        match (&self.text, &self.selector, &self.url) {
-            (Some(text), _, _) => format!(
+    /// The expression that is true in the page once the wait is over, refused when the wait
+    /// names more than one thing to wait for.
+    fn condition(&self) -> Result<String, BrowserError> {
+        Ok(match (&self.text, &self.selector, &self.url) {
+            (Some(text), None, None) => format!(
                 "!!document.body && document.body.innerText.includes({})",
                 json!(text)
             ),
-            (_, Some(selector), _) => format!("!!document.querySelector({})", json!(selector)),
-            (_, _, Some(url)) => format!("location.href.includes({})", json!(url)),
-            _ => LOADED.to_owned(),
-        }
+            (None, Some(selector), None) => {
+                format!("!!document.querySelector({})", json!(selector))
+            }
+            (None, None, Some(url)) => format!("location.href.includes({})", json!(url)),
+            (None, None, None) => LOADED.to_owned(),
+            _ => return Err(BrowserError::Refused(ONE_CONDITION.to_owned())),
+        })
     }
 
     fn within(&self) -> Duration {
@@ -474,6 +479,7 @@ pub async fn run(
             ..
         } => {
             let url = reachable(&url)?;
+            wait_for.as_ref().map(Until::condition).transpose()?;
             let naming = Naming::Agent(name.as_deref());
             let tab = browser
                 .open_blank(&url, Owner::Agent, project, incognito, naming)
@@ -492,6 +498,7 @@ pub async fn run(
         }
         AgentRequest::Navigate { tab, url, wait_for } => {
             let url = reachable(&url)?;
+            wait_for.as_ref().map(Until::condition).transpose()?;
             agents(&browser, project, session, tab.as_deref())?
                 .navigated(&url, wait_for)
                 .await
@@ -605,8 +612,15 @@ pub async fn run(
                 url,
                 timeout_ms,
             };
-            let waited = admitted.wait_until(&until).await?;
-            Ok(json!({ "tab": admitted.tab, "met": waited.met, "waited_ms": waited.waited_ms }))
+            match browser
+                .settle(&admitted.tab, admitted.wait_until(&until))
+                .await?
+            {
+                Settled::Dialog(dialog) => admitted.kept(Ok(paused(&admitted.tab, &dialog))),
+                Settled::Done(waited) => Ok(
+                    json!({ "tab": admitted.tab, "met": waited.met, "waited_ms": waited.waited_ms }),
+                ),
+            }
         }
         AgentRequest::Dialog { tab, accept, text } => {
             let admitted = agents(&browser, project, session, tab.as_deref())?;
@@ -800,25 +814,30 @@ impl Admitted<'_> {
     }
 
     /// How the wait for `until` ended, polled until the page met it, its time passed, or the
-    /// user took the tab over.
+    /// user took the tab over. A page that throws on the condition, as on a selector that is not
+    /// one, ends it with the error; a page that does not answer, as while it navigates, is asked
+    /// again until the time passes.
     async fn wait_until(&self, until: &Until) -> Result<Waited, BrowserError> {
-        let (condition, within) = (until.condition(), until.within());
+        let (condition, within) = (until.condition()?, until.within());
         let started = Instant::now();
         let session = self.browser.session_of(&self.tab)?;
         let mut poll = time::interval(WAIT_POLL);
         loop {
             poll.tick().await;
-            let reply = self
-                .browser
-                .cdp
-                .call(
-                    "Runtime.evaluate",
-                    json!({ "expression": &condition, "returnByValue": true }),
-                    Some(&session),
-                )
-                .await;
+            let asked = self.browser.cdp.call(
+                "Runtime.evaluate",
+                json!({ "expression": &condition, "returnByValue": true }),
+                Some(&session),
+            );
+            let reply = time::timeout(within.saturating_sub(started.elapsed()), asked).await;
             self.kept(Ok(()))?;
-            let met = reply.is_ok_and(|reply| reply["result"]["value"] == json!(true));
+            let met = match reply {
+                Ok(Ok(reply)) => {
+                    page_exception(&reply)?;
+                    reply["result"]["value"] == json!(true)
+                }
+                Ok(Err(_)) | Err(_) => false,
+            };
             if met || started.elapsed() >= within {
                 return Ok(Waited {
                     met,
@@ -1052,7 +1071,7 @@ mod tests {
         let approval = asking.then(|| {
             json!({ "id": "apr_send-1", "session": "s1", "title": null, "reason": "Send",
                 "op": "type", "label": "Message", "role": "textbox", "value": "secret plan",
-                "rect": null, "since": 0 })
+                "clipped": false, "rect": null, "since": 0 })
         });
         let summary: TabSummary = serde_json::from_value(json!({
             "id": "T", "url": "https://bank.example/", "title": "Bank", "loading": false,

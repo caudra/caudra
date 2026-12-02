@@ -15,6 +15,7 @@ const ASKED: TabApproval = {
   label: "Place order",
   role: "button",
   value: null,
+  clipped: false,
   rect: [640, 512, 180, 40],
   since: 0,
 }
@@ -29,6 +30,7 @@ test.each([
 test.each<[string, Partial<TabApproval>, string]>([
   ["a click on an element", {}, 'Click "Place order"'],
   ["what a field gets typed", { op: "type", label: "Email", value: "ada@example.com" }, 'Type "ada@example.com" into "Email"'],
+  ["text cut short", { op: "type", label: "Message", value: "Dear Ada", clipped: true }, 'Type "Dear Ada…" into "Message"'],
   ["a sensitive field without its value", { op: "type", label: "Password", value: null }, 'Type into "Password"'],
   ["the option a select gets", { op: "select", label: "Country", value: "Norway" }, 'Choose "Norway" in "Country"'],
   ["Enter pressed on the page", { op: "press", label: null, value: null }, "Press Enter"],

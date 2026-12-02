@@ -45,7 +45,8 @@ export const tabSchema = z.strictObject({
   }).nullable(),
   /** An op the agent asked the user to approve, which runs only once they do: `TabApproval` in
    * `caudra-browser/src/wire.rs`. `rect` is where the element was, `[x, y, width, height]` in CSS
-   * pixels of the viewport, and `value` is `null` for a sensitive field. */
+   * pixels of the viewport, `value` is `null` for a sensitive field, and `clipped` says it stops
+   * short of what the op types. */
   approval: z.strictObject({
     id: z.string(),
     session: z.string(),
@@ -55,6 +56,7 @@ export const tabSchema = z.strictObject({
     label: z.string().nullable(),
     role: z.string().nullable(),
     value: z.string().nullable(),
+    clipped: z.boolean(),
     rect: z.tuple([z.number().int(), z.number().int(), natural, natural]).nullable(),
     since: natural,
   }).nullable(),

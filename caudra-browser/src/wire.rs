@@ -68,8 +68,11 @@ pub struct TabApproval {
     /// The label of the element the op works on, `None` for an op on the page.
     pub label: Option<String>,
     pub role: Option<String>,
-    /// What the op types, chooses or presses, clipped, and `None` for a sensitive field.
+    /// What the op types, chooses or presses, as typed but clipped, and `None` for a sensitive
+    /// field.
     pub value: Option<String>,
+    /// Whether `value` stops short of what the op types.
+    pub clipped: bool,
     /// Where the element was in view when the agent asked: `x`, `y`, width and height in CSS
     /// pixels of the viewport.
     pub rect: Option<[i64; 4]>,

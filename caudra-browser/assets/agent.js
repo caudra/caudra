@@ -91,7 +91,7 @@
 
   function editable(element) {
     if (element.localName === 'textarea') return !element.readOnly && !element.disabled;
-    if (element.localName === 'input') return !VALUELESS.has(element.type) && element.type !== 'range' && !element.readOnly && !element.disabled;
+    if (element.localName === 'input') return !VALUELESS.has(element.type) && element.type !== 'range' && element.type !== 'hidden' && !element.readOnly && !element.disabled;
     return element.isContentEditable;
   }
 
@@ -424,13 +424,17 @@
     };
   }
 
-  // Focuses the field element `id` edits and selects all it holds, so typed text replaces it.
-  // With `watch`, the next `settle` counts changes outside them from now on.
+  const focused = (element) => element.getRootNode().activeElement === element;
+
+  // Focuses the field element `id` edits and selects all it holds, so typed text replaces it,
+  // false when the field did not take the focus. With `watch`, the next `settle` counts changes
+  // outside them from now on.
   function focusForTyping(id, watch) {
     const element = find(id);
     if (!element) return false;
     const field = fieldOf(element);
     field.focus();
+    if (!focused(field)) return false;
     if (field.localName === 'input' || field.localName === 'textarea') {
       field.select();
     } else if (field.isContentEditable) {
@@ -459,8 +463,10 @@
 
   function focus(id) {
     const element = find(id);
-    if (element) fieldOf(element).focus();
-    return !!element;
+    if (!element) return false;
+    const field = fieldOf(element);
+    field.focus();
+    return focused(field);
   }
 
   // Sets an input Chromium types into only key by key, such as a date, as a user's choice does.

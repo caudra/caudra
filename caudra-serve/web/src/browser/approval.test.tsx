@@ -21,6 +21,7 @@ const ASKED: TabApproval = {
   label: "Place order",
   role: "button",
   value: null,
+  clipped: false,
   rect: null,
   since: 0,
 }

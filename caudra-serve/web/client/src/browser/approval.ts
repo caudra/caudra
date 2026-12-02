@@ -6,16 +6,18 @@ export function approvalAsk(approval: TabApproval) {
   return `${approval.title ?? THE_AGENT} asks you to approve: ${approval.reason}`
 }
 
-/** The op an approval runs once the user approves it, as the page would show it. */
-export function approvalOp({ op, label, value }: TabApproval) {
+/** The op an approval runs once the user approves it, as the page would show it. A value cut
+ * short ends in an ellipsis. */
+export function approvalOp({ op, label, value, clipped }: TabApproval) {
   const element = label ? ` "${label}"` : ""
+  const shown = clipped ? `${value}…` : value
   switch (op) {
     case "click":
       return `Click${element || " the page"}`
     case "type":
-      return value === null ? `Type into${element}` : `Type "${value}" into${element}`
+      return value === null ? `Type into${element}` : `Type "${shown}" into${element}`
     case "select":
-      return `Choose "${value ?? ""}" in${element}`
+      return `Choose "${shown ?? ""}" in${element}`
     case "press":
       return `Press ${value ?? "Enter"}${label ? ` in${element}` : ""}`
     case "scroll_up":

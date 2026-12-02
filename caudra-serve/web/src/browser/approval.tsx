@@ -42,7 +42,7 @@ export function ApprovalBar({
     <div className="browser-run" data-testid="browser-approval">
       <Notice tone="warning" role="status" action={approve}>
         <span>{approvalAsk(approval)}</span>
-        <span className="font-medium" data-testid="browser-approval-op">
+        <span className="font-medium whitespace-pre-wrap break-words" data-testid="browser-approval-op">
           {approvalOp(approval)}
         </span>
       </Notice>

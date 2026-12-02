@@ -16,10 +16,13 @@ use crate::BrowserError;
 use crate::agent::DIALOG_OPEN;
 use crate::observe::{self, Challenge, Element, Lens, Membership, Observation, Op, STALE_ELEMENT};
 use crate::tabs::{Browser, Settled};
+use crate::viewer::INSERT_TEXT;
 use crate::wire::{Dialog, Download, ServerMessage};
 
 pub const OCCLUDED: &str = "another element covers it";
 pub const NOT_EDITABLE: &str = "the element takes no typing";
+pub const NOT_FOCUSED: &str =
+    "the element did not take the focus, so the op sent nothing; observe again";
 pub const NO_OPTION: &str = "no option matches";
 pub const GUARD_NEEDED: &str = "an op on an element needs the guard its observation gave";
 pub const ELEMENT_NEEDED: &str = "this op needs an element";
@@ -350,7 +353,11 @@ pub(crate) async fn perform(
                 agent_step(browser, tab, "setValue", json!([element, text])).await?;
             } else {
                 suggests = target.suggests;
-                agent_step(browser, tab, "focusForTyping", json!([element, suggests])).await?;
+                let focused =
+                    agent_step(browser, tab, "focusForTyping", json!([element, suggests])).await?;
+                if focused != json!(true) {
+                    return Err(refused(&target.element.id, NOT_FOCUSED));
+                }
                 inputs = match (text.is_empty(), target.rich) {
                     (true, _) => key_events(CLEAR_KEY)?.to_vec(),
                     (false, false) => vec![insert_text(text)],
@@ -382,8 +389,10 @@ pub(crate) async fn perform(
             }
         }
         (Op::Press, _) => {
-            if element.is_some() {
-                agent_step(browser, tab, "focus", json!([element])).await?;
+            if let Some(id) = element
+                && agent_step(browser, tab, "focus", json!([id])).await? != json!(true)
+            {
+                return Err(refused(id, NOT_FOCUSED));
             }
             inputs = key_events(value.unwrap_or(DEFAULT_KEY))?.to_vec();
         }
@@ -776,10 +785,13 @@ fn click(browser: &Browser, tab: &str, at: [f64; 2], op: Op) -> Vec<(&'static st
 }
 
 /// `text` as a user types it into a rich text editor: each line inserted, with [`LINE_BREAK`]
-/// between them.
+/// between them, a break that ends the text included.
 fn typed_lines(text: &str) -> Result<Vec<(&'static str, Value)>, BrowserError> {
     let mut inputs = Vec::new();
-    for (index, line) in text.lines().enumerate() {
+    let lines = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    for (index, line) in lines.enumerate() {
         if index > 0 {
             inputs.extend(key_events(LINE_BREAK)?);
         }
@@ -791,7 +803,7 @@ fn typed_lines(text: &str) -> Result<Vec<(&'static str, Value)>, BrowserError> {
 }
 
 fn insert_text(text: &str) -> (&'static str, Value) {
-    ("Input.insertText", json!({ "text": text }))
+    (INSERT_TEXT, json!({ "text": text }))
 }
 
 /// The modifiers and the key of `press`, such as `Control+A`, `Shift+Tab` or `Control++`.
@@ -912,6 +924,8 @@ mod tests {
 
     use super::*;
 
+    const KEY_UP: &str = "keyUp";
+
     #[test_case("Enter", "keyDown", "Enter", 13 ; "enter_types_a_return")]
     #[test_case("Escape", "rawKeyDown", "Escape", 27 ; "escape_types_nothing")]
     #[test_case("a", "keyDown", "KeyA", 65 ; "letter")]
@@ -923,7 +937,7 @@ mod tests {
         assert_eq!(released["type"], "keyUp");
     }
 
-    #[test_case("Control+A", "a", CONTROL, None, Some("selectAll") ; "control_selects_all")]
+    #[test_case("Control+A", "a", CONTROL, None, (CONTROL == PRIMARY).then_some("selectAll") ; "control_selects_all_where_it_is_the_shortcut_modifier")]
     #[test_case("ControlOrMeta+a", "a", PRIMARY, None, Some("selectAll") ; "the_hosts_shortcut_modifier")]
     #[test_case("ControlOrMeta+Shift+z", "Z", PRIMARY | SHIFT, None, Some("redo") ; "redo")]
     #[test_case("Alt+x", "x", ALT, None, None ; "alt_types_nothing")]
@@ -966,28 +980,20 @@ mod tests {
         assert!(refused.to_string().contains(UNKNOWN_KEY), "{refused}");
     }
 
-    #[test]
-    fn lines_typed_into_a_rich_editor_break_between_them() {
-        let inputs = typed_lines("one\n\nthree").unwrap();
+    #[test_case("one\n\nthree", &["one", LINE_BREAK, LINE_BREAK, "three"] ; "a_blank_line_between")]
+    #[test_case("draft\r\n", &["draft", LINE_BREAK] ; "a_break_that_ends_the_text")]
+    fn lines_typed_into_a_rich_editor_break_between_them(text: &str, typed: &[&str]) {
+        let inputs = typed_lines(text).unwrap();
 
         let sent: Vec<_> = inputs
             .iter()
+            .filter(|(_, params)| params["type"] != KEY_UP)
             .map(|(method, params)| match *method {
-                "Input.insertText" => params["text"].as_str().unwrap().to_owned(),
-                _ => format!("{}:{}", params["type"], params["key"]),
+                INSERT_TEXT => params["text"].as_str().unwrap(),
+                _ => LINE_BREAK,
             })
             .collect();
-        assert_eq!(
-            sent,
-            [
-                "one",
-                r#""keyDown":"Enter""#,
-                r#""keyUp":"Enter""#,
-                r#""keyDown":"Enter""#,
-                r#""keyUp":"Enter""#,
-                "three"
-            ]
-        );
+        assert_eq!(sent, typed);
     }
 
     fn element(id: &str, role: &str, label: &str) -> Element {

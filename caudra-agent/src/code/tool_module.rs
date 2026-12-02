@@ -1329,7 +1329,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Waits until the page shows `text`, matches the CSS `selector`, or has a URL containing `url`; with none of them, until it has loaded. Waits 10 s by default and 60 s at most. Returns `{ tab, met, waited_ms }`: `met` is false when the time ran out first.",
+            page: "Waits until the page shows `text`, matches the CSS `selector`, or has a URL containing `url`; with none of them, until it has loaded. Waits 10 s by default and 60 s at most. Pass one of the three. Returns `{ tab, met, waited_ms }`: `met` is false when the time ran out first. A selector the page cannot parse fails the call, and a dialog the page opens ends the wait with `{ tab, dialog }`.",
         },
         MemberDoc {
             name: "dialog",

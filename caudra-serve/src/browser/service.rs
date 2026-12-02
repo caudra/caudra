@@ -1564,6 +1564,7 @@ mod tests {
                 label: None,
                 role: None,
                 value: None,
+                clipped: false,
                 rect: None,
                 since: 0,
             }),

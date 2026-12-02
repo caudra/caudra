@@ -4099,6 +4099,10 @@ mod tests {
 
     const BLANK_PROMPT: &str = "   ";
 
+    const WAKE_TAB: &str = "tab_github-pulls";
+    const WAKE_NOTE: &str = "Logged in, carry on";
+    const WAKE_OUTCOME: &str = "Reply sent";
+
     const REMINDER_AS_PROMPT: &str = "a restarted task's first request must hold its history, then its resume reminder as the one new observation, then the standing reminders; its chat must announce no prompt and tell the reminder once, as an injected message it names";
 
     const PROMPT_IMAGE: &str = "aGVsbG8=";
@@ -5686,10 +5690,6 @@ mod tests {
             );
         });
     }
-
-    const WAKE_TAB: &str = "tab_github-pulls";
-    const WAKE_NOTE: &str = "Logged in, carry on";
-    const WAKE_OUTCOME: &str = "Reply sent";
 
     fn handed_over() -> AgentReply {
         let handed_over = HandBack {
