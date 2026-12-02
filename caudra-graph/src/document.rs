@@ -16,7 +16,7 @@ pub const MAX_RECORDS: usize = 200_000;
 pub const MAX_LINE_ERRORS: usize = 100;
 const MANIFEST_KEY: &str = "cgraph";
 const MANIFEST_ID: &str = "id";
-const MANIFEST_SET_FIELDS: [&str; 1] = ["blocking"];
+pub(crate) const MANIFEST_SET_FIELDS: [&str; 1] = ["blocking"];
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 const ESTIMATED_LINE_BYTES: usize = 256;
 

@@ -17,7 +17,7 @@ const PROPS_FIELD: &str = "props";
 const EVIDENCE_FIELD: &str = "evidence";
 const SOURCE_FIELD: &str = "source";
 /// Top-level fields whose string, strings, or (for `props`) object keys name other records.
-const REFERENCE_FIELDS: [&str; 17] = [
+pub(crate) const REFERENCE_FIELDS: [&str; 17] = [
     "claims",
     "contradicts",
     "extends",
@@ -88,6 +88,11 @@ impl Kind {
             Self::Note => "note",
             Self::Unknown(name) => name,
         }
+    }
+
+    /// Whether records of this kind declare schema: `type`, `link_type` and `prop`.
+    pub fn is_schema(&self) -> bool {
+        matches!(self, Self::Type | Self::LinkType | Self::Prop)
     }
 
     /// Whether `field` of a record of this kind is a set when its value is an array.

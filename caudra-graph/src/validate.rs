@@ -36,7 +36,7 @@ const CONFIDENCE_BASES: [&str; 6] = [
     "consensus",
     "reviewed",
 ];
-const STAMP_FIELDS: [&str; 3] = [field::BATCH, field::RECORDED_AT, field::RECORDED_BY];
+pub(crate) const STAMP_FIELDS: [&str; 3] = [field::BATCH, field::RECORDED_AT, field::RECORDED_BY];
 const TIME_FIELDS: [&str; 5] = [
     field::VALID_FROM,
     field::VALID_TO,
@@ -1334,7 +1334,7 @@ fn is_writer(text: &str) -> bool {
 }
 
 /// Two declarations say the same thing when they differ at most in their receipts.
-fn same_declaration(left: &Record, right: &Record) -> bool {
+pub(crate) fn same_declaration(left: &Record, right: &Record) -> bool {
     fn declared(record: &Record) -> impl Iterator<Item = (&String, &Value)> {
         let fields = record.fields().iter();
         fields.filter(|(name, _)| !STAMP_FIELDS.contains(&name.as_str()))
