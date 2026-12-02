@@ -68,6 +68,10 @@ pub(crate) struct AccountHealth {
     pub blocked_reason: Option<String>,
     /// Epoch milliseconds of the reading, 0 when there is none.
     pub observed_at: u64,
+    /// Epoch milliseconds of the latest reading with windows this process
+    /// took or was given, 0 when there is none. A block or a request that
+    /// went through moves `observed_at` alone.
+    pub read_at: u64,
 }
 
 #[derive(Default)]
@@ -109,6 +113,13 @@ impl HealthBook {
             .unwrap_or_default()
     }
 
+    /// The row of the account's latest reading, while it holds windows.
+    pub(crate) fn reading(&self, account: &str) -> Option<StoredAccountHealth> {
+        let book = self.book.lock().unwrap();
+        let health = &book.entries.get(account)?.health;
+        (!health.windows.is_empty()).then(|| to_stored(&self.slug, account, health))
+    }
+
     /// Re-reads the shared rows when they are older than the reload interval.
     /// A row another process wrote replaces this one only when it is newer.
     pub(crate) fn reload_if_due(&self, dir: &StateDir) {
@@ -135,7 +146,10 @@ impl HealthBook {
             let entry = book.entries.entry(row.account).or_default();
             if health.observed_at > entry.health.observed_at {
                 entry.persisted = Some(health.clone());
-                entry.health = health;
+                entry.health = AccountHealth {
+                    read_at: entry.health.read_at,
+                    ..health
+                };
             }
         }
     }
@@ -179,6 +193,7 @@ impl HealthBook {
             .sources
             .retain(|kind, _| health.windows.iter().any(|window| window.kind == *kind));
         health.observed_at = now_ms;
+        health.read_at = now_ms;
         if entry
             .health
             .blocked_until
@@ -358,6 +373,7 @@ mod tests {
     const SLUG: &str = "anthropic";
     const ACCOUNT: &str = "personal";
     const NOW_MS: u64 = 1_800_000_000_000;
+    const BLOCK_REASON: &str = "rate limited";
 
     fn window(kind: WindowKind, used: f32) -> QuotaWindow {
         QuotaWindow::new(kind, used, Some(NOW_MS + 60_000))
@@ -381,6 +397,30 @@ mod tests {
             NOW_MS,
         );
         assert_eq!(stored.map(|row| row.windows.len()), Some(1));
+    }
+
+    /// A block dates the reading anew, but only windows date when the quota
+    /// was read, and only windows are told.
+    #[test]
+    fn only_windows_move_when_the_quota_was_read() {
+        let book = HealthBook::new(SLUG);
+        book.block(ACCOUNT, NOW_MS + 1, BLOCK_REASON, NOW_MS);
+        let blocked = (book.get(ACCOUNT).read_at, book.reading(ACCOUNT));
+        book.observe(
+            ACCOUNT,
+            QuotaSource::Usage,
+            vec![window(WindowKind::FiveHour, 40.0)],
+            NOW_MS + 1,
+        );
+        book.block(ACCOUNT, NOW_MS + 3, BLOCK_REASON, NOW_MS + 2);
+
+        let health = book.get(ACCOUNT);
+        assert_eq!(blocked, (0, None));
+        assert_eq!(
+            (health.observed_at, health.read_at),
+            (NOW_MS + 2, NOW_MS + 1)
+        );
+        assert_eq!(book.reading(ACCOUNT).map(|row| row.windows.len()), Some(1));
     }
 
     #[test_case(40.4, false ; "under_a_point")]
@@ -524,6 +564,10 @@ mod tests {
                 NOW_MS,
             )
             .unwrap();
-        assert_eq!(from_stored(&row), book.get(ACCOUNT));
+        let stored = AccountHealth {
+            read_at: NOW_MS,
+            ..from_stored(&row)
+        };
+        assert_eq!(stored, book.get(ACCOUNT));
     }
 }

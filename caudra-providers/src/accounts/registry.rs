@@ -1165,6 +1165,9 @@ pub struct AccountStatus {
     pub windows: Vec<QuotaWindow>,
     /// Epoch milliseconds of the latest quota reading, 0 when there is none.
     pub observed_at: u64,
+    /// Epoch milliseconds of the latest reading with windows this process
+    /// holds, 0 when there is none, which a block never moves.
+    pub read_at: u64,
     pub blocked_until: Option<u64>,
     pub tier: AccountTier,
     pub left_percent: Option<u8>,
@@ -1240,6 +1243,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
                     }),
                 windows: health.windows,
                 observed_at: health.observed_at,
+                read_at: health.read_at,
                 blocked_until: health.blocked_until.filter(|until| *until > now_ms),
                 tier: assessment.tier,
                 left_percent: assessment.left.map(percent),
@@ -1319,6 +1323,18 @@ pub async fn fetch_account_usage(
         state.persist_health(row);
     }
     Ok(usage)
+}
+
+/// Tells the hub that lends `provider`'s `account` the windows this process
+/// holds of it again, however long ago they were read and whether or not
+/// they moved, as after the hub restarted and forgot them. Does nothing
+/// for an account no hub lends or with no windows.
+pub fn report_reading_to_hub(provider: &str, account: &str) -> Result<(), AgentError> {
+    let state = slug_state(provider)?;
+    if let Some(row) = state.health.reading(account) {
+        state.report_to_hub(&row);
+    }
+    Ok(())
 }
 
 /// Asks the provider for the quota windows of `credential` alone, outside

@@ -489,6 +489,7 @@ mod tests {
             env_var: None,
             windows: Vec::new(),
             observed_at: 0,
+            read_at: 0,
             blocked_until: None,
             tier: AccountTier::Healthy,
             left_percent: None,

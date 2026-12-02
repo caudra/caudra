@@ -17,7 +17,7 @@ use axum::{Extension, Json, Router};
 use caudra_config::providers::{ProvidersConfig, resolve_display_name};
 use caudra_providers::accounts::{
     AccountCredential, AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow,
-    fetch_account_usage, fetch_quota, listed_providers, pool_status,
+    fetch_account_usage, fetch_quota, listed_providers, pool_status, report_reading_to_hub,
 };
 use caudra_providers::{AgentError, Timeouts};
 use caudra_storage::accounts::AccountSelection;
@@ -43,6 +43,7 @@ const FULL_PERCENT: f32 = 100.0;
 /// answer: it may echo a credential or an account's email.
 const LEFT_OUT: &str = "provider left out of the accounts list";
 const NO_NEW_READING: &str = "no new quota reading";
+const NOT_TOLD: &str = "a hub was not told a quota reading";
 const MILLIS_PER_SECOND: u64 = 1_000;
 /// A reading this fresh is kept when a refresh asks again, so a page opened
 /// again and again stays clear of a provider's usage limit, as `/accounts`
@@ -63,6 +64,9 @@ pub(crate) trait AccountSource: Send + Sync {
         &self,
         credential: &AccountCredential,
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError>;
+    /// Tells the hub that lends the account the windows this process holds
+    /// of it, read however long ago.
+    fn tell_hub(&self, provider: &str, account: &str) -> Result<(), AgentError>;
 }
 
 pub(crate) struct ProviderPool {
@@ -107,6 +111,10 @@ impl AccountSource for Registry {
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
         future::block_on(fetch_quota(credential, Timeouts::default()))
     }
+
+    fn tell_hub(&self, provider: &str, account: &str) -> Result<(), AgentError> {
+        report_reading_to_hub(provider, account)
+    }
 }
 
 #[cfg(test)]
@@ -150,16 +158,22 @@ impl Accounts {
     }
 }
 
-/// Whether a reading observed at `observed_at_ms`, 0 for none, is old
-/// enough at `now_ms` for a refresh to ask for a new one.
-pub(crate) fn reading_due(observed_at_ms: u64, now_ms: u64) -> bool {
-    observed_at_ms < now_ms.saturating_sub(FRESH_READING.as_millis() as u64)
+/// Whether windows read at `read_at_ms`, 0 for none, are old enough at
+/// `now_ms` for a refresh to ask for new ones. A time past `now_ms`, from a
+/// clock set back since, counts as old.
+pub(crate) fn reading_due(read_at_ms: u64, now_ms: u64) -> bool {
+    now_ms
+        .checked_sub(read_at_ms)
+        .is_none_or(|age| Duration::from_millis(age) >= FRESH_READING)
 }
 
 /// Asks every signed-in subscription `source` lists whose reading is
-/// [`reading_due`] for a new one, one after another.
+/// [`reading_due`] for a new one, one after another, then tells each hub
+/// the windows of the subscriptions it lends, read now or before, as a hub
+/// that restarted since holds none of them.
 fn read_subscriptions(source: &dyn AccountSource) {
-    for (provider, account) in subscriptions(&source.pools(), now_millis()) {
+    let pools = source.pools();
+    for (provider, account) in subscriptions(&pools, now_millis()) {
         if let Err(error) = source.read_quota(&provider, &account) {
             tracing::warn!(
                 %provider,
@@ -168,6 +182,11 @@ fn read_subscriptions(source: &dyn AccountSource) {
                 status = error.status(),
                 "{NO_NEW_READING}"
             );
+        }
+    }
+    for (provider, account) in borrowed(&pools) {
+        if let Err(error) = source.tell_hub(&provider, &account) {
+            tracing::warn!(%provider, %account, kind = error.kind(), "{NOT_TOLD}");
         }
     }
 }
@@ -383,8 +402,21 @@ fn subscriptions(pools: &[ProviderPool], now_ms: u64) -> Vec<(String, String)> {
                     matches!(
                         account.kind,
                         AccountKind::Subscription | AccountKind::HubSubscription
-                    ) && reading_due(account.observed_at, now_ms)
+                    ) && reading_due(account.read_at, now_ms)
                 })
+                .map(|account| (pool.provider.clone(), account.name.clone()))
+        })
+        .collect()
+}
+
+/// Every subscription a hub lends, as `(provider, account)`.
+fn borrowed(pools: &[ProviderPool]) -> Vec<(String, String)> {
+    pools
+        .iter()
+        .flat_map(|ProviderPool { pool, .. }| {
+            pool.accounts
+                .iter()
+                .filter(|account| account.kind == AccountKind::HubSubscription)
                 .map(|account| (pool.provider.clone(), account.name.clone()))
         })
         .collect()
@@ -397,7 +429,7 @@ fn timestamp(millis: u64) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::mpsc::{self, SyncSender};
+    use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
     use tracing::Level;
     use tracing_subscriber::fmt::MakeWriter;
@@ -436,6 +468,7 @@ mod tests {
     const REFUSED_STATUS: &str = "status=401";
     const REFRESHING_FIELD: &str = "refreshing";
     const FRESH_AGE_SECS: u64 = 30;
+    const MINUTE_MS: u64 = 60_000;
     /// Every field an account lists. One more is a decision to review, as
     /// none may carry a credential.
     const ACCOUNT_FIELDS: [&str; 11] = [
@@ -452,9 +485,13 @@ mod tests {
         "windows",
     ];
 
+    /// A provider and one of its accounts, by name.
+    type Named = (String, String);
+
     struct Fixture {
         pools: Vec<PoolStatus>,
         asked: Mutex<SyncSender<(String, String)>>,
+        told: Mutex<Sender<(String, String)>>,
     }
 
     impl AccountSource for Fixture {
@@ -483,6 +520,15 @@ mod tests {
         ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
             Ok(None)
         }
+
+        fn tell_hub(&self, provider: &str, account: &str) -> Result<(), AgentError> {
+            self.told
+                .lock()
+                .unwrap()
+                .send((provider.to_owned(), account.to_owned()))
+                .unwrap();
+            Ok(())
+        }
     }
 
     fn account(name: &str, kind: AccountKind, tier: AccountTier) -> AccountStatus {
@@ -506,6 +552,7 @@ mod tests {
             env_var: (kind == AccountKind::EnvKey).then(|| ENV_VAR.to_owned()),
             windows: Vec::new(),
             observed_at: 0,
+            read_at: 0,
             blocked_until: None,
             tier,
             left_percent: None,
@@ -530,6 +577,7 @@ mod tests {
                 },
             ],
             observed_at: NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND,
+            read_at: NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND,
             left_percent: Some(LEFT_PERCENT),
             ..account(
                 SUBSCRIPTION,
@@ -553,17 +601,26 @@ mod tests {
 
     /// A server whose every read of a subscription's quota waits until the
     /// test takes it from the receiver.
-    fn serving(pools: Vec<PoolStatus>) -> (TestServer, mpsc::Receiver<(String, String)>) {
+    fn serving(pools: Vec<PoolStatus>) -> (TestServer, Receiver<Named>) {
+        let (server, was_asked, _) = telling(pools);
+        (server, was_asked)
+    }
+
+    /// [`serving`], with what the server tells each hub of a borrowed
+    /// subscription's reading.
+    fn telling(pools: Vec<PoolStatus>) -> (TestServer, Receiver<Named>, Receiver<Named>) {
         let (asked, was_asked) = mpsc::sync_channel(0);
+        let (told, was_told) = mpsc::channel();
         let fixture = Fixture {
             pools,
             asked: Mutex::new(asked),
+            told: Mutex::new(told),
         };
         let server = TestServer::start_with_access(Access {
             accounts: Some(Arc::new(fixture)),
             ..Access::default()
         });
-        (server, was_asked)
+        (server, was_asked, was_told)
     }
 
     fn both_kinds() -> Vec<PoolStatus> {
@@ -694,6 +751,10 @@ mod tests {
         ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
             Ok(None)
         }
+
+        fn tell_hub(&self, _: &str, _: &str) -> Result<(), AgentError> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -736,23 +797,59 @@ mod tests {
         );
     }
 
-    /// A reading under a minute old is kept, so opening the page again and
-    /// again asks the provider no more than once a minute.
-    #[test_case(FRESH_AGE_SECS, false ; "fresh")]
-    #[test_case(READING_AGE_SECS, true ; "a_minute_old")]
-    fn only_a_reading_a_minute_old_is_asked_again(age_secs: u64, asked: bool) {
+    /// Windows read under a minute ago are kept, so opening the page again
+    /// and again asks the provider no more than once a minute. A block just
+    /// now moves the reading's time but reads no windows.
+    #[test_case(NOW_MS - FRESH_AGE_SECS * MILLIS_PER_SECOND, false ; "fresh")]
+    #[test_case(NOW_MS - MINUTE_MS, true ; "a_minute_old")]
+    #[test_case(NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND, true ; "older_than_a_minute")]
+    #[test_case(0, true ; "no_windows_read")]
+    #[test_case(NOW_MS + HOUR_MS, true ; "read_after_now_by_a_clock_set_back_since")]
+    fn only_windows_a_minute_old_are_asked_again(read_at: u64, asked: bool) {
         let pools = vec![ProviderPool {
             display: DISPLAY.to_owned(),
             pool: pool(
                 AccountSelection::Auto,
                 vec![AccountStatus {
-                    observed_at: NOW_MS - age_secs * MILLIS_PER_SECOND,
+                    observed_at: NOW_MS,
+                    read_at,
                     ..reading()
                 }],
             ),
         }];
 
         assert_eq!(!subscriptions(&pools, NOW_MS).is_empty(), asked);
+    }
+
+    /// A hub that restarted holds no reading, so each refresh tells it the
+    /// windows of every subscription it lends, read just now or not.
+    #[test]
+    fn a_refresh_tells_the_hub_a_fresh_reading_it_did_not_ask_for() {
+        let read_at = now_millis();
+        let lent = AccountStatus {
+            name: HUB_SUBSCRIPTION.to_owned(),
+            kind: AccountKind::HubSubscription,
+            read_at,
+            ..reading()
+        };
+        let own = AccountStatus {
+            read_at,
+            ..reading()
+        };
+        let (server, was_asked, was_told) =
+            telling(vec![pool(AccountSelection::Auto, vec![own, lent])]);
+        let token = server.device_token();
+
+        let reply = server.send(Method::POST, &self_path(ACCOUNTS_REFRESH_PATH), |request| {
+            request.bearer_auth(&token)
+        });
+
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(
+            was_told.recv_timeout(WAIT).unwrap(),
+            (PROVIDER.to_owned(), HUB_SUBSCRIPTION.to_owned())
+        );
+        assert!(was_asked.try_recv().is_err());
     }
 
     #[test]

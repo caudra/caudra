@@ -932,6 +932,10 @@ impl AccountSource for ProviderQuota {
             .clone()
             .map_err(|status| AgentError::api(status, PROVIDER_ANSWER.to_owned()))
     }
+
+    fn tell_hub(&self, _: &str, _: &str) -> Result<(), AgentError> {
+        Ok(())
+    }
 }
 
 fn five_hours_used() -> Vec<QuotaWindow> {
