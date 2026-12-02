@@ -2190,7 +2190,9 @@ impl Browser {
         Ok(target_id(&created?).to_owned())
     }
 
-    pub async fn navigate(&self, id: &str, url: &str) -> Result<(), BrowserError> {
+    /// Loads `url` in tab `id`. A page that asks before it unloads holds the navigation in a
+    /// dialog, which comes back instead of waiting for an answer, as does one open already.
+    pub async fn navigate(&self, id: &str, url: &str) -> Result<Option<Dialog>, BrowserError> {
         let session = self.session_of(id)?;
         let url = normalize_url(url);
         if let Some(on) = self
@@ -2199,46 +2201,61 @@ impl Browser {
         {
             self.record_stacks(id, on).await;
         }
-        let reply = self
+        let call = self
             .cdp
-            .call("Page.navigate", json!({ "url": url }), Some(&session))
-            .await?;
+            .call("Page.navigate", json!({ "url": url }), Some(&session));
+        let reply = match self.settle(id, call).await? {
+            Settled::Dialog(dialog) => return Ok(Some(dialog)),
+            Settled::Done(reply) => reply,
+        };
         match reply["errorText"].as_str() {
             Some(error) if !error.is_empty() => Err(BrowserError::Refused(format!(
                 "could not open {url}: {error}"
             ))),
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 
-    pub async fn history_step(&self, id: &str, forward: bool) -> Result<(), BrowserError> {
+    /// Goes one step back or forward in tab `id`'s history, or answers with the dialog that holds
+    /// it, as [`Browser::navigate`] does.
+    pub async fn history_step(
+        &self,
+        id: &str,
+        forward: bool,
+    ) -> Result<Option<Dialog>, BrowserError> {
         let session = self.session_of(id)?;
-        let history = self
-            .cdp
-            .call("Page.getNavigationHistory", json!({}), Some(&session))
-            .await?;
-        let current = history["currentIndex"].as_u64().unwrap_or_default();
-        let target = match forward {
-            true => current.checked_add(1),
-            false => current.checked_sub(1),
+        let step = async {
+            let history = self
+                .cdp
+                .call("Page.getNavigationHistory", json!({}), Some(&session))
+                .await?;
+            let current = history["currentIndex"].as_u64().unwrap_or_default();
+            let target = match forward {
+                true => current.checked_add(1),
+                false => current.checked_sub(1),
+            };
+            let Some(entry) = target.and_then(|index| history["entries"].get(index as usize))
+            else {
+                return Ok(());
+            };
+            self.cdp
+                .call(
+                    "Page.navigateToHistoryEntry",
+                    json!({ "entryId": entry["id"] }),
+                    Some(&session),
+                )
+                .await
+                .map(drop)
         };
-        let Some(entry) = target.and_then(|index| history["entries"].get(index as usize)) else {
-            return Ok(());
-        };
-        self.cdp
-            .call(
-                "Page.navigateToHistoryEntry",
-                json!({ "entryId": entry["id"] }),
-                Some(&session),
-            )
-            .await?;
-        Ok(())
+        Ok(self.settle(id, step).await?.dialog())
     }
 
-    pub async fn page_call(&self, id: &str, method: &str) -> Result<(), BrowserError> {
+    /// Calls `method` on tab `id`'s page, or answers with the dialog that holds it, as
+    /// [`Browser::navigate`] does.
+    pub async fn page_call(&self, id: &str, method: &str) -> Result<Option<Dialog>, BrowserError> {
         let session = self.session_of(id)?;
-        self.cdp.call(method, json!({}), Some(&session)).await?;
-        Ok(())
+        let call = self.cdp.call(method, json!({}), Some(&session));
+        Ok(self.settle(id, call).await?.dialog())
     }
 
     pub async fn close_tab(&self, id: &str) -> Result<(), BrowserError> {
@@ -2375,15 +2392,20 @@ impl Browser {
     }
 
     /// Races `call` against a JavaScript dialog opening on `id`: input that opens `alert()` blocks
-    /// until the dialog closes, so waiting for its reply alone would hang.
-    pub(crate) async fn settle<T>(
+    /// until the dialog closes, so waiting for its reply alone would hang. Nothing of `call` runs
+    /// when a dialog is open already, as Chromium would hold it until the dialog closed.
+    pub(crate) async fn settle<T, E>(
         &self,
         id: &str,
-        call: impl Future<Output = Result<T, CdpError>>,
-    ) -> Result<Settled<T>, BrowserError> {
+        call: impl Future<Output = Result<T, E>>,
+    ) -> Result<Settled<T>, BrowserError>
+    where
+        BrowserError: From<E>,
+    {
         tokio::select! {
-            reply = call => Ok(Settled::Done(reply?)),
+            biased;
             dialog = self.dialog_opens(id) => Ok(Settled::Dialog(dialog)),
+            reply = call => Ok(Settled::Done(reply?)),
         }
     }
 
@@ -2571,6 +2593,15 @@ impl Browser {
 pub(crate) enum Settled<T> {
     Done(T),
     Dialog(Dialog),
+}
+
+impl<T> Settled<T> {
+    fn dialog(self) -> Option<Dialog> {
+        match self {
+            Self::Done(_) => None,
+            Self::Dialog(dialog) => Some(dialog),
+        }
+    }
 }
 
 /// A viewer's own flattened CDP session on one tab. Dropping it detaches the session and stops

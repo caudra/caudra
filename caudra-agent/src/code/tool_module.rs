@@ -1128,7 +1128,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Opens `url` in a new tab you control, starting the browser if needed, and waits up to 10 s for it to load. Only http, https, data: and about:blank URLs open. With `incognito`, the tab sees none of the profile's cookies or logins, and what it stores is gone once it closes. Returns `{ tab, url, title, loaded }`.",
+            page: "Opens `url` in a new tab you control, starting the browser if needed, and waits up to 10 s for it to load. Only http, https, data: and about:blank URLs open. With `incognito`, the tab sees none of the profile's cookies or logins, and what it stores is gone once it closes. Returns `{ tab, url, title, loaded }`, or `{ tab, dialog }` when the page opens a dialog while it loads.",
         },
         MemberDoc {
             name: "navigate",
@@ -1136,7 +1136,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Loads `url` in the tab and takes control of it. Returns `{ tab, url, title, loaded }`.",
+            page: "Loads `url` in the tab and takes control of it. Returns `{ tab, url, title, loaded }`, or `{ tab, dialog }` when a dialog stops it, such as a page asking whether to leave with unsaved changes. Answer it with `dialog`, or hand the tab to the user when the choice is theirs.",
         },
         MemberDoc {
             name: "observe",
@@ -1314,7 +1314,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Accepts or dismisses the tab's open alert, confirm or prompt, answering a prompt with `text`. A dialog pauses the page, so other calls on it fail until it is answered.",
+            page: "Accepts or dismisses the tab's open alert, confirm, prompt or leave-page dialog, answering a prompt with `text`. Accepting a leave-page dialog discards what the page has not saved. A dialog pauses the page, so other calls on it fail until it is answered.",
         },
         MemberDoc {
             name: "run",

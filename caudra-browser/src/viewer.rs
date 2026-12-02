@@ -169,11 +169,13 @@ pub(crate) fn dropped(out: &mpsc::UnboundedSender<Outgoing>, dropped: Vec<Client
 }
 
 /// Whether `message` reaches the page or changes the tab the viewer shows, so it keeps its place
-/// behind input held back.
+/// behind input held back. A dialog answer goes at once: the page takes no input while the
+/// dialog is open, and the agent's action under way may be the one waiting for the answer.
 fn ordered(message: &ClientMessage) -> bool {
     !matches!(
         message,
-        ClientMessage::Ack { .. }
+        ClientMessage::Dialog { .. }
+            | ClientMessage::Ack { .. }
             | ClientMessage::Resize { .. }
             | ClientMessage::Ping { .. }
             | ClientMessage::CloseTab { .. }
@@ -192,8 +194,7 @@ fn ordered(message: &ClientMessage) -> bool {
 }
 
 /// Whether `message` takes a tab the agent controls over: a click, a key, a touch, text, a
-/// dialog or picker answer, or the toolbar. A pointer passing over the page or scrolling it
-/// does not.
+/// picker answer, or the toolbar. A pointer passing over the page or scrolling it does not.
 fn takes_over(message: &ClientMessage) -> bool {
     match message {
         ClientMessage::Mouse { event, .. } => *event != MouseEvent::Moved,
@@ -210,7 +211,6 @@ fn takes_over(message: &ClientMessage) -> bool {
         | ClientMessage::Stop
         | ClientMessage::Grab { .. }
         | ClientMessage::Pick { .. }
-        | ClientMessage::Dialog { .. }
         | ClientMessage::Files { .. } => true,
         _ => false,
     }
@@ -634,9 +634,12 @@ pub(crate) async fn control(
                 browser.page_call(&tab, method).await?;
             }
         }
+        // The agent's action under way waits for the dialog, so the answer never waits for it.
         ClientMessage::Dialog { accept, text } => {
-            if let Some(tab) = claimed().await {
-                browser.answer_dialog(&tab, accept, &text).await?;
+            if let Some(tab) = session.map(ViewerSession::tab)
+                && browser.take_over(tab).is_some()
+            {
+                browser.answer_dialog(tab, accept, &text).await?;
             }
         }
         ClientMessage::Files { files } => {
@@ -1301,6 +1304,22 @@ mod tests {
         assert_eq!(opened, Err(vec![mouse(MouseEvent::Pressed)]));
         assert!(started.elapsed() >= FENCE_WAIT);
         assert_eq!(gate.admit(wheel(), untouched), Some(wheel()));
+    }
+
+    #[tokio::test]
+    async fn a_dialog_answer_goes_ahead_of_input_the_agents_action_holds_back() {
+        let fence = Arc::new(AsyncMutex::new(()));
+        let _acting = fence.lock().await;
+        let mut gate = InputGate::default();
+        let answer = || ClientMessage::Dialog {
+            accept: true,
+            text: String::new(),
+        };
+
+        let click = gate.admit(mouse(MouseEvent::Pressed), || Some(Arc::clone(&fence)));
+        let answered = gate.admit(answer(), untouched);
+
+        assert_eq!((click, answered), (None, Some(answer())));
     }
 
     #[test]

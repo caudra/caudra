@@ -20,7 +20,7 @@ use crate::prerender::{self, NetworkRules};
 use crate::render::{self, Frame};
 use crate::supervisor::Supervisor;
 use crate::tabs::{Browser, CAPTURE_DEADLINE, Naming, Settled, normalize_url};
-use crate::wire::{Download, Owner, TabSummary};
+use crate::wire::{Dialog, Download, Owner, TabSummary};
 use crate::{BrowserError, CdpError, Flavor};
 
 pub const DIALOG_OPEN: &str =
@@ -420,10 +420,13 @@ pub async fn run(
         AgentRequest::Navigate { tab, url } => {
             let url = reachable(&url)?;
             let admitted = agents(&browser, project, session, tab.as_deref())?;
-            admitted
+            match admitted
                 .acting(browser.navigate(&admitted.tab, &url))
-                .await?;
-            admitted.loaded().await
+                .await?
+            {
+                Some(dialog) => Ok(paused(&admitted.tab, &dialog)),
+                None => admitted.loaded().await,
+            }
         }
         AgentRequest::Observe {
             tab,
@@ -538,9 +541,8 @@ pub async fn run(
         AgentRequest::Dialog { tab, accept, text } => {
             let admitted = agents(&browser, project, session, tab.as_deref())?;
             let text = text.as_deref().unwrap_or_default();
-            admitted
-                .acting(browser.answer_dialog(&admitted.tab, accept, text))
-                .await?;
+            admitted.kept(Ok(()))?;
+            browser.answer_dialog(&admitted.tab, accept, text).await?;
             Ok(json!({ "tab": admitted.tab, "ok": true }))
         }
         AgentRequest::Render { page, frame } => render::screenshot(&browser, &page, frame).await,
@@ -643,9 +645,13 @@ impl Admitted<'_> {
     }
 
     /// Where the tab ended up once its page loaded, or as far as it got within
-    /// [`DEFAULT_WAIT`].
+    /// [`DEFAULT_WAIT`], or the dialog the page opened meanwhile.
     async fn loaded(&self) -> Result<Value, BrowserError> {
-        let complete = self.wait_until(LOADED, DEFAULT_WAIT).await.is_ok();
+        let waited = async { Ok::<_, BrowserError>(self.wait_until(LOADED, DEFAULT_WAIT).await) };
+        let complete = match self.browser.settle(&self.tab, waited).await? {
+            Settled::Dialog(dialog) => return self.kept(Ok(paused(&self.tab, &dialog))),
+            Settled::Done(waited) => waited.is_ok(),
+        };
         let target = self.browser.target_of(&self.tab)?;
         let info = self
             .browser
@@ -758,14 +764,18 @@ async fn evaluate(browser: &Browser, tab: &str, expression: &str) -> Result<Valu
         Some(&session),
     );
     match browser.settle(tab, call).await? {
-        Settled::Dialog(dialog) => {
-            Ok(json!({ "tab": tab, "dialog": dialog, "hint": DIALOG_OPEN, "untrusted": true }))
-        }
+        Settled::Dialog(dialog) => Ok(paused(tab, &dialog)),
         Settled::Done(reply) => {
             page_exception(&reply)?;
             Ok(json!({ "tab": tab, "value": reply["result"]["value"], "untrusted": true }))
         }
     }
+}
+
+/// The answer to a call that `dialog` stopped on `tab`, which the agent answers with
+/// `browser.dialog` or hands to the user.
+fn paused(tab: &str, dialog: &Dialog) -> Value {
+    json!({ "tab": tab, "dialog": dialog, "hint": DIALOG_OPEN, "untrusted": true })
 }
 
 /// Tab `tab`'s HTML as its scripts left it, up to [`MAX_HTML_BYTES`].

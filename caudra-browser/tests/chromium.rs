@@ -187,6 +187,15 @@ const ALERT_TEXT: &str = "loading";
 /// How soon a viewer opening a page that alerts while loading shows the tab and its dialog: well
 /// before a call the dialog holds would time out.
 const DIALOG_WITHIN: Duration = Duration::from_secs(10);
+const LEAVING: &str = "/leaving";
+/// Asks before it unloads once its draft holds text.
+const LEAVING_PAGE: &str = r#"<!doctype html><title>Leaving</title><input aria-label="Draft">
+<script>addEventListener('beforeunload', event => { if (document.querySelector('input').value) event.preventDefault() })</script>"#;
+const DRAFT: &str = "Draft";
+const BEFORE_UNLOAD: &str = "beforeunload";
+/// How soon the user's answer to a dialog closes it while the agent's action under way holds the
+/// tab: well before the 10.5 s their other input waits for that action.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
 const VIEWER_ENDED: &str = "the DOM viewer ended";
 const NO_MESSAGE: &str = "the DOM viewer sent no such message in time";
 const DOM_VIEWER_STUCK: &str = "the DOM viewer stopped answering";
@@ -547,6 +556,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
         DOM_STYLES_PATH => (CSS, DOM_STYLES),
         DOT => (SVG, DOT_SVG),
         ALERT => (HTML, ALERT_PAGE),
+        LEAVING => (HTML, LEAVING_PAGE),
         SELECT => (HTML, SELECT_PAGE),
         ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
         FORM => (HTML, FORM_PAGE),
@@ -1616,6 +1626,60 @@ async fn input_during_the_agents_action_reaches_the_page_only_after_it() {
     );
     eventually(|| async { (page(KEYS_TYPED).await.ok()?["result"]["value"] == 1).then_some(()) })
         .await;
+}
+
+/// A page asking before it unloads holds the agent's navigation in a dialog: the call answers with
+/// it at once, and the user's answer reaches the page while an agent action holds the tab.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_asking_before_it_unloads_pauses_the_navigation_for_an_answer() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAVING).await;
+    let draft = element(&observe(&lab, false, &[]).await, DRAFT);
+    act(&lab, Op::Click, Some(&draft), None).await.unwrap();
+    act(&lab, Op::Type, Some(&draft), Some(TYPED))
+        .await
+        .unwrap();
+    let navigate = AgentRequest::Navigate {
+        tab: None,
+        url: format!("{}{SECOND}", lab.site),
+    };
+
+    let paused = time::timeout(DIALOG_WITHIN, run(&lab, navigate))
+        .await
+        .expect("the navigation waited for the dialog")
+        .unwrap();
+
+    assert_eq!(paused["dialog"]["kind"], BEFORE_UNLOAD);
+    let browser = lab.supervisor.current().unwrap();
+    let fence = browser.fence(&tab).unwrap();
+    let _acting = fence.lock().await;
+    let (_outgoing, to_viewer) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
+    for message in [
+        ClientMessage::Attach {
+            id: Some(tab.clone()),
+        },
+        ClientMessage::Dialog {
+            accept: true,
+            text: String::new(),
+        },
+    ] {
+        to_viewer.send(message).await.unwrap();
+    }
+    time::timeout(
+        ANSWERED_WITHIN,
+        eventually(|| async {
+            browser
+                .summaries(PROJECT)
+                .into_iter()
+                .find(|summary| {
+                    summary.id == tab && summary.title == SECOND_TITLE && summary.dialog.is_none()
+                })
+                .map(drop)
+        }),
+    )
+    .await
+    .expect("the answer waited for the agent's action");
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
 }
 
 /// Where a step of a gesture points: the left edge of a character of `#first`, or the bottom edge
