@@ -1,0 +1,13 @@
+{
+  "output": {
+    "Docs": {
+      "action": "convert",
+      "path": "/project/plan.docx",
+      "format": "docx",
+      "to": "pdf",
+      "written": "/project/plan.pdf",
+      "pages": 3,
+      "text": "Wrote plan.pdf from plan.docx: to PDF, 3 pages."
+    }
+  }
+}

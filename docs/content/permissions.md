@@ -724,6 +724,8 @@ Structured requests distinguish files, directories, URLs, commands, queries, and
 
 File-write tools remain pre-allowed inside the project working directory and anywhere under the [scratch root](/docs/configuration/#directory-layout), which holds the directory `TMPDIR` points at. Approval covers the root rather than one project's subdirectory inside it, so `/cd` cannot strand a path the model was already given. Paths beside the root under the shared temp root still prompt. Read-only filesystem tools declare scopes and trusted native policy allows them by default. Loading a skill is allowed by default wherever the skill lives. A skill name is a catalog key rather than a path, so the tool can only open a `SKILL.md` under Caudra's own skill directories or read a skill built into the binary. Explicit deny rules can therefore block `file_read`, `file_glob`, `file_grep`, `file_index`, `skill`, or image access without adding normal prompt noise.
 
+A deny rule for `file_read` on a path also blocks the tools that read files themselves: the `typst`, `pdf`, `docs`, `sheet`, and `drawing` calls of [`code`](/docs/code/#permissions). A deny rule for `file_write`, `file_edit`, or `file_apply_patch` blocks their writes the same way. Allow rules apply only to the tool they name.
+
 Every registered model tool reaches the permission manager. A tool without declared scopes receives its canonical validated input as an exact fallback scope. The `batch` container routes inner calls through the same manager. The [`code`](/docs/code/#permissions) tool routes each call its snippet makes through it too: MCP tools, resource reads, and [session history](#session-history).
 
 ### Directory browsing and content reads

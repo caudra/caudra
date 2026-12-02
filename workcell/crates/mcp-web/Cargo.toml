@@ -20,8 +20,8 @@ futures-util.workspace = true
 htmd.workspace = true
 http.workspace = true
 workcell-net.workspace = true
+workcell-pdf-text.workspace = true
 workcell-source-icons.workspace = true
-pdf_oxide.workspace = true
 regex = { workspace = true, default-features = true }
 reqwest.workspace = true
 roxmltree.workspace = true

@@ -81,13 +81,18 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `messaging` | `sessions`, `send`, `publish`, `read`, `work` and the `*_work` calls, `commission`, `commissions` and the `*_commission` calls: [agent messaging](/docs/messaging/), experimental |
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
+| `render` | `html`, `screenshot`: an HTML page shown in the chat, as [HTML previews](/docs/serve/#media-and-html-previews-experimental) describes |
+| `sheet` | `create`, `open`, `write`, `set`, `format`, `read`: `.xlsx` workbooks, computed by IronCalc |
+| `drawing` | `create`, `read`, `add`, `update`, `delete`: Excalidraw `.excalidraw` drawings |
+| `typst` | `check`, `compile`, `preview`, `templates`, `new`: Typst documents compiled to PDF, PNG, or SVG, as [Typst](#typst) describes |
 | `host` | `environment`: the capabilities of the machine that runs commands |
 | `automation` | `list`, `validate`, `history`, `arm`, `disarm`, `delete` |
+| `browser` | `open`, `observe`, `perform`, `read`, `run`, and more: the [built-in browser](/docs/serve/#built-in-browser-experimental) |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
 A call takes its required arguments in order, then one object of options, as in `history.search("flaky test", { scope: "all" })`.
 
-`help` is available alongside [`withTimeout`](#run-time), `store`, `load`, and `console`. The `code` description has one line per module, and `help` returns the rest as text when the model needs it:
+`help` is available alongside [`withTimeout`](#run-time), `store`, `load`, and `console`. The `code` description has one line per module that names what the module is for and the words that call for it. `help` returns how to use it as text when the model needs it:
 
 - `await help()` lists every module, and whether this session can reach it now.
 - `await help("history")` returns a module's page with every call's signature.
@@ -337,8 +342,15 @@ These built-in tools are not offered to the model on their own. The model calls 
 | Call | Runs the tool |
 |---|---|
 | `await image.generate(prompt, out, { quality, size, images, aspect_ratio, seed })` | `image_generate` |
+| `await render.<action>(...)` | `html_render` |
+| `await sheet.<action>(...)` | `sheet` |
+| `await drawing.<action>(...)` | `drawing` |
+| `await typst.<action>(...)` | `typst` |
+| `await pdf.<action>(...)` | `pdf` |
+| `await docs.<action>(...)` | `docs` |
 | `await host.environment()` | `execution_environment` |
 | `await automation.<action>(...)` | `automation` |
+| `await browser.<action>(...)` | `browser` |
 | `await messaging.sessions()` | `list_sessions` |
 | `await messaging.send(target, text, { reply_to })` | `send_message` |
 | `await messaging.publish(text, { topic, broadcast })` | `publish_message` |
@@ -355,6 +367,24 @@ A direct call of one of these tools, on its own or inside `batch`, fails with th
 `image.generate()` draws with the image model picked on the Images page of `/model`. With no pick and no [`[images] model`](/docs/configuration/#images), it uses the first backend you are signed in to. [Image endpoints](/docs/providers/#image-endpoints) lists the backends, how each signs in, and their prices.
 
 Each call saves one PNG and never overwrites a local file, so read the returned `path`. The object also holds `model`, the `<backend>/<model>` that drew the image, and `cost` in US dollars. `cost` is `null` when a subscription paid or the price is unknown. The card header shows both, and the cost counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `image` purpose and toward run budgets. `help("image.generate")` lists the size rules, the quality levels, and how to pass reference images.
+
+### Typst
+
+The `typst` calls work on Typst 0.15.1 documents in the project. `typst.check(path)` compiles a document, makes no PDF or images, and writes nothing. `typst.compile(path)` writes a PDF beside the main file, and `{ format: "png" }` or `"svg"` writes one file per page. `typst.preview(path, { pages })` renders up to 8 pages as images that the model sees after the `code` result, so it can check the layout. Every call returns the document's `errors` and `warnings`, each with its file, line, and column. `typst.templates()` lists the built-in, user, and project [templates](/docs/documents/#templates), and `typst.new(path, { template })` starts a document from one, never over a file.
+
+Each call compiles the whole document in a separate process that gets 60 seconds and 2 GiB of memory. A document reads files only inside the project directory. New Computer Modern, Libertinus Serif, and DejaVu Sans Mono are built in. Fonts installed on the system or for the user, and fonts in the project's `fonts/` folder, work too. Every call asks as a file read of the main file does, and `compile` also as a file write for its output. Importing a Typst Universe package that is not in Caudra's cache asks permission to download it from packages.typst.org. In read-only or plan mode nothing is downloaded. The [typst skill](/docs/skills/#typst) teaches the model the syntax and has templates for common documents. [Documents](/docs/documents/) covers templates, packages, and the web preview.
+
+### PDF
+
+The `pdf` calls read PDF files in the project. `pdf.info(path)` returns the page count, metadata, bookmarks, and each page's size, fonts, and a `scanned` hint. `pdf.text(path, { pages, positions, blocks })` returns each page's text in drawing order. `positions` adds the box of each text run, the glyphs that follow each other on one baseline, and a line can hold several runs. `blocks` adds paragraphs and headings with their font, size, bold, and italic. `pdf.render(path, { pages, ppi })` draws up to 8 pages as images that the model sees after the `code` result, and writes nothing. `pdf.images(path, { page, out })` writes a page's images into the folder `out`, never over a file. `pdf.diff(a, b, { pages })` pairs the pages of two PDFs by their text and returns each changed pair's word changes, the boxes of the areas that differ, and the share of the area that changed. Positions are in points from the page's top left corner.
+
+Each call reads its PDFs in a separate process that gets 60 seconds and 2 GiB of memory, and asks as a file read of each PDF does. `pdf.images` also asks as a file write of each image, and is refused in plan mode. Page images count toward the 20 images a `code` run shows. A PDF that needs a password cannot be read. `help("pdf")` lists what each call returns, and [Documents](/docs/documents/#read-and-compare-pdfs) shows what to ask for.
+
+### Docs
+
+The `docs` calls read Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`) and Excel (`.xlsx`, `.xls`) files in the project. `docs.read(path, { format })` returns `{ text, format, cut }`, the document as `"markdown"` or `"text"`, up to 2 MiB. In a `.docx` file, tracked changes and comments show in [CriticMarkup](/docs/documents/#tracked-changes-and-comments). `docs.info(path)` returns the format, the page, slide or sheet count, the title, author and dates, and for a `.docx` file the number of comments, insertions, deletions and formatting changes. `docs.convert(path, { to, out })` writes the document as `"markdown"` or `"pdf"`, beside it unless `out` names another path in the project, and never over a file.
+
+Each call reads the document in a separate process that gets 60 seconds and 2 GiB of memory, and asks as a file read of the document does. `docs.convert` also asks as a file write, and is refused in plan mode. The format comes from the file's contents, so a misnamed file still reads. A document that needs a password cannot be read. `help("docs")` lists what each call returns.
 
 ## pstack scripts
 
@@ -391,7 +421,7 @@ Starting a run needs no permission prompt. The `code` tool is allowed by default
 | `history` in the current project | Allowed |
 | `history` in another project, or `scope: "all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |
 | `decisions.decide()`, `decisions.rerank()` | Allowed |
-| `image`, `host`, `automation` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
+| `image`, `render`, `sheet`, `drawing`, `typst`, `host`, `automation`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
 | `pstack.log()`, an `orch` command that changes the store, `statechart`'s `from-spec` and `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input's folder and the output folder, so file rules and protected paths apply. Plan mode refuses them, because they write files |
 | `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `statechart`'s help and `compare`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |
 | `help()`, `mcp.search()`, `mcp.servers()` | Allowed |

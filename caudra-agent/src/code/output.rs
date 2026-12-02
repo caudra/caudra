@@ -1,6 +1,7 @@
 //! What one `code` run did, as a card draws it live and restored. The model reads its own text,
 //! rendered from the same run.
 
+use caudra_providers::ImageSource;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +19,11 @@ pub const CALL_SOURCE: &str = "code";
 
 /// Calls a failed run lists for the model before summarising the rest.
 const MAX_LISTED_CALLS: usize = 20;
+/// The most images one run's calls show the model, the latest kept, so one run cannot flood the
+/// conversation with images. It bounds a run, not a request: images from earlier turns add up, and
+/// nothing here keeps a request within a provider's own image limit.
+pub const MAX_RUN_IMAGES: usize = 20;
+const IMAGE_NOUN: &str = "image";
 /// The most bytes of what calls told of the other side's changes that a run's model text adds
 /// for answers the snippet did not print or return. A call whose told text does not fit counts
 /// nothing as seen, and neither does a call of its run that compared the file with what only it
@@ -414,6 +420,19 @@ impl CodeOutput {
         self.printed_repeats.contains(&call) || self.result_repeats == Some(call)
     }
 
+    /// The images the run's hosted calls show the model, in the order the calls were made: the
+    /// latest [`MAX_RUN_IMAGES`], and how many earlier ones were left out.
+    pub fn images(&self) -> (Vec<&ImageSource>, usize) {
+        let mut images: Vec<&ImageSource> = self
+            .calls
+            .iter()
+            .filter_map(|call| call.hosted.as_ref()?.output.as_ref())
+            .flat_map(ToolOutput::images)
+            .collect();
+        let dropped = images.len().saturating_sub(MAX_RUN_IMAGES);
+        (images.split_off(dropped), dropped)
+    }
+
     /// What the model reads: printed output, the result, and for a failed run why, with the
     /// calls already made so their side effects are not blindly repeated.
     pub fn model_text(&self) -> String {
@@ -438,6 +457,13 @@ impl CodeOutput {
         }
         if let Some(note) = &self.state_note {
             parts.push(format!("{NOTE_LABEL} {note}"));
+        }
+        let (_, dropped) = self.images();
+        if dropped > 0 {
+            parts.push(format!(
+                "{NOTE_LABEL} {} from earlier calls were left out, since a run shows you only its last {MAX_RUN_IMAGES}.",
+                counted(dropped, IMAGE_NOUN)
+            ));
         }
         if parts.is_empty() {
             return NOTHING.to_owned();
@@ -579,6 +605,8 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
+    use caudra_providers::ImageMediaType;
+
     use super::*;
     use crate::code::sheet::SheetOutput;
     use crate::mcp::output::{DecisionHelper, HistoryHelper};
@@ -586,6 +614,7 @@ mod tests {
     const BOOK: &str = "/project/budget.xlsx";
     const OTHER_BOOK: &str = "/project/forecast.xlsx";
     const SET: &str = "sheet.set";
+    const EXTRA_IMAGES: usize = 3;
     const NOTE: &str = "note";
     const REJECTION_NAME: &str = "TypeError";
     const REJECTION_MESSAGE: &str = "no such issue";
@@ -643,6 +672,44 @@ mod tests {
         };
 
         assert_eq!(run.told(), None);
+    }
+
+    /// A call that showed the model the image whose data is `data`.
+    fn imaging_call(data: usize) -> CodeCall {
+        let source = ImageSource::new(ImageMediaType::Png, data.to_string().into());
+        CodeCall {
+            hosted: Some(Box::new(HostedResult {
+                output: Some(ToolOutput::Image {
+                    source,
+                    text: String::new(),
+                }),
+                ..HostedResult::default()
+            })),
+            ..CodeCall::default()
+        }
+    }
+
+    #[test]
+    fn a_run_shows_only_its_latest_images_and_counts_the_rest() {
+        let made = MAX_RUN_IMAGES + EXTRA_IMAGES;
+        let run = CodeOutput {
+            calls: (0..made).map(imaging_call).collect(),
+            ..CodeOutput::default()
+        };
+        let (shown, dropped) = run.images();
+        let shown: Vec<&str> = shown
+            .iter()
+            .map(|image| image.data().unwrap().as_ref())
+            .collect();
+        let latest: Vec<String> = (EXTRA_IMAGES..made).map(|data| data.to_string()).collect();
+        assert_eq!(shown, latest);
+        assert_eq!(dropped, EXTRA_IMAGES);
+        assert!(
+            run.model_text()
+                .contains(&counted(EXTRA_IMAGES, IMAGE_NOUN)),
+            "{}",
+            run.model_text()
+        );
     }
 
     /// Rejections nothing awaited are listed however the run ended, after why it failed.

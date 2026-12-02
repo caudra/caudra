@@ -44,6 +44,8 @@ workspace-members = [
 ]
 
 # Only the mobile library uses UniFFI, and only its bindings generator turns on `cli`, so UniFFI must
-# not unify features into the workspace-hack for every other crate.
+# not unify features into the workspace-hack for every other crate. caudra-typst's build script embeds
+# Typst's fonts compressed through `typst-assets/fonts`: unified, the feature would also embed them raw
+# in every binary that links Typst.
 [traversal-excludes]
-third-party = [{ name = "uniffi" }]
+third-party = [{ name = "uniffi" }, { name = "typst-assets" }]

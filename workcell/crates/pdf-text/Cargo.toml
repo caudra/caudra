@@ -1,0 +1,23 @@
+[package]
+name = "workcell-pdf-text"
+description = "Text in drawing order from PDF pages, read with hayro"
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+hayro-interpret.workspace = true
+kurbo.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+typst-assets.workspace = true
+unicode-normalization.workspace = true
+workspace-hack.workspace = true
+
+[dev-dependencies]
+test-case.workspace = true
+
+[lints]
+workspace = true

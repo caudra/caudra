@@ -31,6 +31,7 @@ const FOLDERS_SEGMENT: &str = "folders";
 const MEDIA_SEGMENT: &str = "media";
 const MANAGE_SEGMENT: &str = "manage";
 const SHEET_SEGMENT: &str = "sheet";
+const PDF_SEGMENT: &str = "pdf";
 
 #[derive(Default, Deserialize)]
 pub(crate) struct Selection {
@@ -154,7 +155,7 @@ impl Selection {
                 None
             }
             WORKTREES_SEGMENT | PROJECTS_SEGMENT | FOLDERS_SEGMENT | MEDIA_SEGMENT
-            | SHEET_SEGMENT => None,
+            | SHEET_SEGMENT | PDF_SEGMENT => None,
             MANAGE_SEGMENT => {
                 self.manage = true;
                 None
@@ -461,6 +462,7 @@ mod tests {
     #[test_case("/media/hash/frame-ticket", Some(None); "media")]
     #[test_case("/manage/accounts", Some(None); "manage")]
     #[test_case("/sheet/convert", Some(None); "sheet_convert")]
+    #[test_case("/pdf/diff", Some(None); "pdf_diff")]
     #[test_case("/terminals/1", Some(Some(LinkService::Terminal)); "terminal")]
     #[test_case("/browser/project/status", Some(Some(LinkService::Browser)); "browser")]
     #[test_case("/f/media/hash/frame", None; "frame_segment")]

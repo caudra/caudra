@@ -1,0 +1,24 @@
+[package]
+name = "caudra-office"
+description = "Office document reading for Caudra: Word, PowerPoint and Excel files, current and legacy, as Markdown, text or HTML through office_oxide, with DOCX tracked changes and comments shown in place as CriticMarkup."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+memchr.workspace = true
+office_oxide.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+workspace-hack.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+test-case.workspace = true
+
+[lints]
+workspace = true

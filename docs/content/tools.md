@@ -47,6 +47,9 @@ Every tool the model can call is declared in the request upfront. These built-in
 | `image_generate` | `await image.generate(prompt, out)` |
 | `sheet` | `await sheet.<action>(...)` |
 | `drawing` | `await drawing.<action>(...)` |
+| `typst` | `await typst.<action>(...)` |
+| `pdf` | `await pdf.<action>(...)` |
+| `docs` | `await docs.<action>(...)` |
 | `execution_environment` | `await host.environment()` |
 | `automation` | `await automation.<action>(...)` |
 | `list_sessions` | `await messaging.sessions()` |

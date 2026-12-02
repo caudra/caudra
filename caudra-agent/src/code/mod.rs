@@ -17,7 +17,9 @@ pub mod js;
 pub mod messaging;
 pub mod module;
 pub mod names;
+pub mod office;
 pub mod output;
+pub mod pdf;
 pub mod pstack;
 pub mod render;
 pub mod repeats;
@@ -26,6 +28,7 @@ pub mod runner;
 pub mod sheet;
 pub mod tool_module;
 pub mod types;
+pub mod typst;
 pub mod versions;
 
 use std::collections::HashSet;
@@ -53,6 +56,9 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &tool_module::RENDER_DOC,
     &tool_module::SHEET_DOC,
     &tool_module::DRAWING_DOC,
+    &tool_module::TYPST_DOC,
+    &tool_module::PDF_DOC,
+    &tool_module::DOCS_DOC,
     &tool_module::HOST_DOC,
     &tool_module::AUTOMATION_DOC,
     &tool_module::BROWSER_DOC,

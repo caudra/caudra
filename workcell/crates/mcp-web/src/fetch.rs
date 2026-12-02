@@ -23,11 +23,10 @@ use crate::html::add_title_context;
 use crate::types::{WebfetchFormat, WebfetchOutput};
 
 pub(crate) use input::{NormalizedWebfetchInput, normalize_input};
-pub(crate) use output::utf8_prefix;
 pub use output::{TruncatedText, normalize_pdf_text, truncate_model_output};
 use sites::{Fallback, Render, RenderContext, SiteAttempt, SitePage, SiteRenderError};
 
-const MIB: usize = 1024 * 1024;
+pub(crate) const MIB: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 5 * MIB;
 /// The most of a PDF webfetch reads.
 pub const MAX_PDF_RESPONSE_BYTES: usize = 6 * MIB;

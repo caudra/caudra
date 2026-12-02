@@ -82,6 +82,11 @@ export type DrawnPage = { canvas: HTMLCanvasElement; view: PageView }
 /** A loaded PDF as the viewer's owner reaches it: how many pages it has, and any of them drawn. */
 export type LoadedPdf = { pages: number; draw: (page: number) => Promise<DrawnPage> }
 
+/** A copy of `data`'s bytes, which pdf.js may take from this thread. */
+function pdfBytes(data: string | Uint8Array<ArrayBuffer>) {
+  return typeof data === "string" ? fromBase64(data) : data.slice()
+}
+
 async function drawPage(pdf: PDFDocumentProxy, number: number): Promise<DrawnPage> {
   const page = await pdf.getPage(number)
   const view = page.getViewport({ scale: editScale(page.getViewport({ scale: 1 })) })
@@ -106,7 +111,7 @@ function pagesIn(view: HTMLElement): Pages {
  * `revision` of the step that selected it. */
 type PageFind = { term: string; selected?: number; revision: number }
 
-function PdfPage({
+export function PdfPage({
   document,
   page,
   width,
@@ -295,12 +300,14 @@ function PdfThumbnail({
   )
 }
 
-/** Shows `item`, or the PDF whose bytes `data` holds in base64, as one column of pages that
- * draws the pages near the view. A worktree file is read in ranges of one version: the one its
- * source names, after which `changed` hears when the file has left it, or else the one a probe
- * finds, read again once the file has left it. An owner that keeps the page shown passes it as
- * `page` and hears each move through `onPage`, draws `marks` over the pages they are keyed by, adds
- * `actions` to the toolbar, and reaches the PDF through `onLoad`. */
+/** Shows `item`, or the PDF whose bytes `data` holds, as they are or in base64, as one column of
+ * pages that draws the pages near the view. A worktree file is read in ranges of one version: the
+ * one its source names, after which `changed` hears when the file has left it, or else the one a
+ * probe finds, read again once the file has left it. An owner that keeps the page shown passes it
+ * as `page` and hears each move through `onPage`, draws `marks` over the pages they are keyed by,
+ * adds `actions` to the toolbar, and reaches the PDF through `onLoad`. With `keepPage`, the pages
+ * shown stay until new bytes load, which then keep the place read, where it still exists, rather
+ * than going to page 1. */
 export default function PdfViewer({
   item,
   data,
@@ -309,10 +316,11 @@ export default function PdfViewer({
   onPage,
   marks,
   actions,
-  onLoad
+  onLoad,
+  keepPage = false
 }: {
   item: PdfMedia
-  data?: string
+  data?: string | Uint8Array<ArrayBuffer>
   changed?: () => void
   page?: number
   onPage?: (page: number) => void
@@ -320,6 +328,7 @@ export default function PdfViewer({
   actions?: ReactNode
   /** Hears the PDF once it loads, and null once it goes. */
   onLoad?: (pdf: LoadedPdf | null) => void
+  keepPage?: boolean
 }) {
   const [document, setDocument] = useState<PDFDocumentProxy | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -353,6 +362,10 @@ export default function PdfViewer({
   const sentTo = useRef<number | null>(null)
   /** Where the view's top edge sits, which it keeps while pages change size. */
   const anchor = useRef<Anchor | null>(null)
+  /** With `keepPage`, the loading task of the document shown, kept until another replaces it. */
+  const shownTask = useRef<PDFDocumentLoadingTask | null>(null)
+  /** The task of the document just replaced, destroyed once its pages let go of it. */
+  const retired = useRef<PDFDocumentLoadingTask | null>(null)
   const thumbnailChoice = thumbnailSetting.use()
   const thumbnails = showsThumbnails(thumbnailChoice, document?.numPages ?? 0, room)
   const pageWidth = Math.min(width, 1000) * zoom
@@ -385,12 +398,14 @@ export default function PdfViewer({
   useEffect(() => {
     const controller = new AbortController()
     let loading: PDFDocumentLoadingTask | undefined
-    setDocument(null)
-    setRatios(new Map())
-    shownPage.current = 1
-    sentTo.current = null
-    anchor.current = null
-    setPage(1)
+    if (!keepPage) {
+      setDocument(null)
+      setRatios(new Map())
+      sentTo.current = null
+      anchor.current = null
+      shownPage.current = 1
+      setPage(1)
+    }
     setError(null)
     if (!url && !data) {
       setError(sourceError)
@@ -399,7 +414,7 @@ export default function PdfViewer({
     void (async () => {
       const token = localStorage.getItem(DEVICE_TOKEN)
       const bytes = data
-        ? { data: fromBase64(data) }
+        ? { data: pdfBytes(data) }
         : {
             url: await rangedUrl(source!, controller.signal, worktree(), node, instance),
             httpHeaders: token ? { Authorization: `Bearer ${token}` } : {},
@@ -424,7 +439,12 @@ export default function PdfViewer({
       }
       const pdf = await task.promise
       if (controller.signal.aborted) return
+      if (keepPage) {
+        retired.current = shownTask.current
+        shownTask.current = task
+      }
       setDocument(pdf)
+      if (keepPage && page > pdf.numPages) setPage(pdf.numPages)
       onLoad?.({ pages: pdf.numPages, draw: (number) => drawPage(pdf, number) })
     })().catch((error) => {
       if (!controller.signal.aborted) failed(error)
@@ -432,9 +452,14 @@ export default function PdfViewer({
     return () => {
       controller.abort()
       onLoad?.(null)
-      void loading?.destroy()
+      if (loading !== shownTask.current) void loading?.destroy()
     }
   }, [url, version, data, sourceError, reloads])
+  useEffect(() => {
+    void retired.current?.destroy()
+    retired.current = null
+  }, [document])
+  useEffect(() => () => void shownTask.current?.destroy(), [])
   useEffect(() => {
     if (!stage.current || !body.current) return
     const observer = new ResizeObserver((entries) => {
@@ -623,7 +648,7 @@ export default function PdfViewer({
           disabled={(!url && !data) || downloading}
           onClick={() => {
             const name = item.title.endsWith(".pdf") ? item.title : `${item.title}.pdf`
-            if (data) return downloadBlob(new Blob([fromBase64(data)], { type: PDF_TYPE }), name)
+            if (data) return downloadBlob(new Blob([pdfBytes(data)], { type: PDF_TYPE }), name)
             if (!url || !source) return
             setDownloading(true)
             void (

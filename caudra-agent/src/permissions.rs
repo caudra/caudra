@@ -69,9 +69,9 @@ mod decisions;
 #[cfg(test)]
 pub(crate) use decisions::decision_state;
 mod enforce;
-pub use enforce::PermissionError;
 #[cfg(test)]
 use enforce::RequestCoverage;
+pub use enforce::{PermissionError, UnaskedStanding};
 mod answer;
 use answer::lifetime_name;
 pub use answer::{

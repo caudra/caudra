@@ -1,0 +1,21 @@
+{
+  "output": {
+    "Typst": {
+      "action": "compile",
+      "path": "/project/report.typ",
+      "written": [
+        "/project/report.pdf"
+      ],
+      "media": [
+        {
+          "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+          "bytes": 5
+        }
+      ],
+      "pages": 3,
+      "errors": 0,
+      "warnings": 1,
+      "text": "Compiled report.typ to report.pdf (3 pages). 1 warning."
+    }
+  }
+}

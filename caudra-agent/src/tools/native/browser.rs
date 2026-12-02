@@ -5,7 +5,6 @@
 use std::borrow::Cow;
 use std::fs;
 use std::future::Future;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -28,14 +27,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
 use workcell_mcp_web::{
-    MAX_EXTRACTED_TEXT_BYTES, MAX_PDF_RESPONSE_BYTES, NativePdfExtractor, PageRenderer,
-    PdfExtractor, PrivateAllowlist, RenderError, RenderRequest, RenderedPage,
-    extract_html_for_prompt, normalize_pdf_text, truncate_model_output,
+    MAX_PDF_RESPONSE_BYTES, PageRenderer, PdfExtractor, PrivateAllowlist, RenderError,
+    RenderRequest, RenderedPage, extract_html_for_prompt, normalize_pdf_text,
+    truncate_model_output,
 };
 
 use crate::background::BrowserWaitMetadata;
 use crate::browser_run::{Clock, Driver, RunSpec, SideComposer, Sleep};
 use crate::cancel::CancelToken;
+use crate::code::pdf::engine::IsolatedPdfExtractor;
 use crate::scratch;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool,
@@ -922,17 +922,13 @@ fn read_pdf(file: DownloadedFile) -> Result<Value, String> {
     if !bytes.starts_with(PDF_MAGIC) {
         return Err(NOT_A_PDF.to_owned());
     }
-    let extracted = catch_unwind(AssertUnwindSafe(|| NativePdfExtractor.extract(&bytes)))
-        .ok()
-        .and_then(Result::ok)
-        .ok_or(PDF_UNREADABLE)?;
-    let cut = extracted.truncated.then(|| {
-        format!(
-            "the first {} MiB of the PDF text",
-            MAX_EXTRACTED_TEXT_BYTES / MIB
-        )
-    });
-    let bounded = truncate_model_output(&normalize_pdf_text(&extracted.text), cut.as_deref());
+    let extracted = IsolatedPdfExtractor
+        .extract(&bytes)
+        .map_err(|error| format!("{PDF_UNREADABLE}: {error}"))?;
+    let bounded = truncate_model_output(
+        &normalize_pdf_text(&extracted.text),
+        extracted.cut().as_deref(),
+    );
     Ok(json!({
         "download": file.guid,
         "name": file.name,

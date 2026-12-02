@@ -202,6 +202,19 @@ impl PermissionError {
     }
 }
 
+/// How the rules stand on a request, weighed without asking anyone.
+#[derive(Debug)]
+pub enum UnaskedStanding {
+    /// The rules, the mode or the default let it run.
+    Allows,
+    /// A rule, or the request itself, asks about every call.
+    Asks,
+    /// Nothing settles it, so enforcing it would ask.
+    Unsettled,
+    /// The rules, the default or the remote policy refuse it.
+    Denies(PermissionError),
+}
+
 pub(super) struct RequestCoverage {
     pub(super) covered: Vec<Option<ResourceCoverage>>,
     pub(super) must_prompt: bool,
@@ -651,7 +664,24 @@ impl PermissionManager {
         identity: Option<(PermissionSubject, PermissionExecutorKind)>,
         include_builtin_allows: bool,
     ) -> bool {
-        self.unasked_policy(
+        matches!(
+            self.standing_unasked(tool, intent, input, identity, include_builtin_allows),
+            UnaskedStanding::Allows
+        )
+    }
+
+    /// How the current rules stand on `tool` running `intent`, as
+    /// [`Self::enforce_with_intent`] weighs them before it would prompt.
+    /// Nothing is prompted or recorded, and Auto never screens the call.
+    pub fn standing_unasked(
+        &self,
+        tool: &ToolKey,
+        intent: &PermissionIntent,
+        input: &Value,
+        identity: Option<(PermissionSubject, PermissionExecutorKind)>,
+        include_builtin_allows: bool,
+    ) -> UnaskedStanding {
+        self.weigh_unasked(
             tool,
             &intent.scopes,
             Some(intent),
@@ -660,7 +690,7 @@ impl PermissionManager {
             include_builtin_allows,
             None,
         )
-        .is_some_and(|policy| policy.is_ok_and(|policy| policy.automatic))
+        .unwrap_or(UnaskedStanding::Unsettled)
     }
 
     /// The refusal the current rules give `tool` running `scopes`, described
@@ -678,7 +708,8 @@ impl PermissionManager {
         include_builtin_allows: bool,
         action: Option<&str>,
     ) -> Option<PermissionError> {
-        let guidance = match self.unasked_policy(
+        let tool_name = tool.to_string();
+        let refusal = match self.weigh_unasked(
             tool,
             scopes,
             intent,
@@ -687,25 +718,26 @@ impl PermissionManager {
             include_builtin_allows,
             action,
         ) {
-            None => NO_INTENT_RESOURCES.to_owned(),
-            Some(Err(error)) => error.to_string(),
-            Some(Ok(_)) => return None,
+            None => PermissionError::with_guidance(
+                &tool_name,
+                &scopes.scopes.join("; "),
+                NO_INTENT_RESOURCES.to_owned(),
+            ),
+            Some(UnaskedStanding::Denies(error)) => error,
+            Some(_) => return None,
         };
-        let tool = tool.to_string();
         caudra_otel::emit::tool_decision(
-            &tool,
+            &tool_name,
             caudra_otel::emit::DECISION_REJECT,
             DECISION_SOURCE_RULE,
         );
-        Some(PermissionError::with_guidance(
-            &tool,
-            &scopes.scopes.join("; "),
-            guidance,
-        ))
+        Some(refusal)
     }
 
+    /// How the current rules stand on the request, or `None` when its
+    /// intent names no resources.
     #[allow(clippy::too_many_arguments)]
-    fn unasked_policy(
+    fn weigh_unasked(
         &self,
         tool: &ToolKey,
         scopes: &PermissionScopes,
@@ -714,7 +746,7 @@ impl PermissionManager {
         identity: Option<(PermissionSubject, PermissionExecutorKind)>,
         include_builtin_allows: bool,
         action: Option<&str>,
-    ) -> Option<Result<CurrentPolicy, PermissionPolicyError>> {
+    ) -> Option<UnaskedStanding> {
         let (cwd, revision) = {
             let revision = self
                 .context_revision
@@ -785,7 +817,18 @@ impl PermissionManager {
         if scopes.plan_scoped {
             contain_authority_to_the_plan(&mut request);
         }
-        Some(self.current_policy(&request, &context))
+        Some(match self.current_policy(&request, &context) {
+            Err(error) => UnaskedStanding::Denies(PermissionError::with_guidance(
+                &tool.to_string(),
+                &scopes.scopes.join("; "),
+                error.to_string(),
+            )),
+            Ok(policy) if policy.automatic => UnaskedStanding::Allows,
+            Ok(policy) if policy.coverage.must_prompt || context.force_prompt => {
+                UnaskedStanding::Asks
+            }
+            Ok(_) => UnaskedStanding::Unsettled,
+        })
     }
 
     pub async fn enforce_active_plan(

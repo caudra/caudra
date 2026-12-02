@@ -217,9 +217,11 @@ function shownMedia(output: ToolOutput, scope: string, depth = 0): ShownMedia[] 
 function ownMedia(output: ToolOutput): MediaItem[] {
   if ("Image" in output) {
     const { source, text } = output.Image
-    const kind = previewKind({ declared: "image", contentType: source.media_type })
-    if (kind === "svg" && source.type === "media") return [{ kind, title: text || "SVG", source }]
-    return [{ kind: "image", title: text || "Image", source }]
+    return [outputImage(source, text)]
+  }
+  if ("Typst" in output || "Pdf" in output) {
+    const { path, shown = [], previews = [] } = "Typst" in output ? output.Typst : output.Pdf
+    return previews.map((source, index) => outputImage(source, `${baseName(path)}, page ${shown[index] ?? index + 1}`))
   }
   if ("WriteCode" in output || "ReadCode" in output) {
     const item = fileMedia("WriteCode" in output ? output.WriteCode.path : output.ReadCode.path)
@@ -249,6 +251,13 @@ function ownMedia(output: ToolOutput): MediaItem[] {
   }
   if ("Drawing" in output) return [drawingMedia(output.Drawing)]
   return []
+}
+
+/** An image a tool output holds, titled `title`, or by its kind when that is empty. */
+function outputImage(source: Extract<ToolOutput, { Image: unknown }>["Image"]["source"], title: string): MediaItem {
+  const kind = previewKind({ declared: "image", contentType: source.media_type })
+  if (kind === "svg" && source.type === "media") return { kind, title: title || "SVG", source }
+  return { kind: "image", title: title || "Image", source }
 }
 
 /** The version a `drawing` call read or wrote, as a version of the drawing at its path. */

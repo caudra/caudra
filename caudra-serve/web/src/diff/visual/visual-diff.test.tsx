@@ -131,6 +131,8 @@ test.each([
   ["notes.txt", [], null],
   ["budget.xlsx", [], "sheet"],
   ["scene.excalidraw", [], "drawing"],
+  ["report.pdf", [], "pdf"],
+  ["blob", ["application/pdf"], "pdf"],
 ] as const)("%s draws as %p", (path, types, kind) => {
   expect(visualKindOf(path, types)).toBe(kind)
 })

@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     FilesystemError,
     operations::FilesystemCore,
-    text::{check_cancelled, decode_text, read_bounded, split_text_lines, truncate_line},
+    text::{check_cancelled, decode_text, read_bounded, reject_binary, text_lines, truncate_line},
     types::{
         DirectoryEntryDetail, FileEntryKind, FileReadOutput, FileResource, FileResourceAccess,
     },
@@ -60,14 +60,20 @@ impl FilesystemCore {
                 requested_path
             )));
         }
-        let bytes = read_bounded(&file_path, self.limits.max_file_bytes, token).await?;
-        crate::text::reject_binary(&file_path, &bytes)?;
-        let lines = split_text_lines(&decode_text(&bytes));
+        let (text, read_only_notice) = match self.converted(&file_path, token).await? {
+            Some(converted) => (converted.text, Some(converted.notice)),
+            None => {
+                let bytes = read_bounded(&file_path, self.limits.max_file_bytes, token).await?;
+                reject_binary(&file_path, &bytes)?;
+                (decode_text(&bytes), None)
+            }
+        };
+        let total_lines = text_lines(&text).count();
         let mut selected = Vec::new();
         let mut numbered = Vec::new();
         let mut output_bytes = 0usize;
         let mut truncated = false;
-        for (index, source) in lines.iter().enumerate().skip(offset - 1).take(limit) {
+        for (index, source) in text_lines(&text).enumerate().skip(offset - 1).take(limit) {
             check_cancelled(token)?;
             let line = truncate_line(source, self.limits.max_line_length);
             let numbered_line = format!("{}: {line}", index + 1);
@@ -80,7 +86,7 @@ impl FilesystemCore {
             numbered.push(numbered_line);
             output_bytes += size;
         }
-        if offset - 1 + selected.len() < lines.len() {
+        if offset - 1 + selected.len() < total_lines {
             truncated = true;
         }
         Ok(FileReadOutput::File {
@@ -90,9 +96,10 @@ impl FilesystemCore {
             numbered_text: numbered.join("\n"),
             line_start: offset,
             line_end: offset + selected.len() - 1,
-            total_lines: lines.len(),
+            total_lines,
             truncated,
             limit_clamped_to: None,
+            read_only_notice,
         })
     }
 

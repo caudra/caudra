@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { untitledTitle, worktreeKey, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
@@ -49,6 +49,10 @@ export interface SaveTo {
   replaces?: boolean
   /** The worktree picked at first, when listed, else the one the page shows. */
   initial?: WorktreeRef
+  /** More choices, shown below the name, for the file at `path` in the worktree `client` writes to. */
+  extra?: (client: SaveClient, path: string) => ReactNode
+  /** Whether the choices in {@link extra} are complete, so the file at `path` can be written. */
+  ready?: (path: string) => boolean
 }
 
 /** Why a new file cannot go where `path` names. */
@@ -107,7 +111,7 @@ function SaveAs({ saving, tab }: { saving: Saving; tab: Untitled }) {
 
 /** Asks which worktree, folder and name a file goes to, then writes it there. A file already
  * there is replaced only once the person confirms, and only as it was when they did. */
-export function SaveToDialog({ title, description, suggested, write, refuse, saved, close, submitLabel = SAVE, replaces = true, initial }: SaveTo) {
+export function SaveToDialog({ title, description, suggested, write, refuse, saved, close, submitLabel = SAVE, replaces = true, initial, extra, ready }: SaveTo) {
   const setCaudraMounts = useApp(state => state.setCaudraMounts)
   const projects = useApp(useShallow(everyProject))
   const worktrees = projects.flatMap(browsable)
@@ -234,12 +238,13 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
                   }} required autoCapitalize="none" autoCorrect="off" autoComplete="off" spellCheck={false} />
                 </label>
                 {target && <p className="break-all text-xs text-muted-foreground" data-testid="save-as-path">{`${target.root}/${path}`}</p>}
+                {target && extra?.(client, path)}
               </fieldset>}
             {error && <p role="alert" className="whitespace-pre-wrap break-words text-destructive">{error}</p>}
           </DialogBody>
           <DialogFooter>
             <Button className="min-h-11" variant="outline" type="button" disabled={busy} onClick={close}>Cancel</Button>
-            <Button className="min-h-11" type="submit" disabled={busy || !target || fileName.trim() === ""}>{busy ? "Working…" : submitLabel}</Button>
+            <Button className="min-h-11" type="submit" disabled={busy || !target || ready?.(path) === false || fileName.trim() === ""}>{busy ? "Working…" : submitLabel}</Button>
           </DialogFooter>
         </DialogForm>}
     </DialogContent>

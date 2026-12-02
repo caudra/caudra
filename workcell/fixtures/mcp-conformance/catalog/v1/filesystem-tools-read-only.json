@@ -117,6 +117,13 @@
                   "format": "uint",
                   "minimum": 0
                 },
+                "readOnlyNotice": {
+                  "description": "The read-only notice of a document converted to Markdown, not the file's own text.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "kind": {
                   "type": "string",
                   "const": "file"

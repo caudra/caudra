@@ -13,11 +13,13 @@ pub mod automation;
 pub mod batch;
 pub mod browser;
 pub mod code;
+pub mod docs;
 pub mod drawing;
 pub mod html_render;
 pub mod image_generate;
 pub(crate) mod media_diff_call;
 pub mod memory;
+pub mod pdf;
 pub mod peers;
 pub mod plan;
 pub mod question;
@@ -29,6 +31,7 @@ pub mod task;
 pub mod task_control;
 pub mod todo_write;
 pub(crate) mod tool_output;
+pub mod typst;
 pub mod view_image;
 
 use std::path::Path;
@@ -135,6 +138,9 @@ fn entries(
             ToolEffect::Mutating,
             drawing::DESCRIPTION,
         ),
+        entry(typst::TypstTool, ToolEffect::Mutating, typst::DESCRIPTION),
+        entry(pdf::PdfTool, ToolEffect::Mutating, pdf::DESCRIPTION),
+        entry(docs::DocsTool, ToolEffect::Mutating, docs::DESCRIPTION),
         entry(skill, ToolEffect::ReadOnly, skill::DESCRIPTION),
         entry(task::TaskTool, ToolEffect::Orchestrator, task::DESCRIPTION),
         entry(

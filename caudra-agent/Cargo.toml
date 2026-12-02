@@ -32,6 +32,9 @@ gix = { workspace = true }
 strum = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
+caudra-office = { workspace = true }
+caudra-pdf = { workspace = true }
+caudra-typst = { workspace = true }
 caudra-workspace = { workspace = true }
 workcell-tool-contract = { workspace = true }
 workcell-js-runtime = { workspace = true }
@@ -67,6 +70,7 @@ sha2 = { workspace = true }
 ironcalc = { workspace = true }
 bitcode = { workspace = true }
 quick-xml = { workspace = true }
+rayon = { workspace = true }
 zip = { workspace = true }
 serde_yaml = { workspace = true }
 base64 = { workspace = true }

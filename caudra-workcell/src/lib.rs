@@ -4,6 +4,7 @@ mod annotations;
 mod automation_http;
 mod changes;
 mod code_intel_tool;
+mod documents;
 mod edit_feedback;
 pub mod editor_adapter;
 mod native_redirect;
@@ -22,6 +23,7 @@ mod websearch;
 pub use automation_http::{AutomationHttpClient, automation_http_client};
 pub use changes::{ChangeInventory, LocalChangeStore, LocalChangeStores, PreparedStoreCleanup};
 use code_intel_tool::{CODE_INTEL_CONTRACT, CodeIntelTool};
+use documents::EngineDocumentExtractor;
 pub use pattern_analysis::{
     BashContextAssumptions, BashContextIssue, BashOperatorKind, BashSpan,
     COMMAND_OBSERVATION_ATTRIBUTE, MAX_PATTERN_DIAGNOSTIC_DETAILS, PatternCallAnalysis,
@@ -57,6 +59,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use caudra_agent::code::pdf::engine::IsolatedPdfExtractor;
 use caudra_agent::decisions::{
     CodeSymbol, DecisionFeature, rerank_source_code_context, source_code_context_out_of_deadline,
 };
@@ -166,6 +169,10 @@ pub const NATIVE_TOOL_NAMES: &[&str] = &[
     "execution_environment",
 ];
 const WEBSEARCH_TOOL: &str = "websearch";
+const FILE_READ_TOOL: &str = "file_read";
+/// What the local `file_read` adds to Workcell's description, which a host without document
+/// conversion keeps.
+const FILE_READ_DOCUMENTS: &str = "\n- Office documents (Word, PowerPoint, Excel) and PDFs read as Markdown converted from the file, for reading only.";
 const PRESENTED_TOOL_RUNS_NOTHING: &str =
     "this tool only shows the calls a stored session made; open the session to run it";
 /// The year a description states when the clock cannot be read.
@@ -317,6 +324,13 @@ async fn source_code_graph_group(cwd: &Path) -> Result<Arc<SourceCodeGraphToolGr
     )))
 }
 
+/// The file tools of the project at `cwd`, which read Office documents and PDFs as Markdown.
+async fn files_group(cwd: &Path) -> Result<FileToolGroup, FilesystemError> {
+    FileToolGroup::new_unconfined(cwd, ALLOW_WRITE, None)
+        .await
+        .map(|files| files.with_document_extractor(Arc::new(EngineDocumentExtractor)))
+}
+
 async fn shell_group(cwd: &Path) -> Result<ShellToolGroup, String> {
     ShellToolGroup::new_unconfined(cwd)
         .await
@@ -336,6 +350,9 @@ struct HostInner {
 impl HostInner {
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = workcell::files::specs(ALLOW_WRITE);
+        if let Some(read) = specs.iter_mut().find(|spec| spec.name == FILE_READ_TOOL) {
+            read.description.push_str(FILE_READ_DOCUMENTS);
+        }
         specs.extend(workcell::web::specs(
             current_year(),
             &self.web.snapshot().configuration,
@@ -372,9 +389,7 @@ impl HostInner {
         if let Some(groups) = projects.get(&cwd) {
             return Ok(groups.clone());
         }
-        let files = FileToolGroup::new_unconfined(&cwd, ALLOW_WRITE, None)
-            .await
-            .map_err(|error| error.to_string())?;
+        let files = files_group(&cwd).await.map_err(|error| error.to_string())?;
         let shell = shell_group(&cwd).await?;
         let source_code = source_code_graph_group(&cwd).await?;
         let environment = Arc::new(ExecutionEnvironment::new(Some(&cwd)).await);
@@ -465,7 +480,7 @@ impl WorkcellHost {
         let project_cwd = std::fs::canonicalize(project_cwd.as_ref())
             .unwrap_or_else(|_| project_cwd.as_ref().to_path_buf());
         let (files, shell, source_code, environment) = runtime.block_on(async {
-            let files = FileToolGroup::new_unconfined(&project_cwd, ALLOW_WRITE, None).await;
+            let files = files_group(&project_cwd).await;
             let shell = shell_group(&project_cwd).await;
             let source_code = source_code_graph_group(&project_cwd).await;
             let environment = ExecutionEnvironment::new(Some(&project_cwd)).await;
@@ -497,6 +512,7 @@ impl WorkcellHost {
                 web: WebToolGroup::with_dependencies(
                     WebsearchExecutionConfiguration::default(),
                     WebToolDependencies::production_with_proxy(SOURCE_ICONS_ENABLED, &proxy)
+                        .with_pdf_extractor(Arc::new(IsolatedPdfExtractor))
                         .with_private_allowlist(PRIVATE_WEB_TARGETS.clone())
                         .with_user_agent(WEB_USER_AGENT.clone()),
                 ),
@@ -2619,6 +2635,7 @@ fn remote_file_read_result(output: FileReadOutput, model_output: &str) -> ToolEx
             total_lines,
             truncated,
             limit_clamped_to,
+            read_only_notice,
             ..
         } => FileReadOutput::File {
             path,
@@ -2630,6 +2647,7 @@ fn remote_file_read_result(output: FileReadOutput, model_output: &str) -> ToolEx
             total_lines,
             truncated,
             limit_clamped_to,
+            read_only_notice,
         },
     };
     let notes = match &output {
@@ -3113,8 +3131,16 @@ impl WorkcellInvocation {
                 {
                     Ok(Ok(output)) => {
                         let notes = match &output {
-                            FileReadOutput::File { path, .. } => {
-                                ctx.file_tracker.record_read(Path::new(path));
+                            FileReadOutput::File {
+                                path,
+                                read_only_notice,
+                                ..
+                            } => {
+                                // A converted document is not the file's text, so it never
+                                // counts as having read the file before a change.
+                                if read_only_notice.is_none() {
+                                    ctx.file_tracker.record_read(Path::new(path));
+                                }
                                 annotations::sidecar_notes(ctx, path).await
                             }
                             FileReadOutput::Directory { .. } => None,
@@ -4128,7 +4154,7 @@ fn file_read_result(output: FileReadOutput, notes: Option<String>) -> ToolExecRe
             .reduce(|notice, notes| format!("{notice}\n\n{notes}")),
         FileReadOutput::Directory { .. } => None,
     };
-    let tool_output = match output {
+    let (tool_output, read_only_notice) = match output {
         FileReadOutput::Directory {
             entries, truncated, ..
         } => {
@@ -4139,23 +4165,31 @@ fn file_read_result(output: FileReadOutput, notes: Option<String>) -> ToolExecRe
                 listing.push('\n');
                 listing.push_str(INDEX_TRUNCATED);
             }
-            ToolOutput::ReadDir(text_output(listing, state))
+            (ToolOutput::ReadDir(text_output(listing, state)), None)
         }
         FileReadOutput::File {
             path,
             text,
             line_start,
             total_lines,
+            read_only_notice,
             ..
-        } => ToolOutput::ReadCode {
-            path,
-            start_line: line_start,
-            lines: text.split('\n').map(str::to_owned).collect(),
-            total_lines,
-            instructions: None,
-        },
+        } => (
+            ToolOutput::ReadCode {
+                path,
+                start_line: line_start,
+                lines: text.split('\n').map(str::to_owned).collect(),
+                total_lines,
+                instructions: None,
+            },
+            read_only_notice,
+        ),
     };
-    ToolExecResult::from(Ok::<_, String>(tool_output)).with_model_suffix(model_suffix)
+    let model_output =
+        read_only_notice.map(|notice| format!("{notice}\n\n{}", tool_output.as_text()));
+    ToolExecResult::from(Ok::<_, String>(tool_output))
+        .with_model_output(model_output)
+        .with_model_suffix(model_suffix)
 }
 
 /// A search reports its own truncation notice, so the rendering Workcell writes
@@ -5812,6 +5846,7 @@ mod tests {
             total_lines: 1,
             truncated: false,
             limit_clamped_to: None,
+            read_only_notice: None,
         };
         let model_output = output.model_text().into_owned();
         let embedded = file_read_result(output.clone(), None);
@@ -10466,6 +10501,7 @@ mod tests {
                 total_lines: 1,
                 truncated: false,
                 limit_clamped_to: None,
+                read_only_notice: None,
             },
             None,
         )
@@ -12460,6 +12496,7 @@ mod tests {
             total_lines: line_start + usize::from(truncated),
             truncated,
             limit_clamped_to: None,
+            read_only_notice: None,
         };
 
         let read = remote_file_read_result(output, &sidecar);

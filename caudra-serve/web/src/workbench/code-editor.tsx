@@ -6,7 +6,7 @@ import { getNonce } from "get-nonce"
 
 import { watchEditorSelection } from "#web/chat/cite-source"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
-import { configureIntel, intelSlot, updateDiagnostics, type IntelBinding } from "#web/intel/extensions"
+import { configureIntel, intelSlot, updateDiagnostics, type IntelBinding, type Problems } from "#web/intel/extensions"
 import { positionAt } from "#web/intel/positions"
 import { changeGutter, setChanges, type FileChanges } from "./change-gutter"
 import { compareConflict, conflictMarkers } from "./conflict-markers"
@@ -30,8 +30,8 @@ const compareSlot = new Compartment()
 /** `reveal` scrolls to `line` again whenever it changes, and `find` opens the find panel. Without
  * `onChange` the text is read-only. With `compare`, each conflict block offers to open the merge editor at it.
  * `language` names the syntax to show over the one `path` suggests, and `onLanguage` hears the name of the one shown.
- * `autoFocus` takes the keyboard on mount. */
-type Props = { path: string; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges; intel?: IntelBinding }
+ * `autoFocus` takes the keyboard on mount. `problems` marks what an owner found beside the code intelligence. */
+type Props = { path: string; language?: string; onLanguage?: (name: string) => void; autoFocus?: boolean; value: string; line: number; column?: number; reveal: number; find?: number; onChange?: (value: string) => void; save?: () => void; compare?: (index: number) => void; changes?: FileChanges; intel?: IntelBinding; problems?: Problems }
 
 export default function CodeEditor(props: Props) {
   const host = useRef<HTMLDivElement>(null)
@@ -98,8 +98,8 @@ export default function CodeEditor(props: Props) {
     if (editor && editor.state.sliceDoc() !== props.value) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: props.value } })
   }, [props.value])
   useEffect(() => {
-    if (view.current && props.intel) updateDiagnostics(view.current, props.path, props.intel)
-  }, [props.intel, props.path, props.value])
+    if (view.current && (props.intel || props.problems)) updateDiagnostics(view.current, props.path, props.intel, props.problems)
+  }, [props.intel, props.path, props.value, props.problems])
   useEffect(() => {
     view.current?.dispatch({ effects: setChanges.of(props.changes ?? null) })
   }, [props.changes, props.path])

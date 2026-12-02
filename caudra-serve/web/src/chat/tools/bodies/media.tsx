@@ -146,3 +146,44 @@ export function DrawingBody({ value, scope }: BodyProps<OutputOf<"Drawing">>) {
     </>
   )
 }
+
+/** A Typst document as a `typst` call compiled, checked or previewed it: the page images a preview
+ * rendered, the files a compilation wrote, then the call's note with its diagnostics. The card's
+ * header counts pages or errors. */
+export function TypstBody({ value }: BodyProps<OutputOf<"Typst">>) {
+  return (
+    <>
+      {outputMedia({ Typst: value }).map((item) => (
+        <MediaRow key={item.title} item={item} />
+      ))}
+      {value.written?.map((path) => <FileLink key={path} path={path} />)}
+      <Text text={value.text} />
+    </>
+  )
+}
+
+/** A PDF as a `pdf` call read it: the pages a render drew, the image files `images` wrote, and the
+ * second PDF a diff compared, then the call's note. */
+export function PdfBody({ value }: BodyProps<OutputOf<"Pdf">>) {
+  return (
+    <>
+      {outputMedia({ Pdf: value }).map((item) => (
+        <MediaRow key={item.title} item={item} />
+      ))}
+      {value.other && <FileLink path={value.other} />}
+      {value.written?.map((path) => <FileLink key={path} path={path} />)}
+      <Text text={value.text} />
+    </>
+  )
+}
+
+/** A Word, PowerPoint or Excel file as a `docs` call read it: the file a conversion wrote, then the
+ * call's note. The card's header counts what the call found. */
+export function DocsBody({ value }: BodyProps<OutputOf<"Docs">>) {
+  return (
+    <>
+      {value.written && <FileLink path={value.written} />}
+      <Text text={value.text} />
+    </>
+  )
+}

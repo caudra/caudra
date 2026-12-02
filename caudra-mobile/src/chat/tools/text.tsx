@@ -22,6 +22,17 @@ export function PlainBody({ value }: BodyProps<OutputOf<"Plain" | "ReadDir">>) {
   return <TextBlock text={value.text} />
 }
 
+/** A `typst`, `pdf` or `docs` call: the files it wrote, each opening in the editor, then its note. */
+export function WrittenBody({ value }: BodyProps<OutputOf<"Typst" | "Pdf" | "Docs">>) {
+  const written = typeof value.written === "string" ? [value.written] : (value.written ?? [])
+  return (
+    <>
+      {written.map((path) => <FileLink key={path} path={path} />)}
+      <TextBlock text={value.text} />
+    </>
+  )
+}
+
 export function MarkdownBody({ value }: BodyProps<OutputOf<"Markdown">>) {
   return <Markdown text={value.text} streaming={useContext(Streaming)} />
 }

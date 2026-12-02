@@ -20,6 +20,7 @@ impl FilesystemCore {
         token: &CancellationToken,
     ) -> Result<(String, Option<FileVersion>, FileWriteOutput), FilesystemError> {
         check_cancelled(token)?;
+        self.refuse_document(file_path, false).await?;
         enforce_bytes("content", &input.content, self.limits.max_write_bytes)?;
         let snapshot =
             match read_text_snapshot_required(file_path, self.limits.max_file_bytes, token).await {

@@ -9,12 +9,14 @@ mod git;
 pub(crate) mod intel;
 mod merges;
 mod overview;
+mod pdfs;
 mod preview;
 mod replace;
 pub(crate) mod sheets;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod typst;
 mod upload;
 
 use std::io::ErrorKind;
@@ -54,6 +56,7 @@ pub(crate) use git::RemoteRef;
 pub(crate) use merges::Merges;
 #[cfg(test)]
 pub(crate) use streams::PROTOCOL;
+pub(crate) use typst::TYPST_HEAD_HEADER;
 
 pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
 pub(crate) const SVG_FRAME_PATH: &str = "/worktrees/{id}/svg-frame";
@@ -63,6 +66,8 @@ pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-template
 pub(crate) const OVERVIEW_PATH: &str = "/overview";
 /// Where a viewer sends `.xlsx` bytes it holds to have them in the engine's encoding.
 pub(crate) const SHEET_CONVERT_PATH: &str = "/sheet/convert";
+/// Where a viewer sends two PDFs it holds, such as the sides of a diff, to learn what changed.
+pub(crate) const PDF_DIFF_PATH: &str = "/pdf/diff";
 const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
 pub(crate) const STREAM_TICKET_PATH: &str = "/worktrees/{id}/{stream}/ticket";
 const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
@@ -391,6 +396,9 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/git/conflict", get(conflict::conflict))
         .route("/worktrees/{id}/git/commit", get(git::commit_detail))
         .route(TEMPLATES_PATH, get(git::templates))
+        .route("/worktrees/{id}/typst", get(typst::preview))
+        .route("/worktrees/{id}/typst/templates", get(typst::templates))
+        .route("/worktrees/{id}/typst/plan", get(typst::plan_document))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
@@ -409,6 +417,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
                 .merge(put(sheets::save).layer(DefaultBodyLimit::max(MAX_ENGINE_BYTES as usize))),
         )
         .route(SHEET_CONVERT_PATH, post(sheets::convert_bytes))
+        .route(PDF_DIFF_PATH, post(pdfs::diff))
         .route(
             "/worktrees/{id}/write",
             post(files::write).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
@@ -421,6 +430,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
             "/worktrees/{id}/create",
             post(files::create).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
         )
+        .route("/worktrees/{id}/typst/new", post(typst::new_document))
         .route("/worktrees/{id}/rename", post(files::rename))
         .route("/worktrees/{id}/delete", post(files::delete))
         .route("/worktrees/{id}/upload", put(upload::upload))

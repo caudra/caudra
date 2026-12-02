@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react"
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import { cn } from "cn"
 import {
   EllipsisIcon,
@@ -412,6 +412,10 @@ function NewTabMenu({ group, wide = false, opened }: { group: GroupId; wide?: bo
     opening.current = true
     opened?.()
   })
+  // While the menu shrinks away, an item sliding off the pointer would focus the menu and take the new tab's keys.
+  const keepNewTabFocus = (event: PointerEvent) => {
+    if (opening.current) event.preventDefault()
+  }
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -445,7 +449,7 @@ function NewTabMenu({ group, wide = false, opened }: { group: GroupId; wide?: bo
                   {item.places ? (
                     <OpenInMenu item={item} />
                   ) : (
-                    <DropdownMenuItem disabled={item.disabled} onSelect={item.run} data-testid={item.id}>
+                    <DropdownMenuItem disabled={item.disabled} onSelect={item.run} onPointerMove={keepNewTabFocus} onPointerLeave={keepNewTabFocus} data-testid={item.id}>
                       {item.icon}
                       {item.label}
                     </DropdownMenuItem>

@@ -73,22 +73,32 @@ pub(crate) async fn read_bounded(
     let file = fs::File::open(path)
         .await
         .map_err(|error| FilesystemError::io_path("Cannot read", path, error))?;
-    let capacity = maximum
-        .checked_add(1)
-        .ok_or_else(|| FilesystemError::message("maximum file size is too large"))?;
-    let mut bytes = Vec::with_capacity(capacity);
-    file.take(capacity as u64)
+    let length = file
+        .metadata()
+        .await
+        .map_err(|error| FilesystemError::io_path("Cannot inspect", path, error))?
+        .len();
+    let length = usize::try_from(length).unwrap_or(usize::MAX);
+    if length > maximum {
+        return Err(exceeds_maximum(path, maximum));
+    }
+    let mut bytes = Vec::with_capacity(length.saturating_add(1));
+    file.take(u64::try_from(maximum).unwrap_or(u64::MAX).saturating_add(1))
         .read_to_end(&mut bytes)
         .await
         .map_err(|error| FilesystemError::io_path("Cannot read", path, error))?;
     check_cancelled(token)?;
     if bytes.len() > maximum {
-        return Err(FilesystemError::invalid(format!(
-            "File exceeds maximum size of {maximum} bytes: {}",
-            path.to_string_lossy()
-        )));
+        return Err(exceeds_maximum(path, maximum));
     }
     Ok(bytes)
+}
+
+pub(crate) fn exceeds_maximum(path: &Path, maximum: usize) -> FilesystemError {
+    FilesystemError::invalid(format!(
+        "File exceeds maximum size of {maximum} bytes: {}",
+        path.to_string_lossy()
+    ))
 }
 
 pub(crate) fn reject_binary(path: &Path, bytes: &[u8]) -> Result<(), FilesystemError> {
@@ -176,13 +186,17 @@ pub(crate) fn decode_text(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn split_text_lines(text: &str) -> Vec<String> {
+    text_lines(text).map(str::to_owned).collect()
+}
+
+/// The lines of `text`, each without its line ending, one at a time.
+pub(crate) fn text_lines(text: &str) -> impl Iterator<Item = &str> {
     text.split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
-        .collect()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
 }
 
 pub(crate) fn text_line_count(bytes: &[u8]) -> usize {
-    split_text_lines(&decode_text(bytes)).len()
+    text_lines(&decode_text(bytes)).count()
 }
 
 /// JavaScript's `String.length` and `slice` count UTF-16 code units, not Rust
@@ -372,7 +386,9 @@ mod tests {
     use tempfile::tempdir;
     use tokio_util::sync::CancellationToken;
 
-    use super::{is_binary_content, read_file_version_required, validate_snapshot};
+    use super::{
+        is_binary_content, read_bounded, read_file_version_required, text_lines, validate_snapshot,
+    };
     use crate::FilesystemError;
 
     #[tokio::test]
@@ -411,6 +427,28 @@ mod tests {
             validate_snapshot(&path, &version, CONTENT.len(), &token).await,
             Err(FilesystemError::Stale(_))
         ));
+    }
+
+    /// A read reserves what the file holds, not its bound: a bound no allocation could meet still
+    /// reads a small file.
+    #[tokio::test]
+    async fn a_read_reserves_the_files_length_not_its_bound() {
+        const CONTENT: &str = "small";
+        let root = tempdir().unwrap();
+        let path = root.path().join("small.txt");
+        fs::write(&path, CONTENT).unwrap();
+        let bytes = read_bounded(&path, usize::MAX / 2, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(bytes, CONTENT.as_bytes());
+    }
+
+    #[test]
+    fn text_lines_drop_line_endings() {
+        assert_eq!(
+            text_lines("one\r\ntwo\n\nthree").collect::<Vec<_>>(),
+            ["one", "two", "", "three"]
+        );
     }
 
     #[test]

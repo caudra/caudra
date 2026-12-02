@@ -23,6 +23,8 @@ use crate::tools::{ToolContext, ToolFailure};
 const MODULE_INTERFACE: &str = "Module";
 const OPTIONS_SUFFIX: &str = "Options";
 const OPTIONS_PARAM: &str = "options";
+/// A member's name that TypeScript reads as a construct signature in an interface unless quoted.
+const CONSTRUCT_KEYWORD: &str = "new";
 const NO_WAIT: &str = "this module starts no work to wait on";
 /// Follows the call's name in what a read-first call throws before its reference was read.
 pub const UNREAD_NOTE: &str =
@@ -41,7 +43,8 @@ pub struct ModuleDoc {
     /// Request words that suggest this namespace, singular: a plural in the request matches
     /// too. A multi-word cue needs every word.
     pub cues: &'static [&'static str],
-    /// One line, always loaded, so it must be the same for every session.
+    /// One index line, always loaded, so it must be the same for every session: "`name`: what it
+    /// is for; keywords", never how to call it, which `help()` and the cue reminder carry.
     pub summary: &'static str,
     /// What `help("<namespace>")` returns before the member signatures.
     pub page: &'static str,
@@ -150,10 +153,13 @@ impl MemberDoc {
             .filter(|param| !param.in_options() && !param.description.is_empty())
             .map(|param| format!("@param {} {}", param.name, param.comment()))
             .collect();
+        let name = match self.name {
+            CONSTRUCT_KEYWORD => format!("\"{CONSTRUCT_KEYWORD}\""),
+            name => name.to_owned(),
+        };
         format!(
-            "{}{TS_MEMBER_INDENT}{}{};\n",
+            "{}{TS_MEMBER_INDENT}{name}{};\n",
             doc_comment(&described, TS_MEMBER_INDENT),
-            self.name,
             self.typescript()
         )
     }
@@ -467,6 +473,10 @@ mod tests {
         "drawing.add",
         "drawing.update",
         "drawing.delete",
+        "typst.compile",
+        "typst.new",
+        "pdf.images",
+        "docs.convert",
         "automation.arm",
         "automation.disarm",
         "automation.delete",
