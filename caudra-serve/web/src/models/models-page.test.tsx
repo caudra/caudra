@@ -6,8 +6,8 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { nodeIdSchema } from "@/lib/node"
-import { classPath, endpointPath, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
-import { APPLIED, CLASS_EMPTY, KEY_FOR_NEW_ADDRESS, KEY_LABELS, STALE_FORM } from "@/models/form"
+import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
+import { CLASS_EMPTY, KEY_FOR_NEW_ADDRESS, KEY_LABELS, STALE_FORM, TURNED_OFF } from "@/models/form"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -19,7 +19,7 @@ const STALE_STATUS = 412
 const KEY = "sk-canary-models-web-5531"
 const LATENCY_MS = 31
 const WIDTH = 1024
-const OPERATIONS = ["models.read", "models.write", "models.test"]
+const OPERATIONS = [MODELS_READ_OPERATION, MODELS_WRITE_OPERATION, MODELS_TEST_OPERATION]
 const preset = (name: string, extra: Partial<Preset> = {}): Preset => ({
   name, label: name, protocol: "openai", base_url: `https://api.${name}.example/v1`, model: `${name}-embed`, key_url: `https://${name}.example/keys`, keyless: false, dimensions: true, ...extra,
 })
@@ -103,9 +103,13 @@ async function type(id: string, text: string) {
   })
 }
 
+async function openMenu(card: HTMLElement) {
+  await act(async () => void testId("model-menu", card)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+}
+
 /** Opens a card's menu and picks the action `id`. */
 async function menuAction(card: HTMLElement, id: string) {
-  await act(async () => void testId("model-menu", card)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  await openMenu(card)
   await click(testId(id))
 }
 
@@ -129,13 +133,40 @@ test("a node that does not serve its models says so and reads nothing", async ()
   expect(sent.map(({ path }) => path)).toEqual([capabilitiesPath(GPU)])
 })
 
+test("a node that lets this page only read its models offers no change and no test", async () => {
+  await mount(undefined, [MODELS_READ_OPERATION])
+
+  const local = card("local")
+  expect(testId("models-add-embeddings")).toBeNull()
+  expect(testId("model-test-saved", local)).toBeNull()
+  expect(testId("model-menu", local)).toBeNull()
+  expect((testId("models-active-embeddings") as HTMLButtonElement).disabled).toBe(true)
+})
+
+test("a node that lets this page change but not test its models offers no test anywhere", async () => {
+  await mount(undefined, [MODELS_READ_OPERATION, MODELS_WRITE_OPERATION])
+
+  await openMenu(card("local"))
+  expect(testId("model-test-menu")).toBeNull()
+  await click(testId("model-edit"))
+
+  expect(testId("model-test")).toBeNull()
+  expect(testId("model-save")).not.toBeNull()
+})
+
+test("the decision models link to this node's Decisions settings", async () => {
+  await mount()
+
+  expect(testId("models-decision-settings")?.getAttribute("href")).toBe(`/nodes/${GPU}/settings/decisions`)
+})
+
 test("Stop using sends the read revision and says when the change applies", async () => {
   const { writes } = await mount(({ path }) => (path === classPath(GPU, "embeddings") ? Response.json({ revision: "rev-2", active: null, applies: "now" }) : undefined))
 
   await menuAction(card("local"), "model-stop")
 
   expect(writes()).toEqual([{ path: classPath(GPU, "embeddings"), method: "PUT", ifMatch: `"${REVISION}"`, body: { active: null } }])
-  expect(testId("models-notice")?.textContent).toBe(APPLIED.now)
+  expect(testId("models-notice")?.textContent).toBe(TURNED_OFF)
 })
 
 test("a test of a saved endpoint shows its latency and vector width on the card", async () => {

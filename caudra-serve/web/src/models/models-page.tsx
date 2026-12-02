@@ -1,4 +1,5 @@
 import { useId, useState } from "react"
+import { Link } from "@tanstack/react-router"
 import { ActivityIcon, BinaryIcon, PencilIcon, PowerIcon, PowerOffIcon, ScaleIcon, Trash2Icon, type LucideIcon } from "lucide-react"
 import { cn } from "cn"
 
@@ -29,6 +30,9 @@ export const removeTitle = (name: string) => `Remove ${name}?`
 export const REMOVE_DETAIL = "The node deletes its table from providers.toml and its saved key. When it is in use, the node uses none of this kind."
 export const dimensionsOf = (width: number) => `${width} dimensions`
 export const actionsFor = (name: string) => `${name} actions`
+export const DECISION_SETTINGS_LEAD = "Its thresholds and features are in"
+export const DECISION_SETTINGS = "Decisions settings"
+const DECISIONS_SECTION = "decisions"
 const OFF_VALUE = ":off"
 const CLASS_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
 
@@ -38,7 +42,7 @@ function ActivePicker({ kind, reply, models }: { kind: ModelClass; reply: ClassR
   return (
     <div className="flex items-center gap-2 text-sm">
       <span id={id} className="text-muted-foreground">{IN_USE}</span>
-      <Select value={reply.active ?? OFF_VALUE} disabled={models.busy} onValueChange={(value) => void models.activate(kind, value === OFF_VALUE ? null : value)}>
+      <Select value={reply.active ?? OFF_VALUE} disabled={models.busy || !models.canWrite} onValueChange={(value) => void models.activate(kind, value === OFF_VALUE ? null : value)}>
         <SelectTrigger aria-labelledby={id} size="sm" className="min-w-32 pointer-coarse:min-h-11" data-testid={`models-active-${kind}`}>
           <SelectValue />
         </SelectTrigger>
@@ -58,12 +62,16 @@ function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: M
   const own = endpoint.source === "own"
   const runTest = () => void models.testSaved(kind, endpoint.name)
   const actions: RowAction[] = [
-    { label: TEST, icon: ActivityIcon, onSelect: runTest, disabled: test?.state === "testing", testId: "model-test-menu" },
-    { label: EDIT, icon: PencilIcon, onSelect: edit, movesFocus: true, testId: "model-edit" },
-    active
-      ? { label: STOP_USING, icon: PowerOffIcon, onSelect: () => void models.activate(kind, null), disabled: models.busy, testId: "model-stop" }
-      : { label: USE, icon: PowerIcon, onSelect: () => void models.activate(kind, endpoint.name), disabled: models.busy, testId: "model-use" },
-    { label: REMOVE, icon: Trash2Icon, onSelect: remove, destructive: true, movesFocus: true, testId: "model-remove" },
+    ...(models.canTest ? [{ label: TEST, icon: ActivityIcon, onSelect: runTest, disabled: test?.state === "testing", testId: "model-test-menu" }] : []),
+    ...(models.canWrite
+      ? [
+          { label: EDIT, icon: PencilIcon, onSelect: edit, movesFocus: true, testId: "model-edit" },
+          active
+            ? { label: STOP_USING, icon: PowerOffIcon, onSelect: () => void models.activate(kind, null), disabled: models.busy, testId: "model-stop" }
+            : { label: USE, icon: PowerIcon, onSelect: () => void models.activate(kind, endpoint.name), disabled: models.busy, testId: "model-use" },
+          { label: REMOVE, icon: Trash2Icon, onSelect: remove, destructive: true, movesFocus: true, testId: "model-remove" },
+        ]
+      : []),
   ]
   const pills = (
     <>
@@ -87,12 +95,12 @@ function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: M
       title={endpoint.name}
       pills={pills}
       meta={meta}
-      aside={
+      aside={models.canTest && (
         <Button size="sm" variant="outline" className={cn("pointer-coarse:min-h-11", own && "max-sm:hidden")} disabled={test?.state === "testing"} title={test?.state === "testing" ? TESTING : undefined} onClick={runTest} data-testid="model-test-saved">
           {TEST}
         </Button>
-      }
-      menu={own && <RowMenu label={actionsFor(endpoint.name)} actions={actions} testId="model-menu" />}
+      )}
+      menu={own && actions.length > 0 && <RowMenu label={actionsFor(endpoint.name)} actions={actions} testId="model-menu" />}
       data-testid="model-endpoint"
       data-endpoint={endpoint.name}
     >
@@ -103,7 +111,7 @@ function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: M
 }
 
 /** One class of endpoints: which one is in use, a card for each, and a way to add another. */
-function ClassSection({ kind, reply, models }: { kind: ModelClass; reply: ClassReply; models: NodeModels }) {
+function ClassSection({ node, kind, reply, models }: { node: NodeId; kind: ModelClass; reply: ClassReply; models: NodeModels }) {
   const heading = useId()
   const [editing, setEditing] = useState<Extract<FormTarget, { kind: "edit" }> | null>(null)
   const [removing, setRemoving] = useState<string | null>(null)
@@ -116,10 +124,19 @@ function ClassSection({ kind, reply, models }: { kind: ModelClass; reply: ClassR
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           {reply.endpoints.length > 0 && <ActivePicker kind={kind} reply={reply} models={models} />}
-          <AddEndpointDialog kind={kind} reply={reply} models={models} />
+          {models.canWrite && <AddEndpointDialog kind={kind} reply={reply} models={models} />}
         </div>
       </div>
-      <p className="text-sm text-muted-foreground">{CLASS_DETAILS[kind]}</p>
+      <p className="text-sm text-muted-foreground">
+        {CLASS_DETAILS[kind]}
+        {kind === "decisions" && (
+          <>
+            {` ${DECISION_SETTINGS_LEAD} `}
+            <Link to="/nodes/$node/settings/$section" params={{ node, section: DECISIONS_SECTION }} className="text-primary underline-offset-2 hover:underline" data-testid="models-decision-settings">{DECISION_SETTINGS}</Link>
+            .
+          </>
+        )}
+      </p>
       {reply.endpoints.length === 0 ? (
         <EmptyState icon={CLASS_ICONS[kind]} data-testid={`models-empty-${kind}`}>{CLASS_EMPTY[kind]}</EmptyState>
       ) : (
@@ -155,7 +172,7 @@ export function ModelsPage({ node }: { node: NodeId }) {
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_MODELS}</p>}
       {view.state === "unsupported" && <Notice tone="info" data-testid="models-unsupported">{MODELS_UNSUPPORTED}</Notice>}
       {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="models-unreadable">{view.message}</Notice>}
-      {view.state === "ready" && MODEL_CLASSES.map((kind) => <ClassSection key={kind} kind={kind} reply={view.reply[kind]} models={models} />)}
+      {view.state === "ready" && MODEL_CLASSES.map((kind) => <ClassSection key={kind} node={node} kind={kind} reply={view.reply[kind]} models={models} />)}
     </section>
   )
 }

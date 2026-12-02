@@ -18,11 +18,17 @@ export const CLASS_EMPTY: Record<ModelClass, string> = {
   embeddings: "No embedding model yet, so nothing on this node turns text into vectors.",
 }
 export const KEY_LABELS: Record<KeyState, string> = { stored: "Key saved", env: "Key from environment", none: "No key" }
-export const APPLIED: Record<Applies, string> = {
-  now: "Saved. The node uses it now.",
-  new_session: "Saved. New sessions use it, and a terminal session does after /reload.",
-  restart: "Saved. The node uses it after a restart.",
+export const SAVED = "Saved."
+export const NOW_IN_USE = "Now in use."
+export const TURNED_OFF = "Turned off."
+export const REMOVED = "Removed."
+/** When the node picks a change up, said after what changed, or nothing when it does at once. */
+export const WHEN_APPLIED: Record<Applies, string | null> = {
+  now: null,
+  new_session: "New sessions pick it up, and a terminal session does after /reload.",
+  restart: "The node picks it up after a restart.",
 }
+export const changedNotice = (changed: string, applies: Applies) => [changed, WHEN_APPLIED[applies]].filter((part) => part !== null).join(" ")
 export const MODELS_DETAIL = "The decision and embedding models this node calls. Keys stay on the node and never come back to this page."
 export const OFF = "Off"
 export const IN_USE = "In use"

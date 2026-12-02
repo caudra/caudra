@@ -280,7 +280,7 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
       <DialogFooter className="flex-row flex-wrap gap-2 sm:justify-between">
         {back ? <Button type="button" variant="ghost" className={FIELD_CLASS} onClick={back} data-testid="model-back">{BACK}</Button> : <span />}
         <div className="ml-auto flex gap-2">
-          <Button type="button" variant="outline" className={FIELD_CLASS} disabled={test?.state === "testing"} onClick={() => void runTest()} data-testid="model-test">{TEST}</Button>
+          {models.canTest && <Button type="button" variant="outline" className={FIELD_CLASS} disabled={test?.state === "testing"} onClick={() => void runTest()} data-testid="model-test">{TEST}</Button>}
           <Button type="submit" className={FIELD_CLASS} disabled={saving || stale} data-testid="model-save">{SAVE}</Button>
         </div>
       </DialogFooter>

@@ -7,8 +7,10 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 
 const MODELS_PATH = "/manage/models"
 const JSON_TYPE = "application/json"
-/** The operations a node lists once it serves its models. */
+/** The operations a node lists for what this page may do with its models. */
 export const MODELS_READ_OPERATION = "models.read"
+export const MODELS_WRITE_OPERATION = "models.write"
+export const MODELS_TEST_OPERATION = "models.test"
 export const MODEL_CLASSES = ["decisions", "embeddings"] as const
 export type ModelClass = (typeof MODEL_CLASSES)[number]
 

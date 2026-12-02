@@ -5,7 +5,7 @@ import { createServer, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { promisify } from "node:util"
 
-import { APPLIED, CLASS_EMPTY, KEY_LABELS, OFF } from "../client/src/models/form"
+import { changedNotice, CLASS_EMPTY, KEY_LABELS, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
 
 const exec = promisify(execFile)
 const MODELS_PAGE = "/nodes/self/models"
@@ -114,11 +114,11 @@ test("the Models tab adds, tests, picks, and removes a node's decision and embed
     await expect(bad.getByTestId("model-key-state")).toContainText(KEY_LABELS.stored)
 
     await chooseActive(page, "embeddings", vectors)
-    await expect(page.getByTestId("models-notice")).toHaveText(APPLIED.now)
+    await expect(page.getByTestId("models-notice")).toHaveText(NOW_IN_USE)
     await expect(good.getByTestId("model-in-use")).toBeVisible()
     await chooseActive(page, "decisions", judge)
     await chooseActive(page, "decisions", OFF)
-    await expect(page.getByTestId("models-notice")).toHaveText(APPLIED.new_session)
+    await expect(page.getByTestId("models-notice")).toHaveText(changedNotice(TURNED_OFF, "new_session"))
     await expect(page.locator(`[data-endpoint="${judge}"]`).getByTestId("model-in-use")).toHaveCount(0)
 
     for (const name of [judge, vectors, refused]) await remove(page, page.locator(`[data-endpoint="${name}"]`))

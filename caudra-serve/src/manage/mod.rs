@@ -429,7 +429,7 @@ mod tests {
     #[test_case(Method::GET, "manage/logins/choices", "logins.choices" ; "login_choices")]
     #[test_case(Method::GET, "manage/logins/abc", "logins.read" ; "login_read")]
     #[test_case(Method::GET, "manage/models", "models.read" ; "models_read")]
-    #[test_case(Method::PUT, "manage/models/decisions/active", "models.write" ; "models_activate")]
+    #[test_case(Method::PUT, "manage/models/decisions", "models.write" ; "models_activate")]
     #[test_case(Method::PUT, "manage/models/embeddings/local", "models.write" ; "models_save")]
     #[test_case(Method::DELETE, "manage/models/embeddings/local", "models.write" ; "models_remove")]
     #[test_case(Method::POST, "manage/models/decisions/typesafe/test", "models.test" ; "models_test")]
