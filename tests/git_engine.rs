@@ -31,7 +31,7 @@ use caudra_files::scm::engine::{
     Checked, Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, MergePreview,
     REPOSITORY_CHANGED, SidesOf, start_from,
 };
-use caudra_files::scm::repo::{ConflictLabels, Repo, ScmError};
+use caudra_files::scm::repo::{ConflictLabels, Ref, RefKind, Repo, ScmError};
 use gix::object::Kind;
 use gix::objs::Write as _;
 use serde_json::json;
@@ -106,6 +106,10 @@ const DRAWING: &str = "flow.excalidraw";
 const DRAWN: &str = r#"{"type":"excalidraw","elements":[]}"#;
 const DIFF: &str = "diff";
 const HEAD: &str = "HEAD";
+const TAG: &str = "v1";
+const TAG_REF: &str = "refs/tags/v1";
+const TAGGER: &str = "tagger A <a@caudra.invalid> 0 +0000";
+const SHALLOW: &str = "shallow";
 const FILE_MODE: &str = "100644";
 const SIGNATURES: &str =
     "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
@@ -344,6 +348,60 @@ fn a_workbench_read_rebuilt_past_the_memory_cap_is_refused(
     #[cfg(target_os = "linux")]
     assert!(peak_memory() < peak + PARENT_GROWTH);
     engine.noop().unwrap();
+}
+
+/// A repository whose `HEAD` is a commit of an empty tree, and that commit's id.
+fn committed() -> (TempDir, gix::Repository, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let tree = repo.objects.write_buf(Kind::Tree, b"").unwrap();
+    let commit = format!("tree {tree}\n{SIGNATURES}\n\ncommitted\n");
+    let commit = repo
+        .objects
+        .write_buf(Kind::Commit, commit.as_bytes())
+        .unwrap();
+    fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+    (dir, repo, commit.to_string())
+}
+
+/// A commit's page reads the annotated tags naming the commit, and whether it sits at a shallow
+/// clone's edge, in its engine.
+#[test]
+fn a_commits_refs_and_edge_are_read_in_its_engine() {
+    let (dir, repo, commit) = committed();
+    let tag = format!("object {commit}\ntype commit\ntag {TAG}\n{TAGGER}\n\ntagged\n");
+    let tag = repo.objects.write_buf(Kind::Tag, tag.as_bytes()).unwrap();
+    fs::write(repo.git_dir().join(TAG_REF), format!("{tag}\n")).unwrap();
+    fs::write(repo.git_dir().join(SHALLOW), format!("{commit}\n")).unwrap();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let read = engine(INTERACTIVE_LIMITS)
+        .commit(&checked, &commit, &never)
+        .unwrap();
+    let tagged = Ref {
+        kind: RefKind::Tag,
+        name: TAG.to_owned(),
+    };
+    assert_eq!((read.refs, read.boundary), (vec![tagged], true));
+}
+
+/// A commit's page reads whether the commit sits at a shallow clone's edge in its engine, so a
+/// shallow file that is a FIFO no one writes holds that engine to its time limit, never the
+/// process that asked.
+#[cfg(unix)]
+#[test]
+fn a_commits_shallow_edge_is_read_in_its_engine() {
+    let (dir, repo, commit) = committed();
+    let made = Command::new(MKFIFO)
+        .arg(repo.git_dir().join(SHALLOW))
+        .status()
+        .unwrap();
+    assert!(made.success(), "{made}");
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let refused = engine(SHORT).commit(&checked, &commit, &never);
+    assert!(
+        matches!(refused, Err(ScmError::TimeLimit(seconds)) if seconds == SHORT.time.as_secs()),
+        "{refused:?}"
+    );
 }
 
 /// A diff cancelled while the engine reads the drawing's revision, before or after the call's

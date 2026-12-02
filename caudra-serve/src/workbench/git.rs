@@ -26,8 +26,8 @@ use caudra_files::scm::ops::{
 use caudra_files::scm::remote::WebRemote;
 use caudra_files::scm::repo::{
     BranchStates, Commit, CommitPath, GraphPage, HISTORY_WALK_LIMIT, HistorySource, HunkAction,
-    HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Operation, Ref, RefKind, Refs, Repo,
-    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
+    HunkEdit, HunkError, IndexKind, IndexedFile, LineStats, Operation, Ref, Refs, Repo, ScmError,
+    SideAt, Stash, Template, TemplatePaths, Upstream,
 };
 use caudra_storage::commit_origins::CommitOrigin;
 use caudra_storage::id::SessionId;
@@ -647,15 +647,15 @@ pub(super) async fn commit_detail(
     let node = Arc::clone(&state);
     run_while_asked(state, id, move |root, stop| {
         let repo = repository(root)?;
-        let (commit, listed) =
-            Engine::current().commit(&Checked::worktree(&repo)?, &query.id, stop)?;
+        let read = Engine::current().commit(&Checked::worktree(&repo)?, &query.id, stop)?;
+        let commit = read.commit;
         Ok(Json(CommitDetail {
-            refs: refs_at(repo.refs()?, &commit.id),
-            files: commit_files(listed.files),
-            truncated: listed.truncated,
-            total: listed.total,
+            refs: read.refs,
+            files: commit_files(read.files.files),
+            truncated: read.files.truncated,
+            total: read.files.total,
             web_url: repo.web_remote()?.map(|web| web.commit_url(&commit.id)),
-            boundary: repo.boundary(&commit.id)?,
+            boundary: read.boundary,
             origin: origins_of(&node, &repo, &[commit.id.as_str()]).remove(&commit.id),
             commit,
         }))
@@ -692,30 +692,6 @@ pub(super) fn commit_files(files: Vec<CommitPath>) -> Vec<CommitFile> {
             stats: file.stats,
         })
         .collect()
-}
-
-/// The refs naming `id`, the checked-out branch first.
-fn refs_at(refs: Refs, id: &str) -> Vec<Ref> {
-    let current = refs.current;
-    let mut named: Vec<Ref> = [
-        (RefKind::Branch, refs.branches),
-        (RefKind::Remote, refs.remotes),
-        (RefKind::Tag, refs.tags),
-    ]
-    .into_iter()
-    .flat_map(|(kind, targets)| targets.into_iter().map(move |target| (kind, target)))
-    .filter(|(_, target)| target.target == id)
-    .map(|(kind, target)| Ref {
-        kind: if kind == RefKind::Branch && current.as_deref() == Some(&target.name) {
-            RefKind::Head
-        } else {
-            kind
-        },
-        name: target.name,
-    })
-    .collect();
-    named.sort();
-    named
 }
 
 pub(super) async fn stashes(

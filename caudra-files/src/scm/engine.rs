@@ -30,8 +30,8 @@ pub use caudra_engine::Limits;
 
 use super::repo::{
     BlobSides, Commit, CommitFiles, CompareRequest, Compared, ConflictKind, ConflictLabels,
-    ConflictSides, ConflictStages, Mergeability, Repo, Resolved, RevisionReader, ScmError, SideAt,
-    Template, TemplatePaths, bounded_blob, object_sources_of, read_error,
+    ConflictSides, ConflictStages, Mergeability, Ref, Repo, Resolved, RevisionReader, ScmError,
+    SideAt, Template, TemplatePaths, bounded_blob, object_sources_of, read_error,
 };
 use crate::fs::confined::MAX_FILE_BYTES;
 
@@ -245,6 +245,17 @@ pub struct MergePreview {
     pub labels: ConflictLabels,
 }
 
+/// A commit as [`Engine::commit`] reads it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CommitRead {
+    pub commit: Commit,
+    pub files: CommitFiles,
+    /// The branches, remote branches and tags naming the commit.
+    pub refs: Vec<Ref>,
+    /// Whether the commit sits at a shallow clone's edge.
+    pub boundary: bool,
+}
+
 /// A path's two sides as [`Engine::sides`] read them, `None` for a side without the file.
 #[derive(Debug)]
 pub struct Sides {
@@ -419,7 +430,8 @@ enum Job {
         sides: SidesOf,
         attributes: Option<String>,
     },
-    /// Reads the commit `revision` names and every path it touched.
+    /// Reads the commit `revision` names, every path it touched, the refs naming it, and whether
+    /// it sits at a shallow clone's edge.
     Commit {
         repository: Checked,
         revision: String,
@@ -490,7 +502,7 @@ enum Answer {
         present: [bool; 2],
         diff_unset: bool,
     },
-    Commit(Commit, CommitFiles),
+    Commit(CommitRead),
     Files(CommitFiles),
     Compared(Compared),
     Resolved(Vec<Resolved>),
@@ -663,19 +675,20 @@ impl Engine {
         }
     }
 
-    /// The commit `revision` names in `repository`, and every path it touched.
+    /// The commit `revision` names in `repository`, every path it touched, the refs naming it,
+    /// and whether it sits at a shallow clone's edge.
     pub fn commit(
         &self,
         repository: &Checked,
         revision: &str,
         stop: &dyn Fn() -> bool,
-    ) -> Result<(Commit, CommitFiles), ScmError> {
+    ) -> Result<CommitRead, ScmError> {
         let job = Job::Commit {
             repository: repository.clone(),
             revision: revision.to_owned(),
         };
         match self.run(job, stop)? {
-            (Answer::Commit(commit, files), _) => Ok((commit, files)),
+            (Answer::Commit(read), _) => Ok(read),
             _ => Err(mismatched()),
         }
     }
@@ -958,8 +971,13 @@ fn answer(job: Job) -> Response {
         } => {
             let repo = repository.repo()?;
             let commit = repo.commit(&revision)?;
-            let files = repo.commit_files(&commit.id)?;
-            Ok((Answer::Commit(commit, files), Vec::new()))
+            let read = CommitRead {
+                files: repo.commit_files(&commit.id)?,
+                refs: repo.refs_at(&commit.id)?,
+                boundary: repo.boundary(&commit.id)?,
+                commit,
+            };
+            Ok((Answer::Commit(read), Vec::new()))
         }
         Job::Range {
             repository,

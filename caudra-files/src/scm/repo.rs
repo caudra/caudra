@@ -312,7 +312,7 @@ impl HistorySource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RefKind {
     /// The checked-out branch, or `HEAD` itself when it is detached.
@@ -324,7 +324,7 @@ pub enum RefKind {
 
 /// A name pointing at a commit. Ordered by kind first, so a commit lists the
 /// checked-out branch before its other branches, remotes and tags.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Ref {
     pub kind: RefKind,
     /// Short form: `main`, `origin/main`, `v1.0`, or `HEAD` when detached.
@@ -708,6 +708,28 @@ impl Repo {
             }
         }
         Ok(refs)
+    }
+
+    /// The branches, remote branches and tags naming the commit `id`, the checked-out branch
+    /// first.
+    pub fn refs_at(&self, id: &str) -> Result<Vec<Ref>, ScmError> {
+        let id = ObjectId::from_hex(id.as_bytes()).map_err(read_error)?;
+        let repo = self.open()?;
+        let current = repo.head_name().map_err(read_error)?;
+        let current = current.map(|name| name.shorten().to_string());
+        let mut named: Vec<Ref> = named_refs(&repo)?
+            .into_iter()
+            .filter(|(_, target)| *target == id)
+            .map(|(reference, _)| Ref {
+                kind: match reference.kind {
+                    RefKind::Branch if current.as_deref() == Some(&reference.name) => RefKind::Head,
+                    kind => kind,
+                },
+                name: reference.name,
+            })
+            .collect();
+        named.sort();
+        Ok(named)
     }
 
     /// Each branch and remote branch against its upstream and against the

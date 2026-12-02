@@ -907,7 +907,7 @@ mod git_engine {
     use gix::object::Kind;
     use gix::objs::Write as _;
     use workcell_git::UNBOUNDED_VARIABLE;
-    use workcell_git::testing::{Link, write_pack};
+    use workcell_git::testing::{Link, write_pack, write_pack_of};
 
     use super::*;
 
@@ -934,6 +934,16 @@ mod git_engine {
     /// How long a request may take to end its git engine once its page left: the engine hears
     /// of it within a twentieth of a second.
     const ENDED_PROMPTLY: Duration = Duration::from_secs(1);
+    const TAG: &str = "swollen";
+    const TAG_REF: &str = "refs/tags/swollen";
+    const TAGGER: &str = "tagger A <a@caudra.invalid> 0 +0000";
+    /// A tag's base, which the server would hold whole were it to read the tag itself.
+    const SWOLLEN_TAG_BASE: u64 = 320 * MEBIBYTE;
+    /// How much more the server may hold at its peak once it answered: far less than
+    /// [`SWOLLEN_TAG_BASE`].
+    const SERVER_GROWTH: u64 = 160 * MEBIBYTE;
+    const PEAK_FIELD: &str = "VmHWM:";
+    const KIBIBYTE: u64 = 1024;
     const NO_ENGINE: &str = "the diff started no git engine";
     const ENGINES_LEFT: &str = "a git engine outlived the request that started it";
 
@@ -1061,6 +1071,56 @@ mod git_engine {
             &format!("{WORKTREES_API}/{worktree}/git/refs"),
             None,
         );
+    }
+
+    /// A commit's page names the tags at the commit as its engine reads them, so a tag that a
+    /// delta rebuilds over hundreds of mebibytes never swells the server.
+    #[test]
+    fn a_commits_refs_never_swell_the_server() {
+        let home = Home::new();
+        let (root, repo) = repository(&home);
+        let tree = repo.objects.write_buf(Kind::Tree, b"").expect("a tree");
+        let commit = format!("tree {tree}\n{SIGNATURES}\n\ntagged\n");
+        let commit = repo
+            .objects
+            .write_buf(Kind::Commit, commit.as_bytes())
+            .expect("a commit");
+        fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).expect("a HEAD");
+        let tag = format!("object {commit}\ntype commit\ntag {TAG}\n{TAGGER}\n\nswollen\n");
+        let tag = write_pack_of(
+            &repo.git_dir().join(OBJECTS),
+            Kind::Tag,
+            SWOLLEN_TAG_BASE,
+            &[Link::Insert(tag.leak().as_bytes())],
+        );
+        fs::write(repo.git_dir().join(TAG_REF), format!("{tag}\n")).expect("a tag");
+        let mut serve = home.serve();
+        serve.env(UNBOUNDED_VARIABLE, "1");
+        let (server, browser) = home.started(serve, None);
+        let worktree = browser.worktree(&root);
+        let pid = server.child.id();
+        let before = peak_memory(pid);
+        let detail = browser.json(
+            Method::GET,
+            &format!("{WORKTREES_API}/{worktree}/git/commit?id={commit}"),
+            None,
+        );
+        assert_eq!(detail["refs"], json!([{ "kind": "tag", "name": TAG }]));
+        let grown = peak_memory(pid).saturating_sub(before);
+        assert!(grown < SERVER_GROWTH, "{grown}");
+    }
+
+    /// The most memory the process `pid` has held at once.
+    fn peak_memory(pid: u32) -> u64 {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).expect("a status");
+        let kibibytes = status
+            .lines()
+            .find_map(|line| line.strip_prefix(PEAK_FIELD))
+            .expect("a peak")
+            .trim()
+            .trim_end_matches("kB")
+            .trim();
+        kibibytes.parse::<u64>().expect("kibibytes") * KIBIBYTE
     }
 
     /// A diff whose page left while its engine reads ends that engine at once.
