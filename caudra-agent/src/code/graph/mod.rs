@@ -7,6 +7,7 @@
 //! registry validates the patch, writes the canonical file, and only then moves the engine to it.
 
 pub mod engine;
+pub mod output;
 mod patch;
 pub mod protocol;
 mod registry;
@@ -18,6 +19,7 @@ use serde_json::{Map, Number, Value as Json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub use output::{GraphAction, GraphOutput, GraphSize};
 pub use registry::{
     ADMISSION_TIME, BUDGET, Clock, Graph, Graphs, IDLE_TIME, LIFETIME_CPU, LOAD_TIME, Options,
     Stop, SystemClock,

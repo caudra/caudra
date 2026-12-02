@@ -24,7 +24,7 @@ use crate::permissions::{
     filesystem_permission_resource,
 };
 use crate::session::shown_media::session_shows_file;
-use crate::tools::native::{drawing, sheet};
+use crate::tools::native::{drawing, graph, sheet};
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PermissionScopes, PlanModeAccess, ToolEffect, ToolError, ToolExecResult, ToolFailure,
@@ -201,6 +201,7 @@ fn locate(kind: MediaKind, raw: &str, cwd: &Path) -> Result<PathBuf, ToolError> 
     match kind {
         MediaKind::Drawing => require_excalidraw(&path).map_err(drawing::tool_error)?,
         MediaKind::Workbook => require_xlsx(&path).map_err(sheet::tool_error)?,
+        MediaKind::Graph => graph::require_cgraph(&path)?,
     }
     Ok(path)
 }
@@ -209,6 +210,7 @@ fn read(kind: MediaKind, path: &Path) -> Result<Vec<u8>, ToolError> {
     match kind {
         MediaKind::Drawing => read_drawing(path).map_err(drawing::tool_error),
         MediaKind::Workbook => read_workbook(path).map_err(sheet::tool_error),
+        MediaKind::Graph => graph::read_graph(path),
     }
 }
 

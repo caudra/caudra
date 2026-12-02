@@ -1,0 +1,32 @@
+{
+  "output": {
+    "Graph": {
+      "action": "patch",
+      "path": "/project/deps.cgraph",
+      "media": {
+        "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        "bytes": 5
+      },
+      "before_media": {
+        "sha256": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+        "bytes": 5
+      },
+      "size": {
+        "nodes": 2,
+        "links": 1,
+        "claims": 0
+      },
+      "changes": {
+        "changed": 1,
+        "added": 2,
+        "removed": 0,
+        "manifest": 0
+      },
+      "problems": [
+        "o_app: types names t:software/Missing, which no type declares"
+      ],
+      "more_problems": 2,
+      "text": "{\"path\":\"deps.cgraph\",\"written\":[\"o_serde\"]}"
+    }
+  }
+}

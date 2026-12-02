@@ -183,12 +183,14 @@ pub(crate) fn refusal(error: &SheetError) -> (StatusCode, String) {
 }
 
 /// How a summary of two versions that could not be compared answers, and why: past a bound or a
-/// limit, or a side that is no drawing or workbook the engine reads.
+/// limit, or a side that is no drawing, workbook or graph the engine reads.
 pub(crate) fn summary_refusal(error: &SummaryError) -> (StatusCode, String) {
     match error {
         SummaryError::Sheet(error) => refusal(error),
         SummaryError::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, error.to_string()),
-        SummaryError::NotDrawing { .. } => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
+        SummaryError::NotDrawing { .. } | SummaryError::NotGraph { .. } => {
+            (StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+        }
     }
 }
 

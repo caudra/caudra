@@ -13,12 +13,12 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use caudra_graph::{Diff, Document, Instant, SIZE_CAP_BYTES, validate};
+use caudra_graph::{Instant, SIZE_CAP_BYTES, validate};
 use caudra_storage::StateDir;
-use caudra_storage::media::MediaHash;
+use caudra_storage::media::{MediaHash, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
 use caudra_storage::projects::project_graphs_dir;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
@@ -26,9 +26,11 @@ use crate::code::graph::protocol::{
     Answer, Claims, DEFAULT_DEPTH, DEFAULT_MAX_HOPS, Direction, Find, Neighbors, Patch, PatchOp,
     Paths, Read, View, Window,
 };
-use crate::code::graph::{self as graphs, GraphError, Graphs, Stop};
+use crate::code::graph::{
+    self as graphs, GraphAction, GraphError, GraphOutput, GraphSize, Graphs, Stop,
+};
 use crate::media::store_for;
-use crate::media_diff::fenced;
+use crate::media_diff::{Counts, fenced, graph as graph_diff};
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
@@ -40,7 +42,7 @@ use crate::tools::registry::{
     ToolInvocation,
 };
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path};
-use crate::types::{TextOutput, ToolOutput};
+use crate::types::ToolOutput;
 
 pub const NAME: &str = "graph";
 pub const DESCRIPTION: &str =
@@ -58,9 +60,6 @@ const HEX_DIGITS: usize = 64;
 /// The most diagnostics `open` lists as warnings, and `validate` lists.
 const MAX_WARNINGS: usize = 20;
 const MAX_DIAGNOSTICS: usize = 100;
-/// The most lines and bytes of a diff's summary.
-const MAX_DIFF_LINES: usize = 200;
-const MAX_DIFF_BYTES: usize = 8 * 1024;
 const ACTION_FIELD: &str = "action";
 const GRAPH_FIELD: &str = "graph";
 const PATH_FIELD: &str = "path";
@@ -81,103 +80,44 @@ const ABSENT: &str = "does not exist. Create it with graph.create, or check the 
 const NO_STATE: &str = "Caudra's state directory is unavailable, so the private folder cannot be reached. Use a path in the project";
 const NO_BASE: &str = "graph.patch needs the sha256 of the version it changes. Pass the handle graph.open returned, or pass base";
 const NOT_KEPT: &str = "is not a version an earlier graph call in this session returned. Diff against a git revision or another file";
-const NOT_IN_REVISION: &str = "(not in the revision)";
-const MORE_CHANGES: &str = "more changes are left out";
-
-/// Every call the tool makes, by the name its `action` gives it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
-    Create,
-    Open,
-    Schema,
-    Get,
-    Find,
-    Neighbors,
-    Paths,
-    Evidence,
-    Claims,
-    Facts,
-    Query,
-    Patch,
-    Validate,
-    Diff,
-}
-
-impl Action {
-    const ALL: [Self; 14] = [
-        Self::Create,
-        Self::Open,
-        Self::Schema,
-        Self::Get,
-        Self::Find,
-        Self::Neighbors,
-        Self::Paths,
-        Self::Evidence,
-        Self::Claims,
-        Self::Facts,
-        Self::Query,
-        Self::Patch,
-        Self::Validate,
-        Self::Diff,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Create => "create",
-            Self::Open => "open",
-            Self::Schema => "schema",
-            Self::Get => "get",
-            Self::Find => "find",
-            Self::Neighbors => "neighbors",
-            Self::Paths => "paths",
-            Self::Evidence => "evidence",
-            Self::Claims => "claims",
-            Self::Facts => "facts",
-            Self::Query => "query",
-            Self::Patch => "patch",
-            Self::Validate => "validate",
-            Self::Diff => "diff",
-        }
-    }
-
-    fn named(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|action| action.name() == name)
-    }
-
-    fn writes(self) -> bool {
-        matches!(self, Self::Create | Self::Patch)
-    }
-}
 
 /// Every field a call may carry besides `action`, `graph`, `path`, `ops` and `against`, as the
-/// `graph` module names them.
+/// `graph` module names them. A field the snippet passes as `null` is left out.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Args {
     preset: Option<String>,
     title: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     ids: Vec<String>,
     #[serde(rename = "type")]
     type_name: Option<String>,
     text: Option<String>,
-    #[serde(rename = "where")]
+    #[serde(rename = "where", deserialize_with = "null_as_default")]
     conditions: Map<String, Value>,
     order_by: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     descending: bool,
+    #[serde(deserialize_with = "null_as_default")]
     view: View,
     limit: Option<usize>,
     offset: Option<usize>,
+    #[serde(deserialize_with = "null_as_default")]
     via: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
     direction: Direction,
     depth: Option<usize>,
     from: Option<String>,
     to: Option<String>,
     max_hops: Option<usize>,
     predicate: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     subjects: Vec<String>,
+    #[serde(deserialize_with = "null_as_default")]
     include_retired: bool,
     id: Option<String>,
     gql: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
     params: Map<String, Value>,
     base: Option<String>,
 }
@@ -253,7 +193,10 @@ impl Tool for GraphTool {
     }
 
     fn schema(&self) -> Value {
-        let actions: Vec<&str> = Action::ALL.iter().map(|action| action.name()).collect();
+        let actions: Vec<&str> = GraphAction::ALL
+            .iter()
+            .map(|action| action.name())
+            .collect();
         let strings = json!({"type": "array", "items": {"type": "string"}});
         json!({"type": "object", "properties": {
             ACTION_FIELD: {"type": "string", "enum": actions},
@@ -310,7 +253,7 @@ pub fn available(ctx: &ToolContext) -> bool {
 }
 
 struct GraphCall {
-    action: Action,
+    action: GraphAction,
     raw_path: String,
     /// The SHA-256 of the version the handle `graph` names, when it is a handle.
     handle_sha256: Option<String>,
@@ -325,10 +268,10 @@ impl GraphCall {
         let action = input
             .get(ACTION_FIELD)
             .and_then(Value::as_str)
-            .and_then(Action::named)
+            .and_then(GraphAction::named)
             .ok_or_else(|| invalid(UNKNOWN_ACTION))?;
         let (raw_path, handle_sha256) = match action {
-            Action::Create => (text(input, PATH_FIELD, action)?, None),
+            GraphAction::Create => (text(input, PATH_FIELD, action)?, None),
             _ => graph_ref(input.get(GRAPH_FIELD))?,
         };
         let args: Args = serde_json::from_value(input.clone())
@@ -339,16 +282,18 @@ impl GraphCall {
                 ))
             })?;
         let ops = match action {
-            Action::Patch => ops(input.get(OPS_FIELD))?,
+            GraphAction::Patch => ops(input.get(OPS_FIELD))?,
             _ => Vec::new(),
         };
         let missing = match action {
-            Action::Get | Action::Neighbors | Action::Evidence => {
+            GraphAction::Get | GraphAction::Neighbors | GraphAction::Evidence => {
                 args.ids.is_empty().then_some("ids")
             }
-            Action::Paths => (args.from.is_none() || args.to.is_none()).then_some("from and to"),
-            Action::Facts => args.id.is_none().then_some("id"),
-            Action::Query => args.gql.is_none().then_some("gql"),
+            GraphAction::Paths => {
+                (args.from.is_none() || args.to.is_none()).then_some("from and to")
+            }
+            GraphAction::Facts => args.id.is_none().then_some("id"),
+            GraphAction::Query => args.gql.is_none().then_some("gql"),
             _ => None,
         };
         if let Some(field) = missing {
@@ -357,7 +302,7 @@ impl GraphCall {
                 action.name()
             )));
         }
-        if action == Action::Patch && args.base.is_none() && handle_sha256.is_none() {
+        if action == GraphAction::Patch && args.base.is_none() && handle_sha256.is_none() {
             return Err(invalid(NO_BASE));
         }
         Ok(Self {
@@ -366,7 +311,7 @@ impl GraphCall {
             handle_sha256,
             ops,
             against: match action {
-                Action::Diff => Against::parse(input.get(AGAINST_FIELD))?,
+                GraphAction::Diff => Against::parse(input.get(AGAINST_FIELD))?,
                 _ => Against::Revision(DEFAULT_AGAINST.to_owned()),
             },
             args,
@@ -385,8 +330,8 @@ impl GraphCall {
         let target = smol::unblock(move || {
             let (path, shown) = locate(&raw, &cwd, state.as_ref())?;
             match (action, path.exists()) {
-                (Action::Create, true) => return Err(refused(format!("{shown} {EXISTS}"))),
-                (Action::Create, false) => {}
+                (GraphAction::Create, true) => return Err(refused(format!("{shown} {EXISTS}"))),
+                (GraphAction::Create, false) => {}
                 (_, false) => {
                     return Err(ToolError::new(
                         ToolFailure::NotFound,
@@ -396,10 +341,10 @@ impl GraphCall {
                 (_, true) => {}
             }
             let (other, objects) = match (action, &against) {
-                (Action::Diff, Against::File(named)) => {
+                (GraphAction::Diff, Against::File(named)) => {
                     (Some(locate(named, &cwd, state.as_ref())?.0), Vec::new())
                 }
-                (Action::Diff, Against::Revision(_)) => {
+                (GraphAction::Diff, Against::Revision(_)) => {
                     (None, history(&path)?.object_sources().to_vec())
                 }
                 _ => (None, Vec::new()),
@@ -433,11 +378,16 @@ impl GraphCall {
             .collect()
     }
 
-    async fn run(&self, ctx: &ToolContext, target: &Target) -> Result<(Value, String), ToolError> {
+    /// What the call answers the snippet with, and the card that tells the model and the user.
+    async fn run(
+        &self,
+        ctx: &ToolContext,
+        target: &Target,
+    ) -> Result<(Value, GraphOutput), ToolError> {
         let cancel = ctx.cancel.clone();
         let stop: Stop = Arc::new(move || cancel.is_cancelled());
-        let value = match self.action {
-            Action::Create => {
+        match self.action {
+            GraphAction::Create => {
                 let bytes = graphs::from_preset(
                     self.args.preset.as_deref().unwrap_or(DEFAULT_PRESET),
                     self.args.title.as_deref(),
@@ -446,12 +396,12 @@ impl GraphCall {
                 let path = target.path.clone();
                 let written = bytes.clone();
                 smol::unblock(move || write_new(&path, &written)).await?;
-                self.handle(ctx, target, &bytes)?
+                self.handle(ctx, target, &bytes)
             }
-            Action::Open => self.handle(ctx, target, &read_graph(&target.path)?)?,
-            Action::Validate => validated(&read_graph(&target.path)?)?,
-            Action::Diff => return self.diff(ctx, target).await,
-            Action::Patch => self.patch(ctx, target, stop).await?,
+            GraphAction::Open => self.handle(ctx, target, &read_graph(&target.path)?),
+            GraphAction::Validate => self.validated(target, &read_graph(&target.path)?),
+            GraphAction::Diff => self.diff(ctx, target).await,
+            GraphAction::Patch => self.patch(ctx, target, stop).await,
             _ => {
                 let read = self.read().ok_or_else(|| {
                     ToolError::new(
@@ -463,11 +413,16 @@ impl GraphCall {
                     .open(&target.path)
                     .await
                     .map_err(graph_error)?;
-                answer_value(graph.read(read, stop).await.map_err(graph_error)?)?
+                let value = answer_value(graph.read(read, stop).await.map_err(graph_error)?)?;
+                let output = self.output(target, value.to_string());
+                Ok((value, output))
             }
-        };
-        let text = value.to_string();
-        Ok((value, text))
+        }
+    }
+
+    /// A card for this call on `target` that tells the model `text`.
+    fn output(&self, target: &Target, text: String) -> GraphOutput {
+        GraphOutput::of(self.action, target.path.display().to_string(), text)
     }
 
     /// The engine read the call asks for, when it is one.
@@ -475,12 +430,12 @@ impl GraphCall {
         let args = &self.args;
         let view = args.view.clone();
         Some(match self.action {
-            Action::Schema => Read::Schema,
-            Action::Get => Read::Get {
+            GraphAction::Schema => Read::Schema,
+            GraphAction::Get => Read::Get {
                 ids: args.ids.clone(),
                 view,
             },
-            Action::Find => Read::Find(Find {
+            GraphAction::Find => Read::Find(Find {
                 type_name: args.type_name.clone(),
                 text: args.text.clone(),
                 conditions: args.conditions.clone(),
@@ -489,7 +444,7 @@ impl GraphCall {
                 view,
                 window: args.window(),
             }),
-            Action::Neighbors => Read::Neighbors(Neighbors {
+            GraphAction::Neighbors => Read::Neighbors(Neighbors {
                 ids: args.ids.clone(),
                 via: args.via.clone(),
                 direction: args.direction,
@@ -497,7 +452,7 @@ impl GraphCall {
                 view,
                 window: args.window(),
             }),
-            Action::Paths => Read::Paths(Paths {
+            GraphAction::Paths => Read::Paths(Paths {
                 from: args.from.clone().unwrap_or_default(),
                 to: args.to.clone().unwrap_or_default(),
                 via: args.via.clone(),
@@ -506,28 +461,32 @@ impl GraphCall {
                 view,
                 window: args.window(),
             }),
-            Action::Evidence => Read::Evidence {
+            GraphAction::Evidence => Read::Evidence {
                 ids: args.ids.clone(),
                 predicate: args.predicate.clone(),
                 view,
                 window: args.window(),
             },
-            Action::Claims => Read::Claims(Claims {
+            GraphAction::Claims => Read::Claims(Claims {
                 subjects: args.subjects.clone(),
                 predicate: args.predicate.clone(),
                 include_retired: args.include_retired,
                 view,
                 window: args.window(),
             }),
-            Action::Facts => Read::Facts {
+            GraphAction::Facts => Read::Facts {
                 id: args.id.clone().unwrap_or_default(),
                 view,
             },
-            Action::Query => Read::Query {
+            GraphAction::Query => Read::Query {
                 gql: args.gql.clone().unwrap_or_default(),
                 params: args.params.clone(),
             },
-            Action::Create | Action::Open | Action::Patch | Action::Validate | Action::Diff => {
+            GraphAction::Create
+            | GraphAction::Open
+            | GraphAction::Patch
+            | GraphAction::Validate
+            | GraphAction::Diff => {
                 return None;
             }
         })
@@ -535,27 +494,70 @@ impl GraphCall {
 
     /// What `create` and `open` return: the file by its path and SHA-256, with its record count
     /// and what the validator says of it.
-    fn handle(&self, ctx: &ToolContext, target: &Target, bytes: &[u8]) -> Result<Value, ToolError> {
+    fn handle(
+        &self,
+        ctx: &ToolContext,
+        target: &Target,
+        bytes: &[u8],
+    ) -> Result<(Value, GraphOutput), ToolError> {
         let document = graphs::parse(bytes).map_err(graph_error)?;
-        let warnings: Vec<String> = validate(&document, Instant::now())
+        let diagnostics = validate(&document, Instant::now());
+        let warnings: Vec<String> = diagnostics
             .iter()
             .take(MAX_WARNINGS)
             .map(ToString::to_string)
             .collect();
-        Ok(json!({
+        let media = keep(ctx, bytes);
+        let value = json!({
             PATH_FIELD: target.shown,
-            SHA256_FIELD: keep(ctx, bytes),
+            SHA256_FIELD: graphs::sha256(bytes),
             "records": document.records().len(),
             "warnings": warnings,
-        }))
+        });
+        let mut output = self.output(target, value.to_string());
+        output.media = media;
+        output.size = Some(GraphSize::of(&document));
+        output.list_problems(&diagnostics);
+        Ok((value, output))
     }
 
+    /// What `validate` returns: whether the file loads and passes, and its diagnostics.
+    fn validated(&self, target: &Target, bytes: &[u8]) -> Result<(Value, GraphOutput), ToolError> {
+        let document = graphs::parse(bytes).map_err(graph_error)?;
+        let diagnostics = validate(&document, Instant::now());
+        let listed: Vec<Value> = diagnostics
+            .iter()
+            .take(MAX_DIAGNOSTICS)
+            .map(|diagnostic| {
+                json!({
+                    "blocking": diagnostic.blocking,
+                    "code": diagnostic.code.to_string(),
+                    "record": diagnostic.record,
+                    "field": diagnostic.field,
+                    "message": diagnostic.message,
+                })
+            })
+            .collect();
+        let value = json!({
+            SHA256_FIELD: graphs::sha256(bytes),
+            "valid": !diagnostics.iter().any(|diagnostic| diagnostic.blocking),
+            "total": diagnostics.len(),
+            "diagnostics": listed,
+        });
+        let mut output = self.output(target, value.to_string());
+        output.size = Some(GraphSize::of(&document));
+        output.list_problems(&diagnostics);
+        Ok((value, output))
+    }
+
+    /// Applies the ops. The card counts what changed from the version the patch started from,
+    /// when the file still held it, to the version it wrote.
     async fn patch(
         &self,
         ctx: &ToolContext,
         target: &Target,
         stop: Stop,
-    ) -> Result<Value, ToolError> {
+    ) -> Result<(Value, GraphOutput), ToolError> {
         let base = self
             .args
             .base
@@ -566,6 +568,12 @@ impl GraphCall {
             || UNSAVED_WRITER.to_owned(),
             |session| format!("{SESSION_WRITER}{}", session.id()),
         );
+        let version = |sha256: &str| {
+            read_graph(&target.path)
+                .ok()
+                .filter(|bytes| graphs::sha256(bytes) == sha256)
+        };
+        let before = version(&base);
         let graph = Graphs::shared()
             .open(&target.path)
             .await
@@ -581,23 +589,37 @@ impl GraphCall {
             )
             .await
             .map_err(graph_error)?;
-        if let Ok(bytes) = read_graph(&target.path)
-            && graphs::sha256(&bytes) == patched.sha256
-        {
-            keep(ctx, &bytes);
-        }
-        Ok(json!({
+        let after = version(&patched.sha256);
+        let value = json!({
             PATH_FIELD: target.shown,
             SHA256_FIELD: patched.sha256,
             "written": patched.written,
             "removed": patched.removed,
             "warnings": patched.warnings,
-        }))
+        });
+        let mut output = self.output(target, value.to_string());
+        output.list_problems(&patched.warnings);
+        if let Some(after) = &after {
+            output.media = keep(ctx, after);
+        }
+        if let (Some(before), Some(after)) = (&before, &after) {
+            output.before_media = stored(ctx, before);
+            let (old, new) = (graphs::parse(before), graphs::parse(after));
+            if let (Ok(old), Ok(new)) = (old, new) {
+                output.size = Some(GraphSize::of(&new));
+                output.changes = Some(graph_diff::counts(&old, &new));
+            }
+        }
+        Ok((value, output))
     }
 
-    /// What changed in the graph since `against`, as one line per change, fenced: the text quotes
-    /// the file.
-    async fn diff(&self, ctx: &ToolContext, target: &Target) -> Result<(Value, String), ToolError> {
+    /// What changed in the graph since `against`, as one line per change under a heading that
+    /// counts them, fenced: the text quotes the file.
+    async fn diff(
+        &self,
+        ctx: &ToolContext,
+        target: &Target,
+    ) -> Result<(Value, GraphOutput), ToolError> {
         let kept = match &self.against {
             Against::Version(sha256) => Some(kept_version(ctx, sha256)?),
             Against::File(_) | Against::Revision(_) => None,
@@ -619,31 +641,27 @@ impl GraphCall {
             Ok::<_, ToolError>((old, new))
         })
         .await?;
-        let new = graphs::parse(&new).map_err(graph_error)?;
-        let shown_against = match old {
-            Some(_) => self.against.shown().to_owned(),
-            None => format!("{} {NOT_IN_REVISION}", self.against.shown()),
-        };
-        let old = match old {
-            Some(old) => graphs::parse(&old).map_err(graph_error)?,
-            None => Document::new(new.manifest().clone(), Vec::new())
-                .map_err(|duplicate| refused(duplicate.to_string()))?,
-        };
-        let diff = Diff::new(&old, &new);
-        let changes = diff.manifest().len() + diff.records().len();
-        let text = fenced(&format!(
-            "{changes} changes in {} since {shown_against}\n{}",
-            target.shown,
-            capped(&diff.render())
-        ));
+        let new_document = graphs::parse(&new).map_err(graph_error)?;
+        let old_document = old
+            .as_deref()
+            .map(graphs::parse)
+            .transpose()
+            .map_err(graph_error)?;
+        let (summary, counts) = graph_diff::summary(old_document.as_ref(), Some(&new_document));
+        let text = fenced(&summary);
         let value = json!({
             PATH_FIELD: target.shown,
             AGAINST_FIELD: self.against.shown(),
             "untrusted": true,
             "summary": text,
-            "changes": changes,
+            "counts": Counts::Graph(counts.clone()),
         });
-        Ok((value, text))
+        let mut output = self.output(target, text);
+        output.media = stored(ctx, &new);
+        output.before_media = old.as_deref().and_then(|old| stored(ctx, old));
+        output.size = Some(GraphSize::of(&new_document));
+        output.changes = Some(counts);
+        Ok((value, output))
     }
 }
 
@@ -740,7 +758,7 @@ impl ToolInvocation for GraphCall {
                 Err(error) => return ToolExecResult::failed(error.failure, error.message),
             };
             match self.run(ctx, &target).await {
-                Ok((value, text)) => {
+                Ok((value, output)) => {
                     if let Some(hosted) = &ctx.hosted {
                         hosted.offer(value);
                     }
@@ -748,13 +766,21 @@ impl ToolInvocation for GraphCall {
                         .action
                         .writes()
                         .then(|| target.path.display().to_string());
-                    ToolExecResult::from(Ok(ToolOutput::Plain(TextOutput::from(text))))
-                        .with_written_path(written)
+                    ToolExecResult::from(Ok(ToolOutput::Graph(output))).with_written_path(written)
                 }
                 Err(error) => ToolExecResult::failed(error.failure, error.message),
             }
         })
     }
+}
+
+/// `null` read as the field's default, as an absent field is.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn invalid(message: impl Into<String>) -> ParseError {
@@ -765,7 +791,7 @@ fn refused(message: impl Into<String>) -> ToolError {
     ToolError::new(ToolFailure::InvalidInput, message.into())
 }
 
-fn text(input: &Value, field: &str, action: Action) -> Result<String, ParseError> {
+fn text(input: &Value, field: &str, action: GraphAction) -> Result<String, ParseError> {
     input
         .get(field)
         .and_then(Value::as_str)
@@ -876,8 +902,16 @@ fn scopes(read: &[(PermissionResourceKind, PathBuf)]) -> PermissionScopes {
     }
 }
 
+/// Refuses a path that names no `.cgraph` file.
+pub(crate) fn require_cgraph(path: &Path) -> Result<(), ToolError> {
+    match is_graph_file(path) {
+        true => Ok(()),
+        false => Err(refused(format!("{} {NOT_CGRAPH}", path.display()))),
+    }
+}
+
 /// The file at `path`, refused past the size cap before it is read.
-fn read_graph(path: &Path) -> Result<Vec<u8>, ToolError> {
+pub(crate) fn read_graph(path: &Path) -> Result<Vec<u8>, ToolError> {
     let io = |error: io::Error| {
         graph_error(GraphError::Io {
             path: path.display().to_string(),
@@ -912,16 +946,22 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     file.sync_all().map_err(io)
 }
 
-/// Keeps `bytes` as a version this session's calls returned, so a later diff can compare with it,
-/// and returns its SHA-256.
-fn keep(ctx: &ToolContext, bytes: &[u8]) -> String {
-    let sha256 = graphs::sha256(bytes);
-    match store_for(ctx.tool_output_store.as_deref()).map(|store| store.put(bytes)) {
-        Some(Ok(_)) => ctx.code.keep_graph_version(&sha256),
-        Some(Err(error)) => warn!(%error, %sha256, "a graph version was not kept for diffs"),
-        None => {}
+/// Keeps `bytes` as a version this session's calls returned, so a later diff can compare with it.
+fn keep(ctx: &ToolContext, bytes: &[u8]) -> Option<StoredMedia> {
+    let media = stored(ctx, bytes)?;
+    ctx.code.keep_graph_version(media.sha256.as_str());
+    Some(media)
+}
+
+/// Puts `bytes` in the media store, where a card opens them.
+fn stored(ctx: &ToolContext, bytes: &[u8]) -> Option<StoredMedia> {
+    match store_for(ctx.tool_output_store.as_deref())?.put(bytes) {
+        Ok(media) => Some(media),
+        Err(error) => {
+            warn!(%error, sha256 = graphs::sha256(bytes), "a graph version was not stored");
+            None
+        }
     }
-    sha256
 }
 
 /// The bytes of the version `sha256` that an earlier call of this session kept.
@@ -937,31 +977,6 @@ fn kept_version(ctx: &ToolContext, sha256: &str) -> Result<Vec<u8>, ToolError> {
         true => Ok(bytes),
         false => Err(not_kept()),
     }
-}
-
-/// What `validate` returns: whether the file loads and passes, and its diagnostics.
-fn validated(bytes: &[u8]) -> Result<Value, ToolError> {
-    let document = graphs::parse(bytes).map_err(graph_error)?;
-    let diagnostics = validate(&document, Instant::now());
-    let listed: Vec<Value> = diagnostics
-        .iter()
-        .take(MAX_DIAGNOSTICS)
-        .map(|diagnostic| {
-            json!({
-                "blocking": diagnostic.blocking,
-                "code": diagnostic.code.to_string(),
-                "record": diagnostic.record,
-                "field": diagnostic.field,
-                "message": diagnostic.message,
-            })
-        })
-        .collect();
-    Ok(json!({
-        SHA256_FIELD: graphs::sha256(bytes),
-        "valid": !diagnostics.iter().any(|diagnostic| diagnostic.blocking),
-        "total": diagnostics.len(),
-        "diagnostics": listed,
-    }))
 }
 
 /// A read's answer as the snippet receives it.
@@ -990,22 +1005,6 @@ fn answer_value(answer: Answer) -> Result<Value, ToolError> {
         }
     };
     value.map_err(|error| ToolError::new(ToolFailure::Other, error.to_string()))
-}
-
-/// The first [`MAX_DIFF_LINES`] lines of `text`, within [`MAX_DIFF_BYTES`], and a count of the
-/// rest.
-fn capped(text: &str) -> String {
-    let mut kept = String::new();
-    let mut lines = text.lines().enumerate();
-    for (shown, line) in lines.by_ref() {
-        if shown == MAX_DIFF_LINES || kept.len() + line.len() + 1 > MAX_DIFF_BYTES {
-            let left = 1 + lines.count();
-            return format!("{kept}{left} {MORE_CHANGES}");
-        }
-        kept.push_str(line);
-        kept.push('\n');
-    }
-    kept
 }
 
 fn graph_error(error: GraphError) -> ToolError {
@@ -1038,6 +1037,8 @@ mod tests {
     use crate::code::names::GRAPH_MODULE;
     use crate::code::output::{CodeCallStatus, CodeOutcome};
     use crate::code::runner::install;
+    use crate::media_diff::GraphCounts;
+    use crate::media_diff::tests::{BREAKOUT, BREAKOUT_INSTRUCTION, assert_fenced};
     use crate::tools::CODE_TOOL_NAME;
     use crate::tools::native::code::{CODE_FIELD, TIMEOUT_FIELD};
     use crate::tools::test_support::stub_ctx_in;
@@ -1050,8 +1051,6 @@ mod tests {
     const CODE_CALL_ID: &str = "code-call";
     const SNIPPET_SECS: u64 = 60;
     const SERDE: &str = "o_serde";
-    /// Lines of a diff past what its summary shows.
-    const LEFT_OUT: usize = 50;
     /// Creates a graph from a preset, patches it with typed ops, reads it now and before the
     /// patch was recorded, and diffs it against the version `create` returned.
     const FLOW: &str = r#"const g = await graph.create("deps.cgraph", { preset: "software" });
@@ -1070,7 +1069,7 @@ return {
   found: libraries.items.map((item) => item.record.id),
   before: before.total,
   ends: deps.items.map((hop) => hop.end),
-  changes: diff.changes,
+  added: diff.counts.added,
   summary: diff.summary,
 };"#;
 
@@ -1136,11 +1135,15 @@ return {
         }
     }
 
-    fn answer(done: &ToolDoneEvent) -> Value {
-        let ToolOutput::Plain(output) = &done.output else {
-            panic!("plain text, got {:?}", done.output);
+    fn card(done: &ToolDoneEvent) -> &GraphOutput {
+        let ToolOutput::Graph(output) = &done.output else {
+            panic!("a graph card, got {:?}", done.output);
         };
-        serde_json::from_str(&output.text).unwrap()
+        output
+    }
+
+    fn answer(done: &ToolDoneEvent) -> Value {
+        serde_json::from_str(&card(done).text).unwrap()
     }
 
     #[test]
@@ -1162,7 +1165,7 @@ return {
         assert_eq!(result["found"], json!([SERDE]));
         assert_eq!(result["before"], json!(0));
         assert_eq!(result["ends"], json!([SERDE]));
-        assert_eq!(result["changes"], json!(3));
+        assert_eq!(result["added"], json!(3));
         assert!(
             result["summary"].as_str().unwrap().contains(SERDE),
             "{result}"
@@ -1236,16 +1239,87 @@ return {
     }
 
     #[test]
-    fn a_long_diff_keeps_its_first_lines_and_counts_the_rest() {
-        let text: String = (0..MAX_DIFF_LINES + LEFT_OUT)
-            .map(|line| format!("o_{line}\n"))
-            .collect();
-        let shown = capped(&text);
-        assert_eq!(shown.lines().count(), MAX_DIFF_LINES + 1);
-        assert!(
-            shown.ends_with(&format!("{LEFT_OUT} {MORE_CHANGES}")),
-            "{shown}"
+    fn a_patch_card_counts_what_changed_since_the_version_it_started_from() {
+        let project = Project::new();
+        let created = project.dispatched(json!({"action": "create", "path": DEPS}));
+        let ops = json!([{"op": "upsert", "id": SERDE, "fields": {"label": "serde"}}]);
+
+        let done =
+            project.dispatched(json!({"action": "patch", "graph": answer(&created), "ops": ops}));
+
+        let patched = card(&done);
+        let added = GraphCounts {
+            added: 1,
+            ..GraphCounts::default()
+        };
+        assert_eq!(patched.changes, Some(added));
+        assert_eq!(patched.annotation().as_deref(), Some("1 added"));
+        assert_eq!(patched.size.as_ref().map(|size| size.nodes), Some(1));
+        let version =
+            |media: &Option<StoredMedia>| media.as_ref().map(|media| media.sha256.to_string());
+        assert_eq!(
+            version(&patched.before_media),
+            version(&card(&created).media)
         );
+        assert_eq!(
+            version(&patched.media),
+            answer(&done)[SHA256_FIELD].as_str().map(str::to_owned)
+        );
+        assert_eq!(done.output.as_text(), patched.text);
+    }
+
+    #[test]
+    fn a_diff_card_fences_what_it_quotes_from_the_file() {
+        let project = Project::new();
+        let created = answer(&project.dispatched(json!({"action": "create", "path": DEPS})));
+        let ops = json!([{"op": "upsert", "id": SERDE, "fields": {"label": BREAKOUT}}]);
+        let next =
+            answer(&project.dispatched(json!({"action": "patch", "graph": created, "ops": ops})));
+
+        let done = project.dispatched(json!({"action": "diff", "graph": next, "against": created}));
+
+        let diffed = card(&done);
+        assert_fenced(&diffed.text, &[BREAKOUT_INSTRUCTION]);
+        assert_eq!(
+            diffed.changes.as_ref().map(|changes| changes.added),
+            Some(1)
+        );
+        assert!(diffed.before_media.is_some());
+    }
+
+    #[test]
+    fn a_check_lists_the_first_problems_on_its_card() {
+        let project = Project::new();
+        let dangling = "{\"cgraph\":0}\n{\"kind\":\"link\",\"id\":\"l_1\",\"from\":\"o_x\",\"to\":\"o_y\",\"type\":\"lt:x/y\"}\n";
+        fs::write(project.root.join(DEPS), dangling).unwrap();
+
+        let done = project.dispatched(json!({"action": "validate", "graph": DEPS}));
+
+        let checked = card(&done);
+        let total = answer(&done)["total"].as_u64().unwrap() as usize;
+        assert!(total > 0, "{:?}", checked);
+        assert_eq!(checked.problem_count(), total);
+        assert_eq!(
+            checked.annotation(),
+            Some(crate::types::counted(total, "problem"))
+        );
+    }
+
+    #[test_case(json!({"view": null}) ; "a_view")]
+    #[test_case(json!({"descending": null, "where": null}) ; "a_flag_and_a_map")]
+    fn a_null_field_reads_as_left_out(fields: Value) {
+        let project = Project::new();
+        project.dispatched(json!({"action": "create", "path": DEPS}));
+        let mut input = json!({"action": "find", "graph": DEPS});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+
+        let done = project.dispatched(input);
+
+        assert!(!done.is_error, "{:?}", done.output);
+        assert_eq!(answer(&done)["total"], json!(0));
     }
 
     #[test_case("private:a/b.cgraph" ; "a_folder")]

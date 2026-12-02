@@ -29,7 +29,7 @@ pub enum Mode {
 }
 
 /// The first line of a file. `cgraph` is implied: it is always [`FORMAT_VERSION`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Manifest {
     fields: Fields,
 }
@@ -75,7 +75,7 @@ impl Manifest {
 }
 
 /// A graph document: its manifest and its records in file order, every id unique.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Document {
     manifest: Manifest,
     records: Vec<Record>,
@@ -96,6 +96,14 @@ impl Document {
         }
         records.sort_by(record_order);
         Ok(Self { manifest, records })
+    }
+
+    /// This document's manifest with no records.
+    pub fn emptied(&self) -> Self {
+        Self {
+            manifest: self.manifest.clone(),
+            records: Vec::new(),
+        }
     }
 
     /// Reads a file in [`Mode::Normal`].
