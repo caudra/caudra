@@ -26,7 +26,7 @@ import { IndexBody, ReadCodeBody } from "~/chat/tools/read"
 import { GraphBody, GrepBody } from "~/chat/tools/search"
 import { ShellBody } from "~/chat/tools/shell"
 import { PeersBody, TasksBody } from "~/chat/tools/task"
-import { AnswersBody, EnvironmentBody, InstructionsBody, MarkdownBody, MemoryBody, PlainBody, SkillBody, TodoBody } from "~/chat/tools/text"
+import { AnswersBody, EnvironmentBody, InstructionsBody, MarkdownBody, MemoryBody, PlainBody, SkillBody, TodoBody, WrittenBody } from "~/chat/tools/text"
 import { CodeBlock } from "~/markdown/code-block"
 import { toolIcons } from "~/ui/icons"
 
@@ -65,9 +65,9 @@ const BODIES: { [K in Exclude<OutputKind, MediaKind>]: Body<K> } = {
   Code: CodeBody,
   Sheet: PlainBody,
   Drawing: PlainBody,
-  Typst: PlainBody,
-  Pdf: PlainBody,
-  Docs: PlainBody,
+  Typst: WrittenBody,
+  Pdf: WrittenBody,
+  Docs: WrittenBody,
 }
 
 /** What a value no body is known for reads as: its text, else its JSON. */

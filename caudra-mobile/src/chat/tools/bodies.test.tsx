@@ -720,6 +720,21 @@ test.each<[string, object, (store: AppStore) => Promise<void>]>([
   await check(store)
 })
 
+const CONVERTED = "notes/contract.md"
+const COMPILED = "build/report.pdf"
+const CALL_NOTE = "Wrote the file."
+
+test.each<[string, object, string]>([
+  ["docs", { Docs: { action: "convert", path: "contract.docx", format: "docx", to: "markdown", written: CONVERTED, text: CALL_NOTE } }, CONVERTED],
+  ["typst", { Typst: { action: "compile", path: "report.typ", written: [COMPILED], pages: 1, errors: 0, warnings: 0, text: CALL_NOTE } }, COMPILED],
+])("a %s call shows the file it wrote, opening it in the editor, then its note", async (tool, output, written) => {
+  const store = await renderAfter([started(tool, CARD), ended(output)])
+  await openRow()
+  expect(screen.getByText(CALL_NOTE)).toBeOnTheScreen()
+  await fireEvent.press(screen.getByRole("link", { name: written }))
+  expect(openSessionFile).toHaveBeenCalledWith(store, SESSION, written, undefined)
+})
+
 test("a note the reader opened stays open once its call is closed and opened again", async () => {
   await renderAfter([started("memory", CARD), ended({ Memory: { kind: "notes", notes: [NOTE_ENTRY] } })])
   await openRow()
