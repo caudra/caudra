@@ -16,7 +16,7 @@
 //!
 //! office_oxide shows insertions as plain text, drops deletions, and lists comments after the
 //! document. So before it reads the document, [`mark`] rewrites its main part: a deletion becomes
-//! an insertion office_oxide keeps, and a marker run, text no document holds, goes where each
+//! an insertion office_oxide keeps, and a marker run, text no document can foresee, goes where each
 //! change and comment range starts and ends. The comments part is emptied. [`Marks::render`] then
 //! replaces each marker in office_oxide's answer with the notation. The main part and the
 //! comments parts are the ones office_oxide reads: found through the package's relationships, or
@@ -27,9 +27,11 @@
 
 use std::collections::HashMap;
 use std::fmt::{Display, Write as _};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Write as _;
 use std::mem;
 
+use memchr::memmem::Finder;
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
@@ -120,9 +122,14 @@ const RUN_CONTAINERS: &[&str] = &[
     "dir",
     "bdo",
 ];
-/// What starts and ends a marker: characters from a private use plane, which no document holds.
+/// What starts and ends a marker: characters from a private use plane. A document may hold them
+/// too, so a marker's start is followed by a nonce drawn for each document, of
+/// [`NONCE_DIGITS`] hexadecimal digits, which the document cannot foresee.
 const MARKER_START: char = '\u{F0000}';
 const MARKER_END: char = '\u{F0001}';
+const NONCE_DIGITS: usize = 16;
+/// The most digits a marker's index has: those of `usize::MAX`.
+const MAX_INDEX_DIGITS: usize = 20;
 const OPEN: char = 'o';
 const CLOSE: char = 'c';
 const RANGE_START: char = 's';
@@ -170,6 +177,8 @@ struct Parts {
 
 /// What each marker in a marked document stands for.
 pub(crate) struct Marks {
+    /// What every marker starts with: [`MARKER_START`] and the nonce.
+    prefix: String,
     changes: Vec<Change>,
     comments: Vec<Comment>,
 }
@@ -220,6 +229,7 @@ pub(crate) fn mark(bytes: &[u8]) -> Result<Marked, OfficeError> {
         return Ok(Marked {
             review: Review::default(),
             marks: Marks {
+                prefix: String::new(),
                 changes: Vec::new(),
                 comments: Vec::new(),
             },
@@ -247,7 +257,12 @@ pub(crate) fn mark(bytes: &[u8]) -> Result<Marked, OfficeError> {
         .enumerate()
         .map(|(index, comment)| (comment.id.as_str(), index))
         .collect();
-    let mut rewriter = Rewriter::new(&parts.document, &ids);
+    let prefix = format!(
+        "{MARKER_START}{:0width$x}",
+        RandomState::new().build_hasher().finish(),
+        width = NONCE_DIGITS
+    );
+    let mut rewriter = Rewriter::new(&parts.document, &prefix, &ids);
     rewriter.run(&markup)?;
     let Rewriter {
         writer,
@@ -258,7 +273,11 @@ pub(crate) fn mark(bytes: &[u8]) -> Result<Marked, OfficeError> {
     review.comments = comments.len();
     Ok(Marked {
         review,
-        marks: Marks { changes, comments },
+        marks: Marks {
+            prefix,
+            changes,
+            comments,
+        },
         parts: Some(parts),
         document: writer.into_inner(),
     })
@@ -461,32 +480,35 @@ impl Marks {
 
     /// `converted` split at each marker that stands for something in this document.
     fn tokens<'a>(&self, converted: &'a str) -> Vec<Token<'a>> {
+        let finder = Finder::new(&self.prefix);
         let mut tokens = Vec::new();
-        let mut rest = converted;
-        while let Some(start) = rest.find(MARKER_START) {
-            let after = &rest[start + MARKER_START.len_utf8()..];
-            let found = after.find(MARKER_END).and_then(|end| {
-                let marker = self.marker(&after[..end])?;
-                Some((marker, &after[end + MARKER_END.len_utf8()..]))
-            });
-            let Some((marker, next)) = found else {
-                tokens.push(Token::Text(&rest[..start + MARKER_START.len_utf8()]));
-                rest = after;
-                continue;
-            };
-            tokens.push(Token::Text(&rest[..start]));
-            tokens.push(Token::Marker(marker));
-            rest = next;
+        let (mut text, mut at) = (0, 0);
+        while let Some(found) = finder.find(&converted.as_bytes()[at..]) {
+            let start = at + found;
+            at = start + self.prefix.len();
+            if let Some((marker, length)) = self.marker(&converted[at..]) {
+                tokens.push(Token::Text(&converted[text..start]));
+                tokens.push(Token::Marker(marker));
+                at += length;
+                text = at;
+            }
         }
-        tokens.push(Token::Text(rest));
+        tokens.push(Token::Text(&converted[text..]));
         tokens
     }
 
-    /// The marker `code` encodes, when it names a change or comment of this document.
-    fn marker(&self, code: &str) -> Option<Marker> {
-        let mut characters = code.chars();
-        let kind = characters.next()?;
-        let index: usize = characters.as_str().parse().ok()?;
+    /// The marker `rest` starts with after its prefix, with the bytes it takes, when it names a
+    /// change or comment of this document.
+    fn marker(&self, rest: &str) -> Option<(Marker, usize)> {
+        let kind = rest.chars().next().filter(char::is_ascii_lowercase)?;
+        let digits = rest[1..]
+            .bytes()
+            .take(MAX_INDEX_DIGITS)
+            .take_while(u8::is_ascii_digit)
+            .count();
+        let index: usize = rest[1..=digits].parse().ok()?;
+        rest[1 + digits..].strip_prefix(MARKER_END)?;
+        let length = 1 + digits + MARKER_END.len_utf8();
         let (marker, count) = match kind {
             OPEN => (Marker::Open(index), self.changes.len()),
             CLOSE => (Marker::Close(index), self.changes.len()),
@@ -495,7 +517,7 @@ impl Marks {
             REFERENCE => (Marker::Reference(index), self.comments.len()),
             _ => return None,
         };
-        (index < count).then_some(marker)
+        (index < count).then_some((marker, length))
     }
 
     /// `tokens` with neighbouring changes that read as one joined, and changes that hold nothing
@@ -631,7 +653,8 @@ impl Comment {
 }
 
 impl Marker {
-    fn code(self) -> String {
+    /// The marker as text, after `prefix`.
+    fn code(self, prefix: &str) -> String {
         let (kind, index) = match self {
             Self::Open(index) => (OPEN, index),
             Self::Close(index) => (CLOSE, index),
@@ -639,7 +662,7 @@ impl Marker {
             Self::RangeEnd(index) => (RANGE_END, index),
             Self::Reference(index) => (REFERENCE, index),
         };
-        format!("{MARKER_START}{kind}{index}{MARKER_END}")
+        format!("{prefix}{kind}{index}{MARKER_END}")
     }
 }
 
@@ -849,6 +872,8 @@ struct Open {
 /// Rewrites the main part of a DOCX file as [`mark`] tells, and counts its tracked changes.
 struct Rewriter<'c> {
     part: &'c str,
+    /// What every marker starts with.
+    marker_start: &'c str,
     writer: Writer<Vec<u8>>,
     /// The index of each comment by its id.
     comments: &'c HashMap<&'c str, usize>,
@@ -865,9 +890,10 @@ struct Rewriter<'c> {
 }
 
 impl<'c> Rewriter<'c> {
-    fn new(part: &'c str, comments: &'c HashMap<&'c str, usize>) -> Self {
+    fn new(part: &'c str, marker_start: &'c str, comments: &'c HashMap<&'c str, usize>) -> Self {
         Self {
             part,
+            marker_start,
             writer: Writer::new(Vec::new()),
             comments,
             changes: Vec::new(),
@@ -1059,7 +1085,7 @@ impl<'c> Rewriter<'c> {
         write!(
             self.writer.get_mut(),
             "<{run}><{text}>{}</{text}></{run}>",
-            marker.code()
+            marker.code(self.marker_start)
         )
         .map_err(malformed)
     }

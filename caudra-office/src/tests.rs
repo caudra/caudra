@@ -68,6 +68,9 @@ const SECTOR_BYTES: usize = 512;
 const WORD_FLAGS_AT: usize = 0x0B;
 const WORD_ENCRYPTED: u8 = 0x01;
 const CORE_PART: &str = "docProps/core.xml";
+const GOVERNING_LAW: &str = "Governing law is Portugal.";
+const INSERTED_BY: &str = "{>>inserted by";
+const MANY_MARKER_STARTS: usize = 100_000;
 const RICH_TITLE: &str = "Quarterly Operations Report";
 const NOT_OFFICE: &[u8] = b"<html>not a document</html>";
 
@@ -162,6 +165,21 @@ fn a_reply_follows_the_comment_it_answers() {
         info(docx, Format::Docx).unwrap().review.unwrap().comments,
         3
     );
+}
+
+/// Text as a marker without a nonce reads: the close of the first change, and many starts with no
+/// end.
+#[test]
+fn marker_characters_in_a_documents_text_stay_text() {
+    let fake = format!(
+        "\u{F0000}c0\u{F0001}{}",
+        "\u{F0000}".repeat(MANY_MARKER_STARTS)
+    );
+    let document = review_document().replace(GOVERNING_LAW, &format!("{GOVERNING_LAW}{fake}"));
+    let docx = with_parts(REVIEW, &[(DOCUMENT_PART, document.as_bytes())]);
+    let markdown = markdown(&docx, Format::Docx);
+    assert!(markdown.contains(&format!("{GOVERNING_LAW}{fake}")));
+    assert_eq!(markdown.matches(INSERTED_BY).count(), 1, "{markdown}");
 }
 
 /// An empty text element, and a field's instruction after it, which is not text.
