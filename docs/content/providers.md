@@ -815,9 +815,9 @@ The image card shows what each call cost: `$0.04` when the backend reported its 
 
 ### Embedding endpoints
 
-An embedding endpoint turns text into vectors. Each endpoint is an `[embeddings.<name>]` table in this file, and one is active at a time.
+An embedding endpoint turns text into vectors. Each endpoint is an `[embeddings.<name>]` table in this file, and one is active at a time. Nothing in Caudra calls the active endpoint yet: only the tests below send to it.
 
-These tables came with version 2 of this file, which reserves the name `embeddings`. A version 1 file with a custom provider named `embeddings` does not upgrade, and Caudra stops with an error until you rename that provider and the model specs that name it.
+These tables came with version 2 of this file, which reserves the name `embeddings`. A file you write by hand with `[embeddings.*]` tables needs `version = 2` at the top, or Caudra reads it as version 1. A version 1 file with a custom provider named `embeddings` does not upgrade, and Caudra stops with an error until you rename that provider and the model specs that name it. Its saved keys stay under the old name, so log in to the renamed provider again.
 
 The quickest way to add one is `caudra auth login --embedding`, or the **Embedding models** section of `/login`. Both offer six presets and a custom endpoint, which asks for a name, the base URL, the model, and a key. The command line also asks for an optional vector width. Login writes the table and saves the key. A new endpoint becomes active when no other one is. The presets write these tables:
 

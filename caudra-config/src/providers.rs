@@ -55,7 +55,7 @@ pub const PROVIDERS_FORMAT: ConfigFormat = ConfigFormat {
 };
 /// Why a version 1 file with a provider named `embeddings` stops the upgrade:
 /// renaming it would strand its saved keys and every model that names it.
-const EMBEDDINGS_PROVIDER_REFUSED: &str = "version 2 keeps embedding endpoints under `[embeddings]`, so a provider can no longer be named `embeddings`: rename that provider and the models that name it, then start Caudra again";
+const EMBEDDINGS_PROVIDER_REFUSED: &str = "version 2 keeps embedding endpoints under `[embeddings]`, so a provider can no longer be named `embeddings`: rename that provider and the models that name it, start Caudra again, then log in to the renamed provider, because its saved keys stay under the old name";
 const BAD_CONFIG_EXIT_CODE: i32 = 2;
 /// The only built-in that reads `enable_free_models`.
 const OPENCODE_SLUG: &str = "opencode";
