@@ -7,7 +7,10 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { nodeIdSchema } from "@/lib/node"
 import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
-import { CLASS_EMPTY, KEY_FOR_NEW_ADDRESS, KEY_LABELS, STALE_FORM, TURNED_OFF } from "@/models/form"
+import { CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, OFF, STALE_FORM, TURNED_OFF } from "@/models/form"
+import { MODELS_ASSIGNMENT_SAVED } from "@/headless/use-hub-accounts"
+import { hubModelsPath, type HubModelsReply, type ListedHubEndpoint } from "@/hub-accounts/api"
+import { endpointRefusedBecause } from "@/hub-accounts/text"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -32,6 +35,23 @@ const REPLY: ModelsReply = {
   revision: REVISION,
   decisions: empty(["typesafe", "openai", "google"]),
   embeddings: { active: "local", applies: "now", protocols: ["openai"], endpoints: [LOCAL], presets: [preset("openai", { label: "OpenAI" }), VOYAGE] },
+}
+
+const LENT = "hub-judge"
+const LEASE_ENDED = "The hub lends this endpoint, but its key lease ended. It is used again once the hub lends the key"
+const ENV_KEY_REASON = "Its key comes from an environment variable on the hub, which the hub never lends. Save the key on the hub's Models page to lend it"
+const lentEndpoint = (extra: Partial<ListedHubEndpoint>): ListedHubEndpoint => ({
+  class: "decisions", name: "judge", protocol: "openai", model: "gpt-judge", base_url: "https://judge.example/v1", keyed: true, lendable: true, assigned: false, ...extra,
+})
+const HUB_MODELS: HubModelsReply = {
+  revision: "7",
+  managed: true,
+  endpoints: [
+    lentEndpoint({}),
+    lentEndpoint({ class: "embeddings", name: "local-embed", keyed: false }),
+    lentEndpoint({ name: "env-judge", base_url: undefined, keyed: false, lendable: false, unlendable: "env_key", reason: ENV_KEY_REASON }),
+  ],
+  refused: [{ class: "decisions", name: "judge", code: "name_taken" }],
 }
 
 interface Sent {
@@ -253,6 +273,51 @@ test("Reload closes the form when the endpoint it edits is gone", async () => {
   await click(testId("model-reload"))
 
   expect(testId("model-dialog")).toBeNull()
+})
+
+test("a model the hub lends is marked as the hub's, offers no edit or remove, and its class says why it is off once the lease ends", async () => {
+  const lent: Endpoint = { ...LOCAL, name: LENT, base_url: "https://judge.example/v1", key: "hub", source: "hub", problem: LEASE_ENDED }
+  const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["openai"]), active: LENT, lapsed: { name: LENT, reason: "lease_ended" }, endpoints: [lent] } }
+  await mount(undefined, OPERATIONS, () => reply)
+
+  const row = card(LENT)
+  expect(testId("model-from-hub", row)?.textContent).toBe(FROM_HUB)
+  expect(testId("model-key-state", row)?.textContent).toContain(KEY_LABELS.hub)
+  expect(testId("models-lapsed-decisions")?.textContent).toBe(LAPSED_NOTICES.lease_ended(LENT))
+  await openMenu(row)
+  expect(testId("model-edit")).toBeNull()
+  expect(testId("model-remove")).toBeNull()
+  expect(testId("model-stop")).not.toBeNull()
+})
+
+test("a chosen model neither the node nor its hub defines turns its class off and the picker says Off", async () => {
+  const reply: ModelsReply = { ...REPLY, embeddings: { ...REPLY.embeddings, active: LENT, lapsed: { name: LENT, reason: "missing" } } }
+  await mount(undefined, OPERATIONS, () => reply)
+
+  expect(testId("models-lapsed-embeddings")?.textContent).toBe(LAPSED_NOTICES.missing(LENT))
+  expect(testId("models-active-embeddings")?.textContent).toBe(OFF)
+})
+
+test("the hub's models card lends only what the hub may lend, says why it keeps one and why the node refused one, and saves against the revision", async () => {
+  const { writes } = await mount(({ path, method }) => {
+    if (path !== hubModelsPath(GPU)) return undefined
+    return Response.json(method === "PUT" ? { ...HUB_MODELS, revision: "8", endpoints: HUB_MODELS.endpoints.map((endpoint) => ({ ...endpoint, assigned: endpoint.lendable })) } : HUB_MODELS)
+  })
+
+  const row = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="node-hub-model"][data-endpoint="${endpoint}"]`)!
+  const box = (endpoint: string) => row(endpoint).querySelector<HTMLButtonElement>('[role="checkbox"]')!
+  expect(box("decisions/env-judge").disabled).toBe(true)
+  expect(testId("node-hub-model-unlendable", row("decisions/env-judge"))?.textContent).toBe(ENV_KEY_REASON)
+  expect(testId("node-hub-model-refused", row("decisions/judge"))?.textContent).toBe(endpointRefusedBecause("judge", "name_taken"))
+  await click(box("decisions/judge"))
+  await click(box("embeddings/local-embed"))
+  await click(testId("save-hub-models"))
+
+  expect(writes()).toEqual([{
+    path: hubModelsPath(GPU), method: "PUT", ifMatch: '"7"',
+    body: { assigned: [{ class: "decisions", name: "judge" }, { class: "embeddings", name: "local-embed", keyless: true }] },
+  }])
+  expect(testId("node-hub-models-saved")?.textContent).toBe(MODELS_ASSIGNMENT_SAVED)
 })
 
 test("Remove asks first, then removes against the revision", async () => {

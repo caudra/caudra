@@ -1,5 +1,6 @@
 import { readingAge } from "@/accounts/usage"
 import type { HubAccountKind, HubReading, Login, LoginChoice, LoginMethod, QuotaReading } from "@/hub-accounts/api"
+import type { ModelClass } from "@/models/api"
 
 const MS_PER_SECOND = 1000
 export const HUB_ACCOUNTS = "Accounts"
@@ -47,6 +48,8 @@ export const PROTOCOL_LABELS: Record<string, string> = {
 export const sendsTo = (baseUrl: string) => `Sends to ${baseUrl}`
 /** The most custom providers a node takes from the hub, as the hub's link bounds them. */
 const MAX_HUB_PROVIDERS = 8
+/** The most decision and embedding endpoints a node takes from the hub. */
+const MAX_HUB_ENDPOINTS = 8
 const REFUSALS: Record<string, string> = {
   slug_taken: "the node has a provider of its own under this name",
   unsupported_version: "the node runs a Caudra that reads another shape of provider",
@@ -59,6 +62,22 @@ const REFUSALS: Record<string, string> = {
 }
 /** Why the node refused one of the hub's custom providers, for the node's accounts page. */
 export const refusedBecause = (provider: string, code: string) => `The node refused ${provider}: ${REFUSALS[code] ?? code}.`
+
+const ENDPOINT_REFUSALS: Record<string, string> = {
+  name_taken: "it has an endpoint of its own by this name. Rename one of them to lend it",
+  unsupported_version: "it runs a Caudra that reads another shape of endpoint",
+  invalid_endpoint_name: "its name is not a valid endpoint name",
+  invalid_base_url: "its base URL is not one the node accepts",
+  invalid_definition: "its model name is empty or too long",
+  unknown_protocol: "it does not know the endpoint's protocol",
+  too_many_providers: `it takes at most ${MAX_HUB_ENDPOINTS} endpoints from this server`,
+}
+export const ENDPOINT_CLASS_LABELS: Record<ModelClass, string> = { decisions: "Decisions", embeddings: "Embeddings" }
+export const REFUSED = "Refused"
+export const LENT_TO_NONE = "Not lent to any node"
+export const lentTo = (nodes: readonly string[]) => (nodes.length === 0 ? LENT_TO_NONE : `Lent to ${nodes.join(", ")}`)
+/** Why the node refused one of the hub's model endpoints, for the node's Models tab. */
+export const endpointRefusedBecause = (name: string, code: string) => `The node refused ${name}: ${ENDPOINT_REFUSALS[code] ?? code}.`
 
 /** What the hub says of a Copilot token its own GitHub sign-in did not get. */
 const UNLENDABLE_TOKEN = "token_origin"

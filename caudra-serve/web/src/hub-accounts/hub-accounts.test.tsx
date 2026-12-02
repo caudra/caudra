@@ -6,9 +6,9 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
 import { NodeHubAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-accounts/node-assignment"
-import { COPILOT_REVOKE_NOTE, HUB_READER, HUB_READING_STATES, NEVER_LENT_DETAIL, NO_READING, unlendableDetail } from "@/hub-accounts/text"
+import { COPILOT_REVOKE_NOTE, HUB_READER, HUB_READING_STATES, NEVER_LENT, NEVER_LENT_DETAIL, NO_READING, unlendableDetail } from "@/hub-accounts/text"
 import { ASSIGNMENT_SAVED, STALE_ASSIGNMENT } from "@/headless/use-hub-accounts"
-import { FLEET_HUB_ACCOUNTS_PATH, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
+import { FLEET_HUB_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, type FleetHubEndpoint, FLEET_REFRESH_PATH, HUB_PROVIDERS_PATH, hubAccountsPath, LOGIN_CHOICES_PATH, loginFinishPath, loginPath, LOGINS_PATH, type FleetHubAccount, type HubAccountsReply, type Login, type LoginChoice } from "@/hub-accounts/api"
 import { signedInAs } from "#web/hub-accounts/login-dialog"
 import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo } from "@/hub-accounts/text"
 import { nodeIdSchema } from "@/lib/node"
@@ -143,6 +143,23 @@ test("the vault lists each node's quota reading on its own line, never added up"
   expect(readings[0]).toContain("40% used")
   expect(readings[1]).toContain("70% used")
   expect(testId("hub-account")?.textContent).toContain("Lent to gpu")
+})
+
+test("the vault lists the hub's models with the nodes each is lent to, and why it keeps one to itself without its address", async () => {
+  const reason = "Its base URL or model reads a variable or a file, which never leaves the hub. Write them out in providers.toml to lend it"
+  const endpoints: FleetHubEndpoint[] = [
+    { class: "decisions", name: "judge", protocol: "openai", model: "gpt-judge", base_url: "https://judge.example/v1", keyed: true, lendable: true, nodes: [GPU] },
+    { class: "embeddings", name: "secret-embed", protocol: "openai", model: "embed", keyed: false, lendable: false, unlendable: "reference", reason, nodes: [] },
+  ]
+  await mount(<HubAccountsPage />, ({ path }) => (path === FLEET_HUB_MODELS_PATH ? Response.json({ endpoints }) : undefined))
+
+  const card = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="hub-model"][data-endpoint="${endpoint}"]`)!
+  expect(card("decisions/judge").textContent).toContain("Lent to gpu")
+  expect(testId("hub-model-base-url")?.textContent).toContain(sendsTo("https://judge.example/v1"))
+  const kept = card("embeddings/secret-embed")
+  expect(kept.textContent).toContain(NEVER_LENT)
+  expect(kept.textContent).toContain(reason)
+  expect(kept.querySelector('[data-testid="hub-model-base-url"]')).toBeNull()
 })
 
 test("Refresh asks the hub to read its own subscriptions, with no node linked, and shows the reading", async () => {

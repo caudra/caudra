@@ -19,7 +19,8 @@ export const endpointPath = (node: NodeId, kind: ModelClass, name: string) => `$
 export const classPath = (node: NodeId, kind: ModelClass) => `${modelsPath(node)}/${kind}`
 export const testPath = (node: NodeId, kind: ModelClass, name: string) => `${endpointPath(node, kind, name)}/test`
 
-export const keyStateSchema = z.enum(["stored", "env", "none"])
+/** `hub`: the hub leases the key, which the node holds in memory only. */
+export const keyStateSchema = z.enum(["stored", "env", "hub", "none"])
 export type KeyState = z.infer<typeof keyStateSchema>
 
 export const endpointSchema = z.object({
@@ -53,8 +54,13 @@ export const presetSchema = z.object({
 })
 export type Preset = z.infer<typeof presetSchema>
 
+export const lapsedSchema = z.object({ name: z.string(), reason: z.enum(["missing", "lease_ended"]) })
+export type Lapsed = z.infer<typeof lapsedSchema>
+
 export const classReplySchema = z.object({
   active: z.string().nullable(),
+  /** Why the endpoint `active` names is not used, so the class is off. */
+  lapsed: lapsedSchema.optional(),
   applies: appliesSchema,
   protocols: z.array(z.string()),
   endpoints: z.array(endpointSchema),

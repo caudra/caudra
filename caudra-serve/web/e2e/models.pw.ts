@@ -5,7 +5,9 @@ import { createServer, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { promisify } from "node:util"
 
-import { changedNotice, CLASS_EMPTY, KEY_LABELS, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
+import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-accounts"
+import { endpointRefusedBecause, NEVER_LENT } from "../client/src/hub-accounts/text"
+import { changedNotice, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
 
 const exec = promisify(execFile)
 const MODELS_PAGE = "/nodes/self/models"
@@ -15,6 +17,13 @@ const VECTOR = [0.1, 0.2, 0.3]
 const REFUSED_PREFIX = "/refused"
 const REFUSED_STATUS = 401
 const API_KEY = "sk-e2e-canary-models-4417"
+const NODES = "/api/nodes"
+const GPU = "g".repeat(43)
+const GPU_MODELS = `/api/n/${GPU}/manage/models`
+const GPU_HUB_MODELS = `/api/nodes/${GPU}/hub-models`
+const LENT = "hub-judge"
+const LEASE_ENDED = "The hub lends this endpoint, but its key lease ended. It is used again once the hub lends the key"
+const ENV_KEY_REASON = "Its key comes from an environment variable on the hub, which the hub never lends. Save the key on the hub's Models page to lend it"
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -132,4 +141,79 @@ test("the Models tab adds, tests, picks, and removes a node's decision and embed
   } finally {
     server.close()
   }
+})
+
+/** What a node lists of its models while the hub lends it `hub-judge`, in use, and whether its key lease `ended`. */
+function lentListing(ended: boolean) {
+  const empty = { protocols: ["openai"], presets: [], applies: "now" }
+  const judge = {
+    name: LENT, protocol: "openai", base_url: "https://judge.example.com/v1", model: "gpt-judge", dimensions: null, key: "hub", allow_http: false, preset: null, source: "hub", problem: ended ? LEASE_ENDED : null,
+  }
+  return {
+    revision: "1",
+    decisions: { ...empty, applies: "new_session", active: LENT, ...(ended ? { lapsed: { name: LENT, reason: "lease_ended" } } : {}), endpoints: [judge] },
+    embeddings: { ...empty, active: null, endpoints: [] },
+  }
+}
+
+/** The hub's models for the node: `hub-judge` lent, `vectors` refused under a name the node uses, and one the hub keeps. */
+function hubModels(assigned: string[]) {
+  const endpoint = (cls: string, name: string, extra: object = {}) => ({
+    class: cls, name, protocol: "openai", model: `${name}-model`, base_url: `https://${name}.example.com/v1`, keyed: true, lendable: true, assigned: assigned.includes(`${cls}/${name}`), ...extra,
+  })
+  return {
+    revision: String(assigned.length),
+    managed: true,
+    endpoints: [
+      endpoint("decisions", LENT),
+      endpoint("embeddings", "vectors", { keyed: false }),
+      endpoint("decisions", "env-judge", { base_url: undefined, keyed: false, lendable: false, unlendable: "env_key", reason: ENV_KEY_REASON }),
+    ],
+    refused: assigned.includes("embeddings/vectors") ? [{ class: "embeddings", name: "vectors", code: "name_taken" }] : [],
+  }
+}
+
+test("a node's Models tab uses a model the hub lends, chooses the hub's models, and says why its class is off once the lease ends", async ({ page }) => {
+  let ended = false
+  let assigned = [`decisions/${LENT}`]
+  const puts: unknown[] = []
+  await page.route((url) => url.pathname === NODES, (route) => route.fulfill({
+    json: [{
+      id: GPU, label: "gpu", kind: "remote", online: true, managed: true, no_manage: false, incompatible: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [],
+      created_at: null, last_seen: null, revoked_at: null,
+    }],
+  }))
+  await page.route((url) => url.pathname === `/api/n/${GPU}/manage/capabilities`, (route) => route.fulfill({ json: { version: 1, operations: ["models.read", "models.write", "models.test"] } }))
+  await page.route((url) => url.pathname === GPU_MODELS, (route) => route.fulfill({ json: lentListing(ended), headers: { ETag: '"1"' } }))
+  await page.route((url) => url.pathname === GPU_HUB_MODELS, (route) => {
+    const request = route.request()
+    if (request.method() === "PUT") {
+      puts.push(request.postDataJSON())
+      assigned = (request.postDataJSON() as { assigned: { class: string; name: string }[] }).assigned.map((held) => `${held.class}/${held.name}`)
+    }
+    const reply = hubModels(assigned)
+    return route.fulfill({ json: reply, headers: { ETag: `"${reply.revision}"` } })
+  })
+  await signIn(page)
+  await page.goto(`/nodes/${GPU}/models`)
+
+  const judge = page.locator(`[data-endpoint="${LENT}"]`)
+  await expect(judge.getByTestId("model-in-use")).toBeVisible()
+  await expect(judge.getByTestId("model-from-hub")).toHaveText(FROM_HUB)
+  await expect(judge.getByTestId("model-key-state")).toContainText(KEY_LABELS.hub)
+
+  const card = page.getByTestId("node-hub-models")
+  const row = (endpoint: string) => card.locator(`[data-testid="node-hub-model"][data-endpoint="${endpoint}"]`)
+  await expect(row("decisions/env-judge")).toContainText(NEVER_LENT)
+  await expect(row("decisions/env-judge").getByRole("checkbox")).toBeDisabled()
+  await row("embeddings/vectors").getByRole("checkbox").check()
+  await card.getByTestId("save-hub-models").click()
+  await expect(card.getByTestId("node-hub-models-saved")).toHaveText(MODELS_ASSIGNMENT_SAVED)
+  expect(puts).toEqual([{ assigned: [{ class: "decisions", name: LENT }, { class: "embeddings", name: "vectors", keyless: true }] }])
+  await expect(row("embeddings/vectors").getByTestId("node-hub-model-refused")).toHaveText(endpointRefusedBecause("vectors", "name_taken"))
+
+  ended = true
+  await page.reload()
+  await expect(page.getByTestId("models-lapsed-decisions")).toHaveText(LAPSED_NOTICES.lease_ended(LENT))
+  await expect(judge).toContainText(LEASE_ENDED)
 })

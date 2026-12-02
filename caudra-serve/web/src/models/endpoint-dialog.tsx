@@ -125,7 +125,7 @@ function PresetPicker({ presets, choose }: { presets: readonly Preset[]; choose:
 }
 
 function keyHint(target: FormTarget, preset: Preset | null) {
-  if (target.kind === "edit" && target.endpoint.key !== "none") return KEY_HINTS[target.endpoint.key]
+  if (target.kind === "edit" && (target.endpoint.key === "stored" || target.endpoint.key === "env")) return KEY_HINTS[target.endpoint.key]
   return preset?.keyless ? KEY_HINTS.keyless : KEY_HINTS.new
 }
 

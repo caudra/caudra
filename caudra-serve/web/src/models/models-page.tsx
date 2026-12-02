@@ -1,7 +1,6 @@
 import { useId, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { ActivityIcon, BinaryIcon, PencilIcon, PowerIcon, PowerOffIcon, ScaleIcon, Trash2Icon, type LucideIcon } from "lucide-react"
-import { cn } from "cn"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -13,10 +12,11 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { HelpButton } from "#web/docs/help-button"
 import { AddEndpointDialog, CLASS_HELP, EditEndpointDialog } from "#web/models/endpoint-dialog"
 import { TestLine, TESTING } from "#web/models/test-line"
+import { NodeHubModels } from "#web/hub-accounts/node-models"
 import { testKey, useNodeModels, type NodeModels } from "@/headless/use-models"
-import type { NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { MODEL_CLASSES, type ClassReply, type Endpoint, type ModelClass } from "@/models/api"
-import { CLASS_DETAILS, CLASS_EMPTY, CLASS_TITLES, FROM_HUB, hostOf, IN_USE, KEY_LABELS, MODELS_DETAIL, OFF, protocolLabel, type FormTarget } from "@/models/form"
+import { CLASS_DETAILS, CLASS_EMPTY, CLASS_TITLES, FROM_HUB, hostOf, IN_USE, KEY_LABELS, LAPSED_NOTICES, MODELS_DETAIL, OFF, protocolLabel, type FormTarget } from "@/models/form"
 
 export const LOADING_MODELS = "Loading models…"
 export const MODELS_UNSUPPORTED = "This node runs a Caudra that does not serve its models to this page. Update it to manage them here."
@@ -42,7 +42,7 @@ function ActivePicker({ kind, reply, models }: { kind: ModelClass; reply: ClassR
   return (
     <div className="flex items-center gap-2 text-sm">
       <span id={id} className="text-muted-foreground">{IN_USE}</span>
-      <Select value={reply.active ?? OFF_VALUE} disabled={models.busy || !models.canWrite} onValueChange={(value) => void models.activate(kind, value === OFF_VALUE ? null : value)}>
+      <Select value={reply.endpoints.some((endpoint) => endpoint.name === reply.active) ? reply.active! : OFF_VALUE} disabled={models.busy || !models.canWrite} onValueChange={(value) => void models.activate(kind, value === OFF_VALUE ? null : value)}>
         <SelectTrigger aria-labelledby={id} size="sm" className="min-w-32 pointer-coarse:min-h-11" data-testid={`models-active-${kind}`}>
           <SelectValue />
         </SelectTrigger>
@@ -61,23 +61,26 @@ function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: M
   const preset = reply.presets.find((shown) => shown.name === endpoint.preset)
   const own = endpoint.source === "own"
   const runTest = () => void models.testSaved(kind, endpoint.name)
+  const toggleUse: RowAction = active
+    ? { label: STOP_USING, icon: PowerOffIcon, onSelect: () => void models.activate(kind, null), disabled: models.busy, testId: "model-stop" }
+    : { label: USE, icon: PowerIcon, onSelect: () => void models.activate(kind, endpoint.name), disabled: models.busy, testId: "model-use" }
   const actions: RowAction[] = [
     ...(models.canTest ? [{ label: TEST, icon: ActivityIcon, onSelect: runTest, disabled: test?.state === "testing", testId: "model-test-menu" }] : []),
-    ...(models.canWrite
-      ? [
-          { label: EDIT, icon: PencilIcon, onSelect: edit, movesFocus: true, testId: "model-edit" },
-          active
-            ? { label: STOP_USING, icon: PowerOffIcon, onSelect: () => void models.activate(kind, null), disabled: models.busy, testId: "model-stop" }
-            : { label: USE, icon: PowerIcon, onSelect: () => void models.activate(kind, endpoint.name), disabled: models.busy, testId: "model-use" },
-          { label: REMOVE, icon: Trash2Icon, onSelect: remove, destructive: true, movesFocus: true, testId: "model-remove" },
-        ]
-      : []),
+    ...(!models.canWrite
+      ? []
+      : own
+        ? [
+            { label: EDIT, icon: PencilIcon, onSelect: edit, movesFocus: true, testId: "model-edit" },
+            toggleUse,
+            { label: REMOVE, icon: Trash2Icon, onSelect: remove, destructive: true, movesFocus: true, testId: "model-remove" },
+          ]
+        : [toggleUse]),
   ]
   const pills = (
     <>
       <StatusPill size="sm" label={preset?.label ?? protocolLabel(endpoint.protocol)} />
       {active && <StatusPill size="sm" tone="ok" label={IN_USE} data-testid="model-in-use" />}
-      {!own && <StatusPill size="sm" label={FROM_HUB} />}
+      {!own && <StatusPill size="sm" label={FROM_HUB} data-testid="model-from-hub" />}
       {endpoint.problem !== null && <StatusPill size="sm" tone="warn" label={NEEDS_FIX} />}
     </>
   )
@@ -96,11 +99,11 @@ function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: M
       pills={pills}
       meta={meta}
       aside={models.canTest && (
-        <Button size="sm" variant="outline" className={cn("pointer-coarse:min-h-11", own && "max-sm:hidden")} disabled={test?.state === "testing"} title={test?.state === "testing" ? TESTING : undefined} onClick={runTest} data-testid="model-test-saved">
+        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11 max-sm:hidden" disabled={test?.state === "testing"} title={test?.state === "testing" ? TESTING : undefined} onClick={runTest} data-testid="model-test-saved">
           {TEST}
         </Button>
       )}
-      menu={own && actions.length > 0 && <RowMenu label={actionsFor(endpoint.name)} actions={actions} testId="model-menu" />}
+      menu={actions.length > 0 && <RowMenu label={actionsFor(endpoint.name)} actions={actions} testId="model-menu" />}
       data-testid="model-endpoint"
       data-endpoint={endpoint.name}
     >
@@ -137,6 +140,7 @@ function ClassSection({ node, kind, reply, models }: { node: NodeId; kind: Model
           </>
         )}
       </p>
+      {reply.lapsed && <Notice tone="warning" role="status" data-testid={`models-lapsed-${kind}`}>{LAPSED_NOTICES[reply.lapsed.reason](reply.lapsed.name)}</Notice>}
       {reply.endpoints.length === 0 ? (
         <EmptyState icon={CLASS_ICONS[kind]} data-testid={`models-empty-${kind}`}>{CLASS_EMPTY[kind]}</EmptyState>
       ) : (
@@ -173,6 +177,7 @@ export function ModelsPage({ node }: { node: NodeId }) {
       {view.state === "unsupported" && <Notice tone="info" data-testid="models-unsupported">{MODELS_UNSUPPORTED}</Notice>}
       {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="models-unreadable">{view.message}</Notice>}
       {view.state === "ready" && MODEL_CLASSES.map((kind) => <ClassSection key={kind} node={node} kind={kind} reply={view.reply[kind]} models={models} />)}
+      {view.state === "ready" && node !== SELF_NODE && <NodeHubModels node={node} />}
     </section>
   )
 }

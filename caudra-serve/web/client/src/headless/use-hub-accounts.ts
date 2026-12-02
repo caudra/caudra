@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { Refused } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
-import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type ListedHubAccount, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-accounts/api"
+import { noticeOf, type Assignment, type EndpointAssignment, type FleetHubEndpoint, type FleetReply, type HubAccountsClient, type HubAccountsReply, type HubModelsReply, type ListedHubAccount, type ListedHubEndpoint, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-accounts/api"
 import { useApp } from "@/store"
 
 const STALE_STATUS = 412
@@ -13,6 +13,8 @@ const READING_POLL_MS = 1_000
 const WAITING: readonly Login["state"][] = ["pending", "in_progress"]
 export const STALE_ASSIGNMENT = "The hub's accounts for this node changed since this page read them, so nothing was saved. Reload them and choose again."
 export const ASSIGNMENT_SAVED = "Saved. The node uses the accounts checked here from now on."
+export const STALE_MODELS_ASSIGNMENT = "The hub's models for this node changed since this page read them, so nothing was saved. Reload them and choose again."
+export const MODELS_ASSIGNMENT_SAVED = "Saved. The node can use the models checked here from now on."
 export const KEY_NOT_SAVED = "The provider was added, but its key was not saved. Sign in to it with the key."
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
@@ -62,28 +64,81 @@ export function useFleetHubAccounts(pollMs = READING_POLL_MS) {
   return { accounts: reply?.accounts ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
 }
 
+/** Every decision and embedding endpoint the hub defines, whether it may leave the hub, and the nodes it is lent to. */
+export function useFleetHubModels() {
+  const client = useApp((state) => state.hubAccountsClient)
+  const [endpoints, setEndpoints] = useState<FleetHubEndpoint[] | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  useEffect(() => {
+    const cancel = new AbortController()
+    client.fleetModels(cancel.signal).then(
+      (read) => { if (!cancel.signal.aborted) setEndpoints(read) },
+      (error: unknown) => { if (!cancel.signal.aborted) setFailure(messageOf(error)) },
+    )
+    return () => cancel.abort()
+  }, [client])
+  return { endpoints, failure }
+}
+
 /** `unpaired` when the hub has no pairing with the node, which then can borrow none of its accounts. */
-export type AssignmentView = { state: "loading" } | { state: "unpaired" } | { state: "failed"; message: string } | { state: "ready"; reply: HubAccountsReply }
+export type AssignmentView<Reply> = { state: "loading" } | { state: "unpaired" } | { state: "failed"; message: string } | { state: "ready"; reply: Reply }
+
+/** What the hub lends a node, by kind: how its list is read and replaced, and what is sent for each item checked. */
+interface Lending<Reply extends { revision: string }, Item extends { assigned: boolean }, Sent> {
+  read: (client: HubAccountsClient, node: NodeId, signal: AbortSignal) => Promise<Reply>
+  write: (client: HubAccountsClient, node: NodeId, revision: string, assigned: Sent[]) => Promise<Reply>
+  items: (reply: Reply) => readonly Item[]
+  keyOf: (item: Item) => string
+  sentOf: (item: Item) => Sent
+  saved: string
+  stale: string
+}
+
+const ACCOUNTS: Lending<HubAccountsReply, ListedHubAccount, Assignment> = {
+  read: (client, node, signal) => client.read(node, signal),
+  write: (client, node, revision, assigned) => client.write(node, revision, assigned),
+  items: (reply) => reply.accounts,
+  keyOf,
+  sentOf: assignmentOf,
+  saved: ASSIGNMENT_SAVED,
+  stale: STALE_ASSIGNMENT,
+}
+
+const MODELS: Lending<HubModelsReply, ListedHubEndpoint, EndpointAssignment> = {
+  read: (client, node, signal) => client.readModels(node, signal),
+  write: (client, node, revision, assigned) => client.writeModels(node, revision, assigned),
+  items: (reply) => reply.endpoints,
+  keyOf: (endpoint) => `${endpoint.class}/${endpoint.name}`,
+  sentOf: (endpoint) => (endpoint.keyed ? { class: endpoint.class, name: endpoint.name } : { class: endpoint.class, name: endpoint.name, keyless: true }),
+  saved: MODELS_ASSIGNMENT_SAVED,
+  stale: STALE_MODELS_ASSIGNMENT,
+}
 
 /** Which of the hub's accounts `node` may use. A save replaces the list against the revision the page read. */
-export function useNodeHubAccounts(node: NodeId) {
+export const useNodeHubAccounts = (node: NodeId) => useLending(node, ACCOUNTS)
+
+/** Which of the hub's decision and embedding endpoints `node` may use, saved as the accounts are. */
+export const useNodeHubModels = (node: NodeId) => useLending(node, MODELS)
+
+function useLending<Reply extends { revision: string }, Item extends { assigned: boolean }, Sent>(node: NodeId, lending: Lending<Reply, Item, Sent>) {
   const client = useApp((state) => state.hubAccountsClient)
-  const [view, setView] = useState<AssignmentView>({ state: "loading" })
+  const [view, setView] = useState<AssignmentView<Reply>>({ state: "loading" })
   const [edited, setEdited] = useState<ReadonlySet<string> | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [generation, setGeneration] = useState(0)
+  const { keyOf: keyOfItem } = lending
 
   useEffect(() => {
     const cancel = new AbortController()
     setView({ state: "loading" })
-    client.read(node, cancel.signal).then(
+    lending.read(client, node, cancel.signal).then(
       (reply) => { if (!cancel.signal.aborted) setView({ state: "ready", reply }) },
       (error: unknown) => { if (!cancel.signal.aborted) setView(unpaired(error) ? { state: "unpaired" } : { state: "failed", message: messageOf(error) }) },
     )
     return () => cancel.abort()
-  }, [client, node, generation])
+  }, [client, node, generation, lending])
 
   const reload = useCallback(() => {
     setEdited(null)
@@ -92,13 +147,13 @@ export function useNodeHubAccounts(node: NodeId) {
     setGeneration((current) => current + 1)
   }, [])
 
-  const accounts = view.state === "ready" ? view.reply.accounts : []
-  const chosen = edited ?? new Set(accounts.filter((account) => account.assigned).map(keyOf))
+  const items = view.state === "ready" ? lending.items(view.reply) : []
+  const chosen = edited ?? new Set(items.filter((item) => item.assigned).map(keyOfItem))
 
-  const toggle = (account: Assignable, on: boolean) => {
+  const toggle = (item: Item, on: boolean) => {
     const next = new Set(chosen)
-    if (on) next.add(keyOf(account))
-    else next.delete(keyOf(account))
+    if (on) next.add(keyOfItem(item))
+    else next.delete(keyOfItem(item))
     setEdited(next)
     setNotice(null)
   }
@@ -108,22 +163,24 @@ export function useNodeHubAccounts(node: NodeId) {
     setSaving(true)
     setFailure(null)
     try {
-      const assigned = accounts.filter((account) => edited.has(keyOf(account))).map(assignmentOf)
-      const reply = await client.write(node, view.reply.revision, assigned)
+      const assigned = items.filter((item) => edited.has(keyOfItem(item))).map(lending.sentOf)
+      const reply = await lending.write(client, node, view.reply.revision, assigned)
       setView({ state: "ready", reply })
       setEdited(null)
-      setNotice(ASSIGNMENT_SAVED)
+      setNotice(lending.saved)
     } catch (error) {
-      setFailure(error instanceof Refused && error.status === STALE_STATUS ? STALE_ASSIGNMENT : messageOf(error))
+      setFailure(error instanceof Refused && error.status === STALE_STATUS ? lending.stale : messageOf(error))
     } finally {
       setSaving(false)
     }
   }
 
-  const changed = edited === null ? 0 : accounts.filter((account) => edited.has(keyOf(account)) !== account.assigned).length
+  const changed = edited === null ? 0 : items.filter((item) => edited.has(keyOfItem(item)) !== item.assigned).length
 
-  return { view, chosen: (account: Assignable) => chosen.has(keyOf(account)), changed, failure, notice, saving, toggle, save, reload }
+  return { view, chosen: (item: Item) => chosen.has(keyOfItem(item)), changed, failure, notice, saving, toggle, save, reload }
 }
+
+export type LendingForm = Pick<ReturnType<typeof useNodeHubAccounts>, "changed" | "failure" | "notice" | "saving" | "save" | "reload">
 
 /** Every provider the hub may sign in to, read while `open`, null until read. */
 export function useLoginChoices(open: boolean) {

@@ -1,5 +1,5 @@
 import { Refused } from "@/lib/api"
-import type { Endpoint, EndpointDraft, KeyState, ModelClass, Preset, Tested } from "@/models/api"
+import type { Endpoint, EndpointDraft, KeyState, Lapsed, ModelClass, Preset, Tested } from "@/models/api"
 import type { Applies } from "@/settings/api"
 
 const STALE_STATUS = 412
@@ -17,7 +17,12 @@ export const CLASS_EMPTY: Record<ModelClass, string> = {
   decisions: "No decision model yet, so this node's decision engine stays off.",
   embeddings: "No embedding model yet, so nothing on this node turns text into vectors.",
 }
-export const KEY_LABELS: Record<KeyState, string> = { stored: "Key saved", env: "Key from environment", none: "No key" }
+export const KEY_LABELS: Record<KeyState, string> = { stored: "Key saved", env: "Key from environment", hub: "Key leased from hub", none: "No key" }
+/** Why a class is off although a model is chosen for it. */
+export const LAPSED_NOTICES: Record<Lapsed["reason"], (name: string) => string> = {
+  lease_ended: (name) => `Off: the hub's key lease for ${name} ended, so the node uses none of these models until the hub lends the key again.`,
+  missing: (name) => `Off: ${name} is chosen, but neither this node nor its hub defines it any more. Choose another model, or Off.`,
+}
 export const SAVED = "Saved."
 export const NOW_IN_USE = "Now in use."
 export const TURNED_OFF = "Turned off."
@@ -29,7 +34,7 @@ export const WHEN_APPLIED: Record<Applies, string | null> = {
   restart: "The node picks it up after a restart.",
 }
 export const changedNotice = (changed: string, applies: Applies) => [changed, WHEN_APPLIED[applies]].filter((part) => part !== null).join(" ")
-export const MODELS_DETAIL = "The decision and embedding models this node calls. Keys stay on the node and never come back to this page."
+export const MODELS_DETAIL = "The decision and embedding models this node calls. Their keys never come back to this page."
 export const OFF = "Off"
 export const IN_USE = "In use"
 export const FROM_HUB = "From hub"

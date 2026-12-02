@@ -1,9 +1,11 @@
 import { expect, test, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { readFile } from "node:fs/promises"
+import { readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-accounts"
+import { LENT_TO_NONE, NEVER_LENT, sendsTo } from "../client/src/hub-accounts/text"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
@@ -15,6 +17,18 @@ const API_KEY = "sk-e2e-canary-hub-vault-7731"
 const WARNING = "Sharing one consumer subscription across machines may break the provider's terms."
 const REVISION = 7
 const THRESHOLDS = { switch_below: 5, prefer_below: 20 }
+const LENT_URL = "https://vectors.example.com/v1"
+const HUB_ENDPOINTS = `[embeddings.e2e-vectors]
+protocol = "openai"
+base_url = "${LENT_URL}"
+model = "nomic-e2e"
+
+[embeddings.e2e-secret-vectors]
+protocol = "openai"
+base_url = "{env:E2E_SECRET_VECTORS_URL}"
+model = "nomic-e2e"
+`
+const REFERENCE_REASON = "Its base URL or model reads a variable or a file, which never leaves the hub"
 
 async function signIn(page: Page) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -50,6 +64,29 @@ test("an API key login from the browser lands in the hub's vault, and the key ne
   expect(bodies.some((body) => body.includes(API_KEY))).toBe(false)
   const kept = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]))
   expect(kept.includes(API_KEY)).toBe(false)
+})
+
+test("the hub lists the models of its own providers.toml, and shows why one that reads a variable stays on the hub", async ({ page }) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const providers = join(runtime.env.XDG_CONFIG_HOME, runtime.env.CAUDRA_NAMESPACE, "providers.toml")
+  const written = await readFile(providers, "utf8")
+  try {
+    await writeFile(providers, `${written}\n${HUB_ENDPOINTS}`)
+    await signIn(page)
+    const main = await openServerPage(page, "nodes")
+    await page.getByTestId("fleet-page-accounts").click()
+
+    const models = main.getByTestId("hub-models")
+    const lent = models.locator('[data-endpoint="embeddings/e2e-vectors"]')
+    await expect(lent).toContainText(LENT_TO_NONE)
+    await expect(lent.getByTestId("hub-model-base-url")).toContainText(sendsTo(LENT_URL))
+    const kept = models.locator('[data-endpoint="embeddings/e2e-secret-vectors"]')
+    await expect(kept).toContainText(NEVER_LENT)
+    await expect(kept).toContainText(REFERENCE_REASON)
+    await expect(kept.getByTestId("hub-model-base-url")).toHaveCount(0)
+  } finally {
+    await writeFile(providers, written)
+  }
 })
 
 test("a node's Accounts page chooses the hub accounts it may borrow, against the list it read", async ({ page }) => {

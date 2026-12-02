@@ -12,6 +12,7 @@
   "link-limits": "serve#link-limits",
   "quota-readings": "accounts#quota-readings",
   "hub-accounts": "serve#hub-accounts",
+  "hub-models": "serve#hub-models",
   "node-settings": "serve#node-settings",
   "node-models": "serve#node-models",
   "decision-endpoints": "providers#decision-endpoints",

@@ -2,6 +2,7 @@ import { z } from "zod"
 
 import { Refused, signedIn } from "@/lib/api"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { MODEL_CLASSES, type ModelClass } from "@/models/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 const JSON_TYPE = "application/json"
@@ -11,7 +12,10 @@ export const FLEET_HUB_ACCOUNTS_PATH = "/api/hub-accounts"
 export const FLEET_REFRESH_PATH = "/api/hub-accounts/refresh"
 export const HUB_PROVIDERS_PATH = "/api/hub-accounts/providers"
 
+export const FLEET_HUB_MODELS_PATH = "/api/hub-models"
+
 export const hubAccountsPath = (node: NodeId) => `/api/nodes/${node}/hub-accounts`
+export const hubModelsPath = (node: NodeId) => `/api/nodes/${node}/hub-models`
 export const LOGIN_CHOICES_PATH = `${LOGINS_PATH}/choices`
 export const loginPath = (id: string) => `${LOGINS_PATH}/${id}`
 export const loginFinishPath = (id: string) => `${loginPath(id)}/finish`
@@ -96,6 +100,34 @@ export const fleetReplySchema = z.object({
   refreshing: z.boolean(),
 })
 
+/** One of the hub's own decision or embedding endpoints, as its providers.toml writes it. */
+const hubEndpointSchema = z.object({
+  class: z.enum(MODEL_CLASSES),
+  name: z.string(),
+  protocol: z.string(),
+  model: z.string(),
+  /** Where it sends, only while it may leave the hub. */
+  base_url: z.string().optional(),
+  keyed: z.boolean(),
+  /** Whether the hub may lend it at all. */
+  lendable: z.boolean(),
+  /** The code that keeps it on the hub, and what the hub says of it. */
+  unlendable: z.string().optional(),
+  reason: z.string().optional(),
+})
+
+export const fleetModelsReplySchema = z.object({ endpoints: z.array(hubEndpointSchema.extend({ nodes: z.array(z.string()) })) })
+
+/** One of the hub's endpoints the node refused, and the code that says why. */
+const refusedEndpointSchema = z.object({ class: z.enum(MODEL_CLASSES), name: z.string(), code: z.string() })
+
+export const hubModelsReplySchema = z.object({
+  revision: z.string(),
+  managed: z.boolean(),
+  endpoints: z.array(hubEndpointSchema.extend({ assigned: z.boolean() })),
+  refused: z.array(refusedEndpointSchema).optional(),
+})
+
 const challengeSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("device_code"), verification_uri: z.string(), user_code: z.string() }),
   z.object({ kind: z.literal("paste"), authorize_url: z.string() }),
@@ -149,6 +181,16 @@ export interface Assignment {
 }
 export type LoginAnswer = { pasted: string } | { api_key: string }
 export type RefusedProvider = z.infer<typeof refusedSchema>
+export type FleetHubEndpoint = z.infer<typeof fleetModelsReplySchema>["endpoints"][number]
+export type HubModelsReply = z.infer<typeof hubModelsReplySchema>
+export type ListedHubEndpoint = HubModelsReply["endpoints"][number]
+export type RefusedEndpoint = z.infer<typeof refusedEndpointSchema>
+/** `keyless` lends an endpoint the hub keeps no key for, which a key saved later never joins. */
+export interface EndpointAssignment {
+  class: ModelClass
+  name: string
+  keyless?: true
+}
 /** A custom provider to add to the hub. With no `models`, nodes ask the endpoint. `keyed` when a key follows. */
 export interface NewProvider {
   name: string
@@ -173,23 +215,25 @@ export interface HubAccountsClient {
   cancel: (id: string) => Promise<void>
   /** Saves a custom provider in the hub's providers.toml and answers its slug. */
   addProvider: (provider: NewProvider) => Promise<string>
+  fleetModels: (signal?: AbortSignal) => Promise<FleetHubEndpoint[]>
+  readModels: (node: NodeId, signal?: AbortSignal) => Promise<HubModelsReply>
+  /** Replaces the endpoints `node` may use, while the hub's list is still at `revision`. */
+  writeModels: (node: NodeId, revision: string, assigned: EndpointAssignment[]) => Promise<HubModelsReply>
 }
 
 export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccountsClient {
   const send = signedIn(fetch, storage)
   const post = (path: string, body: unknown) => send(path, { method: "POST", headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify(body) })
+  const replace = async (path: string, revision: string, assigned: unknown[]) =>
+    (await send(path, { method: "PUT", headers: { "Content-Type": JSON_TYPE, "If-Match": `"${revision}"` }, body: JSON.stringify({ assigned }) })).json()
   return {
     fleet: async (signal) => fleetReplySchema.parse(await (await send(FLEET_HUB_ACCOUNTS_PATH, { signal })).json()),
     refreshFleet: async () => { await send(FLEET_REFRESH_PATH, { method: "POST" }) },
     read: async (node, signal) => hubAccountsReplySchema.parse(await (await send(hubAccountsPath(node), { signal })).json()),
-    write: async (node, revision, assigned) => {
-      const written = await send(hubAccountsPath(node), {
-        method: "PUT",
-        headers: { "Content-Type": JSON_TYPE, "If-Match": `"${revision}"` },
-        body: JSON.stringify({ assigned }),
-      })
-      return hubAccountsReplySchema.parse(await written.json())
-    },
+    write: async (node, revision, assigned) => hubAccountsReplySchema.parse(await replace(hubAccountsPath(node), revision, assigned)),
+    fleetModels: async (signal) => fleetModelsReplySchema.parse(await (await send(FLEET_HUB_MODELS_PATH, { signal })).json()).endpoints,
+    readModels: async (node, signal) => hubModelsReplySchema.parse(await (await send(hubModelsPath(node), { signal })).json()),
+    writeModels: async (node, revision, assigned) => hubModelsReplySchema.parse(await replace(hubModelsPath(node), revision, assigned)),
     choices: async (signal) => loginChoicesSchema.parse(await (await send(LOGIN_CHOICES_PATH, { signal })).json()).providers,
     begin: async (provider, method, noticeAccepted, host) => loginSchema.parse(await (await post(LOGINS_PATH, { provider, method, notice_accepted: noticeAccepted, ...(host === undefined ? {} : { host }) })).json()),
     login: async (id) => loginSchema.parse(await (await send(loginPath(id))).json()),

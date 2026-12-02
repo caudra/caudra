@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from "react"
-import { KeyRoundIcon, LoaderCircleIcon, MonitorIcon, RefreshCwIcon, ServerIcon, type LucideIcon } from "lucide-react"
+import { Link } from "@tanstack/react-router"
+import { BinaryIcon, KeyRoundIcon, LoaderCircleIcon, MonitorIcon, RefreshCwIcon, ScaleIcon, ServerIcon, type LucideIcon } from "lucide-react"
 import { cn } from "cn"
 
 import { QuotaWindowRow } from "#web/accounts/quota-bar"
@@ -12,17 +13,25 @@ import { PageHeader } from "#web/fleet/layout"
 import { HubLoginDialog } from "#web/hub-accounts/login-dialog"
 import { AddProviderDialog } from "#web/hub-accounts/provider-dialog"
 import type { Thresholds } from "@/accounts/usage"
-import { useFleetHubAccounts } from "@/headless/use-hub-accounts"
-import type { FleetHubAccount, HubReading, QuotaReading } from "@/hub-accounts/api"
-import { COPILOT_REVOKE_NOTE, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-accounts/text"
+import { useFleetHubAccounts, useFleetHubModels } from "@/headless/use-hub-accounts"
+import type { FleetHubAccount, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-accounts/api"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_ACCOUNTS, HUB_READER, HUB_READING_STATES, isCopilot, KIND_LABELS, lentTo, NEVER_LENT, NO_READING, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail } from "@/hub-accounts/text"
+import { SELF_NODE } from "@/lib/node"
+import type { ModelClass } from "@/models/api"
+import { KEY_LABELS } from "@/models/form"
 import { listedNodes, useApp } from "@/store"
 
 export const HUB_ACCOUNTS_DETAIL =
   "Provider accounts this server stores. Choose which ones a node may borrow on that node's Accounts page. This server and each node read the quota on their own, and the readings are never added up."
 export const NO_HUB_ACCOUNTS = "This server has no provider accounts yet. Sign in to one to lend it to your nodes."
 export const LOADING_HUB_ACCOUNTS = "Loading accounts…"
-export const LENT_TO_NONE = "Not lent to any node"
+export const HUB_MODELS = "Decision and embedding models"
+export const HUB_MODELS_DETAIL = "Models this server defines, which it can lend with their keys to a node it manages. Choose which ones a node may use on that node's Models tab. Add or change them on"
+export const OWN_MODELS = "this server's Models tab"
+export const NO_HUB_MODELS = "This server has no decision or embedding models yet. Add one on its Models tab to lend it."
+const LOADING_HUB_MODELS = "Loading models…"
 const REFRESH = "Refresh"
+const ENDPOINT_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
 
 /** A node's label, or the start of its id once it is no longer paired. Lists the nodes as the page opens. */
 function useNodeLabel() {
@@ -81,7 +90,7 @@ function HubOwnReading({ reading, account, thresholds }: { reading: HubReading; 
 }
 
 function FleetAccountCard({ account, label }: { account: FleetHubAccount; label: (node: string) => string }) {
-  const lent = !account.leasable ? unlendableDetail(account.unlendable) : account.nodes.length === 0 ? LENT_TO_NONE : `Lent to ${account.nodes.map(label).join(", ")}`
+  const lent = account.leasable ? lentTo(account.nodes.map(label)) : unlendableDetail(account.unlendable)
   const pills = (
     <>
       <StatusPill size="sm" label={KIND_LABELS[account.kind]} />
@@ -106,6 +115,47 @@ function FleetAccountCard({ account, label }: { account: FleetHubAccount; label:
         </div>
       )}
     </ListCard>
+  )
+}
+
+function FleetEndpointCard({ endpoint, label }: { endpoint: FleetHubEndpoint; label: (node: string) => string }) {
+  const pills = (
+    <>
+      <StatusPill size="sm" label={ENDPOINT_CLASS_LABELS[endpoint.class]} />
+      {endpoint.lendable && !endpoint.keyed && <StatusPill size="sm" label={KEY_LABELS.none} />}
+      {!endpoint.lendable && <StatusPill size="sm" tone="warn" label={NEVER_LENT} />}
+    </>
+  )
+  const meta = (
+    <>
+      <span className="font-mono break-all">{endpoint.model}</span>
+      <span>· {endpoint.reason ?? lentTo(endpoint.nodes.map(label))}</span>
+      {endpoint.base_url && <span className="break-all" data-testid="hub-model-base-url">· {sendsTo(endpoint.base_url)}</span>}
+    </>
+  )
+  return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={pills} meta={meta} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`} />
+}
+
+/** The decision and embedding models this server defines, which nodes it lends each to, and why it keeps any to itself. */
+function FleetModels({ label }: { label: (node: string) => string }) {
+  const { endpoints, failure } = useFleetHubModels()
+  return (
+    <section aria-label={HUB_MODELS} className="flex flex-col gap-2" data-testid="hub-models">
+      <h2 className="font-medium">{HUB_MODELS}</h2>
+      <p className="text-sm text-muted-foreground">
+        {`${HUB_MODELS_DETAIL} `}
+        <Link to="/nodes/$node/models" params={{ node: SELF_NODE }} className="text-primary underline-offset-2 hover:underline" data-testid="hub-models-own">{OWN_MODELS}</Link>
+        .
+      </p>
+      {failure && <Notice tone="danger" role="alert" data-testid="hub-models-failed">{failure}</Notice>}
+      {endpoints === null && !failure && <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_MODELS}</p>}
+      {endpoints?.length === 0 && <EmptyState icon={ScaleIcon}>{NO_HUB_MODELS}</EmptyState>}
+      {endpoints && endpoints.length > 0 && (
+        <ul className="flex flex-col gap-2">
+          {endpoints.map((endpoint) => <FleetEndpointCard key={`${endpoint.class}/${endpoint.name}`} endpoint={endpoint} label={label} />)}
+        </ul>
+      )}
+    </section>
   )
 }
 
@@ -143,6 +193,7 @@ export function HubAccountsPage() {
           </ul>
         </section>
       ))}
+      <FleetModels label={label} />
     </>
   )
 }
