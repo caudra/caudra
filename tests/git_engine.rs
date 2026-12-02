@@ -5,8 +5,9 @@
 
 use std::collections::HashSet;
 use std::env;
+use std::fs;
 #[cfg(target_os = "linux")]
-use std::fs::{self, File};
+use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -16,10 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_files::scm::engine::{
-    Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS,
+    Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, REPOSITORY_CHANGED,
 };
 use caudra_files::scm::repo::{Repo, ScmError};
-use gix::ObjectId;
 use tempfile::TempDir;
 use test_case::test_case;
 use workcell_git::MAX_DELTA_CHAIN;
@@ -28,6 +28,15 @@ use workcell_git::testing::{Link, write_pack};
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
 const MEBIBYTE: u64 = 1024 * 1024;
 const TIP: &[u8] = b"tip";
+const OBJECTS: &str = "objects";
+/// The file, in the object directory, that names the other object directories a repository
+/// borrows from.
+const ALTERNATES: &str = "info/alternates";
+#[cfg(unix)]
+const MKFIFO: &str = "mkfifo";
+/// An alternates file four times what [`SMALL`] lets the engine hold.
+#[cfg(target_os = "linux")]
+const OVERSIZED_ALTERNATES: u64 = 4 * SMALL_MEBIBYTES * MEBIBYTE;
 const SMALL_BASE: u64 = 1024;
 const SMALL_MEBIBYTES: u64 = 256;
 /// A memory cap a test reaches in a moment.
@@ -83,14 +92,41 @@ fn arena(limits: Limits) -> Engine {
     Engine::Arena(PathBuf::from(BINARY), limits)
 }
 
-/// A repository whose objects hold a pack of `chain` over a zero blob of `base_size` bytes, and
-/// the id of the blob its last link rebuilds.
-fn repository(base_size: u64, chain: &[Link]) -> (TempDir, Repo, ObjectId) {
-    let dir = tempfile::tempdir().unwrap();
-    let git_dir = gix::init(dir.path()).unwrap().git_dir().to_path_buf();
-    let tip = write_pack(&git_dir.join("objects"), base_size, chain);
-    let repo = Repo::discover(dir.path()).unwrap();
-    (dir, repo, tip)
+/// A repository whose objects hold a pack of `chain` over a zero blob of `base_size` bytes, the
+/// id of the blob its last link rebuilds, and the places it was approved to read objects from.
+struct Packed {
+    _dir: TempDir,
+    objects: PathBuf,
+    repo: Repo,
+    tip: String,
+    approved: Vec<PathBuf>,
+}
+
+impl Packed {
+    fn new(base_size: u64, chain: &[Link]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = gix::init(dir.path()).unwrap().git_dir().join(OBJECTS);
+        let tip = write_pack(&objects, base_size, chain).to_string();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let approved = engine(INTERACTIVE_LIMITS)
+            .object_sources(&repo, &never)
+            .unwrap();
+        Self {
+            _dir: dir,
+            objects,
+            repo,
+            tip,
+            approved,
+        }
+    }
+
+    fn read(&self, engine: &Engine) -> Result<Vec<u8>, ScmError> {
+        engine.blob(&self.repo, &self.approved, &self.tip, &never)
+    }
+
+    fn alternates(&self) -> PathBuf {
+        self.objects.join(ALTERNATES)
+    }
 }
 
 fn never() -> bool {
@@ -127,8 +163,12 @@ fn peak_memory() -> u64 {
 #[test_case(engine(INTERACTIVE_LIMITS) ; "as_this_system_caps_it")]
 #[cfg_attr(target_os = "linux", test_case(arena(INTERACTIVE_LIMITS) ; "as_macos_caps_it"))]
 fn a_blob_reads_through_the_binarys_engine(engine: Engine) {
-    let (_dir, repo, tip) = repository(SMALL_BASE, &[Link::Insert(TIP)]);
-    assert_eq!(engine.blob(&repo, &tip.to_string(), &never).unwrap(), TIP);
+    assert_eq!(
+        Packed::new(SMALL_BASE, &[Link::Insert(TIP)])
+            .read(&engine)
+            .unwrap(),
+        TIP
+    );
 }
 
 /// A small blob stored as a delta over a base past the memory cap ends the engine that rebuilds
@@ -136,10 +176,10 @@ fn a_blob_reads_through_the_binarys_engine(engine: Engine) {
 #[test_case(engine(SMALL) ; "as_this_system_caps_it")]
 #[cfg_attr(target_os = "linux", test_case(arena(SMALL) ; "as_macos_caps_it"))]
 fn a_blob_rebuilt_past_the_memory_cap_is_refused(engine: Engine) {
-    let (_dir, repo, tip) = repository(HUGE_BASE, &[Link::Insert(TIP)]);
+    let packed = Packed::new(HUGE_BASE, &[Link::Insert(TIP)]);
     #[cfg(target_os = "linux")]
     let peak = peak_memory();
-    let read = engine.blob(&repo, &tip.to_string(), &never);
+    let read = packed.read(&engine);
     assert!(
         matches!(read, Err(ScmError::MemoryLimit(SMALL_MEBIBYTES))),
         "{read:?}"
@@ -152,11 +192,72 @@ fn a_blob_rebuilt_past_the_memory_cap_is_refused(engine: Engine) {
 #[test]
 fn a_blob_past_the_longest_delta_chain_is_refused_before_it_is_rebuilt() {
     let chain = vec![Link::Insert(TIP); MAX_DELTA_CHAIN as usize + 1];
-    let (_dir, repo, tip) = repository(SMALL_BASE, &chain);
     assert!(matches!(
-        engine(INTERACTIVE_LIMITS).blob(&repo, &tip.to_string(), &never),
+        Packed::new(SMALL_BASE, &chain).read(&engine(INTERACTIVE_LIMITS)),
         Err(ScmError::DeltaChainTooLong)
     ));
+}
+
+/// A repository that borrows objects from another store since its stores were approved is
+/// refused, though the store it borrows from now holds no object of its own.
+#[test]
+fn an_object_store_added_after_approval_is_refused() {
+    let packed = Packed::new(SMALL_BASE, &[Link::Insert(TIP)]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(
+        packed.alternates(),
+        elsewhere.path().as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    assert!(matches!(
+        packed.read(&engine(INTERACTIVE_LIMITS)),
+        Err(ScmError::Read(why)) if why == REPOSITORY_CHANGED
+    ));
+}
+
+/// An alternates file that is a FIFO no one writes stalls the engine that reads it until its time
+/// limit, never the process that asked, which reads none of the repository's files itself.
+#[cfg(unix)]
+#[test]
+fn alternates_that_never_end_stall_only_the_engine() {
+    let packed = Packed::new(SMALL_BASE, &[Link::Insert(TIP)]);
+    let made = Command::new(MKFIFO)
+        .arg(packed.alternates())
+        .status()
+        .unwrap();
+    assert!(made.success(), "{made}");
+    let engine = engine(SHORT);
+    let started = Instant::now();
+    let sources = engine.object_sources(&packed.repo, &never);
+    let read = packed.read(&engine);
+    for refused in [sources.map(drop), read.map(drop)] {
+        assert!(
+            matches!(refused, Err(ScmError::TimeLimit(seconds)) if seconds == SHORT.time.as_secs()),
+            "{refused:?}"
+        );
+    }
+    assert!(
+        started.elapsed() < 2 * (SHORT.time + TIME_LIMIT_GRACE),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// An alternates file past the memory cap ends the engine that reads it, never swelling the
+/// process that asked.
+#[cfg(target_os = "linux")]
+#[test]
+fn alternates_past_the_memory_cap_never_reach_the_asking_process() {
+    let packed = Packed::new(SMALL_BASE, &[Link::Insert(TIP)]);
+    File::create(packed.alternates())
+        .unwrap()
+        .set_len(OVERSIZED_ALTERNATES)
+        .unwrap();
+    let engine = engine(SMALL);
+    let peak = peak_memory();
+    assert!(engine.object_sources(&packed.repo, &never).is_err());
+    assert!(packed.read(&engine).is_err());
+    assert!(peak_memory() < peak + PARENT_GROWTH);
 }
 
 #[test]

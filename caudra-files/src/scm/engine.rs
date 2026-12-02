@@ -79,7 +79,7 @@ const ENGINE_NAME: &str = "the git engine";
 const JOB_THREAD: &str = "git-engine";
 const PANICKED: &str = "the git engine failed on this repository";
 const MISMATCHED: &str = "the git engine answered another job than the one asked";
-const REPOSITORY_CHANGED: &str =
+pub const REPOSITORY_CHANGED: &str =
     "the repository reads its objects from other places than when it was checked";
 #[cfg(all(debug_assertions, target_os = "linux"))]
 const OWN_DESCRIPTORS: &str = "/proc/self/fd";
@@ -119,18 +119,20 @@ impl Class {
 /// A repository as the asking process checked it: the git directory the engine opens, its
 /// worktree, and every place it may read objects from, each canonical.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Checked {
+struct Checked {
     git_dir: PathBuf,
     workdir: Option<PathBuf>,
     sources: Vec<PathBuf>,
 }
 
 impl Checked {
-    pub fn of(repo: &Repo) -> Result<Self, ScmError> {
+    /// `repo` as approved to read objects from `approved` and nowhere else. Reads none of the
+    /// repository's files, so no file there can stall or swell the asking process.
+    fn of(repo: &Repo, approved: &[PathBuf]) -> Result<Self, ScmError> {
         Ok(Self {
             git_dir: repo.git_dir().to_path_buf(),
             workdir: Some(canonical(repo.workdir())?),
-            sources: repo.object_sources()?,
+            sources: approved.to_vec(),
         })
     }
 
@@ -231,6 +233,8 @@ pub enum Engine {
 enum Job {
     /// Nothing: what starting an engine costs.
     Noop,
+    /// Names every place the repository at `git_dir` reads objects from, each canonical.
+    Sources { git_dir: PathBuf },
     /// Reads the blob `id`, refused past [`MAX_FILE_BYTES`]. Gives its bytes.
     Blob { repository: Checked, id: String },
     /// Computes as a job of the class given until a limit ends it.
@@ -250,6 +254,7 @@ enum Job {
 #[derive(Debug, Serialize, Deserialize)]
 enum Answer {
     Done,
+    Sources(Vec<PathBuf>),
     /// Gives the blob's bytes.
     Blob,
     #[cfg(debug_assertions)]
@@ -261,7 +266,7 @@ enum Answer {
 impl Job {
     fn class(&self) -> Class {
         match self {
-            Self::Noop | Self::Blob { .. } => Class::Interactive,
+            Self::Noop | Self::Sources { .. } | Self::Blob { .. } => Class::Interactive,
             #[cfg(debug_assertions)]
             Self::Spin(class) => *class,
             #[cfg(debug_assertions)]
@@ -292,16 +297,36 @@ impl Engine {
         }
     }
 
-    /// The bytes of the blob `id` names exactly in `repo`, refused past [`MAX_FILE_BYTES`] or
-    /// once `stop` answers true.
+    /// Every place `repo` reads objects from, each canonical: the git directory every worktree
+    /// shares, its own object directory, then every alternate object directory it borrows from,
+    /// read by the engine, so the files that name them never reach this process. Refused once
+    /// `stop` answers true.
+    pub fn object_sources(
+        &self,
+        repo: &Repo,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<PathBuf>, ScmError> {
+        let job = Job::Sources {
+            git_dir: repo.git_dir().to_path_buf(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Sources(sources), _) => Ok(sources),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The bytes of the blob `id` names exactly in `repo`, read only while `repo` reads its
+    /// objects from the `approved` places, those [`Self::object_sources`] named when the caller
+    /// approved them, and refused past [`MAX_FILE_BYTES`] or once `stop` answers true.
     pub fn blob(
         &self,
         repo: &Repo,
+        approved: &[PathBuf],
         id: &str,
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, ScmError> {
         let job = Job::Blob {
-            repository: Checked::of(repo)?,
+            repository: Checked::of(repo, approved)?,
             id: id.to_owned(),
         };
         match self.run(job, stop)? {
@@ -400,6 +425,10 @@ fn mismatched() -> ScmError {
 fn answer(job: Job) -> Response {
     match job {
         Job::Noop => Ok((Answer::Done, Vec::new())),
+        Job::Sources { git_dir } => {
+            let repo = workcell_git::open(git_dir).map_err(read_error)?;
+            Ok((Answer::Sources(object_sources_of(&repo)?), Vec::new()))
+        }
         Job::Blob { repository, id } => {
             let repo = repository.open()?;
             let id =
@@ -470,9 +499,11 @@ mod tests {
     #[test]
     fn a_blob_reads_from_the_repository_checked() {
         let (_dir, repo, tip) = repository();
+        let engine = Engine::current();
+        let approved = engine.object_sources(&repo, &never).unwrap();
         assert_eq!(
-            Engine::current()
-                .blob(&repo, &tip.to_string(), &never)
+            engine
+                .blob(&repo, &approved, &tip.to_string(), &never)
                 .unwrap(),
             TIP
         );
@@ -483,7 +514,8 @@ mod tests {
     #[test]
     fn a_repository_reading_objects_from_elsewhere_than_checked_is_refused() {
         let (_dir, repo, _) = repository();
-        let checked = Checked::of(&repo).unwrap();
+        let approved = Engine::current().object_sources(&repo, &never).unwrap();
+        let checked = Checked::of(&repo, &approved).unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         fs::write(
             repo.git_dir().join(ALTERNATES),
