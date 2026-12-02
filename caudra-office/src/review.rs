@@ -675,7 +675,7 @@ impl Comment {
 /// `text` from the file as a note shows it as `output`: on one line, escaped in Markdown as
 /// office_oxide escapes a document's text, so that it cannot end a table cell, a code span or the
 /// note, and with a backslash before the brace of each CriticMarkup delimiter it holds.
-fn shown(text: &str, output: Output) -> String {
+pub(crate) fn shown(text: &str, output: Output) -> String {
     let line = text
         .split_whitespace()
         .collect::<Vec<_>>()

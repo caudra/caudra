@@ -51,6 +51,11 @@ const DIRECTORY_ENTRY_BYTES: usize = 128;
 const NAME_LENGTH_AT: usize = 64;
 const ENTRY_TYPE_AT: usize = 66;
 const STREAM_ENTRY: u8 = 2;
+/// What a conversion of a DOCX file starts with when its comments and tracked changes could not be
+/// read, before why, and what follows the note.
+const UNREVIEWED: &str =
+    "Comments and tracked changes are not shown in place, since they could not be read: ";
+const NOTE_BREAK: &str = "\n\n";
 /// Extensions as each application saves them: documents, templates, and macro-enabled files.
 const EXTENSIONS: &[(&str, Format)] = &[
     ("docx", Format::Docx),
@@ -201,6 +206,9 @@ pub struct Info {
     pub metadata: Metadata,
     /// The comments and tracked changes of a DOCX file.
     pub review: Option<Review>,
+    /// Why the comments and tracked changes of a DOCX file could not be read, which leaves
+    /// [`Self::review`] empty.
+    pub review_unreadable: Option<String>,
 }
 
 /// The document's properties, with dates in ISO 8601. The title is the one the file declares, or
@@ -225,9 +233,12 @@ fn capped(value: Option<String>) -> Option<String> {
 /// What the document `bytes` in `format` holds.
 pub fn info(bytes: Vec<u8>, format: Format) -> Result<Info, OfficeError> {
     admit(&bytes, format)?;
-    let review = match format {
-        Format::Docx => Some(review::mark(&bytes)?.review),
-        _ => None,
+    let (review, review_unreadable) = match format {
+        Format::Docx => match reviewed(&bytes)? {
+            Ok(marked) => (Some(marked.review), None),
+            Err(error) => (None, capped(Some(error.to_string()))),
+        },
+        _ => (None, None),
     };
     let document = open(bytes, format)?;
     let pages = document
@@ -248,36 +259,51 @@ pub fn info(bytes: Vec<u8>, format: Format) -> Result<Info, OfficeError> {
             modified: capped(metadata.modified),
         },
         review,
+        review_unreadable,
     })
 }
 
 /// The content of the document `bytes` in `format` as `output`.
 pub fn convert(bytes: Vec<u8>, format: Format, output: Output) -> Result<String, OfficeError> {
     admit(&bytes, format)?;
-    let (bytes, marks) = match format {
-        Format::Docx => {
-            let marked = review::mark(&bytes)?;
-            match marked.package(&bytes)? {
-                Some(package) => (package, Some(marked.marks)),
-                None => (bytes, None),
-            }
-        }
-        _ => (bytes, None),
+    let (bytes, marks, unreviewed) = match format {
+        Format::Docx => match reviewed(&bytes)? {
+            Ok(marked) => match marked.package(&bytes)? {
+                Some(package) => (package, Some(marked.marks), None),
+                None => (bytes, None, None),
+            },
+            Err(error) => (bytes, None, capped(Some(error.to_string()))),
+        },
+        _ => (bytes, None, None),
     };
     let document = open(bytes, format)?;
     let converted = match output {
         Output::Markdown => document.to_markdown(),
         Output::Text => document.plain_text(),
     };
-    let converted = match marks {
-        Some(marks) => marks.render(&converted, output),
-        None => converted,
+    let converted = match (marks, unreviewed) {
+        (Some(marks), _) => marks.render(&converted, output),
+        (None, Some(why)) => format!(
+            "{UNREVIEWED}{}{NOTE_BREAK}{converted}",
+            review::shown(&why, output)
+        ),
+        (None, None) => converted,
     };
     match converted.len() as u64 > MAX_OUTPUT_BYTES {
         true => Err(OfficeError::OutputTooLarge {
             limit: MAX_OUTPUT_BYTES,
         }),
         false => Ok(converted),
+    }
+}
+
+/// What [`review::mark`] made of the DOCX file `bytes`, or why it could not read its comments and
+/// tracked changes when the rest of the document may still read, as office_oxide reads a document
+/// whose comments it cannot.
+fn reviewed(bytes: &[u8]) -> Result<Result<review::Marked, OfficeError>, OfficeError> {
+    match review::mark(bytes) {
+        Err(error @ (OfficeError::Malformed(_) | OfficeError::TooDeep { .. })) => Ok(Err(error)),
+        marked => marked.map(Ok),
     }
 }
 

@@ -181,6 +181,20 @@ fn a_reply_follows_the_comment_it_answers() {
     );
 }
 
+#[test_case(format!(r#"<w:comments {WORD_NAMESPACES}><w:comment w:id="0"><w:p><w:r><w:t>&unknown;</w:t></w:r></w:p></w:comment></w:comments>"#) ; "an_unknown_entity")]
+#[test_case(format!("<w:comments {WORD_NAMESPACES}>{}{}</w:comments>", "<w:comment>".repeat(MAX_XML_DEPTH), "</w:comment>".repeat(MAX_XML_DEPTH)) ; "nested_too_deep")]
+fn a_document_whose_comments_cannot_be_read_reads_without_them(comments: String) {
+    let docx = with_parts(REVIEW, &[(COMMENTS_PART, comments.as_bytes())]);
+    let markdown = markdown(&docx, Format::Docx);
+    assert!(markdown.starts_with(UNREVIEWED), "{markdown}");
+    assert!(markdown.contains(GOVERNING_LAW), "{markdown}");
+    let info = info(docx, Format::Docx).unwrap();
+    assert!(
+        info.review.is_none() && info.review_unreadable.is_some(),
+        "{info:?}"
+    );
+}
+
 /// Text as a marker without a nonce reads: the close of the first change, and many starts with no
 /// end.
 #[test]
@@ -500,8 +514,9 @@ fn an_archive_with_too_many_entries_is_refused() {
     assert_eq!(limit, MAX_ENTRIES);
 }
 
+/// A main part office_oxide reads, nested deeper than this crate reads markup.
 #[test]
-fn markup_nested_too_deep_is_refused() {
+fn markup_nested_too_deep_is_read_without_its_review() {
     let depth = MAX_XML_DEPTH + 1;
     let document = format!(
         "<w:document {WORD_NAMESPACES}>{}{}</w:document>",
@@ -509,12 +524,19 @@ fn markup_nested_too_deep_is_refused() {
         "</w:body>".repeat(depth)
     );
     let docx = with_parts(REVIEW, &[(DOCUMENT_PART, document.as_bytes())]);
+    let too_deep = OfficeError::TooDeep {
+        part: DOCUMENT_PART.to_owned(),
+        limit: MAX_XML_DEPTH,
+    }
+    .to_string();
+    let markdown = markdown(&docx, Format::Docx);
+    assert!(
+        markdown.starts_with(&format!("{UNREVIEWED}{too_deep}")),
+        "{markdown}"
+    );
     assert_eq!(
-        convert(docx, Format::Docx, Output::Markdown),
-        Err(OfficeError::TooDeep {
-            part: DOCUMENT_PART.to_owned(),
-            limit: MAX_XML_DEPTH,
-        })
+        info(docx, Format::Docx).unwrap().review_unreadable,
+        Some(too_deep)
     );
 }
 
