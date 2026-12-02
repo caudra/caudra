@@ -13,6 +13,7 @@ import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
 import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
+import { CALL_CHANGES } from "../src/media/summary-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
 import { startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
@@ -42,6 +43,8 @@ const CSP_VIOLATION = "CSP violation"
 /** Where the page serves the fonts Excalidraw draws text in. */
 const FONT_PATH = /^\/assets\/excalidraw-[0-9a-f]+\/fonts\//
 const PICTURE_EXTENSION = ".png"
+/** What the card of the call that added the mark lists it changed since the version it started from. */
+const MARK_ADDED = 'added text #mark "Checked"'
 const ATTACHED_PROMPT = "What does the attached picture show?"
 const BOUND_FILE = "bound.excalidraw"
 const UNKNOWN_FILE = "unknown.excalidraw"
@@ -403,6 +406,7 @@ test("a drawing the agent draws shows on its chat card, and its stored versions 
   const card = await latestDrawing(page)
   await expectDrawn(card.getByTestId("drawing-thumbnail").getByRole("img", { name: DRAWING_FILE, exact: true }))
   await expect(card.getByText(DRAWING_FILE, { exact: true })).toBeVisible()
+  await expect(card.getByRole("list", { name: CALL_CHANGES, exact: true }).getByRole("listitem"), "the card lists what the call changed").toHaveText([MARK_ADDED])
   await shoot(page, info, SHOTS, "card", card)
 
   await card.getByRole("button", { name: "Open in Artifacts", exact: true }).click()

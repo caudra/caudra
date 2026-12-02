@@ -3,6 +3,7 @@ import { CopyIcon, MessageSquareQuoteIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { useCopied } from "#web/hooks/use-copied"
+import { ADD_SUMMARY, COPY_SUMMARY, SUMMARIZING } from "#web/media/summary-words"
 import { usePanel } from "#web/router"
 import { useAddToChat } from "./open"
 import { textAttachment } from "@/composer/draft"
@@ -11,9 +12,6 @@ import type { workbenchClient } from "@/workbench/client"
 import type { DiffQuery } from "@/workbench/schema"
 import { summaryBlock, summaryName } from "@/workbench/summary"
 
-export const SUMMARIZING = "Summarizing the changes…"
-export const COPY_SUMMARY = "Copy summary"
-export const ADD_SUMMARY = "Add to chat"
 const SUMMARY_COPIED = "Summary"
 const NOTE = "px-3 py-6 text-center text-xs text-muted-foreground"
 

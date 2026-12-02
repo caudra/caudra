@@ -4,12 +4,7 @@ import { useNear } from "#web/chat/near"
 import { cardSummary, mediaSummarySchema, summaryUrl, type SummaryKind } from "@/media/summary"
 import { mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget } from "./context"
-
-export const CALL_CHANGES = "What the call changed"
-
-export function moreChanges(count: number): string {
-  return `${count} more`
-}
+import { CALL_CHANGES, moreChanges } from "./summary-words"
 
 /** The first few changes from the stored version `before` to `after`, as the node tells them,
  * read once the card comes near the view. A summary that cannot be read shows nothing. */
