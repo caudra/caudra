@@ -177,7 +177,9 @@ impl From<ProjectError> for ApiError {
 impl From<ScmError> for ApiError {
     fn from(error: ScmError) -> Self {
         let status = match error {
-            ScmError::TooLarge | ScmError::TooLargeToCompare => StatusCode::PAYLOAD_TOO_LARGE,
+            ScmError::TooLarge | ScmError::ObjectTooLarge | ScmError::TooLargeToCompare => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
             ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) | ScmError::NoSuchPath(_) => {
                 StatusCode::NOT_FOUND
             }

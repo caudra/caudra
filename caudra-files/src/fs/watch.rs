@@ -42,7 +42,7 @@ struct GitMetadata {
 
 impl GitMetadata {
     fn discover(root: &Path) -> Self {
-        let Ok(repo) = gix::discover(root) else {
+        let Ok(repo) = workcell_git::discover(root) else {
             return Self::default();
         };
         let mut roots: Vec<_> = [repo.git_dir(), repo.common_dir()]

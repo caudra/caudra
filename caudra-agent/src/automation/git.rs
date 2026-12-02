@@ -49,7 +49,7 @@ fn compare_at(
     base: &FullName,
     deadline: Instant,
 ) -> Result<Option<GitCompare>, Failure> {
-    let repo = match gix::discover(cwd) {
+    let repo = match workcell_git::discover(cwd) {
         Ok(repo) => repo,
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(unavailable(error)),

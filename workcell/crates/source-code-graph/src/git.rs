@@ -190,7 +190,7 @@ pub fn signals(root: &Path, limits: HistoryLimits) -> Signals {
 }
 
 fn walk(root: &Path, limits: HistoryLimits) -> Result<History, Unavailable> {
-    let repository = gix::discover(root).map_err(|_| Unavailable::NoRepository)?;
+    let repository = workcell_git::discover(root).map_err(|_| Unavailable::NoRepository)?;
     if repository
         .is_shallow()
         .map_err(|_| Unavailable::Unreadable)?

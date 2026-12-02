@@ -272,6 +272,8 @@ mod tests {
     use gix::zlib::stream::deflate;
     use tempfile::TempDir;
     use test_case::test_case;
+    use workcell_git::MAX_OBJECT_ALLOCATION_BYTES;
+    use workcell_git::testing::{Link, write_pack};
 
     use super::*;
 
@@ -465,5 +467,40 @@ mod tests {
 
         assert!(matches!(read, Err(ScmError::TooLarge)), "{read:?}");
         assert!(counting.bodies.borrow().is_empty());
+    }
+
+    /// A file whose blob is a small delta over a base past the git object limit: its header
+    /// passes the file limit, and rebuilding it is refused before the base is allocated.
+    #[test]
+    fn a_small_file_rebuilt_from_a_huge_base_is_refused() {
+        const TIP: &[u8] = b"tip";
+        let (tmp, reader) = repository();
+        let base = MAX_OBJECT_ALLOCATION_BYTES as u64 + 1;
+        let blob = write_pack(&tmp.path().join(".git/objects"), base, &[Link::Insert(TIP)]);
+        let mut tree = format!("100644 {FILE}\0").into_bytes();
+        tree.extend(blob.as_bytes());
+        let tree = reader.repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+        let commit = format!(
+            "tree {tree}\nauthor A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000\n\ndelta\n"
+        );
+        let commit = reader
+            .repo
+            .objects
+            .write_buf(Kind::Commit, commit.as_bytes())
+            .unwrap();
+        git(tmp.path(), &["update-ref", HEAD, &commit.to_string()]);
+        let repo = Repo::discover(tmp.path()).unwrap();
+
+        let at_revision = repo.revision_reader().unwrap().bytes(HEAD, FILE);
+        let at_head = repo.head_bytes(FILE);
+
+        assert!(
+            matches!(at_revision, Err(ScmError::ObjectTooLarge)),
+            "{at_revision:?}"
+        );
+        assert!(
+            matches!(at_head, Err(ScmError::ObjectTooLarge)),
+            "{at_head:?}"
+        );
     }
 }

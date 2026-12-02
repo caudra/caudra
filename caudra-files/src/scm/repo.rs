@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::error::Error;
 use std::fmt::Display;
 use std::fs;
 use std::io::BufWriter;
@@ -44,6 +45,7 @@ use gix::url::Scheme;
 use gix::worktree::stack::state::attributes::Source as AttributeSource;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
+use workcell_git::MAX_OBJECT_ALLOCATION_BYTES;
 
 use crate::fs::confined::MAX_FILE_BYTES;
 use crate::fs::tree::GitMark;
@@ -131,6 +133,7 @@ const DIFF_ATTRIBUTE: &str = "diff";
 const MAX_REVISION_BYTES: usize = 256;
 /// How many annotated tags a revision may point through to its commit.
 const MAX_TAG_LINKS: usize = 4;
+const MIB: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
@@ -142,6 +145,11 @@ pub enum ScmError {
     Write(String),
     #[error("Git file exceeds the 8 MiB limit")]
     TooLarge,
+    #[error(
+        "Reading this Git object needs more than {} MiB of memory",
+        MAX_OBJECT_ALLOCATION_BYTES / MIB
+    )]
+    ObjectTooLarge,
     #[error("no branch, remote branch or tag is named {0}")]
     UnknownRef(String),
     #[error("no commit is named {0}")]
@@ -456,7 +464,7 @@ impl Repo {
     /// Walks up from `root` looking for a repository, so opening a workbench
     /// inside a subdirectory still finds it.
     pub fn discover(root: &Path) -> Result<Self, ScmError> {
-        let repo = gix::discover(root).map_err(|error| ScmError::Read(error.to_string()))?;
+        let repo = workcell_git::discover(root).map_err(read_error)?;
         let workdir = repo
             .workdir()
             .ok_or_else(|| ScmError::NotARepository(root.to_path_buf()))?
@@ -472,7 +480,7 @@ impl Repo {
     /// pane that stages and then reads straight back beats that clock: a shared
     /// handle would report the index it staged against.
     fn open(&self) -> Result<Repository, ScmError> {
-        gix::open(&self.git_dir).map_err(|error| ScmError::Read(error.to_string()))
+        workcell_git::open(&self.git_dir).map_err(read_error)
     }
 
     pub fn workdir(&self) -> &Path {
@@ -521,17 +529,14 @@ impl Repo {
         let repo = self.open()?;
         let platform = repo
             .status(gix::progress::Discard)
-            .map_err(|error| ScmError::Read(error.to_string()))?
+            .map_err(read_error)?
             .untracked_files(untracked_files(&repo))
             .index_worktree_rewrites(Rewrites::default())
             .tree_index_track_renames(TrackRenames::Given(Rewrites::default()));
 
         let mut changes = Vec::new();
-        for item in platform
-            .into_iter(None)
-            .map_err(|error| ScmError::Read(error.to_string()))?
-        {
-            let item = item.map_err(|error| ScmError::Read(error.to_string()))?;
+        for item in platform.into_iter(None).map_err(read_error)? {
+            let item = item.map_err(read_error)?;
             let relative = item.location().to_str_lossy().into_owned();
             let (staged, (mark, from), repository) = match &item {
                 gix::status::Item::TreeIndex(change) => (true, staged_mark(change), false),
@@ -573,10 +578,7 @@ impl Repo {
         let Ok(head) = repo.head_id() else {
             return Ok(Vec::new());
         };
-        let walk = head
-            .ancestors()
-            .all()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let walk = head.ancestors().all().map_err(read_error)?;
 
         walk.skip(offset)
             .take(limit.min(LOG_LIMIT))
@@ -1066,15 +1068,9 @@ impl Repo {
         repo: &'a Repository,
         id: &str,
     ) -> Result<(gix::Tree<'a>, gix::Tree<'a>), ScmError> {
-        let object = repo
-            .rev_parse_single(id)
-            .map_err(|error| ScmError::Read(error.to_string()))?;
-        let commit = repo
-            .find_commit(object)
-            .map_err(|error| ScmError::Read(error.to_string()))?;
-        let tree = commit
-            .tree()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let object = repo.rev_parse_single(id).map_err(read_error)?;
+        let commit = repo.find_commit(object).map_err(read_error)?;
+        let tree = commit.tree().map_err(read_error)?;
         let parent = match commit
             .parent_ids()
             .next()
@@ -1082,9 +1078,9 @@ impl Repo {
         {
             Some(parent) => repo
                 .find_commit(parent)
-                .map_err(|error| ScmError::Read(error.to_string()))?
+                .map_err(read_error)?
                 .tree()
-                .map_err(|error| ScmError::Read(error.to_string()))?,
+                .map_err(read_error)?,
             None => repo.empty_tree(),
         };
         Ok((tree, parent))
@@ -1390,12 +1386,10 @@ impl Repo {
         let Ok(head) = repo.head_commit() else {
             return Ok(None);
         };
-        let mut tree = head
-            .tree()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let mut tree = head.tree().map_err(read_error)?;
         let Some(entry) = tree
             .peel_to_entry_by_path(Path::new(relative))
-            .map_err(|error| ScmError::Read(error.to_string()))?
+            .map_err(read_error)?
         else {
             return Ok(None);
         };
@@ -1426,15 +1420,11 @@ impl Repo {
         repo: &Repository,
         path: &BStr,
     ) -> Result<Option<Vec<u8>>, ScmError> {
-        let index = repo
-            .index_or_empty()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let index = repo.index_or_empty().map_err(read_error)?;
         let Some(entry) = index.entry_by_path_and_stage(path, Stage::Unconflicted) else {
             return Ok(None);
         };
-        let object = repo
-            .find_object(entry.id)
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let object = repo.find_object(entry.id).map_err(read_error)?;
         Ok(Some(object.data.clone()))
     }
 }
@@ -1505,7 +1495,10 @@ fn head_label(repo: &Repository) -> Option<String> {
     }
 }
 
-fn read_error(error: impl Display) -> ScmError {
+fn read_error(error: impl Error + 'static) -> ScmError {
+    if workcell_git::is_over_limit(&error) {
+        return ScmError::ObjectTooLarge;
+    }
     ScmError::Read(error.to_string())
 }
 
@@ -2256,9 +2249,7 @@ fn line_stats(
 
 /// Whether the index holds `path` only as the stages of an unresolved merge.
 fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
-    let index = repo
-        .index_or_empty()
-        .map_err(|error| ScmError::Read(error.to_string()))?;
+    let index = repo.index_or_empty().map_err(read_error)?;
     Ok(index.entry_range(path).is_some_and(|range| {
         index.entries()[range]
             .iter()
@@ -2271,7 +2262,7 @@ fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
 fn entry_id(tree: &mut gix::Tree<'_>, relative: &str) -> Result<Option<ObjectId>, ScmError> {
     let entry = tree
         .peel_to_entry_by_path(Path::new(relative))
-        .map_err(|error| ScmError::Read(error.to_string()))?;
+        .map_err(read_error)?;
     Ok(entry
         .filter(|entry| entry.mode().is_blob_or_symlink())
         .map(|entry| entry.id().detach()))
@@ -2302,24 +2293,15 @@ fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u
 }
 
 fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
-    if repo
-        .find_header(id)
-        .map_err(|error| ScmError::Read(error.to_string()))?
-        .size()
-        > MAX_FILE_BYTES
-    {
+    if repo.find_header(id).map_err(read_error)?.size() > MAX_FILE_BYTES {
         return Err(ScmError::TooLarge);
     }
-    let blob = repo
-        .find_blob(id)
-        .map_err(|error| ScmError::Read(error.to_string()))?;
+    let blob = repo.find_blob(id).map_err(read_error)?;
     Ok(blob.data.to_vec())
 }
 
 fn text_of(repo: &Repository, id: gix::ObjectId) -> Result<String, ScmError> {
-    let object = repo
-        .find_object(id)
-        .map_err(|error| ScmError::Read(error.to_string()))?;
+    let object = repo.find_object(id).map_err(read_error)?;
     Ok(String::from_utf8_lossy(&object.data).into_owned())
 }
 

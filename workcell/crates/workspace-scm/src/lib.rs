@@ -1891,7 +1891,7 @@ fn verify_repository(resource: &WorkspaceRepositoryResource) -> Result<gix::Repo
     verify_repository_with(resource, || {
         gix::open_opts(
             resource.worktree(),
-            gix::open::Options::isolated().strict_config(true),
+            workcell_git::bounded(gix::open::Options::isolated().strict_config(true)),
         )
         .map_err(|_| ScmError::RepositoryUnavailable)
     })

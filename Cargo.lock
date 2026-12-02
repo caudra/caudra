@@ -1208,6 +1208,7 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "url",
+ "workcell-git",
  "workcell-js-runtime",
  "workcell-mcp-web",
  "workcell-syntax-runtime",
@@ -1477,6 +1478,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.21",
  "tracing",
+ "workcell-git",
  "workspace-hack",
 ]
 
@@ -11372,6 +11374,7 @@ dependencies = [
  "sha2 0.11.1",
  "tempfile",
  "test-case",
+ "workcell-git",
  "workcell-source-languages",
  "workcell-syntax-runtime",
  "workspace-hack",
@@ -11458,6 +11461,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "workcell-git",
  "workcell-host-contract",
  "workcell-mcp-files",
  "workspace-hack",
