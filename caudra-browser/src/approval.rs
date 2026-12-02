@@ -46,10 +46,9 @@ pub(crate) enum Decision {
     Rejected {
         note: Option<String>,
     },
-    /// The user took the tab over, which started hold `hold`.
-    TakenOver {
-        hold: String,
-    },
+    /// The user took the tab over, which started a hold under the approval's own id, so every
+    /// wait for either is one wait.
+    TakenOver,
 }
 
 /// The agent's request that the user approve `action` on a tab before it runs.
@@ -162,8 +161,8 @@ impl Approval {
                 note: note.clone(),
                 ..waiting
             },
-            Decision::TakenOver { hold } => HandBack {
-                hold: Some(hold.clone()),
+            Decision::TakenOver => HandBack {
+                hold: Some(self.id.clone()),
                 ..waiting
             },
         })
@@ -287,9 +286,9 @@ impl Browser {
         let ran = async {
             let fence = self.fence(&id)?;
             let _acting = fence.lock().await;
-            self.kept(&id, Some(&approval.waiter), approval.takeovers)?;
+            self.approved_runs(&id, &approval)?;
             self.admit_action(&id)?;
-            let outcome = perform::perform(&self, &id, &project, approval.action).await?;
+            let outcome = perform::perform(&self, &id, &project, approval.action.clone()).await?;
             let _ = self.co_drive(&id, CoDrive::stepped);
             Ok::<_, BrowserError>(json!(outcome))
         }
@@ -310,7 +309,6 @@ mod tests {
     const WAITER: &str = "s1";
     const REASON: &str = "Send the reply to Bianca";
     const NOTE: &str = "not yet";
-    const HOLD: &str = "hld_3";
 
     fn element(sensitive: bool) -> Element {
         serde_json::from_value(json!({
@@ -417,9 +415,7 @@ mod tests {
     #[test]
     fn a_takeover_answers_the_hold_to_wait_for() {
         let mut approval = asked(Op::Click, "", false);
-        approval.decision = Some(Decision::TakenOver {
-            hold: HOLD.to_owned(),
-        });
+        approval.decision = Some(Decision::TakenOver);
 
         let answer = approval.answer(TAB).unwrap();
 
@@ -427,7 +423,7 @@ mod tests {
             answered(TAB, &approval.id, answer),
             Err(BrowserError::UserHolds(Held {
                 tab: TAB.to_owned(),
-                hold: HOLD.to_owned()
+                hold: approval.id.clone()
             }))
         );
     }

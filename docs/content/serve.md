@@ -1063,7 +1063,7 @@ A paused run waits up to 30 seconds per call for you to resume it. It then retur
 
 ### Take over and hand back
 
-Your first click, tap, key, paste, or toolbar navigation on a tab that the agent uses makes the tab yours, and that input still reaches the page. Scrolling does not, and the agent's page stays where it is. When the agent is in the middle of an action, your input waits until the action finishes. After about 10 seconds the panel says **The agent's action is still running. Try again in a moment.** and drops that input, and the tab stays yours. **Take over** in the browser menu takes the tab without sending input. Nothing hands the tab back by itself, however long you leave it.
+Your first click, tap, key, paste, or toolbar navigation on a tab that the agent uses makes the tab yours, and that input still reaches the page. Scrolling does not, and the agent's page stays where it is. When the agent is in the middle of an action, your input waits until the action finishes. After about 10 seconds the panel says **The agent's action is still running. Try again in a moment.** and drops that input, and the tab stays yours. Input that is still waiting when you answer a page dialog, or when the page moves to another document, is dropped too, and the panel says **The page changed before your input reached it. Try again**. **Take over** in the browser menu takes the tab without sending input. Nothing hands the tab back by itself, however long you leave it.
 
 The session that last used the tab then waits for it. Its next call on the tab fails and tells it to end its turn, and Caudra wakes the session when you are done. While it waits, the session cannot open another tab for the same work. Other sessions are told to use another tab, and a caller outside any session to ask you for it. A subagent's wait wakes the main agent.
 
@@ -1084,7 +1084,7 @@ When you ask the agent to check with you before a step such as sending, buying, 
 - **Reject** tells the agent no. Type up to 500 characters in the note field first to say why.
 - **I'll do it** makes the tab yours, and the agent waits for you to [hand it back](#take-over-and-hand-back).
 
-Your first click or key on the page also makes the tab yours and ends the approval without running the action. When you answer after the agent's call has ended, your answer starts a new turn in the session. Closing the tab, or cancelling the wait in the session, ends the approval. With [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**.
+Your first click or key on the page also makes the tab yours and ends the approval without running the action. When you answer after the agent's call has ended, your answer starts a new turn in the session. Closing the tab, cancelling the call or the wait in the session, or closing the session ends the approval, and an action you approved that has not started never runs. Other sessions' `browser.status()` lists the tab as `awaiting_approval`, without its page or the action. With [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**.
 
 ### Filter lists
 

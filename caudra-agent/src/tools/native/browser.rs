@@ -596,21 +596,40 @@ async fn approve(ctx: &ToolContext, request: AgentRequest) -> Result<Value, Agen
         tab: answer[TAB_FIELD].as_str().ok_or(NO_WAIT)?.to_owned(),
         hold: answer[APPROVAL_FIELD].as_str().ok_or(NO_WAIT)?.to_owned(),
     };
-    match wait(ctx, held.clone(), None).await {
+    let withdraw = AgentRequest::ForgetWait {
+        tab: held.tab.clone(),
+        hold: held.hold.clone(),
+    };
+    let mut unclaimed = Unclaimed(Some(agent_call(ctx, withdraw)));
+    match wait(ctx, held, None).await {
         Ok(card) => {
+            unclaimed.0 = None;
             answer[TASK_FIELD] = json!(card.task_id);
             answer[HINT_FIELD] = json!(APPROVAL_WAITS);
             Ok(answer)
         }
         Err(error) => {
-            let withdraw = AgentRequest::ForgetWait {
-                tab: held.tab,
-                hold: held.hold,
-            };
-            let _ = ask(ctx, withdraw).await;
+            if let (Some(withdraw), Some(reach)) = (unclaimed.0.take(), reach()) {
+                reach.call(withdraw).await;
+            }
             Err(AgentError::Refused(format!(
                 "{APPROVAL_WITHDRAWN}: {error}"
             )))
+        }
+    }
+}
+
+/// Withdraws the approval a call asked for when the call goes before the session waits for the
+/// user's answer, so no op runs that nobody waits for.
+struct Unclaimed(Option<AgentCall>);
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        if let (Some(withdraw), Some(reach)) = (self.0.take(), reach()) {
+            smol::spawn(async move {
+                reach.call(withdraw).await;
+            })
+            .detach();
         }
     }
 }

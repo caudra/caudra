@@ -16,7 +16,8 @@ use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::browser::BrowserReach;
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{
-    AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest, NO_DOWNLOAD,
+    AGENT_PATH, AGENT_PROTOCOL_VERSION, AWAITING_APPROVAL, AgentCall, AgentReply, AgentRequest,
+    NO_DOWNLOAD,
 };
 use caudra_browser::codrive::{BLANK_STEERS, Driving, Likely, StepStatus};
 use caudra_browser::cookies::NO_DOMAINS;
@@ -115,6 +116,10 @@ const GOLDEN_EXTENSION: &str = "/home/me/extensions/marker";
 const GOLDEN_GONE_EXTENSION: &str = "/home/me/extensions/gone";
 const PAGE: &str = "data:text/html,<title>Fixture</title><button>Go</button>";
 const PAGE_TITLE: &str = "Fixture";
+const PAGE_BUTTON: &str = "Go";
+const APPROVAL_REASON: &str = "Press Go";
+const NEVER_ASKED: &str = "the call never asked the user to approve its op";
+const NOT_WITHDRAWN: &str = "a dropped call left its approval open";
 const GRAB_PAGE: &str =
     "data:text/html,<title>Fixture</title><p>Draft</p><button id=\"save\">Save</button>";
 const GRAB_TAG: &str = "button";
@@ -937,6 +942,55 @@ fn a_linked_process_stops_its_browsers_once_another_process_serves() {
 
     assert!(kept);
     assert!(!browsers.supervises());
+}
+
+/// A session's call that asks the user to approve an op and goes before they answer stops its
+/// work in the server process too, which withdraws the approval.
+#[test]
+fn dropping_an_in_process_call_withdraws_the_approval_it_asked_for() {
+    let Some(found) = found_browser() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let (reach, _browsers, _runtime) = linked_reach(&state, found.path);
+    let call = |request| AgentCall {
+        version: AGENT_PROTOCOL_VERSION,
+        directory: state.path().to_owned(),
+        session: Some(SESSION.to_owned()),
+        request,
+    };
+    let asking = |status: &AgentReply| match status {
+        AgentReply::Ok(status) => status.to_string().contains(AWAITING_APPROVAL),
+        other => panic!("{other:?}"),
+    };
+    let status = || futures_lite::future::block_on(reach.here.call(call(AgentRequest::Status)));
+    let AgentReply::Ok(opened) =
+        futures_lite::future::block_on(reach.here.call(call(open(PAGE.to_owned()))))
+    else {
+        panic!("the agent could not open a page");
+    };
+    let approving = reach.here.call(call(AgentRequest::Perform {
+        tab: opened["tab"].as_str().map(str::to_owned),
+        op: Op::Click,
+        element: None,
+        guard: None,
+        value: None,
+        label: Some(PAGE_BUTTON.to_owned()),
+        role: None,
+        approve: Some(APPROVAL_REASON.to_owned()),
+    }));
+    let deadline = Instant::now() + SOCKET_DEADLINE;
+    while !asking(&status()) {
+        assert!(Instant::now() < deadline, "{NEVER_ASKED}");
+        thread::sleep(POLL);
+    }
+
+    drop(approving);
+
+    while asking(&status()) {
+        assert!(Instant::now() < deadline, "{NOT_WITHDRAWN}");
+        thread::sleep(POLL);
+    }
 }
 
 #[test]

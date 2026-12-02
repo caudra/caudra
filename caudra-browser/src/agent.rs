@@ -48,8 +48,10 @@ const WAIT_POLL: Duration = Duration::from_millis(100);
 const RETRY_CAPTURE_DEADLINE: Duration = Duration::from_secs(15);
 const LOADED: &str = "document.readyState === 'complete'";
 const HELD_BY_USER: &str = "held_by_user";
-/// What `status` leaves out of a tab the user holds: what its page says and where it is.
-const HELD_HIDES: &[&str] = &["url", "title", "favicon", "dialog", "hold"];
+pub const AWAITING_APPROVAL: &str = "awaiting_approval";
+/// What `status` leaves out of a tab the user holds or is asked to approve an op on: what its
+/// page says, where it is, and what the op would do.
+const HELD_HIDES: &[&str] = &["url", "title", "favicon", "dialog", "hold", "approval"];
 
 /// A page's HTML after its scripts ran, for the agent to extract what it says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -667,18 +669,24 @@ pub fn opens_without_a_tab(request: &AgentRequest) -> bool {
 }
 
 /// Project `project`'s tabs as `status` lists them to the agent: one the user controls shows as
-/// `held_by_user`, without its title, URL, icon, dialog or hold.
+/// `held_by_user`, and one with an op waiting for their approval as `awaiting_approval`, without
+/// its title, URL, icon, dialog, hold or approval.
 pub fn listed(tabs: &[TabSummary]) -> Vec<Value> {
     tabs.iter()
         .map(|summary| {
             let mut listed = json!(summary);
-            if summary.owner == Owner::User
+            let marker = match (summary.owner, &summary.approval) {
+                (Owner::User, _) => Some(HELD_BY_USER),
+                (_, Some(_)) => Some(AWAITING_APPROVAL),
+                _ => None,
+            };
+            if let Some(marker) = marker
                 && let Some(fields) = listed.as_object_mut()
             {
                 for hidden in HELD_HIDES {
                     fields.remove(*hidden);
                 }
-                fields.insert(HELD_BY_USER.to_owned(), json!(true));
+                fields.insert(marker.to_owned(), json!(true));
             }
             listed
         })
@@ -719,14 +727,15 @@ impl Admitted<'_> {
         let waiter = self
             .session
             .ok_or_else(|| BrowserError::Refused(APPROVAL_NEEDS_SESSION.to_owned()))?;
-        let (action, element) = self
+        let id = self
             .acting(async {
                 self.browser.admit_action(&self.tab)?;
-                perform::prepare(self.browser, &self.tab, action).await
+                let (action, element) = perform::prepare(self.browser, &self.tab, action).await?;
+                self.kept(Ok(()))?;
+                let approval = Approval::new(waiter, reason, action, element, self.takeovers);
+                self.browser.ask_approval(&self.tab, approval)
             })
             .await?;
-        let approval = Approval::new(waiter, reason, action, element, self.takeovers);
-        let id = self.browser.ask_approval(&self.tab, approval)?;
         let withdraw = Withdraw {
             browser: self.browser,
             tab: &self.tab,
@@ -1031,17 +1040,27 @@ mod tests {
         assert_eq!(request.is_read_only(), read_only);
     }
 
-    #[test_case(Owner::User, true ; "the_users_tab_is_hidden")]
-    #[test_case(Owner::Agent, false ; "the_agents_tab_shows")]
-    #[test_case(Owner::Unclaimed, false ; "a_free_tab_shows")]
-    fn status_hides_what_every_tab_the_user_controls_shows(owner: Owner, hidden: bool) {
+    #[test_case(Owner::User, false, Some(HELD_BY_USER) ; "the_users_tab_is_hidden")]
+    #[test_case(Owner::Agent, true, Some(AWAITING_APPROVAL) ; "a_tab_awaiting_approval_is_hidden")]
+    #[test_case(Owner::Agent, false, None ; "the_agents_tab_shows")]
+    #[test_case(Owner::Unclaimed, false, None ; "a_free_tab_shows")]
+    fn status_hides_tabs_the_user_controls_or_is_asked_about(
+        owner: Owner,
+        asking: bool,
+        marker: Option<&str>,
+    ) {
+        let approval = asking.then(|| {
+            json!({ "id": "apr_send-1", "session": "s1", "title": null, "reason": "Send",
+                "op": "type", "label": "Message", "role": "textbox", "value": "secret plan",
+                "rect": null, "since": 0 })
+        });
         let summary: TabSummary = serde_json::from_value(json!({
             "id": "T", "url": "https://bank.example/", "title": "Bank", "loading": false,
             "favicon": "data:,", "owner": owner, "incognito": false, "active": true,
             "canBack": false, "canForward": false, "dialog": null, "fileChooser": null,
             "driving": null, "blocked": 0,
             "hold": { "session": "s1", "title": null, "reason": null, "since": 0 },
-            "approval": null,
+            "approval": approval,
         }))
         .unwrap();
 
@@ -1051,8 +1070,10 @@ mod tests {
             .iter()
             .filter(|field| listed.get(**field).is_some())
             .collect();
-        assert_eq!(shown.is_empty(), hidden, "{listed}");
-        assert_eq!(listed.get(HELD_BY_USER).is_some(), hidden);
+        assert_eq!(shown.is_empty(), marker.is_some(), "{listed}");
+        for flag in [HELD_BY_USER, AWAITING_APPROVAL] {
+            assert_eq!(listed.get(flag).is_some(), marker == Some(flag), "{listed}");
+        }
     }
 
     #[test_case("localhost:5173", Some("http://localhost:5173") ; "dev_server")]

@@ -1883,6 +1883,7 @@ async fn taking_the_tab_over_ends_the_approval_as_a_hold(by_the_bar: bool) {
     let late = browser.approve(&tab, &approval.id);
 
     let held = browser.awaited_by(PROJECT, Some(SESSION)).unwrap();
+    assert_eq!(held.hold, approval.id);
     assert_eq!(answered, Err(BrowserError::UserHolds(held)));
     assert!(late.is_err());
     assert_eq!(browser.owner(&tab), Some(Owner::User));
@@ -1924,6 +1925,25 @@ async fn a_call_that_goes_withdraws_its_approval() {
 
     assert!(browser.approve(&tab, &approval.id).is_err());
     assert_eq!(evaluate(&lab, &tab, "1").await, json!(1));
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
+}
+
+/// The user approves while the agent's action under way holds the tab, and the call that asked
+/// goes before the op could run: the op never runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_op_whose_call_went_never_runs() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+    let fence = browser.fence(&tab).unwrap();
+    let acting = fence.lock().await;
+
+    browser.approve(&tab, &approval.id).unwrap();
+    call.abort();
+    let _ = call.await;
+    drop(acting);
+
     assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
 }
 

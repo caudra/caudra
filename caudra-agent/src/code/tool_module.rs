@@ -1110,7 +1110,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ running, executable, devtools, profile, profiles, tabs, active, downloads }`: `profile` is the one the project uses, `profiles` the named ones, and `downloads` the project's downloads with their `guid`. Starts nothing.",
+            page: "Returns `{ running, executable, devtools, profile, profiles, tabs, active, downloads }`: `profile` is the one the project uses, `profiles` the named ones, and `downloads` the project's downloads with their `guid`. A tab the user holds is marked `held_by_user`, and one waiting for their approval `awaiting_approval`, without its URL, title or approval. Starts nothing.",
         },
         MemberDoc {
             name: "open",

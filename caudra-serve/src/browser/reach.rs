@@ -13,6 +13,7 @@ use caudra_browser::discover::{self, Places};
 use caudra_storage::StateDir;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{Browsers, answer};
 use crate::client::Client;
@@ -33,8 +34,11 @@ pub(super) struct InProcess {
 }
 
 impl BrowserReach for InProcess {
+    /// The answer to `call`, whose work stops when the caller drops it, as dropping the call does
+    /// over the socket: an approval it asked for is withdrawn then.
     fn call(&self, call: AgentCall) -> Answer {
-        let answering = self.runtime.spawn(answer(Arc::clone(&self.browsers), call));
+        let answering =
+            AbortOnDropHandle::new(self.runtime.spawn(answer(Arc::clone(&self.browsers), call)));
         Box::pin(async move {
             answering
                 .await
@@ -55,11 +59,14 @@ pub(super) struct OverSocket {
 }
 
 impl BrowserReach for OverSocket {
+    /// The answer to `call`, whose request the thread making it drops once the caller dropped
+    /// the answer, which ends the server's work on it.
     fn call(&self, call: AgentCall) -> Answer {
         let state_dir = self.state_dir.clone();
-        let (answered, answer) = oneshot::channel();
+        let (mut answered, answer) = oneshot::channel();
         thread::spawn(move || {
-            let _ = answered.send(over_socket(&state_dir, &call));
+            let reply = over_socket(&state_dir, &call, answered.closed());
+            let _ = answered.send(reply);
         });
         Box::pin(async move {
             answer
@@ -109,10 +116,10 @@ impl BrowserReach for Linked {
         let state_dir = self.served.state_dir.clone();
         let here = self.here.clone();
         let deciding = self.here.clone();
-        let (routed, route) = oneshot::channel();
+        let (mut routed, route) = oneshot::channel();
         thread::spawn(move || {
             let decided = if Self::yields(&deciding, &state_dir) {
-                Routed::Answered(over_socket(&state_dir, &call))
+                Routed::Answered(over_socket(&state_dir, &call, routed.closed()))
             } else {
                 Routed::Here(call)
             };
@@ -136,14 +143,19 @@ impl BrowserReach for Linked {
     }
 }
 
-fn over_socket(state_dir: &StateDir, call: &AgentCall) -> AgentReply {
+/// The server's answer to `call`, unless `cancelled` resolves first.
+fn over_socket(
+    state_dir: &StateDir,
+    call: &AgentCall,
+    cancelled: impl Future<Output = ()>,
+) -> AgentReply {
     let record = match read_record(&record_path(state_dir)) {
         Ok(Some(record)) => record,
         Ok(None) => return AgentReply::Error(NOT_SERVING.to_owned()),
         Err(error) => return AgentReply::Error(format!("{UNREACHABLE}: {error}")),
     };
     Client::new()
-        .and_then(|client| client.browser(&record, call, AGENT_CALL_TIMEOUT))
+        .and_then(|client| client.browser(&record, call, AGENT_CALL_TIMEOUT, cancelled))
         .unwrap_or_else(|error| AgentReply::Error(format!("{UNREACHABLE}: {error}")))
 }
 

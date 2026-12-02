@@ -258,21 +258,27 @@ impl Client {
         .map(drop)
     }
 
-    /// Runs one agent call on the server's browser of the call's project.
+    /// Runs one agent call on the server's browser of the call's project, dropping the request
+    /// once `cancelled` resolves, which ends the server's work on it.
     pub(crate) fn browser(
         &self,
         record: &ServeRecord,
         call: &AgentCall,
         timeout: Duration,
+        cancelled: impl Future<Output = ()>,
     ) -> Result<AgentReply, ServeError> {
         let body = serde_json::to_vec(call).map_err(failed(record))?;
-        let reply = self.post(
-            record,
-            &format!("{SELF_PREFIX}{AGENT_PATH}"),
-            Body::from(body),
-            MAX_AGENT_REPLY_BYTES,
-            timeout,
-        )?;
+        let path = format!("{SELF_PREFIX}{AGENT_PATH}");
+        let body = Body::from(body);
+        let exchanged = exchange(record, Method::POST, &path, body, MAX_AGENT_REPLY_BYTES);
+        let reply = self.runtime.block_on(async {
+            tokio::select! {
+                exchanged = time::timeout(timeout, exchanged) => {
+                    exchanged.unwrap_or_else(|elapsed| Err(unreachable(record, elapsed.into())))
+                }
+                () = cancelled => Err(unreachable(record, io::ErrorKind::Interrupted.into())),
+            }
+        })?;
         parse(record, &reply)
     }
 
