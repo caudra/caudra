@@ -127,9 +127,9 @@ export function NodeAccountsPage() {
   return id === null ? null : <NodeAccounts key={id} node={id} />
 }
 
-/** One machine's accounts, polled while the page shows them. */
+/** One machine's accounts, read again with new readings each time the page opens, and polled while it shows them. */
 function NodeAccounts({ node }: { node: NodeId }) {
-  const { nodes, busy, refresh } = useFleetAccounts(true, node)
+  const { nodes, busy, refresh } = useFleetAccounts(true, node, true)
   const revoked = useApp((state) => listedNodes(state).some((listed) => listed.id === node && listed.revoked_at !== null))
   const row = nodes?.find((shown) => shown.node === node)
   const status = nodes === null ? LOADING_ACCOUNTS : revoked ? REVOKED_ACCOUNTS : ACCOUNTS_NOT_READ

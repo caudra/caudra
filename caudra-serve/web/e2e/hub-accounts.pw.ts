@@ -13,6 +13,9 @@ const NODES = "/api/nodes"
 const GPU = "g".repeat(43)
 const GPU_HUB_ACCOUNTS = `/api/nodes/${GPU}/hub-accounts`
 const GPU_ACCOUNTS = `/api/n/${GPU}/manage/accounts`
+const GPU_REFRESH = `${GPU_ACCOUNTS}/refresh`
+const FLEET_REFRESH = "/api/hub-accounts/refresh"
+const ACCEPTED = 202
 const API_KEY = "sk-e2e-canary-hub-vault-7731"
 const WARNING = "Sharing one consumer subscription across machines may break the provider's terms."
 const REVISION = 7
@@ -39,6 +42,10 @@ async function signIn(page: Page) {
 
 test("an API key login from the browser lands in the hub's vault, and the key never comes back", async ({ page }) => {
   const answers: Promise<string>[] = []
+  let refreshes = 0
+  page.on("request", (request) => {
+    if (request.method() === "POST" && new URL(request.url()).pathname === FLEET_REFRESH) refreshes++
+  })
   page.on("response", (response) => {
     const json = response.headers()["content-type"]?.startsWith("application/json") ?? false
     if (json && new URL(response.url()).pathname.startsWith("/api/")) answers.push(response.text().catch(() => ""))
@@ -47,6 +54,7 @@ test("an API key login from the browser lands in the hub's vault, and the key ne
   const main = await openServerPage(page, "nodes")
   await page.getByTestId("fleet-page-accounts").click()
   await expect(main.getByRole("heading", { level: 1, name: "Accounts", exact: true })).toBeVisible()
+  await expect.poll(() => refreshes).toBe(1)
 
   await main.getByTestId("hub-sign-in").click()
   const dialog = page.getByTestId("hub-login")
@@ -107,7 +115,12 @@ test("a node's Accounts page chooses the hub accounts it may borrow, against the
       created_at: null, last_seen: null, revoked_at: null,
     }],
   }))
+  let nodeRefreshes = 0
   await page.route((url) => url.pathname === GPU_ACCOUNTS, (route) => route.fulfill({ json: { providers: [] } }))
+  await page.route((url) => url.pathname === GPU_REFRESH, (route) => {
+    nodeRefreshes++
+    return route.fulfill({ status: ACCEPTED })
+  })
   await page.route((url) => url.pathname === GPU_HUB_ACCOUNTS, (route) => {
     const request = route.request()
     if (request.method() === "PUT") {
@@ -121,6 +134,7 @@ test("a node's Accounts page chooses the hub accounts it may borrow, against the
   const main = await openServerPage(page, "nodes")
   await main.getByTestId("node-card").filter({ hasText: "gpu" }).getByRole("button", { name: "gpu", exact: true }).click()
   await main.getByTestId("node-section-accounts").click()
+  await expect.poll(() => nodeRefreshes).toBe(1)
 
   const form = main.getByTestId("node-hub-accounts")
   await form.locator('[data-account="anthropic/work"]').check()

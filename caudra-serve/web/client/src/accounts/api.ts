@@ -54,7 +54,11 @@ const providerSchema = z.object({
   accounts: z.array(accountSchema),
 })
 
-export const accountsSchema = z.object({ providers: z.array(providerSchema) })
+export const accountsSchema = z.object({
+  providers: z.array(providerSchema),
+  /** The node is asking its providers for new readings. A node older than this field never says so. */
+  refreshing: z.boolean().optional(),
+})
 
 export type QuotaWindow = z.infer<typeof windowSchema>
 export type Account = z.infer<typeof accountSchema>

@@ -6,6 +6,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { hubName, listedNodes, StoreContext, useApp } from "@/store"
 
 const POLL_MS = 60_000
+const READING_POLL_MS = 1_000
 const OWN_LISTING: Listing = { sources: [{ node: SELF_NODE, label: "", skipped: null }], key: "" }
 
 /** The machines a load reads, and what about them makes a change of the live list read again. */
@@ -31,10 +32,11 @@ const IDLE: Loader = { load: async () => {}, startedAt: () => null, changed: () 
  * The accounts of each machine `list` names, polled while `active`, each machine shown as soon as it answers, and
  * `sources`, every machine the latest load reads, answered or not. A caller
  * that pauses, as a screen out of focus or an app in the background does, polls again when it resumes, at once if the
- * last load is a poll interval old. A change of `changed` reads again at once. Unmounting cancels every request in
- * flight and every one still waiting its turn.
+ * last load is a poll interval old. A change of `changed` reads again at once. While a machine says it is reading
+ * its quota, the list is read again every second, and `busy` stays true. `refreshOnOpen` asks every machine for new
+ * readings with the first load. Unmounting cancels every request in flight and every one still waiting its turn.
  */
-function usePolledAccounts(active: boolean, list: ListSources, changed: string) {
+function usePolledAccounts(active: boolean, list: ListSources, changed: string, refreshOnOpen = false) {
   const client = useApp(state => state.accountsClient)
   const [result, setResult] = useState({ nodes: null as NodeAccounts[] | null, sources: null as AccountsSource[] | null, busy: true })
   const loader = useRef(IDLE)
@@ -95,7 +97,7 @@ function usePolledAccounts(active: boolean, list: ListSources, changed: string) 
     const { load, startedAt } = loader.current
     const last = startedAt()
     const wait = last === null ? 0 : Math.max(0, last + POLL_MS - Date.now())
-    if (wait === 0) void load(false, last !== null)
+    if (wait === 0) void load(refreshOnOpen && last === null, last !== null)
     let timer = setTimeout(function poll() {
       void load(false, true)
       timer = setTimeout(poll, POLL_MS)
@@ -105,7 +107,13 @@ function usePolledAccounts(active: boolean, list: ListSources, changed: string) 
   useEffect(() => {
     if (active) loader.current.changed(changed)
   }, [changed, active])
-  return { ...result, refresh: () => void loader.current.load(true, true) }
+  const reading = !result.busy && (result.nodes?.some(row => row.problem === null && row.accounts?.refreshing === true) ?? false)
+  useEffect(() => {
+    if (!active || !reading) return
+    const timer = setTimeout(() => void loader.current.load(false, false), READING_POLL_MS)
+    return () => clearTimeout(timer)
+  }, [active, reading, result])
+  return { ...result, busy: result.busy || reading, refresh: () => void loader.current.load(true, true) }
 }
 
 /** The accounts of the server's own machine, as `/accounts` in its TUI lists them. */
@@ -122,8 +130,9 @@ function managementKey(nodes: readonly LinkedNode[]): string {
 
 /** The accounts of the server's own machine and of each paired node, or of `only` that machine, read from every
  * node that lets this server manage it. A node that does not, or is offline or incompatible, lists why. Each poll and
- * refresh lists the nodes again first, so a node handed to this server since is read too. */
-export function useFleetAccounts(active = true, only?: NodeId) {
+ * refresh lists the nodes again first, so a node handed to this server since is read too. `refreshOnOpen` asks for
+ * new readings with the first load. */
+export function useFleetAccounts(active = true, only?: NodeId, refreshOnOpen = false) {
   const store = useContext(StoreContext)!
   const changed = useApp(state => managementKey(listedNodes(state)))
   return usePolledAccounts(active, async (fresh) => {
@@ -132,5 +141,5 @@ export function useFleetAccounts(active = true, only?: NodeId) {
     const nodes = listedNodes(state)
     const sources = accountsSources(hubName(state), nodes)
     return { sources: only === undefined ? sources : sources.filter(source => source.node === only), key: managementKey(nodes) }
-  }, changed)
+  }, changed, refreshOnOpen)
 }

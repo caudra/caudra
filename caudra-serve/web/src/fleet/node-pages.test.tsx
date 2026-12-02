@@ -1,13 +1,13 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, jest, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { accountsPath } from "@/accounts/api"
+import { accountsPath, accountsRefreshPath, type Accounts } from "@/accounts/api"
 import { PROVIDER } from "@/accounts/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { NO_SUCH_NODE, NodeAccountsPage, NodeOverviewPage, NodePage } from "#web/fleet/node-pages"
-import { REVOKED_ACCOUNTS } from "@/nodes/fleet"
+import { LOADING_ACCOUNTS, REVOKED_ACCOUNTS } from "@/nodes/fleet"
 import { nodeIdSchema } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
@@ -15,6 +15,12 @@ import { createAppStore, StoreContext } from "@/store"
 
 const HUB = "home"
 const ACCOUNTS_SUFFIX = "/manage/accounts"
+const REFRESH_SUFFIX = "/manage/accounts/refresh"
+const ACCEPTED = 202
+const READING_POLL_MS = 1_000
+const MICROTASK_TURNS = 20
+const FIRST_READING = "5h · 88% used"
+const NEW_READING = "5h · 40% used"
 const GPU = nodeIdSchema.parse("g".repeat(43))
 const UNKNOWN = nodeIdSchema.parse("u".repeat(43))
 const NODE: LinkedNode = {
@@ -31,22 +37,35 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
 afterEach(() => {
+  jest.useRealTimers()
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
 })
 
 /** Lets every read the page started answer. */
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+/** Runs the promises an answer starts, for tests whose timers are fake. */
+const drained = () => act(async () => { for (let turn = 0; turn < MICROTASK_TURNS; turn++) await Promise.resolve() })
 
-/** Renders `page` at `path` against a hub that lists `nodes`, or answers `nodes` when it is a status, noting each account read. */
-async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number = [NODE]) {
+/** What a node's accounts list answers each read, by its number from 1. */
+type Listed = (read: number) => Accounts | Promise<Accounts>
+const ACCOUNTS: Listed = () => ({ providers: [PROVIDER] })
+
+/** Renders `page` at `path` against a hub that lists `nodes`, or answers `nodes` when it is a status, noting each
+ * account read and each request for new readings, which `refreshed` answers. */
+async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number = [NODE], listed = ACCOUNTS, refreshed: () => Promise<Response> = async () => new Response(null, { status: ACCEPTED })) {
   const asked: string[] = []
+  const refreshes: string[] = []
   const store = createAppStore({
     fetch: async (requested) => {
       if (requested === NODES_PATH) return typeof nodes === "number" ? new Response(LISTING_FAILED, { status: nodes }) : Response.json(nodes)
+      if (String(requested).endsWith(REFRESH_SUFFIX)) {
+        refreshes.push(String(requested))
+        return refreshed()
+      }
       if (!String(requested).endsWith(ACCOUNTS_SUFFIX)) return new Promise<Response>(() => undefined)
       asked.push(String(requested))
-      return Response.json({ providers: [PROVIDER] })
+      return Response.json(await listed(asked.length))
     },
     storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
     openSocket: () => new Promise(() => {}),
@@ -68,7 +87,7 @@ async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | numb
     </RouterContextProvider>,
   ))
   await settled()
-  return { asked, router }
+  return { asked, refreshes, router }
 }
 
 test("a node's pages name it and mark the section shown", async () => {
@@ -118,16 +137,54 @@ test.each([
   expect(document.querySelector("h1")).toBeNull()
 })
 
-test("a node's accounts page reads that node's accounts alone", async () => {
-  const { asked } = await mountAt(`/nodes/${GPU}/accounts`, <NodeAccountsPage />)
+test("a node's accounts page asks that node alone for new readings as it opens, then reads its accounts", async () => {
+  const { asked, refreshes } = await mountAt(`/nodes/${GPU}/accounts`, <NodeAccountsPage />)
 
+  expect(refreshes).toEqual([accountsRefreshPath(GPU)])
   expect(asked).toEqual([accountsPath(GPU)])
-  expect(document.querySelector('[data-testid="node-accounts"]')?.textContent).toContain("5h · 88% used")
+  expect(document.querySelector('[data-testid="node-accounts"]')?.textContent).toContain(FIRST_READING)
+})
+
+test("while the node reads its quota the page reads its accounts every second, keeping the last ones on screen", async () => {
+  const fresh: Accounts = { providers: [{ ...PROVIDER, accounts: [{ ...PROVIDER.accounts[0]!, windows: [{ label: "5h", used_percent: 40, resets_at: null }] }] }] }
+  let accepted = () => {}
+  let answerSecond = () => {}
+  const second = new Promise<void>((resolve) => { answerSecond = resolve })
+  const listed: Listed = async (read) => {
+    if (read === 1) return { providers: [PROVIDER], refreshing: true }
+    await second
+    return { ...fresh, refreshing: false }
+  }
+  const { asked } = await mountAt(`/nodes/${GPU}/accounts`, <NodeAccountsPage />, [NODE], listed, () => new Promise((resolve) => {
+    accepted = () => resolve(new Response(null, { status: ACCEPTED }))
+  }))
+  const shown = () => document.querySelector('[data-testid="node-accounts"]')?.textContent ?? ""
+  const refresh = () => [...document.querySelectorAll<HTMLButtonElement>('[data-testid="node-accounts"] button')].find((button) => button.textContent === "Refresh")!
+  jest.useFakeTimers()
+  accepted()
+  await drained()
+  expect(shown()).toContain(FIRST_READING)
+  expect(refresh().disabled).toBe(true)
+
+  await act(async () => jest.advanceTimersByTime(READING_POLL_MS))
+  await drained()
+  expect(asked).toHaveLength(2)
+  expect(shown()).toContain(FIRST_READING)
+  expect(shown()).not.toContain(LOADING_ACCOUNTS)
+
+  answerSecond()
+  await drained()
+  expect(shown()).toContain(NEW_READING)
+  expect(refresh().disabled).toBe(false)
+  await act(async () => jest.advanceTimersByTime(READING_POLL_MS * 3))
+  await drained()
+  expect(asked).toHaveLength(2)
 })
 
 test("a revoked node's accounts page says it is revoked and reads nothing", async () => {
-  const { asked } = await mountAt(`/nodes/${REVOKED.id}/accounts`, <NodeAccountsPage />, [NODE, REVOKED])
+  const { asked, refreshes } = await mountAt(`/nodes/${REVOKED.id}/accounts`, <NodeAccountsPage />, [NODE, REVOKED])
 
+  expect(refreshes).toEqual([])
   expect(asked).toEqual([])
   expect(document.querySelector('[data-testid="node-accounts-status"]')?.textContent).toBe(REVOKED_ACCOUNTS)
 })
