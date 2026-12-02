@@ -23,6 +23,14 @@ export const testPath = (node: NodeId, kind: ModelClass, name: string) => `${end
 export const keyStateSchema = z.enum(["stored", "env", "hub", "none"])
 export type KeyState = z.infer<typeof keyStateSchema>
 
+export const endpointSourceSchema = z.enum(["own", "hub"])
+export type EndpointSource = z.infer<typeof endpointSourceSchema>
+/** The endpoint chosen for a class, the node's own or the hub's of that name, which never stands in for the other. */
+export interface Choice {
+  name: string
+  source: EndpointSource
+}
+
 export const endpointSchema = z.object({
   name: z.string(),
   protocol: z.string(),
@@ -35,7 +43,7 @@ export const endpointSchema = z.object({
   /** The preset whose server it calls, null for one of its own. */
   preset: z.string().nullable(),
   /** Whether the node defines it itself or borrows it from a hub. */
-  source: z.enum(["own", "hub"]),
+  source: endpointSourceSchema,
   /** Why the endpoint does not resolve, so nothing can use it. */
   problem: z.string().nullable(),
 })
@@ -54,11 +62,13 @@ export const presetSchema = z.object({
 })
 export type Preset = z.infer<typeof presetSchema>
 
-export const lapsedSchema = z.object({ name: z.string(), reason: z.enum(["missing", "lease_ended"]) })
+export const lapsedSchema = z.object({ name: z.string(), reason: z.enum(["missing", "lease_ended", "name_taken"]) })
 export type Lapsed = z.infer<typeof lapsedSchema>
 
 export const classReplySchema = z.object({
   active: z.string().nullable(),
+  /** Where `active` was chosen from, absent while none is. */
+  active_source: endpointSourceSchema.optional(),
   /** Why the endpoint `active` names is not used, so the class is off. */
   lapsed: lapsedSchema.optional(),
   applies: appliesSchema,
@@ -96,8 +106,8 @@ export interface ModelsClient {
   /** Adds or replaces `name`, while the node's models are still at `revision`, and answers the revision after. */
   save: (node: NodeId, revision: string, kind: ModelClass, name: string, draft: EndpointDraft) => Promise<string>
   remove: (node: NodeId, revision: string, kind: ModelClass, name: string) => Promise<string>
-  /** Makes `name` the endpoint in use, or none when null. */
-  activate: (node: NodeId, revision: string, kind: ModelClass, name: string | null) => Promise<string>
+  /** Makes `choice` the endpoint in use, or none when null. */
+  activate: (node: NodeId, revision: string, kind: ModelClass, choice: Choice | null) => Promise<string>
   /** Tests the saved endpoint `name`, or `draft` under that name before it is saved. */
   test: (node: NodeId, kind: ModelClass, name: string, draft?: EndpointDraft) => Promise<Tested>
 }
@@ -114,7 +124,7 @@ export function modelsClient(fetch: Fetch, storage: TokenStorage): ModelsClient 
     read: async (node, signal) => modelsReplySchema.parse(await (await send(modelsPath(node), { signal })).json()),
     save: (node, revision, kind, name, draft) => write(endpointPath(node, kind, name), "PUT", revision, draft),
     remove: (node, revision, kind, name) => write(endpointPath(node, kind, name), "DELETE", revision),
-    activate: (node, revision, kind, name) => write(classPath(node, kind), "PUT", revision, { active: name }),
+    activate: (node, revision, kind, choice) => write(classPath(node, kind), "PUT", revision, choice === null ? { active: null } : { active: choice.name, source: choice.source }),
     test: async (node, kind, name, draft) => {
       const init: RequestInit = draft === undefined ? { method: "POST" } : { method: "POST", headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify(draft) }
       return testedSchema.parse(await (await send(testPath(node, kind, name), init)).json())

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use caudra_agent::named_endpoints::{DecisionEndpoints, EmbeddingEndpoints, switch_active};
 use caudra_providers::model_registry;
+use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::images::{persist_selected_image_model, read_selected_image_model};
 use caudra_storage::model;
 use caudra_storage::prefs::{self as storage_prefs, SelectionPrefs};
@@ -209,9 +210,9 @@ impl Prefs {
     /// The engine already runs on `name`, so this only remembers it for the
     /// sessions that start next. `None` turns decisions off.
     pub(crate) fn select_decision_endpoint(&self, name: Option<&str>) {
-        let name = name.map(str::to_owned);
+        let selection = name.map(|name| EndpointSelection::Own(name.to_owned()));
         self.submit(move |dir| {
-            switch_active::<DecisionEndpoints>(dir, name.as_deref())
+            switch_active::<DecisionEndpoints>(dir, selection.as_ref())
                 .map_err(|error| error.to_string())
         });
     }
@@ -219,8 +220,9 @@ impl Prefs {
     /// No session holds the active embedding endpoint, so this only stores
     /// it. `None` leaves none active.
     pub(crate) fn select_embedding_endpoint(&self, name: Option<String>) {
+        let selection = name.map(EndpointSelection::Own);
         self.submit(move |dir| {
-            switch_active::<EmbeddingEndpoints>(dir, name.as_deref())
+            switch_active::<EmbeddingEndpoints>(dir, selection.as_ref())
                 .map_err(|error| error.to_string())
         });
     }

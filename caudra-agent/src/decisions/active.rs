@@ -6,12 +6,12 @@ use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionsC
 use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::ProvidersConfig;
 use caudra_storage::StateDir;
+use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::auth::load_decision_credentials;
-use caudra_storage::decisions::read_active_decision_endpoint;
 use tracing::warn;
 
 use super::DecisionsError;
-use crate::named_endpoints::{self, DecisionEndpoints, KeyInput, Removed, Saved};
+use crate::named_endpoints::{self, DecisionEndpoints, EndpointClass, KeyInput, Removed, Saved};
 
 /// What [`save_decision_endpoint`] did, for the caller to report and, when
 /// `active`, to rebuild the running engine from `endpoint`.
@@ -33,24 +33,28 @@ pub fn resolve_decision_endpoint(
 }
 
 /// `config` with the active endpoint injected: the node's own of that name,
-/// else the one the managing hub lends now with its key. `providers` is only read when an
-/// endpoint is active. An active name neither defines turns decisions off
-/// with a warning naming it.
+/// or the one the hub it was chosen from lends now with its key, never the
+/// other. `providers` is only read when an endpoint is active. An active
+/// endpoint that is not used now turns decisions off with a warning
+/// naming it and why.
 pub fn resolve_active_decisions(
     config: &DecisionsConfig,
     state_dir: &StateDir,
     providers: impl FnOnce() -> ProvidersConfig,
 ) -> Result<DecisionsConfig, DecisionsError> {
-    let endpoint = match read_active_decision_endpoint(state_dir) {
-        Some(name) => {
-            let endpoint = match resolve_decision_endpoint(&providers(), &name)? {
-                Some(own) => Some(own),
-                None => named_endpoints::lent_in_use::<DecisionEndpoints>(&name),
-            };
-            if endpoint.is_none() {
-                warn!(endpoint = %name, "active decision endpoint is neither in providers.toml nor lent by a hub with its key; decisions are off");
+    let endpoint = match DecisionEndpoints::ACTIVE.selection(state_dir) {
+        Some(EndpointSelection::Own(name)) => {
+            let own = resolve_decision_endpoint(&providers(), &name)?;
+            if own.is_none() {
+                warn!(endpoint = %name, "active decision endpoint is not in providers.toml; decisions are off");
             }
-            endpoint
+            own
+        }
+        Some(EndpointSelection::Hub { hub, name }) => {
+            let defined_here = providers().decisions.contains_key(&name);
+            named_endpoints::hub_selection::<DecisionEndpoints>(&hub, &name, defined_here)
+                .inspect_err(|lapse| warn!(endpoint = %name, %hub, ?lapse, "the hub's active decision endpoint is not used now; decisions are off"))
+                .ok()
         }
         None => None,
     };

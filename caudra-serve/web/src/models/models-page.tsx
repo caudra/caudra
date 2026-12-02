@@ -16,7 +16,7 @@ import { NodeHubModels } from "#web/hub-accounts/node-models"
 import { testKey, useNodeModels, type NodeModels } from "@/headless/use-models"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { MODEL_CLASSES, type ClassReply, type Endpoint, type ModelClass } from "@/models/api"
-import { CLASS_DETAILS, CLASS_EMPTY, CLASS_TITLES, FROM_HUB, hostOf, IN_USE, KEY_LABELS, LAPSED_NOTICES, MODELS_DETAIL, OFF, protocolLabel, type FormTarget } from "@/models/form"
+import { CLASS_DETAILS, CLASS_EMPTY, CLASS_TITLES, FROM_HUB, hostOf, IN_USE, isChosen, KEY_LABELS, LAPSED_NOTICES, MODELS_DETAIL, OFF, protocolLabel, type FormTarget } from "@/models/form"
 
 export const LOADING_MODELS = "Loading models…"
 export const MODELS_UNSUPPORTED = "This node runs a Caudra that does not serve its models to this page. Update it to manage them here."
@@ -39,16 +39,21 @@ const CLASS_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embe
 /** Picks the endpoint of a class the node uses, or none. */
 function ActivePicker({ kind, reply, models }: { kind: ModelClass; reply: ClassReply; models: NodeModels }) {
   const id = useId()
+  const chosen = reply.endpoints.findIndex((endpoint) => isChosen(reply, endpoint))
+  const pick = (value: string) => {
+    const endpoint = value === OFF_VALUE ? undefined : reply.endpoints[Number(value)]
+    void models.activate(kind, endpoint === undefined ? null : { name: endpoint.name, source: endpoint.source })
+  }
   return (
     <div className="flex items-center gap-2 text-sm">
       <span id={id} className="text-muted-foreground">{IN_USE}</span>
-      <Select value={reply.endpoints.some((endpoint) => endpoint.name === reply.active) ? reply.active! : OFF_VALUE} disabled={models.busy || !models.canWrite} onValueChange={(value) => void models.activate(kind, value === OFF_VALUE ? null : value)}>
+      <Select value={chosen < 0 ? OFF_VALUE : String(chosen)} disabled={models.busy || !models.canWrite} onValueChange={pick}>
         <SelectTrigger aria-labelledby={id} size="sm" className="min-w-32 pointer-coarse:min-h-11" data-testid={`models-active-${kind}`}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
           <SelectItem value={OFF_VALUE}>{OFF}</SelectItem>
-          {reply.endpoints.map((endpoint) => <SelectItem key={endpoint.name} value={endpoint.name}>{endpoint.name}</SelectItem>)}
+          {reply.endpoints.map((endpoint, index) => <SelectItem key={`${endpoint.source}/${endpoint.name}`} value={String(index)}>{endpoint.name}</SelectItem>)}
         </SelectContent>
       </Select>
     </div>
@@ -56,14 +61,14 @@ function ActivePicker({ kind, reply, models }: { kind: ModelClass; reply: ClassR
 }
 
 function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: ModelClass; reply: ClassReply; endpoint: Endpoint; models: NodeModels; edit: () => void; remove: () => void }) {
-  const active = reply.active === endpoint.name
+  const active = isChosen(reply, endpoint)
   const test = models.tests[testKey(kind, endpoint.name)]
   const preset = reply.presets.find((shown) => shown.name === endpoint.preset)
   const own = endpoint.source === "own"
   const runTest = () => void models.testSaved(kind, endpoint.name)
   const toggleUse: RowAction = active
     ? { label: STOP_USING, icon: PowerOffIcon, onSelect: () => void models.activate(kind, null), disabled: models.busy, testId: "model-stop" }
-    : { label: USE, icon: PowerIcon, onSelect: () => void models.activate(kind, endpoint.name), disabled: models.busy, testId: "model-use" }
+    : { label: USE, icon: PowerIcon, onSelect: () => void models.activate(kind, { name: endpoint.name, source: endpoint.source }), disabled: models.busy, testId: "model-use" }
   const actions: RowAction[] = [
     ...(models.canTest ? [{ label: TEST, icon: ActivityIcon, onSelect: runTest, disabled: test?.state === "testing", testId: "model-test-menu" }] : []),
     ...(!models.canWrite

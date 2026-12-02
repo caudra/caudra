@@ -1,6 +1,8 @@
 //! The named endpoint a class of endpoints uses, such as decision or
-//! embedding endpoints, kept in one global state row per class.
+//! embedding endpoints, kept in one global state row per class: the name of
+//! one of this machine's own, or `hub:<hub>/<name>` for one a hub lends.
 
+use std::fmt;
 use std::fs::File;
 
 use tracing::warn;
@@ -15,6 +17,8 @@ const KEY_GENERATION: StateKey = StateKey {
     name: "endpoints.key_generation",
     class: StateClass::Persistent,
 };
+const HUB_SELECTION_PREFIX: &str = "hub:";
+const HUB_SELECTION_SEPARATOR: char = '/';
 
 /// Holds every other process's edit of the named endpoints, their keys and
 /// active rows off until the returned file drops, so an edit checks what it
@@ -40,6 +44,52 @@ pub fn advance_key_generation(dir: &StateDir) -> Result<(), StorageError> {
     })
 }
 
+/// Where the endpoint in use comes from: one of this machine's own, or one
+/// the hub `hub` lends under `name`, which never resolves to one of this
+/// machine's of the same name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndpointSelection {
+    Own(String),
+    Hub { hub: String, name: String },
+}
+
+impl EndpointSelection {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Own(name) | Self::Hub { name, .. } => name,
+        }
+    }
+
+    /// A row as written. A name of this machine's own never holds the
+    /// prefix's colon, so a row written before hub selections reads as its
+    /// own.
+    fn parse(value: &str) -> Self {
+        value
+            .strip_prefix(HUB_SELECTION_PREFIX)
+            .and_then(|lent| lent.rsplit_once(HUB_SELECTION_SEPARATOR))
+            .filter(|(hub, name)| !hub.is_empty() && !name.is_empty())
+            .map_or_else(
+                || Self::Own(value.to_owned()),
+                |(hub, name)| Self::Hub {
+                    hub: hub.to_owned(),
+                    name: name.to_owned(),
+                },
+            )
+    }
+}
+
+impl fmt::Display for EndpointSelection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Own(name) => formatter.write_str(name),
+            Self::Hub { hub, name } => write!(
+                formatter,
+                "{HUB_SELECTION_PREFIX}{hub}{HUB_SELECTION_SEPARATOR}{name}"
+            ),
+        }
+    }
+}
+
 pub struct ActiveEndpoint {
     key: StateKey,
     /// What the class is, as a failed read logs it.
@@ -57,21 +107,45 @@ impl ActiveEndpoint {
         }
     }
 
-    /// The active endpoint's name. An absent or unreadable row means none is.
-    pub fn read(&self, dir: &StateDir) -> Option<String> {
+    /// The active endpoint and where it comes from. An absent or unreadable
+    /// row means none is.
+    pub fn selection(&self, dir: &StateDir) -> Option<EndpointSelection> {
         state::get::<String>(dir, SCOPE_GLOBAL, self.key)
             .unwrap_or_else(|error| {
                 warn!(%error, class = self.class, "failed to read the active endpoint");
                 None
             })
             .filter(|name| !name.is_empty())
+            .map(|value| EndpointSelection::parse(&value))
     }
 
-    /// `None` turns the class off. The error reaches the caller because the
-    /// user asked for the switch and has to hear when it did not stick.
+    /// The name of the active endpoint while it is one of this machine's
+    /// own, `None` while none is or a hub's is.
+    pub fn read(&self, dir: &StateDir) -> Option<String> {
+        match self.selection(dir)? {
+            EndpointSelection::Own(name) => Some(name),
+            EndpointSelection::Hub { .. } => None,
+        }
+    }
+
+    /// Makes this machine's own `name` the one in use. `None` turns the
+    /// class off. The error reaches the caller because the user asked for
+    /// the switch and has to hear when it did not stick.
     pub fn persist(&self, dir: &StateDir, name: Option<&str>) -> Result<(), StorageError> {
-        match name {
-            Some(name) => state::set(dir, SCOPE_GLOBAL, self.key, &name),
+        self.persist_selection(
+            dir,
+            name.map(|name| EndpointSelection::Own(name.to_owned()))
+                .as_ref(),
+        )
+    }
+
+    pub fn persist_selection(
+        &self,
+        dir: &StateDir,
+        selection: Option<&EndpointSelection>,
+    ) -> Result<(), StorageError> {
+        match selection {
+            Some(selection) => state::set(dir, SCOPE_GLOBAL, self.key, &selection.to_string()),
             None => state::delete(dir, SCOPE_GLOBAL, self.key).map(drop),
         }
     }
@@ -86,6 +160,7 @@ mod tests {
 
     const TYPESAFE: &str = "typesafe";
     const TUNNEL: &str = "tunnel";
+    const HUB: &str = "hub-fingerprint";
     const FIRST: ActiveEndpoint = ActiveEndpoint::new("test.first", "first");
     const SECOND: ActiveEndpoint = ActiveEndpoint::new("test.second", "second");
 
@@ -113,6 +188,29 @@ mod tests {
         advance_key_generation(&dir).unwrap();
         assert_ne!(before, after);
         assert_ne!(after, key_generation(&dir));
+    }
+
+    /// A hub's endpoint keeps its hub through the row, and reads as no
+    /// endpoint of this machine's own, while a name written before hub
+    /// selections reads as this machine's.
+    #[test_case(EndpointSelection::Own(TUNNEL.into()), Some(TUNNEL); "own")]
+    #[test_case(EndpointSelection::Hub { hub: HUB.into(), name: TUNNEL.into() }, None; "hub")]
+    fn a_selection_keeps_its_source(selection: EndpointSelection, own: Option<&str>) {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        FIRST.persist_selection(&dir, Some(&selection)).unwrap();
+        assert_eq!(FIRST.selection(&dir), Some(selection));
+        assert_eq!(FIRST.read(&dir).as_deref(), own);
+    }
+
+    #[test_case("hub:/tunnel" ; "no_hub")]
+    #[test_case("hub:abc" ; "no_name")]
+    #[test_case("hub:abc/" ; "empty_name")]
+    fn a_malformed_hub_row_reads_as_written(value: &str) {
+        assert_eq!(
+            EndpointSelection::parse(value),
+            EndpointSelection::Own(value.to_owned())
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ use caudra_agent::decisions::test_decision_endpoint;
 use caudra_agent::embeddings::test_embedding_endpoint;
 use caudra_agent::named_endpoints::{
     self, Committed, DecisionEndpoints, EmbeddingEndpoints, EndpointClass, EndpointsError,
-    KeyInput, Snapshot,
+    KeyInput, Lapse, Snapshot,
 };
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::decisions::{
@@ -36,6 +36,7 @@ use caudra_config::providers::{EndpointTable, ProvidersFile, ProvidersFileError}
 use caudra_config::settings::Applies;
 use caudra_providers::accounts::hub::lent_endpoints;
 use caudra_storage::StateDir;
+use caudra_storage::active_endpoint::EndpointSelection;
 use futures_lite::future;
 use http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
@@ -96,8 +97,11 @@ const NOT_SAVED: &str = "model change not saved";
 const UNKNOWN_PROTOCOL: &str = "This class of endpoint does not speak that protocol";
 const LENT_NAME: &str = "The hub lends an endpoint by this name. Choose another name";
 const LEASE_ENDED: &str = "The hub lends this endpoint, but its key lease ended. It is used again once the hub lends the key";
+const NAME_TAKEN: &str = "This node has an endpoint of its own by this name, so the hub's is not used. Rename or remove the node's own to use the hub's";
+const NAME_TAKEN_KIND: &str = "name_taken";
 const MISSING_REASON: &str = "missing";
 const LEASE_ENDED_REASON: &str = "lease_ended";
+const NAME_TAKEN_REASON: &str = "name_taken";
 const HIDDEN_BASE_URL: &str = "Its base URL holds a user name, password, query or fragment, or does not parse, so it is not shown here. Enter it again.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -181,6 +185,10 @@ struct ModelsReply {
 #[derive(Serialize)]
 struct ClassReply {
     active: Option<String>,
+    /// Whether `active` is the node's own or the hub's, which never stands
+    /// in for the other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_source: Option<EndpointSource>,
     /// Why the endpoint `active` names is not used, so the class is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     lapsed: Option<Lapsed>,
@@ -208,9 +216,10 @@ struct Listed {
     problem: Option<String>,
 }
 
-/// An active endpoint nothing can call now: neither this node nor its hub
-/// defines it, [`MISSING_REASON`], or the hub lends it with no key now,
-/// [`LEASE_ENDED_REASON`].
+/// An active endpoint nothing can call now: where it was chosen from no
+/// longer defines it, [`MISSING_REASON`], the hub lends it with no key now,
+/// [`LEASE_ENDED_REASON`], or the hub's took a name the node now defines,
+/// [`NAME_TAKEN_REASON`].
 #[derive(Serialize)]
 struct Lapsed {
     name: String,
@@ -237,9 +246,10 @@ enum KeyState {
 
 /// Where an endpoint is defined: the node's own `providers.toml`, or one
 /// the hub lends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum EndpointSource {
+    #[default]
     Own,
     Hub,
 }
@@ -297,6 +307,9 @@ impl Draft {
 struct Activate {
     #[serde(deserialize_with = "present")]
     active: Option<String>,
+    /// Whether `active` names the node's own or the hub's.
+    #[serde(default)]
+    source: EndpointSource,
 }
 
 /// An `Option` that must be sent, as `null` when it is `None`.
@@ -323,6 +336,8 @@ struct Removed {
 struct Activated {
     revision: String,
     active: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_source: Option<EndpointSource>,
     applies: Applies,
 }
 
@@ -350,6 +365,7 @@ enum Refusal {
     PlainHttp,
     KeyRequired,
     TestRunning,
+    NameTaken,
     LockUnavailable,
     File(Box<ProvidersFileError>),
     Managing(Box<ManageRefusal>),
@@ -369,6 +385,7 @@ impl From<EndpointsError> for Refusal {
             EndpointsError::KeyRequired => Self::KeyRequired,
             EndpointsError::Unknown { .. } => Self::Unknown,
             EndpointsError::LeaseEnded { .. } => Self::Invalid(LEASE_ENDED.to_owned()),
+            EndpointsError::NameTaken { .. } => Self::NameTaken,
             EndpointsError::Invalid(message) => Self::Invalid(message),
             EndpointsError::Providers(error) => Self::file(error),
             EndpointsError::Lock(error) => {
@@ -408,7 +425,10 @@ fn class_reply(class: Class, snapshot: &Snapshot, state_dir: &StateDir) -> Class
     let file = &snapshot.file;
     match class {
         Class::Decisions => ClassReply {
-            active: snapshot.active::<DecisionEndpoints>().map(str::to_owned),
+            active: snapshot
+                .active::<DecisionEndpoints>()
+                .map(|active| active.name().to_owned()),
+            active_source: snapshot.active::<DecisionEndpoints>().map(source_of),
             lapsed: lapsed::<DecisionEndpoints>(snapshot),
             applies: class.applies(),
             protocols: DecisionProtocol::ALL
@@ -460,7 +480,10 @@ fn class_reply(class: Class, snapshot: &Snapshot, state_dir: &StateDir) -> Class
             presets: DECISION_PRESETS.iter().map(decision_preset).collect(),
         },
         Class::Embeddings => ClassReply {
-            active: snapshot.active::<EmbeddingEndpoints>().map(str::to_owned),
+            active: snapshot
+                .active::<EmbeddingEndpoints>()
+                .map(|active| active.name().to_owned()),
+            active_source: snapshot.active::<EmbeddingEndpoints>().map(source_of),
             lapsed: lapsed::<EmbeddingEndpoints>(snapshot),
             applies: class.applies(),
             protocols: EmbeddingProtocol::ALL
@@ -511,19 +534,34 @@ fn class_reply(class: Class, snapshot: &Snapshot, state_dir: &StateDir) -> Class
     }
 }
 
+const fn source_of(selection: &EndpointSelection) -> EndpointSource {
+    match selection {
+        EndpointSelection::Own(_) => EndpointSource::Own,
+        EndpointSelection::Hub { .. } => EndpointSource::Hub,
+    }
+}
+
 /// Why the endpoint active in `C` is not used now, if it is not.
 fn lapsed<C: EndpointClass>(snapshot: &Snapshot) -> Option<Lapsed> {
-    let name = snapshot.active::<C>()?;
-    if snapshot.file.endpoints::<C::Def>().contains_key(name) {
-        return None;
-    }
-    let reason = match named_endpoints::lent::<C>(name) {
-        None => MISSING_REASON,
-        Some(_) if named_endpoints::lent_in_use::<C>(name).is_none() => LEASE_ENDED_REASON,
-        Some(_) => return None,
+    let selection = snapshot.active::<C>()?;
+    let defined_here = snapshot
+        .file
+        .endpoints::<C::Def>()
+        .contains_key(selection.name());
+    let reason = match selection {
+        EndpointSelection::Own(_) if defined_here => return None,
+        EndpointSelection::Own(_) => MISSING_REASON,
+        EndpointSelection::Hub { hub, name } => {
+            match named_endpoints::hub_selection::<C>(hub, name, defined_here) {
+                Ok(_) => return None,
+                Err(Lapse::Missing) => MISSING_REASON,
+                Err(Lapse::LeaseEnded) => LEASE_ENDED_REASON,
+                Err(Lapse::NameTaken) => NAME_TAKEN_REASON,
+            }
+        }
     };
     Some(Lapsed {
-        name: name.to_owned(),
+        name: selection.name().to_owned(),
         reason,
     })
 }
@@ -787,22 +825,40 @@ async fn activate(
         Ok(expected) => expected.to_owned(),
         Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
     };
-    let Ok(Activate { active }) = serde_json::from_slice(&body) else {
+    let Ok(Activate { active, source }) = serde_json::from_slice(&body) else {
         return refused(StatusCode::BAD_REQUEST, INVALID_ACTIVE, INVALID_BODY_KIND);
     };
     let state_dir = state.state_dir.clone();
     blocking(move || {
         let revision = guarded(&guard, || {
-            let (expected, name) = (Some(expected.as_str()), active.as_deref());
-            Ok(match class {
-                Class::Decisions => named_endpoints::activate::<DecisionEndpoints>(
+            let expected = Some(expected.as_str());
+            Ok(match (class, active.as_deref(), source) {
+                (Class::Decisions, Some(name), EndpointSource::Hub) => {
+                    named_endpoints::activate_lent::<DecisionEndpoints>(
+                        &state_dir,
+                        expected,
+                        Locking::Required,
+                        name,
+                    )
+                    .map(|activated| activated.revision)
+                }
+                (Class::Embeddings, Some(name), EndpointSource::Hub) => {
+                    named_endpoints::activate_lent::<EmbeddingEndpoints>(
+                        &state_dir,
+                        expected,
+                        Locking::Required,
+                        name,
+                    )
+                    .map(|activated| activated.revision)
+                }
+                (Class::Decisions, name, _) => named_endpoints::activate::<DecisionEndpoints>(
                     &state_dir,
                     expected,
                     Locking::Required,
                     name,
                 )
                 .map(|activated| activated.revision),
-                Class::Embeddings => named_endpoints::activate::<EmbeddingEndpoints>(
+                (Class::Embeddings, name, _) => named_endpoints::activate::<EmbeddingEndpoints>(
                     &state_dir,
                     expected,
                     Locking::Required,
@@ -811,9 +867,11 @@ async fn activate(
                 .map(|activated| activated.revision),
             }?)
         })?;
+        let active_source = active.is_some().then_some(source);
         tracing::info!(
             class = class.as_str(),
             endpoint = active.as_deref(),
+            source = ?active_source,
             "chose the model endpoint in use for the hub"
         );
         Ok(with_etag(
@@ -821,6 +879,7 @@ async fn activate(
             Json(Activated {
                 revision,
                 active,
+                active_source,
                 applies: class.applies(),
             }),
         ))
@@ -1045,6 +1104,7 @@ impl From<Refusal> for Response {
                 KEY_REQUIRED_KIND,
             ),
             Refusal::TestRunning => refused(StatusCode::CONFLICT, TEST_RUNNING, TEST_RUNNING_KIND),
+            Refusal::NameTaken => refused(StatusCode::CONFLICT, NAME_TAKEN, NAME_TAKEN_KIND),
             Refusal::LockUnavailable => refused(
                 StatusCode::SERVICE_UNAVAILABLE,
                 LOCK_UNAVAILABLE,
@@ -1106,7 +1166,8 @@ mod tests {
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::{env, fs, thread};
 
-    use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
+    use caudra_agent::embeddings::resolve_active_embedding_endpoint;
+    use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT, ProvidersConfig};
     use caudra_storage::paths::config_dir_path;
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
@@ -1153,6 +1214,8 @@ mod tests {
     const ACTIVE_NAME: &str = "active";
     const OPENAI_PRESET: &str = "openai";
     const LENT: &str = "tunnel";
+    const LENDER: &str = "hub-fingerprint";
+    const HUB_SOURCE: &str = "hub";
 
     /// An embedding server on loopback that answers every request with
     /// `status` and `body`, and hands over each request's authorization.
@@ -1294,12 +1357,20 @@ mod tests {
         }
 
         fn activate(&self, name: Option<&str>) -> (Reply, Value) {
+            self.choose(json!({ "active": name }))
+        }
+
+        fn activate_lent(&self, name: &str) -> (Reply, Value) {
+            self.choose(json!({ "active": name, "source": HUB_SOURCE }))
+        }
+
+        fn choose(&self, body: Value) -> (Reply, Value) {
             let revision = self.revision();
             self.write(
                 Method::PUT,
                 &class_path(EMBEDDINGS_CLASS),
                 Some(&revision),
-                Some(json!({ "active": name })),
+                Some(body),
             )
         }
 
@@ -1807,6 +1878,7 @@ mod tests {
         fn lent_endpoints(&self) -> LentEndpoints {
             let lending = *self.lending.lock().unwrap_or_else(PoisonError::into_inner);
             LentEndpoints {
+                hub: LENDER.to_owned(),
                 decisions: Vec::new(),
                 embeddings: lending
                     .then(|| Lent {
@@ -1866,7 +1938,7 @@ mod tests {
         let hub = Arc::new(LendingHub::lending(endpoint));
         install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
 
-        let (chosen, _) = node.activate(Some(LENT));
+        let (chosen, _) = node.activate_lent(LENT);
         let (tested, result) = node.test(LENT, None);
         let (renamed, refusal) = node.save(LENT, draft(&base_url, None));
 
@@ -1878,6 +1950,7 @@ mod tests {
         assert_eq!(row["problem"], Value::Null);
         assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
         assert_eq!(list[EMBEDDINGS_CLASS]["active"], LENT);
+        assert_eq!(list[EMBEDDINGS_CLASS]["active_source"], HUB_SOURCE);
         assert_eq!(list[EMBEDDINGS_CLASS].get("lapsed"), None);
         assert_eq!(tested.status, StatusCode::OK, "{}", tested.body);
         assert_eq!(result["outcome"], "passed");
@@ -1933,6 +2006,52 @@ mod tests {
         assert_ne!(result["outcome"], "passed", "{}", tested.body);
         assert!(reached.try_recv().is_err());
         assert!(!tested.body.contains(CANARY), "{}", tested.body);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// The hub's endpoint stays the hub's once chosen: an endpoint of the
+    /// node's own that takes its name later turns the class off with
+    /// `name_taken` rather than send the node's traffic to it, and the hub's
+    /// can no longer be chosen while the node's own holds the name.
+    #[test]
+    fn a_hub_endpoint_whose_name_the_node_takes_later_turns_its_class_off() {
+        if !own_config("a_hub_endpoint_whose_name_the_node_takes_later_turns_its_class_off") {
+            return;
+        }
+        let node = Node::start();
+        let (lent_url, lent_requests) = embedding_server(200, VECTOR);
+        let (own_url, _) = embedding_server(200, VECTOR);
+        let mut endpoint = EmbeddingEndpointDef {
+            protocol: EmbeddingProtocol::OpenAI,
+            base_url: lent_url,
+            model: MODEL.to_owned(),
+            dimensions: None,
+            api_key_env: None,
+            allow_http: None,
+        }
+        .resolve(LENT)
+        .unwrap();
+        endpoint.lent = true;
+        install_hub_credentials(Arc::new(LendingHub::lending(endpoint)) as Arc<dyn HubCredentials>);
+        let (chosen, _) = node.activate_lent(LENT);
+        assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
+
+        write_providers(&format!(
+            "[embeddings.{LENT}]\nprotocol = \"openai\"\nbase_url = \"{own_url}\"\nmodel = \"{MODEL}\"\n"
+        ));
+        let list = node.list();
+        let (again, refusal) = node.activate_lent(LENT);
+        let resolved =
+            resolve_active_embedding_endpoint(&node.server.state_dir, ProvidersConfig::load)
+                .unwrap();
+
+        assert_eq!(list[EMBEDDINGS_CLASS]["active"], LENT);
+        assert_eq!(list[EMBEDDINGS_CLASS]["active_source"], HUB_SOURCE);
+        assert_eq!(lapsed_reason(&list), NAME_TAKEN_REASON);
+        assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+        assert_eq!(refusal[KIND_FIELD], NAME_TAKEN_KIND);
+        assert_eq!(resolved, None);
+        assert!(lent_requests.try_recv().is_err());
         println!("{OWN_CONFIG_DONE}");
     }
 }

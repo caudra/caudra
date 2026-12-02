@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
-import { MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
+import { MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, type Choice, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
 import { changedNotice, NOW_IN_USE, refusalOf, refusedPlainHttp, refusedStale, REMOVED, SAVED, TURNED_OFF, type TestState } from "@/models/form"
 import { useApp } from "@/store"
 
@@ -70,8 +70,8 @@ export function useNodeModels(node: NodeId) {
     }
   }
 
-  const activate = async (kind: ModelClass, name: string | null) => {
-    const error = await write(kind, name === null ? TURNED_OFF : NOW_IN_USE, (at) => client.activate(node, at, kind, name))
+  const activate = async (kind: ModelClass, choice: Choice | null) => {
+    const error = await write(kind, choice === null ? TURNED_OFF : NOW_IN_USE, (at) => client.activate(node, at, kind, choice))
     if (error !== null) setFailure(refusalOf(error))
   }
 

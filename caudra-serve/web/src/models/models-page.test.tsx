@@ -279,7 +279,7 @@ test("Reload closes the form when the endpoint it edits is gone", async () => {
 
 test("a model the hub lends is marked as the hub's, offers no edit or remove, and its class says why it is off once the lease ends", async () => {
   const lent: Endpoint = { ...LOCAL, name: LENT, base_url: "https://judge.example/v1", key: "hub", source: "hub", problem: LEASE_ENDED }
-  const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["openai"]), active: LENT, lapsed: { name: LENT, reason: "lease_ended" }, endpoints: [lent] } }
+  const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["openai"]), active: LENT, active_source: "hub", lapsed: { name: LENT, reason: "lease_ended" }, endpoints: [lent] } }
   await mount(undefined, OPERATIONS, () => reply)
 
   const row = card(LENT)
@@ -290,6 +290,25 @@ test("a model the hub lends is marked as the hub's, offers no edit or remove, an
   expect(testId("model-edit")).toBeNull()
   expect(testId("model-remove")).toBeNull()
   expect(testId("model-stop")).not.toBeNull()
+})
+
+test("using a model the hub lends chooses the hub's, never one of the node's by that name", async () => {
+  const lent: Endpoint = { ...LOCAL, name: LENT, key: "hub", source: "hub" }
+  const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["openai"]), endpoints: [lent] } }
+  const { writes } = await mount(({ path }) => (path === classPath(GPU, "decisions") ? Response.json({ revision: CHANGED_REVISION, active: LENT, active_source: "hub", applies: "now" }) : undefined), OPERATIONS, () => reply)
+
+  await menuAction(card(LENT), "model-use")
+
+  expect(writes()).toEqual([{ path: classPath(GPU, "decisions"), method: "PUT", ifMatch: `"${REVISION}"`, body: { active: LENT, source: "hub" } }])
+})
+
+test("a hub's model whose name the node took for one of its own turns the class off, and the node's own is not shown in use", async () => {
+  const reply: ModelsReply = { ...REPLY, embeddings: { ...REPLY.embeddings, active: LOCAL.name, active_source: "hub", lapsed: { name: LOCAL.name, reason: "name_taken" } } }
+  await mount(undefined, OPERATIONS, () => reply)
+
+  expect(testId("models-lapsed-embeddings")?.textContent).toBe(LAPSED_NOTICES.name_taken(LOCAL.name))
+  expect(testId("models-active-embeddings")?.textContent).toBe(OFF)
+  expect(testId("model-in-use", card(LOCAL.name))).toBeNull()
 })
 
 test("a chosen model neither the node nor its hub defines turns its class off and the picker says Off", async () => {

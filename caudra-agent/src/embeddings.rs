@@ -6,6 +6,7 @@ use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef, Embeddi
 use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersConfig, ProvidersFileError};
 use caudra_providers::embeddings::{EmbeddingClient, EmbeddingError, EmbeddingProbe, TEST_TIMEOUT};
+use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::auth::load_embedding_credentials;
 use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
 use caudra_storage::{StateDir, StorageError};
@@ -62,24 +63,30 @@ pub fn named_embedding_endpoint(
         .ok_or_else(|| EmbeddingsError::UnknownEndpoint(name.into()))
 }
 
-/// The active endpoint: the node's own of that name, else the one the
-/// managing hub lends now with its key. `providers` is only read when one is active. An
-/// active name neither defines answers `None` with a warning naming it.
+/// The active endpoint: the node's own of that name, or the one the hub it
+/// was chosen from lends now with its key, never the other. `providers` is
+/// only read when one is active. An active endpoint that is not used now
+/// answers `None` with a warning naming it and why.
 pub fn resolve_active_embedding_endpoint(
     state_dir: &StateDir,
     providers: impl FnOnce() -> ProvidersConfig,
 ) -> Result<Option<EmbeddingEndpoint>, EmbeddingsError> {
-    let Some(name) = ACTIVE_EMBEDDING_ENDPOINT.read(state_dir) else {
-        return Ok(None);
-    };
-    let endpoint = match resolve_embedding_endpoint(&providers(), &name)? {
-        Some(own) => Some(own),
-        None => named_endpoints::lent_in_use::<EmbeddingEndpoints>(&name),
-    };
-    if endpoint.is_none() {
-        warn!(endpoint = %name, "active embedding endpoint is neither in providers.toml nor lent by a hub with its key; none is active");
-    }
-    Ok(endpoint)
+    Ok(match ACTIVE_EMBEDDING_ENDPOINT.selection(state_dir) {
+        Some(EndpointSelection::Own(name)) => {
+            let own = resolve_embedding_endpoint(&providers(), &name)?;
+            if own.is_none() {
+                warn!(endpoint = %name, "active embedding endpoint is not in providers.toml; none is active");
+            }
+            own
+        }
+        Some(EndpointSelection::Hub { hub, name }) => {
+            let defined_here = providers().embeddings.contains_key(&name);
+            named_endpoints::hub_selection::<EmbeddingEndpoints>(&hub, &name, defined_here)
+                .inspect_err(|lapse| warn!(endpoint = %name, %hub, ?lapse, "the hub's active embedding endpoint is not used now; none is active"))
+                .ok()
+        }
+        None => None,
+    })
 }
 
 /// The key `endpoint` sends: for one the hub lends, its lease alone, else

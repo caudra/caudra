@@ -1,5 +1,5 @@
 import { Refused } from "@/lib/api"
-import type { Endpoint, EndpointDraft, KeyState, Lapsed, ModelClass, Preset, Tested } from "@/models/api"
+import type { ClassReply, Endpoint, EndpointDraft, KeyState, Lapsed, ModelClass, Preset, Tested } from "@/models/api"
 import type { Applies } from "@/settings/api"
 
 const STALE_STATUS = 412
@@ -18,10 +18,13 @@ export const CLASS_EMPTY: Record<ModelClass, string> = {
   embeddings: "No embedding model yet, so nothing on this node turns text into vectors.",
 }
 export const KEY_LABELS: Record<KeyState, string> = { stored: "Key saved", env: "Key from environment", hub: "Key leased from hub", none: "No key" }
+/** Whether `endpoint` is the one chosen for its class: the same name from the same source. */
+export const isChosen = (reply: ClassReply, endpoint: Endpoint) => reply.active === endpoint.name && (reply.active_source ?? "own") === endpoint.source
 /** Why a class is off although a model is chosen for it. */
 export const LAPSED_NOTICES: Record<Lapsed["reason"], (name: string) => string> = {
   lease_ended: (name) => `Off: the hub's key lease for ${name} ended, so the node uses none of these models until the hub lends the key again.`,
   missing: (name) => `Off: ${name} is chosen, but neither this node nor its hub defines it any more. Choose another model, or Off.`,
+  name_taken: (name) => `Off: ${name} was chosen from the hub, but this node now has a model of its own named ${name}, so it uses neither. Choose one, or Off.`,
 }
 export const SAVED = "Saved."
 export const NOW_IN_USE = "Now in use."

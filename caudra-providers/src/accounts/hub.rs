@@ -228,6 +228,11 @@ pub trait HubCredentials: Send + Sync {
     fn lent_key(&self, _class: ModelClass, _name: &str, _definition: &str) -> Option<String> {
         None
     }
+
+    /// Screens what the hub lends again against this machine's own
+    /// endpoints, after its `providers.toml` may have changed, and tells the
+    /// hub of a name now taken.
+    fn rescreen(&self) {}
 }
 
 /// A decision or embedding endpoint the managing hub lends, as this process
@@ -241,8 +246,10 @@ pub struct Lent<E> {
     pub definition: String,
 }
 
+/// What the hub `hub` lends now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LentEndpoints {
+    pub hub: String,
     pub decisions: Vec<Lent<DecisionEndpoint>>,
     pub embeddings: Vec<Lent<EmbeddingEndpoint>>,
 }
@@ -252,6 +259,13 @@ pub fn lent_endpoints() -> LentEndpoints {
     hub_credentials()
         .map(|hub| hub.lent_endpoints())
         .unwrap_or_default()
+}
+
+/// [`HubCredentials::rescreen`] of the installed one.
+pub fn rescreen_lent() {
+    if let Some(hub) = hub_credentials() {
+        hub.rescreen();
+    }
 }
 
 /// The key the hub leases now for `class`'s lent endpoint `name`, as

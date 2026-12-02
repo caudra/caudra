@@ -89,8 +89,9 @@ mod tests {
     };
     use caudra_storage::StateDir;
     use caudra_storage::accounts::{AccountName, StoredAccountHealth};
+    use caudra_storage::active_endpoint::EndpointSelection;
     use caudra_storage::auth::save_decision_credentials;
-    use caudra_storage::decisions::persist_active_decision_endpoint;
+    use caudra_storage::decisions::ACTIVE_DECISION_ENDPOINT;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -100,6 +101,7 @@ mod tests {
     use crate::decisions::{Decisions, resolve_active_decisions};
 
     const NAME: &str = "tunnel";
+    const HUB: &str = "hub-fingerprint";
     const MODEL: &str = "jev-lent";
     const HUB_KEY: &str = "hub-key-canary";
     const LOCAL_KEY: &str = "local-key-canary";
@@ -140,6 +142,7 @@ mod tests {
 
         fn lent_endpoints(&self) -> LentEndpoints {
             LentEndpoints {
+                hub: HUB.to_owned(),
                 decisions: vec![Lent {
                     endpoint: self.endpoint.clone(),
                     keyed: true,
@@ -185,7 +188,13 @@ mod tests {
         let root = TempDir::new().unwrap();
         let dir = StateDir::from_path(root.path().into());
         save_decision_credentials(&dir, NAME, LOCAL_KEY).unwrap();
-        persist_active_decision_endpoint(&dir, Some(NAME)).unwrap();
+        let chosen = EndpointSelection::Hub {
+            hub: HUB.to_owned(),
+            name: NAME.to_owned(),
+        };
+        ACTIVE_DECISION_ENDPOINT
+            .persist_selection(&dir, Some(&chosen))
+            .unwrap();
 
         let config =
             resolve_active_decisions(&DecisionsConfig::default(), &dir, ProvidersConfig::default)

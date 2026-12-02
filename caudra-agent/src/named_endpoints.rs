@@ -12,9 +12,11 @@ use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
 use caudra_config::named_endpoint::{ApiKey, KeySource, ModelClass};
 use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile, ProvidersFileError};
-use caudra_providers::accounts::hub::{Lent, LentEndpoints, lent_endpoints, lent_key};
+use caudra_providers::accounts::hub::{
+    Lent, LentEndpoints, lent_endpoints, lent_key, rescreen_lent,
+};
 use caudra_storage::active_endpoint::{
-    ActiveEndpoint, advance_key_generation, key_generation, lock_endpoints,
+    ActiveEndpoint, EndpointSelection, advance_key_generation, key_generation, lock_endpoints,
 };
 use caudra_storage::auth::{
     delete_decision_credentials, delete_embedding_credentials, load_decision_credentials,
@@ -64,6 +66,22 @@ pub enum EndpointsError {
     Lock(#[source] StorageError),
     #[error("the hub holds no key lease for its {class} endpoint `{name}` now, so it is not used")]
     LeaseEnded { class: &'static str, name: String },
+    #[error(
+        "this machine has a {class} endpoint named `{name}` of its own, so the hub's is not used"
+    )]
+    NameTaken { class: &'static str, name: String },
+}
+
+/// Why the endpoint chosen for a class is not used now, which leaves the
+/// class off rather than use another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lapse {
+    /// Neither this machine nor the hub it was chosen from defines it.
+    Missing,
+    /// The hub lends it, but this machine has one of its own by that name.
+    NameTaken,
+    /// The hub lends it, but holds no key lease for it now.
+    LeaseEnded,
 }
 
 /// A class of named endpoints: its `providers.toml` table, where its keys
@@ -246,32 +264,32 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn active<C: EndpointClass>(&self) -> Option<&str> {
+    pub fn active<C: EndpointClass>(&self) -> Option<&EndpointSelection> {
         self.rows.active::<C>()
     }
 }
 
 /// The rows a revision covers beside `providers.toml`.
 struct Rows {
-    decisions: Option<String>,
-    embeddings: Option<String>,
+    decisions: Option<EndpointSelection>,
+    embeddings: Option<EndpointSelection>,
     key_generation: u64,
 }
 
 impl Rows {
     fn read(dir: &StateDir) -> Self {
         Self {
-            decisions: ACTIVE_DECISION_ENDPOINT.read(dir),
-            embeddings: ACTIVE_EMBEDDING_ENDPOINT.read(dir),
+            decisions: ACTIVE_DECISION_ENDPOINT.selection(dir),
+            embeddings: ACTIVE_EMBEDDING_ENDPOINT.selection(dir),
             key_generation: key_generation(dir),
         }
     }
 
-    fn active<C: EndpointClass>(&self) -> Option<&str> {
+    fn active<C: EndpointClass>(&self) -> Option<&EndpointSelection> {
         if C::CLASS == DecisionEndpoints::CLASS {
-            self.decisions.as_deref()
+            self.decisions.as_ref()
         } else {
-            self.embeddings.as_deref()
+            self.embeddings.as_ref()
         }
     }
 
@@ -284,7 +302,7 @@ impl Rows {
         }
         for active in [&self.decisions, &self.embeddings] {
             hasher.update(SEPARATOR);
-            hasher.update(active.as_deref().unwrap_or_default());
+            hasher.update(active.as_ref().map(ToString::to_string).unwrap_or_default());
         }
         hasher.update(SEPARATOR);
         hasher.update(self.key_generation.to_le_bytes());
@@ -298,8 +316,10 @@ impl Rows {
     }
 }
 
-/// The endpoints and the revision a remote editor names them at.
+/// The endpoints and the revision a remote editor names them at, once what
+/// the hub lends was screened again against them.
 pub fn snapshot(state_dir: &StateDir) -> Result<Snapshot, EndpointsError> {
+    rescreen_lent();
     let _locked = lock(state_dir, Locking::BestEffort)?;
     let file = ProvidersFile::load()?;
     let rows = Rows::read(state_dir);
@@ -342,8 +362,8 @@ pub fn remove<C: EndpointClass>(
     })
 }
 
-/// Makes `name` the one of its class in use once it resolves, one of its
-/// own or one the hub lends now, or none.
+/// Makes this machine's own `name` the one of its class in use once it
+/// resolves, or none.
 pub fn activate<C: EndpointClass>(
     state_dir: &StateDir,
     expected: Option<&str>,
@@ -351,17 +371,62 @@ pub fn activate<C: EndpointClass>(
     name: Option<&str>,
 ) -> Result<Committed<Option<C::Endpoint>>, EndpointsError> {
     edit(state_dir, expected, locking, |file| {
-        let endpoint = name
-            .map(|name| {
-                usable::<C>(file, name).or_else(|unusable| match (&unusable, lent::<C>(name)) {
-                    (EndpointsError::Unknown { .. }, Some(lent)) => Ok(lent.endpoint),
-                    _ => Err(unusable),
-                })
-            })
-            .transpose()?;
+        let endpoint = name.map(|name| usable::<C>(file, name)).transpose()?;
         persist_active::<C>(state_dir, name)?;
         Ok(endpoint)
     })
+}
+
+/// Makes the endpoint the managing hub lends as `name` the one of its
+/// class in use, kept as the hub's, so it never resolves to one of this
+/// machine's that takes the name later. Refused while this machine has
+/// one of its own by that name.
+pub fn activate_lent<C: EndpointClass>(
+    state_dir: &StateDir,
+    expected: Option<&str>,
+    locking: Locking,
+    name: &str,
+) -> Result<Committed<C::Endpoint>, EndpointsError> {
+    edit(state_dir, expected, locking, |file| {
+        if file.endpoints::<C::Def>().contains_key(name) {
+            return Err(name_taken::<C>(name));
+        }
+        let (hub, lent) = lent_with_hub::<C>(name).ok_or_else(|| EndpointsError::Unknown {
+            class: C::CLASS,
+            name: name.to_owned(),
+        })?;
+        let selection = EndpointSelection::Hub {
+            hub,
+            name: name.to_owned(),
+        };
+        C::ACTIVE
+            .persist_selection(state_dir, Some(&selection))
+            .map_err(|source| EndpointsError::ActiveRow {
+                class: C::CLASS,
+                source,
+            })?;
+        Ok(lent.endpoint)
+    })
+}
+
+/// The endpoint the hub `hub` lends as `name`, as a selection of it is
+/// used now: only from that hub, never while this machine defines `name`
+/// itself (`defined_here`), and only while its key, if it has one, is
+/// leased. Otherwise why it is not used.
+pub fn hub_selection<C: EndpointClass>(
+    hub: &str,
+    name: &str,
+    defined_here: bool,
+) -> Result<C::Endpoint, Lapse> {
+    if defined_here {
+        return Err(Lapse::NameTaken);
+    }
+    let lent = lent_with_hub::<C>(name)
+        .filter(|(lender, _)| lender == hub)
+        .map(|(_, lent)| lent)
+        .ok_or(Lapse::Missing)?;
+    leased_key::<C>(&lent).map_err(|_| Lapse::LeaseEnded)?;
+    Ok(lent.endpoint)
 }
 
 /// The endpoint a test of `name` as saved calls, with its references
@@ -426,14 +491,20 @@ pub fn persist_active<C: EndpointClass>(
         })
 }
 
-/// [`persist_active`] from a process that holds no lock yet, such as the
-/// terminal UI switching endpoints.
+/// Remembers `selection` as the one of its class in use, or none, from a
+/// process that holds no lock yet, such as the terminal UI switching
+/// endpoints.
 pub fn switch_active<C: EndpointClass>(
     state_dir: &StateDir,
-    name: Option<&str>,
+    selection: Option<&EndpointSelection>,
 ) -> Result<(), EndpointsError> {
     let _locked = lock(state_dir, Locking::BestEffort)?;
-    persist_active::<C>(state_dir, name)
+    C::ACTIVE
+        .persist_selection(state_dir, selection)
+        .map_err(|source| EndpointsError::ActiveRow {
+            class: C::CLASS,
+            source,
+        })
 }
 
 /// Runs `change` on `providers.toml` under the lock, once the endpoints are
@@ -495,8 +566,9 @@ fn save_in<C: EndpointClass>(
         return Err(failed);
     }
     *file = changed;
-    let active = match C::ACTIVE.read(state_dir) {
-        Some(active) if active == name => true,
+    rescreen_lent();
+    let active = match C::ACTIVE.selection(state_dir) {
+        Some(EndpointSelection::Own(active)) if active == name => true,
         current
             if (added && C::NEW_REPLACES_ACTIVE)
                 || (current.is_none() && !C::NEW_REPLACES_ACTIVE) =>
@@ -535,6 +607,7 @@ fn remove_in<C: EndpointClass>(
         return Err(failed);
     }
     *file = changed;
+    rescreen_lent();
     let deactivated = C::ACTIVE.read(state_dir).as_deref() == Some(name);
     if deactivated {
         persist_active::<C>(state_dir, None)?;
@@ -624,9 +697,17 @@ fn roll_back(
 
 /// The endpoint `name` of the class that the managing hub lends now.
 pub fn lent<C: EndpointClass>(name: &str) -> Option<Lent<C::Endpoint>> {
-    C::lent_of(lent_endpoints())
+    lent_with_hub::<C>(name).map(|(_, lent)| lent)
+}
+
+/// [`lent`], with the hub that lends it.
+fn lent_with_hub<C: EndpointClass>(name: &str) -> Option<(String, Lent<C::Endpoint>)> {
+    let lent = lent_endpoints();
+    let hub = lent.hub.clone();
+    C::lent_of(lent)
         .into_iter()
         .find(|lent| C::name_of(&lent.endpoint) == name)
+        .map(|lent| (hub, lent))
 }
 
 /// The endpoint `name` the hub lends now, while it can be called: keyless,
@@ -667,6 +748,13 @@ fn leased_key<C: EndpointClass>(
             })
         })
         .ok_or_else(|| lease_ended::<C>(name))
+}
+
+fn name_taken<C: EndpointClass>(name: &str) -> EndpointsError {
+    EndpointsError::NameTaken {
+        class: C::CLASS,
+        name: name.to_owned(),
+    }
 }
 
 fn lease_ended<C: EndpointClass>(name: &str) -> EndpointsError {
