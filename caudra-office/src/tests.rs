@@ -1,0 +1,342 @@
+use std::io::{Cursor, Read, Write};
+
+use test_case::test_case;
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
+
+use super::*;
+
+/// Made with LibreOffice 26.8.3 from `review.fodt`: two comments, one insertion, one deletion.
+const REVIEW: &[u8] = include_bytes!("../fixtures/review.docx");
+/// Made with LibreOffice 26.8.3 from `rich.fodt`, as DOCX and as Word 97: headings, lists, a
+/// table, an image, notes and a link.
+const RICH_DOCX: &[u8] = include_bytes!("../fixtures/rich.docx");
+const RICH_DOC: &[u8] = include_bytes!("../fixtures/rich.doc");
+/// Made with python-pptx 1.0.2: four slides with nested bullets, a table, a picture and notes.
+const DECK: &[u8] = include_bytes!("../fixtures/deck.pptx");
+/// Made with LibreOffice 26.8.3 from `sheet.fods`, as XLSX and as Excel 97: formulas, a reference
+/// to another sheet, a cell comment, a date and a percentage.
+const SHEET_XLSX: &[u8] = include_bytes!("../fixtures/sheet.xlsx");
+const SHEET_XLS: &[u8] = include_bytes!("../fixtures/sheet.xls");
+/// Apache POI's test data, under the Apache License 2.0: `test-data/document/delins.docx`, made
+/// with Microsoft Word, with 32 insertions and 4 deletions.
+const POI_DELINS: &[u8] = include_bytes!("../fixtures/poi-delins.docx");
+/// Apache POI's test data, under the Apache License 2.0: `test-data/slideshow/basic_test_ppt_file.ppt`.
+const POI_PPT: &[u8] = include_bytes!("../fixtures/poi-basic-test.ppt");
+const REVIEW_MARKDOWN: &str = "# Contract Draft
+
+The parties agree to the terms below.{++ INSERTEDSENTENCE Payment is due within thirty days.++}{>>inserted by Alice Editor, 2026-11-30<<}
+
+Termination: {--DELETEDCLAUSE the vendor may terminate at will--}{>>deleted by Bob Reviewer, 2026-11-30<<}either party may terminate with notice.
+
+The fee is {==EUR 4,000==}{>>Carol Counsel: COMMENTBODY Please confirm this amount with finance.<<} per month.
+
+Governing law is Portugal.{>>Dan Partner: SECONDCOMMENT Is this the right jurisdiction?<<}";
+const REVIEW_TEXT: &str = "Contract Draft
+The parties agree to the terms below.{++ INSERTEDSENTENCE Payment is due within thirty days.++}{>>inserted by Alice Editor, 2026-11-30<<}
+Termination: {--DELETEDCLAUSE the vendor may terminate at will--}{>>deleted by Bob Reviewer, 2026-11-30<<}either party may terminate with notice.
+The fee is {==EUR 4,000==}{>>Carol Counsel: COMMENTBODY Please confirm this amount with finance.<<} per month.
+Governing law is Portugal.{>>Dan Partner: SECONDCOMMENT Is this the right jurisdiction?<<}";
+const DOCUMENT_PART: &str = "word/document.xml";
+const COMMENTS_PART: &str = "word/comments.xml";
+const COMMENTS_EXTENDED_PART: &str = "word/commentsExtended.xml";
+const WORD_NAMESPACES: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml""#;
+/// Carol's comment on the fee, answered by Ben, and Dan's on the governing law.
+const THREADED_COMMENTS: &str = r#"<w:comment w:id="0" w:author="Carol Counsel"><w:p w14:paraId="0A000001"><w:r><w:t>Please confirm</w:t></w:r></w:p><w:p w14:paraId="0A000002"><w:r><w:t xml:space="preserve">with   finance.</w:t></w:r></w:p></w:comment><w:comment w:id="1" w:author="Dan Partner"><w:p w14:paraId="0A000003"><w:r><w:t>Right jurisdiction?</w:t></w:r></w:p></w:comment><w:comment w:id="2" w:author="Ben Ode"><w:p w14:paraId="0A000004"><w:r><w:t>Finance agreed &amp; signed.</w:t></w:r></w:p></w:comment>"#;
+const REPLY: &str = r#"<w15:commentEx w15:paraId="0A000004" w15:paraIdParent="0A000002"/>"#;
+const THREADED_FEE: &str = "The fee is {==EUR 4,000==}{>>Carol Counsel: Please confirm with finance.<<}{>>Ben Ode (reply): Finance agreed & signed.<<} per month.";
+const RICH_TITLE: &str = "Quarterly Operations Report";
+const NOT_OFFICE: &[u8] = b"<html>not a document</html>";
+
+fn markdown(bytes: &[u8], format: Format) -> String {
+    convert(bytes.to_vec(), format, Output::Markdown).unwrap()
+}
+
+/// `base` with each part of `parts` holding what it gives, added where `base` has no such part.
+fn with_parts(base: &[u8], parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = ZipArchive::new(Cursor::new(base)).unwrap();
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let entry = archive.by_index_raw(index).unwrap();
+        if !parts.iter().any(|(name, _)| *name == entry.name().unwrap()) {
+            writer.raw_copy_file(entry).unwrap();
+        }
+    }
+    for (name, bytes) in parts {
+        writer
+            .start_file(*name, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+/// The main part of [`REVIEW`].
+fn review_document() -> String {
+    let mut archive = ZipArchive::new(Cursor::new(REVIEW)).unwrap();
+    let mut document = String::new();
+    archive
+        .by_name(DOCUMENT_PART)
+        .unwrap()
+        .read_to_string(&mut document)
+        .unwrap();
+    document
+}
+
+#[test_case(Output::Markdown, REVIEW_MARKDOWN ; "markdown")]
+#[test_case(Output::Text, REVIEW_TEXT ; "text")]
+fn tracked_changes_and_comments_show_where_they_are(output: Output, expected: &str) {
+    assert_eq!(
+        convert(REVIEW.to_vec(), Format::Docx, output).unwrap(),
+        expected
+    );
+}
+
+#[test_case(REVIEW, Review { comments: 2, insertions: 1, deletions: 1, formatting_changes: 0 } ; "libreoffice")]
+#[test_case(POI_DELINS, Review { comments: 0, insertions: 32, deletions: 4, formatting_changes: 46 } ; "word")]
+fn info_counts_comments_and_tracked_changes(docx: &[u8], expected: Review) {
+    assert_eq!(
+        info(docx.to_vec(), Format::Docx).unwrap().review,
+        Some(expected)
+    );
+}
+
+/// Word splits one edit into an insertion per run; each reads as one change with one note.
+#[test]
+fn neighbouring_changes_by_one_person_read_as_one() {
+    let markdown = markdown(POI_DELINS, Format::Docx);
+    assert!(
+        markdown
+            .contains("{++March 2009: Apache Tika Release++}{>>inserted by pavel, 2009-07-24<<}\n"),
+        "{markdown}"
+    );
+    assert_eq!(markdown.matches("{--").count(), 2, "{markdown}");
+}
+
+#[test]
+fn a_reply_follows_the_comment_it_answers() {
+    let comments = format!("<w:comments {WORD_NAMESPACES}>{THREADED_COMMENTS}</w:comments>");
+    let extended = format!("<w15:commentsEx {WORD_NAMESPACES}>{REPLY}</w15:commentsEx>");
+    let docx = with_parts(
+        REVIEW,
+        &[
+            (COMMENTS_PART, comments.as_bytes()),
+            (COMMENTS_EXTENDED_PART, extended.as_bytes()),
+        ],
+    );
+    let markdown = markdown(&docx, Format::Docx);
+    assert!(markdown.contains(THREADED_FEE), "{markdown}");
+    assert_eq!(
+        info(docx, Format::Docx).unwrap().review.unwrap().comments,
+        3
+    );
+}
+
+#[test]
+fn a_comment_whose_place_does_not_show_follows_the_document() {
+    let document = review_document().replace(r#"<w:commentRangeStart w:id="0"/>"#, "");
+    let document = document.replace(r#"<w:commentRangeEnd w:id="0"/>"#, "");
+    let document = document.replace(r#"<w:commentReference w:id="0"/>"#, "");
+    let docx = with_parts(REVIEW, &[(DOCUMENT_PART, document.as_bytes())]);
+    let markdown = markdown(&docx, Format::Docx);
+    assert!(
+        markdown.ends_with(
+            "\n\n{>>Carol Counsel: COMMENTBODY Please confirm this amount with finance.<<}"
+        ),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("The fee is EUR 4,000 per month."),
+        "{markdown}"
+    );
+}
+
+#[test_case(RICH_DOCX, Format::Docx, "# Quarterly Operations Report\n" ; "docx")]
+#[test_case(RICH_DOC, Format::Doc, "# Quarterly Operations Report\n" ; "doc")]
+#[test_case(DECK, Format::Pptx, "## SLIDEONE Launch Plan\n" ; "pptx")]
+#[test_case(POI_PPT, Format::Ppt, "### This is a test title\n" ; "ppt")]
+#[test_case(SHEET_XLSX, Format::Xlsx, "| Apples | 3 | 1.5 | 4.5 |\n" ; "xlsx")]
+#[test_case(SHEET_XLS, Format::Xls, "| Apples | 3 | 1.5 | 4.5 |\n" ; "xls")]
+fn each_format_converts_to_markdown(bytes: &[u8], format: Format, headline: &str) {
+    let markdown = markdown(bytes, format);
+    assert!(markdown.contains(headline), "{markdown}");
+}
+
+#[test_case(RICH_DOCX, Format::Docx, (None, None) ; "docx")]
+#[test_case(DECK, Format::Pptx, (Some(4), None) ; "pptx")]
+#[test_case(POI_PPT, Format::Ppt, (Some(2), None) ; "ppt")]
+#[test_case(SHEET_XLSX, Format::Xlsx, (None, Some(2)) ; "xlsx")]
+#[test_case(SHEET_XLS, Format::Xls, (None, Some(2)) ; "xls")]
+fn info_counts_slides_and_sheets(
+    bytes: &[u8],
+    format: Format,
+    expected: (Option<usize>, Option<usize>),
+) {
+    let info = info(bytes.to_vec(), format).unwrap();
+    assert_eq!(
+        (info.format, info.slides, info.sheets),
+        (format, expected.0, expected.1)
+    );
+}
+
+#[test]
+fn info_gives_a_docx_files_metadata() {
+    let info = info(POI_DELINS.to_vec(), Format::Docx).unwrap();
+    assert_eq!(
+        (info.pages, info.metadata.author.as_deref()),
+        (Some(1), Some("pavel"))
+    );
+    let rich = info_title(RICH_DOCX, Format::Docx);
+    assert_eq!(rich.as_deref(), Some(RICH_TITLE));
+}
+
+fn info_title(bytes: &[u8], format: Format) -> Option<String> {
+    info(bytes.to_vec(), format).unwrap().metadata.title
+}
+
+#[test_case(RICH_DOCX, Some("docx"), Ok(Format::Docx) ; "docx")]
+#[test_case(RICH_DOCX, None, Ok(Format::Docx) ; "docx_without_an_extension")]
+#[test_case(RICH_DOCX, Some("doc"), Ok(Format::Docx) ; "docx_named_doc")]
+#[test_case(RICH_DOC, None, Ok(Format::Doc) ; "doc_without_an_extension")]
+#[test_case(DECK, Some("PPTX"), Ok(Format::Pptx) ; "pptx_in_capitals")]
+#[test_case(DECK, None, Ok(Format::Pptx) ; "pptx_without_an_extension")]
+#[test_case(POI_PPT, None, Ok(Format::Ppt) ; "ppt_without_an_extension")]
+#[test_case(SHEET_XLSX, Some("xlsm"), Ok(Format::Xlsx) ; "xlsx_named_xlsm")]
+#[test_case(SHEET_XLS, Some("doc"), Ok(Format::Xls) ; "xls_named_doc")]
+#[test_case(NOT_OFFICE, Some("docx"), Err(OfficeError::NotOffice) ; "not_office")]
+fn the_format_is_found_by_content_and_extension(
+    bytes: &[u8],
+    extension: Option<&str>,
+    expected: Result<Format, OfficeError>,
+) {
+    assert_eq!(Format::detect(bytes, extension), expected);
+}
+
+#[test]
+fn a_document_past_the_input_limit_is_refused() {
+    let bytes = vec![0; MAX_INPUT_BYTES as usize + 1];
+    assert_eq!(
+        convert(bytes, Format::Docx, Output::Markdown),
+        Err(OfficeError::TooLarge {
+            size: MAX_INPUT_BYTES + 1,
+            limit: MAX_INPUT_BYTES,
+        })
+    );
+}
+
+/// A small archive whose main part unpacks to more than a part may.
+#[test]
+fn a_zip_bomb_is_refused() {
+    let document = vec![b' '; MAX_PART_BYTES as usize + 1];
+    let docx = with_parts(REVIEW, &[(DOCUMENT_PART, &document)]);
+    assert!(docx.len() < document.len() / 100);
+    assert_eq!(
+        convert(docx, Format::Docx, Output::Markdown),
+        Err(OfficeError::PartTooLarge {
+            part: DOCUMENT_PART.to_owned(),
+            limit: MAX_PART_BYTES,
+        })
+    );
+}
+
+/// An archive whose entries declare more than the archive may unpack to together.
+#[test]
+fn entries_declaring_too_much_together_are_refused() {
+    let declared = (MAX_PART_BYTES as u32).to_le_bytes();
+    let entries: Vec<(String, &[u8])> = (0..MAX_UNPACKED_BYTES / MAX_PART_BYTES + 1)
+        .map(|entry| (format!("media/{entry}.bin"), &b"x"[..]))
+        .collect();
+    let parts: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), *bytes))
+        .collect();
+    let mut docx = with_parts(REVIEW, &parts);
+    for (name, _) in &entries {
+        declare_size(&mut docx, name, declared);
+    }
+    assert_eq!(
+        convert(docx, Format::Pptx, Output::Text),
+        Err(OfficeError::UnpackedTooLarge {
+            limit: MAX_UNPACKED_BYTES,
+        })
+    );
+}
+
+/// The central directory header's signature, and where its uncompressed size and name length are,
+/// and where its name starts.
+const CENTRAL_HEADER: &[u8] = b"PK\x01\x02";
+const CENTRAL_SIZE_AT: usize = 24;
+const CENTRAL_NAME_LENGTH_AT: usize = 28;
+const CENTRAL_NAME_AT: usize = 46;
+
+/// Sets the uncompressed size the central directory declares for the entry `name` of `archive`.
+fn declare_size(archive: &mut [u8], name: &str, size: [u8; 4]) {
+    let header = memmem::find_iter(archive, CENTRAL_HEADER)
+        .find(|&at| {
+            let length = u16::from_le_bytes([
+                archive[at + CENTRAL_NAME_LENGTH_AT],
+                archive[at + CENTRAL_NAME_LENGTH_AT + 1],
+            ]) as usize;
+            archive.get(at + CENTRAL_NAME_AT..at + CENTRAL_NAME_AT + length)
+                == Some(name.as_bytes())
+        })
+        .unwrap();
+    archive[header + CENTRAL_SIZE_AT..header + CENTRAL_SIZE_AT + size.len()].copy_from_slice(&size);
+}
+
+#[test]
+fn an_archive_with_too_many_entries_is_refused() {
+    let entries: Vec<String> = (0..MAX_ENTRIES)
+        .map(|entry| format!("media/{entry}"))
+        .collect();
+    let parts: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|name| (name.as_str(), &b""[..]))
+        .collect();
+    let docx = with_parts(REVIEW, &parts);
+    let Err(OfficeError::TooManyEntries { limit, .. }) = convert(docx, Format::Docx, Output::Text)
+    else {
+        panic!("an archive with too many entries was read");
+    };
+    assert_eq!(limit, MAX_ENTRIES);
+}
+
+#[test]
+fn markup_nested_too_deep_is_refused() {
+    let depth = MAX_XML_DEPTH + 1;
+    let document = format!(
+        "<w:document {WORD_NAMESPACES}>{}{}</w:document>",
+        "<w:body>".repeat(depth),
+        "</w:body>".repeat(depth)
+    );
+    let docx = with_parts(REVIEW, &[(DOCUMENT_PART, document.as_bytes())]);
+    assert_eq!(
+        convert(docx, Format::Docx, Output::Markdown),
+        Err(OfficeError::TooDeep {
+            part: DOCUMENT_PART.to_owned(),
+            limit: MAX_XML_DEPTH,
+        })
+    );
+}
+
+#[test_case("<!DOCTYPE w:document [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><w:document/>" ; "a_document_type")]
+#[test_case("<w:document><w:body>" ; "cut_short")]
+fn unreadable_markup_is_refused(document: &str) {
+    let docx = with_parts(REVIEW, &[(DOCUMENT_PART, document.as_bytes())]);
+    let refused = convert(docx, Format::Docx, Output::Markdown);
+    assert!(
+        matches!(refused, Err(OfficeError::Malformed(_))),
+        "{refused:?}"
+    );
+}
+
+#[test_case(NOT_OFFICE.to_vec(), Format::Docx ; "not_a_zip")]
+#[test_case(RICH_DOCX[..RICH_DOCX.len() / 2].to_vec(), Format::Docx ; "truncated_docx")]
+#[test_case(RICH_DOC[..RICH_DOC.len() / 2].to_vec(), Format::Doc ; "truncated_doc")]
+fn a_damaged_document_is_refused(bytes: Vec<u8>, format: Format) {
+    let refused = convert(bytes, format, Output::Markdown);
+    assert!(
+        matches!(refused, Err(OfficeError::Malformed(_))),
+        "{refused:?}"
+    );
+}

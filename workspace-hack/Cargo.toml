@@ -88,6 +88,7 @@ phf_shared = { version = "0.13" }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
 pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 rand = { version = "0.10" }
 read-fonts = { version = "0.39" }
@@ -218,6 +219,7 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
 quinn = { version = "0.11", default-features = false, features = ["futures-io", "runtime-tokio", "rustls-ring"] }
 quote = { version = "1" }
 rand = { version = "0.10" }
