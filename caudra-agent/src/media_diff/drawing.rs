@@ -53,7 +53,7 @@ const ELEMENTS: &str = "elements";
 const APP_STATE: &str = "appState";
 const BACKGROUND: &str = "viewBackgroundColor";
 /// The other changed fields a change names before it counts the rest.
-const MAX_NAMED_FIELDS: usize = 5;
+pub(super) const MAX_NAMED_FIELDS: usize = 5;
 const TURN: f64 = 360.0;
 const HALF_TURN: f64 = 180.0;
 const NONE: &str = "none";
@@ -345,20 +345,20 @@ fn details_of(old: &Fields, new: &Fields) -> Vec<Detail> {
     if differs(IMAGE_FILE) {
         details.push(Detail::Image);
     }
-    let mut others: Vec<&str> = Vec::new();
-    for field in old.keys().chain(new.keys()) {
-        if !known(field) && differs(field) && !others.contains(&field.as_str()) {
-            others.push(field);
-        }
-    }
-    if !others.is_empty() {
+    let only_new = new.keys().filter(|field| !old.contains_key(*field));
+    let mut others = old
+        .keys()
+        .chain(only_new)
+        .filter(|field| !known(field) && differs(field));
+    let fields: Vec<String> = others
+        .by_ref()
+        .take(MAX_NAMED_FIELDS)
+        .map(|field| capped(field))
+        .collect();
+    if !fields.is_empty() {
         details.push(Detail::Other {
-            fields: others
-                .iter()
-                .take(MAX_NAMED_FIELDS)
-                .map(|field| capped(field))
-                .collect(),
-            more: others.len().saturating_sub(MAX_NAMED_FIELDS),
+            fields,
+            more: others.count(),
         });
     }
     if differs(ORDER) {

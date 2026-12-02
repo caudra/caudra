@@ -13,6 +13,7 @@ const SHEET_VECTORS: &str = include_str!("testdata/sheet-compare.json");
 const NO_ELEMENT: &str = "Drawing: no element changed.";
 const NO_CELL: &str = "Workbook: no cell changed.";
 const MORE: &str = "… ";
+const WIDE_FIELDS: usize = 200_000;
 
 /// `value` with every number as a float, since the web writes `40` where Rust writes `40.0`.
 fn floats(value: Value) -> Value {
@@ -271,6 +272,36 @@ fn many_boxes(count: usize, label: &str) -> String {
         .map(|index| json!({"id": format!("e{index}"), "type": "rectangle", "text": label}))
         .collect();
     json!({"type": "excalidraw", "elements": elements}).to_string()
+}
+
+/// One element whose [`WIDE_FIELDS`] unknown fields all change, and as many again only the new
+/// side has: enough that comparing each field with every earlier one would outlast the test's
+/// deadline.
+#[test]
+fn a_wide_element_names_a_few_changed_fields_and_counts_the_rest() {
+    let side = |value: u8, extra: bool| {
+        let mut element = json!({"id": "wide", "type": "rectangle"});
+        let fields = element.as_object_mut().unwrap();
+        for index in 0..WIDE_FIELDS {
+            fields.insert(format!("f{index}"), json!(value));
+            if extra {
+                fields.insert(format!("g{index}"), json!(value));
+            }
+        }
+        let document = json!({"type": "excalidraw", "elements": [element]}).to_string();
+        drawing::parsed(document.as_bytes()).unwrap()
+    };
+
+    let changes = drawing::compare(Some(&side(0, false)), Some(&side(1, true)));
+
+    let [change] = changes.changes.as_slice() else {
+        panic!("{} changes", changes.changes.len())
+    };
+    let [drawing::Detail::Other { fields, more }] = change.details.as_slice() else {
+        panic!("{} details", change.details.len())
+    };
+    assert_eq!(fields.len(), drawing::MAX_NAMED_FIELDS);
+    assert_eq!(fields.len() + more, 2 * WIDE_FIELDS);
 }
 
 #[test]
