@@ -25,8 +25,7 @@ use gix::bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Mode, Stage};
 use gix::merge::blob::builtin_driver::text::Labels;
 use gix::merge::commit::Options as CommitMergeOptions;
-use gix::merge::tree::apply_index_entries::RemovalMode;
-use gix::merge::tree::{Conflict, Resolution, ResolutionFailure, TreatAsUnresolved};
+use gix::merge::tree::{Conflict, Outcome, Resolution, ResolutionFailure, TreatAsUnresolved};
 use gix::worktree::stack::state::attributes::Source as AttributeSource;
 use serde::Serialize;
 
@@ -127,6 +126,7 @@ impl Repo {
     /// How merging commit `head` into commit `base` would go.
     pub fn mergeability(&self, base: &str, head: &str) -> Result<Mergeability, ScmError> {
         let (mut repo, drivers) = self.merge_repository()?;
+        let side_labels = side_labels(base, head);
         let (base, head) = (commit_id(&repo, base)?, commit_id(&repo, head)?);
         let Some(merge_base) = repo.merge_base(base, head).map_err(read_error)? else {
             return Ok(Mergeability::Unrelated);
@@ -141,34 +141,17 @@ impl Repo {
             repo.compute_object_cache_size_for_tree_diffs(&checked_out),
         );
         let options = repo.tree_merge_options().map_err(read_error)?;
-        let mut merged = repo
-            .merge_commits(base, head, Labels::default(), options.into())
+        let merged = repo
+            .merge_commits(base, head, side_labels, options.into())
             .map_err(read_error)?
             .tree_merge;
         let driven = driven_paths(&repo, &merged.conflicts, &drivers)?;
         let unresolved = TreatAsUnresolved::git();
-        let mut staged = BTreeMap::<String, Stages>::new();
-        if merged.has_unresolved_conflicts(unresolved) {
-            let tree = merged.tree.write().map_err(read_error)?.detach();
-            let mut index = repo.index_from_tree(&tree).map_err(read_error)?;
-            merged.index_changed_after_applying_conflicts(
-                &mut index,
-                unresolved,
-                RemovalMode::Prune,
-            );
-            for entry in index.entries() {
-                let slot = match entry.stage() {
-                    Stage::Unconflicted => continue,
-                    Stage::Base => 0,
-                    Stage::Ours => 1,
-                    Stage::Theirs => 2,
-                };
-                staged.entry(text(entry.path(&index))).or_default()[slot] = Some(StageEntry {
-                    id: entry.id,
-                    mode: entry.mode,
-                });
-            }
-        }
+        let mut staged = if merged.has_unresolved_conflicts(unresolved) {
+            unmerged_stages(&merged)?
+        } else {
+            BTreeMap::new()
+        };
         let conflicts: Vec<&Conflict> = merged
             .conflicts
             .iter()
@@ -225,13 +208,14 @@ impl Repo {
         labels: ConflictLabels,
     ) -> Result<ConflictSides, ScmError> {
         let (repo, _) = self.merge_repository()?;
+        let side_labels = side_labels(base, head);
         let (base, head) = (commit_id(&repo, base)?, commit_id(&repo, head)?);
         let options = repo.tree_merge_options().map_err(read_error)?;
         let merged = repo
             .merge_commits(
                 base,
                 head,
-                Labels::default(),
+                side_labels,
                 CommitMergeOptions::from(options).with_allow_missing_merge_base(true),
             )
             .map_err(read_error)?;
@@ -239,7 +223,7 @@ impl Repo {
             1 => short(*bases.first()),
             _ => MERGED_ANCESTORS.to_owned(),
         });
-        let stages = match conflict_stages(&merged.tree_merge.conflicts, path, from) {
+        let stages = match conflict_stages(&merged.tree_merge, path, from)? {
             Some(stages) => stages,
             None => {
                 let trees = [
@@ -285,6 +269,16 @@ impl Repo {
         let mut repo = self.open()?.with_object_memory();
         let drivers = without_external_programs(&mut repo)?;
         Ok((repo, drivers))
+    }
+}
+
+/// The sides named as given, as `git merge-tree` names them: the merge
+/// suffixes a side it moves out of another's way with its name.
+fn side_labels<'a>(base: &'a str, head: &'a str) -> Labels<'a> {
+    Labels {
+        ancestor: None,
+        current: Some(base.into()),
+        other: Some(head.into()),
     }
 }
 
@@ -360,28 +354,58 @@ fn driven_paths(
     Ok(driven)
 }
 
+/// The stages the merge leaves in the index, by path, as git leaves a
+/// conflicted merge.
+fn unmerged_stages(merged: &Outcome<'_>) -> Result<BTreeMap<String, Stages>, ScmError> {
+    let index = merged
+        .index(TreatAsUnresolved::git(), None)
+        .map_err(read_error)?;
+    let mut staged = BTreeMap::<String, Stages>::new();
+    for entry in index.entries() {
+        let slot = match entry.stage() {
+            Stage::Unconflicted => continue,
+            Stage::Base => 0,
+            Stage::Ours => 1,
+            Stage::Theirs => 2,
+        };
+        staged.entry(text(entry.path(&index))).or_default()[slot] = Some(StageEntry {
+            id: entry.id,
+            mode: entry.mode,
+        });
+    }
+    Ok(staged)
+}
+
 /// The stages of the unresolved conflict that names `path`, else `from`, as
-/// the merge holds them: each side where that side has the file.
-fn conflict_stages(conflicts: &[Conflict], path: &str, from: Option<&str>) -> Option<Stages> {
+/// the merge holds them: each side where that side has the file, gathered
+/// from every path the conflict names.
+fn conflict_stages(
+    merged: &Outcome<'_>,
+    path: &str,
+    from: Option<&str>,
+) -> Result<Option<Stages>, ScmError> {
     let unresolved = TreatAsUnresolved::git();
-    let staged = |wanted: &str| {
-        conflicts
+    if !merged.has_unresolved_conflicts(unresolved) {
+        return Ok(None);
+    }
+    let staged = unmerged_stages(merged)?;
+    let stages_of = |wanted: &str| {
+        merged
+            .conflicts
             .iter()
             .filter(|conflict| conflict.is_unresolved(unresolved))
             .filter(|conflict| paths(conflict).any(|named| named == BStr::new(wanted)))
             .find_map(|conflict| {
-                let stages: Stages = conflict.entries().map(|entry| {
-                    entry
-                        .filter(|entry| !entry.mode.is_tree())
-                        .map(|entry| StageEntry {
-                            id: entry.id,
-                            mode: entry.mode.into(),
-                        })
-                });
+                let mut stages = Stages::default();
+                for found in paths(conflict).filter_map(|named| staged.get(&text(named))) {
+                    for (stage, entry) in stages.iter_mut().zip(found) {
+                        *stage = stage.or(*entry);
+                    }
+                }
                 stages.iter().any(Option::is_some).then_some(stages)
             })
     };
-    staged(path).or_else(|| from.and_then(staged))
+    Ok(stages_of(path).or_else(|| from.and_then(stages_of)))
 }
 
 fn text(path: &BStr) -> String {
@@ -408,7 +432,7 @@ fn notes(conflicts: &[&Conflict]) -> HashMap<String, Note> {
                     Some(text(change.source_location()));
             }
         }
-        if let Some(moved) = moved_to(&conflict.resolution) {
+        for moved in moved_to(&conflict.resolution) {
             let note = notes.entry(text(moved)).or_default();
             note.from = note
                 .from
@@ -425,7 +449,19 @@ fn notes(conflicts: &[&Conflict]) -> HashMap<String, Note> {
 }
 
 /// Where the merge moved a side out of another's way.
-fn moved_to(resolution: &Result<Resolution, ResolutionFailure>) -> Option<&BStr> {
+fn moved_to(resolution: &Result<Resolution, ResolutionFailure>) -> impl Iterator<Item = &BStr> {
+    let (one, other) = match resolution {
+        Err(ResolutionFailure::DistinctTypes {
+            our_location,
+            their_location,
+        }) => (Some(our_location), Some(their_location)),
+        _ => (moved_alone(resolution), None),
+    };
+    one.into_iter().chain(other).map(|moved| moved.as_bstr())
+}
+
+/// Where the merge moved the one side it moved out of another's way.
+fn moved_alone(resolution: &Result<Resolution, ResolutionFailure>) -> Option<&BString> {
     match resolution {
         Ok(
             Resolution::OursModifiedTheirsRenamedAndChangedThenRename {
@@ -445,8 +481,12 @@ fn moved_to(resolution: &Result<Resolution, ResolutionFailure>) -> Option<&BStr>
             }
             | ResolutionFailure::OursAddedTheirsAddedTypeMismatch {
                 their_unique_location: moved,
+            }
+            | ResolutionFailure::DirectoryRename {
+                final_location: moved,
+                ..
             },
-        ) => Some(moved.as_bstr()),
+        ) => Some(moved),
         _ => None,
     }
 }
@@ -458,10 +498,12 @@ fn reported_kind(resolution: &Result<Resolution, ResolutionFailure>) -> Option<M
         Err(
             ResolutionFailure::OursRenamedTheirsRenamedDifferently { .. }
             | ResolutionFailure::OursRenamedTheirsRenamedToSameLocation
-            | ResolutionFailure::OursDeletedTheirsRenamed,
+            | ResolutionFailure::OursDeletedTheirsRenamed
+            | ResolutionFailure::DirectoryRename { .. },
         ) => Some(MergeConflictKind::Rename),
         Err(
-            ResolutionFailure::OursAddedTheirsAddedTypeMismatch { .. }
+            ResolutionFailure::DistinctTypes { .. }
+            | ResolutionFailure::OursAddedTheirsAddedTypeMismatch { .. }
             | ResolutionFailure::OursModifiedTheirsRenamedTypeMismatch
             | ResolutionFailure::OursModifiedTheirsDirectoryThenOursRenamed { .. }
             | ResolutionFailure::OursDirectoryTheirsNonDirectoryTheirsRenamed { .. },
@@ -538,6 +580,7 @@ mod tests {
     const MOVED: &str = "moved.txt";
     const MAIN_NAME: &str = "main-name.txt";
     const FEATURE_NAME: &str = "feature-name.txt";
+    const MOVED_ASIDE: &str = "file.txt~feature";
     const BINARY: &str = "image.bin";
     const LARGE: &str = "large.txt";
     const MISSING: &str = "missing.txt";
@@ -829,24 +872,31 @@ mod tests {
         assert_eq!(paths, git_conflicts(tmp.path()), "{NOT_GIT}");
     }
 
-    /// Git also lists the path it moved one side aside to, which gix leaves
-    /// out: it reports the clash without moving either side.
+    /// The merge keeps the symlink at the path and moves the file aside to a
+    /// path named after its side, as git does.
     #[cfg(unix)]
     #[test_case((); "file_and_symlink")]
     fn a_path_whose_sides_differ_in_type_conflicts_as_a_type_change(_: ()) {
         let (tmp, repo) = scenario(type_change);
 
         let found = repo.mergeability(MAIN, FEATURE).unwrap();
+        let moved = repo
+            .merge_preview(MAIN, FEATURE, MOVED_ASIDE, Some(FILE), labels())
+            .unwrap();
 
         assert_eq!(
             found,
-            conflicts(&[(FILE, None, MergeConflictKind::Type)]),
+            conflicts(&[
+                (FILE, None, MergeConflictKind::Type),
+                (MOVED_ASIDE, Some(FILE), MergeConflictKind::Type),
+            ]),
             "{WRONG_STATE}"
         );
+        assert_eq!(git_conflicts(tmp.path()), [FILE, MOVED_ASIDE], "{NOT_GIT}");
         assert_eq!(
-            git_conflicts(tmp.path()).first().map(String::as_str),
-            Some(FILE),
-            "{NOT_GIT}"
+            [moved.base.as_deref(), moved.incoming.as_deref()],
+            [Some(BASE_TEXT), Some(FEATURE_TEXT)],
+            "{WRONG_SIDES}"
         );
     }
 

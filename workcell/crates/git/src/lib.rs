@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use gix::error::{Class, ResourceExhaustionKind, classify};
 use gix::odb::find::Header;
 use gix::open::Options;
-use gix::sec::trust::Mapping;
 use gix::{Repository, ThreadSafeRepository};
 
 #[cfg(debug_assertions)]
@@ -45,12 +44,10 @@ pub fn open(path: impl Into<PathBuf>) -> gix::Result<Repository> {
 /// [`gix::discover`] with every object read bounded, keeping the options gix picks for the
 /// repository's trust level.
 pub fn discover(directory: &Path) -> gix::Result<Repository> {
-    let Mapping { full, reduced } = Mapping::<Options>::default();
-    let trust_map = Mapping {
-        full: bounded(full),
-        reduced: bounded(reduced),
-    };
-    ThreadSafeRepository::discover_opts(directory, Default::default(), trust_map).map(Into::into)
+    ThreadSafeRepository::discover_opts(directory, Default::default(), |options, _| {
+        bounded(options)
+    })
+    .map(Into::into)
 }
 
 /// Whether the object `header` describes is rebuilt through more than [`MAX_DELTA_CHAIN`]

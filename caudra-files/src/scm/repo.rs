@@ -24,6 +24,7 @@ use gix::config::tree::Status;
 use gix::diff::Rewrites;
 use gix::diff::blob::Platform as DiffCache;
 use gix::dir::entry::Kind as DiskKind;
+use gix::fs::SharedPermissions;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::lock::File as LockFile;
 use gix::lock::acquire::Fail;
@@ -1209,7 +1210,7 @@ impl Repo {
             repo.index_path(),
             Fail::AfterDurationWithBackoff(INDEX_LOCK_WAIT),
             None,
-            0,
+            SharedPermissions::Umask,
         )
         .map_err(write_error)?;
         let mut index = self.open_index(repo)?;

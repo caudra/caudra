@@ -303,7 +303,7 @@ htmd = "=0.5.6"
 tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 tiktoken-rs = "0.12"
-gix = { version = "0.90", default-features = false, features = [
+gix = { version = "0.91", default-features = false, features = [
     "sha1",
     "status",
     "index",
@@ -311,6 +311,7 @@ gix = { version = "0.90", default-features = false, features = [
     "blob-diff",
     "merge",
     "max-performance",
+    "unstable",
 ] }
 globset = "0.4"
 grep-matcher = "0.1"
