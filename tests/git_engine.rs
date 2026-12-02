@@ -9,6 +9,8 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::fs::File;
 #[cfg(target_os = "linux")]
+use std::iter;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Command;
@@ -36,11 +38,18 @@ use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
 use workcell_git::MAX_DELTA_CHAIN;
+#[cfg(unix)]
+use workcell_git::OpenError;
 use workcell_git::testing::{Link, write_pack};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
 const MEBIBYTE: u64 = 1024 * 1024;
 const TIP: &[u8] = b"tip";
+#[cfg(target_os = "linux")]
+const LINK: &[u8] = b"link";
+/// Doublings that swell [`LINK`] to 32 MiB, which takes a few milliseconds to copy.
+#[cfg(target_os = "linux")]
+const SWOLLEN_DOUBLINGS: usize = 23;
 const OBJECTS: &str = "objects";
 /// The file, in the object directory, that names the other object directories a repository
 /// borrows from.
@@ -157,15 +166,11 @@ struct Drawn {
 }
 
 impl Drawn {
-    fn new(base_size: u64) -> Self {
+    fn new(base_size: u64, chain: &[Link]) -> Self {
         start_from(PathBuf::from(BINARY), SMALL);
         let dir = tempfile::tempdir().unwrap();
         let repo = gix::init(dir.path()).unwrap();
-        let blob = write_pack(
-            &repo.git_dir().join(OBJECTS),
-            base_size,
-            &[Link::Insert(TIP)],
-        );
+        let blob = write_pack(&repo.git_dir().join(OBJECTS), base_size, chain);
         let mut tree = format!("{FILE_MODE} {DRAWING}\0").into_bytes();
         tree.extend(blob.as_bytes());
         let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
@@ -185,15 +190,17 @@ impl Drawn {
             .parse(&json!({"action": DIFF, "path": path}))
             .unwrap()
     }
+}
 
-    #[cfg(target_os = "linux")]
-    fn alternates(&self) -> PathBuf {
-        gix::open(self.dir.path())
-            .unwrap()
-            .git_dir()
-            .join(OBJECTS)
-            .join(ALTERNATES)
-    }
+/// A chain the engine takes a while to rebuild: [`LINK`] doubled to [`SWOLLEN_DOUBLINGS`] times
+/// its size and back, over and over, up to [`MAX_DELTA_CHAIN`] links, ending in [`TIP`].
+#[cfg(target_os = "linux")]
+fn slow_chain() -> Vec<Link> {
+    let swell =
+        iter::once(Link::Insert(LINK)).chain(iter::repeat_n(Link::Double, SWOLLEN_DOUBLINGS));
+    let mut chain: Vec<_> = swell.cycle().take(MAX_DELTA_CHAIN as usize - 1).collect();
+    chain.push(Link::Insert(TIP));
+    chain
 }
 
 /// A session's context for a tool call that `cancel` stops.
@@ -277,7 +284,7 @@ fn a_blob_past_the_longest_delta_chain_is_refused_before_it_is_rebuilt() {
 /// engine.
 #[test]
 fn a_drawing_diff_against_a_revision_rebuilt_past_the_memory_cap_is_refused() {
-    let drawn = Drawn::new(HUGE_BASE);
+    let drawn = Drawn::new(HUGE_BASE, &[Link::Insert(TIP)]);
     #[cfg(target_os = "linux")]
     let peak = peak_memory();
     let refused = smol::block_on(drawn.call().execute(&context(CancelToken::none())));
@@ -290,26 +297,20 @@ fn a_drawing_diff_against_a_revision_rebuilt_past_the_memory_cap_is_refused() {
     Engine::current().noop().unwrap();
 }
 
-/// A diff cancelled while the engine finds the repository holding the drawing, or reads its
-/// revision once the call's object stores were approved, ends that engine at once and waits for
-/// it. The engine stalls on an alternates file that is a FIFO no one writes, which the asking
-/// process never opens.
+/// A diff cancelled while the engine reads the drawing's revision, before or after the call's
+/// object stores were approved, ends that engine at once and waits for it. The revision takes
+/// the engine a while to rebuild through a long chain of deltas.
 #[cfg(target_os = "linux")]
-#[test_case(false ; "while_it_finds_the_repository")]
-#[test_case(true ; "while_it_reads_the_revision")]
+#[test_case(false ; "before_its_object_stores_were_approved")]
+#[test_case(true ; "once_its_object_stores_were_approved")]
 fn a_cancelled_drawing_diff_ends_its_engine_at_once(approved_first: bool) {
-    let drawn = Drawn::new(SMALL_BASE);
+    let drawn = Drawn::new(SMALL_BASE, &slow_chain());
     let (trigger, cancel) = CancelToken::new();
     let ctx = context(cancel);
     let call = drawn.call();
     if approved_first {
         smol::block_on(call.preflight(&ctx)).unwrap();
     }
-    let made = Command::new(MKFIFO)
-        .arg(drawn.alternates())
-        .status()
-        .unwrap();
-    assert!(made.success(), "{made}");
     let ended = AtomicBool::new(false);
     let (refused, cancelled) = thread::scope(|scope| {
         let watcher = scope.spawn(|| {
@@ -346,32 +347,29 @@ fn an_object_store_added_after_approval_is_refused() {
     ));
 }
 
-/// An alternates file that is a FIFO no one writes stalls the engine that reads it until its time
-/// limit, never the process that asked, which reads none of the repository's files itself.
+/// An alternates file that is a FIFO no one writes is refused before the engine opens the
+/// repository, so neither the engine nor the process that asked waits on it.
 #[cfg(unix)]
 #[test]
-fn alternates_that_never_end_stall_only_the_engine() {
+fn alternates_that_are_a_fifo_are_refused_at_once() {
     let packed = Packed::new(SMALL_BASE, &[Link::Insert(TIP)]);
     let made = Command::new(MKFIFO)
         .arg(packed.alternates())
         .status()
         .unwrap();
     assert!(made.success(), "{made}");
+    let expected = OpenError::NotRegularFile(packed.alternates()).to_string();
     let engine = engine(SHORT);
     let started = Instant::now();
     let sources = engine.object_sources(&packed.repo, &never);
     let read = packed.read(&engine);
     for refused in [sources.map(drop), read.map(drop)] {
         assert!(
-            matches!(refused, Err(ScmError::TimeLimit(seconds)) if seconds == SHORT.time.as_secs()),
+            matches!(&refused, Err(ScmError::Read(why)) if *why == expected),
             "{refused:?}"
         );
     }
-    assert!(
-        started.elapsed() < 2 * (SHORT.time + TIME_LIMIT_GRACE),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < SHORT.time, "{:?}", started.elapsed());
 }
 
 /// An alternates file past the memory cap ends the engine that reads it, never swelling the

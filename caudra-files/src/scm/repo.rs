@@ -2447,6 +2447,8 @@ mod tests {
     use gix::bstr::BString;
     use gix::zlib::Compression;
     use gix::zlib::stream::deflate;
+    #[cfg(unix)]
+    use rustix::fs::{CWD, Mode, mkfifoat};
     use std::collections::HashMap;
     use std::fs;
     use std::io::Write;
@@ -2702,6 +2704,24 @@ mod tests {
         let (tmp, repo) = repository();
         fs::write(tmp.path().join(".git/index"), b"invalid index").unwrap();
         assert!(matches!(repo.status(), Err(ScmError::Read(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_for_alternates_is_a_read_error_rather_than_a_hang() {
+        let tmp = TempDir::new().unwrap();
+        gix::init(tmp.path()).unwrap();
+        let alternates = tmp.path().join(".git/objects/info/alternates");
+        fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+        mkfifoat(CWD, &alternates, Mode::RUSR | Mode::WUSR).unwrap();
+        let expected = workcell_git::OpenError::NotRegularFile(alternates).to_string();
+
+        let error = Repo::discover(tmp.path()).err();
+
+        assert!(
+            matches!(&error, Some(ScmError::Read(message)) if *message == expected),
+            "{error:?}"
+        );
     }
 
     #[test]
