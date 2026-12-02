@@ -9,8 +9,8 @@
 //! that list pages carry at most [`MAX_ANSWER_BYTES`] of them, and say where they stop.
 
 use std::borrow::Cow;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::ffi::OsStr;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -432,7 +432,7 @@ fn extension(format: ImageFormat) -> &'static str {
 fn image_paths(folder: &Path, pdf: &Path, page: usize, images: &[PageImage]) -> Vec<PathBuf> {
     let stem = pdf
         .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
+        .map(|stem| stem.to_string_lossy().replace(['\\', ':'], "-"))
         .unwrap_or_default();
     images
         .iter()
@@ -448,8 +448,9 @@ fn image_paths(folder: &Path, pdf: &Path, page: usize, images: &[PageImage]) -> 
 }
 
 /// Writes each file of `files` as a new file in `folder`, which must still lead where it did when
-/// the files were approved, and keeps each in `store`. A write that fails names the files written
-/// before it.
+/// the files were approved, and keeps each in `store`. Each file is opened through the folders on
+/// its way from `/`, none of them followed if it became a link, so a folder swapped for a link
+/// after the check never takes a file. A write that fails names the files written before it.
 fn write_images(
     folder: &Path,
     files: &[(PathBuf, Vec<u8>)],
@@ -457,21 +458,53 @@ fn write_images(
     cwd: &Path,
 ) -> Result<(Vec<String>, Vec<StoredMedia>), ToolError> {
     let failed = |why: String| ToolError::new(ToolFailure::Other, format!("{WRITE_FAILED}: {why}"));
-    fs::create_dir_all(folder).map_err(|error| failed(error.to_string()))?;
-    if incremental_canonicalize(folder).as_deref() != Some(folder) {
-        return Err(partly_written(failed(OUTPUT_MOVED.to_owned()), &[], cwd));
-    }
+    let why = |error: confined::Error, path: &Path| {
+        let moved = incremental_canonicalize(folder).as_deref() != Some(folder);
+        match moved {
+            true => OUTPUT_MOVED.to_owned(),
+            false => format!("{}: {error}", path.display()),
+        }
+    };
+    let target = create_folder(folder, cwd)
+        .and_then(|()| confined::Root::new(folder))
+        .and_then(|target| match target.path() == folder {
+            true => Ok(target),
+            false => Err(confined::Error::Escape),
+        })
+        .map_err(|error| partly_written(failed(why(error, folder)), &[], cwd))?;
     let (mut written, mut media) = (Vec::new(), Vec::new());
     for (path, bytes) in files {
-        let created = File::create_new(path).and_then(|mut file| file.write_all(bytes));
+        let created = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(confined::Error::Path)
+            .and_then(|name| target.upload(name, bytes.as_slice(), false));
         if let Err(error) = created {
-            let why = format!("{}: {error}", path.display());
-            return Err(partly_written(failed(why), &written, cwd));
+            return Err(partly_written(failed(why(error, path)), &written, cwd));
         }
         written.push(path.display().to_string());
         media.push(keep(store, bytes).map_err(|error| partly_written(error, &written, cwd))?);
     }
     Ok((written, media))
+}
+
+/// Creates `folder` and the folders above it that are missing, below the project at `cwd`.
+fn create_folder(folder: &Path, cwd: &Path) -> Result<(), confined::Error> {
+    if folder.is_dir() {
+        return Ok(());
+    }
+    let project = confined::Root::new(cwd)?;
+    let relative = folder
+        .strip_prefix(project.path())
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or(confined::Error::Path)?
+        .replace('\\', "/");
+    project.create_parents(&relative)?;
+    match project.create(&relative, true) {
+        Err(confined::Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        created => created,
+    }
 }
 
 impl ToolInvocation for PdfCall {
@@ -831,6 +864,7 @@ fn invalid_input(message: &str) -> ToolError {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::fs;
     use std::io::Cursor;
     use std::sync::Arc;
 
@@ -859,6 +893,11 @@ mod tests {
     const CHART: &str = "chart.png";
     const FIGURES: &str = "figures";
     const FIRST_IMAGE: &str = "figures/report-p1-1.png";
+    const IMAGE_NAME: &str = "report-p1-1.png";
+    const CHARTS: &str = "charts";
+    const NESTED_FIGURES: &str = "charts/figures";
+    const SOURCES: &str = "src";
+    const ELSEWHERE: &str = "elsewhere";
     const STATE: &str = "state";
     const PROJECT: &str = "project";
     const CALL_ID: &str = "pdf-call";
@@ -1221,6 +1260,33 @@ mod tests {
             .call(json!({"action": "images", "path": PDF, "page": 1, "out": "../figures"}))
             .unwrap_err();
         refused_as(error, ToolFailure::InvalidInput, OUTSIDE_PROJECT);
+    }
+
+    /// A folder on the way to `out` that became a link after the call was approved takes no file,
+    /// whether the link leads out of the project or to another folder in it.
+    #[cfg(unix)]
+    #[test_case(FIGURES, FIGURES, false ; "the_folder_to_outside")]
+    #[test_case(NESTED_FIGURES, CHARTS, false ; "a_folder_above_it_to_outside")]
+    #[test_case(FIGURES, FIGURES, true ; "the_folder_to_another_in_the_project")]
+    fn images_never_write_through_a_folder_that_became_a_link(
+        out: &str,
+        linked: &str,
+        in_project: bool,
+    ) {
+        let project = Project::new(&[]);
+        let target = match in_project {
+            true => project.root.join(SOURCES),
+            false => project.root.with_file_name(ELSEWHERE),
+        };
+        fs::create_dir_all(target.join(FIGURES)).unwrap();
+        std::os::unix::fs::symlink(&target, project.root.join(linked)).unwrap();
+        let folder = project.root.join(out);
+        let store = crate::media::store_for(project.ctx.tool_output_store.as_deref()).unwrap();
+        let files = [(folder.join(IMAGE_NAME), chart())];
+        let error = write_images(&folder, &files, &store, &project.root).unwrap_err();
+        refused_as(error, ToolFailure::Other, OUTPUT_MOVED);
+        assert!(!target.join(IMAGE_NAME).exists());
+        assert!(!target.join(FIGURES).join(IMAGE_NAME).exists());
     }
 
     #[test_case(json!(3), Some(vec![3]) ; "a_page_number")]
