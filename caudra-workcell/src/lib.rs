@@ -57,6 +57,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use caudra_agent::code::pdf::engine::IsolatedPdfExtractor;
 use caudra_agent::decisions::{
     CodeSymbol, DecisionFeature, rerank_source_code_context, source_code_context_out_of_deadline,
 };
@@ -497,6 +498,7 @@ impl WorkcellHost {
                 web: WebToolGroup::with_dependencies(
                     WebsearchExecutionConfiguration::default(),
                     WebToolDependencies::production_with_proxy(SOURCE_ICONS_ENABLED, &proxy)
+                        .with_pdf_extractor(Arc::new(IsolatedPdfExtractor))
                         .with_private_allowlist(PRIVATE_WEB_TARGETS.clone())
                         .with_user_agent(WEB_USER_AGENT.clone()),
                 ),

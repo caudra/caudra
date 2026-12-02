@@ -213,6 +213,20 @@ fn web_text_crosses_from_the_engine_process(pdf: Vec<u8>) {
     assert_eq!(pages, NativePdfExtractor.page_count(&pdf));
 }
 
+/// Web fetch and the browser read a PDF in the engine as web fetch's own reader would.
+#[test_case(document(SECOND) ; "a_pdf")]
+#[test_case(NOT_A_PDF.to_vec() ; "not_a_pdf")]
+fn the_isolated_reader_reads_as_web_fetch_reads(pdf: Vec<u8>) {
+    assert_eq!(
+        IsolatedPdfExtractor.extract(&pdf),
+        NativePdfExtractor.extract(&pdf)
+    );
+    assert_eq!(
+        IsolatedPdfExtractor.page_count(&pdf),
+        NativePdfExtractor.page_count(&pdf)
+    );
+}
+
 fn truncated() -> Vec<u8> {
     let mut pdf = document(SECOND);
     pdf.truncate(pdf.len() * KEPT_PERCENT / 100);
