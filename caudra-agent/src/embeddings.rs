@@ -129,14 +129,19 @@ pub fn save_embedding_endpoint(
     def: EmbeddingEndpointDef,
     api_key: Option<&str>,
 ) -> Result<SavedEmbeddingEndpoint, EmbeddingsError> {
-    save_endpoint_in(
-        &mut ProvidersFile::load()?,
-        ProvidersFile::save,
-        state_dir,
-        name,
-        def,
-        api_key,
-    )
+    save_embedding_endpoint_to(&mut ProvidersFile::load()?, state_dir, name, def, api_key)
+}
+
+/// [`save_embedding_endpoint`] into `file` as it was loaded, so the save is
+/// refused once another edit changed it since.
+pub fn save_embedding_endpoint_to(
+    file: &mut ProvidersFile,
+    state_dir: &StateDir,
+    name: &str,
+    def: EmbeddingEndpointDef,
+    api_key: Option<&str>,
+) -> Result<SavedEmbeddingEndpoint, EmbeddingsError> {
+    save_endpoint_in(file, ProvidersFile::save, state_dir, name, def, api_key)
 }
 
 fn save_endpoint_in(
@@ -178,12 +183,17 @@ pub fn remove_embedding_endpoint(
     state_dir: &StateDir,
     name: &str,
 ) -> Result<RemovedEmbeddingEndpoint, EmbeddingsError> {
-    remove_endpoint_in(
-        &mut ProvidersFile::load()?,
-        ProvidersFile::save,
-        state_dir,
-        name,
-    )
+    remove_embedding_endpoint_from(&mut ProvidersFile::load()?, state_dir, name)
+}
+
+/// [`remove_embedding_endpoint`] from `file` as it was loaded, so the save
+/// is refused once another edit changed it since.
+pub fn remove_embedding_endpoint_from(
+    file: &mut ProvidersFile,
+    state_dir: &StateDir,
+    name: &str,
+) -> Result<RemovedEmbeddingEndpoint, EmbeddingsError> {
+    remove_endpoint_in(file, ProvidersFile::save, state_dir, name)
 }
 
 fn remove_endpoint_in(

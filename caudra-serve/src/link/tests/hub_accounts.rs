@@ -5,7 +5,6 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,7 +30,6 @@ use caudra_storage::paths::config_dir_path;
 use http::header::{ETAG, IF_MATCH};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
@@ -46,7 +44,7 @@ use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
 use crate::manage::accounts::{AccountSource, ProviderPool};
 use crate::test_logs::capture_logs;
-use crate::test_server::{Reply, TestServer};
+use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
 
 const SUBSCRIPTION_PROVIDER: &str = "anthropic";
 const KEY_PROVIDER: &str = "openrouter";
@@ -104,13 +102,9 @@ const KEYLESS_ACCOUNT: &str = "default";
 const BASE_URL_FIELD: &str = "base_url";
 const REFUSED_FIELD: &str = "refused";
 const NEVER_REFUSED: &str = "the hub never showed the node's refusal";
-const OWN_CONFIG_ENV: &str = "CAUDRA_TEST_OWN_CONFIG";
-const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
 const REFUSAL_TEST: &str =
     "link::tests::hub_accounts::a_hub_shows_which_custom_provider_a_node_refused";
 const EXPORT_TEST: &str = "link::tests::hub_accounts::a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub";
-/// What a test in its own config prints once it ran to its end.
-const OWN_CONFIG_DONE: &str = "ran to its end with a config of its own";
 const CANARY_ENV: &str = "CAUDRA_TEST_GATEWAY_CANARY";
 const CANARY: &str = "sk-canary-gateway";
 const USER_CANARY: &str = "sk-canary-user";
@@ -1049,28 +1043,6 @@ fn simultaneous_refreshes_share_one_scan_that_the_list_shows_until_it_ends() {
     assert_eq!(during[REFRESHING_FIELD], true);
     eventually(NEVER_READ_ITSELF, || fleet(&rig)[REFRESHING_FIELD] == false);
     assert_eq!(source.asked().len(), 1);
-}
-
-/// Runs `test` again in a process of its own, with a config directory no
-/// other test shares and `vars` set, as it writes `providers.toml`, and
-/// fails unless the test printed [`OWN_CONFIG_DONE`] there at its end.
-fn in_own_config(test: &str, vars: &[(&str, &str)]) {
-    let config = TempDir::new().unwrap();
-    let output = Command::new(env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(OWN_CONFIG_ENV, config.path())
-        .env(CONFIG_HOME_ENV, config.path())
-        .envs(vars.iter().copied())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{test} failed in its own process: {output:?}"
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains(OWN_CONFIG_DONE),
-        "{test} never ran to its end: {output:?}"
-    );
 }
 
 fn add_provider(rig: &Rig, base_url: &str) -> Reply {

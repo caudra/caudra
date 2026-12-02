@@ -59,8 +59,8 @@ use url::Host;
 
 pub use active::{
     RemovedDecisionEndpoint, SavedDecisionEndpoint, endpoint_api_key, remove_decision_endpoint,
-    resolve_active_decisions, resolve_decision_endpoint, save_decision_endpoint,
-    use_decision_endpoint,
+    remove_decision_endpoint_from, resolve_active_decisions, resolve_decision_endpoint,
+    save_decision_endpoint, save_decision_endpoint_to, use_decision_endpoint,
 };
 use admission::{Admission, EngineLimits, Lane, Settled};
 pub use chip::{ChipWords, Tone};

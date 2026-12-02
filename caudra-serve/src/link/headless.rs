@@ -457,6 +457,7 @@ impl LinkedProcess {
             config_path: caudra_config::global_config_path(),
             managers: Some(store.managers()),
             limits,
+            model_tests: Arc::default(),
         }));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),

@@ -1471,6 +1471,12 @@ impl ProvidersFile {
         self.document.to_string()
     }
 
+    /// What the file held when it was loaded or last saved, `None` for one
+    /// built in memory.
+    pub fn revision(&self) -> Option<&FileRevision> {
+        self.revision.as_ref()
+    }
+
     pub fn get(&self, slug: &str) -> Option<&ProviderDef> {
         self.config.get(slug)
     }

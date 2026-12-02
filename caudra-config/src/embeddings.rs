@@ -67,6 +67,8 @@ pub struct EmbeddingPreset {
     pub api_key_env: Option<&'static str>,
     /// Where to get a key for it.
     pub key_url: Option<&'static str>,
+    /// Whether the server takes `dimensions`, so a form offers a width.
+    pub takes_dimensions: bool,
 }
 
 pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
@@ -78,6 +80,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "text-embedding-3-small",
         api_key_env: Some(OPENAI_API_KEY_ENV),
         key_url: Some("https://platform.openai.com/api-keys"),
+        takes_dimensions: true,
     },
     EmbeddingPreset {
         name: "gemini",
@@ -87,6 +90,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "gemini-embedding-2",
         api_key_env: Some("GEMINI_API_KEY"),
         key_url: Some("https://aistudio.google.com/apikey"),
+        takes_dimensions: true,
     },
     EmbeddingPreset {
         name: "mistral",
@@ -96,6 +100,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "mistral-embed",
         api_key_env: Some("MISTRAL_API_KEY"),
         key_url: Some("https://console.mistral.ai"),
+        takes_dimensions: true,
     },
     EmbeddingPreset {
         name: "voyage",
@@ -105,6 +110,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "voyage-4",
         api_key_env: Some("VOYAGE_API_KEY"),
         key_url: Some("https://docs.voyageai.com/docs/api-key-and-installation"),
+        takes_dimensions: false,
     },
     EmbeddingPreset {
         name: "jina",
@@ -114,6 +120,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "jina-embeddings-v5-text-small",
         api_key_env: Some("JINA_API_KEY"),
         key_url: Some("https://jina.ai/api-dashboard/key-manager"),
+        takes_dimensions: true,
     },
     EmbeddingPreset {
         name: "ollama",
@@ -123,6 +130,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "embeddinggemma",
         api_key_env: None,
         key_url: None,
+        takes_dimensions: true,
     },
 ];
 

@@ -476,6 +476,7 @@ impl TestNode {
                 config_path: Some(state_dir.persistent_path().join(CONFIG_FILE)),
                 managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
                 limits: None,
+                model_tests: Arc::default(),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (

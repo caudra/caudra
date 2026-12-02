@@ -819,6 +819,7 @@ impl Server {
             config_path,
             managers: None,
             limits: None,
+            model_tests: Arc::default(),
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());

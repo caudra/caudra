@@ -82,14 +82,19 @@ pub fn save_decision_endpoint(
     def: DecisionEndpointDef,
     api_key: Option<&str>,
 ) -> Result<SavedDecisionEndpoint, DecisionsError> {
-    save_endpoint_in(
-        &mut ProvidersFile::load()?,
-        ProvidersFile::save,
-        state_dir,
-        name,
-        def,
-        api_key,
-    )
+    save_decision_endpoint_to(&mut ProvidersFile::load()?, state_dir, name, def, api_key)
+}
+
+/// [`save_decision_endpoint`] into `file` as it was loaded, so the save is
+/// refused once another edit changed it since.
+pub fn save_decision_endpoint_to(
+    file: &mut ProvidersFile,
+    state_dir: &StateDir,
+    name: &str,
+    def: DecisionEndpointDef,
+    api_key: Option<&str>,
+) -> Result<SavedDecisionEndpoint, DecisionsError> {
+    save_endpoint_in(file, ProvidersFile::save, state_dir, name, def, api_key)
 }
 
 fn save_endpoint_in(
@@ -129,12 +134,17 @@ pub fn remove_decision_endpoint(
     state_dir: &StateDir,
     name: &str,
 ) -> Result<RemovedDecisionEndpoint, DecisionsError> {
-    remove_endpoint_in(
-        &mut ProvidersFile::load()?,
-        ProvidersFile::save,
-        state_dir,
-        name,
-    )
+    remove_decision_endpoint_from(&mut ProvidersFile::load()?, state_dir, name)
+}
+
+/// [`remove_decision_endpoint`] from `file` as it was loaded, so the save
+/// is refused once another edit changed it since.
+pub fn remove_decision_endpoint_from(
+    file: &mut ProvidersFile,
+    state_dir: &StateDir,
+    name: &str,
+) -> Result<RemovedDecisionEndpoint, DecisionsError> {
+    remove_endpoint_in(file, ProvidersFile::save, state_dir, name)
 }
 
 fn remove_endpoint_in(

@@ -1,6 +1,6 @@
 //! `manage/`: what a node serves the hub that manages it, beside its
 //! workloads: which management operations it answers, its accounts, and
-//! its settings and its link limits.
+//! its settings, its decision and embedding models, and its link limits.
 //! The hub's own node serves them to the hub's command line and devices.
 //! A node across a link serves them only to the hub its pin names its
 //! managing hub, acting for someone. Management is not a workload, so
@@ -9,6 +9,7 @@
 pub(crate) mod accounts;
 pub(crate) mod limits;
 pub(crate) mod logins;
+pub(crate) mod models;
 pub(crate) mod settings;
 
 use std::sync::Arc;
@@ -33,7 +34,7 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 11] = [
+const OPERATIONS: [&str; 14] = [
     accounts::READ_OPERATION,
     accounts::REFRESH_OPERATION,
     logins::CHOICES_OPERATION,
@@ -45,12 +46,15 @@ const OPERATIONS: [&str; 11] = [
     settings::WRITE_OPERATION,
     limits::READ_OPERATION,
     limits::WRITE_OPERATION,
+    models::READ_OPERATION,
+    models::WRITE_OPERATION,
+    models::TEST_OPERATION,
 ];
 const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 13] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 18] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (
         Method::GET,
@@ -88,6 +92,15 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 13] = [
     ),
     (Method::GET, limits::LIMITS_PATH, limits::READ_OPERATION),
     (Method::PATCH, limits::LIMITS_PATH, limits::WRITE_OPERATION),
+    (Method::GET, models::MODELS_PATH, models::READ_OPERATION),
+    (Method::PUT, models::ACTIVE_PATH, models::WRITE_OPERATION),
+    (Method::PUT, models::ENDPOINT_PATH, models::WRITE_OPERATION),
+    (
+        Method::DELETE,
+        models::ENDPOINT_PATH,
+        models::WRITE_OPERATION,
+    ),
+    (Method::POST, models::TEST_PATH, models::TEST_OPERATION),
 ];
 const NOT_MANAGING: &str =
     "This node does not let the hub manage it. On the node, caudra link manage hands it management";
@@ -233,6 +246,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .merge(logins::routes())
         .merge(settings::routes())
         .merge(limits::routes())
+        .merge(models::routes())
         .route_layer(middleware::from_fn(
             move |principal: Extension<Principal>, request: Request, next: Next| {
                 managed_only(managers.clone(), principal.0, request, next)
@@ -340,7 +354,7 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 11] = [
+    const OPERATIONS: [&str; 14] = [
         "accounts.read",
         "accounts.refresh",
         "logins.choices",
@@ -352,6 +366,9 @@ mod tests {
         "settings.write",
         "limits.read",
         "limits.write",
+        "models.read",
+        "models.write",
+        "models.test",
     ];
     const MANAGING_HUB: &str = "managing";
     const OTHER_HUB: &str = "other";
@@ -411,6 +428,11 @@ mod tests {
     #[test_case(Method::DELETE, "manage/logins/abc", "logins.cancel" ; "login_cancel")]
     #[test_case(Method::GET, "manage/logins/choices", "logins.choices" ; "login_choices")]
     #[test_case(Method::GET, "manage/logins/abc", "logins.read" ; "login_read")]
+    #[test_case(Method::GET, "manage/models", "models.read" ; "models_read")]
+    #[test_case(Method::PUT, "manage/models/decisions/active", "models.write" ; "models_activate")]
+    #[test_case(Method::PUT, "manage/models/embeddings/local", "models.write" ; "models_save")]
+    #[test_case(Method::DELETE, "manage/models/embeddings/local", "models.write" ; "models_remove")]
+    #[test_case(Method::POST, "manage/models/decisions/typesafe/test", "models.test" ; "models_test")]
     #[test_case(Method::POST, "manage/logins//finish", UNKNOWN ; "an_empty_login_id")]
     #[test_case(Method::GET, "manage/accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
     #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]
