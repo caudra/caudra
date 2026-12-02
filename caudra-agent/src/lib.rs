@@ -67,6 +67,7 @@ pub mod decisions;
 pub mod diff;
 pub mod editable_queue;
 pub mod embeddings;
+pub mod named_endpoints;
 pub mod patch;
 pub mod permissions;
 pub mod prompt;

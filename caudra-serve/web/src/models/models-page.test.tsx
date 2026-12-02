@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { nodeIdSchema } from "@/lib/node"
-import { activePath, endpointPath, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
+import { classPath, endpointPath, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
 import { APPLIED, CLASS_EMPTY, KEY_FOR_NEW_ADDRESS, KEY_LABELS } from "@/models/form"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
@@ -127,11 +127,11 @@ test("a node that does not serve its models says so and reads nothing", async ()
 })
 
 test("Stop using sends the read revision and says when the change applies", async () => {
-  const { writes } = await mount(({ path }) => (path === activePath(GPU, "embeddings") ? Response.json({ revision: "rev-2", active: null, applies: "now" }) : undefined))
+  const { writes } = await mount(({ path }) => (path === classPath(GPU, "embeddings") ? Response.json({ revision: "rev-2", active: null, applies: "now" }) : undefined))
 
   await menuAction(card("local"), "model-stop")
 
-  expect(writes()).toEqual([{ path: activePath(GPU, "embeddings"), method: "PUT", ifMatch: `"${REVISION}"`, body: { name: null } }])
+  expect(writes()).toEqual([{ path: classPath(GPU, "embeddings"), method: "PUT", ifMatch: `"${REVISION}"`, body: { active: null } }])
   expect(testId("models-notice")?.textContent).toBe(APPLIED.now)
 })
 

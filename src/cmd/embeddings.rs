@@ -2,13 +2,13 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 
 use caudra_agent::embeddings::{
-    remove_embedding_endpoint, resolve_embedding_endpoint, save_embedding_endpoint,
-    test_embedding_endpoint, use_embedding_endpoint,
+    embedding_api_key, remove_embedding_endpoint, resolve_embedding_endpoint,
+    save_embedding_endpoint, test_embedding_endpoint, use_embedding_endpoint,
 };
 use caudra_config::embeddings::{
     EMBEDDING_PRESETS, EmbeddingEndpoint, EmbeddingEndpointDef, EmbeddingPreset, EmbeddingProtocol,
 };
-use caudra_config::providers::ProvidersConfig;
+use caudra_config::providers::{ProvidersConfig, ProvidersFile};
 use caudra_storage::StateDir;
 use caudra_storage::auth::{load_embedding_credentials, validate_name};
 use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
@@ -52,11 +52,7 @@ pub(super) fn run(action: EmbeddingAction, cli: &Cli) -> Result<()> {
     match action {
         EmbeddingAction::List => print!("{}", render_list(&storage, &ProvidersConfig::load())?),
         EmbeddingAction::Use { name } => {
-            match use_embedding_endpoint(
-                &storage,
-                endpoint_choice(&name).as_deref(),
-                ProvidersConfig::load,
-            )? {
+            match use_embedding_endpoint(&storage, endpoint_choice(&name).as_deref())? {
                 Some(endpoint) => println!(
                     "Active embedding endpoint: {} ({}).",
                     endpoint.name,
@@ -83,8 +79,12 @@ fn test(storage: &StateDir, name: Option<&str>) -> Result<()> {
         "Testing embedding endpoint {} ({})...",
         endpoint.name, endpoint.model
     );
-    let probe = smol::block_on(test_embedding_endpoint(storage, endpoint, None))
-        .with_context(|| format!("embedding endpoint '{name}' failed its test"))?;
+    let api_key = embedding_api_key(&endpoint, storage)?;
+    let probe = smol::block_on(test_embedding_endpoint(
+        endpoint,
+        api_key.as_ref().map(|key| key.value.as_str()),
+    ))
+    .with_context(|| format!("embedding endpoint '{name}' failed its test"))?;
     println!(
         "OK: a {}-wide vector in {} ms.",
         probe.width,
@@ -94,7 +94,7 @@ fn test(storage: &StateDir, name: Option<&str>) -> Result<()> {
 }
 
 pub(super) fn login(target: Option<&str>, storage: &StateDir) -> Result<()> {
-    let mut entries = entries(&ProvidersConfig::load());
+    let mut entries = entries(ProvidersFile::load()?.written());
     let custom = entries.len();
     let index = match target.map(|target| target.trim().to_ascii_lowercase()) {
         None => pick(&entries, storage)?,

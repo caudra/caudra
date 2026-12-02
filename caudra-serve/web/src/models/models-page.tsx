@@ -76,7 +76,7 @@ function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: M
   const meta = (
     <>
       <span className="font-mono break-all">{endpoint.model}</span>
-      <span className="break-all">· {hostOf(endpoint.base_url)}</span>
+      {endpoint.base_url !== null && <span className="break-all">· {hostOf(endpoint.base_url)}</span>}
       {endpoint.dimensions !== null && <span>· {dimensionsOf(endpoint.dimensions)}</span>}
       <span data-testid="model-key-state">· {KEY_LABELS[endpoint.key]}</span>
     </>

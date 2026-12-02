@@ -1,8 +1,8 @@
 use std::{env, io, sync::Arc};
 
 use caudra_agent::decisions::{
-    resolve_active_decisions, resolve_decision_endpoint, stats_thresholds, test_decision_endpoint,
-    use_decision_endpoint,
+    endpoint_api_key, resolve_active_decisions, resolve_decision_endpoint, stats_thresholds,
+    test_decision_endpoint, use_decision_endpoint,
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::decisions::{DecisionEndpoint, DecisionsConfig};
@@ -56,7 +56,7 @@ pub(super) fn run(action: DecisionAction, cli: &Cli) -> Result<()> {
         DecisionAction::Use { name } => {
             let storage = StateDir::resolve().context("resolve state directory")?;
             let name = endpoint_choice(&name);
-            match use_decision_endpoint(&storage, name.as_deref(), ProvidersConfig::load)? {
+            match use_decision_endpoint(&storage, name.as_deref())? {
                 Some(endpoint) => println!(
                     "Active decision endpoint: {} ({} · {}). New sessions screen with it.",
                     endpoint.name,
@@ -75,13 +75,15 @@ pub(super) fn run(action: DecisionAction, cli: &Cli) -> Result<()> {
                 endpoint.protocol.as_str(),
                 endpoint.model
             );
-            let probe = smol::block_on(test_decision_endpoint(&storage, &endpoint, None))
-                .with_context(|| {
-                    format!("decision endpoint '{}' failed its test", endpoint.name)
-                })?;
+            let api_key = endpoint_api_key(&endpoint, &storage)?;
+            let probe = smol::block_on(test_decision_endpoint(
+                &endpoint,
+                api_key.as_ref().map(|key| key.value.as_str()),
+            ))
+            .with_context(|| format!("decision endpoint '{}' failed its test", endpoint.name))?;
             println!(
                 "OK: {} answered in {} ms and rated a true sentence {:.2} likely to be true.",
-                probe.model,
+                endpoint.model,
                 probe.latency.as_millis(),
                 probe.probability
             );

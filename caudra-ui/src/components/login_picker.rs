@@ -748,7 +748,14 @@ impl LoginPicker {
             });
         }
 
-        items.extend(endpoint_items(&config, &storage));
+        let written = ProvidersFile::load().map_or_else(
+            |error| {
+                tracing::warn!(%error, "providers.toml does not load; listing no saved endpoints");
+                ProvidersConfig::default()
+            },
+            |file| file.written().clone(),
+        );
+        items.extend(endpoint_items(&written, &storage));
 
         let catalog = catalog_providers();
         let state_dir = StateDir::resolve().ok();

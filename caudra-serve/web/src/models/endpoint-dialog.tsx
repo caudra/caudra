@@ -19,6 +19,7 @@ import {
   hostOf,
   keyNeededForTest,
   matchingPresets,
+  movesKeyedEndpoint,
   needsConsent,
   presetOf,
   problemsOf,
@@ -55,6 +56,8 @@ export const KEY_HINTS = {
   stored: "Leave empty to keep the saved key.",
   env: "Leave empty to use the key from the node's environment.",
 } as const
+export const KEYLESS_LABEL = "This address takes no key"
+export const KEYLESS_DETAIL = "Saving deletes the saved key."
 export const PLAIN_HTTP_LABEL = "Allow plain HTTP"
 export const PLAIN_HTTP_DETAIL = "Text and the key cross the network unencrypted. Allow it only over a network you trust, such as an encrypted tunnel."
 export const TEST = "Test"
@@ -230,8 +233,17 @@ function EndpointForm({ kind, reply, target, models, back, done }: { kind: Model
             </a>
           )}
         >
-          <Input id={`${id}-key`} type="password" autoComplete="off" spellCheck={false} value={fields.key} onChange={(event) => set({ key: event.target.value })} aria-describedby={`${id}-key-hint`} className={FIELD_CLASS} data-testid="model-key" />
+          <Input id={`${id}-key`} type="password" autoComplete="off" spellCheck={false} value={fields.key} disabled={fields.keyless} onChange={(event) => set({ key: event.target.value })} aria-describedby={`${id}-key-hint`} className={FIELD_CLASS} data-testid="model-key" />
         </Field>
+        {movesKeyedEndpoint(fields, target) && (
+          <div className="flex items-start gap-2 text-sm" data-testid="model-keyless">
+            <Checkbox id={`${id}-keyless`} checked={fields.keyless} onCheckedChange={(keyless) => set({ keyless: keyless === true, key: "" })} aria-describedby={`${id}-keyless-detail`} className="mt-0.5 pointer-coarse:mt-0" data-testid="model-keyless-check" />
+            <div className="flex flex-col gap-0.5">
+              <label htmlFor={`${id}-keyless`} className="font-medium">{KEYLESS_LABEL}</label>
+              <span id={`${id}-keyless-detail`} className="text-xs text-muted-foreground">{KEYLESS_DETAIL}</span>
+            </div>
+          </div>
+        )}
         {test && <TestLine test={test} />}
         {failure && <Notice tone="danger" role="alert" data-testid="model-failed">{failure}</Notice>}
       </DialogBody>

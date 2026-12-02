@@ -2,13 +2,12 @@
 //! `providers.toml`, which `/login` and `/model` in its TUI edit, and the
 //! one of each class in use. `GET manage/models` lists them with presets to
 //! add from, `PUT` and `DELETE manage/models/{class}/{name}` save and remove
-//! one, `PUT manage/models/{class}/active` picks one or none, and `POST
+//! one, `PUT manage/models/{class}` picks one or none, and `POST
 //! manage/models/{class}/{name}/test` sends it one fixed request. Each write
 //! names the revision it read in `If-Match`. A key goes one way: a write
 //! takes it, and no answer or log carries it back.
 
 use std::collections::HashSet;
-use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,15 +16,13 @@ use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
-use caudra_agent::decisions::{
-    DecisionsError, remove_decision_endpoint_from, save_decision_endpoint_to,
-    test_decision_endpoint, use_decision_endpoint,
+use caudra_agent::decisions::test_decision_endpoint;
+use caudra_agent::embeddings::test_embedding_endpoint;
+use caudra_agent::named_endpoints::{
+    self, Committed, DecisionEndpoints, EmbeddingEndpoints, EndpointClass, EndpointsError,
+    KeyInput, Snapshot,
 };
-use caudra_agent::embeddings::{
-    EmbeddingsError, remove_embedding_endpoint_from, save_embedding_endpoint_to,
-    test_embedding_endpoint, use_embedding_endpoint,
-};
-use caudra_config::atomic_file::AtomicFileError;
+use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::decisions::{
     DECISION_PRESETS, DecisionEndpointDef, DecisionPreset, DecisionProtocol,
 };
@@ -34,19 +31,15 @@ use caudra_config::embeddings::{
 };
 use caudra_config::global_env_value;
 use caudra_config::migration::MigrationError;
-use caudra_config::providers::{ProvidersFile, ProvidersFileError};
+use caudra_config::named_endpoint::Destination;
+use caudra_config::providers::{EndpointTable, ProvidersFile, ProvidersFileError};
 use caudra_config::settings::Applies;
 use caudra_storage::StateDir;
-use caudra_storage::auth::{load_decision_credentials, load_embedding_credentials};
-use caudra_storage::decisions::ACTIVE_DECISION_ENDPOINT;
-use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
-use caudra_storage::private_file::FileRevision;
 use futures_lite::future;
 use http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::task;
 use url::Url;
 
@@ -55,7 +48,7 @@ use crate::node::NodeState;
 use crate::precondition::{STALE_KIND, if_match, refused, with_etag};
 
 pub(crate) const MODELS_PATH: &str = "/manage/models";
-pub(crate) const ACTIVE_PATH: &str = "/manage/models/{class}/active";
+pub(crate) const CLASS_PATH: &str = "/manage/models/{class}";
 pub(crate) const ENDPOINT_PATH: &str = "/manage/models/{class}/{name}";
 pub(crate) const TEST_PATH: &str = "/manage/models/{class}/{name}/test";
 /// The operations [`super::Capabilities`] lists for these routes.
@@ -64,10 +57,11 @@ pub(super) const WRITE_OPERATION: &str = "models.write";
 pub(super) const TEST_OPERATION: &str = "models.test";
 const DECISIONS_CLASS: &str = "decisions";
 const EMBEDDINGS_CLASS: &str = "embeddings";
-/// What the revision hashes for a file that does not exist yet, or an
-/// active row that names no endpoint.
-const NOTHING: &[u8] = b"";
-const SEPARATOR: &[u8] = &[0];
+/// What starts an `{env:}` or `{file:}` reference in a written value.
+const REFERENCE_START: char = '{';
+/// What a base URL shown to a browser never holds: a user name or password,
+/// a query, or a fragment.
+const HIDDEN_URL_PARTS: [char; 3] = ['@', '?', '#'];
 const REVISION_REQUIRED: &str = "Send the revision the models were read at in If-Match";
 const STALE: &str =
     "The models changed since they were read. Read them again and make the change again";
@@ -76,12 +70,13 @@ const UNKNOWN_CLASS_KIND: &str = "unknown_class";
 const UNKNOWN_ENDPOINT: &str = "This node has no endpoint of that name";
 const UNKNOWN_ENDPOINT_KIND: &str = "unknown_endpoint";
 const INVALID_BODY: &str = "Send the endpoint's protocol, base URL and model";
-const INVALID_ACTIVE: &str = "Send {\"name\": ...}, or {\"name\": null} to use none";
+const INVALID_ACTIVE: &str = "Send {\"active\": name}, or {\"active\": null} to use none";
 const INVALID_BODY_KIND: &str = "invalid_body";
 const INVALID_KIND: &str = "invalid";
+const KEY_AND_KEYLESS: &str = "Send a key or keyless, not both";
 const PLAIN_HTTP: &str = "This address sends text and the key without encryption. Allow plain HTTP to save it, and only over a network you trust";
 const PLAIN_HTTP_KIND: &str = "plain_http";
-const KEY_REQUIRED: &str = "Enter the key to test a changed address. The saved key only goes to the address it was saved for";
+const KEY_REQUIRED: &str = "Enter the key for the changed address, or save it without a key. The saved key only goes to the address it was saved for";
 const KEY_REQUIRED_KIND: &str = "key_required";
 const TEST_RUNNING: &str = "A test of this endpoint is still running";
 const TEST_RUNNING_KIND: &str = "test_running";
@@ -89,11 +84,16 @@ const UNREADABLE: &str = "This node's providers.toml does not load, so its model
 const UNREADABLE_KIND: &str = "providers_unreadable";
 const PENDING: &str = "This node's providers.toml waits for a format upgrade. Run caudra once on the node, then try again";
 const PENDING_KIND: &str = "migration_pending";
-const LOCK_UNAVAILABLE: &str = "This node could not lock providers.toml against other editors, so nothing was saved. Try again";
+const REFERENCE: &str =
+    "An {env:} or {file:} reference in this endpoint does not expand on the node. Fix it there";
+const REFERENCE_KIND: &str = "reference";
+const LOCK_UNAVAILABLE: &str =
+    "This node could not lock its models against other editors, so nothing was saved. Try again";
 const WRITE_FAILED: &str = "The node could not save the change";
 const WRITE_FAILED_KIND: &str = "write_failed";
 const NOT_SAVED: &str = "model change not saved";
 const UNKNOWN_PROTOCOL: &str = "This class of endpoint does not speak that protocol";
+const HIDDEN_BASE_URL: &str = "Its base URL holds a user name, password, query or fragment, or does not parse, so it is not shown here. Enter it again";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Class {
@@ -125,21 +125,6 @@ impl Class {
             Self::Decisions => Applies::NewSession,
             Self::Embeddings => Applies::Now,
         }
-    }
-
-    fn active(self, state_dir: &StateDir) -> Option<String> {
-        match self {
-            Self::Decisions => ACTIVE_DECISION_ENDPOINT.read(state_dir),
-            Self::Embeddings => ACTIVE_EMBEDDING_ENDPOINT.read(state_dir),
-        }
-    }
-
-    fn has_stored_key(self, state_dir: &StateDir, name: &str) -> bool {
-        let stored = match self {
-            Self::Decisions => load_decision_credentials(state_dir, name),
-            Self::Embeddings => load_embedding_credentials(state_dir, name),
-        };
-        stored.ok().flatten().is_some()
     }
 }
 
@@ -197,11 +182,13 @@ struct ClassReply {
     presets: Vec<Preset>,
 }
 
+/// An endpoint as `providers.toml` writes it, its references unexpanded.
 #[derive(Serialize)]
 struct Listed {
     name: String,
     protocol: String,
-    base_url: String,
+    /// `None` when it could carry a secret, which [`HIDDEN_BASE_URL`] says.
+    base_url: Option<String>,
     model: String,
     dimensions: Option<u32>,
     key: KeyState,
@@ -210,6 +197,14 @@ struct Listed {
     preset: Option<String>,
     source: EndpointSource,
     /// Why the table does not resolve, so nothing can use it.
+    problem: Option<String>,
+}
+
+/// What every listed endpoint shares, whatever its class.
+struct Common {
+    base_url: Option<String>,
+    key: KeyState,
+    preset: Option<String>,
     problem: Option<String>,
 }
 
@@ -255,19 +250,38 @@ struct Draft {
     /// Consent to plain HTTP to a host that is not loopback.
     #[serde(default)]
     allow_http: bool,
-    /// Blank keeps the stored key.
+    /// Blank keeps the stored key while the address stays.
     #[serde(default)]
     api_key: Option<String>,
+    /// Drops the stored key and the variable, for a server that takes none.
+    #[serde(default)]
+    keyless: bool,
     /// The preset a new endpoint starts from, which names its key's
     /// environment variable.
     #[serde(default)]
     preset: Option<String>,
 }
 
+impl Draft {
+    fn key(&self) -> Result<KeyInput<'_>, Refusal> {
+        match (KeyInput::typed(self.api_key.as_deref()), self.keyless) {
+            (KeyInput::Given(_), true) => Err(Refusal::Invalid(KEY_AND_KEYLESS.to_owned())),
+            (_, true) => Ok(KeyInput::Keyless),
+            (key, false) => Ok(key),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Activate {
-    name: Option<String>,
+    #[serde(deserialize_with = "present")]
+    active: Option<String>,
+}
+
+/// An `Option` that must be sent, as `null` when it is `None`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer)
 }
 
 #[derive(Serialize)]
@@ -316,6 +330,7 @@ enum Refusal {
     PlainHttp,
     KeyRequired,
     TestRunning,
+    LockUnavailable,
     File(Box<ProvidersFileError>),
     Managing(Box<ManageRefusal>),
     Failed(String),
@@ -327,10 +342,29 @@ impl Refusal {
     }
 }
 
+impl From<EndpointsError> for Refusal {
+    fn from(error: EndpointsError) -> Self {
+        match error {
+            EndpointsError::Stale => Self::Stale,
+            EndpointsError::KeyRequired => Self::KeyRequired,
+            EndpointsError::Unknown { .. } => Self::Unknown,
+            EndpointsError::Invalid(message) => Self::Invalid(message),
+            EndpointsError::Providers(error) => Self::file(error),
+            EndpointsError::Lock(error) => {
+                tracing::warn!(%error, "{NOT_SAVED}: the model endpoints could not be locked");
+                Self::LockUnavailable
+            }
+            error @ (EndpointsError::Credential { .. } | EndpointsError::ActiveRow { .. }) => {
+                Self::Failed(error.to_string())
+            }
+        }
+    }
+}
+
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(MODELS_PATH, get(read))
-        .route(ACTIVE_PATH, put(activate))
+        .route(CLASS_PATH, put(activate))
         .route(ENDPOINT_PATH, put(upsert).delete(remove))
         .route(TEST_PATH, post(test))
 }
@@ -338,111 +372,161 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
 async fn read(State(state): State<Arc<NodeState>>) -> Response {
     let state_dir = state.state_dir.clone();
     blocking(move || {
-        let file = ProvidersFile::load().map_err(Refusal::file)?;
-        let revision = revision(&file, &state_dir);
+        let snapshot = named_endpoints::snapshot(&state_dir)?;
         let reply = ModelsReply {
-            decisions: class_reply(Class::Decisions, &file, &state_dir),
-            embeddings: class_reply(Class::Embeddings, &file, &state_dir),
-            revision: revision.clone(),
+            decisions: class_reply(Class::Decisions, &snapshot, &state_dir),
+            embeddings: class_reply(Class::Embeddings, &snapshot, &state_dir),
+            revision: snapshot.revision.clone(),
         };
-        Ok(with_etag(&revision, Json(reply)))
+        Ok(with_etag(&snapshot.revision, Json(reply)))
     })
     .await
 }
 
-fn class_reply(class: Class, file: &ProvidersFile, state_dir: &StateDir) -> ClassReply {
-    let listed = |name: &String, protocol: &str, base_url: &str, model: String| Listed {
-        name: name.clone(),
-        protocol: protocol.to_owned(),
-        base_url: base_url.to_owned(),
-        model,
-        dimensions: None,
-        key: KeyState::None,
-        allow_http: false,
-        preset: None,
-        source: EndpointSource::Own,
-        problem: None,
-    };
-    let key = |name: &str, variable: Option<&str>| {
-        if class.has_stored_key(state_dir, name) {
-            KeyState::Stored
-        } else if variable
-            .and_then(|variable| global_env_value(variable).ok().flatten())
-            .is_some_and(|value| !value.is_empty())
-        {
-            KeyState::Env
-        } else {
-            KeyState::None
-        }
-    };
-    let (protocols, endpoints, presets) = match class {
-        Class::Decisions => (
-            DecisionProtocol::ALL
+fn class_reply(class: Class, snapshot: &Snapshot, state_dir: &StateDir) -> ClassReply {
+    let file = &snapshot.file;
+    match class {
+        Class::Decisions => ClassReply {
+            active: snapshot.active::<DecisionEndpoints>().map(str::to_owned),
+            applies: class.applies(),
+            protocols: DecisionProtocol::ALL
                 .iter()
                 .map(|protocol| protocol.as_str().to_owned())
                 .collect(),
-            file.endpoints::<DecisionEndpointDef>()
+            endpoints: file
+                .endpoints::<DecisionEndpointDef>()
                 .iter()
-                .map(|(name, def)| Listed {
-                    key: key(name, def.api_key_env.as_deref()),
-                    allow_http: def.allow_http.unwrap_or(false),
-                    preset: DECISION_PRESETS
-                        .iter()
-                        .find(|preset| {
-                            preset.protocol == def.protocol
-                                && same_url(preset.base_url, &def.base_url)
-                        })
-                        .map(|preset| preset.name.to_owned()),
-                    problem: def.resolve(name).err().map(|error| error.to_string()),
-                    ..listed(
+                .map(|(name, def)| {
+                    let common = common::<DecisionEndpoints>(
+                        file,
+                        state_dir,
                         name,
-                        def.protocol.as_str(),
-                        &def.base_url,
-                        def.model
+                        def,
+                        DECISION_PRESETS
+                            .iter()
+                            .map(|preset| (preset.name, preset.protocol.as_str(), preset.base_url)),
+                    );
+                    Listed {
+                        name: name.clone(),
+                        protocol: def.protocol.as_str().to_owned(),
+                        base_url: common.base_url,
+                        model: def
+                            .model
                             .clone()
                             .unwrap_or_else(|| def.protocol.default_model().to_owned()),
-                    )
+                        dimensions: None,
+                        key: common.key,
+                        allow_http: def.allow_http.unwrap_or(false),
+                        preset: common.preset,
+                        source: EndpointSource::Own,
+                        problem: common.problem,
+                    }
                 })
                 .collect(),
-            DECISION_PRESETS.iter().map(decision_preset).collect(),
-        ),
-        Class::Embeddings => (
-            EmbeddingProtocol::ALL
+            presets: DECISION_PRESETS.iter().map(decision_preset).collect(),
+        },
+        Class::Embeddings => ClassReply {
+            active: snapshot.active::<EmbeddingEndpoints>().map(str::to_owned),
+            applies: class.applies(),
+            protocols: EmbeddingProtocol::ALL
                 .iter()
                 .map(|protocol| protocol.as_str().to_owned())
                 .collect(),
-            file.endpoints::<EmbeddingEndpointDef>()
+            endpoints: file
+                .endpoints::<EmbeddingEndpointDef>()
                 .iter()
-                .map(|(name, def)| Listed {
-                    dimensions: def.dimensions,
-                    key: key(name, def.api_key_env.as_deref()),
-                    allow_http: def.allow_http.unwrap_or(false),
-                    preset: EMBEDDING_PRESETS
-                        .iter()
-                        .find(|preset| {
-                            preset.protocol == def.protocol
-                                && same_url(preset.base_url, &def.base_url)
-                        })
-                        .map(|preset| preset.name.to_owned()),
-                    problem: def.resolve(name).err().map(|error| error.to_string()),
-                    ..listed(
+                .map(|(name, def)| {
+                    let common = common::<EmbeddingEndpoints>(
+                        file,
+                        state_dir,
                         name,
-                        def.protocol.as_str(),
-                        &def.base_url,
-                        def.model.clone(),
-                    )
+                        def,
+                        EMBEDDING_PRESETS
+                            .iter()
+                            .map(|preset| (preset.name, preset.protocol.as_str(), preset.base_url)),
+                    );
+                    Listed {
+                        name: name.clone(),
+                        protocol: def.protocol.as_str().to_owned(),
+                        base_url: common.base_url,
+                        model: def.model.clone(),
+                        dimensions: def.dimensions,
+                        key: common.key,
+                        allow_http: def.allow_http.unwrap_or(false),
+                        preset: common.preset,
+                        source: EndpointSource::Own,
+                        problem: common.problem,
+                    }
                 })
                 .collect(),
-            EMBEDDING_PRESETS.iter().map(embedding_preset).collect(),
-        ),
-    };
-    ClassReply {
-        active: class.active(state_dir),
-        applies: class.applies(),
-        protocols,
-        endpoints,
-        presets,
+            presets: EMBEDDING_PRESETS.iter().map(embedding_preset).collect(),
+        },
     }
+}
+
+/// Where `def`'s key comes from, the preset whose server it calls, its base
+/// URL as written when that is safe to show, and why it does not resolve.
+/// It resolves from a copy with its references expanded, and nothing
+/// expanded is answered.
+fn common<C: EndpointClass>(
+    file: &ProvidersFile,
+    state_dir: &StateDir,
+    name: &str,
+    def: &C::Def,
+    mut presets: impl Iterator<Item = (&'static str, &'static str, &'static str)>,
+) -> Common {
+    let destination = def.destination();
+    let expanded = file.expanded::<C::Def>(name).ok().flatten();
+    let base_url = shown_base_url(
+        destination.base_url,
+        expanded.as_ref().map(|def| def.destination().base_url),
+    );
+    let problem = match (&base_url, &expanded) {
+        (None, _) => Some(HIDDEN_BASE_URL.to_owned()),
+        (Some(_), None) => Some(REFERENCE.to_owned()),
+        (Some(_), Some(expanded)) => C::resolve(expanded, name).err(),
+    };
+    let key = if C::load_key(state_dir, name).ok().flatten().is_some() {
+        KeyState::Stored
+    } else if def
+        .api_key_env()
+        .and_then(|variable| global_env_value(variable).ok().flatten())
+        .is_some_and(|value| !value.is_empty())
+    {
+        KeyState::Env
+    } else {
+        KeyState::None
+    };
+    Common {
+        preset: presets
+            .find(|&(_, protocol, base_url)| {
+                Destination { protocol, base_url }.same_as(&destination)
+            })
+            .map(|(preset, ..)| preset.to_owned()),
+        base_url,
+        key,
+        problem,
+    }
+}
+
+/// `written` when neither it nor `expanded`, the URL its references expand
+/// to, can carry a user name, password, query or fragment, and the one
+/// without references parses.
+fn shown_base_url(written: &str, expanded: Option<&str>) -> Option<String> {
+    let clean = |url: &str| {
+        !url.contains(HIDDEN_URL_PARTS)
+            && Url::parse(url.trim()).is_ok_and(|url| {
+                url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+    };
+    let referenced = written.contains(REFERENCE_START);
+    let safe = !written.contains(HIDDEN_URL_PARTS)
+        && (referenced || clean(written))
+        && expanded.is_none_or(clean);
+    safe.then(|| written.to_owned())
 }
 
 fn decision_preset(preset: &DecisionPreset) -> Preset {
@@ -471,17 +555,6 @@ fn embedding_preset(preset: &EmbeddingPreset) -> Preset {
     }
 }
 
-/// Whether two base URLs name one server, a trailing slash aside.
-fn same_url(first: &str, second: &str) -> bool {
-    match (Url::parse(first), Url::parse(second)) {
-        (Ok(first), Ok(second)) => {
-            first.origin() == second.origin()
-                && first.path().trim_end_matches('/') == second.path().trim_end_matches('/')
-        }
-        _ => false,
-    }
-}
-
 async fn upsert(
     State(state): State<Arc<NodeState>>,
     Extension(guard): Extension<ManageGuard>,
@@ -501,26 +574,38 @@ async fn upsert(
     };
     let state_dir = state.state_dir.clone();
     blocking(move || {
+        let key = draft.key()?;
+        let Snapshot { file, revision, .. } = named_endpoints::snapshot(&state_dir)?;
+        if revision != expected {
+            return Err(Refusal::Stale);
+        }
         let saved = guarded(&guard, || {
-            committed(&state_dir, &expected, |file| {
-                let api_key = draft.api_key.as_deref();
-                match class {
-                    Class::Decisions => {
-                        let def = decision_def(file, &name, &draft)?;
-                        save_decision_endpoint_to(file, &state_dir, &name, def, api_key)
-                            .map(|saved| (saved.added, saved.active))
-                            .map_err(decisions_refusal)
-                    }
-                    Class::Embeddings => {
-                        let def = embedding_def(file, &name, &draft)?;
-                        save_embedding_endpoint_to(file, &state_dir, &name, def, api_key)
-                            .map(|saved| (saved.added, saved.active))
-                            .map_err(embeddings_refusal)
-                    }
-                }
-            })
+            let saved = match class {
+                Class::Decisions => named_endpoints::save::<DecisionEndpoints>(
+                    &state_dir,
+                    Some(&expected),
+                    Locking::Required,
+                    &name,
+                    decision_def(&file, &name, &draft)?,
+                    key,
+                )
+                .map(|saved| saved.map(|saved| (saved.added, saved.active))),
+                Class::Embeddings => named_endpoints::save::<EmbeddingEndpoints>(
+                    &state_dir,
+                    Some(&expected),
+                    Locking::Required,
+                    &name,
+                    embedding_def(&file, &name, &draft)?,
+                    key,
+                )
+                .map(|saved| saved.map(|saved| (saved.added, saved.active))),
+            };
+            Ok(saved?)
         })?;
-        let (revision, (added, active)) = saved;
+        let Committed {
+            revision,
+            value: (added, active),
+        } = saved;
         tracing::info!(class = class.as_str(), endpoint = %name, added, active, "saved a model endpoint for the hub");
         let status = if added {
             StatusCode::CREATED
@@ -558,28 +643,32 @@ async fn remove(
     };
     let state_dir = state.state_dir.clone();
     blocking(move || {
-        let (revision, deactivated) = guarded(&guard, || {
-            committed(&state_dir, &expected, |file| {
-                let removed = match class {
-                    Class::Decisions => remove_decision_endpoint_from(file, &state_dir, &name)
-                        .map(|removed| (removed.removed, removed.deactivated))
-                        .map_err(decisions_refusal),
-                    Class::Embeddings => remove_embedding_endpoint_from(file, &state_dir, &name)
-                        .map(|removed| (removed.removed, removed.deactivated))
-                        .map_err(embeddings_refusal),
-                }?;
-                match removed {
-                    (true, deactivated) => Ok(deactivated),
-                    (false, _) => Err(Refusal::Unknown),
-                }
-            })
+        let Committed { revision, value } = guarded(&guard, || {
+            let expected = Some(expected.as_str());
+            Ok(match class {
+                Class::Decisions => named_endpoints::remove::<DecisionEndpoints>(
+                    &state_dir,
+                    expected,
+                    Locking::Required,
+                    &name,
+                ),
+                Class::Embeddings => named_endpoints::remove::<EmbeddingEndpoints>(
+                    &state_dir,
+                    expected,
+                    Locking::Required,
+                    &name,
+                ),
+            }?)
         })?;
-        tracing::info!(class = class.as_str(), endpoint = %name, deactivated, "removed a model endpoint for the hub");
+        if !value.removed {
+            return Err(Refusal::Unknown);
+        }
+        tracing::info!(class = class.as_str(), endpoint = %name, deactivated = value.deactivated, "removed a model endpoint for the hub");
         Ok(with_etag(
             &revision.clone(),
             Json(Removed {
                 revision,
-                deactivated,
+                deactivated: value.deactivated,
                 applies: class.applies(),
             }),
         ))
@@ -601,36 +690,40 @@ async fn activate(
         Ok(expected) => expected.to_owned(),
         Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
     };
-    let Ok(Activate { name }) = serde_json::from_slice(&body) else {
+    let Ok(Activate { active }) = serde_json::from_slice(&body) else {
         return refused(StatusCode::BAD_REQUEST, INVALID_ACTIVE, INVALID_BODY_KIND);
     };
     let state_dir = state.state_dir.clone();
     blocking(move || {
-        let (revision, ()) = guarded(&guard, || {
-            committed(&state_dir, &expected, |file| {
-                let written = || file.written().clone();
-                match class {
-                    Class::Decisions => use_decision_endpoint(&state_dir, name.as_deref(), written)
-                        .map(drop)
-                        .map_err(decisions_refusal),
-                    Class::Embeddings => {
-                        use_embedding_endpoint(&state_dir, name.as_deref(), written)
-                            .map(drop)
-                            .map_err(embeddings_refusal)
-                    }
-                }
-            })
+        let revision = guarded(&guard, || {
+            let (expected, name) = (Some(expected.as_str()), active.as_deref());
+            Ok(match class {
+                Class::Decisions => named_endpoints::activate::<DecisionEndpoints>(
+                    &state_dir,
+                    expected,
+                    Locking::Required,
+                    name,
+                )
+                .map(|activated| activated.revision),
+                Class::Embeddings => named_endpoints::activate::<EmbeddingEndpoints>(
+                    &state_dir,
+                    expected,
+                    Locking::Required,
+                    name,
+                )
+                .map(|activated| activated.revision),
+            }?)
         })?;
         tracing::info!(
             class = class.as_str(),
-            endpoint = name.as_deref(),
+            endpoint = active.as_deref(),
             "chose the model endpoint in use for the hub"
         );
         Ok(with_etag(
             &revision.clone(),
             Json(Activated {
                 revision,
-                active: name,
+                active,
                 applies: class.applies(),
             }),
         ))
@@ -638,9 +731,9 @@ async fn activate(
     .await
 }
 
-/// Tests the saved endpoint `name`, or the draft the body holds. A draft
-/// tests with the key it carries, else with the saved one only while it
-/// keeps the address the key was saved for.
+/// Tests the saved endpoint `name`, or the draft the body holds, with the
+/// key a save of it would keep: the one it carries, else the saved one only
+/// while it keeps the address the key was saved for.
 async fn test(
     State(state): State<Arc<NodeState>>,
     Path((class, name)): Path<(String, String)>,
@@ -664,147 +757,74 @@ async fn test(
             return Err(Refusal::TestRunning);
         };
         let file = ProvidersFile::load().map_err(Refusal::file)?;
+        let draft = draft.as_ref();
         let tested = match class {
-            Class::Decisions => test_decision(&file, &state_dir, &name, draft.as_ref())?,
-            Class::Embeddings => test_embedding(&file, &state_dir, &name, draft.as_ref())?,
+            Class::Decisions => {
+                let (endpoint, key) =
+                    probe::<DecisionEndpoints>(&file, &state_dir, &name, draft, decision_def)?;
+                let model = endpoint.model.clone();
+                match future::block_on(test_decision_endpoint(&endpoint, key.as_deref())) {
+                    Ok(probe) => Tested::Passed {
+                        latency_ms: millis(probe.latency),
+                        model,
+                        width: None,
+                        probability: Some(probe.probability),
+                    },
+                    Err(error) => Tested::Failed {
+                        reason: error.to_string(),
+                    },
+                }
+            }
+            Class::Embeddings => {
+                let (endpoint, key) =
+                    probe::<EmbeddingEndpoints>(&file, &state_dir, &name, draft, embedding_def)?;
+                let model = endpoint.model.clone();
+                match future::block_on(test_embedding_endpoint(endpoint, key.as_deref())) {
+                    Ok(probe) => Tested::Passed {
+                        latency_ms: millis(probe.latency),
+                        model,
+                        width: Some(probe.width),
+                        probability: None,
+                    },
+                    Err(error) => Tested::Failed {
+                        reason: error.to_string(),
+                    },
+                }
+            }
         };
         Ok(Json(tested).into_response())
     })
     .await
 }
 
-fn test_decision(
+/// The endpoint a test calls and the key it sends, for the saved `name` or
+/// for `draft`, which `def` turns into a table.
+fn probe<C: EndpointClass>(
     file: &ProvidersFile,
     state_dir: &StateDir,
     name: &str,
     draft: Option<&Draft>,
-) -> Result<Tested, Refusal> {
-    let saved = file.endpoints::<DecisionEndpointDef>().get(name);
-    let def = match draft {
-        Some(draft) => decision_def(file, name, draft)?,
-        None => saved.cloned().ok_or(Refusal::Unknown)?,
-    };
-    let endpoint = def
-        .resolve(name)
-        .map_err(|error| Refusal::Invalid(error.to_string()))?;
-    let trusted = saved.map_or_else(
-        || {
-            draft
-                .and_then(|draft| draft.preset.as_deref())
-                .and_then(DecisionPreset::find)
-                .map(|preset| preset.base_url.to_owned())
-        },
-        |saved| Some(saved.base_url.clone()),
-    );
-    let api_key = draft_key(
-        Class::Decisions,
-        state_dir,
-        name,
-        draft,
-        def.api_key_env.as_deref(),
-        trusted.as_deref(),
-    )?;
-    let model = endpoint.model.clone();
-    Ok(
-        match future::block_on(test_decision_endpoint(state_dir, &endpoint, api_key)) {
-            Ok(probe) => Tested::Passed {
-                latency_ms: millis(probe.latency),
-                model,
-                width: None,
-                probability: Some(probe.probability),
-            },
-            Err(error) => Tested::Failed {
-                reason: error.to_string(),
-            },
-        },
-    )
-}
-
-fn test_embedding(
-    file: &ProvidersFile,
-    state_dir: &StateDir,
-    name: &str,
-    draft: Option<&Draft>,
-) -> Result<Tested, Refusal> {
-    let saved = file.endpoints::<EmbeddingEndpointDef>().get(name);
-    let def = match draft {
-        Some(draft) => embedding_def(file, name, draft)?,
-        None => saved.cloned().ok_or(Refusal::Unknown)?,
-    };
-    let endpoint = def
-        .resolve(name)
-        .map_err(|error| Refusal::Invalid(error.to_string()))?;
-    let trusted = saved.map_or_else(
-        || {
-            draft
-                .and_then(|draft| draft.preset.as_deref())
-                .and_then(EmbeddingPreset::find)
-                .map(|preset| preset.base_url.to_owned())
-        },
-        |saved| Some(saved.base_url.clone()),
-    );
-    let api_key = draft_key(
-        Class::Embeddings,
-        state_dir,
-        name,
-        draft,
-        def.api_key_env.as_deref(),
-        trusted.as_deref(),
-    )?;
-    let model = endpoint.model.clone();
-    Ok(
-        match future::block_on(test_embedding_endpoint(state_dir, endpoint, api_key)) {
-            Ok(probe) => Tested::Passed {
-                latency_ms: millis(probe.latency),
-                model,
-                width: Some(probe.width),
-                probability: None,
-            },
-            Err(error) => Tested::Failed {
-                reason: error.to_string(),
-            },
-        },
-    )
-}
-
-/// The key a test of `draft` sends: the one it carries, else the saved or
-/// environment key, which goes only to the address it was saved for,
-/// `trusted`. A test of the saved endpoint sends the saved key.
-fn draft_key<'a>(
-    class: Class,
-    state_dir: &StateDir,
-    name: &str,
-    draft: Option<&'a Draft>,
-    variable: Option<&str>,
-    trusted: Option<&str>,
-) -> Result<Option<&'a str>, Refusal> {
-    let Some(draft) = draft else {
-        return Ok(None);
-    };
-    let given = draft
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty());
-    if given.is_some() {
-        return Ok(given);
-    }
-    let keyed = class.has_stored_key(state_dir, name)
-        || variable.is_some_and(|variable| global_env_value(variable).ok().flatten().is_some());
-    let moved = trusted.is_none_or(|trusted| !same_url(trusted, draft.base_url.trim()));
-    if keyed && moved {
-        return Err(Refusal::KeyRequired);
-    }
-    Ok(None)
+    def: impl FnOnce(&ProvidersFile, &str, &Draft) -> Result<C::Def, Refusal>,
+) -> Result<(C::Endpoint, Option<String>), Refusal> {
+    Ok(match draft {
+        None => named_endpoints::saved_probe::<C>(file, state_dir, name)?,
+        Some(draft) => named_endpoints::draft_probe::<C>(
+            file,
+            state_dir,
+            name,
+            def(file, name, draft)?,
+            draft.key()?,
+        )?,
+    })
 }
 
 fn millis(latency: Duration) -> u64 {
     u64::try_from(latency.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The decision table `draft` asks for under `name`: the key's variable and
-/// image setting it held before stay, and a new one takes its preset's
-/// variable.
+/// The decision table `draft` asks for under `name`: the image setting it
+/// held before stays, and so may its key's variable, or a new one's
+/// preset's, which the save binds to its address.
 fn decision_def(
     file: &ProvidersFile,
     name: &str,
@@ -829,7 +849,7 @@ fn decision_def(
         allow_http: None,
         images: existing.and_then(|existing| existing.images),
     };
-    def.allow_http = consent(def.needs_allow_http(), draft.allow_http)?;
+    def.allow_http = consent(def.needs_allow_http(), &def.base_url, draft.allow_http)?;
     Ok(def)
 }
 
@@ -857,7 +877,7 @@ fn embedding_def(
         ),
         allow_http: None,
     };
-    def.allow_http = consent(def.needs_allow_http(), draft.allow_http)?;
+    def.allow_http = consent(def.needs_allow_http(), &def.base_url, draft.allow_http)?;
     Ok(def)
 }
 
@@ -866,29 +886,17 @@ fn protocol<T: DeserializeOwned>(name: &str) -> Result<T, Refusal> {
         .map_err(|_| Refusal::Invalid(UNKNOWN_PROTOCOL.to_owned()))
 }
 
-/// `allow_http` as a table writes it: set only where the address needs it,
-/// and refused where it needs it and the form did not give it.
-fn consent(needed: bool, given: bool) -> Result<Option<bool>, Refusal> {
+/// `allow_http` as a table writes it: set where the address needs it, and
+/// refused where it needs it and the form did not give it. An address
+/// behind a reference keeps the consent the form gives, since only the node
+/// sees where it leads.
+fn consent(needed: bool, base_url: &str, given: bool) -> Result<Option<bool>, Refusal> {
     match (needed, given) {
         (true, true) => Ok(Some(true)),
         (true, false) => Err(Refusal::PlainHttp),
+        (false, true) if base_url.contains(REFERENCE_START) => Ok(Some(true)),
         (false, _) => Ok(None),
     }
-}
-
-/// Runs `change` on `providers.toml` while it and the active rows are still
-/// at `expected`, and answers the revision after it.
-fn committed<T>(
-    state_dir: &StateDir,
-    expected: &str,
-    change: impl FnOnce(&mut ProvidersFile) -> Result<T, Refusal>,
-) -> Result<(String, T), Refusal> {
-    let mut file = ProvidersFile::load().map_err(Refusal::file)?;
-    if revision(&file, state_dir) != expected {
-        return Err(Refusal::Stale);
-    }
-    let changed = change(&mut file)?;
-    Ok((revision(&file, state_dir), changed))
 }
 
 fn guarded<T>(
@@ -913,46 +921,8 @@ async fn blocking(answer: impl FnOnce() -> Result<Response, Refusal> + Send + 's
     }
 }
 
-/// The revision a client names `providers.toml` and both active rows at.
-fn revision(file: &ProvidersFile, state_dir: &StateDir) -> String {
-    let mut hasher = Sha256::new();
-    match file.revision() {
-        Some(FileRevision::Present(digest)) => hasher.update(digest),
-        Some(FileRevision::Missing) | None => hasher.update(NOTHING),
-    }
-    for class in [Class::Decisions, Class::Embeddings] {
-        hasher.update(SEPARATOR);
-        hasher.update(class.active(state_dir).unwrap_or_default());
-    }
-    hasher
-        .finalize()
-        .iter()
-        .fold(String::new(), |mut text, byte| {
-            let _ = write!(text, "{byte:02x}");
-            text
-        })
-}
-
 fn unknown_class() -> Response {
     refused(StatusCode::NOT_FOUND, UNKNOWN_CLASS, UNKNOWN_CLASS_KIND)
-}
-
-fn decisions_refusal(error: DecisionsError) -> Refusal {
-    match error {
-        DecisionsError::Providers(error) => Refusal::file(error),
-        DecisionsError::UnknownEndpoint(_) => Refusal::Unknown,
-        DecisionsError::Config(error) => Refusal::Invalid(error.to_string()),
-        error => Refusal::Failed(error.to_string()),
-    }
-}
-
-fn embeddings_refusal(error: EmbeddingsError) -> Refusal {
-    match error {
-        EmbeddingsError::Providers(error) => Refusal::file(error),
-        EmbeddingsError::UnknownEndpoint(_) => Refusal::Unknown,
-        EmbeddingsError::Endpoint(error) => Refusal::Invalid(error.to_string()),
-        error => Refusal::Failed(error.to_string()),
-    }
 }
 
 impl From<Refusal> for Response {
@@ -978,6 +948,11 @@ impl From<Refusal> for Response {
                 KEY_REQUIRED_KIND,
             ),
             Refusal::TestRunning => refused(StatusCode::CONFLICT, TEST_RUNNING, TEST_RUNNING_KIND),
+            Refusal::LockUnavailable => refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                LOCK_UNAVAILABLE,
+                LOCK_UNAVAILABLE_KIND,
+            ),
             Refusal::File(error) => file_refusal(&error),
             Refusal::Managing(refusal) => refusal.into_response(),
             Refusal::Failed(error) => {
@@ -992,18 +967,15 @@ impl From<Refusal> for Response {
     }
 }
 
-/// Why `providers.toml` was not read or written. Its parse errors are never
-/// repeated: they can quote a key a provider table holds.
+/// Why `providers.toml` was not read or written. Its parse errors and the
+/// values its references expand to are never repeated: either can quote a
+/// key.
 fn file_refusal(error: &ProvidersFileError) -> Response {
     match error {
         ProvidersFileError::File(AtomicFileError::Conflict { .. }) => Refusal::Stale.into(),
         ProvidersFileError::File(AtomicFileError::LockUnavailable { .. }) => {
             tracing::warn!("{NOT_SAVED}: providers.toml could not be locked");
-            refused(
-                StatusCode::SERVICE_UNAVAILABLE,
-                LOCK_UNAVAILABLE,
-                LOCK_UNAVAILABLE_KIND,
-            )
+            Refusal::LockUnavailable.into()
         }
         ProvidersFileError::Format(MigrationError::Pending { .. }) => {
             refused(StatusCode::CONFLICT, PENDING, PENDING_KIND)
@@ -1011,6 +983,10 @@ fn file_refusal(error: &ProvidersFileError) -> Response {
         ProvidersFileError::Invalid { .. } | ProvidersFileError::Format(_) => {
             tracing::warn!("providers.toml does not load for the models routes");
             refused(StatusCode::CONFLICT, UNREADABLE, UNREADABLE_KIND)
+        }
+        ProvidersFileError::Reference { table, name, .. } => {
+            tracing::warn!(table = *table, endpoint = %name, "a model endpoint's reference does not expand");
+            refused(StatusCode::UNPROCESSABLE_ENTITY, REFERENCE, REFERENCE_KIND)
         }
         ProvidersFileError::Read { .. }
         | ProvidersFileError::File(_)
@@ -1028,12 +1004,13 @@ fn file_refusal(error: &ProvidersFileError) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::{self, Receiver, Sender};
-    use std::thread;
+    use std::{env, fs, thread};
 
+    use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
+    use caudra_storage::paths::config_dir_path;
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use reqwest::RequestBuilder;
@@ -1062,6 +1039,9 @@ mod tests {
     const STALE_REVISION: &str = "0000";
     const AUTHORIZATION: &str = "authorization: bearer ";
     const UNKNOWN_CLASS_SEGMENT: &str = "images";
+    const KEYLESS_FIELD: &str = "keyless";
+    const ACTIVE_NAME: &str = "active";
+    const OPENAI_PRESET: &str = "openai";
 
     /// An embedding server on loopback that answers every request with
     /// `status` and `body`, and hands over each request's authorization.
@@ -1206,9 +1186,9 @@ mod tests {
             let revision = self.revision();
             self.write(
                 Method::PUT,
-                &active_path(EMBEDDINGS_CLASS),
+                &class_path(EMBEDDINGS_CLASS),
                 Some(&revision),
-                Some(json!({ "name": name })),
+                Some(json!({ "active": name })),
             )
         }
 
@@ -1226,8 +1206,8 @@ mod tests {
         format!("{MODELS_PATH}/{class}/{name}")
     }
 
-    fn active_path(class: &str) -> String {
-        ACTIVE_PATH.replace("{class}", class)
+    fn class_path(class: &str) -> String {
+        CLASS_PATH.replace("{class}", class)
     }
 
     fn draft(base_url: &str, api_key: Option<&str>) -> Value {
@@ -1464,6 +1444,191 @@ mod tests {
         let (again, body) = node.test(LOCAL, None);
         assert_eq!(again.status, StatusCode::OK, "{}", again.body);
         assert_eq!(body["outcome"], "passed");
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_save_at_a_changed_address_needs_a_key_or_keyless() {
+        if !own_config("a_save_at_a_changed_address_needs_a_key_or_keyless") {
+            return;
+        }
+        let node = Node::start();
+        let (saved_at, _saved_requests) = embedding_server(200, VECTOR);
+        let (moved_to, moved_requests) = embedding_server(200, VECTOR);
+        node.save(LOCAL, draft(&saved_at, Some(CANARY)));
+
+        let (refused, refusal) = node.save(LOCAL, draft(&moved_to, None));
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refusal[KIND_FIELD], KEY_REQUIRED_KIND);
+        assert_eq!(listed(&node.list(), LOCAL)["base_url"], saved_at.as_str());
+
+        let mut keyless = draft(&moved_to, None);
+        keyless[KEYLESS_FIELD] = json!(true);
+        let (saved, _) = node.save(LOCAL, keyless);
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        assert_eq!(listed(&node.list(), LOCAL)["key"], "none");
+        let (tested, body) = node.test(LOCAL, None);
+        assert_eq!(tested.status, StatusCode::OK, "{}", tested.body);
+        assert_eq!(body["outcome"], "passed");
+        assert_eq!(moved_requests.recv().unwrap(), None);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_presets_variable_never_follows_a_new_endpoint_to_another_server() {
+        let preset = EmbeddingPreset::find(OPENAI_PRESET).unwrap();
+        let variable = preset.api_key_env.unwrap();
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            in_own_config(
+                &format!(
+                    "{MODULE}a_presets_variable_never_follows_a_new_endpoint_to_another_server"
+                ),
+                &[(variable, CANARY)],
+            );
+            return;
+        }
+        let node = Node::start();
+        let (elsewhere, requests) = embedding_server(200, VECTOR);
+        let mut from_preset = draft(&elsewhere, None);
+        from_preset["preset"] = json!(preset.name);
+
+        let (saved, _) = node.save(LOCAL, from_preset.clone());
+        let (draft_test, _) = node.test(OTHER, Some(from_preset));
+        let (saved_test, _) = node.test(LOCAL, None);
+
+        assert_eq!(saved.status, StatusCode::CREATED, "{}", saved.body);
+        assert_eq!(listed(&node.list(), LOCAL)["key"], "none");
+        assert_eq!(draft_test.status, StatusCode::OK, "{}", draft_test.body);
+        assert_eq!(saved_test.status, StatusCode::OK, "{}", saved_test.body);
+        assert_eq!(requests.recv().unwrap(), None);
+        assert_eq!(requests.recv().unwrap(), None);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_key_change_alone_moves_the_revision() {
+        if !own_config("a_key_change_alone_moves_the_revision") {
+            return;
+        }
+        let node = Node::start();
+        let (base_url, _requests) = embedding_server(200, VECTOR);
+        node.save(LOCAL, draft(&base_url, Some(CANARY)));
+        let before = node.revision();
+        let path = endpoint_path(EMBEDDINGS_CLASS, LOCAL);
+
+        let (rekeyed, body) = node.write(
+            Method::PUT,
+            &path,
+            Some(&before),
+            Some(draft(&base_url, Some(OTHER_KEY))),
+        );
+        let (stale, refusal) = node.write(
+            Method::PUT,
+            &path,
+            Some(&before),
+            Some(draft(&base_url, Some(CANARY))),
+        );
+
+        assert_eq!(rekeyed.status, StatusCode::OK, "{}", rekeyed.body);
+        assert_ne!(body[REVISION_FIELD], before.as_str());
+        assert_eq!(node.revision(), body[REVISION_FIELD].as_str().unwrap());
+        assert_eq!(stale.status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refusal[KIND_FIELD], STALE_KIND);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn an_endpoint_named_active_is_managed_like_any_other() {
+        if !own_config("an_endpoint_named_active_is_managed_like_any_other") {
+            return;
+        }
+        let node = Node::start();
+        let (base_url, _requests) = embedding_server(200, VECTOR);
+        node.save(OTHER, draft(&base_url, None));
+
+        let (saved, _) = node.save(ACTIVE_NAME, draft(&base_url, None));
+        let (chosen, _) = node.activate(Some(ACTIVE_NAME));
+        let revision = node.revision();
+        let (unnamed, refusal) = node.write(
+            Method::PUT,
+            &class_path(EMBEDDINGS_CLASS),
+            Some(&revision),
+            Some(json!({})),
+        );
+
+        assert_eq!(saved.status, StatusCode::CREATED, "{}", saved.body);
+        assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.body);
+        assert_eq!(unnamed.status, StatusCode::BAD_REQUEST);
+        assert_eq!(refusal[KIND_FIELD], INVALID_BODY_KIND);
+        assert_eq!(node.list()[EMBEDDINGS_CLASS]["active"], ACTIVE_NAME);
+        let (removed, body) = node.write(
+            Method::DELETE,
+            &endpoint_path(EMBEDDINGS_CLASS, ACTIVE_NAME),
+            Some(&revision),
+            None,
+        );
+        assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+        assert_eq!(body["deactivated"], true);
+        assert!(listed(&node.list(), ACTIVE_NAME).is_null());
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    fn write_providers(text: &str) {
+        let path = config_dir_path().unwrap().join(PROVIDERS_FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let version = PROVIDERS_FORMAT.latest;
+        fs::write(path, format!("version = {version}\n{text}")).unwrap();
+    }
+
+    #[test]
+    fn a_saved_base_url_that_could_carry_a_secret_is_never_shown() {
+        if !own_config("a_saved_base_url_that_could_carry_a_secret_is_never_shown") {
+            return;
+        }
+        write_providers(&format!(
+            "[embeddings.{LOCAL}]\nprotocol = \"openai\"\nbase_url = \"https://user:{CANARY}@embeddings.example.test/v1\"\nmodel = \"{MODEL}\"\n\n[embeddings.{OTHER}]\nprotocol = \"openai\"\nbase_url = \"https://embeddings.example.test/v1?token={CANARY}\"\nmodel = \"{MODEL}\"\n"
+        ));
+        let node = Node::start();
+
+        let list = node.list();
+
+        for name in [LOCAL, OTHER] {
+            assert_eq!(listed(&list, name)["base_url"], Value::Null);
+            assert_eq!(listed(&list, name)["problem"], HIDDEN_BASE_URL);
+        }
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_referenced_endpoint_lists_and_saves_as_written() {
+        const VARIABLE: &str = "CAUDRA_TEST_MODELS_BASE_URL";
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            let (base_url, _requests) = embedding_server(200, VECTOR);
+            in_own_config(
+                &format!("{MODULE}a_referenced_endpoint_lists_and_saves_as_written"),
+                &[(VARIABLE, &base_url)],
+            );
+            return;
+        }
+        let base_url = env::var(VARIABLE).unwrap();
+        let reference = format!("{{env:{VARIABLE}}}");
+        write_providers(&format!(
+            "[embeddings.{LOCAL}]\nprotocol = \"openai\"\nbase_url = \"{reference}\"\nmodel = \"{MODEL}\"\n"
+        ));
+        let node = Node::start();
+        let listed_before = listed(&node.list(), LOCAL).clone();
+        let (tested, body) = node.test(LOCAL, None);
+        let (saved, _) = node.save(LOCAL, draft(&reference, Some(CANARY)));
+
+        assert_eq!(listed_before["base_url"], reference.as_str());
+        assert_eq!(listed_before["problem"], Value::Null);
+        assert_eq!(tested.status, StatusCode::OK, "{}", tested.body);
+        assert_eq!(body["outcome"], "passed", "{body}");
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        let written = fs::read_to_string(config_dir_path().unwrap().join(PROVIDERS_FILE)).unwrap();
+        assert!(written.contains(&reference), "{written}");
+        assert!(!written.contains(&base_url), "{written}");
+        assert!(!written.contains(CANARY), "{written}");
         println!("{OWN_CONFIG_DONE}");
     }
 

@@ -14,7 +14,7 @@ export type ModelClass = (typeof MODEL_CLASSES)[number]
 
 export const modelsPath = (node: NodeId) => `${nodePrefix(node)}${MODELS_PATH}`
 export const endpointPath = (node: NodeId, kind: ModelClass, name: string) => `${modelsPath(node)}/${kind}/${encodeURIComponent(name)}`
-export const activePath = (node: NodeId, kind: ModelClass) => `${modelsPath(node)}/${kind}/active`
+export const classPath = (node: NodeId, kind: ModelClass) => `${modelsPath(node)}/${kind}`
 export const testPath = (node: NodeId, kind: ModelClass, name: string) => `${endpointPath(node, kind, name)}/test`
 
 export const keyStateSchema = z.enum(["stored", "env", "none"])
@@ -23,7 +23,8 @@ export type KeyState = z.infer<typeof keyStateSchema>
 export const endpointSchema = z.object({
   name: z.string(),
   protocol: z.string(),
-  base_url: z.string(),
+  /** Null when it could carry a secret, such as a password or a token in its query, so the form asks for it again. */
+  base_url: z.string().nullable(),
   model: z.string(),
   dimensions: z.number().nullable(),
   key: keyStateSchema,
@@ -62,7 +63,7 @@ export type ClassReply = z.infer<typeof classReplySchema>
 export const modelsReplySchema = z.object({ revision: z.string(), decisions: classReplySchema, embeddings: classReplySchema })
 export type ModelsReply = z.infer<typeof modelsReplySchema>
 
-/** An endpoint as the form sends it. A blank or absent key keeps the saved one. */
+/** An endpoint as the form sends it. A blank or absent key keeps the saved one while the address stays, and `keyless` deletes it. */
 export interface EndpointDraft {
   protocol: string
   base_url: string
@@ -70,6 +71,7 @@ export interface EndpointDraft {
   dimensions?: number
   allow_http?: boolean
   api_key?: string
+  keyless?: boolean
   preset?: string
 }
 
@@ -104,7 +106,7 @@ export function modelsClient(fetch: Fetch, storage: TokenStorage): ModelsClient 
     read: async (node, signal) => modelsReplySchema.parse(await (await send(modelsPath(node), { signal })).json()),
     save: (node, revision, kind, name, draft) => write(endpointPath(node, kind, name), "PUT", revision, draft),
     remove: (node, revision, kind, name) => write(endpointPath(node, kind, name), "DELETE", revision),
-    activate: (node, revision, kind, name) => write(activePath(node, kind), "PUT", revision, { name }),
+    activate: (node, revision, kind, name) => write(classPath(node, kind), "PUT", revision, { active: name }),
     test: async (node, kind, name, draft) => {
       const init: RequestInit = draft === undefined ? { method: "POST" } : { method: "POST", headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify(draft) }
       return testedSchema.parse(await (await send(testPath(node, kind, name), init)).json())

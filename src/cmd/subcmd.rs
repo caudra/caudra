@@ -669,7 +669,7 @@ fn print_decision_menu(
 }
 
 fn login_decision(target: DecisionTarget, storage: &StateDir) -> Result<()> {
-    let entries = decision_entries(&ProvidersConfig::load());
+    let entries = decision_entries(ProvidersFile::load()?.written());
     let choice = match target {
         DecisionTarget::Menu => {
             let last = entries.len() + 1;

@@ -33,7 +33,7 @@ export const MODEL_EMPTY = "Enter the model's name."
 export const URL_EMPTY = "Enter the address its API answers at."
 export const URL_INVALID = "Use an http:// or https:// address with no user name, password, query, or fragment."
 export const DIMENSIONS_INVALID = `Enter a whole number from 1 to ${MAX_DIMENSIONS}, or leave it empty.`
-export const KEY_FOR_NEW_ADDRESS = "Enter the key to test this address. The saved key only goes to the address it was saved for."
+export const KEY_FOR_NEW_ADDRESS = "Enter the key for this address, or check that it takes none. The saved key only goes to the address it was saved for."
 export const CONSENT_NEEDED = "Check this box to use an http:// address on another machine."
 export const STALE_MODELS = "This node's models changed since this page read them, so nothing was saved. The page now shows them as they are."
 
@@ -49,6 +49,8 @@ export interface EndpointFields {
   dimensions: string
   key: string
   allowHttp: boolean
+  /** Saves it with no key, deleting the saved one. */
+  keyless: boolean
 }
 
 /** What the form edits: a new endpoint from `preset`, or none for a custom one, or the saved `endpoint`. */
@@ -115,7 +117,7 @@ export function freeName(base: string, taken: readonly string[]): string {
 export function fieldsOf(target: FormTarget, taken: readonly string[], protocols: readonly string[]): EndpointFields {
   if (target.kind === "edit") {
     const { endpoint } = target
-    return { name: endpoint.name, protocol: endpoint.protocol, baseUrl: endpoint.base_url, model: endpoint.model, dimensions: endpoint.dimensions?.toString() ?? "", key: "", allowHttp: endpoint.allow_http }
+    return { name: endpoint.name, protocol: endpoint.protocol, baseUrl: endpoint.base_url ?? "", model: endpoint.model, dimensions: endpoint.dimensions?.toString() ?? "", key: "", allowHttp: endpoint.allow_http, keyless: false }
   }
   const { preset } = target
   return {
@@ -126,6 +128,7 @@ export function fieldsOf(target: FormTarget, taken: readonly string[], protocols
     dimensions: "",
     key: "",
     allowHttp: false,
+    keyless: false,
   }
 }
 
@@ -171,15 +174,20 @@ export function draftOf(fields: EndpointFields, target: FormTarget, kind: ModelC
     model: fields.model.trim(),
     ...(asksDimensions(kind, target, presets) && width !== "" && { dimensions: Number(width) }),
     ...(needsConsent(fields.baseUrl) && { allow_http: fields.allowHttp }),
-    ...(fields.key.trim() !== "" && { api_key: fields.key.trim() }),
+    ...(fields.keyless ? { keyless: true } : fields.key.trim() !== "" && { api_key: fields.key.trim() }),
     ...(target.kind === "new" && preset !== null && { preset: preset.name }),
   }
 }
 
-/** Why a test of `fields` would send a saved key to an address it was not saved for, or null when it would not. */
+/** Whether `fields` move a saved endpoint that has a key to another address, where that key never goes. */
+export function movesKeyedEndpoint(fields: EndpointFields, target: FormTarget): boolean {
+  if (target.kind !== "edit" || target.endpoint.key === "none") return false
+  return target.endpoint.base_url === null || !sameUrl(fields.baseUrl, target.endpoint.base_url)
+}
+
+/** Why `fields` need a key, or to say they take none, before a test or a save, or null when they do not. */
 export function keyNeededForTest(fields: EndpointFields, target: FormTarget): string | null {
-  if (target.kind !== "edit" || target.endpoint.key === "none" || fields.key.trim() !== "") return null
-  return sameUrl(fields.baseUrl, target.endpoint.base_url) ? null : KEY_FOR_NEW_ADDRESS
+  return movesKeyedEndpoint(fields, target) && fields.key.trim() === "" && !fields.keyless ? KEY_FOR_NEW_ADDRESS : null
 }
 
 const kindOf = (error: unknown) => (error instanceof Refused ? (error.details as { kind?: unknown } | undefined)?.kind : undefined)

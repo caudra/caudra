@@ -164,6 +164,34 @@ pub fn from_str<T: DeserializeOwned>(text: &str, lookup: Lookup<'_>) -> Result<T
     })
 }
 
+/// The table at `keys` in `text`, with only its own references expanded, so
+/// one that does not expand elsewhere in the file leaves it usable. `None`
+/// when `text` has no table there.
+pub fn table_from_str<T: DeserializeOwned>(
+    text: &str,
+    keys: &[&str],
+    lookup: Lookup<'_>,
+) -> Result<Option<T>, ConfigTextError> {
+    let mut table = DeTable::parse(text)?;
+    for key in keys {
+        let Some(value) = table.get_mut().remove(*key) else {
+            return Ok(None);
+        };
+        let span = value.span();
+        let DeValue::Table(inner) = value.into_inner() else {
+            return Ok(None);
+        };
+        table = Spanned::new(span, inner);
+    }
+    expand(table.get_mut(), text, lookup)?;
+    T::deserialize(Deserializer::from(table))
+        .map(Some)
+        .map_err(|mut error| {
+            error.set_input(Some(text));
+            error.into()
+        })
+}
+
 /// `text` is the source `root` was parsed from, for the line numbers.
 pub fn expand(
     root: &mut DeTable<'_>,

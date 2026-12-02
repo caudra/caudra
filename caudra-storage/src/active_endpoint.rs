@@ -1,10 +1,44 @@
 //! The named endpoint a class of endpoints uses, such as decision or
 //! embedding endpoints, kept in one global state row per class.
 
+use std::fs::File;
+
 use tracing::warn;
 
+use crate::auth::AUTH_FILE_MODE;
 use crate::state::{self, SCOPE_GLOBAL, StateKey};
-use crate::{StateClass, StateDir, StorageError};
+use crate::{StateClass, StateDir, StorageError, exclusive_state_lock};
+
+const ENDPOINTS_LOCK: &str = "endpoints.lock";
+/// Counts every save and deletion of a named endpoint's key, of any class.
+const KEY_GENERATION: StateKey = StateKey {
+    name: "endpoints.key_generation",
+    class: StateClass::Persistent,
+};
+
+/// Holds every other process's edit of the named endpoints, their keys and
+/// active rows off until the returned file drops, so an edit checks what it
+/// read and writes in one step.
+pub fn lock_endpoints(dir: &StateDir) -> Result<File, StorageError> {
+    exclusive_state_lock(&dir.persistent_path().join(ENDPOINTS_LOCK), AUTH_FILE_MODE)
+}
+
+/// What moves each time a named endpoint's key is saved or deleted, so a
+/// revision of the endpoints changes with a key it never reads.
+pub fn key_generation(dir: &StateDir) -> u64 {
+    state::get(dir, SCOPE_GLOBAL, KEY_GENERATION)
+        .unwrap_or_else(|error| {
+            warn!(%error, "failed to read the endpoint key generation");
+            None
+        })
+        .unwrap_or_default()
+}
+
+pub fn advance_key_generation(dir: &StateDir) -> Result<(), StorageError> {
+    state::update(dir, SCOPE_GLOBAL, KEY_GENERATION, |generation: &mut u64| {
+        *generation = generation.wrapping_add(1);
+    })
+}
 
 pub struct ActiveEndpoint {
     key: StateKey,
@@ -67,6 +101,18 @@ mod tests {
             FIRST.persist(&dir, *name).unwrap();
         }
         assert_eq!(FIRST.read(&dir).as_deref(), expected);
+    }
+
+    #[test]
+    fn the_key_generation_moves_with_each_advance() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let before = key_generation(&dir);
+        advance_key_generation(&dir).unwrap();
+        let after = key_generation(&dir);
+        advance_key_generation(&dir).unwrap();
+        assert_ne!(before, after);
+        assert_ne!(after, key_generation(&dir));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::process;
 use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
 
-use serde::de::{Error as _, MapAccess, Visitor};
+use serde::de::{DeserializeOwned, Error as _, MapAccess, Visitor};
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -21,11 +21,12 @@ use caudra_storage::thinking::ReasoningOptions;
 
 use crate::atomic_file::{self, AtomicFileError, Locking};
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
-use crate::decisions::{DECISIONS_TABLE, DecisionEndpointDef};
-use crate::embeddings::{EMBEDDINGS_TABLE, EmbeddingEndpointDef};
+use crate::decisions::{DECISION_PRESETS, DECISIONS_TABLE, DecisionEndpointDef};
+use crate::embeddings::{EMBEDDING_PRESETS, EMBEDDINGS_TABLE, EmbeddingEndpointDef};
 use crate::images::{IMAGES_TABLE, ImageEndpointDef};
-use crate::interpolation::{self, Lookup};
+use crate::interpolation::{self, ConfigTextError, Lookup};
 use crate::migration::{self, ConfigFormat, MigrationError, ReadError, Step, Upgrade};
+use crate::named_endpoint::Destination;
 use crate::toml_document::{merge_item, to_table};
 use crate::{ConfigField, ConfigValue};
 
@@ -1356,6 +1357,13 @@ pub enum ProvidersFileError {
     Render(#[from] toml::ser::Error),
     #[error("{PROVIDERS_FILE}: {0}")]
     Accounts(#[from] AccountsConfigError),
+    #[error("[{table}.{name}] in {PROVIDERS_FILE}: {source}")]
+    Reference {
+        table: &'static str,
+        name: String,
+        #[source]
+        source: Box<ConfigTextError>,
+    },
 }
 
 #[derive(Debug, Error)]
@@ -1372,7 +1380,7 @@ pub enum ProvidersParseError {
 /// for the commands that change it. Saving what [`ProvidersConfig::load`]
 /// returned would write every expanded secret into the file. Each edit
 /// replaces only the table it names.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ProvidersFile {
     document: DocumentMut,
     config: ProvidersConfig,
@@ -1419,10 +1427,25 @@ impl ProvidersFile {
     /// upgrade with neither a backup nor notes, and one another edit changed since
     /// [`Self::load`] read it, with [`AtomicFileError::Conflict`].
     pub fn save(&mut self) -> Result<(), ProvidersFileError> {
-        self.save_to(&providers_file_path(paths::config_dir()), &PROVIDERS_FORMAT)
+        self.save_with(Locking::BestEffort)
     }
 
-    fn save_to(&mut self, path: &Path, format: &ConfigFormat) -> Result<(), ProvidersFileError> {
+    /// [`Self::save`], refused under [`Locking::Required`] where the file
+    /// system takes no lock, for an edit another machine asked for.
+    pub fn save_with(&mut self, locking: Locking) -> Result<(), ProvidersFileError> {
+        self.save_to(
+            &providers_file_path(paths::config_dir()),
+            &PROVIDERS_FORMAT,
+            locking,
+        )
+    }
+
+    fn save_to(
+        &mut self,
+        path: &Path,
+        format: &ConfigFormat,
+        locking: Locking,
+    ) -> Result<(), ProvidersFileError> {
         let on_disk = atomic_file::read(path)?;
         if let Some(bytes) = &on_disk {
             let document = String::from_utf8_lossy(bytes).parse().map_err(
@@ -1446,12 +1469,7 @@ impl ProvidersFile {
             .revision
             .clone()
             .unwrap_or_else(|| atomic_file::revision_of(on_disk.as_deref()));
-        let saved = atomic_file::commit(
-            path,
-            &expected,
-            self.render().as_bytes(),
-            Locking::BestEffort,
-        )?;
+        let saved = atomic_file::commit(path, &expected, self.render().as_bytes(), locking)?;
         self.revision = Some(saved);
         debug!(path = %path.display(), "saved providers config");
         Ok(())
@@ -1484,6 +1502,30 @@ impl ProvidersFile {
     /// Every provider as the file writes it, with no reference expanded.
     pub fn written(&self) -> &ProvidersConfig {
         &self.config
+    }
+
+    /// Puts back what `previous`, an earlier copy of this file, held, so the
+    /// next save undoes a save since while it still checks the file holds
+    /// what that save wrote.
+    pub fn restore(&mut self, previous: Self) {
+        self.document = previous.document;
+        self.config = previous.config;
+    }
+
+    /// `name`'s endpoint with its `{env:}` and `{file:}` references
+    /// expanded, for using it. The file keeps them as written, so an edit
+    /// never writes a secret back. `None` when it has no such endpoint.
+    pub fn expanded<T: EndpointTable>(&self, name: &str) -> Result<Option<T>, ProvidersFileError> {
+        if !T::entries(&self.config).contains_key(name) {
+            return Ok(None);
+        }
+        let path = providers_file_path(paths::config_dir_path());
+        interpolation::table_from_str(&self.render(), &[T::TABLE, name], Lookup::Global(&path))
+            .map_err(|source| ProvidersFileError::Reference {
+                table: T::TABLE,
+                name: name.to_owned(),
+                source: Box::new(source),
+            })
     }
 
     pub fn provider_order(&self) -> &[String] {
@@ -1533,7 +1575,11 @@ impl ProvidersFile {
     }
 
     pub fn remove_endpoint<T: EndpointTable>(&mut self, name: &str) -> bool {
-        if let Some(table) = self.document.get_mut(T::TABLE).and_then(Item::as_table_mut) {
+        if let Some(table) = self
+            .document
+            .get_mut(T::TABLE)
+            .and_then(Item::as_table_like_mut)
+        {
             table.remove(name);
             if table.is_empty() {
                 self.document.remove(T::TABLE);
@@ -1545,12 +1591,22 @@ impl ProvidersFile {
 
 /// A `providers.toml` table of named endpoints, such as `[decisions.<name>]`,
 /// which [`ProvidersFile`] edits one entry at a time.
-pub trait EndpointTable: Serialize + Clone {
+pub trait EndpointTable: Serialize + DeserializeOwned + Clone {
     const TABLE: &'static str;
 
     fn entries(config: &ProvidersConfig) -> &BTreeMap<String, Self>;
 
     fn entries_mut(config: &mut ProvidersConfig) -> &mut BTreeMap<String, Self>;
+
+    fn destination(&self) -> Destination<'_>;
+
+    fn api_key_env(&self) -> Option<&str>;
+
+    fn set_api_key_env(&mut self, variable: Option<String>);
+
+    /// Each preset's destination and the variable its key comes from, which
+    /// applies only to an endpoint at that preset's own server.
+    fn preset_keys() -> impl Iterator<Item = (Destination<'static>, &'static str)>;
 }
 
 impl EndpointTable for DecisionEndpointDef {
@@ -1563,6 +1619,33 @@ impl EndpointTable for DecisionEndpointDef {
     fn entries_mut(config: &mut ProvidersConfig) -> &mut BTreeMap<String, Self> {
         &mut config.decisions
     }
+
+    fn destination(&self) -> Destination<'_> {
+        Destination {
+            protocol: self.protocol.as_str(),
+            base_url: &self.base_url,
+        }
+    }
+
+    fn api_key_env(&self) -> Option<&str> {
+        self.api_key_env.as_deref()
+    }
+
+    fn set_api_key_env(&mut self, variable: Option<String>) {
+        self.api_key_env = variable;
+    }
+
+    fn preset_keys() -> impl Iterator<Item = (Destination<'static>, &'static str)> {
+        DECISION_PRESETS.iter().map(|preset| {
+            (
+                Destination {
+                    protocol: preset.protocol.as_str(),
+                    base_url: preset.base_url,
+                },
+                preset.api_key_env,
+            )
+        })
+    }
 }
 
 impl EndpointTable for EmbeddingEndpointDef {
@@ -1574,6 +1657,34 @@ impl EndpointTable for EmbeddingEndpointDef {
 
     fn entries_mut(config: &mut ProvidersConfig) -> &mut BTreeMap<String, Self> {
         &mut config.embeddings
+    }
+
+    fn destination(&self) -> Destination<'_> {
+        Destination {
+            protocol: self.protocol.as_str(),
+            base_url: &self.base_url,
+        }
+    }
+
+    fn api_key_env(&self) -> Option<&str> {
+        self.api_key_env.as_deref()
+    }
+
+    fn set_api_key_env(&mut self, variable: Option<String>) {
+        self.api_key_env = variable;
+    }
+
+    fn preset_keys() -> impl Iterator<Item = (Destination<'static>, &'static str)> {
+        EMBEDDING_PRESETS.iter().filter_map(|preset| {
+            let variable = preset.api_key_env?;
+            Some((
+                Destination {
+                    protocol: preset.protocol.as_str(),
+                    base_url: preset.base_url,
+                },
+                variable,
+            ))
+        })
     }
 }
 
@@ -2647,12 +2758,16 @@ protocol = "anthropic"
         second
             .upsert(SECOND_EDIT.into(), ProviderDef::default())
             .unwrap();
-        second.save_to(&path, &PROVIDERS_FORMAT).unwrap();
+        second
+            .save_to(&path, &PROVIDERS_FORMAT, Locking::BestEffort)
+            .unwrap();
         first
             .upsert(FIRST_EDIT.into(), ProviderDef::default())
             .unwrap();
 
-        let error = first.save_to(&path, &PROVIDERS_FORMAT).unwrap_err();
+        let error = first
+            .save_to(&path, &PROVIDERS_FORMAT, Locking::BestEffort)
+            .unwrap_err();
 
         assert!(
             matches!(
@@ -2676,7 +2791,8 @@ protocol = "anthropic"
         let preset = &EMBEDDING_PRESETS[0];
         file.upsert_endpoint(preset.name, &preset.def()).unwrap();
 
-        file.save_to(&path, &PROVIDERS_FORMAT).unwrap();
+        file.save_to(&path, &PROVIDERS_FORMAT, Locking::BestEffort)
+            .unwrap();
 
         let saved = fs::read_to_string(&path).unwrap();
         assert!(
@@ -2704,7 +2820,9 @@ protocol = "anthropic"
             ..PROVIDERS_FORMAT
         };
 
-        let error = file.save_to(&path, &ahead).unwrap_err();
+        let error = file
+            .save_to(&path, &ahead, Locking::BestEffort)
+            .unwrap_err();
 
         assert!(
             matches!(
@@ -2714,7 +2832,56 @@ protocol = "anthropic"
             "{error}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), ON_DISK);
-        file.save_to(&path, &PROVIDERS_FORMAT).unwrap();
+        file.save_to(&path, &PROVIDERS_FORMAT, Locking::BestEffort)
+            .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), ON_DISK);
+    }
+
+    #[test]
+    fn an_endpoint_in_an_inline_table_is_removed() {
+        const INLINE: &str = "version = 2\nembeddings = { local = { protocol = \"openai\", base_url = \"http://127.0.0.1:11434/v1\", model = \"a\" }, other = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"b\" } }\n";
+        let mut file = ProvidersFile::parse(INLINE).unwrap();
+
+        assert!(file.remove_endpoint::<EmbeddingEndpointDef>("local"));
+        let reparsed = ProvidersFile::parse(&file.render()).unwrap();
+        assert!(file.remove_endpoint::<EmbeddingEndpointDef>("other"));
+        let emptied = ProvidersFile::parse(&file.render()).unwrap();
+
+        assert_eq!(
+            reparsed
+                .endpoints::<EmbeddingEndpointDef>()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["other"]
+        );
+        assert!(emptied.endpoints::<EmbeddingEndpointDef>().is_empty());
+        assert!(!emptied.render().contains(EMBEDDINGS_TABLE));
+    }
+
+    #[test]
+    fn an_endpoint_expands_its_own_references_and_keeps_them_written() {
+        const VARIABLE: &str = "TEST_CAUDRA_PROVIDERS_EMBEDDING_URL";
+        const UNSET: &str = "TEST_CAUDRA_PROVIDERS_UNSET_KEY";
+        const BASE_URL: &str = "http://127.0.0.1:11434/v1";
+        let text = format!(
+            "version = 2\n[local]\nprotocol = \"openai\"\napi_key = \"{{env:{UNSET}}}\"\n[embeddings.ollama]\nprotocol = \"openai\"\nbase_url = \"{{env:{VARIABLE}}}\"\nmodel = \"m\"\n"
+        );
+        unsafe { std::env::set_var(VARIABLE, BASE_URL) };
+        let file = ProvidersFile::parse(&text).unwrap();
+
+        let expanded = file.expanded::<EmbeddingEndpointDef>("ollama");
+        unsafe { std::env::remove_var(VARIABLE) };
+
+        assert_eq!(expanded.unwrap().unwrap().base_url, BASE_URL);
+        assert_eq!(
+            file.endpoints::<EmbeddingEndpointDef>()["ollama"].base_url,
+            format!("{{env:{VARIABLE}}}")
+        );
+        assert!(file.expanded::<EmbeddingEndpointDef>("ollama").is_err());
+        assert!(
+            file.expanded::<EmbeddingEndpointDef>("missing")
+                .unwrap()
+                .is_none()
+        );
     }
 }

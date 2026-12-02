@@ -57,10 +57,12 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use url::Host;
 
+use crate::named_endpoints::EndpointsError;
+
 pub use active::{
     RemovedDecisionEndpoint, SavedDecisionEndpoint, endpoint_api_key, remove_decision_endpoint,
-    remove_decision_endpoint_from, resolve_active_decisions, resolve_decision_endpoint,
-    save_decision_endpoint, save_decision_endpoint_to, use_decision_endpoint,
+    resolve_active_decisions, resolve_decision_endpoint, save_decision_endpoint,
+    use_decision_endpoint,
 };
 use admission::{Admission, EngineLimits, Lane, Settled};
 pub use chip::{ChipWords, Tone};
@@ -462,6 +464,8 @@ pub enum DecisionsError {
     UnknownEndpoint(String),
     #[error("decision receipt belongs to a different service")]
     ForeignReceipt,
+    #[error(transparent)]
+    Endpoints(#[from] EndpointsError),
 }
 
 /// What a call site knows about the decision it asks for. The session comes

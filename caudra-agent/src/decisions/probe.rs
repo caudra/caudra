@@ -6,11 +6,10 @@ use std::time::{Duration, Instant};
 use caudra_config::decisions::DecisionEndpoint;
 use caudra_decision::wire::{Answer, Question, QuestionType};
 use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest};
-use caudra_storage::StateDir;
 use serde_json::json;
 use tracing::{info, warn};
 
-use super::{DecisionsError, endpoint_api_key, http_client};
+use super::{DecisionsError, http_client};
 
 /// How long a connection test waits for its answer.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -18,29 +17,23 @@ const TEST_QUESTION: &str = "statement_is_true";
 const TEST_STATEMENT: &str = "Paris is the capital of France.";
 const TEST_INSTRUCTIONS: &str = "Is the sentence in `statement` true?";
 
-/// What a successful connection test saw.
+/// What a successful connection test saw, for the model the endpoint is
+/// configured with. The model a reply names is never repeated: a server can
+/// put anything there.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionProbe {
     pub latency: Duration,
-    /// The model the endpoint said answered.
-    pub model: String,
     /// The probability the endpoint gave that a true sentence is true.
     pub probability: f64,
 }
 
-/// Asks `endpoint` one fixed question about a public fact. A nonblank
-/// `api_key` is tried in place of the saved or environment key, so a form
-/// can test before saving.
+/// Asks `endpoint` one fixed question about a public fact, sending exactly
+/// `api_key`: the caller decides which key may go to this endpoint.
 pub async fn test_decision_endpoint(
-    state_dir: &StateDir,
     endpoint: &DecisionEndpoint,
     api_key: Option<&str>,
 ) -> Result<DecisionProbe, DecisionsError> {
-    let api_key = match api_key.map(str::trim).filter(|key| !key.is_empty()) {
-        Some(key) => Some(key.to_owned()),
-        None => endpoint_api_key(endpoint, state_dir)?.map(|key| key.value),
-    };
-    let client = http_client(endpoint, api_key.as_deref())?.with_images(false);
+    let client = http_client(endpoint, api_key)?.with_images(false);
     let started = Instant::now();
     let result = client
         .decide(&test_request(&endpoint.model), started + TEST_TIMEOUT)
@@ -52,13 +45,12 @@ pub async fn test_decision_endpoint(
             };
             Ok(DecisionProbe {
                 latency: started.elapsed(),
-                model: response.model,
                 probability,
             })
         });
     match &result {
         Ok(probe) => {
-            info!(endpoint = %endpoint.name, model = %probe.model, latency_ms = probe.latency.as_millis(), probability = probe.probability, "decision endpoint test passed");
+            info!(endpoint = %endpoint.name, model = %endpoint.model, latency_ms = probe.latency.as_millis(), probability = probe.probability, "decision endpoint test passed");
         }
         Err(error) => warn!(endpoint = %endpoint.name, %error, "decision endpoint test failed"),
     }
@@ -91,9 +83,7 @@ mod tests {
 
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
     use caudra_decision::DecisionError;
-    use caudra_storage::StateDir;
     use serde_json::{Value, json};
-    use tempfile::TempDir;
 
     use super::{
         DecisionProbe, TEST_QUESTION, TEST_STATEMENT, TEST_TIMEOUT, test_decision_endpoint,
@@ -153,14 +143,8 @@ mod tests {
     }
 
     fn test(status: u16, body: &str) -> (Result<DecisionProbe, DecisionsError>, String) {
-        let tmp = TempDir::new().unwrap();
-        let dir = StateDir::from_path(tmp.path().to_path_buf());
         let (base_url, requests) = serve(status, body);
-        let result = smol::block_on(test_decision_endpoint(
-            &dir,
-            &endpoint(&base_url),
-            Some(KEY),
-        ));
+        let result = smol::block_on(test_decision_endpoint(&endpoint(&base_url), Some(KEY)));
         (result, requests.recv_timeout(TEST_TIMEOUT).unwrap())
     }
 
@@ -178,7 +162,6 @@ mod tests {
         });
         let (result, request) = test(STATUS_OK, &reply.to_string());
         let probe = result.unwrap();
-        assert_eq!(probe.model, MODEL);
         assert_eq!(probe.probability, PROBABILITY);
         assert!(
             request

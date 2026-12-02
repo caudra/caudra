@@ -14,11 +14,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use caudra_agent::decisions::DecisionsError;
-use caudra_agent::embeddings::EmbeddingsError;
+use caudra_agent::named_endpoints::{DecisionEndpoints, EmbeddingEndpoints, switch_active};
 use caudra_providers::model_registry;
-use caudra_storage::decisions::persist_active_decision_endpoint;
-use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
 use caudra_storage::images::{persist_selected_image_model, read_selected_image_model};
 use caudra_storage::model;
 use caudra_storage::prefs::{self as storage_prefs, SelectionPrefs};
@@ -214,8 +211,8 @@ impl Prefs {
     pub(crate) fn select_decision_endpoint(&self, name: Option<&str>) {
         let name = name.map(str::to_owned);
         self.submit(move |dir| {
-            persist_active_decision_endpoint(dir, name.as_deref())
-                .map_err(|error| DecisionsError::ActiveRow(error).to_string())
+            switch_active::<DecisionEndpoints>(dir, name.as_deref())
+                .map_err(|error| error.to_string())
         });
     }
 
@@ -223,9 +220,8 @@ impl Prefs {
     /// it. `None` leaves none active.
     pub(crate) fn select_embedding_endpoint(&self, name: Option<String>) {
         self.submit(move |dir| {
-            ACTIVE_EMBEDDING_ENDPOINT
-                .persist(dir, name.as_deref())
-                .map_err(|error| EmbeddingsError::ActiveRow(error).to_string())
+            switch_active::<EmbeddingEndpoints>(dir, name.as_deref())
+                .map_err(|error| error.to_string())
         });
     }
 

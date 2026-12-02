@@ -93,7 +93,7 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 18] = [
     (Method::GET, limits::LIMITS_PATH, limits::READ_OPERATION),
     (Method::PATCH, limits::LIMITS_PATH, limits::WRITE_OPERATION),
     (Method::GET, models::MODELS_PATH, models::READ_OPERATION),
-    (Method::PUT, models::ACTIVE_PATH, models::WRITE_OPERATION),
+    (Method::PUT, models::CLASS_PATH, models::WRITE_OPERATION),
     (Method::PUT, models::ENDPOINT_PATH, models::WRITE_OPERATION),
     (
         Method::DELETE,

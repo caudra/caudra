@@ -55,6 +55,34 @@ pub(crate) fn needs_allow_http(base_url: &str) -> bool {
         && parse_base_url(base_url, true).is_ok()
 }
 
+/// Where an endpoint's key goes: its protocol and base URL as written. A
+/// key saved for one destination never goes to another.
+#[derive(Debug, Clone, Copy)]
+pub struct Destination<'a> {
+    pub protocol: &'static str,
+    pub base_url: &'a str,
+}
+
+impl Destination<'_> {
+    /// Whether both name one server under one protocol: base URLs that parse
+    /// compare by origin and path, a trailing slash aside, and any other,
+    /// such as an `{env:NAME}` reference, by its text.
+    pub fn same_as(&self, other: &Destination<'_>) -> bool {
+        self.protocol == other.protocol
+            && match (
+                Url::parse(self.base_url.trim()),
+                Url::parse(other.base_url.trim()),
+            ) {
+                (Ok(first), Ok(second)) => {
+                    first.origin() == second.origin()
+                        && first.path().trim_end_matches('/') == second.path().trim_end_matches('/')
+                }
+                (Err(_), Err(_)) => self.base_url.trim() == other.base_url.trim(),
+                _ => false,
+            }
+    }
+}
+
 /// Whether `variable` is an environment variable name rather than a credential.
 pub(crate) fn is_env_name(variable: &str) -> bool {
     let mut bytes = variable.bytes();
@@ -149,7 +177,32 @@ pub(crate) fn resolve_api_key(
 mod tests {
     use test_case::test_case;
 
-    use super::{BaseUrlError, needs_allow_http, parse_base_url};
+    use super::{BaseUrlError, Destination, needs_allow_http, parse_base_url};
+
+    const OPENAI: &str = "openai";
+    const TYPESAFE: &str = "typesafe";
+
+    #[test_case(OPENAI, "https://api.example.com/v1", OPENAI, "https://API.example.com:443/v1/", true ; "trailing_slash_case_and_default_port")]
+    #[test_case(OPENAI, "https://api.example.com/v1", OPENAI, "https://api.example.com/v2", false ; "another_path")]
+    #[test_case(OPENAI, "https://api.example.com/v1", OPENAI, "http://api.example.com/v1", false ; "another_scheme")]
+    #[test_case(OPENAI, "https://api.example.com/v1", OPENAI, "https://api.example.com.evil.test/v1", false ; "another_host")]
+    #[test_case(OPENAI, "https://api.example.com/v1", TYPESAFE, "https://api.example.com/v1", false ; "another_protocol")]
+    #[test_case(OPENAI, "{env:EMBEDDINGS_URL}", OPENAI, "{env:EMBEDDINGS_URL}", true ; "one_reference")]
+    #[test_case(OPENAI, "{env:EMBEDDINGS_URL}", OPENAI, "https://api.example.com/v1", false ; "a_reference_and_an_address")]
+    fn destinations(
+        protocol: &'static str,
+        base_url: &str,
+        other_protocol: &'static str,
+        other_base_url: &str,
+        same: bool,
+    ) {
+        let first = Destination { protocol, base_url };
+        let second = Destination {
+            protocol: other_protocol,
+            base_url: other_base_url,
+        };
+        assert_eq!(first.same_as(&second), same);
+    }
 
     #[test_case("https://api.example.com/v1", false, Ok(()) ; "https")]
     #[test_case("http://127.0.0.1:8080/v1", false, Ok(()) ; "loopback_http")]

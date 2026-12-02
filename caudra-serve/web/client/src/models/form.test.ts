@@ -44,7 +44,7 @@ test("a new endpoint from a preset takes the preset's name, or the next free one
 })
 
 test("a custom endpoint starts empty, on the class's first protocol", () => {
-  expect(fieldsOf({ kind: "new", preset: null }, [], ["typesafe", "openai"])).toEqual({ name: "", protocol: "typesafe", baseUrl: "", model: "", dimensions: "", key: "", allowHttp: false })
+  expect(fieldsOf({ kind: "new", preset: null }, [], ["typesafe", "openai"])).toEqual({ name: "", protocol: "typesafe", baseUrl: "", model: "", dimensions: "", key: "", allowHttp: false, keyless: false })
 })
 
 test.each([
@@ -101,6 +101,21 @@ test("a test of a moved address asks for the key instead of sending the saved on
   expect(keyNeededForTest({ ...fields, baseUrl: "https://elsewhere.example/v1" }, edit)).toBe(KEY_FOR_NEW_ADDRESS)
   expect(keyNeededForTest({ ...fields, baseUrl: "https://elsewhere.example/v1", key: KEY }, edit)).toBeNull()
   expect(keyNeededForTest({ ...fields, baseUrl: "https://elsewhere.example/v1" }, { kind: "edit", endpoint: { ...SAVED, key: "none" } })).toBeNull()
+})
+
+test("a moved address saved without a key says so, and sends no key", () => {
+  const moved = { ...fieldsOf(edit, [], ["openai"]), baseUrl: "https://elsewhere.example/v1", keyless: true }
+
+  expect(keyNeededForTest(moved, edit)).toBeNull()
+  expect(draftOf({ ...moved, key: KEY }, edit, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: "https://elsewhere.example/v1", model: SAVED.model, dimensions: 512, keyless: true })
+})
+
+test("a saved address the node hides is entered again, and its key never goes to the new one", () => {
+  const hidden: FormTarget = { kind: "edit", endpoint: { ...SAVED, preset: null, base_url: null } }
+  const fields = fieldsOf(hidden, [], ["openai"])
+
+  expect(fields.baseUrl).toBe("")
+  expect(keyNeededForTest({ ...fields, baseUrl: OPENAI.base_url }, hidden)).toBe(KEY_FOR_NEW_ADDRESS)
 })
 
 test("sameUrl ignores a trailing slash and nothing else", () => {
