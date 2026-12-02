@@ -6,6 +6,7 @@ import { Text, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { Button } from "#web/components/ui/button"
 import { useShowPanel } from "#web/router"
 import { ARTIFACTS_PANEL, shownChoice } from "@/media/artifacts"
+import { CallChanges } from "#web/media/call-changes"
 import { captionLine, savedImageNote } from "#web/media/caption"
 import { useMedia } from "#web/media/context"
 import { drawingMedia, outputMedia, type MediaItem } from "@/media/model"
@@ -116,6 +117,7 @@ export function SheetBody({ value, scope }: BodyProps<OutputOf<"Sheet">>) {
           <OpenInArtifacts item={item} scope={scope} />
         </figcaption>
       </figure>
+      {value.before_media && <CallChanges after={value.media.sha256} before={value.before_media.sha256} kind="workbook" />}
       {value.text && <Text text={value.text} />}
     </>
   )
@@ -139,6 +141,7 @@ export function DrawingBody({ value, scope }: BodyProps<OutputOf<"Drawing">>) {
           <OpenInArtifacts item={item} scope={scope} />
         </figcaption>
       </figure>
+      {value.before_media && <CallChanges after={value.media.sha256} before={value.before_media.sha256} kind="drawing" />}
       {value.text && <Text text={value.text} />}
     </>
   )

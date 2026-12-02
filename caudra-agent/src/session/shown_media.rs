@@ -148,7 +148,10 @@ impl ShownMedia {
                 self.file(&sheet.media);
                 sheet.before_media.iter().for_each(|media| self.file(media));
             }
-            ToolOutput::Drawing(drawing) => self.file(&drawing.media),
+            ToolOutput::Drawing(drawing) => {
+                self.file(&drawing.media);
+                drawing.before_media.iter().for_each(|media| self.file(media));
+            }
             ToolOutput::Batch { entries, .. } => entries
                 .iter()
                 .filter_map(|entry| entry.output.as_ref())

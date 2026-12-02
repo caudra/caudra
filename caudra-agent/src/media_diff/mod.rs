@@ -13,7 +13,7 @@ mod summary;
 
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -30,7 +30,7 @@ const OLD_SIDE: &str = "the old version";
 const NEW_SIDE: &str = "the new version";
 
 /// The kinds of file a summary tells the changes of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MediaKind {
     Drawing,

@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{self, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::code::sheet::{SheetError, within_bound};
+use caudra_agent::media_diff::{self, MediaKind, Summary, SummaryError};
 use caudra_agent::session::live_media::{self, Served};
 use caudra_agent::session::persist::SessionWriter;
 use caudra_agent::session::shown_media::{saved_session_shows, saved_sessions_show};
@@ -39,7 +40,9 @@ use crate::auth::{
 };
 use crate::link::{Selection, spawn_blocking};
 use crate::node::NodeState;
-use crate::workbench::sheets::{self, Converted};
+use crate::workbench::sheets::{
+    self, CONVERSION_WAIT, CONVERSIONS, CONVERSIONS_BUSY, Converted, blocking_with,
+};
 
 #[cfg(test)]
 pub(crate) const PREFIX: &str = "/media/";
@@ -51,6 +54,7 @@ pub(crate) const SVG_FRAME_TICKET_PATH: &str = "/media/{sha256}/svg-frame-ticket
 pub(crate) const PLAY_PATH: &str = "/media/{sha256}/play";
 pub(crate) const PLAY_TICKET_PATH: &str = "/media/{sha256}/play-ticket";
 pub(crate) const SHEET_PATH: &str = "/media/{sha256}/sheet";
+pub(crate) const SUMMARY_PATH: &str = "/media/{sha256}/summary";
 const HASH_SEGMENT: &str = "{sha256}";
 const INSTANCE_FIELD: &str = "instance";
 pub(crate) const CSP: &str = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'";
@@ -82,6 +86,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(PATH, routing::get(get))
         .route(SHEET_PATH, routing::get(sheet))
+        .route(SUMMARY_PATH, routing::get(summary))
         .route(FRAME_TICKET_PATH, post(frame_ticket))
         .route(SVG_FRAME_TICKET_PATH, post(svg_frame_ticket))
         .route(PLAY_TICKET_PATH, post(play_ticket))
@@ -152,6 +157,8 @@ pub(crate) enum Refusal {
     NotPlayable,
     NotSvg,
     Workbook(SheetError),
+    Summary(SummaryError),
+    Busy,
 }
 
 impl From<StatusCode> for Refusal {
@@ -167,6 +174,8 @@ impl IntoResponse for Refusal {
             Self::NotPlayable => (StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_PLAYABLE).into_response(),
             Self::NotSvg => (StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_SVG).into_response(),
             Self::Workbook(error) => sheets::refusal(&error).into_response(),
+            Self::Summary(error) => sheets::summary_refusal(&error).into_response(),
+            Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, CONVERSIONS_BUSY).into_response(),
         }
     }
 }
@@ -211,6 +220,15 @@ impl MediaQuery {
     fn session(&self) -> Option<SessionId> {
         self.in_session.as_deref()?.parse().ok()
     }
+}
+
+/// The stored version a summary compares with, and the kind of file both are.
+#[derive(Deserialize)]
+pub(crate) struct SummaryQuery {
+    before: String,
+    kind: MediaKind,
+    #[serde(flatten)]
+    media: MediaQuery,
 }
 
 pub(crate) async fn frame_ticket(
@@ -465,6 +483,47 @@ pub(crate) async fn sheet(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(Refusal::Workbook)
+}
+
+/// What changed from the stored version `before` to this one, both of a file of `kind` that a
+/// session refers to, compared once one of the conversions that workbooks share is free: a
+/// workbook in the sheet engine's process, under its bounds.
+pub(crate) async fn summary(
+    State(state): State<Arc<NodeState>>,
+    Path(hash): Path<String>,
+    Query(query): Query<SummaryQuery>,
+) -> Result<Json<Summary>, Refusal> {
+    let parse = |hash: &str| hash.parse::<MediaHash>().map_err(|_| StatusCode::NOT_FOUND);
+    let (old, new) = (parse(&query.before)?, parse(&hash)?);
+    let session = query.media.session();
+    let old = open(Arc::clone(&state), old, Delivery::Download, session).await?;
+    let new = open(state, new, Delivery::Download, session).await?;
+    let permit = timeout(CONVERSION_WAIT, CONVERSIONS.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(Refusal::Busy)?;
+    let kind = query.kind;
+    blocking_with(permit, move || {
+        let (old, new) = (bounded_bytes(old, kind)?, bounded_bytes(new, kind)?);
+        media_diff::summarize(kind, Some(&old), Some(&new)).map_err(Refusal::Summary)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map(Json)
+}
+
+/// The bytes of `media`, refused past the bound for files of `kind` before any is read.
+fn bounded_bytes(mut media: MediaFile, kind: MediaKind) -> Result<Vec<u8>, Refusal> {
+    if media.size > kind.max_bytes() {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE.into());
+    }
+    let mut bytes = Vec::new();
+    media
+        .file
+        .read_to_end(&mut bytes)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(bytes)
 }
 
 /// The `size` bytes of `file`, or the one range `headers` asks for while
@@ -936,9 +995,11 @@ mod tests {
         use caudra_agent::ToolOutput;
         use caudra_agent::code::sheet::book::{Book, CellInput};
         use caudra_agent::code::sheet::{SheetAction, SheetOutput};
+        use caudra_agent::media_diff::{MediaKind, summarize};
         use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
         use http::header::CACHE_CONTROL;
         use http::{Method, StatusCode};
+        use serde_json::Value;
         use test_case::test_case;
 
         use super::{PNG, save, saved};
@@ -946,9 +1007,15 @@ mod tests {
         use crate::node::SELF_PREFIX;
         use crate::routes::NO_STORE;
         use crate::test_server::TestServer;
-        use crate::workbench::sheets::SHEET_HASH_HEADER;
+        use crate::workbench::sheets::{
+            CONVERSIONS, CONVERSIONS_BUSY, MAX_CONVERSIONS, SHEET_HASH_HEADER,
+        };
 
         const SHEET_ROUTE: &str = "/sheet";
+        const SUMMARY_ROUTE: &str = "/summary";
+        const WORKBOOK_KIND: &str = "workbook";
+        const DRAWING_KIND: &str = "drawing";
+        const RENAMED: &str = "Total";
         const SHEET: &str = "Q1";
         const CELL: &str = "Item";
         const WORKBOOK_PATH: &str = "/project/budget.xlsx";
@@ -1056,6 +1123,83 @@ mod tests {
                 _ => request.bearer_auth(server.device_token()),
             });
             assert_eq!(reply.status, status, "{}", reply.body);
+        }
+
+        /// Where the node tells what changed from `before` to `after`, both of `kind`.
+        fn summary_path(after: &StoredMedia, before: &StoredMedia, kind: &str) -> String {
+            format!(
+                "{SELF_PREFIX}{PREFIX}{}{SUMMARY_ROUTE}?before={}&kind={kind}",
+                after.sha256, before.sha256
+            )
+        }
+
+        /// A workbook edit a session shows when `shown`: [`workbook`] with its cell renamed to
+        /// [`RENAMED`], and the path of its summary as `kind`.
+        fn edited(server: &TestServer, shown: bool, kind: &str) -> (Vec<u8>, Vec<u8>, String) {
+            let store = MediaStore::new(&server.state_dir);
+            let (old, mut book) = (workbook(), Book::create(&[SHEET.to_owned()]).unwrap());
+            book.set(0, 1, 1, &CellInput::Typed(RENAMED.to_owned()))
+                .unwrap();
+            let new = book.save().unwrap();
+            let (before, after) = (store.put(&old).unwrap(), store.put(&new).unwrap());
+            let path = summary_path(&after, &before, kind);
+            if shown {
+                save(server, sheet_call(after, Some(before)));
+            }
+            (old, new, path)
+        }
+
+        #[test]
+        fn a_workbook_edit_is_summarized_from_the_version_it_started_from() {
+            let server = TestServer::start();
+            let (old, new, path) = edited(&server, true, WORKBOOK_KIND);
+
+            let reply = server.send(Method::GET, &path, |request| {
+                request.bearer_auth(server.device_token())
+            });
+
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            let expected = summarize(MediaKind::Workbook, Some(&old), Some(&new)).unwrap();
+            assert!(expected.text.contains(RENAMED), "{}", expected.text);
+            assert_eq!(
+                serde_json::from_str::<Value>(&reply.body).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
+        }
+
+        #[test_case(Refused::NoToken, WORKBOOK_KIND, StatusCode::UNAUTHORIZED ; "without_a_token")]
+        #[test_case(Refused::NotShown, WORKBOOK_KIND, StatusCode::NOT_FOUND ; "versions_no_session_shows")]
+        #[test_case(Refused::NoWorkbook, DRAWING_KIND, StatusCode::UNPROCESSABLE_ENTITY ; "versions_of_another_kind")]
+        fn a_summary_of_versions_it_cannot_compare_is_refused(
+            refused: Refused,
+            kind: &str,
+            status: StatusCode,
+        ) {
+            let server = TestServer::start();
+            let (_, _, path) = edited(&server, refused != Refused::NotShown, kind);
+
+            let reply = server.send(Method::GET, &path, |request| match refused {
+                Refused::NoToken => request,
+                _ => request.bearer_auth(server.device_token()),
+            });
+
+            assert_eq!(reply.status, status, "{}", reply.body);
+        }
+
+        #[test]
+        fn a_summary_past_the_conversions_at_once_is_refused() {
+            let server = TestServer::start();
+            let (_, _, path) = edited(&server, true, WORKBOOK_KIND);
+            let _held = server
+                .block_on(CONVERSIONS.acquire_many(MAX_CONVERSIONS as u32))
+                .unwrap();
+
+            let reply = server.send(Method::GET, &path, |request| {
+                request.bearer_auth(server.device_token())
+            });
+
+            assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(reply.body, CONVERSIONS_BUSY);
         }
     }
 

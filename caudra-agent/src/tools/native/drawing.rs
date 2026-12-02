@@ -454,15 +454,19 @@ impl Session {
         let current = read_drawing(path)?;
         let mut scene = Scene::load(&current)?;
         let change = edit.apply(&mut scene)?;
-        let bytes = match change.left_unchanged() {
-            true => current,
-            false => {
-                let bytes = scene.to_json().into_bytes();
-                replace(path, &bytes, &current)?;
-                bytes
-            }
-        };
-        Ok(self.edited(call.action, path, self.keep(path, &bytes)?, &change))
+        if change.left_unchanged() {
+            return Ok(self.edited(call.action, path, self.keep(path, &current)?, &change));
+        }
+        let before = self
+            .store
+            .put(&current)
+            .map_err(|error| DrawingError::Io(error.to_string()))?;
+        let bytes = scene.to_json().into_bytes();
+        replace(path, &bytes, &current)?;
+        let (mut output, value) =
+            self.edited(call.action, path, self.keep(path, &bytes)?, &change);
+        output.before_media = Some(before);
+        Ok((output, value))
     }
 
     /// The reminders for the drawings in `seen`, each `(seen as, file, version seen)`, whose files
@@ -895,6 +899,27 @@ mod tests {
         assert_eq!(output.path, project.path(FLOW).display().to_string());
         assert_eq!(output.added.len(), 3, "{}", output.text);
         assert!(project.session.store.path(&saved).exists());
+    }
+
+    #[test]
+    fn an_edit_that_changed_the_file_keeps_the_version_it_started_from() {
+        let project = Project::new();
+        let (created, _) = project.created();
+        assert_eq!(created.before_media, None);
+        let (read, _) = project.call(json!({"action": "read", "path": FLOW})).unwrap();
+        assert_eq!(read.before_media, None);
+        let camera = json!({"type": "cameraUpdate", "x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0});
+        let (unchanged, _) = project
+            .call(json!({"action": "add", "path": FLOW, "elements": [camera]}))
+            .unwrap();
+        assert_eq!(unchanged.before_media, None);
+        let (deleted, _) = project
+            .call(json!({"action": "delete", "path": FLOW, "ids": ["a"]}))
+            .unwrap();
+        let before = deleted.before_media.unwrap();
+        assert_eq!(before.sha256, created.media.sha256);
+        assert!(project.session.store.path(&before.sha256).exists());
+        assert_ne!(deleted.media.sha256, before.sha256);
     }
 
     #[test]

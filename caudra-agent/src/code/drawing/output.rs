@@ -2,7 +2,7 @@
 //! replay read, kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Drawing` carries one [`DrawingOutput`]. Its JSON is
-//! `{ action, path, media: { sha256, bytes }, added?, updated?, removed?, more?, camera?, text }`:
+//! `{ action, path, media: { sha256, bytes }, before_media?, added?, updated?, removed?, more?, camera?, text }`:
 //! `media.sha256` is the drawing version the call left or read, and the media store holds those
 //! bytes. `added`, `updated` and `removed` name elements by id in drawing order, at most
 //! [`MAX_LISTED_IDS`] of them together, and `more` counts the rest. `camera` is the
@@ -64,6 +64,9 @@ pub struct DrawingOutput {
     pub path: String,
     /// The version the call left or read, stored in the media store.
     pub media: StoredMedia,
+    /// The version an edit that changed the file started from, stored in the media store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_media: Option<StoredMedia>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -104,6 +107,7 @@ impl DrawingOutput {
             action,
             path,
             media,
+            before_media: None,
             more: touched - (added.len() + updated.len() + removed.len()),
             added,
             updated,
@@ -165,6 +169,7 @@ mod tests {
             "action": "add",
             "path": "/project/flow.excalidraw",
             "media": {"sha256": HASH, "bytes": 5},
+            "before_media": {"sha256": HASH, "bytes": 4},
             "added": ["a", "a-label"],
             "updated": ["b"],
             "camera": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
