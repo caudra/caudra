@@ -1,0 +1,192 @@
+import { afterEach, expect, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
+import { nodeIdSchema } from "@/lib/node"
+import { activePath, endpointPath, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
+import { APPLIED, CLASS_EMPTY, KEY_FOR_NEW_ADDRESS, KEY_LABELS } from "@/models/form"
+import { appRouter } from "#web/router"
+import { capabilitiesPath } from "@/settings/api"
+import { createAppStore, StoreContext } from "@/store"
+
+const GPU = nodeIdSchema.parse("g".repeat(43))
+const REVISION = "rev-1"
+const KEY = "sk-canary-models-web-5531"
+const LATENCY_MS = 31
+const WIDTH = 1024
+const OPERATIONS = ["models.read", "models.write", "models.test"]
+const preset = (name: string, extra: Partial<Preset> = {}): Preset => ({
+  name, label: name, protocol: "openai", base_url: `https://api.${name}.example/v1`, model: `${name}-embed`, key_url: `https://${name}.example/keys`, keyless: false, dimensions: true, ...extra,
+})
+const VOYAGE = preset("voyage", { label: "Voyage AI", dimensions: false })
+const LOCAL: Endpoint = {
+  name: "local", protocol: "openai", base_url: "http://127.0.0.1:11434/v1", model: "nomic-embed-text", dimensions: null, key: "stored", allow_http: false, preset: null, source: "own", problem: null,
+}
+const empty = (protocols: string[]): ClassReply => ({ active: null, applies: "new_session", protocols, endpoints: [], presets: [] })
+const REPLY: ModelsReply = {
+  revision: REVISION,
+  decisions: empty(["typesafe", "openai", "google"]),
+  embeddings: { active: "local", applies: "now", protocols: ["openai"], endpoints: [LOCAL], presets: [preset("openai", { label: "OpenAI" }), VOYAGE] },
+}
+
+interface Sent {
+  path: string
+  method: string
+  ifMatch: string | null
+  body: unknown
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+
+/** Mounts the page for GPU, answering capabilities and the list from `operations` and `reply`, and anything else from `answer`. */
+async function mount(answer: (sent: Sent) => Response | undefined = () => undefined, operations = OPERATIONS, reply = REPLY) {
+  const sent: Sent[] = []
+  const answers: string[] = []
+  const store = createAppStore({
+    fetch: async (requested, init) => {
+      const request = { path: String(requested), method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
+      sent.push(request)
+      if (request.path === capabilitiesPath(GPU)) return Response.json({ version: 1, operations })
+      if (request.path === modelsPath(GPU)) {
+        answers.push(JSON.stringify(reply))
+        return Response.json(reply)
+      }
+      return answer(request) ?? new Promise<Response>(() => undefined)
+    },
+    storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
+    openSocket: () => new Promise(() => {}),
+    route: { read: () => null, write: () => {} },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => {},
+  })
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/nodes/${GPU}/models`] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}>
+        <TooltipProvider><ModelsPage node={GPU} /></TooltipProvider>
+      </StoreContext.Provider>
+    </RouterContextProvider>,
+  ))
+  await settled()
+  return { sent, answers, writes: () => sent.filter(({ method }) => method !== "GET") }
+}
+
+async function click(element: HTMLElement | null) {
+  await act(async () => element!.click())
+  await settled()
+}
+
+async function type(id: string, text: string) {
+  const field = testId(id) as HTMLInputElement
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, text)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+/** Opens a card's menu and picks the action `id`. */
+async function menuAction(card: HTMLElement, id: string) {
+  await act(async () => void testId("model-menu", card)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  await click(testId(id))
+}
+
+const card = (name: string) => document.querySelector<HTMLElement>(`[data-endpoint="${name}"]`)!
+
+test("each class lists its endpoints with the one in use, and an empty class says what it lacks", async () => {
+  await mount()
+
+  expect(testId("models-empty-decisions")?.textContent).toBe(CLASS_EMPTY.decisions)
+  const local = card("local")
+  expect(testId("model-in-use", local)).not.toBeNull()
+  expect(testId("model-key-state", local)?.textContent).toContain(KEY_LABELS.stored)
+  expect(local.textContent).toContain("127.0.0.1:11434")
+  expect(local.textContent).toContain("nomic-embed-text")
+})
+
+test("a node that does not serve its models says so and reads nothing", async () => {
+  const { sent } = await mount(undefined, ["settings.read"])
+
+  expect(testId("models-unsupported")?.textContent).toBe(MODELS_UNSUPPORTED)
+  expect(sent.map(({ path }) => path)).toEqual([capabilitiesPath(GPU)])
+})
+
+test("Stop using sends the read revision and says when the change applies", async () => {
+  const { writes } = await mount(({ path }) => (path === activePath(GPU, "embeddings") ? Response.json({ revision: "rev-2", active: null, applies: "now" }) : undefined))
+
+  await menuAction(card("local"), "model-stop")
+
+  expect(writes()).toEqual([{ path: activePath(GPU, "embeddings"), method: "PUT", ifMatch: `"${REVISION}"`, body: { name: null } }])
+  expect(testId("models-notice")?.textContent).toBe(APPLIED.now)
+})
+
+test("a test of a saved endpoint shows its latency and vector width on the card", async () => {
+  await mount(({ path }) => (path === testPath(GPU, "embeddings", "local") ? Response.json({ outcome: "passed", latency_ms: LATENCY_MS, model: LOCAL.model, width: WIDTH, probability: null }) : undefined))
+
+  await click(testId("model-test-saved", card("local")))
+
+  const result = testId("model-test-result", card("local"))!
+  expect(result.dataset.outcome).toBe("passed")
+  expect(result.textContent).toBe(`${LOCAL.model} answered in ${LATENCY_MS} ms with ${WIDTH} dimensions`)
+})
+
+test("adding Voyage asks for no width, tests the draft with the typed key, then saves it against the revision", async () => {
+  const { writes } = await mount(({ path }) => {
+    if (path === testPath(GPU, "embeddings", "voyage")) return Response.json({ outcome: "failed", reason: "401 the key was refused" })
+    if (path === endpointPath(GPU, "embeddings", "voyage")) return Response.json({ revision: "rev-2", added: true, active: false, applies: "now" }, { status: 201 })
+    return undefined
+  })
+
+  await click(testId("models-add-embeddings"))
+  await click(testId("model-preset-voyage"))
+  expect(testId("model-dimensions")).toBeNull()
+  expect(testId("model-base-url")).toBeNull()
+  expect(testId("model-get-key")?.getAttribute("href")).toBe(VOYAGE.key_url)
+  await type("model-key", KEY)
+  await click(testId("model-test"))
+  expect(testId("model-test-result")?.textContent).toBe("401 the key was refused")
+  await click(testId("model-save"))
+
+  const draft = { protocol: "openai", base_url: VOYAGE.base_url, model: VOYAGE.model, api_key: KEY, preset: "voyage" }
+  expect(writes()).toEqual([
+    { path: testPath(GPU, "embeddings", "voyage"), method: "POST", ifMatch: null, body: draft },
+    { path: endpointPath(GPU, "embeddings", "voyage"), method: "PUT", ifMatch: `"${REVISION}"`, body: draft },
+  ])
+  expect(testId("model-dialog")).toBeNull()
+})
+
+test("a test of an edited address asks for the key and never sends the saved one there", async () => {
+  const { writes } = await mount()
+
+  await menuAction(card("local"), "model-edit")
+  await type("model-base-url", "https://elsewhere.example/v1")
+  await click(testId("model-test"))
+
+  expect(testId("model-test-result")?.textContent).toBe(KEY_FOR_NEW_ADDRESS)
+  expect(writes()).toEqual([])
+})
+
+test("Remove asks first, then removes against the revision", async () => {
+  const { writes } = await mount(({ path }) => (path === endpointPath(GPU, "embeddings", "local") ? Response.json({ revision: "rev-2", deactivated: true, applies: "now" }) : undefined))
+
+  await menuAction(card("local"), "model-remove")
+  expect(writes()).toEqual([])
+  await click(testId("model-remove-confirm"))
+
+  expect(writes()).toEqual([{ path: endpointPath(GPU, "embeddings", "local"), method: "DELETE", ifMatch: `"${REVISION}"`, body: null }])
+})

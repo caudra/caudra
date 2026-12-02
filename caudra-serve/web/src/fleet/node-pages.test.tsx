@@ -79,6 +79,7 @@ test("a node's pages name it and mark the section shown", async () => {
   expect(tabs.map((tab) => [tab.getAttribute("href"), tab.getAttribute("aria-current")])).toEqual([
     [`/nodes/${GPU}/overview`, null],
     [`/nodes/${GPU}/accounts`, "page"],
+    [`/nodes/${GPU}/models`, null],
     [`/nodes/${GPU}/settings`, null],
   ])
 })

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useMemo, type ReactNode } from "react"
 import { Link, Outlet, useNavigate } from "@tanstack/react-router"
 import { NetworkIcon, RefreshCwIcon } from "lucide-react"
 import { cn } from "cn"
@@ -23,7 +23,8 @@ export const NO_SUCH_NODE = "No node with this id is paired with this server."
 export const NODE_PICKER = "Node"
 const SECTION_LINK =
   "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
-const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "quota-readings", settings: "node-settings" }
+const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
+const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "quota-readings", models: "node-models", settings: "node-settings" }
 
 /** Where `section` of a node's pages lives. */
 function sectionPath(section: NodeSection) {
@@ -155,4 +156,14 @@ export function NodeSettingsPage() {
     [id, listed, node],
   )
   return id === null ? null : <SettingsPage key={id} node={id} section={section} instances={instances} />
+}
+
+export function NodeModelsPage() {
+  const { id } = useRoutedNode()
+  if (id === null) return null
+  return (
+    <Suspense fallback={null}>
+      <ModelsPage key={id} node={id} />
+    </Suspense>
+  )
 }

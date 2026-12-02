@@ -1,0 +1,161 @@
+import { useId, useState } from "react"
+import { ActivityIcon, BinaryIcon, PencilIcon, PowerIcon, PowerOffIcon, ScaleIcon, Trash2Icon, type LucideIcon } from "lucide-react"
+import { cn } from "cn"
+
+import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { EmptyState } from "#web/components/surfaces/empty-state"
+import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
+import { Notice } from "#web/components/surfaces/notice"
+import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Button } from "#web/components/ui/button"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { HelpButton } from "#web/docs/help-button"
+import { AddEndpointDialog, CLASS_HELP, EditEndpointDialog } from "#web/models/endpoint-dialog"
+import { TestLine, TESTING } from "#web/models/test-line"
+import { testKey, useNodeModels, type NodeModels } from "@/headless/use-models"
+import type { NodeId } from "@/lib/node"
+import { MODEL_CLASSES, type ClassReply, type Endpoint, type ModelClass } from "@/models/api"
+import { CLASS_DETAILS, CLASS_EMPTY, CLASS_TITLES, FROM_HUB, hostOf, IN_USE, KEY_LABELS, MODELS_DETAIL, OFF, protocolLabel, type FormTarget } from "@/models/form"
+
+export const LOADING_MODELS = "Loading models…"
+export const MODELS_UNSUPPORTED = "This node runs a Caudra that does not serve its models to this page. Update it to manage them here."
+export const NEEDS_FIX = "Needs a fix"
+export const TEST = "Test"
+export const EDIT = "Edit"
+export const USE = "Use this one"
+export const STOP_USING = "Stop using"
+export const REMOVE = "Remove"
+export const removeTitle = (name: string) => `Remove ${name}?`
+export const REMOVE_DETAIL = "The node deletes its table from providers.toml and its saved key. When it is in use, the node uses none of this kind."
+export const dimensionsOf = (width: number) => `${width} dimensions`
+export const actionsFor = (name: string) => `${name} actions`
+const OFF_VALUE = ":off"
+const CLASS_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
+
+/** Picks the endpoint of a class the node uses, or none. */
+function ActivePicker({ kind, reply, models }: { kind: ModelClass; reply: ClassReply; models: NodeModels }) {
+  const id = useId()
+  return (
+    <div className="flex items-center gap-2 text-sm">
+      <span id={id} className="text-muted-foreground">{IN_USE}</span>
+      <Select value={reply.active ?? OFF_VALUE} disabled={models.busy} onValueChange={(value) => void models.activate(kind, value === OFF_VALUE ? null : value)}>
+        <SelectTrigger aria-labelledby={id} size="sm" className="min-w-32 pointer-coarse:min-h-11" data-testid={`models-active-${kind}`}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={OFF_VALUE}>{OFF}</SelectItem>
+          {reply.endpoints.map((endpoint) => <SelectItem key={endpoint.name} value={endpoint.name}>{endpoint.name}</SelectItem>)}
+        </SelectContent>
+      </Select>
+    </div>
+  )
+}
+
+function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: ModelClass; reply: ClassReply; endpoint: Endpoint; models: NodeModels; edit: () => void; remove: () => void }) {
+  const active = reply.active === endpoint.name
+  const test = models.tests[testKey(kind, endpoint.name)]
+  const preset = reply.presets.find((shown) => shown.name === endpoint.preset)
+  const own = endpoint.source === "own"
+  const runTest = () => void models.testSaved(kind, endpoint.name)
+  const actions: RowAction[] = [
+    { label: TEST, icon: ActivityIcon, onSelect: runTest, disabled: test?.state === "testing", testId: "model-test-menu" },
+    { label: EDIT, icon: PencilIcon, onSelect: edit, movesFocus: true, testId: "model-edit" },
+    active
+      ? { label: STOP_USING, icon: PowerOffIcon, onSelect: () => void models.activate(kind, null), disabled: models.busy, testId: "model-stop" }
+      : { label: USE, icon: PowerIcon, onSelect: () => void models.activate(kind, endpoint.name), disabled: models.busy, testId: "model-use" },
+    { label: REMOVE, icon: Trash2Icon, onSelect: remove, destructive: true, movesFocus: true, testId: "model-remove" },
+  ]
+  const pills = (
+    <>
+      <StatusPill size="sm" label={preset?.label ?? protocolLabel(endpoint.protocol)} />
+      {active && <StatusPill size="sm" tone="ok" label={IN_USE} data-testid="model-in-use" />}
+      {!own && <StatusPill size="sm" label={FROM_HUB} />}
+      {endpoint.problem !== null && <StatusPill size="sm" tone="warn" label={NEEDS_FIX} />}
+    </>
+  )
+  const meta = (
+    <>
+      <span className="font-mono break-all">{endpoint.model}</span>
+      <span className="break-all">· {hostOf(endpoint.base_url)}</span>
+      {endpoint.dimensions !== null && <span>· {dimensionsOf(endpoint.dimensions)}</span>}
+      <span data-testid="model-key-state">· {KEY_LABELS[endpoint.key]}</span>
+    </>
+  )
+  return (
+    <ListCard
+      icon={CLASS_ICONS[kind]}
+      title={endpoint.name}
+      pills={pills}
+      meta={meta}
+      aside={
+        <Button size="sm" variant="outline" className={cn("pointer-coarse:min-h-11", own && "max-sm:hidden")} disabled={test?.state === "testing"} title={test?.state === "testing" ? TESTING : undefined} onClick={runTest} data-testid="model-test-saved">
+          {TEST}
+        </Button>
+      }
+      menu={own && <RowMenu label={actionsFor(endpoint.name)} actions={actions} testId="model-menu" />}
+      data-testid="model-endpoint"
+      data-endpoint={endpoint.name}
+    >
+      {endpoint.problem !== null && <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">{endpoint.problem}</p>}
+      {test && <div className="mt-1.5"><TestLine test={test} /></div>}
+    </ListCard>
+  )
+}
+
+/** One class of endpoints: which one is in use, a card for each, and a way to add another. */
+function ClassSection({ kind, reply, models }: { kind: ModelClass; reply: ClassReply; models: NodeModels }) {
+  const heading = useId()
+  const [editing, setEditing] = useState<Extract<FormTarget, { kind: "edit" }> | null>(null)
+  const [removing, setRemoving] = useState<string | null>(null)
+  return (
+    <section aria-labelledby={heading} className="flex flex-col gap-2" data-testid={`models-${kind}`}>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <div className="flex items-center gap-1">
+          <h2 id={heading} className="font-medium">{CLASS_TITLES[kind]}</h2>
+          <HelpButton topic={CLASS_HELP[kind]} label={CLASS_TITLES[kind]} className="pointer-coarse:size-11" />
+        </div>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {reply.endpoints.length > 0 && <ActivePicker kind={kind} reply={reply} models={models} />}
+          <AddEndpointDialog kind={kind} reply={reply} models={models} />
+        </div>
+      </div>
+      <p className="text-sm text-muted-foreground">{CLASS_DETAILS[kind]}</p>
+      {reply.endpoints.length === 0 ? (
+        <EmptyState icon={CLASS_ICONS[kind]} data-testid={`models-empty-${kind}`}>{CLASS_EMPTY[kind]}</EmptyState>
+      ) : (
+        <ul className="flex flex-col gap-2">
+          {reply.endpoints.map((endpoint) => (
+            <EndpointCard key={endpoint.name} kind={kind} reply={reply} endpoint={endpoint} models={models} edit={() => setEditing({ kind: "edit", endpoint })} remove={() => setRemoving(endpoint.name)} />
+          ))}
+        </ul>
+      )}
+      <EditEndpointDialog kind={kind} reply={reply} target={editing} models={models} close={() => setEditing(null)} />
+      <ConfirmAction
+        open={removing !== null}
+        onOpenChange={(open) => { if (!open) setRemoving(null) }}
+        title={removeTitle(removing ?? "")}
+        detail={REMOVE_DETAIL}
+        confirm={REMOVE}
+        onConfirm={() => { if (removing !== null) void models.remove(kind, removing) }}
+        testId="model-remove-confirm"
+      />
+    </section>
+  )
+}
+
+/** A node's decision and embedding models, which this hub manages. */
+export function ModelsPage({ node }: { node: NodeId }) {
+  const models = useNodeModels(node)
+  const { view } = models
+  return (
+    <section aria-label="Models" className="flex flex-col gap-6" data-testid="node-models">
+      <p className="text-sm text-muted-foreground">{MODELS_DETAIL}</p>
+      {models.notice && <Notice tone="info" role="status" data-testid="models-notice">{models.notice}</Notice>}
+      {models.failure && <Notice tone="danger" role="alert" data-testid="models-failed">{models.failure}</Notice>}
+      {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_MODELS}</p>}
+      {view.state === "unsupported" && <Notice tone="info" data-testid="models-unsupported">{MODELS_UNSUPPORTED}</Notice>}
+      {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="models-unreadable">{view.message}</Notice>}
+      {view.state === "ready" && MODEL_CLASSES.map((kind) => <ClassSection key={kind} kind={kind} reply={view.reply[kind]} models={models} />)}
+    </section>
+  )
+}

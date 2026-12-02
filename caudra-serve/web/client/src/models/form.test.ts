@@ -1,0 +1,131 @@
+import { expect, test } from "bun:test"
+
+import { Refused } from "@/lib/api"
+import type { Endpoint, Preset } from "@/models/api"
+import {
+  asksBaseUrl,
+  asksDimensions,
+  CONSENT_NEEDED,
+  draftOf,
+  fieldsOf,
+  freeName,
+  KEY_FOR_NEW_ADDRESS,
+  keyNeededForTest,
+  matchingPresets,
+  NAME_TAKEN,
+  needsConsent,
+  passedText,
+  problemsOf,
+  refusalOf,
+  refusedPlainHttp,
+  sameUrl,
+  STALE_MODELS,
+  type FormTarget,
+} from "@/models/form"
+
+const preset = (name: string, extra: Partial<Preset> = {}): Preset => ({
+  name, label: name, protocol: "openai", base_url: `https://api.${name}.example/v1`, model: `${name}-embed`, key_url: null, keyless: false, dimensions: true, ...extra,
+})
+const OPENAI = preset("openai", { label: "OpenAI", key_url: "https://platform.openai.com/api-keys" })
+const VOYAGE = preset("voyage", { label: "Voyage AI", dimensions: false })
+const OLLAMA = preset("ollama", { label: "Ollama (local)", base_url: "http://127.0.0.1:11434/v1", keyless: true })
+const PRESETS = [OPENAI, VOYAGE, OLLAMA]
+const SAVED: Endpoint = {
+  name: "openai", protocol: "openai", base_url: OPENAI.base_url, model: "text-embedding-3-small", dimensions: 512, key: "stored", allow_http: false, preset: "openai", source: "own", problem: null,
+}
+const edit: FormTarget = { kind: "edit", endpoint: SAVED }
+const KEY = "sk-form-test-key"
+const STALE_STATUS = 412
+const INVALID_STATUS = 422
+
+test("a new endpoint from a preset takes the preset's name, or the next free one", () => {
+  expect(fieldsOf({ kind: "new", preset: OPENAI }, [], ["openai"]).name).toBe("openai")
+  expect(freeName("openai", ["openai", "openai-2"])).toBe("openai-3")
+})
+
+test("a custom endpoint starts empty, on the class's first protocol", () => {
+  expect(fieldsOf({ kind: "new", preset: null }, [], ["typesafe", "openai"])).toEqual({ name: "", protocol: "typesafe", baseUrl: "", model: "", dimensions: "", key: "", allowHttp: false })
+})
+
+test.each([
+  ["a hosted preset", false, { kind: "new", preset: OPENAI } as FormTarget],
+  ["a local preset", true, { kind: "new", preset: OLLAMA } as FormTarget],
+  ["a custom endpoint", true, { kind: "new", preset: null } as FormTarget],
+  ["a saved hosted preset", false, edit],
+])("the base URL shows for %s: %p", (_, shown, target) => {
+  expect(asksBaseUrl(target, PRESETS)).toBe(shown)
+})
+
+test("Voyage takes no vector width, so its form never asks for one", () => {
+  expect(asksDimensions("embeddings", { kind: "new", preset: VOYAGE }, PRESETS)).toBe(false)
+  expect(asksDimensions("embeddings", { kind: "new", preset: OPENAI }, PRESETS)).toBe(true)
+  expect(asksDimensions("decisions", { kind: "new", preset: null }, PRESETS)).toBe(false)
+})
+
+test.each([
+  ["http://127.0.0.1:8080/v1", false],
+  ["http://[::1]:8080/v1", false],
+  ["http://localhost:8080/v1", true],
+  ["http://100.64.0.2:8080/v1", true],
+  ["https://api.example/v1", false],
+])("plain HTTP to %s needs consent: %p", (url, needed) => {
+  expect(needsConsent(url)).toBe(needed)
+})
+
+test("a remote plain HTTP address does not save until the user allows it, and the draft carries the consent", () => {
+  const target: FormTarget = { kind: "new", preset: null }
+  const fields = { ...fieldsOf(target, [], ["openai"]), name: "tunnel", baseUrl: "http://100.64.0.2:8080/v1", model: "decision-1" }
+
+  expect(problemsOf(fields, target, [])).toEqual({ allowHttp: CONSENT_NEEDED })
+  expect(draftOf({ ...fields, allowHttp: true }, target, "decisions", PRESETS)).toEqual({ protocol: "openai", base_url: "http://100.64.0.2:8080/v1", model: "decision-1", allow_http: true })
+})
+
+test("a new endpoint may not take a name another endpoint holds", () => {
+  const target: FormTarget = { kind: "new", preset: OPENAI }
+  expect(problemsOf({ ...fieldsOf(target, [], ["openai"]), name: "openai" }, target, ["openai"]).name).toBe(NAME_TAKEN)
+})
+
+test("a draft names its preset only when new, sends the key only when typed, and drops a width Voyage would refuse", () => {
+  const voyage: FormTarget = { kind: "new", preset: VOYAGE }
+  const fields = { ...fieldsOf(voyage, [], ["openai"]), dimensions: "256", key: ` ${KEY} ` }
+
+  expect(draftOf(fields, voyage, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: VOYAGE.base_url, model: VOYAGE.model, api_key: KEY, preset: "voyage" })
+  expect(draftOf(fieldsOf(edit, [], ["openai"]), edit, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: OPENAI.base_url, model: SAVED.model, dimensions: 512 })
+})
+
+test("a test of a moved address asks for the key instead of sending the saved one there", () => {
+  const fields = fieldsOf(edit, [], ["openai"])
+
+  expect(keyNeededForTest(fields, edit)).toBeNull()
+  expect(keyNeededForTest({ ...fields, baseUrl: `${OPENAI.base_url}/` }, edit)).toBeNull()
+  expect(keyNeededForTest({ ...fields, baseUrl: "https://elsewhere.example/v1" }, edit)).toBe(KEY_FOR_NEW_ADDRESS)
+  expect(keyNeededForTest({ ...fields, baseUrl: "https://elsewhere.example/v1", key: KEY }, edit)).toBeNull()
+  expect(keyNeededForTest({ ...fields, baseUrl: "https://elsewhere.example/v1" }, { kind: "edit", endpoint: { ...SAVED, key: "none" } })).toBeNull()
+})
+
+test("sameUrl ignores a trailing slash and nothing else", () => {
+  expect(sameUrl("https://a.example/v1/", "https://a.example/v1")).toBe(true)
+  expect(sameUrl("https://a.example/v1", "https://a.example/v2")).toBe(false)
+})
+
+test("the node's refusals read as the page says them", () => {
+  const keyRequired = new Refused("x", INVALID_STATUS, { kind: "key_required" })
+  const plainHttp = new Refused("Allow plain HTTP", INVALID_STATUS, { kind: "plain_http" })
+
+  expect(refusalOf(new Refused("stale", STALE_STATUS))).toBe(STALE_MODELS)
+  expect(refusalOf(keyRequired)).toBe(KEY_FOR_NEW_ADDRESS)
+  expect(refusalOf(plainHttp)).toBe("Allow plain HTTP")
+  expect(refusedPlainHttp(plainHttp)).toBe(true)
+  expect(refusedPlainHttp(keyRequired)).toBe(false)
+})
+
+test("a passed test names the configured model, and the width of an embedding", () => {
+  expect(passedText({ outcome: "passed", latency_ms: 42, model: "decision-1", width: null, probability: 0.97 })).toBe("decision-1 answered in 42 ms")
+  expect(passedText({ outcome: "passed", latency_ms: 7, model: "nomic", width: 768, probability: null })).toBe("nomic answered in 7 ms with 768 dimensions")
+})
+
+test("the preset search matches label, name, and host", () => {
+  expect(matchingPresets(PRESETS, "local").map(({ name }) => name)).toEqual(["ollama"])
+  expect(matchingPresets(PRESETS, "api.voyage").map(({ name }) => name)).toEqual(["voyage"])
+  expect(matchingPresets(PRESETS, "")).toHaveLength(PRESETS.length)
+})

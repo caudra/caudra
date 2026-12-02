@@ -9,6 +9,7 @@ import { fetchAccounts, refreshAccounts } from "@/accounts/api"
 import type { AccountsClient } from "@/accounts/fleet"
 import { hubAccountsClient, type HubAccountsClient } from "@/hub-accounts/api"
 import { limitsClient, type LimitsClient } from "@/limits/api"
+import { modelsClient, type ModelsClient } from "@/models/api"
 import { settingsClient, type SettingsClient } from "@/settings/api"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
@@ -108,6 +109,7 @@ export type AppState = ShellState &
     accountsClient: AccountsClient
     settingsClient: SettingsClient
     limitsClient: LimitsClient
+    modelsClient: ModelsClient
     hubAccountsClient: HubAccountsClient
   }
 export type AppStore = StoreApi<AppState>
@@ -143,6 +145,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     },
     settingsClient: settingsClient(deps.fetch, deps.storage),
     limitsClient: limitsClient(deps.fetch, deps.storage),
+    modelsClient: modelsClient(deps.fetch, deps.storage),
     hubAccountsClient: hubAccountsClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
