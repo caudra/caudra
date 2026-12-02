@@ -160,6 +160,14 @@ const pdfOutputSchema = z.strictObject({
   written: strings.optional(), media: z.array(storedMediaSchema).optional(), shown: z.array(count).optional(),
   previews: z.array(imageSource).optional(), changed_ratio: z.number().optional(), text: z.string(),
 })
+/** What a `docs` call did: `to` is what `read` gave or `convert` wrote, `written` the file `convert`
+ * wrote; the counts are what `info` found, the lines `read` gave, or the pages of a PDF. */
+const docsOutputSchema = z.strictObject({
+  action: z.enum(["info", "read", "convert"]), path: z.string(), format: z.enum(["docx", "doc", "pptx", "ppt", "xlsx", "xls"]),
+  to: z.enum(["markdown", "text", "pdf"]).optional(), written: z.string().optional(), pages: count.optional(),
+  slides: count.optional(), sheets: count.optional(), lines: count.optional(), comments: count.optional(),
+  changes: count.optional(), cut: z.boolean().optional(), text: z.string(),
+})
 
 export const toolOutputSchema = z.union([
   z.strictObject({ Plain: textOutput }), z.strictObject({ Markdown: textOutput }), z.strictObject({ ReadDir: textOutput }),
@@ -187,6 +195,7 @@ export const toolOutputSchema = z.union([
   z.strictObject({ Drawing: drawingOutputSchema }),
   z.strictObject({ Typst: typstOutputSchema }),
   z.strictObject({ Pdf: pdfOutputSchema }),
+  z.strictObject({ Docs: docsOutputSchema }),
   z.strictObject({ Tasks: z.array(taskCardSchema) }),
   z.strictObject({ Peers: peers }), z.strictObject({ Mcp: mcpOutput }), z.strictObject({ Code: codeOutput }),
 ])

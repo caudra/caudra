@@ -173,3 +173,14 @@ export function PdfBody({ value }: BodyProps<OutputOf<"Pdf">>) {
     </>
   )
 }
+
+/** A Word, PowerPoint or Excel file as a `docs` call read it: the file a conversion wrote, then the
+ * call's note. The card's header counts what the call found. */
+export function DocsBody({ value }: BodyProps<OutputOf<"Docs">>) {
+  return (
+    <>
+      {value.written && <FileLink path={value.written} />}
+      <Text text={value.text} />
+    </>
+  )
+}
