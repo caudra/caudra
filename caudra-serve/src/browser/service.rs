@@ -309,11 +309,13 @@ impl Browsers {
         Places::of_this_machine(executable, cache.join(BROWSER_DIRECTORY))
     }
 
+    /// Where these browsers' discovery looks.
+    pub(crate) fn own_places(&self) -> Places {
+        Places::of_this_machine(self.configured.clone(), self.cache.clone())
+    }
+
     fn find(&self) -> Result<Found, BrowserError> {
-        Ok(discover::discover(&Places::of_this_machine(
-            self.configured.clone(),
-            self.cache.clone(),
-        ))?)
+        Ok(discover::discover(&self.own_places())?)
     }
 
     /// Why no browser can start, with what fixes it.
@@ -1319,9 +1321,34 @@ impl Browsers {
 
     /// Stops every browser at once, each as gracefully as [`Supervisor::stop`] does.
     pub(crate) async fn stop_all(&self) {
-        let supervisors: Vec<_> = std::mem::take(&mut *locked(&self.supervisors))
+        self.stop(self.take_supervisors()).await;
+    }
+
+    /// Stops this process's browsers, when it runs any, so the `caudra serve` that now serves
+    /// the state directory can take their profiles. They are gone from this process's lists at
+    /// once.
+    pub(crate) fn yield_to_server(self: &Arc<Self>, runtime: &Handle) {
+        let supervisors = self.take_supervisors();
+        if supervisors.is_empty() {
+            return;
+        }
+        let browsers = Arc::clone(self);
+        runtime.spawn(async move { browsers.stop(supervisors).await });
+    }
+
+    /// Whether this process supervises any browser.
+    #[cfg(test)]
+    pub(crate) fn supervises(&self) -> bool {
+        !locked(&self.supervisors).is_empty()
+    }
+
+    fn take_supervisors(&self) -> Vec<Arc<Supervisor>> {
+        std::mem::take(&mut *locked(&self.supervisors))
             .into_values()
-            .collect();
+            .collect()
+    }
+
+    async fn stop(&self, supervisors: Vec<Arc<Supervisor>>) {
         join_all(supervisors.iter().map(|supervisor| supervisor.stop())).await;
         self.changes.browsers();
     }
@@ -1344,7 +1371,7 @@ async fn read_cookies(request: CookieImport) -> Result<Cookies, ProfileError> {
 /// Why the browser a cookie import writes to did not take it.
 fn served(error: BrowserError) -> ProfileError {
     match error {
-        BrowserError::ProfileBusy(_) => ProfileError::Busy(error),
+        BrowserError::ProfileBusy { .. } => ProfileError::Busy(error),
         error => ProfileError::Browser(error),
     }
 }

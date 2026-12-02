@@ -6,6 +6,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::process;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,7 +44,7 @@ use caudra_browser::wire::{
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
-use caudra_storage::StateDir;
+use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
 use futures_lite::future::poll_once;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN};
@@ -52,6 +53,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::net::TcpStream;
+use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
@@ -68,7 +70,7 @@ use super::profiles::{
     PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_COOKIES_PATH,
     PROJECT_COOKIES_PREVIEW_PATH, PROJECT_PROFILE_PATH,
 };
-use super::reach::{NOT_SERVING, OverSocket};
+use super::reach::{InProcess, Linked, NOT_SERVING, OverSocket, UNREACHABLE};
 use super::service::{
     DELETED_SUFFIX, NO_SUCH_PROFILE, OWN_EXTENSIONS, OWN_FILTER_LISTS, PROFILE_ASSIGNED,
     PROFILE_EXISTS, PROFILE_OPEN,
@@ -76,15 +78,16 @@ use super::service::{
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
     AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, BrowserState, Browsers, CONSENT_REQUIRED,
-    DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH, NOT_A_PROJECT, PROFILES_NEED_SERVE, browser_profiles,
-    delete_browser_profile,
+    DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH, NOT_A_PROJECT, PROFILES_NEED_SERVE, SERVED_ELSEWHERE,
+    browser_profiles, delete_browser_profile,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::auth::{Principal, SocketScope};
+use crate::instance::{RECORD_MODE, record_path};
 use crate::node::{NodeChanges, SELF_FRAME_PREFIX, SELF_PREFIX};
 use crate::projects::{PROJECT_PATH, PROJECTS_PATH};
 use crate::roots::Roots;
-use crate::test_server::{Reply, TestServer, projects_of, self_path};
+use crate::test_server::{Reply, TestServer, closed, projects_of, self_path};
 use crate::{Limits, SERVE_LIMITS};
 
 const NO_BROWSER: &str = "no-chrome";
@@ -853,6 +856,110 @@ fn a_terminal_without_a_server_is_told_to_start_one() {
 
     assert_eq!(reach.unavailable().as_deref(), Some(NOT_SERVING));
     assert_eq!(answered, AgentReply::Error(NOT_SERVING.to_owned()));
+}
+
+/// Holds `state_dir`'s serve lock under a record that names another process, as a `caudra serve`
+/// running beside this process does.
+fn served_by_another(state_dir: &StateDir) -> ServeLock {
+    let lock = try_serve_lock(state_dir).unwrap().unwrap();
+    let record = closed().record(process::id().wrapping_add(1));
+    atomic_write_permissions(
+        &record_path(state_dir),
+        &serde_json::to_vec(&record).unwrap(),
+        RECORD_MODE,
+    )
+    .unwrap();
+    lock
+}
+
+/// A linked process's reach to the browsers of `state`, which `executable` would run, on a
+/// runtime of its own.
+fn linked_reach(state: &TempDir, executable: PathBuf) -> (Linked, Arc<Browsers>, Runtime) {
+    let storage = StateDir::from_path(state.path().to_owned());
+    let runtime = Runtime::new().unwrap();
+    let browsers = Arc::new(Browsers::new(&storage).configured(
+        Some(executable),
+        state.path().to_owned(),
+        ALLOW_UNSANDBOXED,
+    ));
+    let reach = Linked {
+        here: InProcess {
+            browsers: Arc::clone(&browsers),
+            runtime: runtime.handle().clone(),
+        },
+        served: OverSocket {
+            state_dir: storage,
+            places: browsers.own_places(),
+        },
+    };
+    (reach, browsers, runtime)
+}
+
+#[test_case(false ; "while_no_server_runs")]
+#[test_case(true ; "while_another_process_serves")]
+fn a_linked_process_reaches_the_server_only_while_another_process_serves(served: bool) {
+    let state = TempDir::new().unwrap();
+    let (reach, browsers, _runtime) = linked_reach(&state, state.path().join(NO_BROWSER));
+    let _server = served.then(|| served_by_another(&reach.served.state_dir));
+    let call = AgentCall {
+        version: AGENT_PROTOCOL_VERSION,
+        directory: state.path().to_owned(),
+        session: None,
+        request: AgentRequest::Status,
+    };
+
+    let answered = futures_lite::future::block_on(reach.call(call.clone()));
+
+    if served {
+        assert!(
+            matches!(&answered, AgentReply::Error(error) if error.starts_with(UNREACHABLE)),
+            "{answered:?}"
+        );
+    } else {
+        let in_process = futures_lite::future::block_on(reach.here.call(call));
+        assert_eq!(answered, in_process);
+        assert_eq!(reach.unavailable(), browsers.unavailable());
+    }
+}
+
+#[test]
+fn a_linked_process_stops_its_browsers_once_another_process_serves() {
+    let state = TempDir::new().unwrap();
+    let (reach, browsers, runtime) = linked_reach(&state, env::current_exe().unwrap());
+    runtime.block_on(browsers.supervisor(PROJECT_ID)).unwrap();
+
+    reach.unavailable();
+    let kept = browsers.supervises();
+    let _server = served_by_another(&reach.served.state_dir);
+    reach.unavailable();
+
+    assert!(kept);
+    assert!(!browsers.supervises());
+}
+
+#[test]
+fn a_node_refuses_its_browser_but_its_status_while_another_process_serves_its_state() {
+    let fixture = Fixture::without_browser();
+    let status = self_path(&super::status_path(&fixture.id));
+    let ports = self_path(super::PORTS_PATH);
+
+    let (refused, stopped) = {
+        let _server = served_by_another(&fixture.server.state_dir);
+        (
+            fixture.device(Method::GET, &ports, None),
+            fixture.device(Method::GET, &status, None),
+        )
+    };
+    let answered = fixture.device(Method::GET, &ports, None);
+
+    assert_eq!(
+        (refused.status, error_of(&refused)),
+        (StatusCode::CONFLICT, SERVED_ELSEWHERE.to_owned())
+    );
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    let stopped: BrowserStatus = serde_json::from_str(&stopped.body).unwrap();
+    assert!(!stopped.running && stopped.tabs.is_empty(), "{stopped:?}");
+    assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
 }
 
 #[test]
@@ -1694,7 +1801,10 @@ async fn one_process_at_a_time_runs_or_deletes_a_profile() {
         .await
         .map_err(|error| error.to_string());
 
-    let busy = BrowserError::ProfileBusy(WORK_PROFILE.to_owned());
+    let busy = BrowserError::ProfileBusy {
+        profile: WORK_PROFILE.to_owned(),
+        holder: Some(process::id()),
+    };
     assert_eq!(started_elsewhere, Err(busy.clone()));
     assert_eq!(deleted_elsewhere, Err(busy.to_string()));
     assert_eq!(deleted_once_free, Ok(()));

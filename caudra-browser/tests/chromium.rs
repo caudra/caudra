@@ -9,7 +9,7 @@ use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{self, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
@@ -2279,7 +2279,13 @@ async fn a_profile_another_process_runs_starts_only_once_it_stops() {
     let started = rival.browser().await.map(drop);
     rival.stop().await;
 
-    assert_eq!(refused, Err(BrowserError::ProfileBusy(PROFILE.to_owned())));
+    assert_eq!(
+        refused,
+        Err(BrowserError::ProfileBusy {
+            profile: PROFILE.to_owned(),
+            holder: Some(process::id()),
+        })
+    );
     assert_eq!(started, Ok(()));
 }
 

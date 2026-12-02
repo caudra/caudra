@@ -982,6 +982,20 @@ impl LinkHub {
         }
     }
 
+    /// `Some` while `id` names a node of this machine, which shares the hub's state directory, with
+    /// at least one serving process. It refuses an `instance` that names none of those processes.
+    pub(crate) fn local(
+        &self,
+        id: &str,
+        instance: Option<&str>,
+    ) -> Option<Result<(), RoutingRefusal>> {
+        let linked = self.linked();
+        let node = linked
+            .get(id)
+            .filter(|node| node.kind == NodeKind::Local && node.serving().next().is_some())?;
+        Some(instance.map_or(Ok(()), |instance| node.serving_instance(instance).map(drop)))
+    }
+
     /// The node by `id`, while one of its processes has a link open.
     pub(crate) async fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
         if let Some(linked) = self
