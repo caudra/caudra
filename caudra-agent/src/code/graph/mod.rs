@@ -11,7 +11,8 @@ mod patch;
 pub mod protocol;
 mod registry;
 
-use caudra_graph::{Document, Literal, Record, Tag, Value};
+use caudra_graph::presets::{Preset, presets};
+use caudra_graph::{Document, Fields, Literal, Manifest, Record, Tag, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value as Json};
 use sha2::{Digest, Sha256};
@@ -29,6 +30,14 @@ const ID_KEY: &str = "id";
 const TYPE_KEY: &str = "@type";
 const LANGUAGE_KEY: &str = "@language";
 const VALUE_KEY: &str = "@value";
+const VERSION_KEY: &str = "version";
+const NAMESPACES_KEY: &str = "namespaces";
+const PRESETS_KEY: &str = "presets";
+const TITLE_KEY: &str = "title";
+/// The namespace a new graph declares for its own types, link types and props.
+const LOCAL_NAMESPACE: &str = "local";
+const LOCAL_NAMESPACE_BASE: &str = "urn:cgraph:local:";
+const GRAPH_ID_PREFIX: &str = "g";
 const INTEGER_RANGE: &str = "an integer outside the 64-bit range, which a decimal literal holds";
 
 /// Why a graph read or patch was refused. It crosses from the engine's process to the one that
@@ -122,6 +131,61 @@ pub enum GraphError {
     NeedsId { kind: String, example: String },
     #[error("a patch cannot write {id} because {reason}. Fix that and patch again")]
     BadRecord { id: String, reason: String },
+    #[error("Caudra has no graph preset named {name}. Use one of {known}")]
+    UnknownPreset { name: String, known: String },
+}
+
+/// A new graph file from the embedded preset `preset`: its schema records as the preset writes
+/// them, a manifest that pins it, and a `local` namespace for the graph's own types.
+pub fn from_preset(preset: &str, title: Option<&str>) -> Result<Vec<u8>, GraphError> {
+    let preset = presets()
+        .iter()
+        .rev()
+        .find(|candidate| candidate.id() == preset)
+        .ok_or_else(|| GraphError::UnknownPreset {
+            name: preset.to_owned(),
+            known: presets()
+                .iter()
+                .map(Preset::id)
+                .collect::<Vec<_>>()
+                .join(", "),
+        })?;
+    let schema = preset.document();
+    let mut namespaces = match schema.manifest().field(NAMESPACES_KEY) {
+        Some(Value::Object(namespaces)) => namespaces.clone(),
+        _ => Fields::new(),
+    };
+    namespaces.insert(
+        LOCAL_NAMESPACE.to_owned(),
+        Value::String(LOCAL_NAMESPACE_BASE.to_owned()),
+    );
+    let pin = Fields::from([
+        (ID_KEY.to_owned(), Value::String(preset.id().to_owned())),
+        (
+            VERSION_KEY.to_owned(),
+            Value::String(preset.version().to_owned()),
+        ),
+    ]);
+    let fields = Fields::from([
+        (
+            ID_KEY.to_owned(),
+            Value::String(format!("{GRAPH_ID_PREFIX}_{}", patch::ulid())),
+        ),
+        (NAMESPACES_KEY.to_owned(), Value::Object(namespaces)),
+        (
+            PRESETS_KEY.to_owned(),
+            Value::Array(vec![Value::Object(pin)]),
+        ),
+        (
+            TITLE_KEY.to_owned(),
+            Value::String(title.unwrap_or(preset.title()).to_owned()),
+        ),
+    ]);
+    let manifest =
+        Manifest::new(fields).map_err(|reason| GraphError::Unreadable(reason.to_string()))?;
+    Document::new(manifest, schema.records().to_vec())
+        .map(|document| document.to_canonical())
+        .map_err(|duplicate| GraphError::Unreadable(duplicate.to_string()))
 }
 
 /// The lowercase hex SHA-256 of `bytes`, as an [`protocol::Identity`] names a file.

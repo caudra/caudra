@@ -5,6 +5,7 @@
 //! call skip any of that.
 
 use std::collections::BTreeMap;
+use std::slice;
 
 use futures_lite::future;
 use serde_json::Value;
@@ -14,7 +15,7 @@ use super::output::CodeCall;
 use super::runner::{
     ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName,
 };
-use super::types::{Param, Side, TS_INDENT, TS_MEMBER_INDENT, Type, doc_comment};
+use super::types::{NamedType, Param, Side, TS_INDENT, TS_MEMBER_INDENT, Type, doc_comment};
 use crate::mcp::output::{McpInteraction, McpOutput};
 use crate::tools::registry::BoxFuture;
 use crate::tools::{ToolContext, ToolFailure};
@@ -26,6 +27,10 @@ const OPTIONS_PARAM: &str = "options";
 /// A member's name that TypeScript reads as a construct signature in an interface unless quoted.
 const CONSTRUCT_KEYWORD: &str = "new";
 const NO_WAIT: &str = "this module starts no work to wait on";
+/// The line above the named types a help page lists, around the namespace.
+const TYPES_LEAD: &str =
+    "A snippet names these types through their namespace, as in `const items: ";
+const TYPES_TAIL: &str = ".<Name>[] = []`:";
 /// Follows the call's name in what a read-first call throws before its reference was read.
 pub const UNREAD_NOTE: &str =
     " did not run: its reference comes first, and follows. Call it again with what it says.";
@@ -124,6 +129,12 @@ impl MemberDoc {
         )
     }
 
+    /// The named types its parameters and result refer to, each once.
+    fn named_types(&self, into: &mut Vec<&'static NamedType>) {
+        self.params.iter().for_each(|param| param.ty.named(into));
+        self.returns.named(into);
+    }
+
     /// The options interface, when the member has one.
     fn options_declaration(&self) -> Option<String> {
         let interface = self.options_interface()?;
@@ -176,8 +187,12 @@ impl ModuleDoc {
             .iter()
             .filter_map(MemberDoc::options_declaration)
             .collect();
+        let named: String = named_declarations(self.members)
+            .iter()
+            .map(|line| format!("{TS_INDENT}{line}\n"))
+            .collect();
         let text = format!(
-            "declare namespace {namespace} {{\n{TS_INDENT}interface {MODULE_INTERFACE} {{\n{members}{TS_INDENT}}}\n{options}}}\ndeclare const {namespace}: {namespace}.{MODULE_INTERFACE};\n"
+            "declare namespace {namespace} {{\n{TS_INDENT}interface {MODULE_INTERFACE} {{\n{members}{TS_INDENT}}}\n{options}{named}}}\ndeclare const {namespace}: {namespace}.{MODULE_INTERFACE};\n"
         );
         Declaration {
             namespace: namespace.to_owned(),
@@ -204,17 +219,37 @@ impl ModuleDoc {
                 help.push_str(&format!("\n{}\n", member.page));
             }
         }
+        let types = self.types_help(self.members);
+        if !types.is_empty() {
+            help.push_str(&format!("\n\n{types}"));
+        }
         help
     }
 
-    /// The member's signature, its options interface when it takes one, then its page.
+    /// The member's signature, its options interface when it takes one, the named types it
+    /// refers to, then its page.
     pub fn member_help(&self, member: &MemberDoc) -> String {
         format!(
-            "{}\n{}\n{}",
+            "{}\n{}{}\n{}",
             member.written(self.namespace),
             member.options_declaration().unwrap_or_default(),
+            self.types_help(slice::from_ref(member)),
             member.page
         )
+    }
+
+    /// The named types `members` refer to, under a line that says how a snippet names them; empty
+    /// when they refer to none.
+    fn types_help(&self, members: &[MemberDoc]) -> String {
+        let named = named_declarations(members);
+        match named.is_empty() {
+            true => String::new(),
+            false => format!(
+                "{TYPES_LEAD}{}{TYPES_TAIL}\n{}\n",
+                self.namespace,
+                named.join("\n")
+            ),
+        }
     }
 
     /// `image.generate`: what a read-first member is remembered as read under.
@@ -244,6 +279,15 @@ impl ModuleDoc {
             self.member_names().collect::<Vec<_>>().join(", ")
         )
     }
+}
+
+/// `type Name = ...;` for each named type `members` refer to, each once, in the order first met.
+fn named_declarations(members: &[MemberDoc]) -> Vec<String> {
+    let mut named = Vec::new();
+    members
+        .iter()
+        .for_each(|member| member.named_types(&mut named));
+    named.iter().map(|named| named.declaration()).collect()
 }
 
 pub trait HostModule: Send + Sync {

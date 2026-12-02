@@ -5,7 +5,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use thiserror::Error;
 
 /// Indexed by [`Feature`] discriminant, so the enum and its config keys stay one list.
-const FEATURE_KEYS: [&str; 8] = [
+const FEATURE_KEYS: [&str; 9] = [
     "sandboxes",
     "remote_workcell",
     "lua_plugins",
@@ -14,6 +14,7 @@ const FEATURE_KEYS: [&str; 8] = [
     "serve",
     "connect",
     "push",
+    "graphs",
 ];
 
 /// A first-party capability that stays off until the user opts in through the
@@ -28,10 +29,11 @@ pub enum Feature {
     Serve,
     Connect,
     Push,
+    Graphs,
 }
 
 impl Feature {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Sandboxes,
         Self::RemoteWorkcell,
         Self::LuaPlugins,
@@ -40,6 +42,7 @@ impl Feature {
         Self::Serve,
         Self::Connect,
         Self::Push,
+        Self::Graphs,
     ];
 
     pub fn key(self) -> &'static str {
@@ -61,6 +64,7 @@ impl Feature {
             Self::Serve => "`caudra serve` and its web UI",
             Self::Connect => "`caudra connect` and its relay tunnel",
             Self::Push => "push notifications from `caudra serve` to the mobile apps",
+            Self::Graphs => "graph documents and the `graph` tool",
         }
     }
 
@@ -202,6 +206,7 @@ mod tests {
     #[test_case(Feature::Serve, "experimental.serve"; "serve")]
     #[test_case(Feature::Connect, "experimental.connect"; "connect")]
     #[test_case(Feature::Push, "experimental.push"; "push")]
+    #[test_case(Feature::Graphs, "experimental.graphs"; "graphs")]
     fn disabled_error_names_the_key(feature: Feature, key: &str) {
         let message = FeatureDisabled(feature).to_string();
         assert!(message.contains(&format!("`{key} = true`")), "{message}");

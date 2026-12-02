@@ -202,7 +202,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::code::pstack;
+    use crate::code::{pstack, tool_module};
 
     const SNIPPET: &str = "return 1";
     /// What the always-loaded description may cost; the rest of every module loads with `help()`.
@@ -225,7 +225,11 @@ mod tests {
     #[test]
     fn every_module_documents_itself_in_both_layers() {
         let mut namespaces = HashSet::new();
-        for doc in MODULE_DOCS.iter().copied().chain([&pstack::DOC]) {
+        for doc in MODULE_DOCS
+            .iter()
+            .copied()
+            .chain([&pstack::DOC, &tool_module::GRAPH_DOC])
+        {
             assert!(namespaces.insert(doc.namespace), "{}", doc.namespace);
             assert!(doc.summary.len() <= SUMMARY_CHARS, "{}", doc.namespace);
             assert!(doc.summary.starts_with(&format!("`{}`: ", doc.namespace)));

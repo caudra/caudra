@@ -46,7 +46,8 @@ use crate::tools::CODE_TOOL_NAME;
 pub const CODE_LANGUAGE: &str = "typescript";
 
 /// Every host module, in the order the `code` tool's description and `help()` list them. The
-/// list is the same for every session; what a session can reach shows in `help()`.
+/// list is the same for every session; what a session can reach shows in `help()`. The `graph`
+/// module is left out: a run has it only while the `graphs` experiment is on.
 pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &history::DOC,
     &board::DOC,
@@ -78,6 +79,9 @@ pub struct CodeSession {
     calls: Arc<Mutex<Vec<String>>>,
     /// The workbook and drawing versions this agent's `sheet` and `drawing` calls last saw.
     seen: SeenFiles,
+    /// The SHA-256 of every graph file version this agent's `graph` calls returned, which a
+    /// graph diff may compare with.
+    graph_versions: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CodeSession {
@@ -99,6 +103,7 @@ impl CodeSession {
             references: Arc::default(),
             calls: Arc::new(Mutex::new(calls)),
             seen: SeenFiles::default(),
+            graph_versions: Arc::default(),
         }
     }
 
@@ -131,6 +136,20 @@ impl CodeSession {
 
     pub fn drawings(&self) -> &SeenVersions {
         &self.seen.drawings
+    }
+
+    pub fn keep_graph_version(&self, sha256: &str) {
+        self.graph_versions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sha256.to_owned());
+    }
+
+    pub fn has_graph_version(&self, sha256: &str) -> bool {
+        self.graph_versions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(sha256)
     }
 
     pub fn has_read(&self, call: &str) -> bool {

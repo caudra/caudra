@@ -199,7 +199,7 @@ fn generated(kind: &Kind) -> Result<String, GraphError> {
 }
 
 /// A ULID: 48 bits of milliseconds since the epoch, then 80 random bits, in [`ULID_ALPHABET`].
-fn ulid() -> String {
+pub(super) fn ulid() -> String {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis())

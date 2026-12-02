@@ -221,7 +221,7 @@ fn scm_error(error: ScmError) -> ToolError {
 }
 
 /// The repository holding the file at `path`, opened once to read it at revisions.
-fn history(path: &Path) -> Result<RevisionReader, ToolError> {
+pub(crate) fn history(path: &Path) -> Result<RevisionReader, ToolError> {
     Repo::discover(path.parent().unwrap_or(path))
         .and_then(|repo| repo.revision_reader())
         .map_err(scm_error)
@@ -253,7 +253,7 @@ fn checked_history(
 /// The bytes of `path`, which [`locate`] keeps UTF-8 so its name in git is exact, in the commit
 /// `revision` names, read from the repository holding it only while that repository still reads
 /// its objects from the `approved` places, `None` when that commit has no such file.
-fn at_revision(
+pub(crate) fn at_revision(
     path: &Path,
     revision: &str,
     approved: &[PathBuf],

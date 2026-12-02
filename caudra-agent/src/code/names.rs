@@ -14,6 +14,7 @@ pub const IMAGE_MODULE: &str = "image";
 pub const RENDER_MODULE: &str = "render";
 pub const SHEET_MODULE: &str = "sheet";
 pub const DRAWING_MODULE: &str = "drawing";
+pub const GRAPH_MODULE: &str = "graph";
 pub const TYPST_MODULE: &str = "typst";
 pub const PDF_MODULE: &str = "pdf";
 pub const DOCS_MODULE: &str = "docs";
@@ -186,6 +187,7 @@ pub fn renamed(name: &str) -> Option<String> {
 pub fn is_reserved(name: &str) -> bool {
     name == HELP
         || MODULE_DOCS.iter().any(|doc| doc.namespace == name)
+        || name == GRAPH_MODULE
         || name == caudra_pstack::NAME
         || RENAMED_GLOBALS.iter().any(|(old, _)| *old == name)
         || [JS_RESERVED, JS_GLOBALS]

@@ -74,6 +74,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "html_render",
             "sheet",
             "drawing",
+            "graph",
             "typst",
             "pdf",
             "docs",

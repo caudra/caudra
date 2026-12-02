@@ -129,6 +129,17 @@ const env = await host.environment();
 const firings = await automation.history({ name: "nightly", limit: 5 });
 await automation.arm("nightly", { args: { hour: 3 } });
 await automation.delete("nightly");
+const deps = await graph.create("private:deps.cgraph", { preset: "software", title: "Deps" });
+const ops: graph.PatchOp[] = [{ op: "upsert", id: "o_app", fields: { label: "app" } }, { op: "upsert", kind: "link", fields: { from: "o_app", to: "o_lib" } }, { op: "remove", id: "o_old" }];
+const patched = await graph.patch(deps, ops, { base: deps.sha256 });
+const hops = await graph.neighbors(patched, ["o_app"], { direction: "out", view: { known_at: "2026-01-01", include_proposed: true } });
+const ends: string[] = hops.items.map((hop) => hop.end);
+const crates = await graph.find(deps.path, { type: "Crate", where: { "p:software/version": "1.0" }, limit: 10 });
+const labels = crates.items.map((item) => item.record.label);
+const backing = await graph.evidence(deps, ["o_app"]);
+const quoted = backing.items.map((item) => (item.from === "link" ? item.entry : item.target));
+const changed = await graph.diff(patched, deps);
+console.log(ends, labels, quoted, changed.summary, patched.written[0]);
 const checked = await pstack.check_plan("plans/a.md");
 await pstack.orch("--store", "dir", "unit", "add");
 const issues = await github.list_issues({ owner: "o", state: "open", labels: ["bug"], "per-page": 10, filter: "mine", since: null, sort: { field: "created", extra: 1 } });
@@ -247,6 +258,7 @@ return issues.total_count;
             Arc::new(ToolModule::image(&ctx)),
             Arc::new(ToolModule::host(&ctx)),
             Arc::new(ToolModule::automation(&ctx)),
+            Arc::new(ToolModule::graph(&ctx)),
             Arc::new(PstackModule::for_session(&ctx)),
         ]
     }
@@ -277,6 +289,8 @@ return issues.total_count;
     #[test_case("await messaging.read({ limit: '5' });", ASSIGNABILITY ; "messaging_read_limit_is_a_number")]
     #[test_case("await messaging.report_commission('id', 'note', { kind: 'done' });", ASSIGNABILITY ; "messaging_report_kind_is_one_of_the_kinds")]
     #[test_case("await messaging.retry_work('work');", ARGUMENT_COUNT ; "messaging_retry_work_needs_a_reason")]
+    #[test_case("await graph.patch('a.cgraph', [{ op: 'move', id: 'o_a' }]);", ASSIGNABILITY ; "graph_patch_op_outside_the_union")]
+    #[test_case("await graph.neighbors('a.cgraph', ['o_a'], { direction: 'up' });", ASSIGNABILITY ; "graph_direction_is_one_of_the_ways")]
     fn a_wrong_call_is_a_type_error(snippet: &str, code: u32) {
         let codes: Vec<u32> = check(snippet)
             .iter()
