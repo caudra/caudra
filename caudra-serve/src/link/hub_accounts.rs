@@ -996,7 +996,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
 /// `POST /api/hub-accounts/refresh`: asks the provider of every
 /// subscription the hub stores for its quota, and each node it manages that
 /// may use one of them to read its own, and answers before they do. A
-/// request while a refresh runs joins it.
+/// request while a refresh reads or asks joins it.
 async fn refresh_fleet(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
@@ -1033,14 +1033,20 @@ async fn refresh_fleet(
         nodes = lessees.len(),
         "asked for the hub's own quota readings and its nodes'"
     );
-    task::spawn_blocking(move || refresh.run(&store, subscriptions));
+    let refresh = Arc::new(refresh);
+    let reading = Arc::clone(&refresh);
+    task::spawn_blocking(move || reading.run(&store, subscriptions));
     let caller = Caller {
         principal: Some(principal),
         same_origin: true,
     };
-    tokio::spawn(ask_each(lessees, move |node| {
-        ask_to_read(Arc::clone(&state), caller.clone(), node)
-    }));
+    tokio::spawn(async move {
+        ask_each(lessees, |node| {
+            ask_to_read(Arc::clone(&state), caller.clone(), node)
+        })
+        .await;
+        drop(refresh);
+    });
     StatusCode::ACCEPTED.into_response()
 }
 

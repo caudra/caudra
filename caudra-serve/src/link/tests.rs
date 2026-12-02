@@ -49,7 +49,7 @@ use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
@@ -914,7 +914,7 @@ fn answer(request: &Value) -> Vec<Value> {
 
 /// A node that answers every request with no content, counts the requests
 /// for each path, and keeps the headers of the last one for
-/// [`PROBED_PATH`].
+/// [`PROBED_PATH`]. A gated one answers only as the test adds permits.
 #[derive(Default)]
 struct Probe(Mutex<Probed>);
 
@@ -923,9 +923,17 @@ struct Probed {
     headers: Option<HeaderMap>,
     acting: Option<Acting>,
     asked: BTreeMap<String, usize>,
+    gate: Option<Arc<Semaphore>>,
 }
 
 impl Probe {
+    fn gated() -> (Arc<Self>, Arc<Semaphore>) {
+        let gate = Arc::new(Semaphore::new(0));
+        let probe = Self::default();
+        probe.probed().gate = Some(Arc::clone(&gate));
+        (Arc::new(probe), gate)
+    }
+
     fn heard(&self) -> HeaderMap {
         self.probed().headers.clone().unwrap_or_default()
     }
@@ -963,7 +971,14 @@ impl Node for Probe {
                 .and_then(Principal::acting);
         }
         *probed.asked.entry(path).or_default() += 1;
-        future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
+        let gate = probed.gate.clone();
+        async move {
+            if let Some(gate) = gate {
+                drop(gate.acquire().await);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        .boxed()
     }
 }
 

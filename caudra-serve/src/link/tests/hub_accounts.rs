@@ -75,6 +75,7 @@ const HUB_READING_FIELD: &str = "hub_reading";
 const STATE_FIELD: &str = "state";
 const NOT_READ: &str = "not_read";
 const READ_STATE: &str = "read";
+const UNSUPPORTED_STATE: &str = "unsupported";
 const NEVER_READ_ITSELF: &str = "the hub never read its own account's quota";
 const NEVER_ASKED_NODE: &str = "the hub never asked the node to read its quota";
 /// More nodes than a refresh asks at once.
@@ -1165,6 +1166,56 @@ fn a_refresh_asks_a_managed_node_given_a_subscription_to_read_its_quota() {
         leased.asked(ACCOUNTS_REFRESH_PATH) == 1
     });
     assert_eq!(idle.asked(ACCOUNTS_REFRESH_PATH), 0);
+}
+
+/// Gives node `id` `work` and lends it, as its first use of the account does.
+fn borrow_work(rig: &Rig, id: &str) {
+    let listed = read(rig, id);
+    let given = put(rig, id, Some(&etag(&listed)), work());
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    let links = Arc::clone(rig.hub.server.links().unwrap());
+    let lent = lend(&links, id, SUBSCRIPTION_PROVIDER, WORK, None, None);
+    assert!(matches!(lent, LeaseOutcome::Granted { .. }), "{lent:?}");
+}
+
+/// A second refresh while the nodes the first asked have not answered
+/// joins it, though the hub's own read is over: no node is asked twice.
+#[test]
+fn a_refresh_holds_its_claim_until_every_node_it_asked_answered() {
+    let rig = reading_hub(ProviderQuota::answering(Ok(None)));
+    vault(&rig);
+    let (first, first_gate) = Probe::gated();
+    let linked = Linked::around(rig, TestNode::probing(Arc::clone(&first)));
+    manage(&linked.rig, &linked.node, &linked.open);
+    let (second, second_gate) = Probe::gated();
+    let other = TestNode::probing(Arc::clone(&second));
+    let open = other.pair(&linked.rig.invite()).unwrap();
+    manage(&linked.rig, &other, &open);
+    borrow_work(&linked.rig, &linked.id);
+    borrow_work(&linked.rig, &other.id());
+    let probes = [&first, &second];
+    let asked = || probes.map(|probe| probe.asked(ACCOUNTS_REFRESH_PATH));
+
+    let started = linked.rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    eventually(NEVER_ASKED_NODE, || asked() == [1, 1]);
+    eventually(NEVER_READ_ITSELF, || {
+        hub_reading(&linked.rig, SUBSCRIPTION_PROVIDER)[STATE_FIELD] == UNSUPPORTED_STATE
+    });
+    let during = fleet(&linked.rig)[REFRESHING_FIELD].clone();
+    let joined = linked.rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    for gate in [first_gate, second_gate] {
+        gate.add_permits(MANY_NODES);
+    }
+
+    assert_eq!(
+        (started.status, joined.status),
+        (StatusCode::ACCEPTED, StatusCode::ACCEPTED)
+    );
+    assert_eq!(during, true);
+    eventually(NEVER_READ_ITSELF, || {
+        fleet(&linked.rig)[REFRESHING_FIELD] == false
+    });
+    assert_eq!(asked(), [1, 1]);
 }
 
 fn add_provider(rig: &Rig, base_url: &str) -> Reply {

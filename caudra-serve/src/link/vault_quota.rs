@@ -139,7 +139,7 @@ impl VaultQuota {
     }
 
     /// Whether a refresh holds the claim, from before it lists the vault
-    /// until its last read ends.
+    /// until its last read ends and the last node it asked answered.
     pub(crate) fn refreshing(&self) -> bool {
         self.refreshing.load(Ordering::Acquire)
     }
@@ -192,8 +192,9 @@ impl VaultQuota {
     }
 }
 
-/// The claim of the one refresh under way. Dropping it, however the refresh
-/// ends, lets the next one start and clears what it left marked as reading.
+/// The claim of the one refresh under way, which its read of the vault and
+/// its asks of the nodes share. Dropping it, however the refresh ends, lets
+/// the next one start and clears what it left marked as reading.
 pub(crate) struct Refresh(Arc<VaultQuota>);
 
 impl Refresh {
@@ -201,7 +202,7 @@ impl Refresh {
     /// account store at `store` holds it, one after another, and forgets the
     /// readings of accounts it no longer stores. Blocks until the providers
     /// answer.
-    pub(crate) fn run(self, store: &StateDir, subscriptions: Vec<Assignment>) {
+    pub(crate) fn run(&self, store: &StateDir, subscriptions: Vec<Assignment>) {
         let due: Vec<Assignment> = {
             let kept: BTreeSet<&Assignment> = subscriptions.iter().collect();
             let mut entries = self
