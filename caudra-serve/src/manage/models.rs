@@ -1133,6 +1133,8 @@ mod tests {
     const OTHER: &str = "other";
     const MODEL: &str = "nomic-embed-text";
     const CANARY: &str = "sk-canary-models-7f3a";
+    const DEFINITION: &str = "lent-definition";
+    const MOVED_DEFINITION: &str = "moved-definition";
     const OTHER_KEY: &str = "sk-other-models-key";
     const REMOTE_HTTP: &str = "http://192.0.2.1/v1";
     const VECTOR: &str = r#"{"data": [{"embedding": [0.1, 0.2, 0.3]}]}"#;
@@ -1758,12 +1760,25 @@ mod tests {
         assert_eq!(body[KIND_FIELD], UNKNOWN_CLASS_KIND);
     }
 
-    /// A hub that lends this node one embedding endpoint, keyed, while
-    /// `lending` holds, its key while `key` does.
+    /// A hub that lends this node one embedding endpoint, keyed, as
+    /// `definition` defines it, while `lending` holds, and its key, leased
+    /// for [`DEFINITION`], while `key` does.
     struct LendingHub {
-        endpoint: EmbeddingEndpoint,
+        endpoint: Mutex<EmbeddingEndpoint>,
+        definition: Mutex<&'static str>,
         lending: Mutex<bool>,
         key: Mutex<Option<String>>,
+    }
+
+    impl LendingHub {
+        fn lending(endpoint: EmbeddingEndpoint) -> Self {
+            Self {
+                endpoint: Mutex::new(endpoint),
+                definition: Mutex::new(DEFINITION),
+                lending: Mutex::new(true),
+                key: Mutex::new(Some(CANARY.to_owned())),
+            }
+        }
     }
 
     impl HubCredentials for LendingHub {
@@ -1795,19 +1810,29 @@ mod tests {
                 decisions: Vec::new(),
                 embeddings: lending
                     .then(|| Lent {
-                        endpoint: self.endpoint.clone(),
+                        endpoint: self
+                            .endpoint
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone(),
                         keyed: true,
+                        definition: self
+                            .definition
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .to_string(),
                     })
                     .into_iter()
                     .collect(),
             }
         }
 
-        fn lent_key(&self, _: ModelClass, _: &str) -> Option<String> {
+        fn lent_key(&self, _: ModelClass, _: &str, definition: &str) -> Option<String> {
             self.key
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
+                .filter(|_| definition == DEFINITION)
         }
     }
 
@@ -1838,11 +1863,7 @@ mod tests {
         };
         let mut endpoint = def.resolve(LENT).unwrap();
         endpoint.lent = true;
-        let hub = Arc::new(LendingHub {
-            endpoint,
-            lending: Mutex::new(true),
-            key: Mutex::new(Some(CANARY.to_owned())),
-        });
+        let hub = Arc::new(LendingHub::lending(endpoint));
         install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
 
         let (chosen, _) = node.activate(Some(LENT));
@@ -1871,6 +1892,47 @@ mod tests {
         let gone = node.list();
         assert_eq!(lapsed_reason(&gone), MISSING_REASON);
         assert!(listed(&gone, LENT).is_null());
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// The hub moved its endpoint to another address with another key
+    /// while the node still holds the old key: a test of the endpoint as
+    /// saved calls the new address with no key of the old definition, and
+    /// is refused before it sends anything.
+    #[test]
+    fn a_saved_test_never_sends_a_key_to_an_endpoints_new_address() {
+        if !own_config("a_saved_test_never_sends_a_key_to_an_endpoints_new_address") {
+            return;
+        }
+        let node = Node::start();
+        let (before, _) = embedding_server(200, VECTOR);
+        let (after, reached) = embedding_server(200, VECTOR);
+        let resolved = |base_url: &str| {
+            let mut endpoint = EmbeddingEndpointDef {
+                protocol: EmbeddingProtocol::OpenAI,
+                base_url: base_url.to_owned(),
+                model: MODEL.to_owned(),
+                dimensions: None,
+                api_key_env: None,
+                allow_http: None,
+            }
+            .resolve(LENT)
+            .unwrap();
+            endpoint.lent = true;
+            endpoint
+        };
+        let hub = Arc::new(LendingHub::lending(resolved(&before)));
+        install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
+
+        *hub.endpoint.lock().unwrap_or_else(PoisonError::into_inner) = resolved(&after);
+        *hub.definition
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = MOVED_DEFINITION;
+        let (tested, result) = node.test(LENT, None);
+
+        assert_ne!(result["outcome"], "passed", "{}", tested.body);
+        assert!(reached.try_recv().is_err());
+        assert!(!tested.body.contains(CANARY), "{}", tested.body);
         println!("{OWN_CONFIG_DONE}");
     }
 }

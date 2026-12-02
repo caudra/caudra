@@ -1229,7 +1229,7 @@ fn a_key_added_later_never_rides_on_a_keyless_assignment() {
     store(&linked.rig, DEFINED, KEYLESS_ACCOUNT, key(KEY));
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
 
-    let before_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None);
+    let before_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None, None);
     let listed = read(&linked.rig, &linked.id);
     let keyed = put(
         &linked.rig,
@@ -1237,7 +1237,7 @@ fn a_key_added_later_never_rides_on_a_keyless_assignment() {
         Some(&etag(&listed)),
         json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT }]),
     );
-    let after_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None);
+    let after_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None, None);
 
     assert_eq!(
         before_assigned,

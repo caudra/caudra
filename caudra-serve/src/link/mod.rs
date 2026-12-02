@@ -808,34 +808,7 @@ impl LinkHub {
             match blocking(move || hub_accounts::lent_to(&links, &node)).await {
                 Ok(Ok(lending)) if told.as_ref() != Some(&lending) => {
                     let before = told.take().unwrap_or_default();
-                    let accounts = before.accounts.iter().filter_map(|held| {
-                        let key = (held.provider.clone(), held.account.clone());
-                        (!lending.accounts.contains(held)
-                            || lending.keys.get(&key) != before.keys.get(&key))
-                        .then_some(key)
-                    });
-                    let endpoints = before.endpoints.iter().filter_map(|held| {
-                        let key = (held.class.as_str().to_owned(), held.name.clone());
-                        (held.keyed
-                            && (!lending.endpoints.contains(held)
-                                || lending.keys.get(&key) != before.keys.get(&key)))
-                        .then_some(key)
-                    });
-                    let messages = accounts
-                        .chain(endpoints)
-                        .map(|(provider, account)| Message::LeaseRevoked { provider, account })
-                        .chain(
-                            (before.accounts != lending.accounts
-                                || before.tenure != lending.tenure
-                                || before.providers != lending.providers
-                                || before.endpoints != lending.endpoints)
-                                .then(|| Message::HubAccounts {
-                                    tenure: lending.tenure.clone(),
-                                    accounts: lending.accounts.clone(),
-                                    providers: lending.providers.clone(),
-                                    endpoints: lending.endpoints.clone(),
-                                }),
-                        );
+                    let messages = lending_changes(&before, &lending);
                     if lending.providers.is_empty() && lending.endpoints.is_empty() {
                         self.hub_accounts.note_refused(id, Vec::new(), Vec::new());
                     }
@@ -1459,6 +1432,7 @@ impl LinkHub {
                     provider,
                     account,
                     rejected,
+                    definition,
                 }) => {
                     let Some(in_flight) = self.lease_work.lease(&link_work) else {
                         tracing::debug!(node = %id, "refused a lease request over the bound");
@@ -1482,6 +1456,7 @@ impl LinkHub {
                                 &provider,
                                 &account,
                                 rejected.as_ref(),
+                                definition.as_deref(),
                             )
                         })
                         .await
@@ -1972,4 +1947,38 @@ pub(crate) fn now_ms() -> u64 {
 
 pub(crate) fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What a node hears as what the hub lends it moves from `before` to
+/// `after`: first the withdrawal of each lease of an account or endpoint
+/// key it lost or whose key the hub replaced, then the new list when it
+/// changed.
+fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
+    let accounts = before.accounts.iter().filter_map(|held| {
+        let key = (held.provider.clone(), held.account.clone());
+        (!after.accounts.contains(held) || after.keys.get(&key) != before.keys.get(&key))
+            .then_some(key)
+    });
+    let endpoints = before.endpoints.iter().filter_map(|held| {
+        let key = (held.class.as_str().to_owned(), held.name.clone());
+        (held.keyed
+            && (!after.endpoints.contains(held) || after.keys.get(&key) != before.keys.get(&key)))
+        .then_some(key)
+    });
+    accounts
+        .chain(endpoints)
+        .map(|(provider, account)| Message::LeaseRevoked { provider, account })
+        .chain(
+            (before.accounts != after.accounts
+                || before.tenure != after.tenure
+                || before.providers != after.providers
+                || before.endpoints != after.endpoints)
+                .then(|| Message::HubAccounts {
+                    tenure: after.tenure.clone(),
+                    accounts: after.accounts.clone(),
+                    providers: after.providers.clone(),
+                    endpoints: after.endpoints.clone(),
+                }),
+        )
+        .collect()
 }

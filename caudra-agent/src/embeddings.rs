@@ -90,7 +90,7 @@ pub fn embedding_api_key(
 ) -> Result<Option<ApiKey>, EmbeddingsError> {
     if endpoint.lent {
         return Ok(named_endpoints::lent_api_key::<EmbeddingEndpoints>(
-            &endpoint.name,
+            endpoint,
         )?);
     }
     let stored = load_embedding_credentials(state_dir, &endpoint.name)?;

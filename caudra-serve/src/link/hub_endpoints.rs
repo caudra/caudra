@@ -20,7 +20,7 @@ use caudra_config::providers::{EndpointTable, ProvidersFile, ProvidersFileError}
 use caudra_link::LinkError;
 use caudra_link::control::{
     HUB_ENDPOINT_VERSION, HubEndpoint, LeaseGrant, LeaseOutcome, LeasedSecret, ModelClass,
-    REFUSED_DEFINITION, RefusedEndpoint,
+    REFUSED_DEFINITION, REFUSED_STALE_DEFINITION, RefusedEndpoint,
 };
 use caudra_link::identity::Locator;
 use caudra_providers::accounts::hub::key_digest;
@@ -29,7 +29,7 @@ use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use super::hub_accounts::{
-    Failure, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING,
+    Failure, LEASE_BUSY, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING,
     LEASE_SIGNED_OUT, fits, known_node, managed_in, tenures, unreadable,
 };
 use super::hub_providers::{Exports, REFERENCE_KIND};
@@ -220,14 +220,21 @@ pub(super) fn unlendable_message(reason: &str) -> &'static str {
 }
 
 /// The key the hub lends node `id` for `class`'s endpoint `name`: refused
-/// unless the node may use it now, keyed.
-pub(super) fn lend(links: &LinkHub, id: &str, class: ModelClass, name: &str) -> LeaseOutcome {
+/// unless the node may use it now, keyed, and `definition` names the
+/// digest of the definition the hub lends now.
+pub(super) fn lend(
+    links: &LinkHub,
+    id: &str,
+    class: ModelClass,
+    name: &str,
+    definition: Option<&str>,
+) -> LeaseOutcome {
     let generation = links.hub_accounts.generation(id);
-    let mut lent = may_lend(links, id, class, name);
+    let mut lent = may_lend(links, id, class, name, definition);
     if links.hub_accounts.generation(id) != generation
         && let Ok((_, tenure)) = &lent
     {
-        lent = match may_lend(links, id, class, name) {
+        lent = match may_lend(links, id, class, name, definition) {
             Ok((key, still)) if still == *tenure => Ok((key, still)),
             Ok(_) => Err(LEASE_NOT_MANAGING),
             Err(code) => Err(code),
@@ -252,12 +259,14 @@ pub(super) fn lend(links: &LinkHub, id: &str, class: ModelClass, name: &str) -> 
 
 /// The key of `class`'s endpoint `name` node `id` may be lent now, with the
 /// tenure of this hub's management it is lent in, or the code that refuses
-/// it.
+/// it. The key is lent only with the definition the node named, and only
+/// while it is the key that definition was read with.
 fn may_lend(
     links: &LinkHub,
     id: &str,
     class: ModelClass,
     name: &str,
+    definition: Option<&str>,
 ) -> Result<(String, Locator), &'static str> {
     let Some(tenure) = managed_in(links, id).ok().flatten() else {
         return Err(LEASE_NOT_MANAGING);
@@ -271,15 +280,19 @@ fn may_lend(
         name: name.to_owned(),
         keyless: false,
     };
-    if exports.lendable(&held).is_none() {
+    let Some((endpoint, Some(read_with))) = exports.lendable(&held) else {
         return Err(LEASE_NOT_LEASABLE);
+    };
+    if definition != Some(endpoint.digest().as_str()) {
+        return Err(REFUSED_STALE_DEFINITION);
     }
     let key = match class {
         ModelClass::Decisions => DecisionEndpoints::load_key(&links.store, name),
         ModelClass::Embeddings => EmbeddingEndpoints::load_key(&links.store, name),
     };
     match key {
-        Ok(Some(key)) => Ok((key, tenure)),
+        Ok(Some(key)) if key_digest(&key, None) == read_with => Ok((key, tenure)),
+        Ok(Some(_)) => Err(LEASE_BUSY),
         Ok(None) => Err(LEASE_SIGNED_OUT),
         Err(_) => Err(LEASE_FAILED),
     }

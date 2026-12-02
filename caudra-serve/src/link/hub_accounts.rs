@@ -751,16 +751,18 @@ fn may_lend(
 }
 
 /// What the hub lends node `id` for `provider`'s `account`: refused unless
-/// the node may use it now. `rejected` is the token the node saw refused.
+/// the node may use it now. `rejected` is the token the node saw refused,
+/// and `definition` the digest of the model endpoint a key lease is for.
 pub(super) fn lend(
     links: &LinkHub,
     id: &str,
     provider: &str,
     account: &str,
     rejected: Option<&LeasedSecret>,
+    definition: Option<&str>,
 ) -> LeaseOutcome {
     if let Some(class) = ModelClass::of(provider) {
-        return hub_endpoints::lend(links, id, class, account);
+        return hub_endpoints::lend(links, id, class, account, definition);
     }
     let refused = |code: &str| LeaseOutcome::Refused {
         code: code.to_owned(),

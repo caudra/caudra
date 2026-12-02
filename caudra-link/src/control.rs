@@ -8,6 +8,7 @@ use futures::{
     lock::Mutex as AsyncMutex,
     task::AtomicWaker,
 };
+use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -87,6 +88,9 @@ pub const MAX_HUB_ENDPOINTS: usize = 8;
 pub const REFUSED_ENDPOINT_NAME: &str = "invalid_endpoint_name";
 pub const REFUSED_DEFINITION: &str = "invalid_definition";
 pub const REFUSED_NAME_TAKEN: &str = "name_taken";
+/// Why a hub refuses an endpoint key lease: the node named a definition
+/// the hub no longer lends, so it waits for the new list.
+pub const REFUSED_STALE_DEFINITION: &str = "stale_definition";
 /// The comma between two entries of a JSON list.
 const SEPARATOR_BYTES: usize = 1;
 
@@ -649,6 +653,15 @@ impl HubEndpoint {
             None
         }
     }
+
+    /// A digest of every field, which both ends compute alike and which a
+    /// [`Message::LeaseRequest`] for the endpoint's key names, so the hub
+    /// lends a key only for the definition the node calls with it. It
+    /// holds no secret.
+    pub fn digest(&self) -> String {
+        let encoded = serde_json::to_vec(self).unwrap_or_default();
+        BASE64_URL_SAFE_NO_PAD.encode(digest(&SHA256, &encoded))
+    }
 }
 
 /// A hub endpoint a node refused, and the code that says why.
@@ -871,13 +884,18 @@ pub enum Message {
     /// Asks the hub to lend one of its accounts, or the key of one of its
     /// model endpoints when `provider` names a [`ModelClass`]. `rejected`
     /// is the access token the provider refused, which the hub renews only
-    /// while it is still the current one.
+    /// while it is still the current one. `definition` is the
+    /// [`HubEndpoint::digest`] of the endpoint the node holds, which the hub
+    /// lends a key for only while it is still the current definition, and
+    /// refuses with [`REFUSED_STALE_DEFINITION`] otherwise.
     LeaseRequest {
         request: Locator,
         provider: String,
         account: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rejected: Option<LeasedSecret>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        definition: Option<String>,
     },
     /// The hub's answer to the [`Message::LeaseRequest`] named `request`.
     Lease {

@@ -222,20 +222,23 @@ pub trait HubCredentials: Send + Sync {
         LentEndpoints::default()
     }
 
-    /// The key the hub leases for `class`'s lent endpoint `name` now,
-    /// without asking, `None` once its lease ended.
-    fn lent_key(&self, _class: ModelClass, _name: &str) -> Option<String> {
+    /// The key the hub leases for `class`'s lent endpoint `name` now, for
+    /// the definition whose [`Lent::definition`] is `definition`, without
+    /// asking, `None` once its lease ended or the definition moved on.
+    fn lent_key(&self, _class: ModelClass, _name: &str, _definition: &str) -> Option<String> {
         None
     }
 }
 
 /// A decision or embedding endpoint the managing hub lends, as this process
 /// holds it in memory: its definition, marked [`DecisionEndpoint::lent`] or
-/// [`EmbeddingEndpoint::lent`], and whether the hub leases a key for it.
+/// [`EmbeddingEndpoint::lent`], whether the hub leases a key for it, and
+/// the digest of the definition, which a key is leased for alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lent<E> {
     pub endpoint: E,
     pub keyed: bool,
+    pub definition: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -251,9 +254,10 @@ pub fn lent_endpoints() -> LentEndpoints {
         .unwrap_or_default()
 }
 
-/// The key the hub leases now for `class`'s lent endpoint `name`.
-pub fn lent_key(class: ModelClass, name: &str) -> Option<String> {
-    hub_credentials().and_then(|hub| hub.lent_key(class, name))
+/// The key the hub leases now for `class`'s lent endpoint `name`, as
+/// `definition` defines it.
+pub fn lent_key(class: ModelClass, name: &str, definition: &str) -> Option<String> {
+    hub_credentials().and_then(|hub| hub.lent_key(class, name, definition))
 }
 
 static HUB_CREDENTIALS: RwLock<Option<Arc<dyn HubCredentials>>> = RwLock::new(None);

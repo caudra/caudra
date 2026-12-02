@@ -70,7 +70,7 @@ pub enum EndpointsError {
 /// are saved, and its active row.
 pub trait EndpointClass {
     type Def: EndpointTable;
-    type Endpoint;
+    type Endpoint: PartialEq;
     /// How messages name the class, which is also its login flag.
     const CLASS: &'static str;
     const ACTIVE: ActiveEndpoint;
@@ -375,7 +375,7 @@ pub fn saved_probe<C: EndpointClass>(
     let endpoint = match usable::<C>(file, name) {
         Err(unusable @ EndpointsError::Unknown { .. }) => {
             let lent = lent::<C>(name).ok_or(unusable)?;
-            let key = lent_api_key::<C>(name)?;
+            let key = leased_key::<C>(&lent)?;
             return Ok((lent.endpoint, key.map(|key| key.value)));
         }
         endpoint => endpoint?,
@@ -633,29 +633,47 @@ pub fn lent<C: EndpointClass>(name: &str) -> Option<Lent<C::Endpoint>> {
 /// or with its key leased. Otherwise none, so its class turns off.
 pub fn lent_in_use<C: EndpointClass>(name: &str) -> Option<C::Endpoint> {
     let lent = lent::<C>(name)?;
-    (!lent.keyed || lent_key(C::MODEL_CLASS, name).is_some()).then_some(lent.endpoint)
+    leased_key::<C>(&lent).is_ok().then_some(lent.endpoint)
 }
 
-/// The key a lent endpoint sends: only what the hub leases for it now,
-/// never a key or variable of this machine's. A keyed endpoint whose lease
-/// ended is refused, so nothing calls it without the hub's say.
-pub fn lent_api_key<C: EndpointClass>(name: &str) -> Result<Option<ApiKey>, EndpointsError> {
-    let ended = || EndpointsError::LeaseEnded {
-        class: C::CLASS,
-        name: name.to_owned(),
-    };
-    let lent = lent::<C>(name).ok_or_else(ended)?;
+/// The key `endpoint`, one the hub lends, sends: only what the hub leases
+/// now for that very definition, never a key or variable of this
+/// machine's. One the hub no longer lends as it is, or whose lease ended,
+/// is refused, so nothing calls it without the hub's say and no key goes
+/// to an address it was not lent for.
+pub fn lent_api_key<C: EndpointClass>(
+    endpoint: &C::Endpoint,
+) -> Result<Option<ApiKey>, EndpointsError> {
+    let name = C::name_of(endpoint);
+    let lent = lent::<C>(name)
+        .filter(|lent| lent.endpoint == *endpoint)
+        .ok_or_else(|| lease_ended::<C>(name))?;
+    leased_key::<C>(&lent)
+}
+
+/// The key the hub leases for `lent`'s definition, none for a keyless one.
+fn leased_key<C: EndpointClass>(
+    lent: &Lent<C::Endpoint>,
+) -> Result<Option<ApiKey>, EndpointsError> {
     if !lent.keyed {
         return Ok(None);
     }
-    lent_key(C::MODEL_CLASS, name)
+    let name = C::name_of(&lent.endpoint);
+    lent_key(C::MODEL_CLASS, name, &lent.definition)
         .map(|value| {
             Some(ApiKey {
                 value,
                 source: KeySource::Hub,
             })
         })
-        .ok_or_else(ended)
+        .ok_or_else(|| lease_ended::<C>(name))
+}
+
+fn lease_ended<C: EndpointClass>(name: &str) -> EndpointsError {
+    EndpointsError::LeaseEnded {
+        class: C::CLASS,
+        name: name.to_owned(),
+    }
 }
 
 /// `name`'s endpoint as a caller uses it: its references expanded from a

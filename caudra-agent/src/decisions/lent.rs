@@ -37,10 +37,8 @@ impl LentEngine {
 
     fn still_lent(&self) -> Result<(), DecisionError> {
         let name = &self.endpoint.name;
-        let same = named_endpoints::lent::<DecisionEndpoints>(name)
-            .is_some_and(|lent| lent.endpoint == self.endpoint)
-            && named_endpoints::lent_api_key::<DecisionEndpoints>(name)
-                .is_ok_and(|key| key.map(|key| key.value) == self.key);
+        let same = named_endpoints::lent_api_key::<DecisionEndpoints>(&self.endpoint)
+            .is_ok_and(|key| key.map(|key| key.value) == self.key);
         if same {
             Ok(())
         } else {
@@ -105,6 +103,7 @@ mod tests {
     const MODEL: &str = "jev-lent";
     const HUB_KEY: &str = "hub-key-canary";
     const LOCAL_KEY: &str = "local-key-canary";
+    const DEFINITION: &str = "definition-digest";
     const STATUS_OK: u16 = 200;
     const WAIT: Duration = Duration::from_secs(30);
     const UNREACHABLE: &str = "no hub in this test lends accounts";
@@ -144,13 +143,14 @@ mod tests {
                 decisions: vec![Lent {
                     endpoint: self.endpoint.clone(),
                     keyed: true,
+                    definition: DEFINITION.to_owned(),
                 }],
                 embeddings: Vec::new(),
             }
         }
 
-        fn lent_key(&self, class: ModelClass, name: &str) -> Option<String> {
-            (class == ModelClass::Decisions && name == NAME)
+        fn lent_key(&self, class: ModelClass, name: &str, definition: &str) -> Option<String> {
+            (class == ModelClass::Decisions && name == NAME && definition == DEFINITION)
                 .then(|| {
                     self.key
                         .lock()

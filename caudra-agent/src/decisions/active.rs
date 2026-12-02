@@ -65,7 +65,7 @@ pub fn endpoint_api_key(
 ) -> Result<Option<ApiKey>, DecisionsError> {
     if endpoint.lent {
         return Ok(named_endpoints::lent_api_key::<DecisionEndpoints>(
-            &endpoint.name,
+            endpoint,
         )?);
     }
     let stored = load_decision_credentials(state_dir, &endpoint.name)?;

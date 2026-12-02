@@ -11,9 +11,10 @@ use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::Management;
 use caudra_link::control::{
-    LeaseGrant, LeaseOutcome, Message as ControlMessage, ModelClass, REFUSED_BASE_URL,
-    REFUSED_NAME_TAKEN,
+    HUB_ENDPOINT_VERSION, HubEndpoint, LeaseGrant, LeaseOutcome, Message as ControlMessage,
+    ModelClass, REFUSED_BASE_URL, REFUSED_NAME_TAKEN, REFUSED_STALE_DEFINITION,
 };
+use caudra_providers::accounts::hub::key_digest;
 use caudra_storage::auth::save_decision_credentials;
 use caudra_storage::paths::config_dir_path;
 use http::header::IF_MATCH;
@@ -21,10 +22,11 @@ use http::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
-use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, lend, lent_to};
+use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, Lending, lend, lent_to};
 use crate::link::hub_endpoints::ENV_KEY_KIND;
 use crate::link::hub_leases::own_endpoint_names;
 use crate::link::hub_providers::REFERENCE_KIND;
+use crate::link::lending_changes;
 use crate::test_logs::capture_logs;
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
 
@@ -37,6 +39,8 @@ const KEYLESS: &str = "local";
 const KEYLESS_URL: &str = "https://embed.example.com/v1";
 const MODEL: &str = "jev-1";
 const KEY: &str = "sk-canary-endpoint-key";
+const MOVED_URL: &str = "https://moved.example.com/v1";
+const MOVED_KEY: &str = "sk-canary-moved-endpoint-key";
 const CANARY_ENV: &str = "CAUDRA_TEST_ENDPOINT_CANARY";
 const CANARY: &str = "sk-canary-endpoint-path";
 const QUERY_CANARY: &str = "sk-canary-endpoint-query";
@@ -90,6 +94,38 @@ fn put(rig: &Rig, id: &str, revision: &str, assigned: Value) -> Reply {
 fn etag(reply: &Reply) -> String {
     let body: Value = serde_json::from_str(&reply.body).unwrap();
     format!("\"{}\"", body[REVISION_FIELD].as_str().unwrap())
+}
+
+fn definition_of(lending: &Lending, name: &str) -> String {
+    lending
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.name == name)
+        .unwrap()
+        .digest()
+}
+
+fn refused_with(code: &str) -> LeaseOutcome {
+    LeaseOutcome::Refused {
+        code: code.to_owned(),
+    }
+}
+
+/// Moves the keyed endpoint to another address with another key, as a hub
+/// user does in one edit.
+fn move_keyed(rig: &Rig) {
+    let mut file = ProvidersFile::load().unwrap();
+    let moved = DecisionEndpointDef {
+        protocol: DecisionProtocol::OpenAI,
+        base_url: MOVED_URL.to_owned(),
+        model: Some(MODEL.to_owned()),
+        api_key_env: None,
+        allow_http: None,
+        images: None,
+    };
+    file.upsert_endpoint(KEYED, &moved).unwrap();
+    file.save().unwrap();
+    save_decision_credentials(&rig.hub.state_dir, KEYED, MOVED_KEY).unwrap();
 }
 
 fn listed<'a>(page: &'a Value, name: &str) -> &'a Value {
@@ -180,18 +216,29 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
     let Ok(lending) = lent_to(&links, &linked.id) else {
         panic!("the hub could not say what it lends");
     };
+    let definition = definition_of(&lending, KEYED);
     let keyed = lend(
         &links,
         &linked.id,
         ModelClass::Decisions.as_str(),
         KEYED,
         None,
+        Some(&definition),
     );
     let keyless = lend(
         &links,
         &linked.id,
         ModelClass::Embeddings.as_str(),
         KEYLESS,
+        None,
+        Some(&definition_of(&lending, KEYLESS)),
+    );
+    let unnamed = lend(
+        &links,
+        &linked.id,
+        ModelClass::Decisions.as_str(),
+        KEYED,
+        None,
         None,
     );
 
@@ -219,6 +266,7 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
             code: LEASE_NOT_ASSIGNED.to_owned()
         }
     );
+    assert_eq!(unnamed, refused_with(REFUSED_STALE_DEFINITION));
     eventually(NEVER_REFUSED, || {
         let page: Value = serde_json::from_str(&read(&linked.rig, &linked.id).body).unwrap();
         page[REFUSED_FIELD]
@@ -252,7 +300,7 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
         logs.text(),
     ];
     for text in said {
-        for secret in [KEY, CANARY, QUERY_CANARY, ENV_CANARY, CANARY_ENV] {
+        for secret in [KEY, MOVED_KEY, CANARY, QUERY_CANARY, ENV_CANARY, CANARY_ENV] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
     }
@@ -263,6 +311,25 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
         &linked.id,
         &etag(&again),
         json!([{ "class": "decisions", "name": KEYED }]),
+    );
+    move_keyed(&linked.rig);
+    let Ok(moved) = lent_to(&links, &linked.id) else {
+        panic!("the hub could not say what it lends");
+    };
+    let renewed = |definition: &str| {
+        lend(
+            &links,
+            &linked.id,
+            ModelClass::Decisions.as_str(),
+            KEYED,
+            None,
+            Some(definition),
+        )
+    };
+    assert_eq!(renewed(&definition), refused_with(REFUSED_STALE_DEFINITION));
+    assert!(
+        matches!(renewed(&definition_of(&moved, KEYED)), LeaseOutcome::Granted { grant: LeaseGrant::ApiKey { key, .. }, .. } if key.expose() == MOVED_KEY),
+        "the moved endpoint's new key was not lent for its new definition"
     );
     super::hub_accounts::tell_management(
         &linked.rig,
@@ -279,7 +346,8 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
             &linked.id,
             ModelClass::Decisions.as_str(),
             KEYED,
-            None
+            None,
+            Some(&definition_of(&moved, KEYED)),
         ),
         LeaseOutcome::Refused {
             code: LEASE_NOT_MANAGING.to_owned()
@@ -317,4 +385,43 @@ fn a_malformed_providers_file_is_logged_by_path_and_kind_alone() {
         assert!(!text.contains(MALFORMED_CANARY), "{text}");
     }
     println!("{OWN_CONFIG_DONE}");
+}
+
+/// A key the hub replaced revokes the node's lease of it, so the node
+/// drops its copy and asks again for the definition it holds.
+#[test]
+fn a_replaced_endpoint_key_revokes_the_nodes_lease() {
+    let endpoint = HubEndpoint {
+        version: HUB_ENDPOINT_VERSION,
+        class: ModelClass::Decisions,
+        name: KEYED.to_owned(),
+        protocol: DecisionProtocol::OpenAI.as_str().to_owned(),
+        base_url: KEYED_URL.to_owned(),
+        model: MODEL.to_owned(),
+        dimensions: None,
+        images: None,
+        allow_http: false,
+        keyed: true,
+    };
+    let lending = |key: &str| Lending {
+        keys: [(
+            (ModelClass::Decisions.as_str().to_owned(), KEYED.to_owned()),
+            key_digest(key, None),
+        )]
+        .into(),
+        endpoints: vec![endpoint.clone()],
+        ..Lending::default()
+    };
+
+    let unchanged = lending_changes(&lending(KEY), &lending(KEY));
+    let replaced = lending_changes(&lending(KEY), &lending(MOVED_KEY));
+
+    assert!(unchanged.is_empty());
+    assert_eq!(
+        replaced,
+        [ControlMessage::LeaseRevoked {
+            provider: ModelClass::Decisions.as_str().to_owned(),
+            account: KEYED.to_owned(),
+        }]
+    );
 }

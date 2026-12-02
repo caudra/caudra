@@ -1333,6 +1333,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                 provider: ModelClass::Decisions.as_str().into(),
                 account: LENT_ENDPOINT.into(),
                 rejected: None,
+                definition: Some(lent_endpoint().digest()),
             },
             "lease_request",
         ),
@@ -1342,6 +1343,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                 provider: LEASED_PROVIDER.into(),
                 account: LEASED_ACCOUNT.into(),
                 rejected: Some(LeasedSecret::new(LEASED_ACCESS)),
+                definition: None,
             },
             "lease_request",
         ),
@@ -1486,6 +1488,22 @@ fn a_node_takes_a_hub_endpoint_only_within_bounds(
     change(&mut lent);
 
     assert_eq!(lent.problem(), expected);
+}
+
+/// A definition's digest moves with each field a node calls with, so a
+/// key lease named by it never goes to another address or model.
+#[test_case(|lent| lent.base_url = format!("{DEFINED_BASE_URL}/moved") ; "base_url")]
+#[test_case(|lent| lent.model = format!("{DEFINED_MODEL}-next") ; "model")]
+#[test_case(|lent| lent.protocol = "anthropic".into() ; "protocol")]
+#[test_case(|lent| lent.allow_http = true ; "allow_http")]
+#[test_case(|lent| lent.keyed = false ; "keyed")]
+#[test_case(|lent| lent.dimensions = Some(1) ; "dimensions")]
+fn a_hub_endpoint_digest_moves_with_its_definition(change: fn(&mut HubEndpoint)) {
+    let mut changed = lent_endpoint();
+    change(&mut changed);
+
+    assert_eq!(lent_endpoint().digest(), lent_endpoint().digest());
+    assert_ne!(changed.digest(), lent_endpoint().digest());
 }
 
 #[test]
