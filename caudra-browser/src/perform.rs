@@ -1,9 +1,11 @@
 //! What the agent does to a page: one [`Op`] on an element an observation listed, or on the page.
-//! The element must still be what the agent saw and nothing may cover it. Input goes through
+//! The element must still be what the agent saw and nothing may cover it, or be the one element
+//! an observation inside the call lists with the label the agent named. Input goes through
 //! Chromium as a user's would, then the call waits briefly for the page to react and reports what
-//! followed: a navigation, a dialog, new tabs, downloads, a challenge.
+//! followed: a navigation, a dialog, new tabs, downloads, a challenge, and the elements it added,
+//! removed or changed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,15 @@ pub const NOT_EDITABLE: &str = "the element takes no typing";
 pub const NO_OPTION: &str = "no option matches";
 pub const GUARD_NEEDED: &str = "an op on an element needs the guard its observation gave";
 pub const ELEMENT_NEEDED: &str = "this op needs an element";
+pub const LABEL_OR_ELEMENT: &str =
+    "name the element by its id and guard, or by its label, not both";
+pub const NO_SUCH_LABEL: &str = "no element this op works on has the label";
+pub const AMBIGUOUS_LABEL: &str = "more than one element this op works on has the label; pass its role, or its element and guard from observe";
+const NO_ELEMENTS: &str = "no element of the page";
+/// Most elements a refusal of a label lists.
+const MAX_CANDIDATES: usize = 20;
+/// Most added, removed or changed elements an outcome lists.
+const MAX_CHANGES: usize = 20;
 /// How long input may take to show: two animation frames, or this.
 const INPUT_SETTLE: Duration = Duration::from_millis(50);
 /// How long typing in a field that suggests may take to show its suggestions.
@@ -98,6 +109,10 @@ pub(crate) struct Action {
     pub element: Option<String>,
     pub guard: Option<String>,
     pub value: Option<String>,
+    /// The label of the element, in place of `element` and `guard`.
+    pub label: Option<String>,
+    /// The role of the element `label` names.
+    pub role: Option<String>,
 }
 
 /// How the page settled after the op.
@@ -158,7 +173,71 @@ pub struct Outcome {
     pub downloads: Vec<Download>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub challenge: Option<Challenge>,
+    /// The elements the op changed, added or removed, at most [`MAX_CHANGES`], unless it
+    /// navigated or opened a dialog.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<Change>,
+    /// How many more changes there were.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub changes_left_out: usize,
     pub untrusted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Changed,
+    Added,
+    Removed,
+}
+
+/// An element the op changed or added, as the page holds it now, or one it removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub change: ChangeKind,
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    /// The guard of an element still on the page, for the next op on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+}
+
+impl Change {
+    fn of(change: ChangeKind, element: &Element) -> Self {
+        let present = change != ChangeKind::Removed;
+        let kept = |state: Option<bool>| state.filter(|_| present);
+        Self {
+            change,
+            id: element.id.clone(),
+            role: element.role.clone(),
+            label: element.label.clone(),
+            guard: present.then(|| element.guard.clone()),
+            value: element.value.clone().filter(|_| present),
+            checked: kept(element.checked),
+            expanded: kept(element.expanded),
+            selected: kept(element.selected),
+            disabled: present && element.disabled,
+        }
+    }
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+fn is_false(flag: &bool) -> bool {
+    !flag
 }
 
 /// An element as the agent script resolves it now.
@@ -193,6 +272,8 @@ struct Before {
     url: String,
     tabs: BTreeSet<String>,
     downloads: BTreeSet<String>,
+    /// The elements an observation listed just before the op, when it could observe the page.
+    elements: Option<Vec<Element>>,
 }
 
 /// Runs `action` on tab `tab` of project `project`.
@@ -208,14 +289,41 @@ pub(crate) async fn perform(
     let (navigations, url) = browser
         .with_tab(tab, |state| (state.navigations, state.url.clone()))
         .ok_or_else(|| BrowserError::NoTab(tab.to_owned()))?;
+    let observing = observe::observe(browser, tab, false, &[]);
+    let observed = match (&action.element, &action.label) {
+        (Some(_), Some(_)) => return Err(BrowserError::Refused(LABEL_OR_ELEMENT.to_owned())),
+        (None, Some(_)) => match observing.await? {
+            paused if paused.dialog.is_some() => {
+                return Err(BrowserError::Refused(DIALOG_OPEN.to_owned()));
+            }
+            observation => Some(observation),
+        },
+        (_, None) => observing
+            .await
+            .ok()
+            .filter(|observation| observation.dialog.is_none()),
+    };
+    let (element, guard) = match (&action.label, &observed) {
+        (Some(label), Some(observation)) => {
+            let named = by_label(
+                &observation.elements,
+                label,
+                action.role.as_deref(),
+                action.op,
+            )?;
+            (Some(named.id.clone()), Some(named.guard.clone()))
+        }
+        _ => (action.element, action.guard),
+    };
     let before = Before {
         navigations,
         url,
         tabs: tab_ids(browser, project),
         downloads: download_ids(browser, project),
+        elements: observed.map(|observation| observation.elements),
     };
-    let target = match &action.element {
-        Some(id) => Some(target(browser, tab, id, action.guard.as_deref(), action.op).await?),
+    let target = match &element {
+        Some(id) => Some(target(browser, tab, id, guard.as_deref(), action.op).await?),
         None => None,
     };
     let mut outcome = Outcome {
@@ -231,6 +339,8 @@ pub(crate) async fn perform(
         new_tabs: Vec::new(),
         downloads: Vec::new(),
         challenge: None,
+        changes: Vec::new(),
+        changes_left_out: 0,
         untrusted: true,
     };
     let value = action.value.as_deref();
@@ -445,7 +555,110 @@ async fn aftermath(
     {
         outcome.guard = Some(observe::guard(&resolved.url, &resolved.element));
     }
+    if let Some(earlier) = before.elements.filter(|_| !moved)
+        && let Ok(now) = observe::observe(browser, tab, false, &[]).await
+        && now.dialog.is_none()
+    {
+        (outcome.changes, outcome.changes_left_out) = changes(&earlier, &now.elements);
+    }
     outcome
+}
+
+/// What tells the elements `before` listed from the ones listed `after`: those whose state
+/// changed, then those added, then those removed, at most [`MAX_CHANGES`], and how many more.
+fn changes(before: &[Element], after: &[Element]) -> (Vec<Change>, usize) {
+    let earlier: HashMap<&str, &Element> = before
+        .iter()
+        .map(|element| (element.id.as_str(), element))
+        .collect();
+    let later: HashSet<&str> = after.iter().map(|element| element.id.as_str()).collect();
+    let changed = after.iter().filter(|element| {
+        earlier
+            .get(element.id.as_str())
+            .is_some_and(|was| state(was) != state(element))
+    });
+    let added = after
+        .iter()
+        .filter(|element| !earlier.contains_key(element.id.as_str()));
+    let removed = before
+        .iter()
+        .filter(|element| !later.contains(element.id.as_str()));
+    let mut listed: Vec<_> = changed
+        .map(|element| Change::of(ChangeKind::Changed, element))
+        .chain(added.map(|element| Change::of(ChangeKind::Added, element)))
+        .chain(removed.map(|element| Change::of(ChangeKind::Removed, element)))
+        .collect();
+    let left_out = listed.len().saturating_sub(MAX_CHANGES);
+    listed.truncate(MAX_CHANGES);
+    (listed, left_out)
+}
+
+/// What of `element` an op may change and the agent reads.
+fn state(element: &Element) -> impl PartialEq + '_ {
+    (
+        &element.label,
+        &element.value,
+        element.filled,
+        element.checked,
+        element.expanded,
+        element.selected,
+        element.disabled,
+    )
+}
+
+/// The one element of `elements` that `op` works on, of role `role` when given, whose label is
+/// `label`, or failing that starts with it, ignoring case. Refused with the candidates when none
+/// or more than one is.
+fn by_label<'a>(
+    elements: &'a [Element],
+    label: &str,
+    role: Option<&str>,
+    op: Op,
+) -> Result<&'a Element, BrowserError> {
+    let able: Vec<_> = elements
+        .iter()
+        .filter(|element| element.ops.contains(&op) && role.is_none_or(|role| element.role == role))
+        .collect();
+    let wanted = label.trim();
+    let lowered = wanted.to_lowercase();
+    let named = |matches: &dyn Fn(&Element) -> bool| -> Vec<&Element> {
+        able.iter()
+            .copied()
+            .filter(|element| !wanted.is_empty() && matches(element))
+            .collect()
+    };
+    let exact = named(&|element| element.label == wanted);
+    let matched = match exact.is_empty() {
+        true => named(&|element| element.label.to_lowercase().starts_with(&lowered)),
+        false => exact,
+    };
+    match matched.as_slice() {
+        [one] => Ok(one),
+        [] => Err(BrowserError::Refused(format!(
+            "{NO_SUCH_LABEL} {label:?}; it works on {}",
+            listing(&able)
+        ))),
+        many => Err(BrowserError::Refused(format!(
+            "{AMBIGUOUS_LABEL} {label:?}: {}",
+            listing(many)
+        ))),
+    }
+}
+
+/// `elements` as a refusal names them, at most [`MAX_CANDIDATES`].
+fn listing(elements: &[&Element]) -> String {
+    let mut listed: Vec<_> = elements
+        .iter()
+        .take(MAX_CANDIDATES)
+        .map(|element| format!("{} {} {:?}", element.id, element.role, element.label))
+        .collect();
+    if elements.len() > MAX_CANDIDATES {
+        listed.push(format!("{} more", elements.len() - MAX_CANDIDATES));
+    }
+    match listed.is_empty() {
+        true => NO_ELEMENTS.to_owned(),
+        false => listed.join(", "),
+    }
 }
 
 fn tab_ids(browser: &Browser, project: &str) -> BTreeSet<String> {
@@ -698,5 +911,110 @@ mod tests {
                 "three"
             ]
         );
+    }
+
+    fn element(id: &str, role: &str, label: &str) -> Element {
+        Element {
+            id: id.to_owned(),
+            guard: format!("g{id}"),
+            role: role.to_owned(),
+            label: label.to_owned(),
+            value: None,
+            sensitive: false,
+            filled: None,
+            checked: None,
+            expanded: None,
+            selected: None,
+            disabled: false,
+            ops: vec![Op::Click],
+            bbox: [0, 0, 10, 10],
+            in_viewport: true,
+            nearby: String::new(),
+            options: Vec::new(),
+            options_total: None,
+        }
+    }
+
+    fn page() -> Vec<Element> {
+        vec![
+            element("e1", "button", "Save draft"),
+            element("e2", "button", "Save"),
+            element("e3", "link", "Settings"),
+            element("e4", "button", "Settings"),
+            Element {
+                ops: vec![Op::Type],
+                ..element("e5", "textbox", "Search")
+            },
+        ]
+    }
+
+    #[test_case("Save", None, "e2" ; "the_exact_label_wins_over_a_prefix")]
+    #[test_case("  save dr ", None, "e1" ; "a_prefix_ignoring_case_and_spaces")]
+    #[test_case("Settings", Some("link"), "e3" ; "the_role_tells_two_apart")]
+    fn a_label_names_the_element_the_op_works_on(label: &str, role: Option<&str>, id: &str) {
+        let elements = page();
+
+        let named = by_label(&elements, label, role, Op::Click).unwrap();
+
+        assert_eq!(named.id, id);
+    }
+
+    #[test_case("Settings", None, AMBIGUOUS_LABEL, "e4" ; "two_with_the_label")]
+    #[test_case("sav", None, AMBIGUOUS_LABEL, "e2" ; "two_with_the_prefix")]
+    #[test_case("Search", None, NO_SUCH_LABEL, "e4" ; "one_the_op_does_not_work_on")]
+    #[test_case("Publish", Some("button"), NO_SUCH_LABEL, "e2" ; "none_with_the_label")]
+    #[test_case("", None, NO_SUCH_LABEL, "e1" ; "a_blank_label")]
+    fn a_label_naming_none_or_several_is_refused_with_the_candidates(
+        label: &str,
+        role: Option<&str>,
+        reason: &str,
+        candidate: &str,
+    ) {
+        let elements = page();
+
+        let refused = by_label(&elements, label, role, Op::Click)
+            .unwrap_err()
+            .to_string();
+
+        assert!(refused.contains(reason), "{refused}");
+        assert!(refused.contains(candidate), "{refused}");
+    }
+
+    #[test]
+    fn changes_list_changed_then_added_then_removed() {
+        let before = page();
+        let mut after = page();
+        after.remove(0);
+        after[0].expanded = Some(true);
+        after.push(element("e6", "menuitem", "Delete"));
+        after[3].ops = vec![Op::Type, Op::Click];
+
+        let (listed, left_out) = changes(&before, &after);
+
+        let summary: Vec<_> = listed
+            .iter()
+            .map(|change| (change.change, change.id.as_str(), change.guard.is_some()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (ChangeKind::Changed, "e2", true),
+                (ChangeKind::Added, "e6", true),
+                (ChangeKind::Removed, "e1", false),
+            ]
+        );
+        assert_eq!(listed[0].expanded, Some(true));
+        assert_eq!(left_out, 0);
+    }
+
+    #[test]
+    fn changes_beyond_the_most_are_counted() {
+        let after: Vec<_> = (0..MAX_CHANGES + 3)
+            .map(|index| element(&format!("e{index}"), "button", "Add"))
+            .collect();
+
+        let (listed, left_out) = changes(&[], &after);
+
+        assert_eq!((listed.len(), left_out), (MAX_CHANGES, 3));
     }
 }

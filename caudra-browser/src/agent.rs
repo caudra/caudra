@@ -30,7 +30,7 @@ pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or 
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 10;
+pub const AGENT_PROTOCOL_VERSION: u32 = 11;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -125,6 +125,13 @@ pub enum AgentRequest {
         guard: Option<String>,
         #[serde(default)]
         value: Option<String>,
+        /// The element's label, in place of `element` and `guard`, found by an observation
+        /// inside the call.
+        #[serde(default)]
+        label: Option<String>,
+        /// The role of the element `label` names.
+        #[serde(default)]
+        role: Option<String>,
     },
     /// Tells the tab's viewers of the run that drives it, answered with the tab. A start claims
     /// the tab for the agent.
@@ -459,6 +466,8 @@ pub async fn run(
             element,
             guard,
             value,
+            label,
+            role,
         } => {
             let admitted = agents(&browser, project, session, tab.as_deref())?;
             let tab = &admitted.tab;
@@ -467,6 +476,8 @@ pub async fn run(
                 element,
                 guard,
                 value,
+                label,
+                role,
             };
             admitted
                 .acting(async {
@@ -848,8 +859,9 @@ mod tests {
     use super::*;
 
     #[test_case(json!({"action": "status"}), AgentRequest::Status ; "status")]
-    #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()) } ; "perform")]
-    #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None } ; "perform_on_the_page")]
+    #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()), label: None, role: None } ; "perform")]
+    #[test_case(json!({"action": "perform", "op": "click", "label": "Save", "role": "button"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Save".to_owned()), role: Some("button".to_owned()) } ; "perform_by_label")]
+    #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None, label: None, role: None } ; "perform_on_the_page")]
     #[test_case(json!({"action": "drive", "tab": "T", "event": {"kind": "end", "run": "brn_sign-up", "waiting": "solve the check"}}), AgentRequest::Drive { tab: Some("T".to_owned()), event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: Some("solve the check".to_owned()) } } ; "drive_ends_waiting")]
     #[test_case(json!({"action": "observe", "marks": true, "crops": ["e1"]}), AgentRequest::Observe { tab: None, marks: true, crops: vec!["e1".to_owned()], run: None } ; "observe")]
     #[test_case(json!({"action": "wait_for", "text": "Done"}), AgentRequest::WaitFor { tab: None, text: Some("Done".to_owned()), selector: None, url: None, timeout_ms: None } ; "wait_for")]
@@ -866,7 +878,7 @@ mod tests {
     #[test_case(AgentRequest::Status, true ; "status_reads")]
     #[test_case(AgentRequest::Observe { tab: None, marks: true, crops: Vec::new(), run: None }, true ; "observe_reads")]
     #[test_case(AgentRequest::Html { tab: None }, true ; "html_reads")]
-    #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None }, false ; "perform_changes")]
+    #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None, label: None, role: None }, false ; "perform_changes")]
     #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, false ; "evaluate_changes")]
     #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: None } }, false ; "drive_changes")]
     #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true, name: None }, false ; "open_changes")]

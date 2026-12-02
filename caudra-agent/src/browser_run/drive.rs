@@ -501,6 +501,8 @@ impl<'a> Drive<'a> {
             element: element.map(|element| element.id.clone()),
             guard: element.map(|element| element.guard.clone()),
             value,
+            label: None,
+            role: None,
         };
         let (outcome, took) = match self.driver.ask(request).await {
             Ok(reply) => {

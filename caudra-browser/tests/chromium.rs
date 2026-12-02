@@ -30,7 +30,7 @@ use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held,
 use caudra_browser::marks::PNG;
 use caudra_browser::names::TAB_ID_SHAPE;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
-use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
+use caudra_browser::perform::{AMBIGUOUS_LABEL, ChangeKind, OCCLUDED, Outcome, Settle};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
@@ -700,6 +700,32 @@ async fn act(
             element: element.map(|element| element.id.clone()),
             guard: element.map(|element| element.guard.clone()),
             value: value.map(str::to_owned),
+            label: None,
+            role: None,
+        },
+    )
+    .await?;
+    Ok(serde_json::from_value(done).unwrap())
+}
+
+/// Runs `op` on the element labelled `label`, of role `role` when given.
+async fn act_on(
+    lab: &Lab,
+    op: Op,
+    label: &str,
+    role: Option<&str>,
+    value: Option<&str>,
+) -> Result<Outcome, BrowserError> {
+    let done = run(
+        lab,
+        AgentRequest::Perform {
+            tab: None,
+            op,
+            element: None,
+            guard: None,
+            value: value.map(str::to_owned),
+            label: Some(label.to_owned()),
+            role: role.map(str::to_owned),
         },
     )
     .await?;
@@ -1016,6 +1042,49 @@ async fn typing_in_a_combobox_waits_for_its_suggestions() {
     assert_eq!(element(&suggested, "Prague").role, "option");
     assert_eq!(evaluate(&lab, &tab, "document.title").await, PICKED);
     assert_eq!(waited.settled, Settle::Quiet);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn perform_finds_an_element_by_its_label_and_lists_what_the_op_changed() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, COMBO).await;
+
+    let typed = act_on(&lab, Op::Type, "city", None, Some("P"))
+        .await
+        .unwrap();
+    let ambiguous = act_on(&lab, Op::Click, "p", Some("option"), None)
+        .await
+        .unwrap_err();
+    act_on(&lab, Op::Click, "Porto", Some("option"), None)
+        .await
+        .unwrap();
+
+    let changed: Vec<_> = typed
+        .changes
+        .iter()
+        .map(|change| {
+            (
+                change.change,
+                change.label.as_str(),
+                change.value.as_deref(),
+            )
+        })
+        .collect();
+    assert!(
+        changed.contains(&(ChangeKind::Changed, "City", Some("P"))),
+        "{changed:?}"
+    );
+    for city in ["Paris", "Porto", "Prague"] {
+        assert!(
+            changed.contains(&(ChangeKind::Added, city, None)),
+            "{changed:?}"
+        );
+    }
+    assert!(
+        ambiguous.to_string().contains(AMBIGUOUS_LABEL),
+        "{ambiguous}"
+    );
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, PICKED);
 }
 
 #[tokio::test(flavor = "multi_thread")]

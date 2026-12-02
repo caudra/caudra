@@ -164,6 +164,14 @@ static GUARD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "The element's guard from the same observe, for perform.",
 };
+static LABEL_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For perform, the element's label in place of element and guard: the one element the op works on with that label, or else whose label starts with it, ignoring case.",
+};
+static ROLE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For perform, the role of the element label names, such as button.",
+};
 static VALUE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "For perform: the text to type, the option to select, the key to press (Enter by default, such as Tab or ControlOrMeta+a), or the most milliseconds to wait.",
@@ -265,6 +273,8 @@ static PROPERTIES: &[Property] = &[
     ("element", &ELEMENT_PARAM, false, &[]),
     ("guard", &GUARD_PARAM, false, &[]),
     ("value", &VALUE_PARAM, false, &[]),
+    ("label", &LABEL_PARAM, false, &[]),
+    ("role", &ROLE_PARAM, false, &[]),
     ("format", &FORMAT_PARAM, false, &[]),
     ("download", &DOWNLOAD_PARAM, false, &[]),
     ("expression", &EXPRESSION_PARAM, false, &[]),
@@ -955,7 +965,7 @@ fn header(request: &Request) -> String {
         }),
     };
     let action = value[ACTION_FIELD].as_str().unwrap_or(NAME);
-    match ["goal", "resume", "url", "element", "expression", "download", TAB_FIELD]
+    match ["goal", "resume", "url", "element", "label", "expression", "download", TAB_FIELD]
         .iter()
         .find_map(|field| value[*field].as_str())
     {
