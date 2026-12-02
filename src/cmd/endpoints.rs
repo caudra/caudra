@@ -1,0 +1,126 @@
+//! What the decision and embedding endpoint commands share: where a key
+//! comes from and the aligned list table.
+
+use std::array;
+use std::fmt::Write as _;
+
+use caudra_config::global_env_value;
+use caudra_storage::auth::ProviderCredentials;
+
+use super::subcmd::PROVIDER_SLUG_WIDTH;
+
+pub(super) const INVALID_HOST: &str = "(invalid)";
+pub(super) const ENDPOINTS_OFF: &str = "off";
+const KEY_SAVED: &str = "saved";
+const KEY_ENV_PREFIX: &str = "env:";
+const KEY_NONE: &str = "none";
+const ACTIVE_COLUMN: &str = "active";
+const LIST_COLUMN_GAP: &str = "  ";
+pub(super) const ACTIVE_MARKER: &str = " \x1b[1m(active)\x1b[0m";
+pub(super) const BADGE_SAVED: &str = "\x1b[32m✓\x1b[0m";
+pub(super) const BADGE_ENV: &str = "\x1b[33m~\x1b[0m";
+pub(super) const BADGE_CONFIGURED: &str = "\x1b[34m●\x1b[0m";
+
+/// Where an endpoint's key comes from, as `auth status` and the list
+/// commands show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EndpointKey {
+    /// The masked stored key.
+    Saved(String),
+    /// The environment variable that holds it.
+    Env(String),
+    Missing,
+}
+
+impl EndpointKey {
+    /// The stored key wins over `api_key_env`, as at runtime.
+    pub(super) fn of(stored: Option<ProviderCredentials>, api_key_env: Option<&str>) -> Self {
+        if let Some(credentials) = stored {
+            return Self::Saved(credentials.masked_api_key());
+        }
+        match api_key_env {
+            Some(variable) if global_env_value(variable).ok().flatten().is_some() => {
+                Self::Env(variable.into())
+            }
+            _ => Self::Missing,
+        }
+    }
+
+    pub(super) fn column(&self) -> String {
+        match self {
+            Self::Saved(_) => KEY_SAVED.to_owned(),
+            Self::Env(variable) => format!("{KEY_ENV_PREFIX}{variable}"),
+            Self::Missing => KEY_NONE.to_owned(),
+        }
+    }
+}
+
+/// One endpoint's line in an `auth status` block.
+pub(super) struct StatusLine<'a> {
+    pub name: &'a str,
+    pub summary: String,
+    pub key: &'a EndpointKey,
+    pub active: bool,
+}
+
+/// An `auth status` block: each endpoint with where its key comes from and
+/// the active one marked, or `login_hint` when there is none.
+pub(super) fn render_status<'a>(
+    heading: &str,
+    login_hint: &str,
+    lines: impl IntoIterator<Item = StatusLine<'a>>,
+) -> String {
+    let mut output = format!("  {heading}\n");
+    let mut lines = lines.into_iter().peekable();
+    if lines.peek().is_none() {
+        let _ = writeln!(output, "  none configured, {login_hint}");
+    }
+    for line in lines {
+        let (badge, detail) = match line.key {
+            EndpointKey::Saved(masked) => (BADGE_SAVED, format!("key: {masked}")),
+            EndpointKey::Env(variable) => (BADGE_ENV, format!("via {variable}")),
+            EndpointKey::Missing => (BADGE_CONFIGURED, "configured".to_owned()),
+        };
+        let marker = if line.active { ACTIVE_MARKER } else { "" };
+        let _ = writeln!(
+            output,
+            "  {badge} {:<PROVIDER_SLUG_WIDTH$} {} ({detail}){marker}",
+            line.name, line.summary
+        );
+    }
+    output.push('\n');
+    output
+}
+
+/// `None` for `off`, else the name as typed, lowercased.
+pub(super) fn endpoint_choice(name: &str) -> Option<String> {
+    let name = name.trim().to_ascii_lowercase();
+    (name != ENDPOINTS_OFF).then_some(name)
+}
+
+pub(super) fn active_column(active: bool) -> String {
+    if active { ACTIVE_COLUMN } else { "" }.to_owned()
+}
+
+/// `rows` under `headings`, each column as wide as its widest cell.
+pub(super) fn render_table<const N: usize>(headings: [&str; N], rows: &[[String; N]]) -> String {
+    let widths: [usize; N] = array::from_fn(|column| {
+        rows.iter()
+            .map(|row| row[column].len())
+            .chain([headings[column].len()])
+            .max()
+            .unwrap_or_default()
+    });
+    let mut output = String::new();
+    let headings = headings.map(str::to_owned);
+    for row in [&headings].into_iter().chain(rows) {
+        let line = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, width)| format!("{cell:<width$}"))
+            .collect::<Vec<_>>()
+            .join(LIST_COLUMN_GAP);
+        let _ = writeln!(output, "{}", line.trim_end());
+    }
+    output
+}

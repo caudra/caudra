@@ -6,6 +6,8 @@ mod commissions;
 mod config;
 mod connect;
 mod decisions;
+mod embeddings;
+mod endpoints;
 #[cfg(unix)]
 mod held_terminals;
 mod images;
@@ -661,6 +663,7 @@ pub fn dispatch(
         Some(Command::Decisions { action }) => {
             decisions::run(action, &cli)?;
         }
+        Some(Command::Embeddings { action }) => embeddings::run(action, &cli)?,
         Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
         Some(Command::Agents { action }) => agents::run(action, &cli)?,
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
@@ -677,11 +680,17 @@ pub fn dispatch(
                 } => images::login(provider.as_deref(), &storage)?,
                 AuthAction::Login {
                     provider,
+                    embedding: true,
+                    ..
+                } => embeddings::login(provider.as_deref(), &storage)?,
+                AuthAction::Login {
+                    provider,
                     method,
                     hostname,
                     name,
                     decision,
                     image: false,
+                    embedding: false,
                 } => subcmd::auth_login(
                     provider.as_deref(),
                     decision,
@@ -695,6 +704,11 @@ pub fn dispatch(
                     image: true,
                     ..
                 } => images::logout(&provider, &storage)?,
+                AuthAction::Logout {
+                    provider,
+                    embedding: true,
+                    ..
+                } => embeddings::logout(&provider, &storage)?,
                 AuthAction::Logout {
                     provider,
                     decision: true,
