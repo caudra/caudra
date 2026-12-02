@@ -2,14 +2,15 @@ import { useCallback, useEffect, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
 import { MODELS_READ_OPERATION, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
-import { APPLIED, refusalOf, refusedPlainHttp, type TestState } from "@/models/form"
+import { APPLIED, refusalOf, refusedPlainHttp, refusedStale, type TestState } from "@/models/form"
 import { useApp } from "@/store"
 
 /** A node's models as the page shows them: not read yet, not served by the node, unreadable, or read. */
 export type ModelsView = { state: "loading" } | { state: "unsupported" } | { state: "failed"; message: string } | { state: "ready"; reply: ModelsReply }
 
-/** How a save from the form ended: saved, or refused with why, and whether the node wants consent to plain HTTP. */
-export type SaveOutcome = { saved: true } | { saved: false; message: string; plainHttp: boolean }
+/** How a save from the form ended: saved, or refused with why, whether the node wants consent to plain HTTP, and
+ * whether the models changed after the revision the form opened with. */
+export type SaveOutcome = { saved: true } | { saved: false; message: string; plainHttp: boolean; stale: boolean }
 
 export const testKey = (kind: ModelClass, name: string) => `${kind}/${name}`
 
@@ -44,14 +45,15 @@ export function useNodeModels(node: NodeId) {
   const forget = (kind: ModelClass, name: string) => setTests((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== testKey(kind, name))))
   const revision = view.state === "ready" ? view.reply.revision : null
 
-  /** Runs one write against the read revision, then reads the list again whatever it answered. */
-  const write = async (kind: ModelClass, change: (revision: string) => Promise<string>): Promise<unknown> => {
-    if (revision === null) return null
+  /** Runs one write against `at`, the read revision unless a form pinned another, then reads the list again
+   * whatever it answered. */
+  const write = async (kind: ModelClass, change: (revision: string) => Promise<string>, at = revision): Promise<unknown> => {
+    if (at === null) return null
     setBusy(true)
     setFailure(null)
     setNotice(null)
     try {
-      await change(revision)
+      await change(at)
       if (view.state === "ready") setNotice(APPLIED[view.reply[kind].applies])
       return null
     } catch (error) {
@@ -73,13 +75,15 @@ export function useNodeModels(node: NodeId) {
     forget(kind, name)
   }
 
-  const save = async (kind: ModelClass, name: string, draft: EndpointDraft): Promise<SaveOutcome> => {
-    const error = await write(kind, (at) => client.save(node, at, kind, name, draft))
+  /** Saves `draft` against `opened`, the revision its form opened with, so a retry never overwrites a change
+   * the form has not shown. */
+  const save = async (kind: ModelClass, name: string, draft: EndpointDraft, opened: string): Promise<SaveOutcome> => {
+    const error = await write(kind, (at) => client.save(node, at, kind, name, draft), opened)
     if (error === null) {
       forget(kind, name)
       return { saved: true }
     }
-    return { saved: false, message: refusalOf(error), plainHttp: refusedPlainHttp(error) }
+    return { saved: false, message: refusalOf(error), plainHttp: refusedPlainHttp(error), stale: refusedStale(error) }
   }
 
   /** Tests `name` as saved, or `draft` under that name, which the form shows without the page. */
@@ -98,7 +102,7 @@ export function useNodeModels(node: NodeId) {
     setTests((current) => ({ ...current, [key]: tested }))
   }
 
-  return { view, notice, failure, busy, tests, activate, remove, save, test, testSaved, reread }
+  return { view, revision, notice, failure, busy, tests, activate, remove, save, test, testSaved, reread }
 }
 
 export type NodeModels = ReturnType<typeof useNodeModels>

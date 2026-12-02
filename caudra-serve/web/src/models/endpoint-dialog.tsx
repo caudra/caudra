@@ -24,6 +24,7 @@ import {
   presetOf,
   problemsOf,
   protocolLabel,
+  STALE_FORM,
   type EndpointFields,
   type FormTarget,
   type TestState,
@@ -63,6 +64,7 @@ export const PLAIN_HTTP_DETAIL = "Text and the key cross the network unencrypted
 export const TEST = "Test"
 export const SAVE = "Save"
 export const BACK = "Back"
+export const RELOAD = "Reload"
 const FIELD_CLASS = "pointer-coarse:min-h-11"
 export const CLASS_HELP: Record<ModelClass, HelpTopic> = { decisions: "decision-endpoints", embeddings: "embedding-endpoints" }
 
@@ -127,10 +129,15 @@ function keyHint(target: FormTarget, preset: Preset | null) {
   return preset?.keyless ? KEY_HINTS.keyless : KEY_HINTS.new
 }
 
-/** The short form of one endpoint: only the fields its preset leaves open, a test of what it holds, and a save. */
-function EndpointForm({ kind, reply, target, models, back, done }: { kind: ModelClass; reply: ClassReply; target: FormTarget; models: NodeModels; back?: () => void; done: () => void }) {
+/** The short form of one endpoint: only the fields its preset leaves open, a test of what it holds, and a save.
+ * It saves against the revision it opened with, and after the node refuses that as stale it saves nothing until
+ * Reload shows the latest. */
+function EndpointForm({ kind, reply, target: opening, models, back, done }: { kind: ModelClass; reply: ClassReply; target: FormTarget; models: NodeModels; back?: () => void; done: () => void }) {
   const id = useId()
   const taken = reply.endpoints.map((endpoint) => endpoint.name)
+  const [target, setTarget] = useState(opening)
+  const [opened, setOpened] = useState(models.revision)
+  const [stale, setStale] = useState(false)
   const [fields, setFields] = useState<EndpointFields>(() => fieldsOf(target, taken, reply.protocols))
   const [checked, setChecked] = useState(false)
   const [askConsent, setAskConsent] = useState(false)
@@ -163,16 +170,34 @@ function EndpointForm({ kind, reply, target, models, back, done }: { kind: Model
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     setChecked(true)
-    if (!valid) return
+    if (!valid || stale || opened === null) return
     setSaving(true)
-    const outcome = await models.save(kind, name, draft())
+    const outcome = await models.save(kind, name, draft(), opened)
     setSaving(false)
     if (outcome.saved) {
       done()
       return
     }
-    setFailure(outcome.message)
+    setStale(outcome.stale)
+    setFailure(outcome.stale ? null : outcome.message)
     if (outcome.plainHttp) setAskConsent(true)
+  }
+
+  /** Shows the endpoint as the node holds it now, or closes when it is gone, and saves against that. */
+  const reload = () => {
+    if (target.kind === "edit") {
+      const latest = reply.endpoints.find((endpoint) => endpoint.name === target.endpoint.name)
+      if (latest === undefined) {
+        done()
+        return
+      }
+      const refreshed = { kind: "edit", endpoint: latest } as const
+      setTarget(refreshed)
+      setFields(fieldsOf(refreshed, taken, reply.protocols))
+      setTest(null)
+    }
+    setOpened(models.revision)
+    setStale(false)
   }
 
   const invalid = (problem: string | undefined) => ({ "aria-invalid": shown(problem) !== undefined })
@@ -246,12 +271,17 @@ function EndpointForm({ kind, reply, target, models, back, done }: { kind: Model
         )}
         {test && <TestLine test={test} />}
         {failure && <Notice tone="danger" role="alert" data-testid="model-failed">{failure}</Notice>}
+        {stale && (
+          <Notice tone="warning" role="alert" data-testid="model-stale" action={<Button type="button" size="sm" variant="outline" className={FIELD_CLASS} onClick={reload} data-testid="model-reload">{RELOAD}</Button>}>
+            {STALE_FORM}
+          </Notice>
+        )}
       </DialogBody>
       <DialogFooter className="flex-row flex-wrap gap-2 sm:justify-between">
         {back ? <Button type="button" variant="ghost" className={FIELD_CLASS} onClick={back} data-testid="model-back">{BACK}</Button> : <span />}
         <div className="ml-auto flex gap-2">
           <Button type="button" variant="outline" className={FIELD_CLASS} disabled={test?.state === "testing"} onClick={() => void runTest()} data-testid="model-test">{TEST}</Button>
-          <Button type="submit" className={FIELD_CLASS} disabled={saving} data-testid="model-save">{SAVE}</Button>
+          <Button type="submit" className={FIELD_CLASS} disabled={saving || stale} data-testid="model-save">{SAVE}</Button>
         </div>
       </DialogFooter>
     </DialogForm>

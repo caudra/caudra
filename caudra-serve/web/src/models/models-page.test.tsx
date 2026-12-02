@@ -7,13 +7,15 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { nodeIdSchema } from "@/lib/node"
 import { classPath, endpointPath, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
-import { APPLIED, CLASS_EMPTY, KEY_FOR_NEW_ADDRESS, KEY_LABELS } from "@/models/form"
+import { APPLIED, CLASS_EMPTY, KEY_FOR_NEW_ADDRESS, KEY_LABELS, STALE_FORM } from "@/models/form"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 
 const GPU = nodeIdSchema.parse("g".repeat(43))
 const REVISION = "rev-1"
+const CHANGED_REVISION = "rev-2"
+const STALE_STATUS = 412
 const KEY = "sk-canary-models-web-5531"
 const LATENCY_MS = 31
 const WIDTH = 1024
@@ -50,8 +52,8 @@ afterEach(() => {
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 
-/** Mounts the page for GPU, answering capabilities and the list from `operations` and `reply`, and anything else from `answer`. */
-async function mount(answer: (sent: Sent) => Response | undefined = () => undefined, operations = OPERATIONS, reply = REPLY) {
+/** Mounts the page for GPU, answering capabilities and the list from `operations` and the `current` reply, and anything else from `answer`. */
+async function mount(answer: (sent: Sent) => Response | undefined = () => undefined, operations = OPERATIONS, current = () => REPLY) {
   const sent: Sent[] = []
   const answers: string[] = []
   const store = createAppStore({
@@ -60,6 +62,7 @@ async function mount(answer: (sent: Sent) => Response | undefined = () => undefi
       sent.push(request)
       if (request.path === capabilitiesPath(GPU)) return Response.json({ version: 1, operations })
       if (request.path === modelsPath(GPU)) {
+        const reply = current()
         answers.push(JSON.stringify(reply))
         return Response.json(reply)
       }
@@ -179,6 +182,46 @@ test("a test of an edited address asks for the key and never sends the saved one
 
   expect(testId("model-test-result")?.textContent).toBe(KEY_FOR_NEW_ADDRESS)
   expect(writes()).toEqual([])
+})
+
+/** Mounts the page so the first save of `local` finds the models already at `changed`, refused as stale. */
+async function mountChangedUnderTheForm(changed: ClassReply) {
+  let reply = REPLY
+  return mount(({ path, ifMatch }) => {
+    if (path !== endpointPath(GPU, "embeddings", "local")) return undefined
+    if (ifMatch === `"${REVISION}"`) {
+      reply = { ...REPLY, revision: CHANGED_REVISION, embeddings: changed }
+      return Response.json({ error: "stale" }, { status: STALE_STATUS })
+    }
+    return Response.json({ revision: "rev-3", added: false, active: true, applies: "now" })
+  }, OPERATIONS, () => reply)
+}
+
+test("a stale save saves nothing until Reload shows the endpoint as the node holds it, then saves against that", async () => {
+  const moved = { ...LOCAL, model: "mxbai-embed-large" }
+  const { writes } = await mountChangedUnderTheForm({ ...REPLY.embeddings, endpoints: [moved] })
+
+  await menuAction(card("local"), "model-edit")
+  await type("model-model", "typed-over")
+  await click(testId("model-save"))
+  expect(testId("model-stale")?.textContent).toBe(STALE_FORM)
+  expect((testId("model-save") as HTMLButtonElement).disabled).toBe(true)
+  await click(testId("model-reload"))
+  expect((testId("model-model") as HTMLInputElement).value).toBe(moved.model)
+  await click(testId("model-save"))
+
+  expect(writes().map(({ ifMatch }) => ifMatch)).toEqual([`"${REVISION}"`, `"${CHANGED_REVISION}"`])
+  expect(testId("model-dialog")).toBeNull()
+})
+
+test("Reload closes the form when the endpoint it edits is gone", async () => {
+  await mountChangedUnderTheForm({ ...REPLY.embeddings, active: null, endpoints: [] })
+
+  await menuAction(card("local"), "model-edit")
+  await click(testId("model-save"))
+  await click(testId("model-reload"))
+
+  expect(testId("model-dialog")).toBeNull()
 })
 
 test("Remove asks first, then removes against the revision", async () => {

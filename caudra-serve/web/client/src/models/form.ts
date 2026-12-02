@@ -36,6 +36,7 @@ export const DIMENSIONS_INVALID = `Enter a whole number from 1 to ${MAX_DIMENSIO
 export const KEY_FOR_NEW_ADDRESS = "Enter the key for this address, or check that it takes none. The saved key only goes to the address it was saved for."
 export const CONSENT_NEEDED = "Check this box to use an http:// address on another machine."
 export const STALE_MODELS = "This node's models changed since this page read them, so nothing was saved. The page now shows them as they are."
+export const STALE_FORM = "This node's models changed after this form opened, so nothing was saved. Reload to see the latest."
 
 /** Where a test stands: running, answered, or refused before it reached the endpoint. */
 export type TestState = { state: "testing" } | { state: "done"; tested: Tested } | { state: "refused"; message: string }
@@ -192,9 +193,12 @@ export function keyNeededForTest(fields: EndpointFields, target: FormTarget): st
 
 const kindOf = (error: unknown) => (error instanceof Refused ? (error.details as { kind?: unknown } | undefined)?.kind : undefined)
 
+/** Whether the node refused a write because its models changed after the revision it carried. */
+export const refusedStale = (error: unknown) => error instanceof Refused && error.status === STALE_STATUS
+
 /** What the page says of a refused write or test. */
 export function refusalOf(error: unknown): string {
-  if (error instanceof Refused && error.status === STALE_STATUS) return STALE_MODELS
+  if (refusedStale(error)) return STALE_MODELS
   if (kindOf(error) === KEY_REQUIRED_KIND) return KEY_FOR_NEW_ADDRESS
   return error instanceof Error ? error.message : String(error)
 }
