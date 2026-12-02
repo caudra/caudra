@@ -9,6 +9,7 @@ import { nodeIdSchema } from "@/lib/node"
 import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
 import { CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, OFF, STALE_FORM, TURNED_OFF } from "@/models/form"
 import { MODELS_ASSIGNMENT_SAVED } from "@/headless/use-hub-accounts"
+import { KEY_ON_SAVE, LEND_THE_KEY, LENT_WITHOUT_KEY } from "#web/hub-accounts/node-models"
 import { hubModelsPath, type HubModelsReply, type ListedHubEndpoint } from "@/hub-accounts/api"
 import { endpointRefusedBecause } from "@/hub-accounts/text"
 import { appRouter } from "#web/router"
@@ -134,6 +135,7 @@ async function menuAction(card: HTMLElement, id: string) {
 }
 
 const card = (name: string) => document.querySelector<HTMLElement>(`[data-endpoint="${name}"]`)!
+const within = (parent: HTMLElement, label: string) => [...parent.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === label) ?? null
 
 test("each class lists its endpoints with the one in use, and an empty class says what it lacks", async () => {
   await mount()
@@ -328,4 +330,27 @@ test("Remove asks first, then removes against the revision", async () => {
   await click(testId("model-remove-confirm"))
 
   expect(writes()).toEqual([{ path: endpointPath(GPU, "embeddings", "local"), method: "DELETE", ifMatch: `"${REVISION}"`, body: null }])
+})
+
+test("an endpoint given without its key stays keyless when another box is saved, until the key is chosen", async () => {
+  const given: HubModelsReply = {
+    ...HUB_MODELS,
+    refused: [],
+    endpoints: [lentEndpoint({ assigned: true, assigned_keyless: true }), lentEndpoint({ class: "embeddings", name: "local-embed", keyed: false })],
+  }
+  const { writes } = await mount(({ path }) => (path === hubModelsPath(GPU) ? Response.json(given) : undefined))
+  const row = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="node-hub-model"][data-endpoint="${endpoint}"]`)!
+  const box = (endpoint: string) => row(endpoint).querySelector<HTMLButtonElement>('[role="checkbox"]')!
+
+  expect(testId("node-hub-model-keyless", row("decisions/judge"))?.textContent).toContain(LENT_WITHOUT_KEY)
+  await click(box("embeddings/local-embed"))
+  await click(testId("save-hub-models"))
+  await click(within(row("decisions/judge"), LEND_THE_KEY))
+  expect(testId("node-hub-model-key-chosen", row("decisions/judge"))?.textContent).toBe(KEY_ON_SAVE)
+  await click(testId("save-hub-models"))
+
+  expect(writes().map(({ body }) => body)).toEqual([
+    { assigned: [{ class: "decisions", name: "judge", keyless: true }, { class: "embeddings", name: "local-embed", keyless: true }] },
+    { assigned: [{ class: "decisions", name: "judge" }] },
+  ])
 })

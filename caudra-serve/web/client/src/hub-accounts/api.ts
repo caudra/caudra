@@ -124,7 +124,8 @@ const refusedEndpointSchema = z.object({ class: z.enum(MODEL_CLASSES), name: z.s
 export const hubModelsReplySchema = z.object({
   revision: z.string(),
   managed: z.boolean(),
-  endpoints: z.array(hubEndpointSchema.extend({ assigned: z.boolean() })),
+  /** `assigned_keyless`: the node was given it without its key, which a save sends back unchanged until the key is chosen too. */
+  endpoints: z.array(hubEndpointSchema.extend({ assigned: z.boolean(), assigned_keyless: z.boolean().optional() })),
   refused: z.array(refusedEndpointSchema).optional(),
 })
 

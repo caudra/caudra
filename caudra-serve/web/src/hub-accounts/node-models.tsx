@@ -20,6 +20,9 @@ export const NO_MODELS_TO_LEND = "This server has no decision or embedding model
 export const LOADING_HUB_MODELS = "Loading hub models…"
 export const MODELS_NOT_MANAGED = "This server does not manage the node, so it lends it no models. Run caudra link manage on the node to hand it to this one."
 export const MODELS_NOT_PAIRED = "Only a node paired with this server can borrow its models."
+export const LENT_WITHOUT_KEY = "Lent without its key. Lend the key too?"
+export const LEND_THE_KEY = "Lend the key"
+export const KEY_ON_SAVE = "The key goes with it once you save."
 
 const refusalOf = (refused: readonly RefusedEndpoint[], endpoint: ListedHubEndpoint) => refused.find((refusal) => refusal.class === endpoint.class && refusal.name === endpoint.name)
 
@@ -60,6 +63,8 @@ export function NodeHubModels({ node }: { node: NodeId }) {
                   chosen={form.chosen(endpoint)}
                   offered={managed && endpoint.lendable}
                   toggle={(on) => form.toggle(endpoint, on)}
+                  keyChosen={form.keyChosen(endpoint)}
+                  lendKey={() => form.lendKey(endpoint)}
                 />
               ))}
             </ul>
@@ -72,8 +77,9 @@ export function NodeHubModels({ node }: { node: NodeId }) {
 }
 
 /** One of the hub's endpoints: a box to lend it, what it calls, and why the hub keeps it or the node refused it. */
-function EndpointRow({ endpoint, refusal, chosen, offered, toggle }: { endpoint: ListedHubEndpoint; refusal?: RefusedEndpoint; chosen: boolean; offered: boolean; toggle: (on: boolean) => void }) {
+function EndpointRow({ endpoint, refusal, chosen, offered, toggle, keyChosen, lendKey }: { endpoint: ListedHubEndpoint; refusal?: RefusedEndpoint; chosen: boolean; offered: boolean; toggle: (on: boolean) => void; keyChosen: boolean; lendKey: () => void }) {
   const id = useId()
+  const keyWithheld = chosen && offered && endpoint.assigned && endpoint.assigned_keyless === true && endpoint.keyed
   return (
     <li className="flex items-start gap-3 py-3 first:pt-0 last:pb-0" data-testid="node-hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`}>
       <Checkbox id={id} checked={chosen} disabled={!chosen && !offered} onCheckedChange={(checked) => toggle(checked === true)} className="mt-0.5 pointer-coarse:mt-0" />
@@ -93,6 +99,12 @@ function EndpointRow({ endpoint, refusal, chosen, offered, toggle }: { endpoint:
         )}
         {endpoint.base_url && <p className="text-xs break-all text-muted-foreground" data-testid="node-hub-model-base-url">{sendsTo(endpoint.base_url)}</p>}
         {endpoint.reason && <p className="text-xs text-muted-foreground" data-testid="node-hub-model-unlendable">{endpoint.reason}</p>}
+        {keyWithheld && !keyChosen && (
+          <Notice tone="info" data-testid="node-hub-model-keyless" action={<Button size="sm" variant="outline" onClick={lendKey}>{LEND_THE_KEY}</Button>}>
+            {LENT_WITHOUT_KEY}
+          </Notice>
+        )}
+        {keyWithheld && keyChosen && <p className="text-xs text-muted-foreground" data-testid="node-hub-model-key-chosen">{KEY_ON_SAVE}</p>}
         {refusal && <Notice tone="warning" data-testid="node-hub-model-refused">{endpointRefusedBecause(endpoint.name, refusal.code)}</Notice>}
       </div>
     </li>

@@ -71,6 +71,10 @@ const MALFORMED_TEST: &str =
 const MALFORMED_CANARY: &str = "sk-canary-malformed-line";
 const MALFORMED: &str = "[decisions.leak]\nprotocol = \"openai\"\nbase_url = \"https://user:sk-canary-malformed-line@models.example.com/v1\n";
 const INVALID_KIND: &str = "invalid";
+const KEYLESS_TEST: &str =
+    "link::tests::hub_endpoints::a_keyless_assignment_stays_keyless_when_the_hub_adds_a_key";
+const KEYLESS_DECISION: &str = "lone";
+const SPARE_DECISION: &str = "spare";
 
 fn path(id: &str) -> String {
     format!("/api/nodes/{id}/hub-models")
@@ -424,4 +428,86 @@ fn a_replaced_endpoint_key_revokes_the_nodes_lease() {
             account: KEYED.to_owned(),
         }]
     );
+}
+
+/// A node given an endpoint without its key keeps it so when the hub
+/// saves a key for it later and the form is saved again for another
+/// endpoint: the list says so, and no key is lent until the key is chosen.
+#[test]
+fn a_keyless_assignment_stays_keyless_when_the_hub_adds_a_key() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(KEYLESS_TEST, &[]);
+        return;
+    }
+    let linked = Linked::start_with(TestNode::local(Arc::default()).with_store());
+    super::hub_accounts::manage(&linked.rig, &linked.node, &linked.open);
+    write_keyless(&[KEYLESS_DECISION, SPARE_DECISION]);
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let first = read(&linked.rig, &linked.id);
+    let given = put(
+        &linked.rig,
+        &linked.id,
+        &etag(&first),
+        json!([{ "class": "decisions", "name": KEYLESS_DECISION, "keyless": true }]),
+    );
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+
+    save_decision_credentials(&linked.rig.hub.state_dir, KEYLESS_DECISION, KEY).unwrap();
+    let keyed: Value = serde_json::from_str(&read(&linked.rig, &linked.id).body).unwrap();
+    let row = listed(&keyed, KEYLESS_DECISION).clone();
+    let resaved = put(
+        &linked.rig,
+        &linked.id,
+        &format!("\"{}\"", keyed[REVISION_FIELD].as_str().unwrap()),
+        json!([
+            { "class": "decisions", "name": KEYLESS_DECISION, "keyless": row["assigned_keyless"] },
+            { "class": "decisions", "name": SPARE_DECISION, "keyless": true },
+        ]),
+    );
+    let Ok(lending) = lent_to(&links, &linked.id) else {
+        panic!("the hub could not say what it lends");
+    };
+
+    assert_eq!(row["keyed"], true, "{row}");
+    assert_eq!(row["assigned"], true, "{row}");
+    assert_eq!(row["assigned_keyless"], true, "{row}");
+    assert_eq!(resaved.status, StatusCode::OK, "{}", resaved.body);
+    let after: Value = serde_json::from_str(&resaved.body).unwrap();
+    assert_eq!(listed(&after, KEYLESS_DECISION)["assigned_keyless"], true);
+    assert!(lending.keys.is_empty(), "{lending:?}");
+    assert!(
+        lending
+            .endpoints
+            .iter()
+            .all(|endpoint| endpoint.name != KEYLESS_DECISION)
+    );
+    assert_eq!(
+        lend(
+            &links,
+            &linked.id,
+            ModelClass::Decisions.as_str(),
+            KEYLESS_DECISION,
+            None,
+            None,
+        ),
+        refused_with(LEASE_NOT_ASSIGNED)
+    );
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// Writes keyless decision endpoints of the hub's own under `names`.
+fn write_keyless(names: &[&str]) {
+    let mut file = ProvidersFile::load().unwrap();
+    for name in names {
+        let def = DecisionEndpointDef {
+            protocol: DecisionProtocol::OpenAI,
+            base_url: KEYED_URL.to_owned(),
+            model: Some(MODEL.to_owned()),
+            api_key_env: None,
+            allow_http: None,
+            images: None,
+        };
+        file.upsert_endpoint(name, &def).unwrap();
+    }
+    file.save().unwrap();
 }

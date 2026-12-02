@@ -363,6 +363,11 @@ pub(crate) struct NodeEndpoint {
     pub endpoint: ListedEndpoint,
     /// The node may use it.
     pub assigned: bool,
+    /// It was assigned without its key, as a form sends it back unchanged:
+    /// a key the hub saved for it since is lent only once it is assigned
+    /// again with its key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub assigned_keyless: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -514,17 +519,18 @@ fn listing(links: &LinkHub, id: &str) -> Result<NodeModelsReply, Failure> {
     let tenures = tenures(links)?;
     let (revision, assigned) = links.hub_accounts.endpoints(id, tenures.get(id))?;
     let exports = EndpointExports::read(&links.store)?;
-    let is_assigned = |class: ModelClass, name: &str| {
-        assigned
-            .iter()
-            .any(|held| held.class == class && held.name == name)
-    };
     let mut endpoints: Vec<NodeEndpoint> = exports
         .0
         .iter()
-        .map(|((class, name), exported)| NodeEndpoint {
-            endpoint: ListedEndpoint::of(*class, name, exported),
-            assigned: is_assigned(*class, name),
+        .map(|((class, name), exported)| {
+            let held = assigned
+                .iter()
+                .find(|held| held.class == *class && held.name == *name);
+            NodeEndpoint {
+                endpoint: ListedEndpoint::of(*class, name, exported),
+                assigned: held.is_some(),
+                assigned_keyless: held.is_some_and(|held| held.keyless),
+            }
         })
         .collect();
     endpoints.extend(
@@ -544,6 +550,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<NodeModelsReply, Failure> {
                     reason: Some(REMOVED.to_owned()),
                 },
                 assigned: true,
+                assigned_keyless: held.keyless,
             }),
     );
     Ok(NodeModelsReply {

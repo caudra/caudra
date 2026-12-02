@@ -87,13 +87,14 @@ export function useFleetHubModels() {
 /** `unpaired` when the hub has no pairing with the node, which then can borrow none of its accounts. */
 export type AssignmentView<Reply> = { state: "loading" } | { state: "unpaired" } | { state: "failed"; message: string } | { state: "ready"; reply: Reply }
 
-/** What the hub lends a node, by kind: how its list is read and replaced, and what is sent for each item checked. */
+/** What the hub lends a node, by kind: how its list is read and replaced, and what is sent for each item checked,
+ * `withKey` once the user chose to lend the key of an item given without it. */
 interface Lending<Reply extends { revision: string }, Item extends { assigned: boolean }, Sent> {
   read: (client: HubAccountsClient, node: NodeId, signal: AbortSignal) => Promise<Reply>
   write: (client: HubAccountsClient, node: NodeId, revision: string, assigned: Sent[]) => Promise<Reply>
   items: (reply: Reply) => readonly Item[]
   keyOf: (item: Item) => string
-  sentOf: (item: Item) => Sent
+  sentOf: (item: Item, withKey: boolean) => Sent
   saved: string
   stale: string
 }
@@ -103,7 +104,7 @@ const ACCOUNTS: Lending<HubAccountsReply, ListedHubAccount, Assignment> = {
   write: (client, node, revision, assigned) => client.write(node, revision, assigned),
   items: (reply) => reply.accounts,
   keyOf,
-  sentOf: assignmentOf,
+  sentOf: (account) => assignmentOf(account),
   saved: ASSIGNMENT_SAVED,
   stale: STALE_ASSIGNMENT,
 }
@@ -113,7 +114,10 @@ const MODELS: Lending<HubModelsReply, ListedHubEndpoint, EndpointAssignment> = {
   write: (client, node, revision, assigned) => client.writeModels(node, revision, assigned),
   items: (reply) => reply.endpoints,
   keyOf: (endpoint) => `${endpoint.class}/${endpoint.name}`,
-  sentOf: (endpoint) => (endpoint.keyed ? { class: endpoint.class, name: endpoint.name } : { class: endpoint.class, name: endpoint.name, keyless: true }),
+  sentOf: (endpoint, withKey) => {
+    const keyless = endpoint.assigned && !withKey ? endpoint.assigned_keyless === true : !endpoint.keyed
+    return keyless ? { class: endpoint.class, name: endpoint.name, keyless: true } : { class: endpoint.class, name: endpoint.name }
+  },
   saved: MODELS_ASSIGNMENT_SAVED,
   stale: STALE_MODELS_ASSIGNMENT,
 }
@@ -128,6 +132,7 @@ function useLending<Reply extends { revision: string }, Item extends { assigned:
   const client = useApp((state) => state.hubAccountsClient)
   const [view, setView] = useState<AssignmentView<Reply>>({ state: "loading" })
   const [edited, setEdited] = useState<ReadonlySet<string> | null>(null)
+  const [withKey, setWithKey] = useState<ReadonlySet<string>>(new Set())
   const [failure, setFailure] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -146,6 +151,7 @@ function useLending<Reply extends { revision: string }, Item extends { assigned:
 
   const reload = useCallback(() => {
     setEdited(null)
+    setWithKey(new Set())
     setFailure(null)
     setNotice(null)
     setGeneration((current) => current + 1)
@@ -162,15 +168,22 @@ function useLending<Reply extends { revision: string }, Item extends { assigned:
     setNotice(null)
   }
 
+  const lendKey = (item: Item) => {
+    setWithKey(new Set(withKey).add(keyOfItem(item)))
+    setEdited(chosen)
+    setNotice(null)
+  }
+
   const save = async () => {
     if (view.state !== "ready" || edited === null) return
     setSaving(true)
     setFailure(null)
     try {
-      const assigned = items.filter((item) => edited.has(keyOfItem(item))).map(lending.sentOf)
+      const assigned = items.filter((item) => edited.has(keyOfItem(item))).map((item) => lending.sentOf(item, withKey.has(keyOfItem(item))))
       const reply = await lending.write(client, node, view.reply.revision, assigned)
       setView({ state: "ready", reply })
       setEdited(null)
+      setWithKey(new Set())
       setNotice(lending.saved)
     } catch (error) {
       setFailure(error instanceof Refused && error.status === STALE_STATUS ? lending.stale : messageOf(error))
@@ -179,9 +192,9 @@ function useLending<Reply extends { revision: string }, Item extends { assigned:
     }
   }
 
-  const changed = edited === null ? 0 : items.filter((item) => edited.has(keyOfItem(item)) !== item.assigned).length
+  const changed = edited === null ? 0 : items.filter((item) => edited.has(keyOfItem(item)) !== item.assigned || (item.assigned && edited.has(keyOfItem(item)) && withKey.has(keyOfItem(item)))).length
 
-  return { view, chosen: (item: Item) => chosen.has(keyOfItem(item)), changed, failure, notice, saving, toggle, save, reload }
+  return { view, chosen: (item: Item) => chosen.has(keyOfItem(item)), keyChosen: (item: Item) => withKey.has(keyOfItem(item)), changed, failure, notice, saving, toggle, lendKey, save, reload }
 }
 
 export type LendingForm = Pick<ReturnType<typeof useNodeHubAccounts>, "changed" | "failure" | "notice" | "saving" | "save" | "reload">
