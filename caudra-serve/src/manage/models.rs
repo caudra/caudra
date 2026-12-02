@@ -93,7 +93,7 @@ const WRITE_FAILED: &str = "The node could not save the change";
 const WRITE_FAILED_KIND: &str = "write_failed";
 const NOT_SAVED: &str = "model change not saved";
 const UNKNOWN_PROTOCOL: &str = "This class of endpoint does not speak that protocol";
-const HIDDEN_BASE_URL: &str = "Its base URL holds a user name, password, query or fragment, or does not parse, so it is not shown here. Enter it again";
+const HIDDEN_BASE_URL: &str = "Its base URL holds a user name, password, query or fragment, or does not parse, so it is not shown here. Enter it again.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Class {
