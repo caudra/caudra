@@ -129,10 +129,8 @@ const INDEX_LOCK_WAIT: Duration = Duration::from_secs(1);
 const DIFF_ATTRIBUTE: &str = "diff";
 /// The longest revision a caller may name a commit by.
 const MAX_REVISION_BYTES: usize = 256;
-/// What a revision may hold besides ASCII letters and digits: names, `~2`, `^`, `@{1}`.
-const REVISION_MARKS: &[u8] = b"._/-~^@{}";
-/// How many tags a revision may point through to its commit.
-const MAX_TAG_LINKS: usize = 16;
+/// How many annotated tags a revision may point through to its commit.
+const MAX_TAG_LINKS: usize = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScmError {
@@ -3179,10 +3177,11 @@ mod tests {
         repo.stage("tracked.txt").unwrap();
         commit(tmp.path(), "second");
 
+        let first = git(tmp.path(), &["rev-parse", "HEAD~1"]);
         let at = |revision, relative| repo.revision_reader().unwrap().bytes(revision, relative);
 
         assert_eq!(
-            at("HEAD~1", "tracked.txt").unwrap(),
+            at(first.trim(), "tracked.txt").unwrap(),
             Some(b"one\ntwo\n".to_vec())
         );
         assert_eq!(

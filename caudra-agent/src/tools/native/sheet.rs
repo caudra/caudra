@@ -121,7 +121,7 @@ impl Tool for SheetTool {
             GRID_FIELD: {"type": "string", "description": "For write: rows on lines, cells split by tabs or commas"},
             CELLS_FIELD: {"type": "object", "description": "For set: values by cell address"},
             RANGE_FIELD: {"type": "string", "description": "For format and read: cells such as Q1!B2:C9"},
-            media_diff_call::AGAINST_FIELD: {"description": "For diff: another .xlsx file, a git revision, or a version an earlier call returned"},
+            media_diff_call::AGAINST_FIELD: {"description": "For diff: another .xlsx file, a branch, tag or commit id, or a version an earlier call returned"},
             "number": {"type": "string"},
             "bold": {"type": "boolean"},
             "italic": {"type": "boolean"},

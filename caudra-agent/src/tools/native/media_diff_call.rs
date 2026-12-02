@@ -55,7 +55,7 @@ const NO_STATE: &str = "the state directory is unavailable, so no version is kep
 enum Against {
     /// Another file of the same kind, as the call named it.
     File(String),
-    /// A commit git understands, such as `HEAD` or `main~2`.
+    /// A commit by its exact name: `HEAD`, a branch, a tag, a remote-tracking branch or an id.
     Revision(String),
     /// A version an earlier call returned, kept in the media store.
     Version(MediaHash),

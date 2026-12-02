@@ -107,7 +107,7 @@ impl Tool for DrawingTool {
             TYPES_FIELD: {"type": "array", "items": {"type": "string"}, "description": "For read: the element types to list"},
             ID_FIELD: {"type": "string", "description": "For update: the element"},
             PROPS_FIELD: {"type": "object", "description": "For update: the fields to change"},
-            media_diff_call::AGAINST_FIELD: {"description": "For diff: another .excalidraw file, a git revision, or a version an earlier call returned"},
+            media_diff_call::AGAINST_FIELD: {"description": "For diff: another .excalidraw file, a branch, tag or commit id, or a version an earlier call returned"},
         }, "required": [ACTION_FIELD, PATH_FIELD], "additionalProperties": false})
     }
 
