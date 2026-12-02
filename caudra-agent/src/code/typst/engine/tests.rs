@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::*;
-use crate::code::typst::skill::package_block;
+use crate::code::typst::skill::{package_block, page_package_blocks};
 use crate::engine::testing;
 
 /// The environment variable that has [`the_typst_engine_process`] run the engine.
@@ -280,6 +280,37 @@ fn a_downloaded_universe_package_compiles_in_the_engine_process() {
     );
     assert!(compiled.missing_packages.is_empty());
     assert!(compiled.output[0].starts_with(PDF_MAGIC));
+}
+
+/// Every CeTZ block of the skill's pages compiles once the packages it imports are downloaded.
+#[test]
+#[ignore = "downloads @preview/cetz:0.5.3 from Typst Universe"]
+fn every_cetz_block_of_the_skill_pages_compiles_once_downloaded() {
+    let blocks = page_package_blocks();
+    assert!(!blocks.is_empty());
+    for block in blocks {
+        assert!(block.contains(CETZ), "{block}");
+        let project = Project::new(&block);
+        let request = project.request(Format::Pdf);
+        let mut downloaded = Vec::new();
+        let compiled = loop {
+            let compiled = Engine::Entry(LIMITS)
+                .compile(request.clone(), &never)
+                .unwrap();
+            let [package] = compiled.missing_packages.as_slice() else {
+                break compiled;
+            };
+            assert!(!downloaded.contains(package), "{package}");
+            packages::download(package, &request.packages).unwrap();
+            downloaded.push(package.clone());
+        };
+        assert!(
+            compiled.diagnostics.is_empty(),
+            "{block}\n{:?}",
+            compiled.diagnostics
+        );
+        assert!(compiled.output[0].starts_with(PDF_MAGIC));
+    }
 }
 
 /// `font` with every [`BUILT_IN_FAMILY`] in its names, in ASCII and in UTF-16, made

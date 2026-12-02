@@ -1,6 +1,6 @@
 ---
 name: typst
-description: Write Typst 0.15.1 documents and compile them to PDF, PNG or SVG with the `typst` module of the code tool. Use for reports, letters, invoices, CVs, slides, papers, any PDF or typesetting work, and converting LaTeX or Markdown to PDF. Load before writing the first `.typ` file.
+description: Write Typst 0.15.1 documents and compile them to PDF, PNG or SVG with the `typst` module of the code tool. Use for reports, letters, invoices, CVs, slides, papers, any PDF or typesetting work, converting LaTeX or Markdown to PDF, and rebuilding a PDF as an editable Typst document. Load before writing the first `.typ` file.
 ---
 
 # Typst
@@ -18,6 +18,8 @@ Caudra ships templates, each a complete document that compiles as it is. `typst.
 | `slides` | `typst/slides` | 16:9 slide deck without packages, one slide per page |
 | `paper` | `typst/paper` | Two-column academic paper with spanning title and abstract, numbered equations, references |
 | `math` | `typst/math` | Math cheat sheet: every common construct with its LaTeX equivalent |
+
+To rebuild an existing PDF as a Typst document the user can edit, load `typst/from-pdf`.
 
 `typst.templates()` lists these and any templates the user keeps in the `typst-templates/` folder of the Caudra config folder or the project keeps in `.caudra/typst-templates/`. A project template replaces a user template of the same name, which replaces a builtin one.
 

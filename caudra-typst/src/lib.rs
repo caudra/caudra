@@ -50,6 +50,10 @@ pub const SKILL_PAGES: &[(&str, &str)] = &[
     ("math", include_str!("../skill/pages/math.md")),
 ];
 
+/// The skill's pages that teach a task rather than a template, each by its address after `typst/`.
+pub const SKILL_GUIDES: &[(&str, &str)] =
+    &[("from-pdf", include_str!("../skill/pages/from-pdf.md"))];
+
 /// One compilation: the project, its main file, and what to produce.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
