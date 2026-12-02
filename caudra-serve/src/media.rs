@@ -1006,7 +1006,7 @@ mod tests {
         use serde_json::Value;
         use test_case::test_case;
 
-        use super::{PNG, save, saved};
+        use super::{PNG, SESSION_FIELD, save, saved};
         use crate::media::PREFIX;
         use crate::node::SELF_PREFIX;
         use crate::routes::NO_STORE;
@@ -1188,6 +1188,36 @@ mod tests {
             });
 
             assert_eq!(reply.status, status, "{}", reply.body);
+        }
+
+        /// Each version is shown by a session of its own, one the caller sees and one it does
+        /// not: the summary is refused, whichever version the hidden session shows, until the
+        /// caller sees both sessions.
+        #[test_case(true ; "the_hidden_session_shows_the_old_version")]
+        #[test_case(false ; "the_hidden_session_shows_the_new_version")]
+        fn a_summary_needs_both_versions_shown_by_sessions_the_caller_sees(hides_old: bool) {
+            let (server, host) = TestServer::start_restricted();
+            let (old, new, path) = edited(&server, false, WORKBOOK_KIND);
+            let store = MediaStore::new(&server.state_dir);
+            let (old, new) = (store.put(&old).unwrap(), store.put(&new).unwrap());
+            let (hidden, seen) = match hides_old {
+                true => (old, new),
+                false => (new, old),
+            };
+            let hidden = save(&server, sheet_call(hidden, None));
+            let seen = save(&server, sheet_call(seen, None));
+            let ask = || {
+                server.send(
+                    Method::GET,
+                    &format!("{path}&{SESSION_FIELD}={seen}"),
+                    |request| request.bearer_auth(server.device_token()),
+                )
+            };
+
+            host.show_only([seen]);
+            assert_eq!(ask().status, StatusCode::NOT_FOUND);
+            host.show_only([seen, hidden]);
+            assert_eq!(ask().status, StatusCode::OK);
         }
 
         /// A version no session shows would be refused by its lookup, so a busy answer for it
