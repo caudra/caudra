@@ -1,11 +1,9 @@
-use std::fmt;
-
 use caudra_storage::auth::{NameError, validate_name};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::endpoint_url::{self, INVALID_BASE_URL_MESSAGE, is_env_name};
+use crate::named_endpoint::{self, ApiKey, INVALID_BASE_URL_MESSAGE, is_env_name, resolve_api_key};
 use crate::{ConfigField, ConfigValue};
 
 /// The `providers.toml` table holding named decision endpoints.
@@ -35,9 +33,6 @@ const FULL_ENDPOINT_MESSAGE: &str =
 const OPENAI_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://api.openai.com/v1";
 const GOOGLE_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://generativelanguage.googleapis.com/v1beta";
 const PLAIN_HTTP_MESSAGE: &str = "non-loopback HTTP endpoints send data and credentials without TLS; set allow_http = true on this endpoint to opt in";
-const INVALID_CREDENTIAL_MESSAGE: &str =
-    "credential must be nonempty and contain no control characters";
-const STORED_KEY_FIELD: &str = "api_key";
 const API_KEY_ENV_FIELD: &str = "api_key_env";
 const IMAGES_FIELD: &str = "images";
 
@@ -916,10 +911,7 @@ impl DecisionsConfig {
     }
 
     /// The active endpoint's credential; see [`DecisionEndpoint::api_key`].
-    pub fn api_key(
-        &self,
-        stored: Option<String>,
-    ) -> Result<Option<DecisionApiKey>, DecisionsConfigError> {
+    pub fn api_key(&self, stored: Option<String>) -> Result<Option<ApiKey>, DecisionsConfigError> {
         self.endpoint
             .as_ref()
             .map_or(Ok(None), |endpoint| endpoint.api_key(stored))
@@ -996,47 +988,6 @@ pub struct DecisionEndpoint {
     pub allow_http: bool,
     /// `None` sends images when the protocol takes them.
     pub images: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecisionKeySource {
-    Stored,
-    Environment,
-}
-
-impl DecisionKeySource {
-    /// Where an endpoint's key comes from as listings show it: `saved`,
-    /// `env`, or `none` for a keyless endpoint.
-    pub const fn label(source: Option<Self>) -> &'static str {
-        match source {
-            Some(Self::Stored) => "saved",
-            Some(Self::Environment) => "env",
-            None => "none",
-        }
-    }
-
-    const fn field(self) -> &'static str {
-        match self {
-            Self::Stored => STORED_KEY_FIELD,
-            Self::Environment => API_KEY_ENV_FIELD,
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct DecisionApiKey {
-    pub value: String,
-    pub source: DecisionKeySource,
-}
-
-impl fmt::Debug for DecisionApiKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("DecisionApiKey")
-            .field("value", &"<redacted>")
-            .field("source", &self.source)
-            .finish()
-    }
 }
 
 impl DecisionEndpoint {
@@ -1173,34 +1124,10 @@ impl DecisionEndpoint {
 
     /// The saved key wins; otherwise the global value of `api_key_env`. A
     /// keyless endpoint, such as a loopback server, answers `None`.
-    pub fn api_key(
-        &self,
-        stored: Option<String>,
-    ) -> Result<Option<DecisionApiKey>, DecisionsConfigError> {
+    pub fn api_key(&self, stored: Option<String>) -> Result<Option<ApiKey>, DecisionsConfigError> {
         self.validate()?;
-        let key = match (stored, &self.api_key_env) {
-            (Some(value), _) => Some(DecisionApiKey {
-                value,
-                source: DecisionKeySource::Stored,
-            }),
-            (None, Some(variable)) => crate::global_env_value(variable)
-                .map_err(|_| {
-                    invalid(API_KEY_ENV_FIELD, "credential must be UTF-8").for_endpoint(&self.name)
-                })?
-                .map(|value| DecisionApiKey {
-                    value,
-                    source: DecisionKeySource::Environment,
-                }),
-            (None, None) => None,
-        };
-        if let Some(key) = &key
-            && (key.value.is_empty() || key.value.chars().any(char::is_control))
-        {
-            return Err(
-                invalid(key.source.field(), INVALID_CREDENTIAL_MESSAGE).for_endpoint(&self.name)
-            );
-        }
-        Ok(key)
+        resolve_api_key(stored, self.api_key_env.as_deref())
+            .map_err(|error| invalid(error.field, error.message).for_endpoint(&self.name))
     }
 }
 
@@ -1209,7 +1136,7 @@ fn parse_base_url(
     protocol: &DecisionProtocol,
     allow_http: bool,
 ) -> Result<Url, DecisionsConfigError> {
-    let url = endpoint_url::parse_base_url(base_url, true)
+    let url = named_endpoint::parse_base_url(base_url, true)
         .map_err(|_| invalid("base_url", INVALID_BASE_URL_MESSAGE))?;
     if url
         .path()
@@ -1218,20 +1145,20 @@ fn parse_base_url(
     {
         return Err(invalid("base_url", protocol.full_endpoint_message()));
     }
-    endpoint_url::parse_base_url(base_url, allow_http)
+    named_endpoint::parse_base_url(base_url, allow_http)
         .map_err(|_| invalid("allow_http", PLAIN_HTTP_MESSAGE))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoRestriction, DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR, DEFAULT_RERANK_TIMEOUT_MS,
-        DecisionApiKey, DecisionEndpoint, DecisionEndpointDef, DecisionKeySource, DecisionPreset,
+        ApiKey, AutoRestriction, DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR,
+        DEFAULT_RERANK_TIMEOUT_MS, DecisionEndpoint, DecisionEndpointDef, DecisionPreset,
         DecisionProtocol, DecisionsConfig, DecisionsConfigError, FULL_ENDPOINT_MESSAGE,
         FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE, IMAGES_FIELD, INVALID_BASE_URL_MESSAGE,
-        INVALID_CREDENTIAL_MESSAGE, OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE,
-        RawDecisionsConfig,
+        OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE, RawDecisionsConfig,
     };
+    use crate::named_endpoint::{INVALID_CREDENTIAL_MESSAGE, KeySource};
     use crate::{ConfigError, RawConfig};
     use caudra_storage::auth::NameError;
     use test_case::test_case;
@@ -1627,14 +1554,14 @@ mod tests {
         );
     }
 
-    #[test_case(Some(STORED_KEY), Some(ENV_KEY), Some((STORED_KEY, DecisionKeySource::Stored)); "stored_over_env")]
-    #[test_case(None, Some(ENV_KEY), Some((ENV_KEY, DecisionKeySource::Environment)); "env_fallback")]
-    #[test_case(Some(STORED_KEY), None, Some((STORED_KEY, DecisionKeySource::Stored)); "stored_only")]
+    #[test_case(Some(STORED_KEY), Some(ENV_KEY), Some((STORED_KEY, KeySource::Stored)); "stored_over_env")]
+    #[test_case(None, Some(ENV_KEY), Some((ENV_KEY, KeySource::Environment)); "env_fallback")]
+    #[test_case(Some(STORED_KEY), None, Some((STORED_KEY, KeySource::Stored)); "stored_only")]
     #[test_case(None, None, None; "keyless")]
     fn stored_key_wins_over_the_environment(
         stored: Option<&str>,
         environment: Option<&str>,
-        expected: Option<(&str, DecisionKeySource)>,
+        expected: Option<(&str, KeySource)>,
     ) {
         const VARIABLE: &str = "TEST_CAUDRA_DECISION_ENDPOINT_KEY";
         match environment {
@@ -1651,7 +1578,7 @@ mod tests {
         unsafe { std::env::remove_var(VARIABLE) };
         assert_eq!(
             key,
-            expected.map(|(value, source)| DecisionApiKey {
+            expected.map(|(value, source)| ApiKey {
                 value: value.into(),
                 source,
             })
@@ -1672,9 +1599,9 @@ mod tests {
 
     #[test]
     fn api_key_debug_redacts_the_value() {
-        let key = DecisionApiKey {
+        let key = ApiKey {
             value: STORED_KEY.into(),
-            source: DecisionKeySource::Stored,
+            source: KeySource::Stored,
         };
         assert!(!format!("{key:?}").contains(STORED_KEY));
     }

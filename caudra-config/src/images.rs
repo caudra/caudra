@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::endpoint_url::{self, BaseUrlError, INVALID_BASE_URL_MESSAGE, is_env_name};
+use crate::named_endpoint::{self, BaseUrlError, INVALID_BASE_URL_MESSAGE, is_env_name};
 use crate::{ConfigError, ConfigField, ConfigValue, FieldScope};
 
 /// The `providers.toml` table holding named image endpoints.
@@ -357,7 +357,7 @@ impl ImageEndpoint {
 }
 
 fn parse_base_url(base_url: &str, allow_http: bool) -> Result<Url, &'static str> {
-    endpoint_url::parse_base_url(base_url, allow_http).map_err(|error| match error {
+    named_endpoint::parse_base_url(base_url, allow_http).map_err(|error| match error {
         BaseUrlError::Invalid => INVALID_BASE_URL_MESSAGE,
         BaseUrlError::PlainHttp => PLAIN_HTTP_MESSAGE,
     })

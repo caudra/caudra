@@ -7,8 +7,9 @@ use ratatui::layout::{Position, Rect};
 
 use caudra_agent::pstack::roles::{Kind, Seat};
 use caudra_config::ModelPolicy;
-use caudra_config::decisions::{DecisionEndpoint, DecisionKeySource};
+use caudra_config::decisions::DecisionEndpoint;
 use caudra_config::images::ImageSpec;
+use caudra_config::named_endpoint::KeySource;
 use caudra_grab::grab_scope;
 use caudra_providers::dynamic;
 use caudra_providers::images::{ImageChoice, price_summary};
@@ -160,7 +161,7 @@ pub struct DecisionChoice {
     pub name: String,
     /// Why the table does not resolve, shown in place of its details.
     pub endpoint: Result<DecisionEndpoint, String>,
-    pub key: Option<DecisionKeySource>,
+    pub key: Option<KeySource>,
 }
 
 type DecisionSource = Box<dyn Fn() -> Vec<DecisionChoice>>;
@@ -1242,7 +1243,7 @@ fn decision_choice_entry(choice: &DecisionChoice, selected: bool) -> ModelEntry 
                 "{}{DETAIL_SEPARATOR}{}{DETAIL_SEPARATOR}{DECISION_KEY_PREFIX}{}",
                 endpoint.model,
                 endpoint.base_url.authority(),
-                DecisionKeySource::label(choice.key)
+                KeySource::label(choice.key)
             ),
         ),
         Err(error) => (DECISION_INVALID.to_owned(), error.clone()),
@@ -2426,7 +2427,7 @@ mod tests {
             DecisionChoice {
                 name: FIRST_ENDPOINT.into(),
                 endpoint: Ok(endpoint(FIRST_ENDPOINT)),
-                key: Some(DecisionKeySource::Stored),
+                key: Some(KeySource::Stored),
             },
             DecisionChoice {
                 name: SECOND_ENDPOINT.into(),

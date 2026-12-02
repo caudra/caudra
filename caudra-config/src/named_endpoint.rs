@@ -1,11 +1,18 @@
-//! The rules every named endpoint table of `providers.toml` shares for its
-//! `base_url` and `api_key_env`.
+//! What every named endpoint table of `providers.toml` shares: its
+//! `base_url` and `api_key_env` rules and the key it resolves.
+
+use std::fmt;
 
 use url::Url;
 
 use crate::workcell::{WorkcellEndpoint, WorkcellEndpointError};
 
 pub(crate) const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without credentials, query, fragment, whitespace or control characters";
+pub(crate) const INVALID_CREDENTIAL_MESSAGE: &str =
+    "credential must be nonempty and contain no control characters";
+const NOT_UTF8_MESSAGE: &str = "credential must be UTF-8";
+const STORED_KEY_FIELD: &str = "api_key";
+const API_KEY_ENV_FIELD: &str = "api_key_env";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BaseUrlError {
@@ -48,6 +55,87 @@ pub(crate) fn is_env_name(variable: &str) -> bool {
         .next()
         .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySource {
+    Stored,
+    Environment,
+}
+
+impl KeySource {
+    /// Where an endpoint's key comes from as listings show it: `saved`,
+    /// `env`, or `none` for a keyless endpoint.
+    pub const fn label(source: Option<Self>) -> &'static str {
+        match source {
+            Some(Self::Stored) => "saved",
+            Some(Self::Environment) => "env",
+            None => "none",
+        }
+    }
+
+    const fn field(self) -> &'static str {
+        match self {
+            Self::Stored => STORED_KEY_FIELD,
+            Self::Environment => API_KEY_ENV_FIELD,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiKey {
+    pub value: String,
+    pub source: KeySource,
+}
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ApiKey")
+            .field("value", &"<redacted>")
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// Why a key cannot be used: the field it came from and what is wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyError {
+    pub field: &'static str,
+    pub message: &'static str,
+}
+
+/// The saved key wins; otherwise the global value of `api_key_env`. A
+/// keyless endpoint, such as a loopback server, answers `None`.
+pub(crate) fn resolve_api_key(
+    stored: Option<String>,
+    api_key_env: Option<&str>,
+) -> Result<Option<ApiKey>, KeyError> {
+    let key = match (stored, api_key_env) {
+        (Some(value), _) => Some(ApiKey {
+            value,
+            source: KeySource::Stored,
+        }),
+        (None, Some(variable)) => crate::global_env_value(variable)
+            .map_err(|_| KeyError {
+                field: API_KEY_ENV_FIELD,
+                message: NOT_UTF8_MESSAGE,
+            })?
+            .map(|value| ApiKey {
+                value,
+                source: KeySource::Environment,
+            }),
+        (None, None) => None,
+    };
+    if let Some(key) = &key
+        && (key.value.is_empty() || key.value.chars().any(char::is_control))
+    {
+        return Err(KeyError {
+            field: key.source.field(),
+            message: INVALID_CREDENTIAL_MESSAGE,
+        });
+    }
+    Ok(key)
 }
 
 #[cfg(test)]

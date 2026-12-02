@@ -5,9 +5,8 @@ use std::ops::Range;
 
 use caudra_agent::decisions::{DecisionFeature, Taint, endpoint_kind};
 use caudra_config::ClockFormat;
-use caudra_config::decisions::{
-    DecisionKeySource, DecisionThresholds, DecisionsConfig, FeatureMode,
-};
+use caudra_config::decisions::{DecisionThresholds, DecisionsConfig, FeatureMode};
+use caudra_config::named_endpoint::KeySource;
 use caudra_storage::decision_log::{DecisionEffect, DecisionStats, EndpointKind, LoggedDecision};
 use caudra_storage::sessions::PermissionMode;
 use jiff::Timestamp;
@@ -133,7 +132,7 @@ pub(super) fn overview(ctx: &DecisionsModalContext, theme: &Theme) -> Vec<Line<'
             lines.push(field("allow_http", yes_no(endpoint.allow_http), theme));
             lines.push(field(
                 API_KEY_FIELD,
-                DecisionKeySource::label(ctx.key_source),
+                KeySource::label(ctx.key_source),
                 theme,
             ));
         }

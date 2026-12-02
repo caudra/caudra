@@ -1,9 +1,9 @@
 //! Joins the shared `[decisions]` settings with the endpoint the user made
 //! active, read from `providers.toml` and the `decisions.active` state row.
 
-use caudra_config::decisions::{
-    DecisionApiKey, DecisionEndpoint, DecisionEndpointDef, DecisionsConfig,
-};
+use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionsConfig};
+
+use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::{ProvidersConfig, ProvidersFile, ProvidersFileError};
 use caudra_storage::StateDir;
 use caudra_storage::auth::{
@@ -68,7 +68,7 @@ pub fn resolve_active_decisions(
 pub fn endpoint_api_key(
     endpoint: &DecisionEndpoint,
     state_dir: &StateDir,
-) -> Result<Option<DecisionApiKey>, DecisionsError> {
+) -> Result<Option<ApiKey>, DecisionsError> {
     let stored = load_decision_credentials(state_dir, &endpoint.name)?;
     Ok(endpoint.api_key(stored.map(|credentials| credentials.api_key))?)
 }
@@ -178,9 +178,8 @@ pub fn use_decision_endpoint(
 
 #[cfg(test)]
 mod tests {
-    use caudra_config::decisions::{
-        DECISION_PRESETS, DecisionKeySource, DecisionPreset, DecisionProtocol,
-    };
+    use caudra_config::decisions::{DECISION_PRESETS, DecisionPreset, DecisionProtocol};
+    use caudra_config::named_endpoint::KeySource;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -394,13 +393,13 @@ mod tests {
         );
     }
 
-    #[test_case(Some(STORED_KEY), Some(ENV_KEY), Some((STORED_KEY, DecisionKeySource::Stored)); "stored_over_env")]
-    #[test_case(None, Some(ENV_KEY), Some((ENV_KEY, DecisionKeySource::Environment)); "env_fallback")]
+    #[test_case(Some(STORED_KEY), Some(ENV_KEY), Some((STORED_KEY, KeySource::Stored)); "stored_over_env")]
+    #[test_case(None, Some(ENV_KEY), Some((ENV_KEY, KeySource::Environment)); "env_fallback")]
     #[test_case(None, None, None; "keyless")]
     fn endpoint_key_prefers_the_saved_one(
         stored: Option<&str>,
         environment: Option<&str>,
-        expected: Option<(&str, DecisionKeySource)>,
+        expected: Option<(&str, KeySource)>,
     ) {
         let (_tmp, dir) = state_dir();
         let preset = &DECISION_PRESETS[0];

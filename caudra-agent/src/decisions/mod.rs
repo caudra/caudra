@@ -30,9 +30,10 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use caudra_config::decisions::{
-    DecisionEndpoint, DecisionFeature as FeatureSetting, DecisionFeatures, DecisionKeySource,
-    DecisionProtocol, DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
+    DecisionEndpoint, DecisionFeature as FeatureSetting, DecisionFeatures, DecisionProtocol,
+    DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
 };
+use caudra_config::named_endpoint::KeySource;
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFileError};
 use caudra_decision::wire::{TEXT_ONLY, validate_images};
 use caudra_decision::{
@@ -519,7 +520,7 @@ struct Inner {
     config: DecisionsConfig,
     engine: Option<Arc<dyn DecisionEngine>>,
     /// Where the active endpoint's credential came from, if it has one.
-    key_source: Option<DecisionKeySource>,
+    key_source: Option<KeySource>,
     /// The session every row this service logs belongs to.
     session: Option<SessionId>,
     state_dir: StateDir,
@@ -629,7 +630,7 @@ impl Decisions {
         config: DecisionsConfig,
         state_dir: &StateDir,
         engine: Option<Arc<dyn DecisionEngine>>,
-        key_source: Option<DecisionKeySource>,
+        key_source: Option<KeySource>,
         session: Option<SessionId>,
         permission_questions: QuestionSet,
         limits: EngineLimits,
@@ -660,7 +661,7 @@ impl Decisions {
         self.0.config.endpoint.as_ref()
     }
 
-    pub fn key_source(&self) -> Option<DecisionKeySource> {
+    pub fn key_source(&self) -> Option<KeySource> {
         self.0.key_source
     }
 
