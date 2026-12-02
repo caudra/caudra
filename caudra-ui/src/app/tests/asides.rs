@@ -2098,6 +2098,9 @@ const SUMMARY_MESSAGE: &str = "Use SQLite: it ships in the binary.";
 const SUGGESTED_FIRST: &str =
     "```json\n{\"answers\": [{\"question\": 1, \"pick\": [\"First\"]}]}\n```";
 
+const SUGGESTED_OWN_WORDS: &str =
+    "```json\n{\"answers\": [{\"question\": 1, \"custom\": \"typed answer\"}]}\n```";
+
 const NOT_JSON: &str = "First, I think.";
 
 const SUMMARY_NOT_OFFERED: &str = "a finished summary must be offered to use";
@@ -2306,6 +2309,20 @@ fn a_suggestion_the_form_already_holds_says_nothing_changed() {
     app.update(Msg::Key(kb::BTW_USE.to_key_event()));
 
     assert_eq!(app.status_bar.flash_text().unwrap(), NOTHING_FILLED);
+}
+
+#[test_case(SUGGESTED_FIRST, QUESTION_OPTION ; "an_offered_pick")]
+#[test_case(SUGGESTED_OWN_WORDS, QUESTION_ANSWER ; "words_of_its_own")]
+fn enter_after_using_a_suggestion_sends_it(reply: &str, sent: &str) {
+    let (mut app, answers, script) = question_btw_scripted();
+    press_ask_btw(&mut app);
+    summarize_with(&mut app, &script, &[reply]);
+    app.update(Msg::Key(kb::BTW_USE.to_key_event()));
+
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    let submitted: Vec<Vec<String>> = serde_json::from_str(&answers.try_recv().unwrap()).unwrap();
+    assert_eq!(submitted, vec![vec![sent.to_owned()]]);
 }
 
 #[test]
