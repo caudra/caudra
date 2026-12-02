@@ -29,6 +29,7 @@ use gix::lock::File as LockFile;
 use gix::lock::acquire::Fail;
 use gix::object::Kind;
 use gix::object::tree::diff::{Action, Change as TreeChange, ChangeDetached};
+use gix::odb::find::Header;
 use gix::prelude::TreeDiffChangeExt;
 use gix::refs::{FullName, FullNameRef, TargetRef};
 use gix::remote::Direction;
@@ -45,7 +46,7 @@ use gix::url::Scheme;
 use gix::worktree::stack::state::attributes::Source as AttributeSource;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
-use workcell_git::MAX_OBJECT_ALLOCATION_BYTES;
+use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
 use crate::fs::confined::MAX_FILE_BYTES;
 use crate::fs::tree::GitMark;
@@ -150,6 +151,10 @@ pub enum ScmError {
         MAX_OBJECT_ALLOCATION_BYTES / MIB
     )]
     ObjectTooLarge,
+    #[error(
+        "Git stores this object as a chain of more than {MAX_DELTA_CHAIN} deltas, which takes too long to read"
+    )]
+    DeltaChainTooLong,
     #[error("no branch, remote branch or tag is named {0}")]
     UnknownRef(String),
     #[error("no commit is named {0}")]
@@ -2293,11 +2298,22 @@ fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u
 }
 
 fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
-    if repo.find_header(id).map_err(read_error)?.size() > MAX_FILE_BYTES {
+    let header = checked_header(repo, id)?;
+    if header.size() > MAX_FILE_BYTES {
         return Err(ScmError::TooLarge);
     }
     let blob = repo.find_blob(id).map_err(read_error)?;
     Ok(blob.data.to_vec())
+}
+
+/// The header of `id`, refused when rebuilding the object takes more than
+/// [`MAX_DELTA_CHAIN`] deltas.
+fn checked_header(repo: &Repository, id: ObjectId) -> Result<Header, ScmError> {
+    let header = repo.find_header(id).map_err(read_error)?;
+    match workcell_git::chain_too_long(&header) {
+        true => Err(ScmError::DeltaChainTooLong),
+        false => Ok(header),
+    }
 }
 
 fn text_of(repo: &Repository, id: gix::ObjectId) -> Result<String, ScmError> {

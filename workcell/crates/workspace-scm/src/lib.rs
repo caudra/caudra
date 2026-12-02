@@ -1092,6 +1092,9 @@ impl CommitObjectStore for gix::Repository {
         let header = self
             .find_header(id.to_owned())
             .map_err(|_| ScmError::RepositoryUnavailable)?;
+        if workcell_git::chain_too_long(&header) {
+            return Err(ScmError::LimitExceeded);
+        }
         Ok((header.kind(), header.size()))
     }
 
@@ -2655,6 +2658,8 @@ mod tests {
 
     use tempfile::TempDir;
     use test_case::test_case;
+    use workcell_git::MAX_DELTA_CHAIN;
+    use workcell_git::testing::{Link, write_pack};
     use workcell_host_contract::{
         HostBinding, Identifier, ScmDiscoverRequest, ScmLogRequest, ScmStatusRequest,
         WorkspaceRequestBinding,
@@ -4017,6 +4022,40 @@ mod tests {
                 .unwrap_err(),
             ScmError::LimitExceeded
         );
+    }
+
+    #[tokio::test]
+    async fn an_object_rebuilt_through_too_many_deltas_is_rejected_unread() {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        let links = MAX_DELTA_CHAIN as usize + 1;
+        let tip = write_pack(
+            &root.join(".git/objects"),
+            1,
+            &vec![Link::Insert(b"tip"); links],
+        );
+
+        let binding = fixture
+            .group
+            .repository(&fixture.repository.handle, &fixture.binding)
+            .await
+            .unwrap();
+        let repository = verify_repository(&binding.resource).unwrap();
+        let objects = ObservedCommitStore::new(&repository);
+        assert_eq!(
+            collect_log_page(
+                &objects,
+                Some(tip),
+                None,
+                &HashSet::new(),
+                0,
+                1,
+                &CancellationToken::new(),
+            )
+            .unwrap_err(),
+            ScmError::LimitExceeded
+        );
+        assert!(objects.body_loads.borrow().is_empty());
     }
 
     #[tokio::test]

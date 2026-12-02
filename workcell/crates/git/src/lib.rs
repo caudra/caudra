@@ -10,6 +10,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 use gix::error::{Class, ResourceExhaustionKind, classify};
+use gix::odb::find::Header;
 use gix::open::Options;
 use gix::sec::trust::Mapping;
 use gix::{Repository, ThreadSafeRepository};
@@ -22,6 +23,11 @@ pub mod testing;
 /// accepts (100 MiB) rebuilt from a delta, twelve times the largest blob measured in this
 /// repository (20.8 MiB) and in Godot's (16.6 MiB).
 pub const MAX_OBJECT_ALLOCATION_BYTES: usize = 256 * 1024 * 1024;
+/// The most deltas a header-checked read rebuilds an object through. gix bounds the memory of a
+/// chain but not its length, and each link copies up to half the allocation limit, which took
+/// 5.8 ms for each 64 MiB measured, so this keeps such a read under a minute. `git pack-objects` never writes a
+/// longer chain, and the packs measured hold none past 50.
+pub const MAX_DELTA_CHAIN: u32 = 4095;
 const ALLOC_LIMIT_KEY: &str = "gitoxide.objects.allocLimit";
 const ALLOCATION_LIMIT: Class = Class::ResourceExhaustion(ResourceExhaustionKind::AllocationLimit);
 
@@ -45,6 +51,14 @@ pub fn discover(directory: &Path) -> gix::Result<Repository> {
         reduced: bounded(reduced),
     };
     ThreadSafeRepository::discover_opts(directory, Default::default(), trust_map).map(Into::into)
+}
+
+/// Whether the object `header` describes is rebuilt through more than [`MAX_DELTA_CHAIN`]
+/// deltas. Finding the header follows the chain without rebuilding anything.
+pub fn chain_too_long(header: &Header) -> bool {
+    header
+        .num_deltas()
+        .is_some_and(|deltas| deltas > MAX_DELTA_CHAIN)
 }
 
 /// Whether `error` comes from an object whose size, or the size of what rebuilding it takes,
@@ -114,6 +128,20 @@ mod tests {
         let repo = open(dir.path()).unwrap();
 
         assert_eq!(read(&repo, tip).unwrap(), TIP);
+    }
+
+    #[test_case(MAX_DELTA_CHAIN as usize => false ; "at_the_limit")]
+    #[test_case(MAX_DELTA_CHAIN as usize + 1 => true ; "past_the_limit")]
+    fn a_chain_is_too_long(links: usize) -> bool {
+        let dir = bare_repository();
+        let tip = write_pack(
+            &dir.path().join("objects"),
+            SMALL_BASE,
+            &vec![Link::Insert(TIP); links],
+        );
+        let repo = open(dir.path()).unwrap();
+
+        chain_too_long(&repo.find_header(tip).unwrap())
     }
 
     #[test]
