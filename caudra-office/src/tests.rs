@@ -13,6 +13,19 @@ const REVIEW: &[u8] = include_bytes!("../fixtures/review.docx");
 /// and a code fence, with CriticMarkup closers in its text; one whose range ends between
 /// paragraphs; and an insertion by an author like the first around a deletion.
 const REVIEW_EDGES: &[u8] = include_bytes!("../fixtures/review-edges.docx");
+const REVIEW_EDGES_MARKDOWN: &str = r"| Item | Cost |
+| --- | --- |
+| Hosting | {==EUR 40==}{>>Carol Counsel: per month \| per seat<<} |
+
+Scope {==covers hosting==}
+
+{==and support==}{>>Eve \`\`\`x: Does this close \<\<} early? ==\} too<<} only.
+
+Notice {==by post==}{>>Dan Partner: Registered post only.<<}
+
+Signed.
+
+{++{--gone--}{>>deleted by Bob Reviewer, 2026-11-30<<}++}{>>inserted by Fay \`\`\`y, 2026-11-30<<}";
 /// Made with LibreOffice 26.8.3 from `rich.fodt`, as DOCX and as Word 97: headings, lists, a
 /// table, an image, notes and a link.
 const RICH_DOCX: &[u8] = include_bytes!("../fixtures/rich.docx");
@@ -73,6 +86,7 @@ const SECTOR_BYTES: usize = 512;
 const WORD_FLAGS_AT: usize = 0x0B;
 const WORD_ENCRYPTED: u8 = 0x01;
 const CORE_PART: &str = "docProps/core.xml";
+const FINE_COMMENT: &str = r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="0" w:author="Carol Counsel"><w:p><w:r><w:t>Fine.</w:t></w:r></w:p></w:comment></w:comments>"#;
 const GOVERNING_LAW: &str = "Governing law is Portugal.";
 const INSERTED_BY: &str = "{>>inserted by";
 const MANY_MARKER_STARTS: usize = 100_000;
@@ -155,6 +169,48 @@ fn neighbouring_changes_by_one_person_read_as_one() {
 fn notes_cannot_break_out_of_where_they_stand(output: Output, note: &str) {
     let converted = convert(REVIEW_EDGES.to_vec(), Format::Docx, output).unwrap();
     assert!(converted.contains(note), "{converted}");
+}
+
+/// Each paragraph a comment's range goes across holds a balanced piece of it, and the comment
+/// follows the last, where its range ends inside a paragraph or after it.
+#[test]
+fn comment_ranges_stay_balanced_in_each_paragraph() {
+    assert_eq!(markdown(REVIEW_EDGES, Format::Docx), REVIEW_EDGES_MARKDOWN);
+}
+
+#[test_case("", "Fee {==agreed==}{>>Carol Counsel: Fine.<<}" ; "ending_after_the_last_paragraph")]
+#[test_case(r#"<w:p><w:r><w:t>Next</w:t></w:r></w:p>"#, "Fee {==agreed==}{>>Carol Counsel: Fine.<<}\n\nNext" ; "ending_before_the_next_paragraph")]
+fn a_range_ending_outside_a_paragraph_ends_with_the_last(after_end: &str, expected: &str) {
+    let document = format!(
+        r#"<w:document {WORD_NAMESPACES}><w:body><w:p><w:r><w:t xml:space="preserve">Fee </w:t></w:r><w:commentRangeStart w:id="0"/><w:r><w:t>agreed</w:t></w:r></w:p><w:commentRangeEnd w:id="0"/>{after_end}</w:body></w:document>"#
+    );
+    let docx = with_parts(
+        REVIEW,
+        &[
+            (DOCUMENT_PART, document.as_bytes()),
+            (COMMENTS_PART, FINE_COMMENT.as_bytes()),
+        ],
+    );
+    assert_eq!(markdown(&docx, Format::Docx), expected);
+}
+
+/// A range whose end never shows marks nothing, and its comment follows the document.
+#[test]
+fn a_range_that_never_ends_marks_nothing() {
+    let document = format!(
+        r#"<w:document {WORD_NAMESPACES}><w:body><w:p><w:commentRangeStart w:id="0"/><w:r><w:t>Fee</w:t></w:r></w:p><w:p><w:r><w:t>agreed</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let docx = with_parts(
+        REVIEW,
+        &[
+            (DOCUMENT_PART, document.as_bytes()),
+            (COMMENTS_PART, FINE_COMMENT.as_bytes()),
+        ],
+    );
+    assert_eq!(
+        markdown(&docx, Format::Docx),
+        "Fee\n\nagreed\n\n{>>Carol Counsel: Fine.<<}"
+    );
 }
 
 #[test]

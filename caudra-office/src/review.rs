@@ -135,6 +135,7 @@ const OPEN: char = 'o';
 const CLOSE: char = 'c';
 const RANGE_START: char = 's';
 const RANGE_END: char = 'e';
+const RANGE_BREAK: char = 'b';
 const REFERENCE: char = 'r';
 const DAY_END: char = 'T';
 const REPLY: &str = " (reply)";
@@ -195,6 +196,22 @@ pub(crate) struct Marks {
     prefix: String,
     changes: Vec<Change>,
     comments: Vec<Comment>,
+    breaks: Vec<Break>,
+}
+
+/// Where a comment's range meets the end of a paragraph it goes on past: it pauses there, or ends
+/// there when what follows up to its end holds no run.
+struct Break {
+    comment: usize,
+    ends: bool,
+}
+
+/// Where a token stands in a comment's range.
+#[derive(Clone, Copy, PartialEq)]
+enum Edge {
+    Start,
+    Pause,
+    End,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -228,6 +245,8 @@ enum Marker {
     Close(usize),
     RangeStart(usize),
     RangeEnd(usize),
+    /// The [`Break`] of this index.
+    RangeBreak(usize),
     Reference(usize),
 }
 
@@ -246,6 +265,7 @@ pub(crate) fn mark(bytes: &[u8]) -> Result<Marked, OfficeError> {
                 prefix: String::new(),
                 changes: Vec::new(),
                 comments: Vec::new(),
+                breaks: Vec::new(),
             },
             parts: None,
             document: Vec::new(),
@@ -281,6 +301,7 @@ pub(crate) fn mark(bytes: &[u8]) -> Result<Marked, OfficeError> {
     let Rewriter {
         writer,
         changes,
+        breaks,
         mut review,
         ..
     } = rewriter;
@@ -291,6 +312,7 @@ pub(crate) fn mark(bytes: &[u8]) -> Result<Marked, OfficeError> {
             prefix,
             changes,
             comments,
+            breaks,
         },
         parts: Some(parts),
         document: writer.into_inner(),
@@ -461,7 +483,36 @@ impl Marks {
             }
         }
         let mut shown = vec![false; self.comments.len()];
-        for token in self.merged(self.tokens(converted)) {
+        let tokens = self.merged(self.tokens(converted));
+        let mut ends = vec![false; self.comments.len()];
+        for token in &tokens {
+            if let Some((comment, Edge::End)) = self.edge(token) {
+                ends[comment] = true;
+            }
+        }
+        let mut open = vec![false; self.comments.len()];
+        for token in tokens {
+            if let Some((comment, edge)) = self.edge(&token) {
+                if !self.starts_thread(comment) {
+                    continue;
+                }
+                match edge {
+                    Edge::Start if ends[comment] && !open[comment] => {
+                        rendered.push_str(RANGE_OPEN);
+                        open[comment] = true;
+                    }
+                    Edge::Start => {}
+                    Edge::Pause | Edge::End => {
+                        if mem::replace(&mut open[comment], false) {
+                            rendered.push_str(RANGE_CLOSE);
+                        }
+                        if edge == Edge::End && !shown[comment] {
+                            self.thread(&mut rendered, comment, &replies, &mut shown, output);
+                        }
+                    }
+                }
+                continue;
+            }
             match token {
                 Token::Text(text) => rendered.push_str(text),
                 Token::Marker(Marker::Open(index)) => {
@@ -469,13 +520,6 @@ impl Marks {
                 }
                 Token::Marker(Marker::Close(index)) => {
                     self.changes[index].close(&mut rendered, output);
-                }
-                Token::Marker(Marker::RangeStart(index)) if self.starts_thread(index) => {
-                    rendered.push_str(RANGE_OPEN);
-                }
-                Token::Marker(Marker::RangeEnd(index)) if self.starts_thread(index) => {
-                    rendered.push_str(RANGE_CLOSE);
-                    self.thread(&mut rendered, index, &replies, &mut shown, output);
                 }
                 Token::Marker(Marker::Reference(index))
                     if self.starts_thread(index) && !shown[index] =>
@@ -530,17 +574,43 @@ impl Marks {
             CLOSE => (Marker::Close(index), self.changes.len()),
             RANGE_START => (Marker::RangeStart(index), self.comments.len()),
             RANGE_END => (Marker::RangeEnd(index), self.comments.len()),
+            RANGE_BREAK => (Marker::RangeBreak(index), self.breaks.len()),
             REFERENCE => (Marker::Reference(index), self.comments.len()),
             _ => return None,
         };
         (index < count).then_some((marker, length))
     }
 
-    /// `tokens` with neighbouring changes that read as one joined, and changes that hold nothing
-    /// left out.
+    /// The comment whose range `token` starts, pauses or ends, and which of them it does.
+    fn edge(&self, token: &Token) -> Option<(usize, Edge)> {
+        match token {
+            Token::Marker(Marker::RangeStart(comment)) => Some((*comment, Edge::Start)),
+            Token::Marker(Marker::RangeEnd(comment)) => Some((*comment, Edge::End)),
+            Token::Marker(Marker::RangeBreak(index)) => {
+                let Break { comment, ends } = self.breaks[*index];
+                Some((comment, if ends { Edge::End } else { Edge::Pause }))
+            }
+            _ => None,
+        }
+    }
+
+    /// `tokens` with neighbouring changes that read as one joined, and changes and pieces of
+    /// comment ranges that hold nothing left out.
     fn merged<'a>(&self, tokens: Vec<Token<'a>>) -> Vec<Token<'a>> {
         let mut kept: Vec<Token> = Vec::with_capacity(tokens.len());
         for token in tokens {
+            if let (Some((started, Edge::Start)), Some((comment, edge))) = (
+                kept.last().and_then(|last| self.edge(last)),
+                self.edge(&token),
+            ) && started == comment
+                && edge != Edge::Start
+            {
+                kept.pop();
+                if edge == Edge::End {
+                    kept.push(token);
+                }
+                continue;
+            }
             let joined = match (kept.last(), &token) {
                 (_, Token::Text("")) => continue,
                 (
@@ -699,6 +769,7 @@ impl Marker {
             Self::Close(index) => (CLOSE, index),
             Self::RangeStart(index) => (RANGE_START, index),
             Self::RangeEnd(index) => (RANGE_END, index),
+            Self::RangeBreak(index) => (RANGE_BREAK, index),
             Self::Reference(index) => (REFERENCE, index),
         };
         format!("{prefix}{kind}{index}{MARKER_END}")
@@ -895,6 +966,16 @@ enum Closing {
     Renamed(String),
 }
 
+/// Where a comment range whose start was met stands.
+#[derive(Clone, Copy)]
+enum Range {
+    /// Its start waits for a run to go before, continuing the [`Break`] of the index given.
+    Waiting(Option<usize>),
+    Shown,
+    /// It went past the end of a paragraph, at the [`Break`] of this index.
+    Paused(usize),
+}
+
 struct Open {
     closing: Closing,
     /// Whether the element holds runs inside a paragraph.
@@ -919,6 +1000,9 @@ struct Rewriter<'c> {
     pending: Vec<Marker>,
     /// Markers met inside a run, which go after it.
     after_run: Vec<Marker>,
+    /// The comment ranges started and not yet ended.
+    ranges: Vec<(usize, Range)>,
+    breaks: Vec<Break>,
 }
 
 impl<'c> Rewriter<'c> {
@@ -935,6 +1019,8 @@ impl<'c> Rewriter<'c> {
             prefix: None,
             pending: Vec::new(),
             after_run: Vec::new(),
+            ranges: Vec::new(),
+            breaks: Vec::new(),
         }
     }
 
@@ -963,6 +1049,12 @@ impl<'c> Rewriter<'c> {
         let closing = match local.as_str() {
             PARAGRAPH => {
                 self.paragraphs += 1;
+                for (comment, range) in &mut self.ranges {
+                    if let Range::Paused(at) = *range {
+                        self.pending.push(Marker::RangeStart(*comment));
+                        *range = Range::Waiting(Some(at));
+                    }
+                }
                 Closing::Paragraph
             }
             RUN => {
@@ -990,7 +1082,7 @@ impl<'c> Rewriter<'c> {
                 }
                 self.note_formatting(local);
                 if let Some(marker) = self.range(local, &element)? {
-                    self.place(marker)?;
+                    self.meet(marker)?;
                 }
                 Closing::Plain
             }
@@ -1028,7 +1120,7 @@ impl<'c> Rewriter<'c> {
                     ..
                 }),
             ) => self.after_run.push(marker),
-            (Some(marker), _) => self.place(marker)?,
+            (Some(marker), _) => self.meet(marker)?,
             (None, _) => {}
         }
         Ok(())
@@ -1059,6 +1151,7 @@ impl<'c> Rewriter<'c> {
             }
             Closing::Paragraph => {
                 self.paragraphs -= 1;
+                self.end_paragraph()?;
                 self.write(Event::End(element))
             }
             Closing::Plain => self.write(Event::End(element)),
@@ -1094,20 +1187,87 @@ impl<'c> Rewriter<'c> {
         }
     }
 
-    /// Writes `marker` where a run may go, or keeps it for the next run.
-    fn place(&mut self, marker: Marker) -> Result<(), OfficeError> {
-        match self.paragraphs > 0 && self.open.last().is_some_and(|open| open.holds_runs) {
-            true => self.write_marker(marker),
-            false => {
-                self.pending.push(marker);
+    /// Places the comment range start or end `marker`, keeping track of the range so that it
+    /// pauses at the end of each paragraph it goes past.
+    fn meet(&mut self, marker: Marker) -> Result<(), OfficeError> {
+        let Marker::RangeEnd(comment) = marker else {
+            let placed = self.place(marker)?;
+            if let Marker::RangeStart(comment) = marker {
+                let range = match placed {
+                    true => Range::Shown,
+                    false => Range::Waiting(None),
+                };
+                self.ranges.push((comment, range));
+            }
+            return Ok(());
+        };
+        let Some(at) = self.ranges.iter().position(|(open, _)| *open == comment) else {
+            return self.place(marker).map(drop);
+        };
+        let resumes = match self.ranges.remove(at).1 {
+            Range::Shown => None,
+            Range::Paused(at) => Some(at),
+            Range::Waiting(resumes) => {
+                self.pending
+                    .retain(|pending| *pending != Marker::RangeStart(comment));
+                resumes
+            }
+        };
+        match resumes {
+            Some(at) => {
+                self.breaks[at].ends = true;
                 Ok(())
             }
+            None => self.place(marker).map(drop),
         }
+    }
+
+    /// Writes `marker` where a run may go, or keeps it for the next run, saying whether it wrote
+    /// it.
+    fn place(&mut self, marker: Marker) -> Result<bool, OfficeError> {
+        let placed = self.paragraphs > 0 && self.open.last().is_some_and(|open| open.holds_runs);
+        match placed {
+            true => self.write_marker(marker)?,
+            false => self.pending.push(marker),
+        }
+        Ok(placed)
     }
 
     fn flush_pending(&mut self) -> Result<(), OfficeError> {
         for marker in mem::take(&mut self.pending) {
             self.write_marker(marker)?;
+            if let Marker::RangeStart(comment) = marker {
+                for (open, range) in &mut self.ranges {
+                    if *open == comment && matches!(range, Range::Waiting(_)) {
+                        *range = Range::Shown;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes what must go before the end of a paragraph: the markers kept for a run that are no
+    /// range's start, and a break for each range shown in it.
+    fn end_paragraph(&mut self) -> Result<(), OfficeError> {
+        let (starts, kept): (Vec<Marker>, Vec<Marker>) = mem::take(&mut self.pending)
+            .into_iter()
+            .partition(|marker| matches!(marker, Marker::RangeStart(_)));
+        self.pending = starts;
+        for marker in kept {
+            self.write_marker(marker)?;
+        }
+        for index in 0..self.ranges.len() {
+            let (comment, Range::Shown) = self.ranges[index] else {
+                continue;
+            };
+            let at = self.breaks.len();
+            self.breaks.push(Break {
+                comment,
+                ends: false,
+            });
+            self.write_marker(Marker::RangeBreak(at))?;
+            self.ranges[index].1 = Range::Paused(at);
         }
         Ok(())
     }
