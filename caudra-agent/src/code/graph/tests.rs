@@ -1,0 +1,455 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value as Json, json};
+use tempfile::TempDir;
+use test_case::test_case;
+
+use super::engine::{ANSWER_BYTES, GraphEngine, LIMITS, Loaded, memory_for};
+use super::protocol::{
+    Answer, Evidence, Find, Identity, Neighbors, Page, Patch, PatchOp, Read, Request, View, Window,
+};
+use super::*;
+use crate::engine::frame;
+use crate::engine::session::{Launch, SessionEngine};
+
+const EARLY: &str = "2025-03-01";
+const PERSON: &str = "t:local/Person";
+const AMBIGUOUS: &str = "Person";
+const ADA: &str = "o_ada";
+const ACME: &str = "o_acme";
+const ADA_AT_ACME: &str = "l_ada_acme";
+const EARLY_CLAIM: &str = "c_early";
+const LATE_CLAIM: &str = "c_late";
+const LATE_NOTE: &str = "n_late";
+const WRITER: &str = "user";
+const GRAPH_FILE: &str = "people.cgraph";
+const OTHER_FILE: &str = "other.cgraph";
+const PADDING_BYTES: usize = 4 * 1024;
+const PADDED_OBJECTS: usize = 150;
+/// People, two `Person` types, and what was known about Ada before and after June 2025.
+const GRAPH: &str = r#"{"cgraph":0,"id":"people"}
+{"kind":"type","id":"t:local/Person","label":"Person","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"type","id":"t:other/Person","label":"Person","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"type","id":"t:local/Company","label":"Company","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"link_type","id":"lt:local/works_at","label":"works at","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"prop","id":"p:local/role","datatype":"string","label":"role","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"source","id":"s_web","title":"Early page","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"source","id":"s_late","title":"Late page","recorded_at":"2025-06-01T00:00:00Z","recorded_by":"user"}
+{"kind":"object","id":"o_acme","label":"Acme","types":["t:local/Company"],"recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"object","id":"o_ada","label":"Ada","types":["t:local/Person"],"recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"object","id":"o_bob","label":"Bob","types":["t:local/Person"],"recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"object","id":"o_cy","label":"Cy","types":["t:local/Person"],"recorded_at":"2025-06-01T00:00:00Z","recorded_by":"user"}
+{"kind":"link","id":"l_ada_acme","from":"o_ada","to":"o_acme","type":"lt:local/works_at","evidence":[{"source":"s_web","selector":{"exact":"Ada works at Acme"}},{"source":"s_late","selector":{"exact":"Ada leads at Acme"}}],"recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"link","id":"l_bob_acme","from":"o_bob","to":"o_acme","type":"lt:local/works_at","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"link","id":"l_cy_acme","from":"o_cy","to":"o_acme","type":"lt:local/works_at","recorded_at":"2025-06-01T00:00:00Z","recorded_by":"user"}
+{"kind":"claim","id":"c_early","subject":"o_ada","predicate":"p:local/role","value":"engineer","source":"s_web","selector":{"exact":"Ada is an engineer"},"recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"claim","id":"c_late","subject":"o_ada","predicate":"p:local/role","value":"lead","source":"s_late","selector":{"exact":"Ada leads"},"supersedes":["c_early"],"recorded_at":"2025-06-01T00:00:00Z","recorded_by":"user"}
+{"kind":"note","id":"n_late","author":"user","body":"Ada was promoted.","targets":["o_ada"],"recorded_at":"2025-06-01T00:00:00Z","recorded_by":"user"}
+"#;
+
+fn identity(bytes: &[u8]) -> Identity {
+    Identity {
+        sha256: sha256(bytes),
+        stamp: frame::stamp().to_owned(),
+        embedding: None,
+    }
+}
+
+fn load(text: &str) -> Loaded {
+    let bytes = text.as_bytes().to_vec();
+    GraphEngine::load(identity(&bytes), vec![bytes]).unwrap()
+}
+
+fn ask(state: &mut Loaded, read: Read) -> Result<Answer, GraphError> {
+    GraphEngine::handle(state, Request::Read(read), Vec::new(), LIMITS.time)
+        .map(|(answer, _)| answer)
+}
+
+fn early() -> View {
+    View {
+        known_at: Some(EARLY.to_owned()),
+        ..View::default()
+    }
+}
+
+fn find_people(view: View, window: Window) -> Read {
+    Read::Find(Find {
+        type_name: Some(PERSON.to_owned()),
+        view,
+        window,
+        ..Find::default()
+    })
+}
+
+fn ids(page: &Page<protocol::Found>) -> Vec<&str> {
+    page.items
+        .iter()
+        .filter_map(|found| found.record["id"].as_str())
+        .collect()
+}
+
+fn records(answer: Answer) -> Page<protocol::Found> {
+    match answer {
+        Answer::Records { page, .. } => page,
+        other => panic!("not records: {other:?}"),
+    }
+}
+
+fn never() -> Stop {
+    Arc::new(|| false)
+}
+
+#[test_case(View::default(), Window { limit: 1, offset: 0 }, 3, &["o_ada"], true ; "everything_first_page")]
+#[test_case(early(), Window { limit: 1, offset: 0 }, 2, &["o_ada"], true ; "early_first_page")]
+#[test_case(early(), Window { limit: 1, offset: 1 }, 2, &["o_bob"], false ; "early_last_page")]
+fn a_find_counts_and_pages_what_its_view_shows(
+    view: View,
+    window: Window,
+    total: usize,
+    shown: &[&str],
+    truncated: bool,
+) {
+    let mut state = load(GRAPH);
+    let page = records(ask(&mut state, find_people(view, window)).unwrap());
+    assert_eq!(
+        (page.total, ids(&page), page.truncated),
+        (total, shown.to_vec(), truncated)
+    );
+}
+
+#[test_case(View::default(), 3 ; "everything")]
+#[test_case(early(), 2 ; "early")]
+fn neighbors_count_only_links_their_view_shows(view: View, total: usize) {
+    let mut state = load(GRAPH);
+    let read = Read::Neighbors(Neighbors {
+        ids: vec![ACME.to_owned()],
+        via: Vec::new(),
+        direction: protocol::Direction::Both,
+        depth: 1,
+        view,
+        window: Window::default(),
+    });
+    match ask(&mut state, read).unwrap() {
+        Answer::Hops(page) => assert_eq!((page.total, page.items.len()), (total, total)),
+        other => panic!("not hops: {other:?}"),
+    }
+}
+
+/// What backs Ada and her link, as `(kind, record)` pairs: quotes by their source.
+fn backing(view: View, id: &str) -> Vec<(&'static str, String)> {
+    let mut state = load(GRAPH);
+    let read = Read::Evidence {
+        ids: vec![id.to_owned()],
+        predicate: None,
+        view,
+        window: Window::default(),
+    };
+    let Answer::Evidence(page) = ask(&mut state, read).unwrap() else {
+        panic!("not evidence");
+    };
+    page.items
+        .into_iter()
+        .map(|evidence| match evidence {
+            Evidence::Link { source, .. } => ("quote", source["id"].to_string()),
+            Evidence::Claim { claim, .. } => ("claim", claim["id"].to_string()),
+            Evidence::Note { note, .. } => ("note", note["id"].to_string()),
+        })
+        .collect()
+}
+
+#[test_case(View::default(), ADA, &[("claim", LATE_CLAIM), ("note", LATE_NOTE)] ; "object_now")]
+#[test_case(early(), ADA, &[("claim", EARLY_CLAIM)] ; "object_early")]
+#[test_case(View::default(), ADA_AT_ACME, &[("quote", "s_web"), ("quote", "s_late")] ; "link_now")]
+#[test_case(early(), ADA_AT_ACME, &[("quote", "s_web")] ; "link_early")]
+fn evidence_recorded_after_known_at_stays_hidden(
+    view: View,
+    id: &str,
+    expected: &[(&'static str, &str)],
+) {
+    let expected: Vec<(&str, String)> = expected
+        .iter()
+        .map(|(kind, id)| (*kind, Json::from(*id).to_string()))
+        .collect();
+    assert_eq!(backing(view, id), expected);
+}
+
+#[test]
+fn an_ambiguous_type_label_is_refused_with_its_candidates() {
+    let mut state = load(GRAPH);
+    let read = Read::Find(Find {
+        type_name: Some(AMBIGUOUS.to_owned()),
+        ..Find::default()
+    });
+    assert_eq!(
+        ask(&mut state, read),
+        Err(GraphError::Ambiguous {
+            what: "type".to_owned(),
+            name: AMBIGUOUS.to_owned(),
+            candidates: vec![PERSON.to_owned(), "t:other/Person".to_owned()],
+        })
+    );
+}
+
+#[test_case("INSERT (:Object {id: 'o_new'})" ; "insert")]
+#[test_case("MATCH (n:Object) SET n.label = 'x'" ; "set")]
+#[test_case("MATCH (n:Object) DETACH DELETE n" ; "delete")]
+fn a_gql_write_is_refused(gql: &str) {
+    let mut state = load(GRAPH);
+    let read = Read::Query {
+        gql: gql.to_owned(),
+        params: Map::new(),
+    };
+    assert_eq!(ask(&mut state, read), Err(GraphError::ReadOnly));
+}
+
+#[test]
+fn a_page_past_the_answer_cap_is_cut_short() {
+    let padding = "x".repeat(PADDING_BYTES);
+    let objects: String = (0..PADDED_OBJECTS)
+        .map(|index| {
+            format!(r#"{{"kind":"object","id":"o_{index:03}","label":"{padding}"}}"#) + "\n"
+        })
+        .collect();
+    let mut state = load(&format!("{{\"cgraph\":0}}\n{objects}"));
+    let read = Read::Find(Find {
+        window: Window {
+            limit: PADDED_OBJECTS,
+            offset: 0,
+        },
+        ..Find::default()
+    });
+    let answer = ask(&mut state, read).unwrap();
+    assert!(serde_json::to_vec(&answer).unwrap().len() <= ANSWER_BYTES);
+    let page = records(answer);
+    assert!(page.items.len() < PADDED_OBJECTS, "{}", page.items.len());
+    assert_eq!((page.total, page.truncated), (PADDED_OBJECTS, true));
+}
+
+#[test]
+fn memory_grows_with_the_file_up_to_the_engines_cap() {
+    assert!(memory_for(0) < memory_for(1_000_000));
+    assert_eq!(
+        memory_for(caudra_graph::SIZE_CAP_BYTES as u64 * 10),
+        LIMITS.memory
+    );
+}
+
+/// A clock that moves only when a test moves it.
+struct FakeClock(Mutex<Instant>);
+
+impl FakeClock {
+    fn advance(&self, by: Duration) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) += by;
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Instant {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn registry(budget: u64, clock: Arc<FakeClock>) -> Arc<Graphs> {
+    Arc::new(Graphs::new(Options {
+        launch: Launch::InProcess,
+        budget,
+        clock,
+        ..Options::default()
+    }))
+}
+
+fn graph_file(directory: &TempDir, name: &str, text: &str) -> PathBuf {
+    let path = directory.path().join(name);
+    fs::write(&path, text).unwrap();
+    path
+}
+
+fn stats(graph: &Graph) -> Result<protocol::Stats, GraphError> {
+    match smol::block_on(graph.read(Read::Stats, never()))? {
+        Answer::Stats(stats) => Ok(stats),
+        other => panic!("not stats: {other:?}"),
+    }
+}
+
+fn upsert(id: &str, fields: Json) -> PatchOp {
+    let Json::Object(fields) = fields else {
+        panic!("fields must be an object");
+    };
+    PatchOp::Upsert {
+        kind: None,
+        id: Some(id.to_owned()),
+        fields,
+    }
+}
+
+fn patch(graph: &Graph, base: &str, ops: Vec<PatchOp>) -> Result<protocol::Patched, GraphError> {
+    let patch = Patch {
+        base: base.to_owned(),
+        ops,
+        writer: WRITER.to_owned(),
+    };
+    smol::block_on(graph.patch(patch, never()))
+}
+
+/// What a fixed set of reads answers, for comparing two engines.
+fn survey(graph: &Graph) -> Vec<Answer> {
+    let reads = [
+        Read::Stats,
+        find_people(View::default(), Window::default()),
+        Read::Neighbors(Neighbors {
+            ids: vec![ACME.to_owned()],
+            via: vec!["works at".to_owned()],
+            direction: protocol::Direction::In,
+            depth: 1,
+            view: View::default(),
+            window: Window::default(),
+        }),
+        Read::Find(Find {
+            text: Some("Dan".to_owned()),
+            ..Find::default()
+        }),
+    ];
+    reads
+        .into_iter()
+        .map(|read| smol::block_on(graph.read(read, never())).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_patched_engine_answers_as_one_loaded_from_the_written_file() {
+    let directory = TempDir::new().unwrap();
+    let path = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let clock = Arc::new(FakeClock(Mutex::new(Instant::now())));
+    let graphs = registry(BUDGET, clock.clone());
+    let graph = smol::block_on(graphs.open(&path)).unwrap();
+    let base = stats(&graph).unwrap().sha256;
+    let patched = patch(
+        &graph,
+        &base,
+        vec![
+            upsert("o_dan", json!({"label": "Dan", "types": [PERSON]})),
+            upsert(
+                "l_dan_acme",
+                json!({"from": "o_dan", "to": ACME, "type": "lt:local/works_at"}),
+            ),
+            upsert(ADA, json!({"label": "Ada Lovelace"})),
+        ],
+    )
+    .unwrap();
+    assert_eq!(patched.written, ["o_dan", "l_dan_acme", ADA]);
+    assert_eq!(patched.sha256, sha256(&fs::read(&path).unwrap()));
+    assert!(graphs.is_loaded(&path));
+    let fresh = registry(BUDGET, clock);
+    let reloaded = smol::block_on(fresh.open(&path)).unwrap();
+    assert_eq!(survey(&graph), survey(&reloaded));
+    assert_eq!(stats(&graph).unwrap().sha256, patched.sha256);
+}
+
+#[test]
+fn a_patch_from_an_old_base_is_refused_with_the_current_one() {
+    let directory = TempDir::new().unwrap();
+    let path = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let graphs = registry(BUDGET, Arc::new(FakeClock(Mutex::new(Instant::now()))));
+    let graph = smol::block_on(graphs.open(&path)).unwrap();
+    let base = graph.sha256().to_owned();
+    let first = patch(
+        &graph,
+        &base,
+        vec![upsert("o_dan", json!({"label": "Dan"}))],
+    )
+    .unwrap();
+    assert_eq!(
+        patch(
+            &graph,
+            &base,
+            vec![upsert("o_eve", json!({"label": "Eve"}))]
+        ),
+        Err(GraphError::StaleBase {
+            base,
+            current: first.sha256,
+        })
+    );
+}
+
+#[test_case(vec![upsert(EARLY_CLAIM, json!({"value": "boss"}))], GraphError::Immutable { id: EARLY_CLAIM.to_owned(), kind: "claim".to_owned() } ; "a_claim_is_never_edited")]
+#[test_case(vec![PatchOp::Remove { id: LATE_NOTE.to_owned() }], GraphError::Immutable { id: LATE_NOTE.to_owned(), kind: "note".to_owned() } ; "a_note_is_never_removed")]
+#[test_case(vec![PatchOp::Remove { id: "o_nobody".to_owned() }], GraphError::UnknownId("o_nobody".to_owned()) ; "an_unknown_record_is_not_removed")]
+#[test_case(vec![upsert(ADA, json!({"kind": "link"}))], GraphError::BadRecord { id: ADA.to_owned(), reason: "field \"kind\" is reserved".to_owned() } ; "a_reserved_field_is_named")]
+fn a_patch_that_breaks_a_rule_is_refused_and_writes_nothing(
+    ops: Vec<PatchOp>,
+    refused: GraphError,
+) {
+    let directory = TempDir::new().unwrap();
+    let path = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let graphs = registry(BUDGET, Arc::new(FakeClock(Mutex::new(Instant::now()))));
+    let graph = smol::block_on(graphs.open(&path)).unwrap();
+    assert_eq!(patch(&graph, graph.sha256(), ops), Err(refused));
+    assert_eq!(fs::read_to_string(&path).unwrap(), GRAPH);
+}
+
+#[test]
+fn a_patch_leaving_a_dangling_link_is_refused_as_invalid() {
+    let directory = TempDir::new().unwrap();
+    let path = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let graphs = registry(BUDGET, Arc::new(FakeClock(Mutex::new(Instant::now()))));
+    let graph = smol::block_on(graphs.open(&path)).unwrap();
+    let ops = vec![PatchOp::Remove {
+        id: ACME.to_owned(),
+    }];
+    assert!(matches!(
+        patch(&graph, graph.sha256(), ops),
+        Err(GraphError::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_file_changed_on_disk_is_loaded_again_once_opened_again() {
+    let directory = TempDir::new().unwrap();
+    let path = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let graphs = registry(BUDGET, Arc::new(FakeClock(Mutex::new(Instant::now()))));
+    let graph = smol::block_on(graphs.open(&path)).unwrap();
+    let before = stats(&graph).unwrap();
+    let changed = GRAPH.replace("\"Bob\"", "\"Robert\"");
+    fs::write(&path, &changed).unwrap();
+    let reopened = smol::block_on(graphs.open(&path)).unwrap();
+    assert_eq!(stats(&graph), Err(GraphError::Changed));
+    let after = stats(&reopened).unwrap();
+    assert_eq!(after.sha256, sha256(changed.as_bytes()));
+    assert_ne!(after.sha256, before.sha256);
+}
+
+#[test]
+fn an_engine_idle_past_the_idle_time_is_ended() {
+    let directory = TempDir::new().unwrap();
+    let path = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let clock = Arc::new(FakeClock(Mutex::new(Instant::now())));
+    let graphs = registry(BUDGET, clock.clone());
+    let graph = smol::block_on(graphs.open(&path)).unwrap();
+    stats(&graph).unwrap();
+    graphs.sweep();
+    assert!(graphs.is_loaded(&path));
+    clock.advance(IDLE_TIME);
+    graphs.sweep();
+    assert!(!graphs.is_loaded(&path));
+    stats(&graph).unwrap();
+    assert!(graphs.is_loaded(&path));
+}
+
+#[test]
+fn the_least_recently_used_engine_makes_room_for_another() {
+    let directory = TempDir::new().unwrap();
+    let first = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let second = graph_file(&directory, OTHER_FILE, GRAPH);
+    let clock = Arc::new(FakeClock(Mutex::new(Instant::now())));
+    let graphs = registry(memory_for(GRAPH.len() as u64), clock.clone());
+    let one = smol::block_on(graphs.open(&first)).unwrap();
+    let other = smol::block_on(graphs.open(&second)).unwrap();
+    stats(&one).unwrap();
+    clock.advance(Duration::from_secs(1));
+    stats(&other).unwrap();
+    assert!(!graphs.is_loaded(&first));
+    assert!(graphs.is_loaded(&second));
+}

@@ -33,6 +33,7 @@ pub(crate) type Properties = HashMap<PropertyKey, Cell>;
 /// every unchanged record the same way.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Naming {
+    types: HashMap<String, String>,
     labels: HashMap<String, Vec<String>>,
     link_types: HashMap<String, String>,
     props: HashMap<String, String>,
@@ -83,6 +84,7 @@ impl Naming {
             })
             .collect();
         Self {
+            types: type_names,
             labels,
             link_types: assign(&link_types, &HashSet::new()),
             props: assign(&props, &fields),
@@ -104,6 +106,17 @@ impl Naming {
 
     pub(crate) fn link_type<'a>(&'a self, id: &'a str) -> &'a str {
         self.link_types.get(id).map_or(id, String::as_str)
+    }
+
+    /// The name GQL reads a type, link type or prop by, when the document has one of that id.
+    pub(crate) fn name(&self, kind: &Kind, id: &str) -> Option<&str> {
+        let names = match kind {
+            Kind::Type => &self.types,
+            Kind::LinkType => &self.link_types,
+            Kind::Prop => &self.props,
+            _ => return None,
+        };
+        names.get(id).map(String::as_str)
     }
 
     pub(crate) fn properties(&self, record: &Record) -> Properties {

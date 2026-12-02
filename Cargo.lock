@@ -1174,6 +1174,8 @@ dependencies = [
  "caudra-emil",
  "caudra-engine",
  "caudra-files",
+ "caudra-graph",
+ "caudra-graph-index",
  "caudra-knowledge-work",
  "caudra-language",
  "caudra-mattpocock",

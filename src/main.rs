@@ -21,6 +21,7 @@ use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use caudra_agent::code::graph::engine as graph_engine;
 use caudra_agent::code::office::engine as office_engine;
 use caudra_agent::code::pdf::engine as pdf_engine;
 use caudra_agent::code::sheet::engine as sheet_engine;
@@ -67,6 +68,7 @@ fn main() -> ExitCode {
         .or_else(pdf_engine::run_if_asked)
         .or_else(office_engine::run_if_asked)
         .or_else(git_engine::run_if_asked)
+        .or_else(graph_engine::run_if_asked)
     {
         return code;
     }

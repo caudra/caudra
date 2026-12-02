@@ -69,6 +69,12 @@ impl GrafeoIndex {
         self.naming.link_type(id)
     }
 
+    /// The name a GQL query reads the type, link type or prop `id` by, quoted in backticks
+    /// when it is a full id.
+    pub fn gql_name(&self, kind: &Kind, id: &str) -> Option<&str> {
+        self.naming.name(kind, id)
+    }
+
     fn empty(naming: Naming) -> Result<Self, IndexError> {
         Ok(Self {
             graph: database()?,

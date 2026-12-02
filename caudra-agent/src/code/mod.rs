@@ -11,6 +11,7 @@ pub mod declarations;
 pub mod drawing;
 pub mod editors;
 pub mod gateway;
+pub mod graph;
 pub mod history;
 pub mod hosted;
 pub mod js;
