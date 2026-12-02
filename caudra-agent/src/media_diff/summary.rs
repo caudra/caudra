@@ -61,16 +61,46 @@ pub struct SheetSummary {
     pub listed: Vec<DiffCell>,
 }
 
-/// Two workbooks compared, as the sheet engine sends it back: each sheet that changed, with no
-/// more cells listed than a summary shows, each text in them capped.
+/// Two workbooks compared, as the sheet engine sends it back: the first [`MAX_LINES`] sheets that
+/// changed, with no more cells listed than a summary shows, each text in them capped, and what
+/// every changed sheet amounts to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BookComparison {
     pub sheets: Vec<SheetSummary>,
+    pub totals: BookTotals,
 }
 
-/// `diffs` with only the sheets that changed, and no more cells listed than a summary lists.
+/// What every changed sheet of a workbook amounts to, those past the first [`MAX_LINES`]
+/// included.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BookTotals {
+    pub sheets: usize,
+    pub cells: usize,
+    pub formats: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub renamed: usize,
+}
+
+impl BookTotals {
+    fn add(&mut self, counts: &SheetCounts) {
+        self.sheets += 1;
+        self.cells += counts.cells;
+        self.formats += counts.formats;
+        match counts.status {
+            SheetStatus::Added => self.added += 1,
+            SheetStatus::Removed => self.removed += 1,
+            SheetStatus::Renamed => self.renamed += 1,
+            SheetStatus::Changed => {}
+        }
+    }
+}
+
+/// `diffs` with only the sheets that changed, no more of them than a summary has lines, and no
+/// more cells listed than a summary lists.
 pub fn compacted(diffs: Vec<SheetDiff>) -> BookComparison {
     let mut left = MAX_LINES;
+    let mut totals = BookTotals::default();
     let sheets = diffs
         .into_iter()
         .filter_map(|diff| {
@@ -112,6 +142,10 @@ pub fn compacted(diffs: Vec<SheetDiff>) -> BookComparison {
             if unchanged {
                 return None;
             }
+            totals.add(&counts);
+            if totals.sheets > MAX_LINES {
+                return None;
+            }
             let listed: Vec<DiffCell> =
                 diff.cells.into_iter().take(left).map(capped_cell).collect();
             left -= listed.len();
@@ -122,7 +156,7 @@ pub fn compacted(diffs: Vec<SheetDiff>) -> BookComparison {
             })
         })
         .collect();
-    BookComparison { sheets }
+    BookComparison { sheets, totals }
 }
 
 fn capped_cell(mut cell: DiffCell) -> DiffCell {
@@ -141,44 +175,61 @@ fn capped_cell(mut cell: DiffCell) -> DiffCell {
     cell
 }
 
-/// Lines a summary lists, up to [`MAX_LINES`] and [`MAX_BYTES`], and how many changes it left
-/// out.
+/// Lines a summary lists under its heading, up to [`MAX_LINES`] and [`MAX_BYTES`], and how many
+/// changes and sheets it left out.
 struct Lines {
     text: String,
+    lines: usize,
     listed: usize,
+    headed: usize,
     full: bool,
+}
+
+/// What a line of a summary tells.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Change,
+    Sheet,
 }
 
 impl Lines {
     fn new(heading: String) -> Self {
         Self {
             text: heading,
+            lines: 0,
             listed: 0,
+            headed: 0,
             full: false,
         }
     }
 
-    /// Adds `line`, a change when `change`, unless the summary is full; once a line does not fit,
-    /// no later one is added.
-    fn push(&mut self, line: &str, change: bool) -> bool {
+    /// Adds `line` unless the summary is full; once a line does not fit, no later one is added.
+    fn push(&mut self, line: &str, told: Line) -> bool {
         self.full = self.full
-            || self.listed >= MAX_LINES
+            || self.lines >= MAX_LINES
             || self.text.len() + 1 + line.len() + MORE_RESERVE > MAX_BYTES;
         if !self.full {
             self.text.push('\n');
             self.text.push_str(line);
-            self.listed += usize::from(change);
+            self.lines += 1;
+            self.listed += usize::from(told == Line::Change);
+            self.headed += usize::from(told == Line::Sheet);
         }
         !self.full
     }
 
-    fn finish(mut self, total: usize) -> String {
-        let more = total.saturating_sub(self.listed);
-        if more > 0 {
-            self.text.push_str(&format!(
-                "\n… {more} more {}",
-                plural(more, "change", "changes")
-            ));
+    /// The summary, ending with how many of `changes` and `sheets` it left out.
+    fn finish(mut self, changes: usize, sheets: usize) -> String {
+        let left: Vec<String> = [
+            (changes.saturating_sub(self.listed), "change", "changes"),
+            (sheets.saturating_sub(self.headed), "sheet", "sheets"),
+        ]
+        .into_iter()
+        .filter(|(more, ..)| *more > 0)
+        .map(|(more, one, many)| format!("{more} more {}", plural(more, one, many)))
+        .collect();
+        if !left.is_empty() {
+            self.text.push_str(&format!("\n… {}", left.join(", ")));
         }
         self.text
     }
@@ -217,12 +268,12 @@ pub(super) fn drawing(changes: &DrawingChanges) -> Summary {
         });
     let mut lines = Lines::new(format!("Drawing: {}{canvas}. {DATA_NOTE}", said.join(", ")));
     for change in &changes.changes {
-        if !lines.push(&element_line(change), true) {
+        if !lines.push(&element_line(change), Line::Change) {
             break;
         }
     }
     Summary {
-        text: lines.finish(changes.changes.len()),
+        text: lines.finish(changes.changes.len(), 0),
         counts: Counts::Drawing(counts),
     }
 }
@@ -285,24 +336,16 @@ fn detail_text(detail: &Detail) -> String {
 }
 
 pub(super) fn workbook(comparison: &BookComparison) -> Summary {
-    let sheets: Vec<SheetCounts> = comparison
-        .sheets
-        .iter()
-        .map(|sheet| sheet.counts.clone())
-        .collect();
-    let count = |status: SheetStatus| sheets.iter().filter(|sheet| sheet.status == status).count();
-    let cells: usize = sheets.iter().map(|sheet| sheet.cells).sum();
-    let formats: usize = sheets.iter().map(|sheet| sheet.formats).sum();
+    let totals = &comparison.totals;
     let mut said = Vec::new();
-    if cells > 0 {
-        said.push(plural_count(cells, "cell changed", "cells changed"));
+    if totals.cells > 0 {
+        said.push(plural_count(totals.cells, "cell changed", "cells changed"));
     }
-    for (status, words) in [
-        (SheetStatus::Added, "added"),
-        (SheetStatus::Removed, "removed"),
-        (SheetStatus::Renamed, "renamed"),
+    for (count, words) in [
+        (totals.added, "added"),
+        (totals.removed, "removed"),
+        (totals.renamed, "renamed"),
     ] {
-        let count = count(status);
         if count > 0 {
             said.push(format!(
                 "{} {words}",
@@ -310,15 +353,15 @@ pub(super) fn workbook(comparison: &BookComparison) -> Summary {
             ));
         }
     }
-    if formats > 0 {
+    if totals.formats > 0 {
         said.push(format!(
             "{} format only",
-            plural_count(formats, "cell changed", "cells changed")
+            plural_count(totals.formats, "cell changed", "cells changed")
         ));
     }
-    if said.is_empty() && !sheets.is_empty() {
+    if said.is_empty() && totals.sheets > 0 {
         said.push(plural_count(
-            sheets.len(),
+            totals.sheets,
             "sheet changed",
             "sheets changed",
         ));
@@ -328,18 +371,25 @@ pub(super) fn workbook(comparison: &BookComparison) -> Summary {
     }
     let mut lines = Lines::new(format!("Workbook: {}. {DATA_NOTE}", said.join(", ")));
     'sheets: for sheet in &comparison.sheets {
-        if !lines.push(&sheet_line(sheet), false) {
+        if !lines.push(&sheet_line(sheet), Line::Sheet) {
             break;
         }
         for cell in &sheet.listed {
-            if !lines.push(&format!("{INDENT}{}", cell_line(cell)), true) {
+            if !lines.push(&format!("{INDENT}{}", cell_line(cell)), Line::Change) {
                 break 'sheets;
             }
         }
     }
     Summary {
-        text: lines.finish(cells),
-        counts: Counts::Workbook { sheets },
+        text: lines.finish(totals.cells, totals.sheets),
+        counts: Counts::Workbook {
+            sheets: comparison
+                .sheets
+                .iter()
+                .map(|sheet| sheet.counts.clone())
+                .collect(),
+            more_sheets: totals.sheets.saturating_sub(comparison.sheets.len()),
+        },
     }
 }
 

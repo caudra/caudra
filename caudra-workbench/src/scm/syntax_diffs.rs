@@ -4,22 +4,46 @@
 //! worked out for.
 
 use std::iter;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use smol::channel::{self, Receiver, Sender};
 use tracing::error;
 
 use super::diff::{DiffRow, DiffSides};
-use super::media::MediaJob;
+use super::media::{self, MediaJob};
 
 const THREAD_NAME: &str = "workbench-diff";
+/// The most bytes of summary sides the queue holds. A summary that would pass it, with others
+/// queued, lands as busy instead of holding its sides.
+const MAX_QUEUED_MEDIA_BYTES: usize = 64 * 1024 * 1024;
 
 struct DiffJob {
     token: u64,
     path: String,
     title: String,
     sides: DiffSides,
-    media: Option<MediaJob>,
+    media: Option<QueuedMedia>,
+}
+
+/// A summary as queued: its sides, which count toward [`MAX_QUEUED_MEDIA_BYTES`] until the job
+/// ends, or none when they did not fit.
+enum QueuedMedia {
+    Held(MediaJob, Held),
+    Busy,
+}
+
+/// Bytes counted toward [`MAX_QUEUED_MEDIA_BYTES`], given back when dropped.
+struct Held {
+    bytes: usize,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.queued.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 impl DiffJob {
@@ -30,7 +54,10 @@ impl DiffJob {
             title: diff.titled(self.title),
             rows: diff.rows,
             line_reason: diff.line_reason,
-            summary: self.media.map(|media| media.rows(&self.path)),
+            summary: self.media.map(|queued| match queued {
+                QueuedMedia::Held(job, _held) => job.rows(&self.path),
+                QueuedMedia::Busy => media::busy(),
+            }),
         }
     }
 }
@@ -58,6 +85,7 @@ enum Runner {
 pub(crate) struct SyntaxDiffs {
     next_token: u64,
     in_flight: usize,
+    queued_media_bytes: Arc<AtomicUsize>,
     runner: Runner,
     jobs: Sender<DiffJob>,
     landed_tx: Sender<Landed>,
@@ -83,6 +111,7 @@ impl SyntaxDiffs {
         Self {
             next_token: 0,
             in_flight: 0,
+            queued_media_bytes: Arc::default(),
             runner,
             jobs,
             landed_tx,
@@ -92,6 +121,8 @@ impl SyntaxDiffs {
 
     /// Queues the syntax diff of a change titled `title`, and its summary when
     /// `media` is set, and returns the token the tab showing it waits under.
+    /// The summary's sides are dropped at once, and it lands as busy, when the
+    /// queue would hold more than [`MAX_QUEUED_MEDIA_BYTES`] of them.
     pub(crate) fn send(
         &mut self,
         path: &str,
@@ -106,13 +137,33 @@ impl SyntaxDiffs {
             path: path.to_owned(),
             title,
             sides,
-            media,
+            media: media.map(|media| self.hold(media)),
         };
         if self.jobs.try_send(job).is_ok() {
             self.in_flight += 1;
             self.start();
         }
         token
+    }
+
+    fn hold(&self, media: MediaJob) -> QueuedMedia {
+        let bytes = media.bytes();
+        let fits = self
+            .queued_media_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+                (queued == 0 || queued + bytes <= MAX_QUEUED_MEDIA_BYTES).then_some(queued + bytes)
+            })
+            .is_ok();
+        match fits {
+            true => QueuedMedia::Held(
+                media,
+                Held {
+                    bytes,
+                    queued: Arc::clone(&self.queued_media_bytes),
+                },
+            ),
+            false => QueuedMedia::Busy,
+        }
     }
 
     fn start(&mut self) {
@@ -153,5 +204,80 @@ impl SyntaxDiffs {
         };
         let job = queued.try_recv().unwrap();
         self.landed_tx.try_send(job.run()).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::diff::DiffSides;
+    use super::super::media::{BUSY, MediaJob, MediaSummary};
+    use super::{MAX_QUEUED_MEDIA_BYTES, Ordering, SyntaxDiffs};
+    use std::sync::Arc;
+
+    const PATH: &str = "flow.excalidraw";
+    const SUMMARIZED: &str = "summarized";
+
+    struct Fixed;
+
+    impl MediaSummary for Fixed {
+        fn summarizes(&self, _path: &str) -> bool {
+            true
+        }
+
+        fn summarize(
+            &self,
+            _path: &str,
+            _old: Option<&[u8]>,
+            _new: Option<&[u8]>,
+        ) -> Result<String, String> {
+            Ok(SUMMARIZED.to_owned())
+        }
+    }
+
+    /// Opens a summarized diff whose sides hold over half of [`MAX_QUEUED_MEDIA_BYTES`].
+    fn open(diffs: &mut SyntaxDiffs) {
+        let media = MediaJob {
+            summary: Arc::new(Fixed),
+            sides: (Some(vec![0; MAX_QUEUED_MEDIA_BYTES / 2]), Some(vec![1])),
+        };
+        let sides = DiffSides {
+            old: String::new(),
+            new: String::new(),
+        };
+        diffs.send(PATH, String::new(), sides, Some(media));
+    }
+
+    fn summaries(diffs: &mut SyntaxDiffs) -> Vec<String> {
+        diffs
+            .landed()
+            .into_iter()
+            .flat_map(|landed| landed.summary.unwrap_or_default())
+            .map(|row| row.text)
+            .collect()
+    }
+
+    #[test]
+    fn summaries_opened_while_the_worker_is_busy_hold_no_more_than_the_queue_bound() {
+        let mut diffs = SyntaxDiffs::manual();
+
+        for _ in 0..3 {
+            open(&mut diffs);
+        }
+
+        let held = diffs.queued_media_bytes.load(Ordering::Acquire);
+        assert!(held <= MAX_QUEUED_MEDIA_BYTES, "{held}");
+        for _ in 0..3 {
+            diffs.finish_next();
+        }
+        let landed = summaries(&mut diffs);
+        assert_eq!(landed[0], SUMMARIZED);
+        assert!(
+            landed[1..].iter().all(|row| row.ends_with(BUSY)),
+            "{landed:?}"
+        );
+        assert_eq!(diffs.queued_media_bytes.load(Ordering::Acquire), 0);
+        open(&mut diffs);
+        diffs.finish_next();
+        assert_eq!(summaries(&mut diffs), [SUMMARIZED]);
     }
 }

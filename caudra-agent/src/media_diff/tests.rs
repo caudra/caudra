@@ -415,6 +415,48 @@ fn the_engine_lists_no_more_cells_than_a_summary_shows() {
     assert_eq!(cells, [MAX_LINES, extra]);
 }
 
+/// `added` new sheets of `cells` cells each: the summary's lines, headings included, stay within
+/// [`MAX_LINES`], its records within as many sheets, and its last line counts what it left out.
+#[test_case(MAX_LINES * 3, 0 ; "hundreds_of_empty_sheets")]
+#[test_case(MAX_LINES * 3 / 4, 2 ; "headings_beside_their_cells")]
+fn added_sheets_take_no_more_lines_or_records_than_a_summary_has(added: usize, cells: usize) {
+    let new = vector_book(&Value::Array(
+        (0..added)
+            .map(|index| json!({"name": format!("S{index}"), "rows": [vec!["v"; cells]]}))
+            .collect(),
+    ));
+
+    let summary = summary::workbook(&compacted(compare_books(&[], &new)));
+
+    let lines: Vec<&str> = summary.text.lines().collect();
+    assert!(
+        lines[0].contains(&format!("{added} sheets added")),
+        "{}",
+        lines[0]
+    );
+    assert!(lines.len() <= MAX_LINES + 2, "{}", lines.len());
+    let told = |prefix: &str| lines.iter().filter(|line| line.starts_with(prefix)).count();
+    let left = [
+        (added * cells - told("  "), "changes"),
+        (added - told("Sheet "), "sheets"),
+    ]
+    .into_iter()
+    .filter(|(more, _)| *more > 0)
+    .map(|(more, words)| format!("{more} more {words}"))
+    .collect::<Vec<_>>()
+    .join(", ");
+    assert_eq!(lines.last().unwrap(), &format!("{MORE}{left}"));
+    let Counts::Workbook {
+        sheets,
+        more_sheets,
+    } = &summary.counts
+    else {
+        panic!("{:?}", summary.counts);
+    };
+    assert!(sheets.len() <= MAX_LINES, "{}", sheets.len());
+    assert_eq!(sheets.len() + more_sheets, added);
+}
+
 pub(crate) fn xlsx(cells: &[(i32, i32, &str)]) -> Vec<u8> {
     xlsx_named("Q1", cells)
 }
@@ -443,7 +485,7 @@ fn workbooks_are_read_and_compared_in_the_engine() {
             "  B3: added note",
         ]
     );
-    let Counts::Workbook { sheets } = &summary.counts else {
+    let Counts::Workbook { sheets, .. } = &summary.counts else {
         panic!("{:?}", summary.counts);
     };
     assert_eq!(sheets[0].cells, 3);

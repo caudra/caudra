@@ -13,6 +13,8 @@ test.each<[string, string[], number]>([
   [[HEADING, ...CHANGES.slice(0, 2)].join("\n"), CHANGES.slice(0, 2), 0],
   [[HEADING, ...CHANGES, "… 12 more changes"].join("\n"), CHANGES.slice(0, 3), 14],
   [[HEADING, "one", "… 1 more change"].join("\n"), ["one"], 1],
+  [[HEADING, "one", "… 2 more changes, 300 more sheets"].join("\n"), ["one"], 302],
+  [[HEADING, "one", "… 1 more sheet"].join("\n"), ["one"], 1],
   [HEADING, [], 0],
 ])("a card lists the first changes and counts the rest, those the summary left out included", (summary, lines, more) => {
   expect(cardSummary(summary)).toEqual({ lines, more })

@@ -10,8 +10,9 @@ export type SummaryKind = "drawing" | "workbook"
 /** The most changes a card lists before it counts the rest. */
 export const CARD_SUMMARY_LINES = 3
 const SUMMARY_ROUTE = "/summary"
-/** The line a summary ends with when it left changes out, as in "… 12 more changes". */
-const MORE_LINE = /^… (\d+) more changes?$/
+/** The line a summary ends with when it left changes or sheets out, as in "… 12 more changes" or
+ * "… 12 more changes, 300 more sheets". */
+const MORE_LINE = /^… (\d+) more (?:changes?|sheets?)(?:, (\d+) more sheets?)?$/
 export const mediaSummarySchema = z.object({ text: z.string() })
 
 /** Where the node tells what changed from the stored version `before` to `after`, both of a file of
@@ -28,5 +29,5 @@ export function cardSummary(summary: string, max = CARD_SUMMARY_LINES): { lines:
   const changes = summary.split("\n").slice(1)
   const left = changes.at(-1)?.match(MORE_LINE)
   const listed = left ? changes.slice(0, -1) : changes
-  return { lines: listed.slice(0, max), more: Math.max(0, listed.length - max) + Number(left?.[1] ?? 0) }
+  return { lines: listed.slice(0, max), more: Math.max(0, listed.length - max) + Number(left?.[1] ?? 0) + Number(left?.[2] ?? 0) }
 }

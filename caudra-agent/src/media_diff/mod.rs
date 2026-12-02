@@ -20,7 +20,7 @@ use thiserror::Error;
 use crate::code::sheet::engine::Engine;
 use crate::code::sheet::{self as workbook, SheetError};
 
-pub use summary::{BookComparison, SheetSummary, compacted};
+pub use summary::{BookComparison, BookTotals, SheetSummary, compacted};
 
 /// The most characters of a text from the file a change keeps, as the web keeps them.
 const MAX_CAPPED_CHARS: usize = 200;
@@ -96,7 +96,12 @@ pub struct DrawingCounts {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Counts {
     Drawing(DrawingCounts),
-    Workbook { sheets: Vec<summary::SheetCounts> },
+    /// The first sheets that changed, and how many more did.
+    Workbook {
+        sheets: Vec<summary::SheetCounts>,
+        #[serde(rename = "moreSheets")]
+        more_sheets: usize,
+    },
 }
 
 impl Counts {
@@ -104,7 +109,7 @@ impl Counts {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Drawing(counts) => *counts == DrawingCounts::default(),
-            Self::Workbook { sheets } => sheets.is_empty(),
+            Self::Workbook { sheets, .. } => sheets.is_empty(),
         }
     }
 }

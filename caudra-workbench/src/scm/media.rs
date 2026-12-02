@@ -11,6 +11,8 @@ use crate::editor::DiffKind;
 
 pub const SUMMARIZING: &str = "Summarizing the changes…";
 const UNSUMMARIZED: &str = "No summary: ";
+pub(crate) const BUSY: &str =
+    "other summaries are still being worked out. Open the diff again once they finish";
 
 /// Tells what changed in a file of a kind the host knows.
 pub trait MediaSummary: Send + Sync {
@@ -34,6 +36,12 @@ pub(crate) struct MediaJob {
 }
 
 impl MediaJob {
+    /// How many bytes the two sides hold.
+    pub(crate) fn bytes(&self) -> usize {
+        let (old, new) = &self.sides;
+        [old, new].into_iter().flatten().map(Vec::len).sum()
+    }
+
     /// The summary of `path` as diff rows, its heading a header, or the one row saying why there
     /// is none.
     pub(crate) fn rows(&self, path: &str) -> Vec<DiffRow> {
@@ -52,6 +60,11 @@ impl MediaJob {
 /// The row a summary shows until it is worked out.
 pub(crate) fn pending() -> Vec<DiffRow> {
     vec![row(SUMMARIZING.to_owned(), true)]
+}
+
+/// The row a summary shows when it was not queued because others held too many bytes.
+pub(crate) fn busy() -> Vec<DiffRow> {
+    vec![row(format!("{UNSUMMARIZED}{BUSY}"), true)]
 }
 
 fn row(text: String, heading: bool) -> DiffRow {
