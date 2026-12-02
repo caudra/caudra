@@ -1433,6 +1433,15 @@ impl ProvidersFile {
             )?;
             migration::ensure_current(&document, format)?;
         }
+        if !self.document.contains_key(CONFIG_VERSION_KEY) {
+            self.document.insert(
+                CONFIG_VERSION_KEY,
+                Item::Value(i64::from(format.latest).into()),
+            );
+            self.document.sort_values_by(|key, _, other, _| {
+                (key.get() != CONFIG_VERSION_KEY).cmp(&(other.get() != CONFIG_VERSION_KEY))
+            });
+        }
         let expected = self
             .revision
             .clone()
@@ -1744,7 +1753,7 @@ mod tests {
     use super::*;
     use crate::config_version::ConfigVersionError;
     use crate::decisions::DECISION_PRESETS;
-    use crate::embeddings::EmbeddingPreset;
+    use crate::embeddings::{EMBEDDING_PRESETS, EmbeddingPreset};
     use test_case::test_case;
 
     const UNKNOWN_PURPOSE: &str = "unknown variant `compaction`";
@@ -2649,6 +2658,31 @@ protocol = "anthropic"
         let saved = ProvidersFile::load_from(path).unwrap();
         assert!(saved.get(SECOND_EDIT).is_some());
         assert!(saved.get(FIRST_EDIT).is_none());
+    }
+
+    /// A file without `version` reads as version 1, where `[embeddings]`
+    /// would be a provider, so a new file must name its version.
+    #[test]
+    fn a_new_file_saves_with_its_version_and_reads_back_its_embedding_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVIDERS_FILE);
+        let mut file = ProvidersFile::load_from(path.clone()).unwrap();
+        let preset = &EMBEDDING_PRESETS[0];
+        file.upsert_endpoint(preset.name, &preset.def()).unwrap();
+
+        file.save_to(&path, &PROVIDERS_FORMAT).unwrap();
+
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.starts_with(&format!("{CONFIG_VERSION_KEY} = {PROVIDERS_VERSION}\n")),
+            "{saved}"
+        );
+        let reloaded = ProvidersFile::load_from(path).unwrap();
+        assert!(
+            reloaded
+                .endpoints::<EmbeddingEndpointDef>()
+                .contains_key(preset.name)
+        );
     }
 
     #[test]
