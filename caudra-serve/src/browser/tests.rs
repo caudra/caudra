@@ -447,6 +447,7 @@ fn open(url: String) -> AgentRequest {
         profile: None,
         incognito: false,
         name: None,
+        wait_for: None,
     }
 }
 
@@ -1388,6 +1389,7 @@ fn only_a_profile_that_exists_is_given_or_opened_in() {
         profile: Some(WORK_PROFILE.to_owned()),
         incognito: false,
         name: None,
+        wait_for: None,
     }));
 
     assert_eq!(
@@ -1516,6 +1518,7 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_f
         profile: Some(WORK_PROFILE.to_owned()),
         incognito: false,
         name: None,
+        wait_for: None,
     })) else {
         panic!("the agent could not open a page in a named profile");
     };
@@ -1965,6 +1968,7 @@ fn a_viewer_lists_a_tab_its_project_opens_in_another_profile_as_it_opens() {
         profile: Some(WORK_PROFILE.to_owned()),
         incognito: false,
         name: None,
+        wait_for: None,
     })) else {
         panic!("the agent could not open a page in a named profile");
     };

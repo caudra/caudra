@@ -19,7 +19,8 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
-    self, AgentRequest, DownloadedFile, NO_DOWNLOAD, PageHtml, SCHEME_REFUSED,
+    self, AgentRequest, DownloadedFile, NO_DOWNLOAD, NO_MATCH, PageHtml, SCHEME_REFUSED, Until,
+    Waited,
 };
 use caudra_browser::cookies::{self, Cookies};
 use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
@@ -352,6 +353,12 @@ const ARTICLE: &str = "/article";
 const ARTICLE_PAGE: &str = r#"<!doctype html><title>Article</title><nav><a href="/">Home</a></nav><main id="main"></main>
 <script>main.innerHTML = '<article><h1>Rendered story</h1><p>The script wrote this story.</p></article>'</script>"#;
 const ARTICLE_HEADING: &str = "<h1>Rendered story</h1>";
+const LATE: &str = "/late";
+/// A page whose script shows its text a while after it loaded.
+const LATE_PAGE: &str = r#"<!doctype html><title>Late</title><script>addEventListener('load', () => setTimeout(() => document.body.append('Rendered late'), 300))</script>"#;
+const LATE_TEXT: &str = "Rendered late";
+/// How long a wait for what never shows waits.
+const BRIEF_WAIT_MS: u64 = 200;
 const FILTER_LIST_PATH: &str = "/filters.txt";
 /// Blocks the ad page's script and pixel and hides its ad box, on any site.
 const FILTER_LIST: &str = "! Title: Lab filters\n/ads/banner.js\n/ads/pixel.svg\n##.ad-box\n";
@@ -574,6 +581,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
         MODAL => (HTML, MODAL_PAGE),
         EDITOR => (HTML, EDITOR_PAGE),
         ARTICLE => (HTML, ARTICLE_PAGE),
+        LATE => (HTML, LATE_PAGE),
         FILTER_LIST_PATH => (CSS, FILTER_LIST),
         ADS => (HTML, ADS_PAGE),
         BANNER_PATH => (JAVASCRIPT, BANNER_SCRIPT),
@@ -638,6 +646,7 @@ async fn open(lab: &Lab, path: &str) -> String {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -653,6 +662,7 @@ async fn open_incognito(lab: &Lab, path: &str) -> String {
             profile: None,
             incognito: true,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -742,6 +752,7 @@ async fn the_agent_reads_and_drives_a_page() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -824,6 +835,7 @@ async fn the_agent_reads_and_drives_a_page() {
         AgentRequest::Navigate {
             tab: None,
             url: format!("{}{SECOND}", lab.site),
+            wait_for: None,
         },
     )
     .await
@@ -837,6 +849,7 @@ async fn the_agent_reads_and_drives_a_page() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await;
@@ -1173,8 +1186,18 @@ async fn the_html_is_what_the_pages_scripts_left() {
     let Some(lab) = lab() else { return };
     let tab = open(&lab, ARTICLE).await;
 
-    let html: PageHtml =
-        serde_json::from_value(run(&lab, AgentRequest::Html { tab: None }).await.unwrap()).unwrap();
+    let html: PageHtml = serde_json::from_value(
+        run(
+            &lab,
+            AgentRequest::Html {
+                tab: None,
+                selector: None,
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
 
     assert_eq!(
         (html.tab.as_str(), html.title.as_str()),
@@ -1183,6 +1206,67 @@ async fn the_html_is_what_the_pages_scripts_left() {
     assert_eq!(html.url, format!("{}{ARTICLE}", lab.site));
     assert!(html.html.contains(ARTICLE_HEADING), "{}", html.html);
     assert!(!html.truncated && html.untrusted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_takes_the_html_of_the_element_a_selector_matches() {
+    let Some(lab) = lab() else { return };
+    open(&lab, ARTICLE).await;
+    let html_of = |selector: &str| {
+        let request = AgentRequest::Html {
+            tab: None,
+            selector: Some(selector.to_owned()),
+        };
+        run(&lab, request)
+    };
+
+    let main: PageHtml = serde_json::from_value(html_of("main").await.unwrap()).unwrap();
+    let missing = html_of("#missing").await.unwrap_err();
+
+    assert!(main.html.starts_with("<main"), "{}", main.html);
+    assert!(main.html.contains(ARTICLE_HEADING), "{}", main.html);
+    assert!(!main.html.contains("<nav>"), "{}", main.html);
+    assert!(missing.to_string().contains(NO_MATCH), "{missing}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn navigate_waits_for_what_the_page_renders_and_a_missed_wait_says_so() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, ARTICLE).await;
+
+    let navigated = run(
+        &lab,
+        AgentRequest::Navigate {
+            tab: Some(tab),
+            url: format!("{}{LATE}", lab.site),
+            wait_for: Some(Until {
+                text: Some(LATE_TEXT.to_owned()),
+                ..Until::default()
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let missed = run(
+        &lab,
+        AgentRequest::WaitFor {
+            tab: None,
+            text: Some(ARTICLE_HEADING.to_owned()),
+            selector: None,
+            url: None,
+            timeout_ms: Some(BRIEF_WAIT_MS),
+        },
+    )
+    .await
+    .unwrap();
+
+    let waited: Waited = serde_json::from_value(navigated["waited"].clone()).unwrap();
+    assert!(waited.met, "{navigated}");
+    assert_eq!(missed["met"], false, "{missed}");
+    assert!(
+        missed["waited_ms"].as_u64() >= Some(BRIEF_WAIT_MS),
+        "{missed}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1312,6 +1396,7 @@ fn opening(lab: &Lab) -> AgentRequest {
         profile: None,
         incognito: false,
         name: None,
+        wait_for: None,
     }
 }
 
@@ -1751,6 +1836,7 @@ async fn a_page_asking_before_it_unloads_pauses_the_navigation_for_an_answer() {
     let navigate = AgentRequest::Navigate {
         tab: None,
         url: format!("{}{SECOND}", lab.site),
+        wait_for: None,
     };
 
     let paused = time::timeout(DIALOG_WITHIN, run(&lab, navigate))
@@ -2067,6 +2153,7 @@ async fn tabs_go_by_the_agents_name_their_sites_or_three_words() {
         profile: None,
         incognito: false,
         name: name.map(str::to_owned),
+        wait_for: None,
     };
     let tab_of =
         |reply: Result<Value, BrowserError>| reply.unwrap()["tab"].as_str().unwrap().to_owned();
@@ -2350,6 +2437,7 @@ async fn two_profiles_keep_their_cookies_apart() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -2576,6 +2664,7 @@ async fn a_slow_favicon_never_brings_back_an_old_title() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -2610,6 +2699,7 @@ async fn a_frame_title_never_renames_its_tab() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -2691,6 +2781,7 @@ async fn a_capture_a_navigation_overtakes_holds_up_neither_viewer_nor_agent() {
             AgentRequest::Navigate {
                 tab: Some(tab.clone()),
                 url: format!("{}{LAB}", lab.site),
+                wait_for: None,
             }
         ),
     );
@@ -3446,6 +3537,7 @@ async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -3960,6 +4052,7 @@ async fn a_prerender_sends_none_of_the_profiles_cookies() {
                 profile: None,
                 incognito: false,
                 name: None,
+                wait_for: None,
             },
         )
     };

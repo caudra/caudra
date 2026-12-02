@@ -28,6 +28,7 @@ pub const DIALOG_OPEN: &str =
 pub const SCHEME_REFUSED: &str = "the agent may open http, https, data: and about:blank URLs only";
 pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or did not answer; wait for it with browser.wait_for() and try again";
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
+pub const NO_MATCH: &str = "no element of the page matches the selector";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
 pub const AGENT_PROTOCOL_VERSION: u32 = 11;
@@ -70,6 +71,50 @@ pub struct DownloadedFile {
     pub untrusted: bool,
 }
 
+/// What a wait waits for: text the page shows, an element a CSS selector matches, or a URL that
+/// holds `url`; with none of them, the page loaded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Until {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The most it waits, [`DEFAULT_WAIT`] by default and [`MAX_WAIT`] at most.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl Until {
+    /// The expression that is true in the page once the wait is over.
+    fn condition(&self) -> String {
+        match (&self.text, &self.selector, &self.url) {
+            (Some(text), _, _) => format!(
+                "!!document.body && document.body.innerText.includes({})",
+                json!(text)
+            ),
+            (_, Some(selector), _) => format!("!!document.querySelector({})", json!(selector)),
+            (_, _, Some(url)) => format!("location.href.includes({})", json!(url)),
+            _ => LOADED.to_owned(),
+        }
+    }
+
+    fn within(&self) -> Duration {
+        self.timeout_ms
+            .map_or(DEFAULT_WAIT, Duration::from_millis)
+            .min(MAX_WAIT)
+    }
+}
+
+/// How a wait ended: whether the page met what it waited for, and after how long.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waited {
+    pub met: bool,
+    pub waited_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentRequest {
@@ -86,11 +131,17 @@ pub enum AgentRequest {
         /// What the tab's id spells after `tab_`, else what its page is called.
         #[serde(default)]
         name: Option<String>,
+        /// What the page shows once it loaded, waited for before the answer.
+        #[serde(default)]
+        wait_for: Option<Until>,
     },
     Navigate {
         #[serde(default)]
         tab: Option<String>,
         url: String,
+        /// What the page shows once it loaded, waited for before the answer.
+        #[serde(default)]
+        wait_for: Option<Until>,
     },
     /// What the agent may act on and the text in view, with [`observe::Observation`]'s shape.
     Observe {
@@ -144,6 +195,9 @@ pub enum AgentRequest {
     Html {
         #[serde(default)]
         tab: Option<String>,
+        /// A CSS selector: the HTML of the first element it matches alone.
+        #[serde(default)]
+        selector: Option<String>,
     },
     /// The file a finished download of the project wrote, answered with [`DownloadedFile`]'s
     /// shape.
@@ -339,7 +393,7 @@ impl AgentRequest {
         match self {
             Self::Navigate { tab, .. }
             | Self::Observe { tab, .. }
-            | Self::Html { tab }
+            | Self::Html { tab, .. }
             | Self::Screenshot { tab }
             | Self::Perform { tab, .. }
             | Self::Drive { tab, .. }
@@ -408,6 +462,7 @@ pub async fn run(
             url,
             incognito,
             name,
+            wait_for,
             ..
         } => {
             let naming = Naming::Agent(name.as_deref());
@@ -421,10 +476,10 @@ pub async fn run(
                 tab,
                 takeovers,
             }
-            .loaded()
+            .arrived(wait_for)
             .await
         }
-        AgentRequest::Navigate { tab, url } => {
+        AgentRequest::Navigate { tab, url, wait_for } => {
             let url = reachable(&url)?;
             let admitted = agents(&browser, project, session, tab.as_deref())?;
             match admitted
@@ -432,7 +487,7 @@ pub async fn run(
                 .await?
             {
                 Some(dialog) => Ok(paused(&admitted.tab, &dialog)),
-                None => admitted.loaded().await,
+                None => admitted.arrived(wait_for).await,
             }
         }
         AgentRequest::Observe {
@@ -447,9 +502,9 @@ pub async fn run(
             observation.run = browser.run_control(&admitted.tab, run.as_deref());
             Ok(json!(observation))
         }
-        AgentRequest::Html { tab } => {
+        AgentRequest::Html { tab, selector } => {
             let admitted = readable(&browser, project, session, tab.as_deref())?;
-            admitted.kept(html(&browser, &admitted.tab).await)
+            admitted.kept(html(&browser, &admitted.tab, selector.as_deref()).await)
         }
         AgentRequest::Download { guid } => {
             downloaded(browser.agent_download(&guid, project), &guid)
@@ -534,20 +589,14 @@ pub async fn run(
             timeout_ms,
         } => {
             let admitted = readable(&browser, project, session, tab.as_deref())?;
-            let condition = match (text, selector, url) {
-                (Some(text), _, _) => format!(
-                    "!!document.body && document.body.innerText.includes({})",
-                    json!(text)
-                ),
-                (_, Some(selector), _) => format!("!!document.querySelector({})", json!(selector)),
-                (_, _, Some(url)) => format!("location.href.includes({})", json!(url)),
-                _ => LOADED.to_owned(),
+            let until = Until {
+                text,
+                selector,
+                url,
+                timeout_ms,
             };
-            let within = timeout_ms
-                .map_or(DEFAULT_WAIT, Duration::from_millis)
-                .min(MAX_WAIT);
-            let waited = admitted.wait_until(&condition, within).await?;
-            Ok(json!({ "tab": admitted.tab, "waited_ms": waited.as_millis() as u64 }))
+            let waited = admitted.wait_until(&until).await?;
+            Ok(json!({ "tab": admitted.tab, "met": waited.met, "waited_ms": waited.waited_ms }))
         }
         AgentRequest::Dialog { tab, accept, text } => {
             let admitted = agents(&browser, project, session, tab.as_deref())?;
@@ -658,10 +707,10 @@ impl Admitted<'_> {
     /// Where the tab ended up once its page loaded, or as far as it got within
     /// [`DEFAULT_WAIT`], or the dialog the page opened meanwhile.
     async fn loaded(&self) -> Result<Value, BrowserError> {
-        let waited = async { Ok::<_, BrowserError>(self.wait_until(LOADED, DEFAULT_WAIT).await) };
+        let waited = async { Ok::<_, BrowserError>(self.wait_until(&Until::default()).await) };
         let complete = match self.browser.settle(&self.tab, waited).await? {
             Settled::Dialog(dialog) => return self.kept(Ok(paused(&self.tab, &dialog))),
-            Settled::Done(waited) => waited.is_ok(),
+            Settled::Done(waited) => waited.is_ok_and(|waited| waited.met),
         };
         let target = self.browser.target_of(&self.tab)?;
         let info = self
@@ -675,13 +724,30 @@ impl Admitted<'_> {
         )
     }
 
-    /// How long the tab took to meet `condition`, polled until `within` passed or the user took
-    /// the tab over.
-    async fn wait_until(
-        &self,
-        condition: &str,
-        within: Duration,
-    ) -> Result<Duration, BrowserError> {
+    /// Where the tab ended up, as [`Self::loaded`] says, and then how the wait for `until` ended,
+    /// or the dialog the page opened meanwhile.
+    async fn arrived(&self, until: Option<Until>) -> Result<Value, BrowserError> {
+        let mut arrived = self.loaded().await?;
+        let Some(until) = until.filter(|_| arrived["dialog"].is_null()) else {
+            return Ok(arrived);
+        };
+        match self
+            .browser
+            .settle(&self.tab, self.wait_until(&until))
+            .await?
+        {
+            Settled::Dialog(dialog) => self.kept(Ok(paused(&self.tab, &dialog))),
+            Settled::Done(waited) => {
+                arrived["waited"] = json!(waited);
+                Ok(arrived)
+            }
+        }
+    }
+
+    /// How the wait for `until` ended, polled until the page met it, its time passed, or the
+    /// user took the tab over.
+    async fn wait_until(&self, until: &Until) -> Result<Waited, BrowserError> {
+        let (condition, within) = (until.condition(), until.within());
         let started = Instant::now();
         let session = self.browser.session_of(&self.tab)?;
         let mut poll = time::interval(WAIT_POLL);
@@ -692,19 +758,17 @@ impl Admitted<'_> {
                 .cdp
                 .call(
                     "Runtime.evaluate",
-                    json!({ "expression": condition, "returnByValue": true }),
+                    json!({ "expression": &condition, "returnByValue": true }),
                     Some(&session),
                 )
                 .await;
             self.kept(Ok(()))?;
-            if reply.is_ok_and(|reply| reply["result"]["value"] == json!(true)) {
-                return Ok(started.elapsed());
-            }
-            if started.elapsed() >= within {
-                return Err(BrowserError::Refused(format!(
-                    "timed out after {} ms waiting for {condition}",
-                    within.as_millis()
-                )));
+            let met = reply.is_ok_and(|reply| reply["result"]["value"] == json!(true));
+            if met || started.elapsed() >= within {
+                return Ok(Waited {
+                    met,
+                    waited_ms: started.elapsed().as_millis() as u64,
+                });
             }
         }
     }
@@ -789,22 +853,39 @@ fn paused(tab: &str, dialog: &Dialog) -> Value {
     json!({ "tab": tab, "dialog": dialog, "hint": DIALOG_OPEN, "untrusted": true })
 }
 
-/// Tab `tab`'s HTML as its scripts left it, up to [`MAX_HTML_BYTES`].
-async fn html(browser: &Browser, tab: &str) -> Result<Value, BrowserError> {
+/// Tab `tab`'s HTML as its scripts left it, or that of the first element `selector` matches, up
+/// to [`MAX_HTML_BYTES`].
+async fn html(browser: &Browser, tab: &str, selector: Option<&str>) -> Result<Value, BrowserError> {
     let session = browser.session_of(tab)?;
     let markup = async {
         let document = browser
             .cdp
             .call("DOM.getDocument", json!({ "depth": 0 }), Some(&session))
             .await?;
-        browser
+        let mut node = document["root"]["nodeId"].clone();
+        if let Some(selector) = selector {
+            let found = browser
+                .cdp
+                .call(
+                    "DOM.querySelector",
+                    json!({ "nodeId": node, "selector": selector }),
+                    Some(&session),
+                )
+                .await
+                .map_err(|error| BrowserError::Refused(format!("{selector:?}: {error}")))?;
+            node = found["nodeId"].clone();
+            if node == json!(0) {
+                return Err(BrowserError::Refused(format!("{NO_MATCH} {selector:?}")));
+            }
+        }
+        Ok(browser
             .cdp
             .call(
                 "DOM.getOuterHTML",
-                json!({ "nodeId": document["root"]["nodeId"] }),
+                json!({ "nodeId": node }),
                 Some(&session),
             )
-            .await
+            .await?)
     };
     let markup = browser
         .unless_dialog(tab, markup)
@@ -865,9 +946,11 @@ mod tests {
     #[test_case(json!({"action": "drive", "tab": "T", "event": {"kind": "end", "run": "brn_sign-up", "waiting": "solve the check"}}), AgentRequest::Drive { tab: Some("T".to_owned()), event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: Some("solve the check".to_owned()) } } ; "drive_ends_waiting")]
     #[test_case(json!({"action": "observe", "marks": true, "crops": ["e1"]}), AgentRequest::Observe { tab: None, marks: true, crops: vec!["e1".to_owned()], run: None } ; "observe")]
     #[test_case(json!({"action": "wait_for", "text": "Done"}), AgentRequest::WaitFor { tab: None, text: Some("Done".to_owned()), selector: None, url: None, timeout_ms: None } ; "wait_for")]
-    #[test_case(json!({"action": "open", "url": "a"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: None } ; "open_in_the_projects_profile")]
-    #[test_case(json!({"action": "open", "url": "a", "profile": "work", "incognito": true}), AgentRequest::Open { url: "a".to_owned(), profile: Some("work".to_owned()), incognito: true, name: None } ; "open_incognito_in_a_named_profile")]
-    #[test_case(json!({"action": "open", "url": "a", "name": "docs login"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: Some("docs login".to_owned()) } ; "open_named")]
+    #[test_case(json!({"action": "open", "url": "a"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: None, wait_for: None } ; "open_in_the_projects_profile")]
+    #[test_case(json!({"action": "open", "url": "a", "profile": "work", "incognito": true}), AgentRequest::Open { url: "a".to_owned(), profile: Some("work".to_owned()), incognito: true, name: None, wait_for: None } ; "open_incognito_in_a_named_profile")]
+    #[test_case(json!({"action": "open", "url": "a", "name": "docs login"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: Some("docs login".to_owned()), wait_for: None } ; "open_named")]
+    #[test_case(json!({"action": "navigate", "url": "a", "wait_for": {"text": "Feed", "timeout_ms": 5000}}), AgentRequest::Navigate { tab: None, url: "a".to_owned(), wait_for: Some(Until { text: Some("Feed".to_owned()), timeout_ms: Some(5000), ..Until::default() }) } ; "navigate_waiting_for_text")]
+    #[test_case(json!({"action": "html", "selector": "main"}), AgentRequest::Html { tab: None, selector: Some("main".to_owned()) } ; "html_of_an_element")]
     fn requests_parse_as_the_module_sends_them(value: Value, expected: AgentRequest) {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
@@ -877,11 +960,11 @@ mod tests {
 
     #[test_case(AgentRequest::Status, true ; "status_reads")]
     #[test_case(AgentRequest::Observe { tab: None, marks: true, crops: Vec::new(), run: None }, true ; "observe_reads")]
-    #[test_case(AgentRequest::Html { tab: None }, true ; "html_reads")]
+    #[test_case(AgentRequest::Html { tab: None, selector: None }, true ; "html_reads")]
     #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None, label: None, role: None }, false ; "perform_changes")]
     #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, false ; "evaluate_changes")]
     #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: None } }, false ; "drive_changes")]
-    #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true, name: None }, false ; "open_changes")]
+    #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true, name: None, wait_for: None }, false ; "open_changes")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);
     }

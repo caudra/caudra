@@ -674,12 +674,14 @@ impl Driver {
             Some(tab) => AgentRequest::Navigate {
                 tab: Some(tab.clone()),
                 url,
+                wait_for: None,
             },
             None => AgentRequest::Open {
                 url,
                 profile: spec.profile.clone(),
                 incognito: spec.incognito,
                 name: spec.goal.clone(),
+                wait_for: None,
             },
         };
         let opened = self.ask(request).await?;

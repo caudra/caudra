@@ -49,6 +49,7 @@ const FORMAT_PARAM: &str = "format";
 const DOWNLOAD_PARAM: &str = "download";
 const EXPRESSION_PARAM: &str = "expression";
 const SELECTOR_PARAM: &str = "selector";
+const WAIT_FOR_PARAM: &str = "wait_for";
 const TIMEOUT_MS_PARAM: &str = "timeout_ms";
 const ACCEPT_PARAM: &str = "accept";
 const PROFILE_PARAM: &str = "profile";
@@ -109,6 +110,12 @@ const NAME: Param = Param::required(
     "The script's name, as `list` reports it.",
 );
 const URL: Param = Param::required(URL_PARAM, Type::Str, "The address to load.");
+const WAIT_FOR: Param = Param::optional(
+    WAIT_FOR_PARAM,
+    Type::Dict,
+    Fallback::Null,
+    "What to wait for once the page loaded, as `wait_for` takes it: `{ text, selector, url, timeout_ms }`.",
+);
 const TAB: Param = Param::optional(
     TAB_PARAM,
     Type::Str,
@@ -1126,19 +1133,20 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
                     Fallback::Null,
                     "Words to build the tab id from: \"docs login\" gives `tab_docs-login`. Without it, the id comes from the page's site.",
                 ),
+                WAIT_FOR,
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Opens `url` in a new tab you control, starting the browser if needed, and waits up to 10 s for it to load. Only http, https, data: and about:blank URLs open. With `incognito`, the tab sees none of the profile's cookies or logins, and what it stores is gone once it closes. Returns `{ tab, url, title, loaded }`, or `{ tab, dialog }` when the page opens a dialog while it loads.",
+            page: "Opens `url` in a new tab you control, starting the browser if needed, and waits up to 10 s for it to load. Only http, https, data: and about:blank URLs open. With `incognito`, the tab sees none of the profile's cookies or logins, and what it stores is gone once it closes. Returns `{ tab, url, title, loaded }`, or `{ tab, dialog }` when the page opens a dialog while it loads. With `wait_for`, it then waits for what the page renders after it loads, and adds `waited: { met, waited_ms }`.",
         },
         MemberDoc {
             name: "navigate",
-            params: &[URL, TAB],
+            params: &[URL, TAB, WAIT_FOR],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Loads `url` in the tab and takes control of it. Returns `{ tab, url, title, loaded }`, or `{ tab, dialog }` when a dialog stops it, such as a page asking whether to leave with unsaved changes. Answer it with `dialog`, or hand the tab to the user when the choice is theirs.",
+            page: "Loads `url` in the tab and takes control of it. Returns `{ tab, url, title, loaded }`, or `{ tab, dialog }` when a dialog stops it, such as a page asking whether to leave with unsaved changes. Answer it with `dialog`, or hand the tab to the user when the choice is theirs. With `wait_for`, such as `{ text: \"Messages\" }`, it then waits for what the page renders after it loads, and adds `waited: { met, waited_ms }`.",
         },
         MemberDoc {
             name: "observe",
@@ -1192,7 +1200,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
                     LABEL_PARAM,
                     Type::Str,
                     Fallback::Null,
-                    "The element's `label`, in place of `element` and `guard`: the one element the op works on with that label, or else whose label starts with it, ignoring case. Refused with the candidates when none or several match.",
+                    "The element's `label`, in place of `element` and `guard`. The call acts on the one element the op works on with that label, or else the one whose label starts with it, ignoring case. It refuses and lists the candidates when none or several match.",
                 ),
                 Param::optional(
                     ROLE_PARAM,
@@ -1222,12 +1230,18 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
                     Fallback::Null,
                     "The guid of a finished PDF download from `status`, to read in place of a tab.",
                 ),
+                Param::optional(
+                    SELECTOR_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "A CSS selector, such as `main`: reads the first element it matches alone.",
+                ),
                 TAB,
             ],
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "What the page says, extracted as `webfetch` extracts a page but from the HTML the page's scripts left, so it works on pages that render in the browser and behind a login. Returns `{ tab, url, title, content, format, low_signal, truncated }`; `low_signal: true` means little readable text was found, so use `observe`. With `download`, returns the PDF's text as `{ download, name, url, title, content, pages, truncated }`.",
+            page: "What the page says, extracted as `webfetch` extracts a page but from the HTML the page's scripts left, so it works on pages that render in the browser and behind a login. Returns `{ tab, url, title, content, format, low_signal, truncated }`; `low_signal: true` means little readable text was found, so use `observe`. With `selector`, it reads only the first element the selector matches, and throws, naming the selector, when none does. With `download`, returns the PDF's text as `{ download, name, url, title, content, pages, truncated }`.",
         },
         MemberDoc {
             name: "screenshot",
@@ -1307,7 +1321,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Waits until the page shows `text`, matches the CSS `selector`, or has a URL containing `url`; with none of them, until it has loaded. Waits 10 s by default and 60 s at most, and throws on timeout. Returns `{ tab, waited_ms }`.",
+            page: "Waits until the page shows `text`, matches the CSS `selector`, or has a URL containing `url`; with none of them, until it has loaded. Waits 10 s by default and 60 s at most. Returns `{ tab, met, waited_ms }`: `met` is false when the time ran out first.",
         },
         MemberDoc {
             name: "dialog",
