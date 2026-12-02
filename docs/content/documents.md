@@ -102,12 +102,12 @@ Compare contract-v1.pdf with contract-v2.pdf and list what changed on each page.
 ```
 
 - `pdf.info` returns the page count, the metadata and bookmarks, and each page's size and fonts. It also marks pages that look scanned, whose words exist only in an image.
-- `pdf.text` returns each page's text in the order the PDF draws it. It can add where each line sits on the page, and group lines into paragraphs and headings with their font and size.
+- `pdf.text` returns each page's text in the order the PDF draws it. It can add where each run of text sits on the page. A run is text on one baseline, and a line can hold several. It can also group lines into paragraphs and headings with their font and size.
 - `pdf.render` shows up to 8 pages to the model as images, so it can read tables, figures, math and scanned pages. This needs a model that reads images.
 - `pdf.images` writes the images on a page into a project folder as PNG or JPEG files. It asks before it writes each file, and it never replaces a file.
 - `pdf.diff` pairs the pages of two PDFs by their text, so a page inserted near the start shows as one added page. For each changed pair, it lists the words taken out and put in, and boxes the areas that look different.
 
-Each call asks for permission as a file read of each PDF would. Caudra reads a PDF in a separate process that gets 60 seconds and 2 GiB of memory, so a broken file cannot stop the session. It reads encrypted PDFs that open without a password, and refuses those that need one. `webfetch` reads PDFs from the web with the same PDF reader.
+Each call asks for permission as a file read of each PDF would. Caudra reads a PDF in a separate process that gets 60 seconds and 2 GiB of memory, so a broken file cannot stop the session. It reads encrypted PDFs that open without a password, and refuses those that need one. `webfetch` reads PDFs from the web with the same PDF reader, also in a separate process.
 
 ## In the web UI (experimental)
 

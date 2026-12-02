@@ -792,7 +792,7 @@ pub static PDF_DOC: ModuleDoc = ModuleDoc {
     namespace: PDF_MODULE,
     summary: "`pdf`: read PDF files; text with positions, fonts, scanned pages, page images, embedded images, comparing two PDFs",
     page: "pdf: PDF files in the project, read on this machine. Every call needs the same permission as a file read of each PDF it reads, and reads only files in the project. Each call runs in a separate process that gets 60 seconds and 2 GiB of memory, and reads PDFs of up to 256 MiB. A PDF that needs a password cannot be read.\n\
-Positions and sizes are in points (1/72 inch) on the page as displayed: the origin is the page's top-left corner after the page's rotation, x grows to the right and y downwards. `x` and `y` give a box's top-left corner, `w` and `h` its width and height. Pages are numbered from 1.\n\
+Positions and sizes are in points (1/72 inch) on the page as displayed: the origin is the page's top-left corner after the page's rotation, x grows to the right and y downwards. `x` and `y` give a box's top-left corner, `w` and `h` its width and height. Pages are numbered from 1, and page 0 is refused.\n\
 On a scanned page (`scanned` in `info`), the words exist only in the image, so read them from `pdf.render`.\n\
 Example: `const doc = await pdf.info(\"docs/report.pdf\")`, then `await pdf.text(\"docs/report.pdf\", { pages: [1, 2], blocks: true })`.",
     members: &[
@@ -825,7 +825,7 @@ Example: `const doc = await pdf.info(\"docs/report.pdf\")`, then `await pdf.text
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ pages: [{ page, text, runs, blocks }] }`. `text` holds the page's lines in drawing order, joined by line breaks. With `positions`, `runs` lists `{ text, x, y, w, h, font_size }`: glyphs that follow each other on one baseline. With `blocks`, `blocks` lists `{ text, x, y, w, h, font, size, bold, italic }`: lines of one size and style stacked closely, such as a paragraph, heading or caption, with the font and size most of its characters use. An answer carries at most 2 MiB of pages. Past that it stops at a whole page and `cut` says where: ask for the rest with `pages`.",
+            page: "Returns `{ pages: [{ page, text, runs, blocks }] }`. `text` holds the page's lines in drawing order, joined by line breaks. With `positions`, `runs` lists `{ text, x, y, w, h, font_size }`: glyphs that follow each other on one baseline. With `blocks`, `blocks` lists `{ text, x, y, w, h, font, size, bold, italic }`: lines of one size and style stacked closely, such as a paragraph, heading or caption, with the font and size most of its characters use. An answer carries at most 2 MiB of pages. Past that it stops at a whole page and `cut` says where: ask for the rest with `pages`. When the first page asked for is over 2 MiB with its `runs` and `blocks`, the answer holds no pages and `cut` says so: ask for that page without `positions` or `blocks`.",
         },
         MemberDoc {
             name: "render",
@@ -835,7 +835,7 @@ Example: `const doc = await pdf.info(\"docs/report.pdf\")`, then `await pdf.text
                     PAGES_PARAM,
                     Type::Any,
                     Fallback::Null,
-                    "A page number, a list such as `[1, 3]`, or ranges such as `\"1-3\"`: the first 8 pages when left out.",
+                    "A page number, a list such as `[1, 3]`, or ranges such as `\"1-3\"`: the first 8 pages, or every page of a shorter PDF, when left out.",
                 ),
                 Param::optional(
                     PPI_PARAM,
@@ -906,7 +906,7 @@ Example: `const doc = await pdf.info(\"docs/report.pdf\")`, then `await pdf.text
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Compares two PDFs page by page. It pairs pages by their text, so a page added or removed shows on one side only, then compares the words of each pair and lays the two pages over each other to box the areas whose pixels differ. Returns `{ alignment, pages, changed_ratio }`. `alignment` lists every page of both sides in order as `{ a, b }`, with `null` on the side a page is missing from. `pages` lists only the pairs that changed, as `{ a, b, text_changes, omitted_text_changes, boxes, changed_ratio }`: `text_changes` is `[{ removed, added }]`, the words taken out of the first page and those put in their place, and `omitted_text_changes` counts those past the first 200. `boxes` is `[{ x, y, w, h }]`, the same place on both pages, and covers the whole page of a page on one side only. A pair's `changed_ratio` is the share of the page inside its boxes, 1 for a page on one side only, and the top `changed_ratio` the share of all pages' area that changed, from 0 to 1. At most 200 pages a side.",
+            page: "Compares two PDFs page by page. It pairs pages by their text, so a page added or removed shows on one side only, then compares the words of each pair and lays the two pages over each other to box the areas whose pixels differ. Returns `{ alignment, pages, changed_ratio }`. `alignment` lists every page of both sides in order as `{ a, b, a_size, b_size }`, with `null` on the side a page is missing from, and `a_size` and `b_size` that side's page size as displayed, `{ width, height }` in points. `pages` lists only the pairs that changed, however small the change, as `{ a, b, text_changes, omitted_text_changes, boxes, changed_ratio }`: `text_changes` is `[{ removed, added }]`, the words taken out of the first page and those put in their place, each side cut to 400 characters and a `…`. `omitted_text_changes` counts the changes past a page's first 200, and those past 1 MiB of text changes in the whole diff. `boxes` is `[{ x, y, w, h }]`, the same place on both pages, and covers the whole page of a page on one side only. A pair's `changed_ratio` is the share of the page inside its boxes, 1 for a page on one side only, and the top `changed_ratio` the share of all pages' area that changed, from 0 to 1. At most 200 pages a side: for a longer PDF, name the pages to compare.",
         },
     ],
 };
