@@ -22,7 +22,7 @@ const workspaceRoute = createRoute({ getParentRoute: () => rootRoute, id: "works
 const homeRoute = createRoute({ getParentRoute: () => workspaceRoute, path: HOME })
 const sessionRoute = createRoute({ getParentRoute: () => workspaceRoute, path: "/sessions/$sessionId" })
 const newSessionRoute = createRoute({ getParentRoute: () => workspaceRoute, path: `/${NEW_SESSION_PATH}` })
-const fleetRoute = createRoute({ getParentRoute: () => rootRoute, id: "fleet", component: FleetLayout })
+const fleetRoute = createRoute({ getParentRoute: () => rootRoute, id: "fleet", component: FleetLayout, validateSearch: fleetSearch })
 const nodesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/nodes", component: NodesPage })
 const nodeRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/nodes/$node", component: NodePage })
 const nodeIndexRoute = createRoute({
@@ -74,6 +74,30 @@ declare module "@tanstack/react-router" {
 /** Whether `pathname` is a page of the nodes or the hub, which the workspace stays behind. */
 export function onFleetPage(router: AppRouter, pathname: string): boolean {
   return router.matchRoutes(pathname).some((match) => match.routeId === fleetRoute.id)
+}
+
+/** What a fleet page's address keeps of the panel search: the Docs panel beside the page and the place it reads,
+ * which stays when the panel closes, as the workspace's does. */
+function fleetSearch(search: Record<string, unknown>): PanelSearch {
+  const { panel, doc, section } = panelSearch(search)
+  return { ...(panel === "docs" && { panel }), doc, section }
+}
+
+/** Whether `location` is a fleet page with the Docs panel open beside it. */
+function fleetDocsAt(router: AppRouter, location: Pick<ParsedLocation, "pathname" | "search">): boolean {
+  return onFleetPage(router, location.pathname) && fleetSearch(location.search).panel === "docs"
+}
+
+/** Whether the shown fleet page has the Docs panel open beside it. */
+export function useFleetDocs(): boolean {
+  const router = useRouter()
+  return useRouterState({ select: (state) => fleetDocsAt(router, state.location) })
+}
+
+/** Closes the Docs panel beside a fleet page, which stays where it is. */
+export function useCloseFleetDocs(): () => void {
+  const router = useRouter()
+  return () => void router.navigate({ to: ".", search: ({ doc, section }) => ({ doc, section }) })
 }
 
 /** `location`, or on a fleet page the workspace address it was left at. */
@@ -197,10 +221,20 @@ export function followFocusedChat(router: AppRouter, storage: TokenStorage, sess
   return true
 }
 
-/** The workspace's panel, which a fleet page leaves as it was. */
+/** The panel search `location` shows. A fleet page shows the Docs panel open beside it, or else the workspace's panel
+ * with the docs place the page keeps, so a Docs panel closing there finds its place in the link and does not reopen. */
+function shownPanelSearch(router: AppRouter, location: ParsedLocation): PanelSearch {
+  const workspace = panelSearch(workspaceAt(router, location).search)
+  if (!onFleetPage(router, location.pathname)) return workspace
+  const fleet = fleetSearch(location.search)
+  if (fleet.panel === "docs") return fleet
+  return fleet.doc === undefined && fleet.section === undefined ? workspace : { ...workspace, doc: fleet.doc, section: fleet.section }
+}
+
+/** The workspace's panel, which a fleet page leaves as it was, or the Docs panel open beside a fleet page. */
 export function usePanel() {
   const router = useRouter()
-  const search = useRouterState({ select: (state) => panelSearch(workspaceAt(router, state.location).search), structuralSharing: true })
+  const search = useRouterState({ select: (state) => shownPanelSearch(router, state.location), structuralSharing: true })
   const pathname = useRouterState({ select: (state) => workspaceAt(router, state.location).pathname })
   const sessionId = sessionAt(router, pathname)
   const panel = search.panel ?? readLayout(localStorage, sessionId).panel
@@ -216,11 +250,16 @@ export function useShowPanel() {
 
 /** Shows `panel` for the address the router is at when called, so a
  * `setPanel` made before a navigation stays the same function after it.
- * From a fleet page it goes back to the workspace, keeping the page in the history. */
+ * From a fleet page the Docs panel opens beside the page, and any other panel goes back to the
+ * workspace, keeping the page in the history. */
 function showPanel(router: AppRouter, panel: PanelSelection, details: Omit<PanelSearch, "panel">) {
+  const shown = router.latestLocation
+  if (panel === "docs" && onFleetPage(router, shown.pathname)) {
+    void router.navigate({ to: ".", search: fleetSearch({ ...details, panel }), replace: fleetDocsAt(router, shown) })
+    return
+  }
   const sessionId = routedSession(router)
   saveLayout(localStorage, sessionId, { panel })
-  const shown = router.latestLocation
   const search = { ...panelSearch(workspaceAt(router, shown).search), ...details, panel }
   const replace = !onFleetPage(router, shown.pathname)
   if (sessionId === null) {

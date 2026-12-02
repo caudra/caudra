@@ -1,10 +1,15 @@
 import type { ReactNode } from "react"
 
-/** A titled part of a details dialog. */
-export function DetailSection({ title, children }: { title: string; children: ReactNode }) {
+import { HelpButton, type HelpTarget } from "#web/docs/help-button"
+
+/** A titled part of a details dialog, with a help button when `help` names its docs. */
+export function DetailSection({ title, help, children }: { title: string; help?: HelpTarget; children: ReactNode }) {
   return (
     <section aria-label={title} className="flex flex-col gap-2">
-      <h4 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{title}</h4>
+      <div className="flex items-center gap-1">
+        <h4 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{title}</h4>
+        {help && <HelpButton {...help} label={title} className="size-6 pointer-coarse:size-11" />}
+      </div>
       {children}
     </section>
   )

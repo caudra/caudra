@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react"
 import type { NodeId } from "@/lib/node"
 import type { NodeInstance } from "@/nodes/api"
 import { READ_OPERATION, SCHEMA_VERSION, type SettingsClient, type SettingsReply, type SettingsSchema } from "@/settings/api"
-import { pendingEdits, saveFailure, savedNotice, unsentDrafts, type Draft, type Drafts, type SaveFailure } from "@/settings/form"
+import { changesNothing, fieldsOf, pendingEdits, saveFailure, savedNotice, unsentDrafts, type Draft, type Drafts, type SaveFailure } from "@/settings/form"
 import { useApp } from "@/store"
 
 export const UNSUPPORTED_SCHEMA = "This node describes its settings in a newer way than this page reads. Update Caudra on the hub."
@@ -100,13 +100,15 @@ export function useNodeSettings(node: NodeId, instances: readonly NodeInstance[]
   }, [])
 
   const edit = useCallback((key: string, draft: Draft | null) => {
+    const unchanged = view.state === "ready" && draft !== null && fieldsOf(view.schema).some((field) => field.key === key && changesNothing(field, view.reply.settings[key], draft))
+    const kept = unchanged ? null : draft
     setDrafts((current) => {
       const { [key]: _dropped, ...rest } = current
-      return draft === null ? rest : { ...rest, [key]: draft }
+      return kept === null ? rest : { ...rest, [key]: kept }
     })
     setProblems(({ [key]: _dropped, ...rest }) => rest)
     setNotice(null)
-  }, [])
+  }, [view])
 
   const save = useCallback(async () => {
     if (view.state !== "ready") return

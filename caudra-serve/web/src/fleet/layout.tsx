@@ -1,16 +1,22 @@
-import { useEffect, useRef, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useRef, type ReactNode } from "react"
 import { Link, Outlet, useRouterState } from "@tanstack/react-router"
-import { ArrowLeftIcon, BellIcon, KeyRoundIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, type LucideIcon } from "lucide-react"
+import { ArrowLeftIcon, BellIcon, KeyRoundIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, XIcon, type LucideIcon } from "lucide-react"
 
 import { NOTIFICATIONS } from "#web/components/settings-menu"
 import { Button } from "#web/components/ui/button"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
+import { DocsLinks } from "#web/docs/links"
+import { useDocsNavigation } from "#web/docs/navigation"
 import { HUB_ACCOUNTS } from "@/hub-accounts/text"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
-import { useLeaveFleet } from "#web/router"
+import { useCloseFleetDocs, useFleetDocs, useLeaveFleet } from "#web/router"
+
+const DocsPanel = lazy(() => import("#web/docs/panel"))
 
 export const WORKSPACE = "Workspace"
 export const SERVER_PAGES = "Server"
+export const DOCS = "Docs"
+export const CLOSE_DOCS = "Close docs"
 export type FleetAddress = "/nodes" | "/hub/accounts" | "/hub/devices" | "/hub/integrations" | "/hub/connect" | "/hub/push"
 export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: LucideIcon }[] = [
   { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon },
@@ -23,16 +29,40 @@ export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: L
 const PAGE_LINK =
   "flex min-h-9 shrink-0 items-center gap-2 rounded-md px-2.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:bg-accent aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 
-/** The server's pages, the nodes and the hub's own, in place of the workspace, which waits behind them as it was. */
+/** The Docs panel beside a server page, over the page on a phone. Its links stay in the panel. */
+function FleetDocs() {
+  const close = useCloseFleetDocs()
+  const { open } = useDocsNavigation()
+  return (
+    <DocsLinks.Provider value={open}>
+      <aside aria-label={DOCS} className="flex min-h-0 flex-col border-l bg-background max-sm:fixed max-sm:inset-0 max-sm:z-40 max-sm:pt-[env(safe-area-inset-top)] sm:w-[min(28rem,40vw)] sm:shrink-0" data-testid="fleet-docs">
+        <div className="flex min-h-11 shrink-0 items-center border-b pl-3">
+          <h2 className="flex-1 text-sm font-medium">{DOCS}</h2>
+          <Button variant="ghost" size="icon-sm" className="m-1 pointer-coarse:size-11" aria-label={CLOSE_DOCS} onClick={close}>
+            <XIcon />
+          </Button>
+        </div>
+        <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading docs…</p>}>
+          <DocsPanel />
+        </Suspense>
+      </aside>
+    </DocsLinks.Provider>
+  )
+}
+
+/** The server's pages, the nodes and the hub's own, in place of the workspace, which waits behind them as it was. A help
+ * button opens the Docs panel beside the page, which keeps whatever it holds. */
 export function FleetLayout() {
   const leave = useLeaveFleet()
+  const docs = useFleetDocs()
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="fleet">
-      <header className="flex min-h-11 shrink-0 items-center border-b px-2">
+      <header className="flex min-h-11 shrink-0 items-center gap-1 border-b px-2">
         <Button variant="ghost" size="sm" className="pointer-coarse:min-h-11" onClick={leave} data-testid="leave-fleet">
           <ArrowLeftIcon />
           {WORKSPACE}
         </Button>
+        <HelpButton topic="server-pages" label={SERVER_PAGES} className="ml-auto pointer-coarse:size-11" />
       </header>
       <div className="flex min-h-0 flex-1 max-sm:flex-col">
         <nav aria-label={SERVER_PAGES} className="flex shrink-0 gap-1 overflow-x-auto p-2 max-sm:border-b sm:w-52 sm:flex-col sm:border-r">
@@ -48,6 +78,7 @@ export function FleetLayout() {
             <Outlet />
           </div>
         </main>
+        {docs && <FleetDocs />}
       </div>
     </div>
   )

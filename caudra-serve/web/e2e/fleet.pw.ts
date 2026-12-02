@@ -90,6 +90,24 @@ test("a node's address opens its overview, survives a reload, and the picker kee
   await expect(main.getByTestId("device-row").first()).toBeVisible()
 })
 
+test("a help button on a server page opens the docs beside it, and closing them leaves the page as it was", async ({ page }) => {
+  await signIn(page)
+  await page.goto("/hub/devices")
+  const main = page.getByRole("main")
+  await main.getByRole("button", { name: "Help with Devices", exact: true }).click()
+  const docs = page.getByTestId("fleet-docs")
+  await expect(docs.getByRole("heading", { name: "Devices", exact: true })).toBeVisible()
+  await expect.poll(() => path(page)).toBe("/hub/devices")
+  await expect.poll(() => new URL(page.url()).searchParams.get("section")).toBe("devices")
+
+  await page.reload()
+  await expect(docs.getByRole("heading", { name: "Devices", exact: true })).toBeVisible()
+  await docs.getByRole("button", { name: "Close docs", exact: true }).click()
+  await expect(docs).toHaveCount(0)
+  await expect(main.getByRole("heading", { level: 1, name: "Devices", exact: true })).toBeVisible()
+  await expect.poll(() => path(page)).toBe("/hub/devices")
+})
+
 test("Settings and the palette open caudra connect and Notifications directly", async ({ page }) => {
   await signIn(page)
   const main = await openServerPage(page, "connect")

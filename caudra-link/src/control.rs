@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
+use url::Url;
 
 use crate::{
     CloseCode, HubAddress, LinkError, Management, PublicIdentity, PublicKey, Result, WIRE_VERSION,
@@ -56,6 +57,26 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 pub const MAX_LABEL_CHARS: usize = 64;
 const DEFAULT_PERMISSION_MODE: &str = "ask";
+/// The shape of [`HubProvider`] this build reads.
+pub const HUB_PROVIDER_VERSION: u32 = 1;
+/// The most providers one [`Message::HubAccounts`] defines.
+pub const MAX_HUB_PROVIDERS: usize = 8;
+/// The most models one [`HubProvider`] declares.
+pub const MAX_HUB_PROVIDER_MODELS: usize = 32;
+pub const MAX_HUB_PROVIDER_SLUG_CHARS: usize = 64;
+pub const MAX_HUB_PROVIDER_URL_CHARS: usize = 512;
+pub const MAX_HUB_MODEL_ID_CHARS: usize = 128;
+pub const HUB_PROVIDER_PROTOCOLS: [&str; 4] = ["openai", "openai-responses", "anthropic", "google"];
+const HUB_PROVIDER_SCHEMES: [&str; 2] = ["https", "http"];
+/// The codes a node refuses a [`HubProvider`] with.
+pub const REFUSED_VERSION: &str = "unsupported_version";
+pub const REFUSED_SLUG: &str = "invalid_slug";
+pub const REFUSED_NAME: &str = "invalid_name";
+pub const REFUSED_PROTOCOL: &str = "unknown_protocol";
+pub const REFUSED_BASE_URL: &str = "invalid_base_url";
+pub const REFUSED_MODELS: &str = "invalid_models";
+pub const REFUSED_TOO_MANY: &str = "too_many_providers";
+pub const REFUSED_TAKEN: &str = "slug_taken";
 /// The comma between two entries of a JSON list.
 const SEPARATOR_BYTES: usize = 1;
 
@@ -474,6 +495,9 @@ impl fmt::Debug for LeasedSecret {
 pub enum HubAccountKind {
     Subscription,
     ApiKey,
+    /// A hub-defined provider that runs with no key, which the hub never
+    /// leases.
+    Keyless,
 }
 
 /// One of a hub's accounts that a node may use, by name only.
@@ -482,6 +506,72 @@ pub struct HubAccount {
     pub provider: String,
     pub account: String,
     pub kind: HubAccountKind,
+}
+
+/// A custom provider the hub defines, which a node it lends the provider's
+/// accounts to builds them with, in memory only. It holds no secret and no
+/// reference to a file, a variable, or a script, and `version` says which
+/// shape of definition it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubProvider {
+    pub version: u32,
+    pub slug: String,
+    pub name: String,
+    /// `openai`, `openai-responses`, `anthropic`, or `google`.
+    pub protocol: String,
+    pub base_url: String,
+    /// The model ids it declares. With none, the node asks the endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
+}
+
+impl HubProvider {
+    /// The code a node refuses this definition with, `None` when it is one
+    /// this build takes: its own shape, a lowercase slug, a known protocol,
+    /// and an `http` or `https` base URL with no credentials, query, or
+    /// fragment, all within bounds.
+    pub fn problem(&self) -> Option<&'static str> {
+        let slug_chars = |character: char| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        };
+        let base_url_takes = Url::parse(&self.base_url).is_ok_and(|url| {
+            HUB_PROVIDER_SCHEMES.contains(&url.scheme())
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        let model_takes =
+            |model: &String| !model.is_empty() && model.chars().count() <= MAX_HUB_MODEL_ID_CHARS;
+        if self.version != HUB_PROVIDER_VERSION {
+            Some(REFUSED_VERSION)
+        } else if self.slug.is_empty()
+            || self.slug.len() > MAX_HUB_PROVIDER_SLUG_CHARS
+            || !self.slug.chars().all(slug_chars)
+        {
+            Some(REFUSED_SLUG)
+        } else if self.name.trim().is_empty() || self.name.chars().count() > MAX_LABEL_CHARS {
+            Some(REFUSED_NAME)
+        } else if !HUB_PROVIDER_PROTOCOLS.contains(&self.protocol.as_str()) {
+            Some(REFUSED_PROTOCOL)
+        } else if self.base_url.chars().count() > MAX_HUB_PROVIDER_URL_CHARS || !base_url_takes {
+            Some(REFUSED_BASE_URL)
+        } else if self.models.len() > MAX_HUB_PROVIDER_MODELS
+            || !self.models.iter().all(model_takes)
+        {
+            Some(REFUSED_MODELS)
+        } else {
+            None
+        }
+    }
+}
+
+/// A hub-defined provider a node refused, and the code that says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedProvider {
+    pub slug: String,
+    pub code: String,
 }
 
 /// What a hub lends a node for one of its accounts: a subscription's
@@ -659,11 +749,20 @@ pub enum Message {
     /// The hub's accounts the node may use in the tenure `tenure` of the
     /// hub's management, told when a link opens and each time the list
     /// changes. A lease for an account the list no longer names ends with
-    /// it, and a node in another tenure takes the list as empty.
+    /// it, and a node in another tenure takes the list as empty. `providers`
+    /// defines the custom providers the accounts belong to, which hold only
+    /// as long as the list does.
     HubAccounts {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenure: Option<Locator>,
         accounts: Vec<HubAccount>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        providers: Vec<HubProvider>,
+    },
+    /// The hub-defined providers of the last [`Message::HubAccounts`] that
+    /// the node refused, none once it took them all.
+    HubProvidersRefused {
+        refused: Vec<RefusedProvider>,
     },
     /// Asks the hub to lend one of its accounts. `rejected` is the access
     /// token the provider refused, which the hub renews only while it is

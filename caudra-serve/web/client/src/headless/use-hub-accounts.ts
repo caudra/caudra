@@ -2,37 +2,68 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { Refused } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
-import { noticeOf, type Assignment, type FleetHubAccount, type HubAccountsReply, type Login, type LoginAnswer, type LoginMethod } from "@/hub-accounts/api"
+import { noticeOf, type Assignment, type FleetReply, type HubAccountsReply, type ListedHubAccount, type Login, type LoginAnswer, type LoginChoice, type LoginMethod, type NewProvider } from "@/hub-accounts/api"
 import { useApp } from "@/store"
 
 const STALE_STATUS = 412
+const NOT_FOUND_STATUS = 404
+const UNKNOWN_NODE_KIND = "unknown_node"
 const LOGIN_POLL_MS = 2_000
+const READING_POLL_MS = 1_000
 const WAITING: readonly Login["state"][] = ["pending", "in_progress"]
 export const STALE_ASSIGNMENT = "The hub's accounts for this node changed since this page read them, so nothing was saved. Reload them and choose again."
 export const ASSIGNMENT_SAVED = "Saved. The node uses the accounts checked here from now on."
+export const KEY_NOT_SAVED = "The provider was added, but its key was not saved. Sign in to it with the key."
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
-const keyOf = (account: Assignment) => `${account.provider}/${account.account}`
+const unpaired = (error: unknown) => error instanceof Refused && error.status === NOT_FOUND_STATUS && (error.details as { kind?: unknown } | undefined)?.kind === UNKNOWN_NODE_KIND
+type Assignable = Pick<ListedHubAccount, "provider" | "account" | "kind">
+const assignmentOf = ({ provider, account, kind }: Assignable): Assignment => (kind === "keyless" ? { provider, account, keyless: true } : { provider, account })
+const keyOf = (account: Assignable) => `${account.kind === "keyless" ? "keyless" : "account"}:${account.provider}/${account.account}`
 
-/** Every account the hub stores, the nodes that may use each, and what each node last read of its quota. */
-export function useFleetHubAccounts() {
+/** Every account the hub stores, the nodes that may use each, and what each node and the hub itself last read of
+ * its quota. `refresh` asks the hub to read its subscriptions, and the list is read again while the hub reads. A
+ * failed read of the list stops that until the next `refresh`, and `refreshFailure` is what `refresh` itself
+ * last failed with, which no later read of the list clears. */
+export function useFleetHubAccounts(pollMs = READING_POLL_MS) {
   const client = useApp((state) => state.hubAccountsClient)
-  const [accounts, setAccounts] = useState<FleetHubAccount[] | null>(null)
+  const [reply, setReply] = useState<FleetReply | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
+  const [refreshFailure, setRefreshFailure] = useState<string | null>(null)
+  const [asking, setAsking] = useState(false)
   const [generation, setGeneration] = useState(0)
   useEffect(() => {
     const cancel = new AbortController()
     client.fleet(cancel.signal).then(
-      (read) => { if (!cancel.signal.aborted) { setAccounts(read); setFailure(null) } },
+      (read) => { if (!cancel.signal.aborted) { setReply(read); setFailure(null) } },
       (error: unknown) => { if (!cancel.signal.aborted) setFailure(messageOf(error)) },
     )
     return () => cancel.abort()
   }, [client, generation])
   const reload = useCallback(() => setGeneration((current) => current + 1), [])
-  return { accounts, failure, reload }
+  const polling = reply !== null && failure === null && (reply.refreshing || reply.accounts.some((account) => account.hub_reading?.reading))
+  useEffect(() => {
+    if (!polling) return
+    const timer = setTimeout(reload, pollMs)
+    return () => clearTimeout(timer)
+  }, [polling, reply, reload, pollMs])
+  const refresh = async () => {
+    setAsking(true)
+    setRefreshFailure(null)
+    try {
+      await client.refreshFleet()
+    } catch (error) {
+      setRefreshFailure(messageOf(error))
+    } finally {
+      setAsking(false)
+      reload()
+    }
+  }
+  return { accounts: reply?.accounts ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
 }
 
-export type AssignmentView = { state: "loading" } | { state: "failed"; message: string } | { state: "ready"; reply: HubAccountsReply }
+/** `unpaired` when the hub has no pairing with the node, which then can borrow none of its accounts. */
+export type AssignmentView = { state: "loading" } | { state: "unpaired" } | { state: "failed"; message: string } | { state: "ready"; reply: HubAccountsReply }
 
 /** Which of the hub's accounts `node` may use. A save replaces the list against the revision the page read. */
 export function useNodeHubAccounts(node: NodeId) {
@@ -49,7 +80,7 @@ export function useNodeHubAccounts(node: NodeId) {
     setView({ state: "loading" })
     client.read(node, cancel.signal).then(
       (reply) => { if (!cancel.signal.aborted) setView({ state: "ready", reply }) },
-      (error: unknown) => { if (!cancel.signal.aborted) setView({ state: "failed", message: messageOf(error) }) },
+      (error: unknown) => { if (!cancel.signal.aborted) setView(unpaired(error) ? { state: "unpaired" } : { state: "failed", message: messageOf(error) }) },
     )
     return () => cancel.abort()
   }, [client, node, generation])
@@ -64,7 +95,7 @@ export function useNodeHubAccounts(node: NodeId) {
   const accounts = view.state === "ready" ? view.reply.accounts : []
   const chosen = edited ?? new Set(accounts.filter((account) => account.assigned).map(keyOf))
 
-  const toggle = (account: Assignment, on: boolean) => {
+  const toggle = (account: Assignable, on: boolean) => {
     const next = new Set(chosen)
     if (on) next.add(keyOf(account))
     else next.delete(keyOf(account))
@@ -77,7 +108,7 @@ export function useNodeHubAccounts(node: NodeId) {
     setSaving(true)
     setFailure(null)
     try {
-      const assigned = accounts.filter((account) => edited.has(keyOf(account))).map(({ provider, account }) => ({ provider, account }))
+      const assigned = accounts.filter((account) => edited.has(keyOf(account))).map(assignmentOf)
       const reply = await client.write(node, view.reply.revision, assigned)
       setView({ state: "ready", reply })
       setEdited(null)
@@ -89,14 +120,34 @@ export function useNodeHubAccounts(node: NodeId) {
     }
   }
 
-  return { view, chosen: (account: Assignment) => chosen.has(keyOf(account)), edited: edited !== null, failure, notice, saving, toggle, save, reload }
+  const changed = edited === null ? 0 : accounts.filter((account) => edited.has(keyOf(account)) !== account.assigned).length
+
+  return { view, chosen: (account: Assignable) => chosen.has(keyOf(account)), changed, failure, notice, saving, toggle, save, reload }
 }
 
-/** Where a login from the page stands. */
+/** Every provider the hub may sign in to, read while `open`, null until read. */
+export function useLoginChoices(open: boolean) {
+  const client = useApp((state) => state.hubAccountsClient)
+  const [choices, setChoices] = useState<LoginChoice[] | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  useEffect(() => {
+    if (!open) return
+    const cancel = new AbortController()
+    client.choices(cancel.signal).then(
+      (read) => { if (!cancel.signal.aborted) { setChoices(read); setFailure(null) } },
+      (error: unknown) => { if (!cancel.signal.aborted) setFailure(messageOf(error)) },
+    )
+    return () => cancel.abort()
+  }, [client, open])
+  return { choices, failure }
+}
+
+/** Where a login from the page stands. `host` asks for the GitHub Enterprise host before the login begins. */
 export type LoginStep =
   | { step: "choosing" }
+  | { step: "host"; provider: string; method: LoginMethod }
   | { step: "starting" }
-  | { step: "notice"; notice: string; provider: string; method: LoginMethod }
+  | { step: "notice"; notice: string; provider: string; method: LoginMethod; host?: string }
   | { step: "login"; login: Login }
   | { step: "refused"; message: string }
 
@@ -113,15 +164,17 @@ export function useHubLogin(pollMs = LOGIN_POLL_MS) {
     setShown(next)
   }, [])
 
-  const begin = async (provider: string, method: LoginMethod, noticeAccepted = false) => {
+  const begin = async (provider: string, method: LoginMethod, noticeAccepted = false, host?: string) => {
     show({ step: "starting" })
     try {
-      show({ step: "login", login: await client.begin(provider, method, noticeAccepted) })
+      show({ step: "login", login: await client.begin(provider, method, noticeAccepted, host) })
     } catch (error) {
       const notice = noticeOf(error)
-      show(notice === null ? { step: "refused", message: messageOf(error) } : { step: "notice", notice, provider, method })
+      show(notice === null ? { step: "refused", message: messageOf(error) } : { step: "notice", notice, provider, method, host })
     }
   }
+
+  const askHost = (provider: string, method: LoginMethod) => show({ step: "host", provider, method })
 
   const answer = async (given: LoginAnswer) => {
     if (shown.step !== "login") return
@@ -164,5 +217,32 @@ export function useHubLogin(pollMs = LOGIN_POLL_MS) {
 
   useEffect(() => cancel, [cancel])
 
-  return { shown, answering, begin, answer, restart }
+  return { shown, answering, begin, askHost, answer, restart }
+}
+
+/** Adds a custom provider to the hub, then stores `key` for it as an ordinary account when one is given. `add`
+ * answers the provider's slug once both are done, and null when either failed, with `failure` saying why. */
+export function useAddProvider() {
+  const client = useApp((state) => state.hubAccountsClient)
+  const [saving, setSaving] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
+  const add = async (provider: Omit<NewProvider, "keyed">, key: string): Promise<string | null> => {
+    setSaving(true)
+    setFailure(null)
+    try {
+      const slug = await client.addProvider({ ...provider, keyed: key !== "" })
+      if (key === "") return slug
+      const login = await client.begin(slug, "api_key", false)
+      const finished = await client.finish(login.id, { api_key: key })
+      if (finished.state === "done") return slug
+      setFailure(finished.problem?.error ?? KEY_NOT_SAVED)
+      return null
+    } catch (error) {
+      setFailure(messageOf(error))
+      return null
+    } finally {
+      setSaving(false)
+    }
+  }
+  return { add, saving, failure }
 }

@@ -57,7 +57,7 @@ use crate::inbox;
 use crate::integrations;
 use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
-use crate::link::{self, HUB_HEADER_PREFIX, Selection};
+use crate::link::{self, HUB_HEADER_PREFIX, Selection, VaultQuota};
 use crate::mail_ingress::{self, MailIngress};
 use crate::mail_stream;
 use crate::mail_tokens;
@@ -254,6 +254,8 @@ pub(crate) struct AppState {
     /// What proves this server to a paired phone, or why it has no key.
     pub pairing: Result<PairingKey, PairingUnavailable>,
     pub device_sessions: Arc<DeviceSessions>,
+    /// What the hub read itself of the subscriptions it stores.
+    pub vault_quota: Arc<VaultQuota>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {

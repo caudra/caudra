@@ -7,6 +7,7 @@ import { MachineAccounts } from "#web/accounts/panel"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import type { HelpTopic } from "#web/docs/help-button"
 import { PageHeader } from "#web/fleet/layout"
 import { NodeHubAccounts } from "#web/hub-accounts/node-assignment"
 import { useFleetAccounts } from "@/headless/use-accounts"
@@ -22,6 +23,7 @@ export const NO_SUCH_NODE = "No node with this id is paired with this server."
 export const NODE_PICKER = "Node"
 const SECTION_LINK =
   "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
+const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "quota-readings", settings: "node-settings" }
 
 /** Where `section` of a node's pages lives. */
 function sectionPath(section: NodeSection) {
@@ -99,7 +101,7 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
   if (!known) return <NodesProblem />
   return (
     <>
-      <PageHeader title={id === SELF_NODE || node === undefined ? hub : node.label} actions={<NodePicker current={id} section={section} />} />
+      <PageHeader title={id === SELF_NODE || node === undefined ? hub : node.label} topic={SECTION_HELP[section]} actions={<NodePicker current={id} section={section} />} />
       <nav aria-label="Node pages" className="flex gap-1 overflow-x-auto border-b">
         {NODE_SECTIONS.map((shown) => (
           <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>

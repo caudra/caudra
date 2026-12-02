@@ -13,6 +13,7 @@ mod directory;
 mod headless;
 mod hub_accounts;
 mod hub_leases;
+mod hub_providers;
 mod lease_work;
 mod limits;
 mod linked;
@@ -31,6 +32,7 @@ mod relay;
 mod routing;
 #[cfg(test)]
 mod tests;
+mod vault_quota;
 mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -137,6 +139,7 @@ pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 use registry::{NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
+pub(crate) use vault_quota::VaultQuota;
 
 const IDLE: &str = "idle";
 /// How often each link reads the hub's accounts again, so a key replaced or
@@ -816,12 +819,17 @@ impl LinkHub {
                         })
                         .chain(
                             (before.accounts != lending.accounts
-                                || before.tenure != lending.tenure)
+                                || before.tenure != lending.tenure
+                                || before.providers != lending.providers)
                                 .then(|| Message::HubAccounts {
                                     tenure: lending.tenure.clone(),
                                     accounts: lending.accounts.clone(),
+                                    providers: lending.providers.clone(),
                                 }),
                         );
+                    if lending.providers.is_empty() {
+                        self.hub_accounts.note_refused(id, Vec::new());
+                    }
                     for message in messages {
                         if let Err(error) = link.link.control().send(message) {
                             link.close(error.close_code());
@@ -877,9 +885,15 @@ impl LinkHub {
                 observed_at_ms,
                 windows,
             };
-            links
-                .hub_accounts
-                .note_reading(&node, Assignment { provider, account }, reading);
+            links.hub_accounts.note_reading(
+                &node,
+                Assignment {
+                    provider,
+                    account,
+                    keyless: false,
+                },
+                reading,
+            );
         }));
     }
 
@@ -1469,6 +1483,10 @@ impl LinkHub {
                             tracing::debug!(%error, "could not answer a lease request");
                         }
                     });
+                    Ok(())
+                }
+                Ok(Message::HubProvidersRefused { refused }) => {
+                    self.hub_accounts.note_refused(id, refused);
                     Ok(())
                 }
                 Ok(Message::QuotaReading {

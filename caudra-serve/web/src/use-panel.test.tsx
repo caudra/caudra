@@ -48,7 +48,10 @@ test("a navigation that leaves the panel's search as it was leaves its readers u
   expect(commits.count).toBe(0)
 })
 
-test("a fleet page leaves the workspace's panel undrawn, and showing a panel from it goes back with the page kept", async () => {
+test.each([
+  ["goes back with the page kept", "tasks", "/"],
+  ["opens the Docs panel beside the page", "docs", "/hub/devices"],
+] as const)("a fleet page leaves the workspace's panel undrawn, and showing a panel from it %s", async (_, panel, pathname) => {
   const history = createMemoryHistory({ initialEntries: [`/?panel=${PANEL}`] })
   const router = appRouter(history)
   await router.load()
@@ -76,10 +79,10 @@ test("a fleet page leaves the workspace's panel undrawn, and showing a panel fro
   expect(container.textContent).toBe(PANEL)
   expect(commits.count).toBe(0)
 
-  await act(async () => shown!.setPanel("docs"))
+  await act(async () => shown!.setPanel(panel))
   await act(async () => router.load())
 
-  expect(router.state.location.pathname).toBe("/")
-  expect(container.textContent).toBe("docs")
+  expect(router.state.location.pathname).toBe(pathname)
+  expect(container.textContent).toBe(panel)
   expect(history.length).toBe(3)
 })

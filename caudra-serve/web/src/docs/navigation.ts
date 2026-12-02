@@ -11,11 +11,15 @@ export function useDocsNavigation() {
   const visit = useApp((state) => state.visitDocs)
   const step = useApp((state) => state.stepDocs)
   const current = useApp((state) => state.docsPlace)
+  const setQuery = useApp((state) => state.setDocsQuery)
   const show = (place: DocsPlace) => setPanel("docs", placeSearch(place))
   return {
-    /** Opens the panel at `place`, or where it was left. */
+    /** Opens the panel at `place`, ending any search so the place shows, or where it was left, search and all. */
     open: (place?: DocsPlace) => {
-      if (place) visit(place)
+      if (place) {
+        setQuery("")
+        visit(place)
+      }
       show(place ?? current)
     },
     step: (direction: "back" | "forward") => {

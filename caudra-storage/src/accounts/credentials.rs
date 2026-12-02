@@ -347,6 +347,7 @@ mod tests {
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key: API_KEY.into(),
                 host: Some(HOST.into()),
+                origin: None,
             }),
             identity: AccountIdentity::default(),
             created_at,

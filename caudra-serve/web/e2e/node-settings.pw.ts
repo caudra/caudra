@@ -18,7 +18,8 @@ const FIRST_SECTION = "/nodes/self/settings/web"
 const WEBSEARCH_SECTION = "/nodes/self/settings/websearch"
 const UI_SECTION = "/nodes/self/settings/ui"
 const GLOBAL = "Global"
-const DEFAULT = "Default"
+const RENDER_FALLBACK = "Render sparse pages in the browser"
+const WEBSEARCH_MODE = "How backends answer"
 const PROJECT = "Project"
 const SCHEMA = "/api/n/self/manage/settings/schema"
 const SETTINGS = "/api/n/self/manage/settings"
@@ -46,7 +47,7 @@ async function resetUserAgent(page: Page) {
   const row = field(page, USER_AGENT)
   await row.getByTestId("settings-reset").click()
   await page.getByTestId("settings-save").click()
-  await expect(row.getByTestId("settings-source")).toHaveText(DEFAULT)
+  await expect(row.getByTestId("settings-source")).toHaveCount(0)
 }
 
 test("Server settings opens this node's first section, and a saved change survives a reload", async ({ page }) => {
@@ -63,6 +64,20 @@ test("Server settings opens this node's first section, and a saved change surviv
   await expect(row.getByTestId("settings-source")).toHaveText(GLOBAL)
 
   await resetUserAgent(page)
+})
+
+test("a switch turned back leaves nothing to save, and a group of choices is named by its key", async ({ page }) => {
+  await signIn(page)
+  await page.goto(FIRST_SECTION)
+
+  const toggle = page.getByRole("main").getByRole("switch", { name: RENDER_FALLBACK })
+  await toggle.click()
+  await expect(page.getByTestId("settings-save")).toBeVisible()
+  await toggle.click()
+  await expect(page.getByTestId("settings-save-bar")).toHaveCount(0)
+
+  await page.goto(WEBSEARCH_SECTION)
+  await expect(page.getByRole("main").getByRole("radiogroup", { name: WEBSEARCH_MODE })).toBeVisible()
 })
 
 test("a save over another editor's change is refused, and Reload shows theirs", async ({ page, context }) => {
@@ -155,7 +170,7 @@ test("a save keeps an edit made while it was on its way, and a list item keeps f
   await resetUserAgent(page)
 })
 
-test("a chosen project shows the values its file sets, and No project the global ones", async ({ page }, info) => {
+test("a chosen project shows the values its file sets beside the global ones it leaves editable", async ({ page }, info) => {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const name = `settings-project-${info.project.name}`
   const root = join(runtime.project, name)
@@ -165,14 +180,16 @@ test("a chosen project shows the values its file sets, and No project the global
   await startSession(page, root)
   await page.goto(UI_SECTION)
 
-  const source = field(page, THEME).getByTestId("settings-source")
-  await expect(source).not.toHaveText(PROJECT)
+  const row = field(page, THEME)
+  const projectValue = row.getByTestId("settings-project-value")
+  await expect(projectValue).toHaveCount(0)
   await page.getByTestId("settings-project").click()
   await page.getByRole("option", { name, exact: true }).click()
-  await expect(source).toHaveText(PROJECT)
-  await expect(field(page, THEME).getByRole("textbox")).toHaveValue(PROJECT_THEME)
+  await expect(projectValue).toContainText(PROJECT_THEME)
+  await expect(row.getByTestId("settings-source").filter({ hasText: PROJECT })).toHaveCount(0)
+  await expect(row.getByRole("textbox")).not.toHaveValue(PROJECT_THEME)
 
   await page.getByTestId("settings-project").click()
   await page.getByRole("option", { name: NO_PROJECT, exact: true }).click()
-  await expect(source).not.toHaveText(PROJECT)
+  await expect(projectValue).toHaveCount(0)
 })

@@ -1,0 +1,249 @@
+//! The hub's own quota readings of the subscriptions its vault stores,
+//! which `/api/hub-accounts` lists beside each node's reading and never adds
+//! to them. A read of the list only shows what was read: `POST
+//! /api/hub-accounts/refresh` asks the providers, and answers before they do.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use caudra_link::control::QuotaWindowReading;
+use caudra_providers::AgentError;
+use caudra_providers::accounts::{AccountCredential, QUOTA_STALE, QuotaWindow};
+use caudra_storage::StateDir;
+use caudra_storage::accounts::{AccountId, load_account};
+use caudra_storage::auth::now_millis;
+use serde::Serialize;
+
+use super::hub_accounts::Assignment;
+use crate::manage::accounts::AccountSource;
+
+const FULL_PERCENT: f32 = 100.0;
+const SIGN_IN_REFUSED_STATUSES: [u16; 2] = [401, 403];
+pub(crate) const SIGN_IN_REFUSED: &str =
+    "The provider refused the account's sign-in. Sign in to it again on this server.";
+const UNREACHABLE: &str = "The provider could not be reached.";
+const UNREADABLE: &str = "This server could not read the quota. See its log.";
+const NOT_STORED: &str = "This server no longer stores the account.";
+/// What the log says of a failed read, which never quotes the provider's
+/// answer: it may echo a credential or an account's email.
+const NO_READING: &str = "no quota reading of a hub account";
+
+/// What the hub last read of one stored subscription's quota.
+#[derive(Debug, Clone)]
+enum Outcome {
+    Read {
+        observed_at_ms: u64,
+        windows: Vec<QuotaWindow>,
+    },
+    Unsupported,
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Default)]
+struct Entry {
+    reading: bool,
+    last: Option<Outcome>,
+}
+
+/// The hub's readings, in memory only, and the refresh that renews them.
+pub(crate) struct VaultQuota {
+    source: Arc<dyn AccountSource>,
+    entries: Mutex<BTreeMap<Assignment, Entry>>,
+    refreshing: AtomicBool,
+}
+
+/// A stored subscription's hub reading, as the list shows it.
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
+pub(crate) struct HubReading {
+    /// A read is under way.
+    pub reading: bool,
+    #[serde(flatten)]
+    pub last: LastReading,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum LastReading {
+    NotRead,
+    Read {
+        /// Unix milliseconds.
+        observed_at_ms: u64,
+        /// Older than the router lets a reading get before it asks again.
+        stale: bool,
+        windows: Vec<QuotaWindowReading>,
+    },
+    /// The provider reports no quota for the account.
+    Unsupported,
+    Failed {
+        reason: String,
+    },
+}
+
+impl VaultQuota {
+    pub(crate) fn new(source: Arc<dyn AccountSource>) -> Self {
+        Self {
+            source,
+            entries: Mutex::default(),
+            refreshing: AtomicBool::new(false),
+        }
+    }
+
+    /// The hub's reading of `account`, as it stands at `now_ms`.
+    pub(crate) fn reading(&self, account: &Assignment, now_ms: u64) -> HubReading {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = entries.get(account);
+        HubReading {
+            reading: entry.is_some_and(|entry| entry.reading),
+            last: match entry.and_then(|entry| entry.last.as_ref()) {
+                None => LastReading::NotRead,
+                Some(Outcome::Read {
+                    observed_at_ms,
+                    windows,
+                }) => LastReading::Read {
+                    observed_at_ms: *observed_at_ms,
+                    stale: Duration::from_millis(now_ms.saturating_sub(*observed_at_ms))
+                        >= QUOTA_STALE,
+                    windows: windows
+                        .iter()
+                        .map(|window| QuotaWindowReading {
+                            label: window.kind.label(),
+                            used_percent: FULL_PERCENT - window.left_percent(now_ms),
+                            resets_at_ms: window.resets_at,
+                        })
+                        .collect(),
+                },
+                Some(Outcome::Unsupported) => LastReading::Unsupported,
+                Some(Outcome::Failed { reason }) => LastReading::Failed {
+                    reason: reason.clone(),
+                },
+            },
+        }
+    }
+
+    /// Whether a refresh holds the claim, from before it lists the vault
+    /// until its last read ends.
+    pub(crate) fn refreshing(&self) -> bool {
+        self.refreshing.load(Ordering::Acquire)
+    }
+
+    /// The one refresh that may run, or `None` while another holds it.
+    pub(crate) fn claim(self: &Arc<Self>) -> Option<Refresh> {
+        (!self.refreshing.swap(true, Ordering::AcqRel)).then(|| Refresh(Arc::clone(self)))
+    }
+
+    fn read(&self, store: &StateDir, account: &Assignment) -> Outcome {
+        let id = AccountId::new(&account.provider, account.account.clone());
+        let credential = match load_account(store, &id) {
+            Ok(Some(stored)) => AccountCredential::stored_at(store.clone(), id, stored),
+            Ok(None) => {
+                return Outcome::Failed {
+                    reason: NOT_STORED.to_owned(),
+                };
+            }
+            Err(error) => {
+                tracing::warn!(
+                    provider = %account.provider,
+                    account = %account.account,
+                    %error,
+                    "{NO_READING}"
+                );
+                return Outcome::Failed {
+                    reason: UNREADABLE.to_owned(),
+                };
+            }
+        };
+        match self.source.read_vault_quota(&credential) {
+            Ok(Some(windows)) if !windows.is_empty() => Outcome::Read {
+                observed_at_ms: now_millis(),
+                windows,
+            },
+            Ok(_) => Outcome::Unsupported,
+            Err(error) => {
+                tracing::warn!(
+                    provider = %account.provider,
+                    account = %account.account,
+                    kind = error.kind(),
+                    status = error.status(),
+                    "{NO_READING}"
+                );
+                Outcome::Failed {
+                    reason: failure_reason(&error),
+                }
+            }
+        }
+    }
+}
+
+/// The claim of the one refresh under way. Dropping it, however the refresh
+/// ends, lets the next one start and clears what it left marked as reading.
+pub(crate) struct Refresh(Arc<VaultQuota>);
+
+impl Refresh {
+    /// Reads each of `subscriptions` as the account store at `store` holds
+    /// it, one after another, and forgets the readings of accounts it no
+    /// longer stores. Blocks until the providers answer.
+    pub(crate) fn run(self, store: &StateDir, subscriptions: Vec<Assignment>) {
+        {
+            let kept: BTreeSet<&Assignment> = subscriptions.iter().collect();
+            let mut entries = self
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            entries.retain(|account, _| kept.contains(account));
+            for account in &subscriptions {
+                entries.entry(account.clone()).or_default().reading = true;
+            }
+        }
+        for account in subscriptions {
+            let outcome = self.0.read(store, &account);
+            let mut entries = self
+                .0
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = entries.entry(account).or_default();
+            entry.reading = false;
+            entry.last = Some(outcome);
+        }
+    }
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        for entry in self
+            .0
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values_mut()
+        {
+            entry.reading = false;
+        }
+        self.0.refreshing.store(false, Ordering::Release);
+    }
+}
+
+/// Why a read failed, in words that never quote the provider's answer.
+fn failure_reason(error: &AgentError) -> String {
+    match (error.status(), error) {
+        (Some(status), _) if SIGN_IN_REFUSED_STATUSES.contains(&status) => {
+            SIGN_IN_REFUSED.to_owned()
+        }
+        (Some(status), _) => format!("The provider answered with HTTP status {status}."),
+        (
+            None,
+            AgentError::Timeout { .. }
+            | AgentError::Http(_)
+            | AgentError::HttpRequest(_)
+            | AgentError::Io(_),
+        ) => UNREACHABLE.to_owned(),
+        (None, _) => UNREADABLE.to_owned(),
+    }
+}
