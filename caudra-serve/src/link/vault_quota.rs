@@ -17,7 +17,7 @@ use caudra_storage::auth::now_millis;
 use serde::Serialize;
 
 use super::hub_accounts::Assignment;
-use crate::manage::accounts::AccountSource;
+use crate::manage::accounts::{AccountSource, reading_due};
 
 const FULL_PERCENT: f32 = 100.0;
 const SIGN_IN_REFUSED_STATUSES: [u16; 2] = [401, 403];
@@ -47,6 +47,8 @@ enum Outcome {
 struct Entry {
     reading: bool,
     last: Option<Outcome>,
+    /// When `last` arrived, in Unix milliseconds, 0 before it did.
+    settled_at_ms: u64,
 }
 
 /// The hub's readings, in memory only, and the refresh that renews them.
@@ -185,11 +187,12 @@ impl VaultQuota {
 pub(crate) struct Refresh(Arc<VaultQuota>);
 
 impl Refresh {
-    /// Reads each of `subscriptions` as the account store at `store` holds
-    /// it, one after another, and forgets the readings of accounts it no
-    /// longer stores. Blocks until the providers answer.
+    /// Reads each of `subscriptions` whose reading is [`reading_due`] as the
+    /// account store at `store` holds it, one after another, and forgets the
+    /// readings of accounts it no longer stores. Blocks until the providers
+    /// answer.
     pub(crate) fn run(self, store: &StateDir, subscriptions: Vec<Assignment>) {
-        {
+        let due: Vec<Assignment> = {
             let kept: BTreeSet<&Assignment> = subscriptions.iter().collect();
             let mut entries = self
                 .0
@@ -197,11 +200,17 @@ impl Refresh {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             entries.retain(|account, _| kept.contains(account));
-            for account in &subscriptions {
-                entries.entry(account.clone()).or_default().reading = true;
-            }
-        }
-        for account in subscriptions {
+            let now_ms = now_millis();
+            subscriptions
+                .into_iter()
+                .filter(|account| {
+                    let entry = entries.entry(account.clone()).or_default();
+                    entry.reading = reading_due(entry.settled_at_ms, now_ms);
+                    entry.reading
+                })
+                .collect()
+        };
+        for account in due {
             let outcome = self.0.read(store, &account);
             let mut entries = self
                 .0
@@ -211,6 +220,7 @@ impl Refresh {
             let entry = entries.entry(account).or_default();
             entry.reading = false;
             entry.last = Some(outcome);
+            entry.settled_at_ms = now_millis();
         }
     }
 }

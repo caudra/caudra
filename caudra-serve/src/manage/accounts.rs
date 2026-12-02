@@ -1,12 +1,14 @@
 //! `GET manage/accounts`: every provider account `/accounts` in the node's
 //! TUI lists, with where its quota stands, and `POST
-//! manage/accounts/refresh`, which asks every subscription for a new
-//! reading, as `Ctrl+R` there does, and answers before they do. The list
-//! never carries a credential, a masked key, an environment variable, or an
-//! account's email or id at its provider.
+//! manage/accounts/refresh`, which asks every subscription whose reading is
+//! [`reading_due`] for a new one, as opening `/accounts` there does, and
+//! answers before they do. The list never carries a credential, a masked
+//! key, an environment variable, or an account's email or id at its
+//! provider.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -42,6 +44,10 @@ const FULL_PERCENT: f32 = 100.0;
 const LEFT_OUT: &str = "provider left out of the accounts list";
 const NO_NEW_READING: &str = "no new quota reading";
 const MILLIS_PER_SECOND: u64 = 1_000;
+/// A reading this fresh is kept when a refresh asks again, so a page opened
+/// again and again stays clear of a provider's usage limit, as `/accounts`
+/// in the TUI does.
+const FRESH_READING: Duration = Duration::from_secs(60);
 
 /// Where the accounts and their quota readings come from.
 pub(crate) trait AccountSource: Send + Sync {
@@ -144,10 +150,16 @@ impl Accounts {
     }
 }
 
-/// Asks every signed-in subscription `source` lists for a new reading, one
-/// after another.
+/// Whether a reading observed at `observed_at_ms`, 0 for none, is old
+/// enough at `now_ms` for a refresh to ask for a new one.
+pub(crate) fn reading_due(observed_at_ms: u64, now_ms: u64) -> bool {
+    observed_at_ms < now_ms.saturating_sub(FRESH_READING.as_millis() as u64)
+}
+
+/// Asks every signed-in subscription `source` lists whose reading is
+/// [`reading_due`] for a new one, one after another.
 fn read_subscriptions(source: &dyn AccountSource) {
-    for (provider, account) in subscriptions(&source.pools()) {
+    for (provider, account) in subscriptions(&source.pools(), now_millis()) {
         if let Err(error) = source.read_quota(&provider, &account) {
             tracing::warn!(
                 %provider,
@@ -173,6 +185,8 @@ impl Drop for Refreshing {
 #[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
 pub(crate) struct AccountsList {
     pub providers: Vec<ProviderAccounts>,
+    /// A refresh is asking the providers, so the readings may change soon.
+    pub refreshing: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -254,13 +268,16 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
 
 async fn list(State(state): State<Arc<NodeState>>) -> Result<Json<AccountsList>, StatusCode> {
     let accounts = Arc::clone(&state.accounts);
-    task::spawn_blocking(move || listing(accounts.source.pools(), now_millis()))
-        .await
-        .map(Json)
-        .map_err(|error| {
-            tracing::error!(%error, "the accounts list did not finish");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })
+    task::spawn_blocking(move || AccountsList {
+        refreshing: accounts.refreshing.load(Ordering::Acquire),
+        providers: listing(accounts.source.pools(), now_millis()),
+    })
+    .await
+    .map(Json)
+    .map_err(|error| {
+        tracing::error!(%error, "the accounts list did not finish");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 /// Starts a refresh while the hub that asked still manages this node.
@@ -280,32 +297,30 @@ async fn refresh(
 }
 
 /// The providers with an account, as they stand at `now_ms`.
-fn listing(pools: Vec<ProviderPool>, now_ms: u64) -> AccountsList {
-    AccountsList {
-        providers: pools
-            .into_iter()
-            .filter(|pool| !pool.pool.accounts.is_empty())
-            .map(|ProviderPool { display, pool }| {
-                let pinned = match &pool.selection {
-                    AccountSelection::Pinned(name) => Some(name.as_str()),
-                    AccountSelection::Auto => None,
-                };
-                ProviderAccounts {
-                    accounts: pool
-                        .accounts
-                        .iter()
-                        .map(|account| listed(account, pinned, now_ms))
-                        .collect(),
-                    auto: pinned.is_none(),
-                    provider: pool.provider,
-                    name: display,
-                    overridden: pool.overridden,
-                    switch_below: pool.switch_below,
-                    prefer_below: pool.prefer_below,
-                }
-            })
-            .collect(),
-    }
+fn listing(pools: Vec<ProviderPool>, now_ms: u64) -> Vec<ProviderAccounts> {
+    pools
+        .into_iter()
+        .filter(|pool| !pool.pool.accounts.is_empty())
+        .map(|ProviderPool { display, pool }| {
+            let pinned = match &pool.selection {
+                AccountSelection::Pinned(name) => Some(name.as_str()),
+                AccountSelection::Auto => None,
+            };
+            ProviderAccounts {
+                accounts: pool
+                    .accounts
+                    .iter()
+                    .map(|account| listed(account, pinned, now_ms))
+                    .collect(),
+                auto: pinned.is_none(),
+                provider: pool.provider,
+                name: display,
+                overridden: pool.overridden,
+                switch_below: pool.switch_below,
+                prefer_below: pool.prefer_below,
+            }
+        })
+        .collect()
 }
 
 fn listed(account: &AccountStatus, pinned: Option<&str>, now_ms: u64) -> Account {
@@ -356,19 +371,19 @@ fn window(reading: &QuotaWindow, now_ms: u64) -> Window {
 }
 
 /// Every signed-in subscription, a hub's included, whose reading the node
-/// tells that hub, as `(provider, account)`. Keys report no quota to ask
-/// for.
-fn subscriptions(pools: &[ProviderPool]) -> Vec<(String, String)> {
+/// tells that hub and is [`reading_due`] at `now_ms`, as `(provider,
+/// account)`. Keys report no quota to ask for.
+fn subscriptions(pools: &[ProviderPool], now_ms: u64) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
             pool.accounts
                 .iter()
-                .filter(|account| {
+                .filter(move |account| {
                     matches!(
                         account.kind,
                         AccountKind::Subscription | AccountKind::HubSubscription
-                    )
+                    ) && reading_due(account.observed_at, now_ms)
                 })
                 .map(|account| (pool.provider.clone(), account.name.clone()))
         })
@@ -382,8 +397,7 @@ fn timestamp(millis: u64) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-    use std::sync::mpsc::{self, Sender};
-    use std::time::Duration;
+    use std::sync::mpsc::{self, SyncSender};
 
     use tracing::Level;
     use tracing_subscriber::fmt::MakeWriter;
@@ -420,6 +434,8 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
     const UNAUTHORIZED: u16 = 401;
     const REFUSED_STATUS: &str = "status=401";
+    const REFRESHING_FIELD: &str = "refreshing";
+    const FRESH_AGE_SECS: u64 = 30;
     /// Every field an account lists. One more is a decision to review, as
     /// none may carry a credential.
     const ACCOUNT_FIELDS: [&str; 11] = [
@@ -438,7 +454,7 @@ mod tests {
 
     struct Fixture {
         pools: Vec<PoolStatus>,
-        asked: Mutex<Sender<(String, String)>>,
+        asked: Mutex<SyncSender<(String, String)>>,
     }
 
     impl AccountSource for Fixture {
@@ -535,8 +551,10 @@ mod tests {
         }
     }
 
+    /// A server whose every read of a subscription's quota waits until the
+    /// test takes it from the receiver.
     fn serving(pools: Vec<PoolStatus>) -> (TestServer, mpsc::Receiver<(String, String)>) {
-        let (asked, was_asked) = mpsc::channel();
+        let (asked, was_asked) = mpsc::sync_channel(0);
         let fixture = Fixture {
             pools,
             asked: Mutex::new(asked),
@@ -552,7 +570,11 @@ mod tests {
         vec![pool(
             AccountSelection::Auto,
             vec![
-                reading(),
+                account(
+                    SUBSCRIPTION,
+                    AccountKind::Subscription,
+                    AccountTier::Healthy,
+                ),
                 account(KEY, AccountKind::EnvKey, AccountTier::Healthy),
             ],
         )]
@@ -596,16 +618,28 @@ mod tests {
         }
     }
 
+    fn refreshing(server: &TestServer, token: &str) -> Value {
+        let listed = server.send(Method::GET, &self_path(ACCOUNTS_PATH), |request| {
+            request.bearer_auth(token)
+        });
+        let body: Value = serde_json::from_str(&listed.body).unwrap();
+        body[REFRESHING_FIELD].clone()
+    }
+
+    /// The list says a refresh is under way from the moment the node
+    /// accepts it, so a page reads it again until the readings arrive.
     #[test]
-    fn refresh_is_accepted_and_asks_for_a_reading() {
+    fn the_list_says_an_accepted_refresh_is_under_way_while_it_reads() {
         let (server, was_asked) = serving(both_kinds());
         let token = server.device_token();
+        assert_eq!(refreshing(&server, &token), false);
 
         let reply = server.send(Method::POST, &self_path(ACCOUNTS_REFRESH_PATH), |request| {
             request.bearer_auth(&token)
         });
 
         assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(refreshing(&server, &token), true);
         assert_eq!(
             was_asked.recv_timeout(WAIT).unwrap(),
             (PROVIDER.to_owned(), SUBSCRIPTION.to_owned())
@@ -697,9 +731,28 @@ mod tests {
             .collect();
 
         assert_eq!(
-            subscriptions(&pools),
+            subscriptions(&pools, NOW_MS),
             [(PROVIDER.to_owned(), SUBSCRIPTION.to_owned())]
         );
+    }
+
+    /// A reading under a minute old is kept, so opening the page again and
+    /// again asks the provider no more than once a minute.
+    #[test_case(FRESH_AGE_SECS, false ; "fresh")]
+    #[test_case(READING_AGE_SECS, true ; "a_minute_old")]
+    fn only_a_reading_a_minute_old_is_asked_again(age_secs: u64, asked: bool) {
+        let pools = vec![ProviderPool {
+            display: DISPLAY.to_owned(),
+            pool: pool(
+                AccountSelection::Auto,
+                vec![AccountStatus {
+                    observed_at: NOW_MS - age_secs * MILLIS_PER_SECOND,
+                    ..reading()
+                }],
+            ),
+        }];
+
+        assert_eq!(!subscriptions(&pools, NOW_MS).is_empty(), asked);
     }
 
     #[test]
@@ -717,41 +770,39 @@ mod tests {
             NOW_MS,
         );
 
-        let expected = AccountsList {
-            providers: vec![ProviderAccounts {
-                provider: PROVIDER.to_owned(),
-                name: DISPLAY.to_owned(),
-                auto: false,
-                overridden: false,
-                switch_below: SWITCH_BELOW,
-                prefer_below: PREFER_BELOW,
-                accounts: vec![Account {
-                    name: SUBSCRIPTION.to_owned(),
-                    hub_account: None,
-                    kind: Kind::Subscription,
-                    state: AccountState::Healthy,
-                    pinned: true,
-                    fallback: false,
-                    plan: Some(PLAN.to_owned()),
-                    left_percent: Some(LEFT_PERCENT),
-                    windows: vec![
-                        Window {
-                            label: WindowKind::FiveHour.label(),
-                            used_percent: FIVE_HOUR_USED,
-                            resets_at: timestamp(NOW_MS + HOUR_MS),
-                        },
-                        Window {
-                            label: WindowKind::Weekly.label(),
-                            used_percent: 0.0,
-                            resets_at: timestamp(NOW_MS - HOUR_MS),
-                        },
-                    ],
-                    observed_at: timestamp(NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND),
-                    reading_age_secs: Some(READING_AGE_SECS),
-                    rate_limited_until: None,
-                }],
+        let expected = [ProviderAccounts {
+            provider: PROVIDER.to_owned(),
+            name: DISPLAY.to_owned(),
+            auto: false,
+            overridden: false,
+            switch_below: SWITCH_BELOW,
+            prefer_below: PREFER_BELOW,
+            accounts: vec![Account {
+                name: SUBSCRIPTION.to_owned(),
+                hub_account: None,
+                kind: Kind::Subscription,
+                state: AccountState::Healthy,
+                pinned: true,
+                fallback: false,
+                plan: Some(PLAN.to_owned()),
+                left_percent: Some(LEFT_PERCENT),
+                windows: vec![
+                    Window {
+                        label: WindowKind::FiveHour.label(),
+                        used_percent: FIVE_HOUR_USED,
+                        resets_at: timestamp(NOW_MS + HOUR_MS),
+                    },
+                    Window {
+                        label: WindowKind::Weekly.label(),
+                        used_percent: 0.0,
+                        resets_at: timestamp(NOW_MS - HOUR_MS),
+                    },
+                ],
+                observed_at: timestamp(NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND),
+                reading_age_secs: Some(READING_AGE_SECS),
+                rate_limited_until: None,
             }],
-        };
+        }];
         assert_eq!(listed, expected);
     }
 
@@ -784,6 +835,6 @@ mod tests {
             pool: pool(AccountSelection::Auto, Vec::new()),
         };
 
-        assert!(listing(vec![empty], NOW_MS).providers.is_empty());
+        assert!(listing(vec![empty], NOW_MS).is_empty());
     }
 }

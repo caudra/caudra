@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
@@ -33,11 +34,12 @@ use caudra_providers::copilot_auth::CopilotIdentity;
 use caudra_storage::accounts::AccountName;
 use caudra_storage::auth::now_millis;
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
+use futures_util::{StreamExt, stream};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
-use tokio::task;
+use tokio::{task, time};
 
 use super::hub_endpoints::{self, EndpointAssignment, EndpointExports};
 use super::hub_providers::{self, Exports, HUB_PROVIDERS_PATH};
@@ -45,8 +47,10 @@ use super::lease_work::Lent;
 use super::vault_quota::HubReading;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
+use crate::manage::accounts::ACCOUNTS_REFRESH_PATH;
+use crate::node::Caller;
 use crate::precondition::{STALE_KIND, if_match_counter, refused, with_etag};
-use crate::routes::AppState;
+use crate::routes::{AppState, post_to_node};
 
 pub(crate) const HUB_ACCOUNTS_PATH: &str = "/api/nodes/{id}/hub-accounts";
 pub(crate) const FLEET_ACCOUNTS_PATH: &str = "/api/hub-accounts";
@@ -91,6 +95,10 @@ pub(crate) const LEASE_FAILED: &str = "failed";
 pub(crate) const LEASE_BUSY: &str = "busy";
 /// A tenure, each as long as any other, which measures a list's message.
 const MEASURED_TENURE: Locator = Encoded([0; 16]);
+/// How many nodes a refresh asks at once to read their quota again.
+pub(super) const NODES_AT_ONCE: usize = 4;
+/// How long a node may take to start reading before the hub stops waiting.
+const ASK_WITHIN: Duration = Duration::from_secs(10);
 
 /// One account a node may use, by the hub's provider and account name.
 /// `keyless` names a custom provider's definition alone, which lends no
@@ -984,8 +992,9 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// `POST /api/hub-accounts/refresh`: asks the provider of every
-/// subscription the hub stores for its quota, and answers before they do.
-/// A request while a refresh runs joins it.
+/// subscription the hub stores for its quota, and each node it manages that
+/// may use one of them to read its own, and answers before they do. A
+/// request while a refresh runs joins it.
 async fn refresh_fleet(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
@@ -998,22 +1007,75 @@ async fn refresh_fleet(
         return StatusCode::ACCEPTED.into_response();
     };
     let store = links.store.clone();
-    let subscriptions = match blocking(move || vault(&links.store)).await {
-        Ok(Ok(stored)) => stored
+    let listed = blocking(move || -> Result<_, Failure> {
+        let subscriptions: Vec<Assignment> = vault(&links.store)?
             .into_iter()
             .filter(|account| account.kind == HubAccountKind::Subscription)
             .map(|account| Assignment::of(&account))
-            .collect::<Vec<_>>(),
-        Ok(Err(error)) => return Failure::from(error).into_response(),
+            .collect();
+        let lessees = lessees(
+            links.hub_accounts.current(&tenures(&links)?)?,
+            &subscriptions,
+        );
+        Ok((subscriptions, lessees))
+    })
+    .await;
+    let (subscriptions, lessees) = match listed {
+        Ok(Ok(listed)) => listed,
+        Ok(Err(failure)) => return failure.into_response(),
         Err(error) => return unreadable(&error),
     };
     tracing::info!(
         acting = ?principal.acting(),
         accounts = subscriptions.len(),
-        "asked for the hub's own quota readings"
+        nodes = lessees.len(),
+        "asked for the hub's own quota readings and its nodes'"
     );
     task::spawn_blocking(move || refresh.run(&store, subscriptions));
+    let caller = Caller {
+        principal: Some(principal),
+        same_origin: true,
+    };
+    tokio::spawn(ask_each(lessees, move |node| {
+        ask_to_read(Arc::clone(&state), caller.clone(), node)
+    }));
     StatusCode::ACCEPTED.into_response()
+}
+
+/// The managed nodes `assigned` lets use any of `subscriptions` now, which
+/// read its quota for the hub as they use it.
+pub(super) fn lessees(
+    assigned: BTreeMap<String, Vec<Assignment>>,
+    subscriptions: &[Assignment],
+) -> Vec<String> {
+    assigned
+        .into_iter()
+        .filter(|(_, held)| held.iter().any(|account| subscriptions.contains(account)))
+        .map(|(node, _)| node)
+        .collect()
+}
+
+/// Runs `ask` for each of `nodes`, [`NODES_AT_ONCE`] at a time.
+pub(super) async fn ask_each<Asked: Future<Output = ()>>(
+    nodes: Vec<String>,
+    ask: impl FnMut(String) -> Asked,
+) {
+    stream::iter(nodes)
+        .for_each_concurrent(NODES_AT_ONCE, ask)
+        .await;
+}
+
+/// Asks `node` to read its subscriptions' quota again, for `caller`, which
+/// it tells the hub as it reads a hub account's.
+async fn ask_to_read(state: Arc<AppState>, caller: Caller, node: String) {
+    let asked = post_to_node(&state.nodes, caller, &node, ACCOUNTS_REFRESH_PATH);
+    match time::timeout(ASK_WITHIN, asked).await {
+        Ok(reply) if reply.status() == StatusCode::ACCEPTED => {}
+        Ok(reply) => {
+            tracing::info!(%node, status = %reply.status(), "a node did not start reading its quota");
+        }
+        Err(_) => tracing::info!(%node, "a node took too long to start reading its quota"),
+    }
 }
 
 pub(super) fn unreadable(error: &dyn Display) -> Response {

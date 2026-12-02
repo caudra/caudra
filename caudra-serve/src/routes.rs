@@ -482,6 +482,18 @@ fn noted_caller(state: &AppState, request: &Request) -> Caller {
     caller
 }
 
+/// What node `id` answers a `POST` of its route `path`, sent for `caller` as
+/// a page of this hub would send it, and audited the same way.
+pub(crate) async fn post_to_node(nodes: &Nodes, caller: Caller, id: &str, path: &str) -> Response {
+    let mut request = Request::new(Body::empty());
+    *request.method_mut() = Method::POST;
+    match format!("{NODES_PREFIX}{id}{path}").parse() {
+        Ok(uri) => *request.uri_mut() = uri,
+        Err(_) => return (StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response(),
+    }
+    delivered(nodes, NodeClass::Interface, caller, request).await
+}
+
 /// What the node `request` addresses answers, [`NodeClass::confined`], or
 /// why the hub refused it. Each request that manages a node is audited.
 async fn delivered(nodes: &Nodes, class: NodeClass, caller: Caller, request: Request) -> Response {

@@ -2,9 +2,12 @@
 //! replaced against its revision, with no secret in any answer, and what
 //! the hub lends a node over its link.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -27,22 +30,25 @@ use caudra_storage::accounts::{
 };
 use caudra_storage::auth::{KeyOrigin, OAuthTokens, ProviderCredentials};
 use caudra_storage::paths::config_dir_path;
+use futures_lite::future;
 use http::header::{ETAG, IF_MATCH};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use test_case::test_case;
+use tokio::sync::Semaphore;
 
-use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
+use super::{KIND_FIELD, Linked, OpenLink, Probe, Rig, TestNode, eventually, now_ms};
 use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
 use crate::link::hub_accounts::{
-    Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits, lend, lent_to, managed_in,
+    Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, NODES_AT_ONCE, ask_each, fits, lend,
+    lent_to, lessees, managed_in,
 };
 use crate::link::hub_leases::HubLeases;
 use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
-use crate::manage::accounts::{AccountSource, ProviderPool};
+use crate::manage::accounts::{ACCOUNTS_REFRESH_PATH, AccountSource, ProviderPool};
 use crate::test_logs::capture_logs;
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
 
@@ -69,6 +75,10 @@ const HUB_READING_FIELD: &str = "hub_reading";
 const STATE_FIELD: &str = "state";
 const NOT_READ: &str = "not_read";
 const NEVER_READ_ITSELF: &str = "the hub never read its own account's quota";
+const NEVER_ASKED_NODE: &str = "the hub never asked the node to read its quota";
+/// More nodes than a refresh asks at once.
+const MANY_NODES: usize = 6;
+const LEASED_NODE: &str = "leased";
 /// What a provider that refuses a read says, which the hub must never pass on.
 const PROVIDER_ANSWER: &str = "ada@example.com may not read sk-ant-oat-canary-access";
 const UNAUTHORIZED: u16 = 401;
@@ -1044,6 +1054,95 @@ fn simultaneous_refreshes_share_one_scan_that_the_list_shows_until_it_ends() {
     assert_eq!(during[REFRESHING_FIELD], true);
     eventually(NEVER_READ_ITSELF, || fleet(&rig)[REFRESHING_FIELD] == false);
     assert_eq!(source.asked().len(), 1);
+}
+
+/// Opening the page again within a minute of a reading asks no provider.
+#[test]
+fn a_refresh_within_a_minute_of_the_last_reading_asks_no_provider_again() {
+    let source = ProviderQuota::answering(Ok(Some(five_hours_used())));
+    let rig = reading_hub(Arc::clone(&source));
+    vault(&rig);
+
+    refresh_and_wait(&rig);
+    refresh_and_wait(&rig);
+
+    assert_eq!(source.asked().len(), 1);
+}
+
+/// A refresh asks only the managed nodes that may use one of the hub's
+/// subscriptions now: a key or a keyless provider has no quota to read.
+#[test]
+fn a_refresh_asks_only_the_nodes_that_may_use_a_hub_subscription() {
+    let subscription = Assignment {
+        provider: SUBSCRIPTION_PROVIDER.to_owned(),
+        account: work_name(),
+        keyless: false,
+    };
+    let assigned = BTreeMap::from([
+        (LEASED_NODE.to_owned(), vec![subscription.clone()]),
+        (
+            KEY_PROVIDER.to_owned(),
+            vec![Assignment {
+                provider: KEY_PROVIDER.to_owned(),
+                account: AccountName::new(SPARE).unwrap(),
+                keyless: false,
+            }],
+        ),
+        (
+            DEFINED.to_owned(),
+            vec![Assignment {
+                provider: DEFINED.to_owned(),
+                account: AccountName::new(KEYLESS_ACCOUNT).unwrap(),
+                keyless: true,
+            }],
+        ),
+    ]);
+
+    assert_eq!(lessees(assigned, &[subscription]), [LEASED_NODE]);
+}
+
+#[test]
+fn a_refresh_asks_at_most_four_nodes_at_once() {
+    let started = AtomicUsize::new(0);
+    let gate = Semaphore::new(0);
+    let nodes = (0..MANY_NODES).map(|node| node.to_string()).collect();
+    let (started_ref, gate_ref) = (&started, &gate);
+
+    future::block_on(async {
+        let mut asking = pin!(ask_each(nodes, move |_| async move {
+            started_ref.fetch_add(1, Ordering::SeqCst);
+            drop(gate_ref.acquire().await.unwrap());
+        }));
+        assert!(future::poll_once(&mut asking).await.is_none());
+        assert_eq!(started.load(Ordering::SeqCst), NODES_AT_ONCE);
+        gate.add_permits(MANY_NODES);
+        asking.await;
+    });
+
+    assert_eq!(started.load(Ordering::SeqCst), MANY_NODES);
+}
+
+#[test]
+fn a_refresh_asks_a_managed_node_given_a_subscription_to_read_its_quota() {
+    let rig = reading_hub(ProviderQuota::answering(Ok(None)));
+    vault(&rig);
+    let leased = Arc::new(Probe::default());
+    let linked = Linked::around(rig, TestNode::probing(Arc::clone(&leased)));
+    manage(&linked.rig, &linked.node, &linked.open);
+    let idle = Arc::new(Probe::default());
+    let other = TestNode::probing(Arc::clone(&idle));
+    let open = other.pair(&linked.rig.invite()).unwrap();
+    manage(&linked.rig, &other, &open);
+    let listed = read(&linked.rig, &linked.id);
+    let given = put(&linked.rig, &linked.id, Some(&etag(&listed)), work());
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+
+    refresh_and_wait(&linked.rig);
+
+    eventually(NEVER_ASKED_NODE, || {
+        leased.asked(ACCOUNTS_REFRESH_PATH) == 1
+    });
+    assert_eq!(idle.asked(ACCOUNTS_REFRESH_PATH), 0);
 }
 
 fn add_provider(rig: &Rig, base_url: &str) -> Reply {
