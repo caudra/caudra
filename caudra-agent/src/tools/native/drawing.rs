@@ -31,6 +31,7 @@ use crate::code::drawing::{
 };
 use crate::code::editors;
 use crate::code::versions::SeenVersions;
+use crate::media_diff::MediaKind;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
@@ -40,6 +41,7 @@ use crate::tools::registry::{
     PermissionScopes, PlanModeAccess, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure,
     ToolInvocation,
 };
+use crate::tools::native::media_diff_call::{self, DiffCall};
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path};
 use crate::types::ToolOutput;
 
@@ -94,6 +96,7 @@ impl Tool for DrawingTool {
         let actions: Vec<&str> = DrawingAction::ALL
             .iter()
             .map(|action| action.name())
+            .chain([media_diff_call::ACTION])
             .collect();
         json!({"type": "object", "properties": {
             ACTION_FIELD: {"type": "string", "enum": actions},
@@ -104,6 +107,7 @@ impl Tool for DrawingTool {
             TYPES_FIELD: {"type": "array", "items": {"type": "string"}, "description": "For read: the element types to list"},
             ID_FIELD: {"type": "string", "description": "For update: the element"},
             PROPS_FIELD: {"type": "object", "description": "For update: the fields to change"},
+            media_diff_call::AGAINST_FIELD: {"description": "For diff: another .excalidraw file, a git revision, or a version an earlier call returned"},
         }, "required": [ACTION_FIELD, PATH_FIELD], "additionalProperties": false})
     }
 
@@ -120,6 +124,11 @@ impl Tool for DrawingTool {
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        if input.get(ACTION_FIELD).and_then(Value::as_str) == Some(media_diff_call::ACTION) {
+            let path = required(input, PATH_FIELD)?;
+            return DiffCall::parse(MediaKind::Drawing, path, input)
+                .map(|call| Box::new(call) as Box<dyn ToolInvocation>);
+        }
         DrawingCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
     }
 }
@@ -240,7 +249,7 @@ impl DrawingCall {
     }
 }
 
-fn tool_error(error: DrawingError) -> ToolError {
+pub(super) fn tool_error(error: DrawingError) -> ToolError {
     let failure = match error {
         DrawingError::Missing(_) => ToolFailure::NotFound,
         DrawingError::Io(_) => ToolFailure::Other,

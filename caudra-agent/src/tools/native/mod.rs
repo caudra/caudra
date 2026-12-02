@@ -16,6 +16,7 @@ pub mod code;
 pub mod drawing;
 pub mod html_render;
 pub mod image_generate;
+pub(crate) mod media_diff_call;
 pub mod memory;
 pub mod peers;
 pub mod plan;

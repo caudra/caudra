@@ -379,7 +379,7 @@ fn the_engine_lists_no_more_cells_than_a_summary_shows() {
     assert_eq!(cells, [MAX_LINES, extra]);
 }
 
-fn xlsx(cells: &[(i32, i32, &str)]) -> Vec<u8> {
+pub(crate) fn xlsx(cells: &[(i32, i32, &str)]) -> Vec<u8> {
     let mut book = Book::create(&["Q1".to_owned()]).unwrap();
     for &(row, column, text) in cells {
         book.set(0, row, column, &CellInput::Typed(text.to_owned()))
