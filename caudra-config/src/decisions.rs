@@ -285,6 +285,16 @@ macro_rules! features {
                 description: $description,
             }),+];
 
+            /// Each feature as a key that takes one of its modes, for a settings page.
+            pub const FIELDS: &[ConfigField] = &[$(ConfigField {
+                name: stringify!($field),
+                ty: "string",
+                default: ConfigValue::Str(features!(@default $($default)?).as_str()),
+                choices: &[FeatureMode::Off.as_str(), FeatureMode::Shadow.as_str() $(, FeatureMode::$mode.as_str())+],
+                description: $description,
+                ..ConfigField::SHARED
+            }),+];
+
             pub fn validate(&self) -> Result<(), DecisionsConfigError> {
                 $(if !matches!(self.$field, FeatureMode::Off | FeatureMode::Shadow $(| FeatureMode::$mode)+) {
                     return Err(invalid(concat!("features.", stringify!($field)), "unsupported feature mode"));

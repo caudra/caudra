@@ -15,6 +15,7 @@ use thiserror::Error;
 use toml_edit::Item;
 
 use crate::atomic_file::Locking;
+use crate::decisions::{DecisionFeatures, DecisionThresholds, DecisionsConfig};
 use crate::global_file::GlobalFileError;
 use crate::interpolation::is_whole_reference;
 use crate::settings_file::{GlobalSettingsFile, KeyChange, ProjectSettings};
@@ -49,6 +50,7 @@ pub enum SectionId {
     Worktrees,
     Autopilot,
     Automations,
+    Decisions,
 }
 
 /// One page of settings and the tables it edits. The first table is the page's own; a later
@@ -257,6 +259,34 @@ const AUTOMATIONS: Section = Section {
         summary: "What automations may start and reach.",
     }],
 };
+/// Served to a node's settings page only: the terminal tunes decisions on its `/decisions` page.
+const DECISIONS: Section = Section {
+    id: SectionId::Decisions,
+    title: "Decisions",
+    tables: &[
+        SettingsTable {
+            path: &["decisions"],
+            fields: DecisionsConfig::FIELDS,
+            docs: "configuration#decisions",
+            title: "Decisions",
+            summary: "How long a decision may take, and whether decisions are logged.",
+        },
+        SettingsTable {
+            path: &["decisions", "features"],
+            fields: DecisionFeatures::FIELDS,
+            docs: "configuration#decisions-features",
+            title: "Features",
+            summary: "What each feature does with the decision model's answers.",
+        },
+        SettingsTable {
+            path: &["decisions", "thresholds"],
+            fields: DecisionThresholds::FIELDS,
+            docs: "configuration#decisions-thresholds",
+            title: "Thresholds",
+            summary: "The probability at which each feature acts.",
+        },
+    ],
+};
 
 impl SectionId {
     /// The sections the terminal's `/settings` shows, in its order.
@@ -286,12 +316,13 @@ impl SectionId {
             Self::Autopilot => &AUTOPILOT,
             Self::Automations => &AUTOMATIONS,
             Self::Websearch => &WEBSEARCH,
+            Self::Decisions => &DECISIONS,
         }
     }
 
     /// Every section a node serves, in the order a settings page lists them: [`Self::ALL`]
-    /// with web search after Web.
-    pub const SERVED: [Self; 11] = [
+    /// with web search after Web and decisions after Provider.
+    pub const SERVED: [Self; 12] = [
         Self::Web,
         Self::Websearch,
         Self::General,
@@ -299,6 +330,7 @@ impl SectionId {
         Self::Agent,
         Self::Skills,
         Self::Provider,
+        Self::Decisions,
         Self::Storage,
         Self::Worktrees,
         Self::Autopilot,
