@@ -1366,6 +1366,35 @@ pub enum ProvidersFileError {
     },
 }
 
+impl ProvidersFileError {
+    /// What went wrong by kind alone, for a log line: a parse error quotes
+    /// the line it failed on, which can hold a key or a URL with one.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Read { .. } => "unreadable",
+            Self::Invalid { .. } => "invalid",
+            Self::File(_) => "file",
+            Self::Format(_) => "format",
+            Self::Render(_) => "render",
+            Self::Accounts(_) => "accounts",
+            Self::Reference { .. } => "reference",
+        }
+    }
+
+    /// The file the error is about.
+    pub fn path(&self) -> PathBuf {
+        match self {
+            Self::Read { path, .. } | Self::Invalid { path, .. } => path.clone(),
+            _ => providers_file_path(paths::config_dir_path()),
+        }
+    }
+
+    /// The file and [`Self::kind`], all a log line or an answer may say.
+    pub fn redacted(&self) -> String {
+        format!("{}: {}", self.path().display(), self.kind())
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProvidersParseError {
     #[error(transparent)]

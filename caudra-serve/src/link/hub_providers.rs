@@ -127,7 +127,7 @@ pub(super) async fn add(
         }
         Ok(Err(NotAdded::Taken)) => refused(StatusCode::CONFLICT, TAKEN, TAKEN_KIND),
         Ok(Err(NotAdded::Busy)) => refused(StatusCode::CONFLICT, BUSY, BUSY_KIND),
-        Ok(Err(NotAdded::File(error))) => not_saved(&error),
+        Ok(Err(NotAdded::File(error))) => not_saved(&error.redacted()),
         Err(error) => not_saved(&error),
     }
 }

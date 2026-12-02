@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
 use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, lend, lent_to};
 use crate::link::hub_endpoints::ENV_KEY_KIND;
+use crate::link::hub_leases::own_endpoint_names;
 use crate::link::hub_providers::REFERENCE_KIND;
 use crate::test_logs::capture_logs;
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
@@ -61,6 +62,11 @@ const LENT_LINE: &str = "lent a hub model endpoint to a node";
 const WITHDREW_LINE: &str = "withdrew a hub model endpoint from a node";
 const NEVER_REFUSED: &str = "the hub never showed the node's refusal";
 const NEVER_MANAGED: &str = "the hub never heard it no longer manages the node";
+const MALFORMED_TEST: &str =
+    "link::tests::hub_endpoints::a_malformed_providers_file_is_logged_by_path_and_kind_alone";
+const MALFORMED_CANARY: &str = "sk-canary-malformed-line";
+const MALFORMED: &str = "[decisions.leak]\nprotocol = \"openai\"\nbase_url = \"https://user:sk-canary-malformed-line@models.example.com/v1\n";
+const INVALID_KIND: &str = "invalid";
 
 fn path(id: &str) -> String {
     format!("/api/nodes/{id}/hub-models")
@@ -279,5 +285,36 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
             code: LEASE_NOT_MANAGING.to_owned()
         }
     );
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// A `providers.toml` that does not parse makes the hub's lists fail and
+/// the node refuse what the hub lends, and neither the answers nor the log
+/// repeat the line it failed on, whose URL carries a key.
+#[test]
+fn a_malformed_providers_file_is_logged_by_path_and_kind_alone() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(MALFORMED_TEST, &[]);
+        return;
+    }
+    let logs = capture_logs();
+    let rig = Rig::start();
+    let config = config_dir_path().unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join(PROVIDERS_FILE), MALFORMED).unwrap();
+
+    let unread = ProvidersFile::load().unwrap_err();
+    let fleet = rig.send(Method::GET, FLEET_PATH, None);
+    let screened = own_endpoint_names();
+
+    assert!(unread.to_string().contains(MALFORMED_CANARY));
+    assert_eq!(unread.kind(), INVALID_KIND);
+    assert_eq!(fleet.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(screened.is_none());
+    let logged = logs.text();
+    assert!(logged.contains(INVALID_KIND), "{logged}");
+    for text in [fleet.body, logged] {
+        assert!(!text.contains(MALFORMED_CANARY), "{text}");
+    }
     println!("{OWN_CONFIG_DONE}");
 }

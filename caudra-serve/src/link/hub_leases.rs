@@ -915,11 +915,11 @@ fn screen_endpoints(
 /// The names of this node's own decision and embedding endpoints, by class,
 /// as `providers.toml` writes them. `None` when it cannot be read, so no
 /// hub endpoint is taken under a name the node might use.
-fn own_endpoint_names() -> Option<HashSet<(ModelClass, String)>> {
+pub(super) fn own_endpoint_names() -> Option<HashSet<(ModelClass, String)>> {
     let file = match ProvidersFile::load() {
         Ok(file) => file,
         Err(error) => {
-            tracing::warn!(%error, "refused the hub's model endpoints as providers.toml could not be read");
+            tracing::warn!(path = %error.path().display(), kind = error.kind(), "refused the hub's model endpoints as providers.toml could not be read");
             return None;
         }
     };

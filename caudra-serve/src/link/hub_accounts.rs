@@ -1154,7 +1154,7 @@ impl From<StoreError> for Failure {
 
 impl From<ProvidersFileError> for Failure {
     fn from(error: ProvidersFileError) -> Self {
-        Self::Unreadable(error.to_string())
+        Self::Unreadable(error.redacted())
     }
 }
 
