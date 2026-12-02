@@ -109,6 +109,18 @@ Compare contract-v1.pdf with contract-v2.pdf and list what changed on each page.
 
 Each call asks for permission as a file read of each PDF would. Caudra reads a PDF in a separate process that gets 60 seconds and 2 GiB of memory, so a broken file cannot stop the session. It reads encrypted PDFs that open without a password, and refuses those that need one. `webfetch` reads PDFs from the web with the same PDF reader, also in a separate process.
 
+## Rebuild a PDF as Typst
+
+The agent can turn a PDF into a `.typ` document that you can edit:
+
+```text
+Rebuild quarterly-report.pdf as a Typst document I can edit.
+```
+
+It follows the `typst/from-pdf` page of the [typst skill](/docs/skills/#typst). It measures the page size, margins and fonts with `pdf.info` and `pdf.text`, and takes the wording from the PDF's text and the layout from page images. It rebuilds 2 to 4 pages at a time, compiles them, and compares them with the original through `pdf.diff` until the difference stops shrinking. Then it tells you what it approximated: fonts it replaced with built-in ones, figures it placed as images or redrew, math it read from page images, and scanned pages.
+
+The result is close to the original, but not identical, because fonts, line breaks and spacing differ a little. A long document takes many rounds, so the agent rebuilds the first few pages and asks before it goes on. Rebuild only documents that you have the right to edit.
+
 ## In the web UI (experimental)
 
 The [web UI](/docs/serve/) of the experimental `caudra serve` shows a live preview of Typst documents, and [compares two versions of a PDF](/docs/serve/#files-and-changes-experimental) page by page.

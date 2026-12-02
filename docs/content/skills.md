@@ -96,7 +96,7 @@ Until the agent loads it, the skill costs one line in the `skill` tool's list. `
 
 ### typst
 
-It is on by default. It teaches the agent to write [Typst](https://typst.app) 0.15.1, the version the [`typst` calls in `code`](/docs/code/#tools-reached-from-code) compile: markup, code and math syntax, set and show rules, tables, bibliographies, a LaTeX-to-Typst table, and the errors agents hit most often with their fixes. Seven complete templates load as pages:
+It is on by default. It teaches the agent to write [Typst](https://typst.app) 0.15.1, the version the [`typst` calls in `code`](/docs/code/#tools-reached-from-code) compile: markup, code and math syntax, set and show rules, tables, bibliographies, a LaTeX-to-Typst table, and the errors agents hit most often with their fixes. Seven complete templates and a guide to rebuilding a PDF load as pages:
 
 | Load | You get |
 |---|---|
@@ -104,6 +104,7 @@ It is on by default. It teaches the agent to write [Typst](https://typst.app) 0.
 | `typst/report` | a report with a title page, contents, figures, tables and a bibliography |
 | `typst/letter`, `typst/invoice`, `typst/cv` | a business letter, an invoice that computes its totals, a one-page CV |
 | `typst/slides`, `typst/paper`, `typst/math` | a 16:9 slide deck, a two-column paper, a math cheat sheet |
+| `typst/from-pdf` | how to [rebuild a PDF as Typst](/docs/documents/#rebuild-a-pdf-as-typst), checked against the original with `pdf.diff` |
 
 Caudra's test suite compiles every Typst example in the skill and its pages with the built-in fonts, and fails on any error or warning.
 
