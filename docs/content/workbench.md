@@ -248,6 +248,8 @@ Diffs open as read-only tabs. In the diff of a change in the working tree, `S` s
 
 A diff tab opens on a line diff and switches to the syntax diff when it is ready. Until then, the status row reads `Computing syntax diff…`. A side over 1 MiB, very long lines, a minified file, or a change too large to compare in time keeps the line diff, and the status row says why, such as `Line diff because the change is too large`. A file with no grammar gets no note.
 
+The diff of an `.excalidraw` drawing or an `.xlsx` workbook opens on its change summary instead, the text the agent reads from `drawing.diff` and `sheet.diff`. Until it is ready, the tab reads `Summarizing the changes…`. `Ctrl+X v` switches between the summary and the line diff, and the status row names the other view. Hunk keys work only in the line diff.
+
 Discarding is destructive. On one file it asks for a second press of the same key or a second click of `↺`. On a folder or a whole section it raises a dialog instead, because a row says how many paths it covers and not what is in them.
 
 A file with a merge conflict, marked `!`, opens as a merge tab with the caret on its first conflict. Changes that only one side made are already merged. Each conflict shows its Current lines, from `HEAD`, its Incoming lines, from the commit being merged, and the Result it takes now. The headers name each branch when Caudra can find one.
