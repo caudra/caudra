@@ -154,16 +154,20 @@ struct Testing<'a> {
 }
 
 impl ModelTests {
+    /// `None` while a test of the endpoint runs. The guard exists only once
+    /// the entry is in and the lock is released, since its drop takes the
+    /// lock and removes the entry.
     fn start(&self, class: Class, name: &str) -> Option<Testing<'_>> {
         let endpoint = (class, name.to_owned());
-        self.0
+        let inserted = self
+            .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(endpoint.clone())
-            .then_some(Testing {
-                tests: self,
-                endpoint,
-            })
+            .insert(endpoint.clone());
+        inserted.then(|| Testing {
+            tests: self,
+            endpoint,
+        })
     }
 }
 
@@ -1027,7 +1031,7 @@ mod tests {
     use std::env;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-    use std::sync::mpsc::{self, Receiver};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::thread;
 
     use http::Method;
@@ -1062,9 +1066,21 @@ mod tests {
     /// An embedding server on loopback that answers every request with
     /// `status` and `body`, and hands over each request's authorization.
     fn embedding_server(status: u16, body: &'static str) -> (String, Receiver<Option<String>>) {
+        let (base_url, received, _release) = held_server(status, body, false);
+        (base_url, received)
+    }
+
+    /// [`embedding_server`], which hands over each request's authorization
+    /// as it arrives and, when `held`, answers it only once `release` sends.
+    fn held_server(
+        status: u16,
+        body: &'static str,
+        held: bool,
+    ) -> (String, Receiver<Option<String>>, Sender<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let (sent, received) = mpsc::channel();
+        let (release, released) = mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -1087,18 +1103,22 @@ mod tests {
                 }
                 let mut request = vec![0; length];
                 reader.read_exact(&mut request).unwrap();
+                let listening = sent.send(authorization).is_ok();
+                if held {
+                    released.recv().ok();
+                }
                 write!(
                     stream,
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 )
                 .unwrap();
-                if sent.send(authorization).is_err() {
+                if !listening {
                     return;
                 }
             }
         });
-        (base_url, received)
+        (base_url, received, release)
     }
 
     /// Whether this run is the one in a config of its own, else runs `test`
@@ -1399,6 +1419,51 @@ mod tests {
         assert_eq!(body["outcome"], "passed");
         assert_eq!(moved_requests.recv().unwrap().as_deref(), Some(OTHER_KEY));
         assert!(moved_requests.try_recv().is_err());
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn an_endpoint_runs_one_test_at_a_time() {
+        let tests = ModelTests::default();
+
+        let first = tests.start(Class::Embeddings, LOCAL).unwrap();
+
+        assert!(tests.start(Class::Embeddings, LOCAL).is_none());
+        assert!(tests.start(Class::Embeddings, OTHER).is_some());
+        assert!(tests.start(Class::Decisions, LOCAL).is_some());
+        assert!(tests.start(Class::Embeddings, LOCAL).is_none());
+        drop(first);
+        assert!(tests.start(Class::Embeddings, LOCAL).is_some());
+    }
+
+    #[test]
+    fn a_second_test_of_a_running_one_is_refused() {
+        if !own_config("a_second_test_of_a_running_one_is_refused") {
+            return;
+        }
+        let node = Node::start();
+        let (held, arrived, release) = held_server(200, VECTOR, true);
+        let (free, _requests) = embedding_server(200, VECTOR);
+        node.save(LOCAL, draft(&held, None));
+        node.save(OTHER, draft(&free, None));
+
+        thread::scope(|scope| {
+            let running = scope.spawn(|| node.test(LOCAL, None));
+            arrived.recv().unwrap();
+            let (refused, refusal) = node.test(LOCAL, None);
+            let (unrelated, _) = node.test(OTHER, None);
+            release.send(()).unwrap();
+            let (first, _) = running.join().unwrap();
+
+            assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+            assert_eq!(refusal[KIND_FIELD], TEST_RUNNING_KIND);
+            assert_eq!(unrelated.status, StatusCode::OK, "{}", unrelated.body);
+            assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        });
+        release.send(()).unwrap();
+        let (again, body) = node.test(LOCAL, None);
+        assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+        assert_eq!(body["outcome"], "passed");
         println!("{OWN_CONFIG_DONE}");
     }
 
