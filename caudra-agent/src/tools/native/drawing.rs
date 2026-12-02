@@ -419,12 +419,15 @@ impl Session {
 
     /// Stores `bytes` as the version of the drawing at `path` the agent saw last.
     fn keep(&self, path: &Path, bytes: &[u8]) -> Result<StoredMedia, DrawingError> {
-        let media = self
-            .store
-            .put(bytes)
-            .map_err(|error| DrawingError::Io(error.to_string()))?;
+        let media = self.put(bytes)?;
         self.versions.see(path, media.sha256.clone());
         Ok(media)
+    }
+
+    fn put(&self, bytes: &[u8]) -> Result<StoredMedia, DrawingError> {
+        self.store
+            .put(bytes)
+            .map_err(|error| DrawingError::Io(error.to_string()))
     }
 
     fn stored(&self, version: &MediaHash) -> Option<Vec<u8>> {
@@ -441,8 +444,10 @@ impl Session {
             } => {
                 let (scene, change) = create(elements, app_state.as_ref())?;
                 let bytes = scene.to_json().into_bytes();
+                let created = self.put(&bytes)?;
                 write_new(path, &bytes)?;
-                return Ok(self.edited(call.action, path, self.keep(path, &bytes)?, &change));
+                self.versions.see(path, created.sha256.clone());
+                return Ok(self.edited(call.action, path, created, &change));
             }
             Request::Read(filter) => {
                 let current = read_drawing(path)?;
@@ -457,14 +462,12 @@ impl Session {
         if change.left_unchanged() {
             return Ok(self.edited(call.action, path, self.keep(path, &current)?, &change));
         }
-        let before = self
-            .store
-            .put(&current)
-            .map_err(|error| DrawingError::Io(error.to_string()))?;
+        let before = self.put(&current)?;
         let bytes = scene.to_json().into_bytes();
+        let after = self.put(&bytes)?;
         replace(path, &bytes, &current)?;
-        let (mut output, value) =
-            self.edited(call.action, path, self.keep(path, &bytes)?, &change);
+        self.versions.see(path, after.sha256.clone());
+        let (mut output, value) = self.edited(call.action, path, after, &change);
         output.before_media = Some(before);
         Ok((output, value))
     }
@@ -920,6 +923,29 @@ mod tests {
         assert_eq!(before.sha256, created.media.sha256);
         assert!(project.session.store.path(&before.sha256).exists());
         assert_ne!(deleted.media.sha256, before.sha256);
+    }
+
+    /// The edit is first made on a copy to learn the version it writes, whose place in the store
+    /// is then taken by a folder, so storing that version fails.
+    #[test]
+    fn an_edit_whose_new_version_cannot_be_stored_leaves_the_drawing_and_its_seen_version_alone() {
+        let project = Project::new();
+        let (created, _) = project.created();
+        let original = fs::read(project.path(FLOW)).unwrap();
+        let rehearsal = Project::new();
+        fs::write(rehearsal.path(FLOW), &original).unwrap();
+        let delete = json!({"action": "delete", "path": FLOW, "ids": ["a"]});
+        let (rehearsed, _) = rehearsal.call(delete.clone()).unwrap();
+        let taken = project.session.store.path(&rehearsed.media.sha256);
+        fs::create_dir_all(taken.join(FLOW)).unwrap();
+
+        assert!(project.call(delete).is_err());
+
+        assert_eq!(fs::read(project.path(FLOW)).unwrap(), original);
+        assert_eq!(
+            project.session.versions.seen(&project.path(FLOW)),
+            Some(created.media.sha256)
+        );
     }
 
     #[test]
