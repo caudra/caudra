@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { CHANGE_LABELS, CHANGES_LIST, DRAWING_CHANGES, DRAWING_MODE_LABELS, SHOW_ALL } from "../src/diff/visual/drawing-words"
+import { FENCE_NOTICE } from "../client/src/workbench/summary"
 import { ADD_SUMMARY, COPY_SUMMARY } from "../src/media/summary-words"
 import { startSession } from "./actions"
 import { recordPrompts, send } from "./annotate"
@@ -129,7 +130,7 @@ test("a drawing's diff marks moved, recoloured, added, and removed elements, and
   await page.getByRole("button", { name: "Open chat", exact: true }).click()
   await expect(page.getByTestId("attachment-chip").filter({ visible: true, hasText: `${DRAWING} changes` })).toBeVisible()
   const sent = await send(page, prompts, ASK_SUMMARY)
-  expect(sent.flatMap(block => (block.resource?.text === undefined ? [] : [block.resource.text]))).toEqual([`Changes to ${JSON.stringify(DRAWING)} in its diff:\n${SUMMARY}`])
+  expect(sent.flatMap(block => (block.resource?.text === undefined ? [] : [block.resource.text]))).toEqual([`${FENCE_NOTICE}\n\`\`\`\nChanges to ${JSON.stringify(DRAWING)} in its diff:\n${SUMMARY}\n\`\`\``])
   await openChange(page, session)
 
   await modes.getByRole("radio", { name: "Source", exact: true }).click()

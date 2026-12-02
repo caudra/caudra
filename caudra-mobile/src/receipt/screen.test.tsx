@@ -9,7 +9,7 @@ import { chatHref } from "~/navigation/routes"
 import { quietStore } from "~/test/quiet-store"
 import { receiptFixture, type Scenario } from "@/receipt/fixtures"
 import { NOTES } from "@/receipt/review"
-import { summaryBlock } from "@/workbench/summary"
+import { FENCE_NOTICE } from "@/workbench/summary"
 import { ReceiptScreen } from "./screen"
 
 jest.mock("expo-router", () => ({
@@ -98,7 +98,7 @@ test("a drawing shows its changes told as text, which draft a question about the
   expect(await screen.findByText(SUMMARY)).toBeVisible()
   expect(paths.some(path => path.endsWith("/diff"))).toBe(false)
   await fireEvent.press(screen.getByLabelText(`${NOTES.askAboutChanges} in ${DRAWING}`))
-  expect(store.getState().drafts[SESSION].text).toContain(summaryBlock(DRAWING, SUMMARY))
+  expect(store.getState().drafts[SESSION].text).toContain(`${FENCE_NOTICE}\n\`\`\`\nChanges to "${DRAWING}" in its diff:\n${SUMMARY}\n\`\`\``)
 })
 
 test("opening a file after the checkout moved does not fetch its diff", async () => {

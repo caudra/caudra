@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::code::drawing::{read_drawing, require_excalidraw};
 use crate::code::editors;
 use crate::code::sheet::{read_workbook, require_xlsx};
-use crate::media_diff::{MediaKind, summarize};
+use crate::media_diff::{MediaKind, fenced, summarize};
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
@@ -381,6 +381,7 @@ impl ToolInvocation for DiffCall {
                 };
                 let summary = summarize(self.kind, old.as_deref(), Some(&new))
                     .map_err(|error| invalid(error.to_string()))?;
+                let text = fenced(&summary.text);
                 let value = json!({
                     PATH_FIELD: shown,
                     AGAINST_FIELD: self.against.shown(),
@@ -388,7 +389,7 @@ impl ToolInvocation for DiffCall {
                     SUMMARY_FIELD: summary.text,
                     COUNTS_FIELD: summary.counts,
                 });
-                Ok::<_, ToolError>((value, summary.text))
+                Ok::<_, ToolError>((value, text))
             })
             .await;
             match compared {
@@ -415,7 +416,9 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::media_diff::tests::xlsx;
+    use crate::media_diff::tests::{
+        BREAKOUT, BREAKOUT_INSTRUCTION, assert_fenced, xlsx, xlsx_named,
+    };
     use crate::session::live_media::LiveMedia;
     use crate::tools::native::drawing::DrawingTool;
     use crate::tools::native::sheet::SheetTool;
@@ -436,6 +439,7 @@ mod tests {
     const GIT_EMAIL: &str = "test@caudra.invalid";
     const SHOWN_CALL: &str = "render-1";
     const SHOWN_TOOL: &str = "render";
+    const FENCED_SHEET: &str = "Q1 ````` end";
 
     struct Project {
         dir: TempDir,
@@ -724,6 +728,30 @@ mod tests {
             .unwrap();
 
         assert!(summary.contains(RECOMPUTED), "{summary}");
+    }
+
+    #[test]
+    fn what_a_diff_quotes_from_its_files_stays_inside_one_fence() {
+        let project = Project::new();
+        let labelled = json!({
+            "type": "excalidraw",
+            "elements": [{"id": BREAKOUT, "type": "text", "text": BREAKOUT}],
+        });
+        project.write(FLOW, labelled.to_string().as_bytes());
+        project.write(OTHER, &drawing(0));
+        project.write(BOOK, &xlsx_named(FENCED_SHEET, &[(1, 1, BREAKOUT)]));
+        project.write(OTHER_BOOK, &xlsx_named(FENCED_SHEET, &[]));
+
+        let drawn = project.drawing_diff(json!(OTHER)).unwrap();
+        let tabulated = project
+            .diff(
+                &SheetTool,
+                json!({"action": ACTION, "book": {PATH_FIELD: BOOK}, AGAINST_FIELD: OTHER_BOOK}),
+            )
+            .unwrap();
+
+        assert_fenced(&drawn, &[BREAKOUT_INSTRUCTION]);
+        assert_fenced(&tabulated, &[FENCED_SHEET, BREAKOUT_INSTRUCTION]);
     }
 
     #[test_case(json!(7) ; "a number")]
