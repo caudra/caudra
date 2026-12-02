@@ -246,7 +246,7 @@ Any number of commits can stay open at once, and a folder folded under one commi
 
 Diffs open as read-only tabs. In the diff of a change in the working tree, `S` stages the hunk under the caret and `X` discards it, after you confirm with `D`. In a staged change's diff, `U` unstages it. The tab then reads the diff again with the caret on the hunk that took its place. If the file changed after the tab read the diff, Caudra refuses the hunk and reads the diff again.
 
-A diff tab opens on a line diff and switches to the syntax diff when it is ready. Until then, the status row reads `Computing syntax diff…`. A side over 1 MiB, very long lines, a minified file, or a change too large to compare in time keeps the line diff, and the status row says why, such as `Line diff because the change is too large`. A file with no grammar gets no note.
+A diff tab opens on a line diff and switches to the syntax diff when it is ready. Until then, the status row reads `Computing syntax diff…`. A side over 1 MiB, very long lines, a minified file, or a change too large to compare in time keeps the line diff, and the status row says why, such as `Line diff because the change is too large`. A diff opened while others waiting for their syntax diffs hold 64 MiB keeps the line diff too, with `Line diff because other diffs were still being worked out`. A file with no grammar gets no note.
 
 The diff of an `.excalidraw` drawing or an `.xlsx` workbook opens on its change summary instead, the text the agent reads from `drawing.diff` and `sheet.diff`. Until it is ready, the tab reads `Summarizing the changes…`. `Ctrl+X v` switches between the summary and the line diff, and the status row names the other view. Hunk keys work only in the line diff.
 

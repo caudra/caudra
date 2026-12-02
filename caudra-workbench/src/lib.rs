@@ -4475,7 +4475,10 @@ impl Workbench {
                 .chain(self.transfer.diff_tab_mut())
                 .find(|tab| tab.awaits_diff(landed.token))
             {
-                tab.land_diff(landed.title, landed.rows, landed.line_reason);
+                match landed.rows {
+                    Some(rows) => tab.land_diff(landed.title, rows, landed.line_reason),
+                    None => tab.keep_line_diff(landed.line_reason),
+                }
                 if let Some(summary) = landed.summary {
                     tab.land_summary(summary);
                 }
@@ -5332,7 +5335,7 @@ mod tests {
         remote_change_sides, scm,
     };
     use crate::chrome::ELLIPSIS;
-    use crate::editor::{DiffKind, VisualRow, buffer::Buffer, render};
+    use crate::editor::{DiffKind, DiffStatus, VisualRow, buffer::Buffer, render};
     use crate::fs::backend::tests::{
         RemoteControl, SCOPED_CONTENTS, SCOPED_FILE, SCOPED_ROOT, SHADOW_CONTENTS, SHADOW_FILE,
         scoped_widget_fixture,
@@ -8594,6 +8597,36 @@ mod tests {
                 side(new)
             ))
         }
+    }
+
+    /// A summarized diff opened while other diffs fill the queue holds none of its sides: its tab
+    /// stops waiting, keeps the line engine's rows and says why, and its summary says it is busy.
+    #[test]
+    fn a_diff_opened_while_the_queue_is_full_keeps_the_line_rows_and_a_busy_summary() {
+        let (dir, mut workbench) = repository();
+        workbench.syntax_diffs = SyntaxDiffs::manual();
+        workbench.syntax_diffs.fill();
+        workbench.set_media_summary(Arc::new(SidesSummary));
+        let path = dir.path().join(DRAWING_FILE);
+        fs::write(&path, DRAWING_BEFORE).expect("a drawing");
+        workbench.scm.stage_path(DRAWING_FILE).expect("staging");
+        fs::write(&path, DRAWING_AFTER).expect("an edit");
+        workbench.scm.refresh();
+        select_relative(&mut workbench, Section::Unstaged, DRAWING_FILE);
+
+        workbench.open_diff();
+        workbench.tick();
+
+        let tab = workbench.editor.active().expect("a diff tab");
+        assert_eq!(
+            tab.diff_status(),
+            Some(DiffStatus::LineDiff(scm::syntax_diffs::QUEUE_FULL))
+        );
+        let shown = shown_lines(&workbench);
+        assert!(
+            shown.iter().all(|line| line.ends_with(scm::media::BUSY)),
+            "{shown:?}"
+        );
     }
 
     fn shown_lines(workbench: &Workbench) -> Vec<String> {

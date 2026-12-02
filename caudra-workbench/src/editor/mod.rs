@@ -594,6 +594,13 @@ impl Tab {
         self
     }
 
+    /// Stops waiting for syntax rows that will not come, keeping the line engine's rows and
+    /// saying why.
+    pub(crate) fn keep_line_diff(&mut self, line_reason: Option<&'static str>) {
+        self.awaited_diff = None;
+        self.line_reason = line_reason;
+    }
+
     pub(crate) fn awaits_diff(&self, token: u64) -> bool {
         self.awaited_diff == Some(token)
     }

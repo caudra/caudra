@@ -15,26 +15,24 @@ use super::diff::{DiffRow, DiffSides};
 use super::media::{self, MediaJob};
 
 const THREAD_NAME: &str = "workbench-diff";
-/// The most bytes of summary sides the queue holds. A summary that would pass it, with others
-/// queued, lands as busy instead of holding its sides.
-const MAX_QUEUED_MEDIA_BYTES: usize = 64 * 1024 * 1024;
+/// The most bytes of sides, text and summary alike, the queue holds. A diff that would pass it,
+/// with others queued, is not queued: its tab keeps the line engine's rows, and its summary lands
+/// as busy.
+const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+/// Why a diff kept the line engine's rows when the queue held too many bytes for it, read after
+/// "Line diff because ".
+pub(crate) const QUEUE_FULL: &str = "other diffs were still being worked out";
 
 struct DiffJob {
     token: u64,
     path: String,
     title: String,
     sides: DiffSides,
-    media: Option<QueuedMedia>,
+    media: Option<MediaJob>,
+    _held: Held,
 }
 
-/// A summary as queued: its sides, which count toward [`MAX_QUEUED_MEDIA_BYTES`] until the job
-/// ends, or none when they did not fit.
-enum QueuedMedia {
-    Held(MediaJob, Held),
-    Busy,
-}
-
-/// Bytes counted toward [`MAX_QUEUED_MEDIA_BYTES`], given back when dropped.
+/// Bytes counted toward [`MAX_QUEUED_BYTES`], given back when dropped.
 struct Held {
     bytes: usize,
     queued: Arc<AtomicUsize>,
@@ -52,12 +50,9 @@ impl DiffJob {
         Landed {
             token: self.token,
             title: diff.titled(self.title),
-            rows: diff.rows,
+            rows: Some(diff.rows),
             line_reason: diff.line_reason,
-            summary: self.media.map(|queued| match queued {
-                QueuedMedia::Held(job, _held) => job.rows(&self.path),
-                QueuedMedia::Busy => media::busy(),
-            }),
+            summary: self.media.map(|job| job.rows(&self.path)),
         }
     }
 }
@@ -66,7 +61,8 @@ impl DiffJob {
 pub(crate) struct Landed {
     pub token: u64,
     pub title: String,
-    pub rows: Vec<DiffRow>,
+    /// The syntax rows, or `None` when the diff was never queued and the tab keeps its rows.
+    pub rows: Option<Vec<DiffRow>>,
     /// Why the syntax engine left the rows to the line engine.
     pub line_reason: Option<&'static str>,
     /// The change summary, for a file the host summarizes.
@@ -85,7 +81,7 @@ enum Runner {
 pub(crate) struct SyntaxDiffs {
     next_token: u64,
     in_flight: usize,
-    queued_media_bytes: Arc<AtomicUsize>,
+    queued_bytes: Arc<AtomicUsize>,
     runner: Runner,
     jobs: Sender<DiffJob>,
     landed_tx: Sender<Landed>,
@@ -111,7 +107,7 @@ impl SyntaxDiffs {
         Self {
             next_token: 0,
             in_flight: 0,
-            queued_media_bytes: Arc::default(),
+            queued_bytes: Arc::default(),
             runner,
             jobs,
             landed_tx,
@@ -121,8 +117,9 @@ impl SyntaxDiffs {
 
     /// Queues the syntax diff of a change titled `title`, and its summary when
     /// `media` is set, and returns the token the tab showing it waits under.
-    /// The summary's sides are dropped at once, and it lands as busy, when the
-    /// queue would hold more than [`MAX_QUEUED_MEDIA_BYTES`] of them.
+    /// When the queue would hold more than [`MAX_QUEUED_BYTES`] of sides with
+    /// them, the sides are dropped at once and the diff lands without rows,
+    /// its summary busy.
     pub(crate) fn send(
         &mut self,
         path: &str,
@@ -132,38 +129,50 @@ impl SyntaxDiffs {
     ) -> u64 {
         self.next_token += 1;
         let token = self.next_token;
-        let job = DiffJob {
-            token,
-            path: path.to_owned(),
-            title,
-            sides,
-            media: media.map(|media| self.hold(media)),
+        let bytes = sides.old.len() + sides.new.len() + media.as_ref().map_or(0, MediaJob::bytes);
+        let sent = match self.hold(bytes) {
+            Some(held) => {
+                let job = DiffJob {
+                    token,
+                    path: path.to_owned(),
+                    title,
+                    sides,
+                    media,
+                    _held: held,
+                };
+                let queued = self.jobs.try_send(job).is_ok();
+                if queued {
+                    self.start();
+                }
+                queued
+            }
+            None => {
+                let refused = Landed {
+                    token,
+                    title,
+                    rows: None,
+                    line_reason: Some(QUEUE_FULL),
+                    summary: media.map(|_| media::busy()),
+                };
+                self.landed_tx.try_send(refused).is_ok()
+            }
         };
-        if self.jobs.try_send(job).is_ok() {
+        if sent {
             self.in_flight += 1;
-            self.start();
         }
         token
     }
 
-    fn hold(&self, media: MediaJob) -> QueuedMedia {
-        let bytes = media.bytes();
-        let fits = self
-            .queued_media_bytes
+    fn hold(&self, bytes: usize) -> Option<Held> {
+        self.queued_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                (queued == 0 || queued + bytes <= MAX_QUEUED_MEDIA_BYTES).then_some(queued + bytes)
+                (queued == 0 || queued + bytes <= MAX_QUEUED_BYTES).then_some(queued + bytes)
             })
-            .is_ok();
-        match fits {
-            true => QueuedMedia::Held(
-                media,
-                Held {
-                    bytes,
-                    queued: Arc::clone(&self.queued_media_bytes),
-                },
-            ),
-            false => QueuedMedia::Busy,
-        }
+            .ok()
+            .map(|_| Held {
+                bytes,
+                queued: Arc::clone(&self.queued_bytes),
+            })
     }
 
     fn start(&mut self) {
@@ -196,6 +205,12 @@ impl SyntaxDiffs {
         self.in_flight > 0
     }
 
+    /// Counts the queue as holding all the bytes it may, as if other diffs were waiting.
+    #[cfg(test)]
+    pub(crate) fn fill(&self) {
+        self.queued_bytes.store(MAX_QUEUED_BYTES, Ordering::Release);
+    }
+
     /// Runs the oldest queued job on the calling thread, as the worker would.
     #[cfg(test)]
     pub(crate) fn finish_next(&self) {
@@ -211,11 +226,13 @@ impl SyntaxDiffs {
 mod tests {
     use super::super::diff::DiffSides;
     use super::super::media::{BUSY, MediaJob, MediaSummary};
-    use super::{MAX_QUEUED_MEDIA_BYTES, Ordering, SyntaxDiffs};
+    use super::{Landed, MAX_QUEUED_BYTES, Ordering, QUEUE_FULL, SyntaxDiffs};
     use std::sync::Arc;
+    use test_case::test_case;
 
     const PATH: &str = "flow.excalidraw";
     const SUMMARIZED: &str = "summarized";
+    const OPENS: usize = 3;
 
     struct Fixed;
 
@@ -234,50 +251,61 @@ mod tests {
         }
     }
 
-    /// Opens a summarized diff whose sides hold over half of [`MAX_QUEUED_MEDIA_BYTES`].
-    fn open(diffs: &mut SyntaxDiffs) {
-        let media = MediaJob {
+    /// Opens a diff whose text sides hold over half of [`MAX_QUEUED_BYTES`], with a small
+    /// summary when `summarized`.
+    fn open(diffs: &mut SyntaxDiffs, summarized: bool) {
+        let media = summarized.then(|| MediaJob {
             summary: Arc::new(Fixed),
-            sides: (Some(vec![0; MAX_QUEUED_MEDIA_BYTES / 2]), Some(vec![1])),
-        };
+            sides: (Some(vec![0]), Some(vec![1])),
+        });
         let sides = DiffSides {
-            old: String::new(),
-            new: String::new(),
+            old: "a".repeat(MAX_QUEUED_BYTES / 2),
+            new: "b".to_owned(),
         };
-        diffs.send(PATH, String::new(), sides, Some(media));
+        diffs.send(PATH, String::new(), sides, media);
     }
 
-    fn summaries(diffs: &mut SyntaxDiffs) -> Vec<String> {
-        diffs
-            .landed()
-            .into_iter()
-            .flat_map(|landed| landed.summary.unwrap_or_default())
-            .map(|row| row.text)
-            .collect()
+    fn summary(landed: &Landed) -> Option<Vec<String>> {
+        landed
+            .summary
+            .as_ref()
+            .map(|rows| rows.iter().map(|row| row.text.clone()).collect())
     }
 
-    #[test]
-    fn summaries_opened_while_the_worker_is_busy_hold_no_more_than_the_queue_bound() {
+    /// While the worker is paused, every diff opened past the first finds the queue full: it
+    /// holds none of its sides and lands at once on the line engine's rows, its summary busy.
+    #[test_case(false ; "raw_sides")]
+    #[test_case(true ; "summarized")]
+    fn diffs_opened_while_the_worker_is_paused_hold_no_more_than_the_queue_bound(summarized: bool) {
         let mut diffs = SyntaxDiffs::manual();
 
-        for _ in 0..3 {
-            open(&mut diffs);
+        for _ in 0..OPENS {
+            open(&mut diffs, summarized);
         }
 
-        let held = diffs.queued_media_bytes.load(Ordering::Acquire);
-        assert!(held <= MAX_QUEUED_MEDIA_BYTES, "{held}");
-        for _ in 0..3 {
-            diffs.finish_next();
+        let held = diffs.queued_bytes.load(Ordering::Acquire);
+        assert!(held <= MAX_QUEUED_BYTES, "{held}");
+        let refused = diffs.landed();
+        assert_eq!(refused.len(), OPENS - 1);
+        for landed in &refused {
+            assert!(landed.rows.is_none());
+            assert_eq!(landed.line_reason, Some(QUEUE_FULL));
+            if let Some(rows) = summary(landed) {
+                assert!(rows.iter().all(|row| row.ends_with(BUSY)), "{rows:?}");
+            }
+            assert_eq!(landed.summary.is_some(), summarized);
         }
-        let landed = summaries(&mut diffs);
-        assert_eq!(landed[0], SUMMARIZED);
-        assert!(
-            landed[1..].iter().all(|row| row.ends_with(BUSY)),
-            "{landed:?}"
-        );
-        assert_eq!(diffs.queued_media_bytes.load(Ordering::Acquire), 0);
-        open(&mut diffs);
         diffs.finish_next();
-        assert_eq!(summaries(&mut diffs), [SUMMARIZED]);
+        let [ran] = diffs.landed().try_into().ok().unwrap();
+        assert!(ran.rows.is_some());
+        assert_eq!(
+            summary(&ran),
+            summarized.then(|| vec![SUMMARIZED.to_owned()])
+        );
+        assert_eq!(diffs.queued_bytes.load(Ordering::Acquire), 0);
+        assert!(!diffs.is_pending());
+        open(&mut diffs, summarized);
+        diffs.finish_next();
+        assert!(diffs.landed()[0].rows.is_some());
     }
 }
