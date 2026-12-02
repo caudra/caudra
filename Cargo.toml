@@ -144,6 +144,7 @@ members = [
   "workcell/crates/source-code-graph",
   "workcell/crates/code-intel",
   "workcell/crates/environment",
+  "workcell/crates/git",
   "workcell/crates/js-runtime",
   "workcell/crates/mcp-code",
   "workcell/crates/mcp-source-code-graph",
@@ -230,6 +231,7 @@ workcell = { path = "workcell/crates/workcell", default-features = false }
 workcell-source-code-graph = { path = "workcell/crates/source-code-graph" }
 workcell-code-intel = { path = "workcell/crates/code-intel" }
 workcell-environment = { path = "workcell/crates/environment" }
+workcell-git = { path = "workcell/crates/git" }
 workcell-host-contract = { path = "workcell/crates/workcell-host-contract" }
 workcell-js-runtime = { path = "workcell/crates/js-runtime" }
 workcell-mcp-code = { path = "workcell/crates/mcp-code" }

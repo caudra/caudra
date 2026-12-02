@@ -1,0 +1,19 @@
+[package]
+name = "workcell-git"
+description = "Opening git repositories with every object read bounded in memory"
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+gix.workspace = true
+workspace-hack.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+test-case.workspace = true
+
+[lints]
+workspace = true

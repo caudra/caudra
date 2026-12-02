@@ -11111,6 +11111,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "workcell-git"
+version = "0.2.0-preview.17"
+dependencies = [
+ "gix",
+ "tempfile",
+ "test-case",
+ "workspace-hack",
+]
+
+[[package]]
 name = "workcell-host-contract"
 version = "0.2.0-preview.17"
 dependencies = [
