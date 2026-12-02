@@ -588,7 +588,8 @@ impl QuestionForm {
     }
 
     /// Opens the question shown on the answer it holds, so the next Enter
-    /// takes that answer rather than the first row.
+    /// takes that answer rather than the first row. Words of the user's own
+    /// open in the answer box.
     fn focus_answer(&mut self) {
         self.enter(self.tab);
         let Some(answer) = self.answers[self.tab].first() else {
@@ -599,7 +600,14 @@ impl QuestionForm {
             .options
             .iter()
             .position(|option| &option.label == answer);
-        self.cursor = offered.unwrap_or_else(|| self.custom_row());
+        match offered {
+            Some(row) => self.cursor = row,
+            None if self.mode == Mode::Selecting => {
+                self.cursor = self.custom_row();
+                self.start_editing();
+            }
+            None => {}
+        }
     }
 
     fn described(&self, shown: impl Fn(usize) -> bool) -> String {
@@ -1406,6 +1414,10 @@ impl QuestionForm {
             // an empty one.
             (true, Some(old)) => self.answers[self.tab].retain(|pick| pick != &old),
             (true, None) => {}
+            (false, _) if !self.is_multi() => {
+                self.answers[self.tab] = vec![text];
+                return self.advance();
+            }
             (false, Some(old)) => {
                 let slot = self.answers[self.tab]
                     .iter_mut()
@@ -1413,11 +1425,7 @@ impl QuestionForm {
                     .expect("the existing answer is in the list");
                 *slot = text;
             }
-            (false, None) if self.is_multi() => self.answers[self.tab].push(text),
-            (false, None) => {
-                self.answers[self.tab] = vec![text];
-                return self.advance();
-            }
+            (false, None) => self.answers[self.tab].push(text),
         }
         QuestionFormAction::Consumed
     }
@@ -4542,16 +4550,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn enter_after_a_suggestion_takes_the_suggested_answer() {
+    #[test_case(&[NO], None, NO ; "an_offered_pick")]
+    #[test_case(&[], Some(SUGGESTED), SUGGESTED ; "words_of_its_own")]
+    fn enter_after_a_suggestion_takes_the_suggested_answer(
+        pick: &[&str],
+        custom: Option<&str>,
+        sent: &str,
+    ) {
         let mut form = opened(vec![question(HEADER, false)]);
-        form.apply_suggestion(&suggested(1, &[NO], None));
+        form.apply_suggestion(&suggested(1, pick, custom));
 
         let action = press(&mut form, KeyCode::Enter);
 
         assert!(
-            matches!(&action, QuestionFormAction::Submit(picks) if picks == &[vec![NO.to_owned()]]),
+            matches!(&action, QuestionFormAction::Submit(picks) if picks == &[vec![sent.to_owned()]]),
             "Enter must submit the suggested answer"
+        );
+    }
+
+    #[test]
+    fn enter_on_a_kept_custom_answer_submits_a_single_question() {
+        let mut form = opened(vec![question(HEADER, false)]);
+        form.answers[0] = vec![SUGGESTED.to_owned()];
+        form.cursor = form.custom_row();
+        press(&mut form, KeyCode::Enter);
+
+        let action = press(&mut form, KeyCode::Enter);
+
+        assert!(
+            matches!(&action, QuestionFormAction::Submit(picks) if picks == &[vec![SUGGESTED.to_owned()]]),
+            "Enter must submit the custom answer the question already held"
         );
     }
 
