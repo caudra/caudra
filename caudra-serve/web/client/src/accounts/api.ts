@@ -2,14 +2,21 @@ import { z } from "zod"
 
 import { signedIn } from "@/lib/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import { appliesSchema } from "@/settings/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 const ACCOUNTS_PATH = "/manage/accounts"
 const ACCOUNTS_REFRESH_PATH = "/manage/accounts/refresh"
+const SWITCHING_PATH = "/manage/accounts/switching"
+const JSON_TYPE = "application/json"
+export const STRATEGIES = ["drain", "ordered", "paced"] as const
+export type Strategy = (typeof STRATEGIES)[number]
 
 /** Where the server serves `node`'s accounts, to the hub that manages it. */
 export const accountsPath = (node: NodeId) => `${nodePrefix(node)}${ACCOUNTS_PATH}`
 export const accountsRefreshPath = (node: NodeId) => `${nodePrefix(node)}${ACCOUNTS_REFRESH_PATH}`
+export const providerAccountsPath = (node: NodeId, provider: string) => `${accountsPath(node)}/${encodeURIComponent(provider)}`
+export const switchingPath = (node: NodeId) => `${nodePrefix(node)}${SWITCHING_PATH}`
 
 const time = z.iso.datetime()
 
@@ -29,8 +36,13 @@ const accountSchema = z.object({
   /** `hub_unreachable`: a hub account with no lease while its hub cannot be reached. */
   state: z.enum(["healthy", "low", "spent", "signed_out", "hub_unreachable"]),
   pinned: z.boolean(),
+  /** Its place in the order can change. A hub's account and a key no `providers.toml` entry names come after
+   * every one that can. Absent on a node older than account changes from the hub. */
+  orderable: z.boolean().optional(),
   /** A key Auto may move a conversation onto once every subscription is spent. */
   fallback: z.boolean(),
+  /** A saved key, whose `fallback` a change may turn on or off. */
+  takes_fallback: z.boolean().optional(),
   plan: z.string().nullable(),
   /** Percent left in the tightest window that counts, when one is known. */
   left_percent: z.number().nullable(),
@@ -49,21 +61,68 @@ const providerSchema = z.object({
   auto: z.boolean(),
   /** The selection comes from `--account` or `CAUDRA_ACCOUNT`. */
   overridden: z.boolean(),
+  /** What `--account` or `CAUDRA_ACCOUNT` chose for the serving process, as `PROVIDER:ACCOUNT` or `PROVIDER:auto`. */
+  locked_by: z.string().nullable().optional(),
+  strategy: z.enum(STRATEGIES).optional(),
   switch_below: z.number(),
   prefer_below: z.number(),
+  /** The windows the thresholds watch, null for every window. */
+  windows: z.array(z.string()).nullable().optional(),
+  /** The account Auto gives a new conversation now, null while none is usable. */
+  next: z.string().nullable().optional(),
   accounts: z.array(accountSchema),
 })
 
 export const accountsSchema = z.object({
+  /** What a change names in `If-Match`. A node that leaves it out takes no changes from the hub. */
+  revision: z.string().optional(),
   providers: z.array(providerSchema),
+  /** The providers Auto moves a conversation across, first to last. Empty keeps each on its provider. */
+  across: z.array(z.string()).optional(),
   /** The node is asking its providers for new readings. A node older than this field never says so. */
   refreshing: z.boolean().optional(),
+})
+
+const changedSchema = z.object({
+  revision: z.string(),
+  /** `restart` when `--account` or `CAUDRA_ACCOUNT` holds the serving process to its own choice. */
+  applies: appliesSchema,
 })
 
 export type QuotaWindow = z.infer<typeof windowSchema>
 export type Account = z.infer<typeof accountSchema>
 export type ProviderAccounts = z.infer<typeof providerSchema>
 export type Accounts = z.infer<typeof accountsSchema>
+export type Changed = z.infer<typeof changedSchema>
+
+/** A change of how Auto chooses among one provider's accounts. Each field left out keeps what is there. */
+export interface PoolPatch {
+  /** `auto`, or the account to pin. */
+  selection?: string
+  strategy?: Strategy
+  switch_below?: number
+  prefer_below?: number
+  /** Every account whose place can change, first to last. */
+  order?: string[]
+  fallback?: Record<string, boolean>
+}
+
+export interface AccountsWriter {
+  /** Changes `provider`'s accounts on `node` while they are still at `revision`. */
+  change: (node: NodeId, provider: string, revision: string, patch: PoolPatch) => Promise<Changed>
+  /** Sets the providers Auto moves a conversation across, first to last, while the accounts are still at `revision`. */
+  changeAcross: (node: NodeId, revision: string, providers: string[]) => Promise<Changed>
+}
+
+export function accountsWriter(fetch: Fetch, storage: TokenStorage): AccountsWriter {
+  const send = signedIn(fetch, storage)
+  const write = async (path: string, method: string, revision: string, body: unknown) =>
+    changedSchema.parse(await (await send(path, { method, headers: { "Content-Type": JSON_TYPE, "If-Match": `"${revision}"` }, body: JSON.stringify(body) })).json())
+  return {
+    change: (node, provider, revision, patch) => write(providerAccountsPath(node, provider), "PATCH", revision, patch),
+    changeAcross: (node, revision, providers) => write(switchingPath(node), "PUT", revision, { providers }),
+  }
+}
 
 /** `node`'s provider accounts, as `/accounts` in the TUI lists them there, and where each one's quota stands. */
 export async function fetchAccounts(fetch: Fetch, storage: TokenStorage, node: NodeId, signal?: AbortSignal): Promise<Accounts> {

@@ -113,7 +113,13 @@ function usePolledAccounts(active: boolean, list: ListSources, changed: string, 
     const timer = setTimeout(() => void loader.current.load(false, false), READING_POLL_MS)
     return () => clearTimeout(timer)
   }, [active, reading, result])
-  return { ...result, busy: result.busy || reading, refresh: () => void loader.current.load(true, true) }
+  return {
+    ...result,
+    busy: result.busy || reading,
+    refresh: () => void loader.current.load(true, true),
+    /** Reads the list again without asking for new readings, as after a change. */
+    reload: () => loader.current.load(false, false),
+  }
 }
 
 /** The accounts of the server's own machine, as `/accounts` in its TUI lists them. */

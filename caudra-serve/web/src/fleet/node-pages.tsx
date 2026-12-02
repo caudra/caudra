@@ -24,6 +24,7 @@ export const NODE_PICKER = "Node"
 const SECTION_LINK =
   "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
+const AccountPools = lazy(() => import("#web/accounts/pools").then((module) => ({ default: module.AccountPools })))
 const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "quota-readings", models: "node-models", settings: "node-settings" }
 
 /** Where `section` of a node's pages lives. */
@@ -129,10 +130,11 @@ export function NodeAccountsPage() {
 
 /** One machine's accounts, read again with new readings each time the page opens, and polled while it shows them. */
 function NodeAccounts({ node }: { node: NodeId }) {
-  const { nodes, busy, refresh } = useFleetAccounts(true, node, true)
+  const { nodes, busy, refresh, reload } = useFleetAccounts(true, node, true)
   const revoked = useApp((state) => listedNodes(state).some((listed) => listed.id === node && listed.revoked_at !== null))
   const row = nodes?.find((shown) => shown.node === node)
   const status = nodes === null ? LOADING_ACCOUNTS : revoked ? REVOKED_ACCOUNTS : ACCOUNTS_NOT_READ
+  const changeable = row?.problem === null && row.accounts?.revision !== undefined && row.accounts.providers.length > 0 ? row.accounts : null
   return (
     <section aria-label="Accounts" className="flex flex-col gap-3" data-testid="node-accounts">
       <div className="flex items-center">
@@ -141,7 +143,15 @@ function NodeAccounts({ node }: { node: NodeId }) {
           Refresh
         </Button>
       </div>
-      {row ? <MachineAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground" data-testid="node-accounts-status">{status}</p>}
+      {row && changeable ? (
+        <Suspense fallback={<MachineAccounts row={row} named={false} />}>
+          <AccountPools node={node} accounts={changeable} reload={reload} />
+        </Suspense>
+      ) : row ? (
+        <MachineAccounts row={row} named={false} />
+      ) : (
+        <p role="status" className="text-muted-foreground" data-testid="node-accounts-status">{status}</p>
+      )}
       {node !== SELF_NODE && !revoked && <NodeHubAccounts node={node} />}
     </section>
   )
