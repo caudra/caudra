@@ -436,7 +436,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `index` | 3 | `file_index`, `source_code_context`, `source_code_refs`, `code_intel` |
 | `grep` | 3 | `file_grep`, `file_glob` |
 | `read` | 3 | `file_read` |
-| `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan`, `sheet`, `drawing`, `typst`, `pdf` |
+| `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan`, `sheet`, `drawing`, `typst`, `pdf`, `docs` |
 | `web` | 3 | `webfetch`, `websearch` |
 | `other` | 3 | `automation`, `batch`, `browser`, `commission`, `execution_environment`, `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment` |
 

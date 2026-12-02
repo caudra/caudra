@@ -44,6 +44,7 @@ use crate::autopilot::{
 use crate::code::drawing::DrawingOutput;
 use crate::code::hosted::Observed;
 use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
+use crate::code::office::DocsOutput;
 use crate::code::pdf::PdfOutput;
 use crate::code::sheet::SheetOutput;
 use crate::code::typst::TypstOutput;
@@ -2416,6 +2417,9 @@ pub enum ToolOutput {
     /// What a `pdf` call read, rendered, wrote or compared; [`crate::code::pdf::output`]
     /// describes the shape.
     Pdf(PdfOutput),
+    /// What a `docs` call read, inspected or converted; [`crate::code::office::output`]
+    /// describes the shape.
+    Docs(DocsOutput),
     Tasks(TaskOutput),
     Peers(PeerOutput),
     /// An MCP tool's answer, block by block.
@@ -2690,6 +2694,7 @@ impl ToolOutput {
             Self::Drawing(output) => output.annotation().map(Into::into),
             Self::Typst(output) => Some(output.annotation().into()),
             Self::Pdf(output) => Some(output.annotation().into()),
+            Self::Docs(output) => Some(output.annotation().into()),
             Self::Mcp(output) => output.annotation(scale),
             Self::Code(output) => match (
                 output.annotation(),
@@ -3053,6 +3058,7 @@ impl ToolOutput {
             Self::Drawing(output) => output.text.clone(),
             Self::Typst(output) => output.text.clone(),
             Self::Pdf(output) => output.text.clone(),
+            Self::Docs(output) => output.text.clone(),
             Self::HtmlRender { media, title, .. } => json!({
                 "media": media, "url": crate::tools::native::html_render::url(media), "title": title
             })

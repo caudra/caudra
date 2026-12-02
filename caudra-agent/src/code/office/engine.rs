@@ -4,7 +4,9 @@
 //! this one.
 //!
 //! A job carries the document as its one part. A conversion's text comes back as a part too, so
-//! it crosses as it is rather than escaped in the answer's JSON.
+//! it crosses as it is rather than escaped in the answer's JSON. A conversion to Typst turns the
+//! Markdown into Typst here too, so a document whose Markdown takes that long or that deep ends
+//! the engine's process.
 
 #[cfg(debug_assertions)]
 use std::path::PathBuf;
@@ -15,8 +17,11 @@ use caudra_office::{Format, Info, MAX_INPUT_BYTES, OfficeError, Output};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::to_typst::markdown_to_typst;
 use crate::engine::frame::{Layout, MAGIC_START};
-use crate::engine::{self, EngineError, EngineProcess, Limits, MEBIBYTE, Slots, Spec, process};
+use crate::engine::{
+    self, EngineError, EngineProcess, Limits, MEBIBYTE, Slot, Slots, Spec, process,
+};
 
 /// The hidden subcommand that runs the engine.
 pub const ENGINE_COMMAND: &str = "__office-engine";
@@ -95,6 +100,8 @@ enum Job {
     Info(Format),
     /// Gives the text as a part.
     Convert(Format, Output),
+    /// Gives the Typst document as a part.
+    Typst(Format),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -147,6 +154,13 @@ fn answer(job: Job, documents: Vec<Vec<u8>>) -> engine::Response<Documents> {
             let text = caudra_office::convert(document, format, output)?;
             Ok((Answer::Converted, vec![text.into_bytes()]))
         }
+        Job::Typst(format) => {
+            let markdown = caudra_office::convert(document, format, Output::Markdown)?;
+            Ok((
+                Answer::Converted,
+                vec![markdown_to_typst(&markdown).into_bytes()],
+            ))
+        }
     }
 }
 
@@ -188,8 +202,55 @@ impl Engine {
         Self::Own
     }
 
-    /// What the document `bytes` in `format` holds. Refused as [`OfficeEngineError::Cancelled`]
-    /// once `stop` answers true, which ends the engine.
+    /// A place to run jobs in, once one of the [`MAX_ENGINES`] places is free, refused as
+    /// [`OfficeEngineError::Busy`] when none frees within the time limit, or as
+    /// [`OfficeEngineError::Cancelled`] once `stop` answers true. A caller takes it before it
+    /// reads the document, so that calls waiting for the engine hold none of its bytes.
+    pub fn place(&self, stop: &dyn Fn() -> bool) -> Result<Place, OfficeEngineError> {
+        let slot = match self {
+            Self::Own => Some(process::take_own::<Documents>(stop)?),
+            #[cfg(debug_assertions)]
+            Self::InProcess => Some(process::take_own::<Documents>(stop)?),
+            #[cfg(debug_assertions)]
+            _ => None,
+        };
+        Ok(Place {
+            engine: self.clone(),
+            _slot: slot,
+        })
+    }
+
+    /// What the document `bytes` in `format` holds, once a place is free. Refused as
+    /// [`OfficeEngineError::Cancelled`] once `stop` answers true, which ends the engine.
+    pub fn info(
+        &self,
+        bytes: &[u8],
+        format: Format,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Info, OfficeEngineError> {
+        self.place(stop)?.info(bytes, format, stop)
+    }
+
+    /// The content of the document `bytes` in `format` as `output`, refused as [`Self::info`] is.
+    pub fn convert(
+        &self,
+        bytes: &[u8],
+        format: Format,
+        output: Output,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<String, OfficeEngineError> {
+        self.place(stop)?.convert(bytes, format, output, stop)
+    }
+}
+
+/// A place to run jobs in, held until it is dropped.
+pub struct Place {
+    engine: Engine,
+    _slot: Option<Slot<'static>>,
+}
+
+impl Place {
+    /// What the document `bytes` in `format` holds.
     pub fn info(
         &self,
         bytes: &[u8],
@@ -202,7 +263,7 @@ impl Engine {
         }
     }
 
-    /// The content of the document `bytes` in `format` as `output`, refused as [`Self::info`] is.
+    /// The content of the document `bytes` in `format` as `output`.
     pub fn convert(
         &self,
         bytes: &[u8],
@@ -210,8 +271,28 @@ impl Engine {
         output: Output,
         stop: &dyn Fn() -> bool,
     ) -> Result<String, OfficeEngineError> {
-        let (Answer::Converted, parts) = self.run(Job::Convert(format, output), bytes, stop)?
-        else {
+        self.text(Job::Convert(format, output), bytes, stop)
+    }
+
+    /// The document `bytes` in `format` as a Typst document, made from its Markdown by
+    /// [`markdown_to_typst`].
+    pub fn typst(
+        &self,
+        bytes: &[u8],
+        format: Format,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<String, OfficeEngineError> {
+        self.text(Job::Typst(format), bytes, stop)
+    }
+
+    /// The text `job` gives as its one part.
+    fn text(
+        &self,
+        job: Job,
+        bytes: &[u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<String, OfficeEngineError> {
+        let (Answer::Converted, parts) = self.run(job, bytes, stop)? else {
             return Err(mismatched());
         };
         let Ok([text]) = <[Vec<u8>; 1]>::try_from(parts) else {
@@ -227,12 +308,12 @@ impl Engine {
         document: &[u8],
         stop: &dyn Fn() -> bool,
     ) -> engine::Response<Documents> {
-        match self {
-            Self::Own => process::run_own::<Documents>(job, &[document], stop),
+        match &self.engine {
+            Engine::Own => process::run_own_in::<Documents>(job, &[document], stop),
             #[cfg(debug_assertions)]
-            Self::InProcess => answer(job, vec![document.to_vec()]),
+            Engine::InProcess => answer(job, vec![document.to_vec()]),
             #[cfg(debug_assertions)]
-            Self::Binary(binary, limits) => process::run::<Documents>(
+            Engine::Binary(binary, limits) => process::run::<Documents>(
                 process::engine_command::<Documents>(binary),
                 limits,
                 job,
@@ -240,11 +321,20 @@ impl Engine {
                 stop,
             ),
             #[cfg(all(test, debug_assertions))]
-            Self::Entry(limits) => {
+            Engine::Entry(limits) => {
                 process::run::<Documents>(tests::entry_command(), limits, job, &[document], stop)
             }
         }
     }
+}
+
+/// Takes every place the engines of this process run in, until the places are dropped.
+#[cfg(test)]
+pub(crate) fn take_every_place() -> Vec<Slot<'static>> {
+    let never = || false;
+    (0..MAX_ENGINES)
+        .map(|_| process::take_own::<Documents>(&never).unwrap())
+        .collect()
 }
 
 #[cfg(all(test, debug_assertions))]

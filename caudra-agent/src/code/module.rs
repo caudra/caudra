@@ -476,6 +476,7 @@ mod tests {
         "typst.compile",
         "typst.new",
         "pdf.images",
+        "docs.convert",
         "automation.arm",
         "automation.disarm",
         "automation.delete",

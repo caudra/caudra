@@ -144,6 +144,11 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
             "pages": 3, "changed_ratio": 0.25,
             "text": "Compared report.pdf with report-v2.pdf: 1 of 3 pages changed, 25.0% of their area."
         }}),
+        json!({"Docs": {
+            "action": "convert", "path": "/project/plan.docx", "format": "docx", "to": "pdf",
+            "written": "/project/plan.pdf", "pages": 3,
+            "text": "Wrote plan.pdf from plan.docx: to PDF, 3 pages."
+        }}),
         json!({"Tasks": []}),
         json!({"Peers": {"kind": "sessions", "sessions": []}}),
         json!({"Mcp": {"blocks": [{"kind": "text", "text": BODY}, {"kind": "structured", "value": {"answer": 42}}]}}),
@@ -246,6 +251,7 @@ pub(crate) fn variant(output: &ToolOutput) -> &'static str {
         ToolOutput::Drawing(_) => "Drawing",
         ToolOutput::Typst(_) => "Typst",
         ToolOutput::Pdf(_) => "Pdf",
+        ToolOutput::Docs(_) => "Docs",
         ToolOutput::Tasks(_) => "Tasks",
         ToolOutput::Peers(_) => "Peers",
         ToolOutput::Mcp(_) => "Mcp",

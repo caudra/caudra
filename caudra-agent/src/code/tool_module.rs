@@ -1,5 +1,5 @@
 //! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `typst`, `pdf`,
-//! `host`, `automation` and `browser`.
+//! `docs`, `host`, `automation` and `browser`.
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
@@ -8,14 +8,14 @@ use serde_json::{Map, Value, json};
 use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
 use super::names::{
-    AUTOMATION_MODULE, BROWSER_MODULE, DRAWING_MODULE, HOST_MODULE, IMAGE_MODULE, PDF_MODULE,
-    RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
+    AUTOMATION_MODULE, BROWSER_MODULE, DOCS_MODULE, DRAWING_MODULE, HOST_MODULE, IMAGE_MODULE,
+    PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
 };
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, Param, Type};
 use crate::automation::handle::AutomationHandle;
-use crate::tools::native::{automation, browser, drawing, html_render, pdf, sheet, typst};
+use crate::tools::native::{automation, browser, docs, drawing, html_render, pdf, sheet, typst};
 use crate::tools::{
     AUTOMATION_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
 };
@@ -83,6 +83,8 @@ const B_PARAM: &str = "b";
 const A_PAGES_PARAM: &str = "a_pages";
 const B_PAGES_PARAM: &str = "b_pages";
 const ALIGNMENTS: &[&str] = &["left", "center", "right"];
+const TO_PARAM: &str = "to";
+const DOCS_TARGETS: &[&str] = &["markdown", "pdf"];
 const BOOK: Param = Param::required(
     "book",
     Type::Any,
@@ -911,6 +913,91 @@ Example: `const doc = await pdf.info(\"docs/report.pdf\")`, then `await pdf.text
     ],
 };
 
+static DOCS: ToolBacking = ToolBacking {
+    doc: &DOCS_DOC,
+    tool: docs::NAME,
+    methods: &[action("read"), action("info"), action("convert")],
+};
+
+const DOCS_PATH: Param = Param::required(
+    PATH_FIELD,
+    Type::Str,
+    "The `.docx`, `.doc`, `.pptx`, `.ppt`, `.xlsx` or `.xls` file, relative to the project directory unless absolute.",
+);
+
+pub static DOCS_DOC: ModuleDoc = ModuleDoc {
+    cues: &[
+        "word",
+        "docx",
+        "powerpoint",
+        "pptx",
+        "excel",
+        "xlsx",
+        "office document",
+        "tracked changes",
+        "comments",
+        "slides",
+    ],
+    namespace: DOCS_MODULE,
+    summary: "`docs`: read Word, PowerPoint and Excel files; Markdown or text, tracked changes, comments, metadata, converting to Markdown or PDF",
+    page: "docs: Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`) and Excel (`.xlsx`, `.xls`) files in the project, read on this machine. Every call needs the same permission as a file read of the document, and reads only files in the project. Each call reads the document in a separate process that gets 60 seconds and 2 GiB of memory, and reads documents of up to 256 MiB. A document that needs a password cannot be read. The format comes from the file's contents, so a misnamed file still reads.\n\
+A slide deck reads as one section per slide, its speaker notes quoted below it, and a workbook as one table per sheet, with each cell's value rather than its formula. Pictures keep only their description.\n\
+In a Word document, tracked changes and comments show where they are, in CriticMarkup:\n\
+- `{++text++}` is an insertion and `{--text--}` a deletion, each followed by who made it and when, as in `{>>inserted by Ana Lima, 2026-11-03<<}` or `{>>deleted by Ana Lima<<}`. Moved text is a deletion where it was, `moved away by`, and an insertion where it went, `moved here by`.\n\
+- A comment follows the text it marks, as `{==marked text==}{>>Ana Lima: the comment<<}`, or stands alone as `{>>Ana Lima: the comment<<}`. Each reply follows it as `{>>Ben Ode (reply): the reply<<}`. A comment whose place does not show, such as one in a footnote, follows the document in a paragraph of its own.\n\
+- Changes to formatting are counted in `info`, not shown. Tracked changes in headers, footers and notes show as accepted.\n\
+To read the document as it would be once every change is accepted, drop each `{--…--}` and `{>>…<<}` and keep the text of each `{++…++}`.\n\
+Example: `const doc = await docs.info(\"specs/plan.docx\")`, then `const { text } = await docs.read(\"specs/plan.docx\")`.",
+    members: &[
+        MemberDoc {
+            name: "read",
+            params: &[
+                DOCS_PATH,
+                Param::optional(
+                    FORMAT_PARAM,
+                    Type::OneOf(READ_FORMATS),
+                    Fallback::Null,
+                    "`markdown` when left out, with headings, lists, tables, links and emphasis, or `text`, plain lines.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns `{ text, format, cut }`: the document's content, with tracked changes and comments in CriticMarkup. An answer carries at most 2 MiB of text: past that, `text` stops at a whole line and `cut` says so, and is `null` otherwise. For a longer document, `docs.convert` it to Markdown and read the file in parts with the file tools.",
+        },
+        MemberDoc {
+            name: "info",
+            params: &[DOCS_PATH],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns `{ format, pages, slides, sheets, metadata, review }`. `format` is `\"docx\"`, `\"doc\"`, `\"pptx\"`, `\"ppt\"`, `\"xlsx\"` or `\"xls\"`. `pages` is the page count a Word document saved, `slides` a deck's slides and `sheets` a workbook's sheets, each `null` where it does not apply or the file does not say. `metadata` is `{ title, author, created, modified }`, with dates in ISO 8601 and `null` for what the file leaves out. For a `.docx` file, `review` is `{ comments, insertions, deletions, formatting_changes }`, and `null` for other formats.",
+        },
+        MemberDoc {
+            name: "convert",
+            params: &[
+                DOCS_PATH,
+                Param::optional(
+                    TO_PARAM,
+                    Type::OneOf(DOCS_TARGETS),
+                    Fallback::Null,
+                    "`markdown` or `pdf`. Required.",
+                ),
+                Param::optional(
+                    OUT_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The file to write, inside the project: the document's name with `.md` or `.pdf`, beside it, when left out.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Writes the document as a new file and returns `{ out, to, pages }`: `out` the file written, relative to the project, and `pages` the PDF's page count, `null` for Markdown. Markdown is what `read` returns, whole. A PDF is that Markdown typeset with Typst on A4: headings, paragraphs, lists, tables, links, bold and italic carry over, insertions show underlined in green, deletions struck through in red, and comments in grey brackets. The original's layout, fonts, colours, pictures, headers and footers do not carry over: for a faithful PDF, export it from the Office application. Asks to write the file, as the file tools would, and refuses, writing nothing, when the file exists.",
+        },
+    ],
+};
+
 static HOST: ToolBacking = ToolBacking {
     doc: &HOST_DOC,
     tool: EXECUTION_ENVIRONMENT_TOOL_NAME,
@@ -1417,6 +1504,10 @@ impl ToolModule {
         Self::of(ctx, &PDF, pdf::UNAVAILABLE, pdf::available(ctx))
     }
 
+    pub fn docs(ctx: &ToolContext) -> Self {
+        Self::of(ctx, &DOCS, docs::UNAVAILABLE, docs::available(ctx))
+    }
+
     pub fn image(ctx: &ToolContext) -> Self {
         Self::of(ctx, &IMAGE, IMAGE_UNAVAILABLE, true)
     }
@@ -1596,6 +1687,7 @@ mod tests {
     #[test_case(&DRAWING ; "drawing")]
     #[test_case(&TYPST ; "typst")]
     #[test_case(&PDF ; "pdf")]
+    #[test_case(&DOCS ; "docs")]
     #[test_case(&HOST ; "host")]
     #[test_case(&AUTOMATION ; "automation")]
     #[test_case(&BROWSER ; "browser")]

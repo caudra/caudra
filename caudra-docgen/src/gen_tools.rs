@@ -76,6 +76,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "drawing",
             "typst",
             "pdf",
+            "docs",
         ],
     ),
     ("Web", &["webfetch", "websearch", "browser"]),

@@ -16,6 +16,7 @@ pub const SHEET_MODULE: &str = "sheet";
 pub const DRAWING_MODULE: &str = "drawing";
 pub const TYPST_MODULE: &str = "typst";
 pub const PDF_MODULE: &str = "pdf";
+pub const DOCS_MODULE: &str = "docs";
 pub const HOST_MODULE: &str = "host";
 pub const AUTOMATION_MODULE: &str = "automation";
 pub const BROWSER_MODULE: &str = "browser";
