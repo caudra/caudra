@@ -8833,10 +8833,10 @@ allow = [\"list_issues\"]
     #[test_case("pstack = true", BuiltinSkills { pstack: true, ..BuiltinSkills::default() } ; "pstack_alone")]
     #[test_case("mattpocock = true", BuiltinSkills { mattpocock: true, ..BuiltinSkills::default() } ; "mattpocock_alone")]
     #[test_case("emil = true", BuiltinSkills { emil: true, ..BuiltinSkills::default() } ; "emil_alone")]
-    #[test_case("knowledge_work = true", BuiltinSkills { knowledge_work: true, ..BuiltinSkills::default() } ; "knowledge_work_alone")]
+    #[test_case("knowledge_work = false", BuiltinSkills { knowledge_work: false, ..BuiltinSkills::default() } ; "knowledge_work_alone")]
     #[test_case(
-        "plugin_dev = true\nautomation_dev = false\ndocs = false\ntypst = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = true",
-        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, typst: false, pstack: true, mattpocock: true, emil: true, knowledge_work: true } ;
+        "plugin_dev = true\nautomation_dev = false\ndocs = false\ntypst = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = false",
+        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, typst: false, pstack: true, mattpocock: true, emil: true, knowledge_work: false } ;
         "all"
     )]
     fn skill_flags_are_read_independently(options: &str, expected: BuiltinSkills) {
@@ -8846,9 +8846,15 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn skill_packs_are_off_by_default() {
+    fn only_the_knowledge_work_pack_is_on_by_default() {
         let config = RawConfig::default().into_config(false).unwrap();
-        assert_eq!(config.agent.builtin_skills.packs(), SkillPacks::default());
+        assert_eq!(
+            config.agent.builtin_skills.packs(),
+            SkillPacks {
+                knowledge_work: true,
+                ..SkillPacks::default()
+            }
+        );
     }
 
     #[test]
