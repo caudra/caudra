@@ -207,7 +207,7 @@ Caudra translates the skills and adapts them to how it works:
 
 ### knowledge-work
 
-It is off by default. [knowledge-work](https://github.com/anthropics/knowledge-work-plugins) is Anthropic's set of skills for work outside code, bundled under its Apache-2.0 license. Caudra ships the 178 skills of 15 areas. It leaves out the plugins that build Cowork plugins or view PDFs inside Cowork, and the partner-built ones. `knowledge_work = true` adds two things:
+It is on by default. [knowledge-work](https://github.com/anthropics/knowledge-work-plugins) is Anthropic's set of skills for work outside code, bundled under its Apache-2.0 license. Caudra ships the 178 skills of 15 areas. It leaves out the plugins that build Cowork plugins or view PDFs inside Cowork, and the partner-built ones. The pack adds two things, and `knowledge_work = false` removes both:
 
 - The `knowledge-work` skill, one line in the `skill` tool's list. Its description names the work that makes the agent reach for it, such as call prep, a contract review or a month-end close.
 - A `/knowledge-work:<area>-<skill>` command for each skill you can start. `/knowledge-work:sales-call-prep Acme, tomorrow at 10` tells the agent to load `knowledge-work/sales/call-prep` and follow it for that request.
@@ -250,7 +250,7 @@ Each builtin has a switch under `plugins.skill`:
 automation_dev = true
 docs = false
 emil = true
-knowledge_work = true
+knowledge_work = false
 mattpocock = true
 plugin_dev = true
 pstack = true

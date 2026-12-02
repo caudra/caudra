@@ -1760,7 +1760,7 @@ version = 9
 # marketing, legal, finance, data, HR, operations, design, research, small
 # business): the `knowledge-work` skill and the `/knowledge-work:` commands.
 # Type: boolean.
-# knowledge_work = false
+# knowledge_work = true
 
 [plugins.task]
 

@@ -299,7 +299,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [pstack engineering skills, off by default](https://caudra.ai/docs/skills/#pstack)
 - [Matt Pocock's skills, off by default](https://caudra.ai/docs/skills/#mattpocock)
 - [Emil Kowalski's design-engineering skills, off by default](https://caudra.ai/docs/skills/#emil)
-- [Anthropic's knowledge-work skills for sales, support, finance, legal and more, off by default](https://caudra.ai/docs/skills/#knowledge-work)
+- [Anthropic's knowledge-work skills for sales, support, finance, legal and more](https://caudra.ai/docs/skills/#knowledge-work)
 - [`@file` and `#commit` mentions](https://caudra.ai/docs/context/#mention-a-file-with)
 - [Inspect with `/context` and `/projection`](https://caudra.ai/docs/context/#inspect-the-active-window)
 - [Compaction that keeps recent turns](https://caudra.ai/docs/context/#when-the-window-fills)

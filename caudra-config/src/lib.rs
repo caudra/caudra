@@ -260,10 +260,10 @@ pub const DEFAULT_SKILL_MATTPOCOCK: bool = false;
 /// Off, like the other packs: Emil Kowalski's skills are a third-party design
 /// workflow, and turning them on also adds their `/emil:` commands.
 pub const DEFAULT_SKILL_EMIL: bool = false;
-/// Off, like the other packs: Anthropic's knowledge-work skills serve roles
-/// outside engineering, and turning them on also adds their `/knowledge-work:`
-/// commands.
-pub const DEFAULT_SKILL_KNOWLEDGE_WORK: bool = false;
+/// On, unlike the other packs: Anthropic's knowledge-work skills are task
+/// recipes rather than a way of working, the catalog entry is one line, and
+/// suggestions name a single skill only when a request matches it.
+pub const DEFAULT_SKILL_KNOWLEDGE_WORK: bool = true;
 const SKILL_PLUGIN_DEV_FIELD: &str = "plugin_dev";
 const SKILL_AUTOMATION_DEV_FIELD: &str = "automation_dev";
 const SKILL_DOCS_FIELD: &str = "docs";
