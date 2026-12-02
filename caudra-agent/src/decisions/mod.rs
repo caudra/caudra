@@ -12,6 +12,7 @@ pub mod memory_scope;
 mod note;
 pub(crate) mod output_pointers;
 mod permission;
+mod probe;
 pub(crate) mod question_tool_nudge;
 pub(crate) mod questions;
 mod rerank;
@@ -72,6 +73,7 @@ pub use permission::{
     PERMISSION_QUESTION_FILE, PermissionAction, PermissionDecision, PermissionFlag,
     PermissionPurpose,
 };
+pub use probe::{DecisionProbe, test_decision_endpoint};
 pub(crate) use rerank::join_answered;
 pub use rerank::{
     CANDIDATE_KEY, CANDIDATE_TEXT_OMITTED, MAX_CANDIDATE_INPUT_BYTES, MAX_RERANK_BATCH,
@@ -555,6 +557,20 @@ impl<'a> DecisionInput<'a> {
     }
 }
 
+/// The client for `endpoint`'s protocol.
+fn http_client(
+    endpoint: &DecisionEndpoint,
+    api_key: Option<&str>,
+) -> Result<HttpDecisionClient, DecisionError> {
+    let url = endpoint.endpoint();
+    let proxy = caudra_config::proxy_route(&url);
+    match endpoint.protocol {
+        DecisionProtocol::TypeSafe => HttpDecisionClient::new(url.as_str(), api_key, &proxy),
+        DecisionProtocol::OpenAI => HttpDecisionClient::openai(url.as_str(), api_key, &proxy),
+        DecisionProtocol::Google => HttpDecisionClient::gemini(url.as_str(), api_key, &proxy),
+    }
+}
+
 impl Decisions {
     /// Builds a fresh engine and cache for `config.endpoint`, so a switch to
     /// another endpoint never answers from the previous one's cache. No
@@ -564,21 +580,8 @@ impl Decisions {
         let (engine, key_source) = match &config.endpoint {
             Some(endpoint) => {
                 let api_key = endpoint_api_key(endpoint, state_dir)?;
-                let key = api_key.as_ref().map(|key| key.value.as_str());
-                let url = endpoint.endpoint();
-                let proxy = caudra_config::proxy_route(&url);
-                let client = match endpoint.protocol {
-                    DecisionProtocol::TypeSafe => {
-                        HttpDecisionClient::new(url.as_str(), key, &proxy)
-                    }
-                    DecisionProtocol::OpenAI => {
-                        HttpDecisionClient::openai(url.as_str(), key, &proxy)
-                    }
-                    DecisionProtocol::Google => {
-                        HttpDecisionClient::gemini(url.as_str(), key, &proxy)
-                    }
-                }?
-                .with_images(endpoint.takes_images());
+                let client = http_client(endpoint, api_key.as_ref().map(|key| key.value.as_str()))?
+                    .with_images(endpoint.takes_images());
                 (
                     Some(Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
                         as Arc<dyn DecisionEngine>),

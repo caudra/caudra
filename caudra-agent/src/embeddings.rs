@@ -6,6 +6,7 @@ use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::{
     PROVIDERS_FILE, ProvidersConfig, ProvidersFile, ProvidersFileError,
 };
+use caudra_providers::embeddings::{EmbeddingClient, EmbeddingError, EmbeddingProbe, TEST_TIMEOUT};
 use caudra_storage::auth::{
     delete_embedding_credentials, load_embedding_credentials, save_embedding_credentials,
 };
@@ -28,6 +29,8 @@ pub enum EmbeddingsError {
         "no embedding endpoint named `{0}` in {PROVIDERS_FILE}; run: caudra auth login --embedding"
     )]
     UnknownEndpoint(String),
+    #[error(transparent)]
+    Test(#[from] EmbeddingError),
 }
 
 /// What [`save_embedding_endpoint`] did, for the caller to report.
@@ -81,6 +84,30 @@ pub fn embedding_api_key(
 ) -> Result<Option<ApiKey>, EmbeddingsError> {
     let stored = load_embedding_credentials(state_dir, &endpoint.name)?;
     Ok(endpoint.api_key(stored.map(|credentials| credentials.api_key))?)
+}
+
+/// Embeds one word through `endpoint`. A nonblank `api_key` is tried in
+/// place of the saved or environment key, so a form can test before saving.
+pub async fn test_embedding_endpoint(
+    state_dir: &StateDir,
+    endpoint: EmbeddingEndpoint,
+    api_key: Option<&str>,
+) -> Result<EmbeddingProbe, EmbeddingsError> {
+    let api_key = match api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        Some(key) => Some(key.to_owned()),
+        None => embedding_api_key(&endpoint, state_dir)?.map(|key| key.value),
+    };
+    let name = endpoint.name.clone();
+    let result = EmbeddingClient::new(endpoint, api_key.as_deref())?
+        .test(TEST_TIMEOUT)
+        .await;
+    match &result {
+        Ok(probe) => {
+            info!(endpoint = %name, width = probe.width, latency_ms = probe.latency.as_millis(), "embedding endpoint test passed")
+        }
+        Err(error) => warn!(endpoint = %name, %error, "embedding endpoint test failed"),
+    }
+    Ok(result?)
 }
 
 /// Saves `name` as `def` in `providers.toml`, and `api_key` when it is not
@@ -194,11 +221,26 @@ pub fn use_embedding_endpoint(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread;
+    use std::time::Duration;
+
     use caudra_config::embeddings::{EMBEDDING_PRESETS, EmbeddingPreset, EmbeddingProtocol};
+    use caudra_config::providers::ProvidersFile;
+    use caudra_storage::StateDir;
+    use caudra_storage::auth::load_embedding_credentials;
+    use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
+    use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        EmbeddingEndpointDef, EmbeddingsError, ProvidersConfig, RemovedEmbeddingEndpoint,
+        SavedEmbeddingEndpoint, remove_endpoint_in, resolve_active_embedding_endpoint,
+        save_endpoint_in, test_embedding_endpoint, use_embedding_endpoint,
+    };
 
     const MISSING: &str = "gone";
     const OPENAI: &str = "openai";
@@ -209,6 +251,32 @@ mod tests {
     const NEW_KEY: &str = "new-embedding-key";
     const STORED_KEY: &str = "stored-embedding-key";
     const PROVIDERS_UNREAD: &str = "providers.toml must not be read while none is active";
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// Answers one embedding request and hands over its head.
+    fn embedding_server() -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let body = json!({"data": [{"embedding": [0.5]}]}).to_string();
+        let (sent, received) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let head: String = BufReader::new(stream.try_clone().unwrap())
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|line| !line.is_empty())
+                .map(|line| line + "\n")
+                .collect();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            sent.send(head).unwrap();
+        });
+        (base_url, received)
+    }
 
     fn state_dir() -> (TempDir, StateDir) {
         let tmp = TempDir::new().unwrap();
@@ -381,6 +449,32 @@ mod tests {
         assert_eq!(
             ACTIVE_EMBEDDING_ENDPOINT.read(&dir).as_deref(),
             Some(OPENAI)
+        );
+    }
+
+    #[test_case(Some(NEW_KEY), NEW_KEY; "a_form_key_wins")]
+    #[test_case(Some(" "), STORED_KEY; "a_blank_form_key_uses_the_stored_one")]
+    #[test_case(None, STORED_KEY; "no_form_key_uses_the_stored_one")]
+    fn a_test_sends_the_key_a_form_gave_else_the_stored_one(form_key: Option<&str>, sent: &str) {
+        let (_tmp, dir) = state_dir();
+        let (base_url, requests) = embedding_server();
+        let mut file = ProvidersFile::default();
+        let def = EmbeddingEndpointDef {
+            base_url,
+            ..EMBEDDING_PRESETS[0].def()
+        };
+        let endpoint = save_endpoint_in(&mut file, |_| Ok(()), &dir, OPENAI, def, Some(STORED_KEY))
+            .unwrap()
+            .endpoint;
+        let probe = smol::block_on(test_embedding_endpoint(&dir, endpoint, form_key)).unwrap();
+        assert_eq!(probe.width, 1);
+        let head = requests.recv_timeout(WAIT).unwrap().to_ascii_lowercase();
+        assert!(
+            head.contains(&format!(
+                "authorization: bearer {}",
+                sent.to_ascii_lowercase()
+            )),
+            "{head}"
         );
     }
 }

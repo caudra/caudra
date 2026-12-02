@@ -480,7 +480,7 @@ pub(crate) fn provider_detail(body: &str, cap: usize) -> Option<String> {
 
 /// A bare 429 says nothing a status code did not already say; the error code
 /// beside the message is what separates a per-minute limit from a dead quota.
-fn json_detail(value: &Value) -> Option<String> {
+pub(crate) fn json_detail(value: &Value) -> Option<String> {
     let error = value.get("error");
     let message = [
         error.and_then(|e| e.get("message")),
@@ -515,7 +515,7 @@ fn is_html(body: &str) -> bool {
     HTML_PREFIXES.iter().any(|prefix| head.starts_with(prefix))
 }
 
-fn truncate(text: &str, cap: usize) -> String {
+pub(crate) fn truncate(text: &str, cap: usize) -> String {
     if text.chars().count() <= cap {
         return text.to_owned();
     }
