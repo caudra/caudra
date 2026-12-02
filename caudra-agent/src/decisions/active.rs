@@ -105,8 +105,8 @@ fn save_endpoint_in(
         endpoint.api_key(Some(key.into()))?;
         save_decision_credentials(state_dir, name, key)?;
     }
-    let added = !file.decision_endpoints().contains_key(name);
-    file.upsert_decision_endpoint(name, &def)?;
+    let added = !file.endpoints::<DecisionEndpointDef>().contains_key(name);
+    file.upsert_endpoint(name, &def)?;
     persist(file)?;
     let active = if added {
         persist_active_decision_endpoint(state_dir, Some(name))
@@ -144,7 +144,7 @@ fn remove_endpoint_in(
     name: &str,
 ) -> Result<RemovedDecisionEndpoint, DecisionsError> {
     let deleted_key = delete_decision_credentials(state_dir, name)?;
-    let removed_table = file.remove_decision_endpoint(name);
+    let removed_table = file.remove_endpoint::<DecisionEndpointDef>(name);
     if removed_table {
         persist(file)?;
     }
@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(second.endpoint.name, TUNNEL);
         assert_eq!(read_active_decision_endpoint(&dir).as_deref(), Some(TUNNEL));
         assert_eq!(stored_key(&dir, TYPESAFE).as_deref(), Some(STORED_KEY));
-        assert!(file.decision_endpoints().contains_key(TUNNEL));
+        assert!(file.endpoints::<DecisionEndpointDef>().contains_key(TUNNEL));
     }
 
     #[test_case(TYPESAFE, true; "rekeying_the_active_one")]
@@ -335,7 +335,7 @@ mod tests {
         assert!(
             save_endpoint_in(&mut file, |_| Ok(()), &dir, TYPESAFE, def, Some(STORED_KEY)).is_err()
         );
-        assert!(file.decision_endpoints().is_empty());
+        assert!(file.endpoints::<DecisionEndpointDef>().is_empty());
         assert!(stored_key(&dir, TYPESAFE).is_none());
         assert!(read_active_decision_endpoint(&dir).is_none());
     }
@@ -355,7 +355,11 @@ mod tests {
                 deactivated
             }
         );
-        assert!(!file.decision_endpoints().contains_key(removed));
+        assert!(
+            !file
+                .endpoints::<DecisionEndpointDef>()
+                .contains_key(removed)
+        );
         assert!(stored_key(&dir, removed).is_none());
         assert_eq!(read_active_decision_endpoint(&dir).is_some(), !deactivated);
     }

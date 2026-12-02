@@ -1477,46 +1477,62 @@ impl ProvidersFile {
         self.config.providers.remove(slug).is_some()
     }
 
-    pub fn decision_endpoints(&self) -> &BTreeMap<String, DecisionEndpointDef> {
-        &self.config.decisions
+    pub fn endpoints<T: EndpointTable>(&self) -> &BTreeMap<String, T> {
+        T::entries(&self.config)
     }
 
-    pub fn upsert_decision_endpoint(
+    pub fn upsert_endpoint<T: EndpointTable>(
         &mut self,
         name: &str,
-        def: &DecisionEndpointDef,
+        def: &T,
     ) -> Result<(), ProvidersFileError> {
-        let previous = rendered(self.config.decisions.get(name))?;
+        let previous = rendered(T::entries(&self.config).get(name))?;
         let desired = Item::Table(to_table(def)?);
-        let decisions = self
+        let table = self
             .document
-            .entry(DECISIONS_TABLE)
+            .entry(T::TABLE)
             .or_insert_with(|| {
                 let mut table = Table::new();
                 table.set_implicit(true);
                 Item::Table(table)
             })
             .as_table_like_mut()
-            .ok_or_else(|| {
-                toml::ser::Error::custom(format!("`{DECISIONS_TABLE}` must be a table"))
-            })?;
-        merge_item(decisions, name, previous.as_ref(), &desired);
-        self.config.decisions.insert(name.into(), def.clone());
+            .ok_or_else(|| toml::ser::Error::custom(format!("`{}` must be a table", T::TABLE)))?;
+        merge_item(table, name, previous.as_ref(), &desired);
+        T::entries_mut(&mut self.config).insert(name.into(), def.clone());
         Ok(())
     }
 
-    pub fn remove_decision_endpoint(&mut self, name: &str) -> bool {
-        if let Some(decisions) = self
-            .document
-            .get_mut(DECISIONS_TABLE)
-            .and_then(Item::as_table_mut)
-        {
-            decisions.remove(name);
-            if decisions.is_empty() {
-                self.document.remove(DECISIONS_TABLE);
+    pub fn remove_endpoint<T: EndpointTable>(&mut self, name: &str) -> bool {
+        if let Some(table) = self.document.get_mut(T::TABLE).and_then(Item::as_table_mut) {
+            table.remove(name);
+            if table.is_empty() {
+                self.document.remove(T::TABLE);
             }
         }
-        self.config.decisions.remove(name).is_some()
+        T::entries_mut(&mut self.config).remove(name).is_some()
+    }
+}
+
+/// A `providers.toml` table of named endpoints, such as `[decisions.<name>]`,
+/// which [`ProvidersFile`] edits one entry at a time.
+pub trait EndpointTable: Serialize + Clone {
+    const TABLE: &'static str;
+
+    fn entries(config: &ProvidersConfig) -> &BTreeMap<String, Self>;
+
+    fn entries_mut(config: &mut ProvidersConfig) -> &mut BTreeMap<String, Self>;
+}
+
+impl EndpointTable for DecisionEndpointDef {
+    const TABLE: &'static str = DECISIONS_TABLE;
+
+    fn entries(config: &ProvidersConfig) -> &BTreeMap<String, Self> {
+        &config.decisions
+    }
+
+    fn entries_mut(config: &mut ProvidersConfig) -> &mut BTreeMap<String, Self> {
+        &mut config.decisions
     }
 }
 
@@ -2335,7 +2351,11 @@ protocol = "anthropic"
         let file = ProvidersFile::parse(EDITED_FILE).unwrap();
 
         assert!(file.get(DECISIONS_TABLE).is_none());
-        assert!(file.decision_endpoints()[TUNNEL].resolve(TUNNEL).is_ok());
+        assert!(
+            file.endpoints::<DecisionEndpointDef>()[TUNNEL]
+                .resolve(TUNNEL)
+                .is_ok()
+        );
         assert_eq!(file.config.providers.len(), 2);
     }
 
@@ -2403,7 +2423,11 @@ protocol = "anthropic"
             Some("model")
         );
         assert!(reparsed.get(ADDED).is_some());
-        assert!(reparsed.decision_endpoints().contains_key(TUNNEL));
+        assert!(
+            reparsed
+                .endpoints::<DecisionEndpointDef>()
+                .contains_key(TUNNEL)
+        );
 
         assert!(file.remove(ADDED));
         assert!(!file.remove(ADDED));
@@ -2422,8 +2446,7 @@ protocol = "anthropic"
         let preset = &DECISION_PRESETS[1];
         let mut file = ProvidersFile::parse(EDITED_FILE).unwrap();
 
-        file.upsert_decision_endpoint(preset.name, &preset.def())
-            .unwrap();
+        file.upsert_endpoint(preset.name, &preset.def()).unwrap();
         let rendered = file.render();
 
         assert_survives(&rendered, &[PROXY_COMMENT, INLINE_COMMENT, TUNNEL_COMMENT]);
@@ -2432,12 +2455,19 @@ protocol = "anthropic"
             "{rendered}"
         );
         let reparsed = ProvidersFile::parse(&rendered).unwrap();
-        assert_eq!(reparsed.decision_endpoints()[preset.name], preset.def());
-        assert!(reparsed.decision_endpoints().contains_key(TUNNEL));
+        assert_eq!(
+            reparsed.endpoints::<DecisionEndpointDef>()[preset.name],
+            preset.def()
+        );
+        assert!(
+            reparsed
+                .endpoints::<DecisionEndpointDef>()
+                .contains_key(TUNNEL)
+        );
 
-        assert!(file.remove_decision_endpoint(TUNNEL));
-        assert!(file.remove_decision_endpoint(preset.name));
-        assert!(!file.remove_decision_endpoint(preset.name));
+        assert!(file.remove_endpoint::<DecisionEndpointDef>(TUNNEL));
+        assert!(file.remove_endpoint::<DecisionEndpointDef>(preset.name));
+        assert!(!file.remove_endpoint::<DecisionEndpointDef>(preset.name));
         let rendered = file.render();
         assert_survives(&rendered, &[PROXY_COMMENT, INLINE_COMMENT]);
         assert!(!rendered.contains(DECISIONS_TABLE), "{rendered}");
@@ -2454,11 +2484,13 @@ protocol = "anthropic"
         let preset = &DECISION_PRESETS[0];
         let mut file = ProvidersFile::default();
 
-        file.upsert_decision_endpoint(preset.name, &preset.def())
-            .unwrap();
+        file.upsert_endpoint(preset.name, &preset.def()).unwrap();
 
         let reparsed = ProvidersFile::parse(&file.render()).unwrap();
-        assert_eq!(reparsed.decision_endpoints()[preset.name], preset.def());
+        assert_eq!(
+            reparsed.endpoints::<DecisionEndpointDef>()[preset.name],
+            preset.def()
+        );
     }
 
     #[test]

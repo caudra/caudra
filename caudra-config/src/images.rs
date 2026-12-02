@@ -11,14 +11,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::workcell::{WorkcellEndpoint, WorkcellEndpointError};
+use crate::endpoint_url::{self, BaseUrlError, INVALID_BASE_URL_MESSAGE, is_env_name};
 use crate::{ConfigError, ConfigField, ConfigValue, FieldScope};
 
 /// The `providers.toml` table holding named image endpoints.
 pub const IMAGES_TABLE: &str = "images";
 const SPEC_SEPARATOR: char = '/';
 const SPEC_MESSAGE: &str = "must be `<backend>/<model>`, such as `openai/gpt-image-2.5-sunburst`";
-const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without credentials, query, fragment, whitespace or control characters";
 const PLAIN_HTTP_MESSAGE: &str = "non-loopback HTTP endpoints send prompts and credentials without TLS; set allow_http = true on this endpoint to opt in";
 const API_KEY_ENV_MESSAGE: &str = "must be an environment variable name, not a credential";
 const RESERVED_MESSAGE: &str = "is a built-in image backend; choose another name";
@@ -357,33 +356,11 @@ impl ImageEndpoint {
     ];
 }
 
-fn is_env_name(variable: &str) -> bool {
-    let mut bytes = variable.bytes();
-    bytes
-        .next()
-        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
 fn parse_base_url(base_url: &str, allow_http: bool) -> Result<Url, &'static str> {
-    if base_url
-        .chars()
-        .any(|character| character.is_control() || character.is_whitespace())
-    {
-        return Err(INVALID_BASE_URL_MESSAGE);
-    }
-    let (url, is_loopback) = match WorkcellEndpoint::parse(base_url) {
-        Ok(endpoint) => (endpoint.as_url().clone(), endpoint.is_loopback()),
-        Err(WorkcellEndpointError::InsecureRemote) => (
-            Url::parse(base_url).map_err(|_| INVALID_BASE_URL_MESSAGE)?,
-            false,
-        ),
-        Err(_) => return Err(INVALID_BASE_URL_MESSAGE),
-    };
-    if !is_loopback && url.scheme() == "http" && !allow_http {
-        return Err(PLAIN_HTTP_MESSAGE);
-    }
-    Ok(url)
+    endpoint_url::parse_base_url(base_url, allow_http).map_err(|error| match error {
+        BaseUrlError::Invalid => INVALID_BASE_URL_MESSAGE,
+        BaseUrlError::PlainHttp => PLAIN_HTTP_MESSAGE,
+    })
 }
 
 #[cfg(test)]

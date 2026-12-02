@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::workcell::{WorkcellEndpoint, WorkcellEndpointError};
+use crate::endpoint_url::{self, INVALID_BASE_URL_MESSAGE, is_env_name};
 use crate::{ConfigField, ConfigValue};
 
 /// The `providers.toml` table holding named decision endpoints.
@@ -30,7 +30,6 @@ const DEFAULT_TODO_NUDGE: f64 = 0.85;
 const DEFAULT_RELEVANCE_FLOOR: f64 = 0.1;
 const DEFAULT_RECALL_CONFIDENCE: f64 = 0.75;
 const DEFAULT_INDEX_CONFIDENCE: f64 = 0.5;
-const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without credentials, query, fragment, whitespace or control characters";
 const FULL_ENDPOINT_MESSAGE: &str =
     "Caudra appends /v1/systemone; set base_url to the part before it";
 const OPENAI_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://api.openai.com/v1";
@@ -1152,18 +1151,13 @@ impl DecisionEndpoint {
 
     fn check(&self) -> Result<(), DecisionsConfigError> {
         parse_base_url(self.base_url.as_str(), &self.protocol, self.allow_http)?;
-        if let Some(variable) = &self.api_key_env {
-            let mut bytes = variable.bytes();
-            if !bytes
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-                || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            {
-                return Err(invalid(
-                    API_KEY_ENV_FIELD,
-                    "must be an environment variable name, not a credential",
-                ));
-            }
+        if let Some(variable) = &self.api_key_env
+            && !is_env_name(variable)
+        {
+            return Err(invalid(
+                API_KEY_ENV_FIELD,
+                "must be an environment variable name, not a credential",
+            ));
         }
         if self.model.trim().is_empty() || self.model.chars().any(char::is_control) {
             return Err(invalid(
@@ -1215,24 +1209,8 @@ fn parse_base_url(
     protocol: &DecisionProtocol,
     allow_http: bool,
 ) -> Result<Url, DecisionsConfigError> {
-    if base_url
-        .chars()
-        .any(|character| character.is_control() || character.is_whitespace())
-        || !base_url
-            .split_once(':')
-            .and_then(|(_, authority)| authority.strip_prefix("//"))
-            .is_some_and(|authority| !authority.starts_with(['/', '\\']))
-    {
-        return Err(invalid("base_url", INVALID_BASE_URL_MESSAGE));
-    }
-    let (url, is_loopback) = match WorkcellEndpoint::parse(base_url) {
-        Ok(endpoint) => (endpoint.as_url().clone(), endpoint.is_loopback()),
-        Err(WorkcellEndpointError::InsecureRemote) => (
-            Url::parse(base_url).map_err(|_| invalid("base_url", INVALID_BASE_URL_MESSAGE))?,
-            false,
-        ),
-        Err(_) => return Err(invalid("base_url", INVALID_BASE_URL_MESSAGE)),
-    };
+    let url = endpoint_url::parse_base_url(base_url, true)
+        .map_err(|_| invalid("base_url", INVALID_BASE_URL_MESSAGE))?;
     if url
         .path()
         .trim_end_matches('/')
@@ -1240,10 +1218,8 @@ fn parse_base_url(
     {
         return Err(invalid("base_url", protocol.full_endpoint_message()));
     }
-    if !is_loopback && url.scheme() == "http" && !allow_http {
-        return Err(invalid("allow_http", PLAIN_HTTP_MESSAGE));
-    }
-    Ok(url)
+    endpoint_url::parse_base_url(base_url, allow_http)
+        .map_err(|_| invalid("allow_http", PLAIN_HTTP_MESSAGE))
 }
 
 #[cfg(test)]

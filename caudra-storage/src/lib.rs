@@ -5,6 +5,7 @@
 #[path = "sessions/account_switches.rs"]
 pub mod account_switches;
 pub mod accounts;
+pub mod active_endpoint;
 pub mod agents;
 pub mod anchored;
 pub mod auth;
