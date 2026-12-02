@@ -63,8 +63,8 @@ mod revision;
 mod templates;
 
 pub use compare::{
-    COMPARE_COMMITS, CommitRange, INVALID_REVISION, NOT_A_FOLDER, Resolved, RevisionKind, Side,
-    SideAt, TOO_LARGE_TO_COMPARE, valid_revision_spec,
+    COMPARE_COMMITS, CommitRange, CompareRequest, Compared, INVALID_REVISION, NOT_A_FOLDER,
+    Resolved, RevisionKind, Side, SideAt, TOO_LARGE_TO_COMPARE, valid_revision_spec,
 };
 pub use conflict::{
     Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
@@ -230,7 +230,7 @@ pub struct Change {
 /// The message is kept whole. A workspace session only ever learns a body from
 /// the log page it already asked for, so a body dropped here is one no later
 /// read can recover.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Commit {
     pub id: String,
     pub summary: String,
@@ -247,7 +247,7 @@ pub struct Commit {
 /// Every path one commit touched, which is what the graph lists under it. The
 /// two sides of any one of them are read later, and only for the path a reader
 /// actually opened.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitFiles {
     pub files: Vec<CommitPath>,
     /// Set when `files` leaves paths out.
@@ -270,7 +270,7 @@ pub struct IndexedFile {
 /// A path's old and new bytes, `None` for a side without the file.
 pub type BlobSides = (Option<Vec<u8>>, Option<Vec<u8>>);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitPath {
     pub relative: String,
     /// The path a rename moved the file from, in the parent.
@@ -281,7 +281,7 @@ pub struct CommitPath {
     pub stats: Option<LineStats>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineStats {
     pub additions: u32,
     pub deletions: u32,
@@ -484,13 +484,14 @@ impl Repo {
     /// inside a subdirectory still finds it.
     pub fn discover(root: &Path) -> Result<Self, ScmError> {
         let repo = workcell_git::discover(root).map_err(read_error)?;
-        let workdir = repo
-            .workdir()
-            .ok_or_else(|| ScmError::NotARepository(root.to_path_buf()))?
-            .to_path_buf();
-        Ok(Self {
+        Self::at(&repo).ok_or_else(|| ScmError::NotARepository(root.to_path_buf()))
+    }
+
+    /// `repo` by its git directory and worktree, `None` without a worktree.
+    pub(super) fn at(repo: &Repository) -> Option<Self> {
+        Some(Self {
             git_dir: repo.git_dir().to_path_buf(),
-            workdir,
+            workdir: repo.workdir()?.to_path_buf(),
         })
     }
 

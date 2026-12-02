@@ -28,10 +28,10 @@ use caudra_agent::tools::registry::{Tool, ToolInvocation};
 use caudra_agent::tools::test_support::stub_ctx;
 use caudra_agent::{AgentMode, CancelToken};
 use caudra_files::scm::engine::{
-    Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, REPOSITORY_CHANGED,
-    start_from,
+    Checked, Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, MergePreview,
+    REPOSITORY_CHANGED, SidesOf, start_from,
 };
-use caudra_files::scm::repo::{Repo, ScmError};
+use caudra_files::scm::repo::{ConflictLabels, Repo, ScmError};
 use gix::object::Kind;
 use gix::objs::Write as _;
 use serde_json::json;
@@ -184,6 +184,11 @@ impl Drawn {
         Self { dir }
     }
 
+    /// The repository, approved as a workbench approves its worktree.
+    fn checked(&self) -> Checked {
+        Checked::worktree(&Repo::discover(self.dir.path()).unwrap()).unwrap()
+    }
+
     fn call(&self) -> Box<dyn ToolInvocation> {
         let path = self.dir.path().join(DRAWING);
         DrawingTool
@@ -295,6 +300,50 @@ fn a_drawing_diff_against_a_revision_rebuilt_past_the_memory_cap_is_refused() {
     #[cfg(target_os = "linux")]
     assert!(peak_memory() < peak + PARENT_GROWTH);
     Engine::current().noop().unwrap();
+}
+
+/// The sides of [`DRAWING`] before and after `HEAD`, as a workbench's diff of that commit reads
+/// them.
+fn commit_sides(engine: &Engine, repository: &Checked) -> Result<(), ScmError> {
+    let sides = SidesOf::Commit {
+        revision: HEAD.to_owned(),
+        path: DRAWING.to_owned(),
+        from: None,
+    };
+    engine.sides(repository, sides, None, &never).map(drop)
+}
+
+/// [`DRAWING`] as merging `HEAD` into itself leaves it, as a workbench's merge preview reads it.
+fn merge_preview(engine: &Engine, repository: &Checked) -> Result<(), ScmError> {
+    let preview = MergePreview {
+        base: HEAD.to_owned(),
+        head: HEAD.to_owned(),
+        path: DRAWING.to_owned(),
+        from: None,
+        labels: ConflictLabels::default(),
+    };
+    engine.merge_preview(repository, preview, &never).map(drop)
+}
+
+/// A workbench's read of a file whose revision rebuilds past the memory cap is refused with that
+/// cap, and the asking process, which never held the base, starts the next engine.
+#[test_case(commit_sides ; "a_commits_sides")]
+#[test_case(merge_preview ; "a_merge_preview")]
+fn a_workbench_read_rebuilt_past_the_memory_cap_is_refused(
+    read: fn(&Engine, &Checked) -> Result<(), ScmError>,
+) {
+    let drawn = Drawn::new(HUGE_BASE, &[Link::Insert(TIP)]);
+    let engine = engine(SMALL);
+    #[cfg(target_os = "linux")]
+    let peak = peak_memory();
+    let refused = read(&engine, &drawn.checked());
+    assert!(
+        matches!(refused, Err(ScmError::MemoryLimit(SMALL_MEBIBYTES))),
+        "{refused:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+    engine.noop().unwrap();
 }
 
 /// A diff cancelled while the engine reads the drawing's revision, before or after the call's

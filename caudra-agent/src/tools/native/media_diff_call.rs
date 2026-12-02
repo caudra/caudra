@@ -184,7 +184,8 @@ impl DiffCall {
             .files
             .get()
             .and_then(|files| files.repository.as_ref())
-            .map_or(&[][..], Checked::object_sources);
+            .and_then(Checked::object_sources)
+            .unwrap_or_default();
         self.read_paths()
             .into_iter()
             .map(|path| (PermissionResourceKind::File, path))
