@@ -1106,7 +1106,7 @@ version = 9
 # Positive decision-request deadline in milliseconds, separate from shell
 # execution timeouts. Tool search and every reranking feature except memory
 # recall use `rerank_timeout_ms` instead.
-# Type: integer.
+# Type: integer, at least 1.
 # timeout_ms = 10000
 
 # Positive deadline in milliseconds for tool search and the reranking features,
@@ -1114,12 +1114,12 @@ version = 9
 # waits up to four budgets. Memory recall keeps `timeout_ms` because it delays
 # the start of a turn. A `decide()` or `rerank()` call from a `code` snippet
 # may ask for up to the larger of the two.
-# Type: integer.
+# Type: integer, at least 1.
 # rerank_timeout_ms = 10000
 
 # Positive deadline in milliseconds for one decision of the `browser` feature,
 # which can carry screenshots.
-# Type: integer.
+# Type: integer, at least 1.
 # browser_timeout_ms = 15000
 
 # Retain bounded decision records in the local `caudra.db`.
@@ -1127,7 +1127,7 @@ version = 9
 # log = false
 
 # Positive retention period for decision records.
-# Type: integer.
+# Type: integer, at least 1.
 # log_retention_days = 90
 
 [decisions.features]
@@ -1330,19 +1330,19 @@ version = 9
 # prune or demote candidates below the relevance floor.
 
 # Probability for a permission warning.
-# Type: float.
+# Type: float, 0 to 1.
 # permission_flag = 0.85
 
 # Probability for escalating an eligible Auto call.
-# Type: float.
+# Type: float, 0 to 1.
 # auto_flag = 0.85
 
 # Probability that sampled content attempts instruction injection.
-# Type: float.
+# Type: float, 0 to 1.
 # content_injection = 0.9
 
 # Probability that sampled content addresses the agent.
-# Type: float.
+# Type: float, 0 to 1.
 # content_addressed_to_agent = 0.9
 
 # Confidence required to suggest a skill or a `code` module. Subagent routing
@@ -1350,29 +1350,29 @@ version = 9
 # routine work, and the Best model when this much is on open-ended work. Memory
 # duplicates and output pointers name a candidate only at or above this
 # relevance probability.
-# Type: float.
+# Type: float, 0 to 1.
 # routing_confidence = 0.9
 
 # Skip an evaluator at or below this completion probability, within the
 # continuation budget.
-# Type: float.
+# Type: float, 0 to 1.
 # goal_skip_below = 0.05
 
 # Optional project-write warning threshold. Omission leaves the warning
 # disabled. There is no built-in enforcement threshold.
-# Type: float. Default: unset.
+# Type: float, 0 to 1. Default: unset.
 # shell_writes = <float>
 
 # Minimum noul score for a question-tool reminder. The score is provisional
 # rather than a calibrated probability. It applies only in `advise`, and errors
 # or uncertainty never reopen the turn.
-# Type: float.
+# Type: float, 0 to 1.
 # question_tool_nudge = 0.85
 
 # Minimum noul score for treating a request as multi-step work, which lets the
 # todo-list reminder go in after one edit. It applies only in `advise`. Errors
 # and lower scores leave the configured edit count in force.
-# Type: float.
+# Type: float, 0 to 1.
 # todo_nudge = 0.85
 
 # Relevance probability below which an enforcing rerank feature prunes or
@@ -1380,18 +1380,18 @@ version = 9
 # newer result in its place, and tool search ranks it after the candidates
 # judged relevant, in keyword order. A list the engine could not judge is never
 # emptied.
-# Type: float.
+# Type: float, 0 to 1.
 # relevance_floor = 0.1
 
 # Relevance probability a note needs before memory recall names it in a
 # reminder.
-# Type: float.
+# Type: float, 0 to 1.
 # recall_confidence = 0.75
 
 # Relevance probability a row of the topic index needs before memory recall
 # weighs the notes it names. Recall still judges each note against
 # `recall_confidence`.
-# Type: float.
+# Type: float, 0 to 1.
 # index_confidence = 0.5
 
 [automations]

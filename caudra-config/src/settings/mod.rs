@@ -647,6 +647,10 @@ mod tests {
     const USER_AGENT: &str = "web.user_agent";
     const HEADER_BREAKING_AGENT: &str = "agent\r\nX-Injected: 1";
     const NOT_A_SETTING: &str = "ui.no_such_key";
+    const RELEVANCE_FLOOR: &str = "decisions.thresholds.relevance_floor";
+    const DECISION_TIMEOUT: &str = "decisions.timeout_ms";
+    const THRESHOLD: f64 = 0.7;
+    const ABOVE_ANY_PROBABILITY: f64 = 1.5;
     /// Every key that can hold a credential, by its path in the reference examples: a key,
     /// token or password, a URL that can carry one in its user information or query, headers,
     /// a command's arguments and environment, and a table that holds any of these.
@@ -1047,6 +1051,46 @@ api_key = "{CANARY}"
         let message = error.to_string();
         assert!(!message.contains(HEADER_BREAKING_AGENT), "{message}");
         assert!(!message.contains("X-Injected"), "{message}");
+    }
+
+    #[test]
+    fn a_threshold_is_a_probability_a_page_sets_and_resets() {
+        let key = SettingKey::find(RELEVANCE_FLOOR).unwrap();
+        assert_eq!(
+            (key.kind(), key.field.min, key.field.max),
+            (Some(FieldKind::Float), Some(0), Some(1))
+        );
+        let (_directory, path) = written("");
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        let edited = apply(
+            &file,
+            vec![set(RELEVANCE_FLOOR, SettingValue::Float(THRESHOLD))],
+            Locking::BestEffort,
+        )
+        .unwrap();
+        assert_eq!(
+            key.stored(&edited),
+            Some(Stored::Value {
+                value: SettingValue::Float(THRESHOLD)
+            })
+        );
+        let unset = SettingEdit::Unset {
+            key: RELEVANCE_FLOOR.into(),
+        };
+        let reset = apply(&edited, vec![unset], Locking::BestEffort).unwrap();
+        assert_eq!(key.stored(&reset), None);
+    }
+
+    #[test_case(set(RELEVANCE_FLOOR, SettingValue::Float(ABOVE_ANY_PROBABILITY)), ValueError::AboveMax(1); "a_threshold_above_one")]
+    #[test_case(set(DECISION_TIMEOUT, SettingValue::Integer(0)), ValueError::BelowMin(1); "a_zero_deadline")]
+    fn a_decision_value_out_of_range_is_refused(edit: SettingEdit, expected: ValueError) {
+        let (_directory, path) = written("");
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        let error = apply(&file, vec![edit], Locking::BestEffort).unwrap_err();
+        assert!(
+            matches!(&error, SettingsError::Invalid { source, .. } if *source == expected),
+            "{error:?}"
+        );
     }
 
     #[test]

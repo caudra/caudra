@@ -11,7 +11,7 @@ use crate::{ConfigField, ConfigValue};
 
 const BOOL_TYPES: [&str; 2] = ["bool", "boolean"];
 const INTEGER_TYPES: [&str; 4] = ["integer", "u32", "u64", "usize"];
-const FLOAT_TYPES: [&str; 1] = ["f64"];
+const FLOAT_TYPES: [&str; 2] = ["float", "f64"];
 const TEXT_TYPES: [&str; 2] = ["string", "String"];
 const LIST_TYPES: [&str; 1] = ["string[]"];
 const TABLE_TYPES: [&str; 2] = ["table", "table[]"];
