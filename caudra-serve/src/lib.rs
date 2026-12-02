@@ -137,7 +137,9 @@ use hub_name::HubName;
 use instance::{SERVE_DIRECTORY, ServerUrl};
 use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
-use link::{HostedSessions, LinkHub, VaultQuota};
+#[cfg(test)]
+use link::NodeDeadlines;
+use link::{HostedSessions, LinkHub, VaultQuota, node_deadlines};
 #[cfg(test)]
 use manage::accounts::AccountSource;
 use manage::accounts::{self, Accounts};
@@ -583,6 +585,10 @@ pub struct Access {
     /// user's.
     #[cfg(test)]
     pub(crate) config_path: Option<PathBuf>,
+    /// How long a quota refresh waits on the nodes it asks, in place of
+    /// the defaults.
+    #[cfg(test)]
+    pub(crate) node_deadlines: Option<NodeDeadlines>,
 }
 
 /// Agent messaging, while that experiment is on: the server routes
@@ -663,7 +669,10 @@ impl Server {
         };
         let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
         let accounts = Arc::new(Accounts::new(accounts::source(&access)));
-        let vault_quota = Arc::new(VaultQuota::new(accounts::source(&access)));
+        let vault_quota = Arc::new(VaultQuota::new(
+            accounts::source(&access),
+            node_deadlines(&access),
+        ));
         let config_path = settings::config_path(&access);
         let pair_interfaces = pair_interfaces(bound, dual_stack);
         let link_addresses: Vec<_> = pair_interfaces

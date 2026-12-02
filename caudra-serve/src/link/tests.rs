@@ -914,7 +914,8 @@ fn answer(request: &Value) -> Vec<Value> {
 
 /// A node that answers every request with no content, counts the requests
 /// for each path, and keeps the headers of the last one for
-/// [`PROBED_PATH`]. A gated one answers only as the test adds permits.
+/// [`PROBED_PATH`]. A gated one answers only as the test adds permits, and
+/// an accepting one answers `202 Accepted`.
 #[derive(Default)]
 struct Probe(Mutex<Probed>);
 
@@ -924,9 +925,16 @@ struct Probed {
     acting: Option<Acting>,
     asked: BTreeMap<String, usize>,
     gate: Option<Arc<Semaphore>>,
+    accepting: bool,
 }
 
 impl Probe {
+    fn accepting() -> Arc<Self> {
+        let probe = Self::default();
+        probe.probed().accepting = true;
+        Arc::new(probe)
+    }
+
     fn gated() -> (Arc<Self>, Arc<Semaphore>) {
         let gate = Arc::new(Semaphore::new(0));
         let probe = Self::default();
@@ -972,11 +980,16 @@ impl Node for Probe {
         }
         *probed.asked.entry(path).or_default() += 1;
         let gate = probed.gate.clone();
+        let status = if probed.accepting {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::NO_CONTENT
+        };
         async move {
             if let Some(gate) = gate {
                 drop(gate.acquire().await);
             }
-            StatusCode::NO_CONTENT.into_response()
+            status.into_response()
         }
         .boxed()
     }

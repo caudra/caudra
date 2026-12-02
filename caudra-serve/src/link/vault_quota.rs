@@ -17,6 +17,7 @@ use caudra_storage::auth::now_millis;
 use serde::Serialize;
 
 use super::hub_accounts::Assignment;
+use crate::Access;
 use crate::manage::accounts::{AccountSource, reading_due};
 
 const FULL_PERCENT: f32 = 100.0;
@@ -29,6 +30,37 @@ const NOT_STORED: &str = "This server no longer stores the account.";
 /// What the log says of a failed read, which never quotes the provider's
 /// answer: it may echo a credential or an account's email.
 const NO_READING: &str = "no quota reading of a hub account";
+const ASK_WITHIN: Duration = Duration::from_secs(10);
+const REPORT_WITHIN: Duration = Duration::from_secs(20);
+
+/// How long a refresh waits on the nodes it asks.
+#[derive(Debug, Clone)]
+pub(crate) struct NodeDeadlines {
+    /// For a node to start reading, after which the hub stops waiting.
+    pub ask: Duration,
+    /// From the request, for every node that started to report a reading,
+    /// while the list says the refresh is under way.
+    pub report: Duration,
+}
+
+impl Default for NodeDeadlines {
+    fn default() -> Self {
+        Self {
+            ask: ASK_WITHIN,
+            report: REPORT_WITHIN,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn node_deadlines(access: &Access) -> NodeDeadlines {
+    access.node_deadlines.clone().unwrap_or_default()
+}
+
+#[cfg(not(test))]
+pub(crate) fn node_deadlines(_: &Access) -> NodeDeadlines {
+    NodeDeadlines::default()
+}
 
 /// What the hub last read of one stored subscription's quota.
 #[derive(Debug, Clone)]
@@ -66,6 +98,7 @@ pub(crate) struct VaultQuota {
     source: Arc<dyn AccountSource>,
     entries: Mutex<BTreeMap<Assignment, Entry>>,
     refreshing: AtomicBool,
+    pub deadlines: NodeDeadlines,
 }
 
 /// A stored subscription's hub reading, as the list shows it.
@@ -98,11 +131,12 @@ pub(crate) enum LastReading {
 }
 
 impl VaultQuota {
-    pub(crate) fn new(source: Arc<dyn AccountSource>) -> Self {
+    pub(crate) fn new(source: Arc<dyn AccountSource>, deadlines: NodeDeadlines) -> Self {
         Self {
             source,
             entries: Mutex::default(),
             refreshing: AtomicBool::new(false),
+            deadlines,
         }
     }
 

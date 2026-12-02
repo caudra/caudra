@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::control::{
@@ -34,22 +35,24 @@ use futures_lite::future;
 use http::header::{ETAG, IF_MATCH};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::Semaphore;
 
 use super::{KIND_FIELD, Linked, OpenLink, Probe, Rig, TestNode, eventually, now_ms};
 use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
+use crate::link::NodeDeadlines;
 use crate::link::hub_accounts::{
-    Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, NODES_AT_ONCE, ask_each, fits, lend,
-    lent_to, lessees, managed_in,
+    Assignment, HubAccountsStore, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, NODES_AT_ONCE,
+    NodeReading, ask_each, fits, lend, lent_to, lessees, managed_in,
 };
 use crate::link::hub_leases::HubLeases;
 use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
 use crate::manage::accounts::{ACCOUNTS_REFRESH_PATH, AccountSource, ProviderPool};
-use crate::test_logs::capture_logs;
+use crate::test_logs::{LogCapture, capture_logs};
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
 
 const SUBSCRIPTION_PROVIDER: &str = "anthropic";
@@ -81,6 +84,14 @@ const NEVER_ASKED_NODE: &str = "the hub never asked the node to read its quota";
 /// More nodes than a refresh asks at once.
 const MANY_NODES: usize = 6;
 const LEASED_NODE: &str = "leased";
+const IDLE_NODE: &str = "idle";
+/// What a refresh waits for a node's report in the tests that never let it
+/// pass.
+const REPORT_WITHIN: Duration = Duration::from_secs(20);
+const MANAGED_A_NODE: &str = "a request managed a node";
+const REFRESH_OPERATION: &str = "accounts.refresh";
+const ACCEPTED_STATUS: &str = "status=202";
+const TIMEOUT_STATUS: &str = "status=504";
 /// What a provider that refuses a read says, which the hub must never pass on.
 const PROVIDER_ANSWER: &str = "ada@example.com may not read sk-ant-oat-canary-access";
 const UNAUTHORIZED: u16 = 401;
@@ -1219,6 +1230,122 @@ fn a_refresh_holds_its_claim_until_every_node_it_asked_answered() {
         fleet(&linked.rig)[REFRESHING_FIELD] == false
     });
     assert_eq!(asked(), [1, 1]);
+}
+
+fn reading(observed_at_ms: u64) -> NodeReading {
+    NodeReading {
+        node: LEASED_NODE.to_owned(),
+        observed_at_ms,
+        windows: Vec::new(),
+    }
+}
+
+/// A refresh waits on each node it asked until that node reports, says it
+/// will not, or the deadline passes, whichever comes first.
+#[test]
+fn a_refresh_awaits_each_node_it_asked_until_it_reports_or_the_deadline_passes() {
+    let dir = TempDir::new().unwrap();
+    let store = HubAccountsStore::open(dir.path()).unwrap();
+    let now = Instant::now();
+    let until = now + REPORT_WITHIN;
+    let nodes = [LEASED_NODE.to_owned(), IDLE_NODE.to_owned()];
+
+    store.await_reports(&nodes, until);
+    let asked = store.awaiting_reports(now);
+    store.note_reading(
+        LEASED_NODE,
+        Assignment {
+            provider: SUBSCRIPTION_PROVIDER.to_owned(),
+            account: work_name(),
+            keyless: false,
+        },
+        reading(CREATED_AT),
+    );
+    let one_reported = store.awaiting_reports(now);
+    let past_deadline = store.awaiting_reports(until);
+    store.stop_awaiting(IDLE_NODE);
+    let both_settled = store.awaiting_reports(now);
+
+    assert_eq!(
+        (asked, one_reported, past_deadline, both_settled),
+        (true, true, false, false)
+    );
+}
+
+/// A node's `202` says only that it started reading, so the list shows the
+/// refresh under way until the node reports what it read.
+#[test]
+fn a_refresh_shows_as_under_way_until_the_node_it_asked_reports() {
+    let logs = capture_logs();
+    let rig = reading_hub(ProviderQuota::answering(Ok(None)));
+    vault(&rig);
+    let probe = Probe::accepting();
+    let linked = Linked::around(rig, TestNode::probing(Arc::clone(&probe)));
+    manage(&linked.rig, &linked.node, &linked.open);
+    borrow_work(&linked.rig, &linked.id);
+
+    let refreshed = linked.rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    eventually(NEVER_ASKED_NODE, || {
+        audited(&logs).is_some_and(|line| line.contains(ACCEPTED_STATUS))
+    });
+    eventually(NEVER_READ_ITSELF, || {
+        hub_reading(&linked.rig, SUBSCRIPTION_PROVIDER)[STATE_FIELD] == UNSUPPORTED_STATE
+    });
+    let before = fleet(&linked.rig)[REFRESHING_FIELD].clone();
+    linked
+        .open
+        .link
+        .control()
+        .send(ControlMessage::QuotaReading {
+            provider: SUBSCRIPTION_PROVIDER.to_owned(),
+            account: WORK.to_owned(),
+            observed_at_ms: now_ms(),
+            windows: Vec::new(),
+        })
+        .unwrap();
+
+    assert_eq!(refreshed.status, StatusCode::ACCEPTED);
+    assert_eq!(before, true);
+    eventually(NEVER_READ, || fleet(&linked.rig)[REFRESHING_FIELD] == false);
+}
+
+/// The hub's audit of the last request that asked a node to read its
+/// quota.
+fn audited(logs: &LogCapture) -> Option<String> {
+    logs.text()
+        .lines()
+        .rfind(|line| line.contains(MANAGED_A_NODE) && line.contains(REFRESH_OPERATION))
+        .map(str::to_owned)
+}
+
+/// A node too slow to start reading is audited as a gateway timeout, for
+/// the user who asked, and no longer awaited.
+#[test]
+fn a_node_too_slow_to_start_reading_is_audited_as_a_timeout() {
+    let logs = capture_logs();
+    let source = ProviderQuota::answering(Ok(None));
+    let rig = Rig::around(TestServer::start_with_access(Access {
+        accounts: Some(source),
+        node_deadlines: Some(NodeDeadlines {
+            ask: Duration::ZERO,
+            report: REPORT_WITHIN,
+        }),
+        ..Access::default()
+    }));
+    vault(&rig);
+    let (probe, gate) = Probe::gated();
+    let linked = Linked::around(rig, TestNode::probing(Arc::clone(&probe)));
+    manage(&linked.rig, &linked.node, &linked.open);
+    borrow_work(&linked.rig, &linked.id);
+
+    refresh_and_wait(&linked.rig);
+    gate.add_permits(MANY_NODES);
+
+    let line = audited(&logs).expect(NEVER_ASKED_NODE);
+    assert!(line.contains(TIMEOUT_STATUS), "{line}");
+    assert!(line.contains(&linked.id), "{line}");
+    let device = linked.rig.hub.device_id(&linked.rig.token);
+    assert!(line.contains(&device), "{line}");
 }
 
 fn add_provider(rig: &Rig, base_url: &str) -> Reply {

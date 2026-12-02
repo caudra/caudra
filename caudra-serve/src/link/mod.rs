@@ -140,7 +140,9 @@ pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 use registry::{NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
-pub(crate) use vault_quota::VaultQuota;
+#[cfg(test)]
+pub(crate) use vault_quota::NodeDeadlines;
+pub(crate) use vault_quota::{VaultQuota, node_deadlines};
 
 const IDLE: &str = "idle";
 /// How often each link reads the hub's accounts again, so a key replaced or

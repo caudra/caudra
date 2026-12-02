@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path as UrlPath, State};
@@ -39,7 +39,7 @@ use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
-use tokio::{task, time};
+use tokio::task;
 
 use super::hub_endpoints::{self, EndpointAssignment, EndpointExports};
 use super::hub_leases::LEASE_TERM;
@@ -98,8 +98,6 @@ pub(crate) const LEASE_BUSY: &str = "busy";
 const MEASURED_TENURE: Locator = Encoded([0; 16]);
 /// How many nodes a refresh asks at once to read their quota again.
 pub(super) const NODES_AT_ONCE: usize = 4;
-/// How long a node may take to start reading before the hub stops waiting.
-const ASK_WITHIN: Duration = Duration::from_secs(10);
 
 /// One account a node may use, by the hub's provider and account name.
 /// `keyless` names a custom provider's definition alone, which lends no
@@ -204,6 +202,15 @@ pub(crate) struct HubAccountsStore {
     refusals: Mutex<HashMap<String, Refusals>>,
     /// The leases of accounts the hub granted each node, in memory only.
     grants: Mutex<BTreeMap<(String, Assignment), Grant>>,
+    /// The nodes the latest refresh asked that have yet to report.
+    awaited: Mutex<Awaited>,
+}
+
+#[derive(Default)]
+struct Awaited {
+    nodes: BTreeSet<String>,
+    /// When the refresh stops waiting for them.
+    until: Option<Instant>,
 }
 
 /// A lease the hub granted a node, held while the tenure it was granted in
@@ -244,7 +251,33 @@ impl HubAccountsStore {
             generations: Mutex::default(),
             refusals: Mutex::default(),
             grants: Mutex::default(),
+            awaited: Mutex::default(),
         })
+    }
+
+    fn awaited(&self) -> MutexGuard<'_, Awaited> {
+        self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until `until` for each of `nodes` to report a reading, in
+    /// place of what an earlier refresh waited for.
+    pub(super) fn await_reports(&self, nodes: &[String], until: Instant) {
+        *self.awaited() = Awaited {
+            nodes: nodes.iter().cloned().collect(),
+            until: Some(until),
+        };
+    }
+
+    /// Stops waiting for node `id`, which reported or will not.
+    pub(super) fn stop_awaiting(&self, id: &str) {
+        self.awaited().nodes.remove(id);
+    }
+
+    /// Whether a node a refresh asked has yet to report at `now`, before
+    /// the refresh stops waiting.
+    pub(super) fn awaiting_reports(&self, now: Instant) -> bool {
+        let awaited = self.awaited();
+        !awaited.nodes.is_empty() && awaited.until.is_some_and(|until| now < until)
     }
 
     fn grants(&self) -> MutexGuard<'_, BTreeMap<(String, Assignment), Grant>> {
@@ -372,6 +405,7 @@ impl HubAccountsStore {
     /// Keeps node `id`'s reading of an account it may use, newer than the
     /// one it replaces.
     pub(crate) fn note_reading(&self, id: &str, assignment: Assignment, reading: NodeReading) {
+        self.stop_awaiting(id);
         let mut readings = self.readings.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = readings.entry((id.to_owned(), assignment));
         match entry {
@@ -1034,7 +1068,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
             .collect();
         Ok(FleetReply {
             accounts,
-            refreshing: quota.refreshing(),
+            refreshing: quota.refreshing() || links.hub_accounts.awaiting_reports(Instant::now()),
         })
     })
     .await;
@@ -1061,14 +1095,17 @@ async fn refresh_fleet(
         return StatusCode::ACCEPTED.into_response();
     };
     let store = links.store.clone();
+    let listing = Arc::clone(&links);
     let listed = blocking(move || -> Result<_, Failure> {
-        let subscriptions: Vec<Assignment> = vault(&links.store)?
+        let subscriptions: Vec<Assignment> = vault(&listing.store)?
             .into_iter()
             .filter(|account| account.kind == HubAccountKind::Subscription)
             .map(|account| Assignment::of(&account))
             .collect();
         let lessees = lessees(
-            links.hub_accounts.borrowed(&tenures(&links)?, now_millis()),
+            listing
+                .hub_accounts
+                .borrowed(&tenures(&listing)?, now_millis()),
             &subscriptions,
         );
         Ok((subscriptions, lessees))
@@ -1085,6 +1122,10 @@ async fn refresh_fleet(
         nodes = lessees.len(),
         "asked for the hub's own quota readings and its nodes'"
     );
+    let deadlines = state.vault_quota.deadlines.clone();
+    links
+        .hub_accounts
+        .await_reports(&lessees, Instant::now() + deadlines.report);
     let refresh = Arc::new(refresh);
     let reading = Arc::clone(&refresh);
     task::spawn_blocking(move || reading.run(&store, subscriptions));
@@ -1094,7 +1135,7 @@ async fn refresh_fleet(
     };
     tokio::spawn(async move {
         ask_each(lessees, |node| {
-            ask_to_read(Arc::clone(&state), caller.clone(), node)
+            ask_to_read(&state, &links, caller.clone(), node, deadlines.ask)
         })
         .await;
         drop(refresh);
@@ -1125,16 +1166,20 @@ pub(super) async fn ask_each<Asked: Future<Output = ()>>(
         .await;
 }
 
-/// Asks `node` to read its subscriptions' quota again, for `caller`, which
-/// it tells the hub as it reads a hub account's.
-async fn ask_to_read(state: Arc<AppState>, caller: Caller, node: String) {
-    let asked = post_to_node(&state.nodes, caller, &node, ACCOUNTS_REFRESH_PATH);
-    match time::timeout(ASK_WITHIN, asked).await {
-        Ok(reply) if reply.status() == StatusCode::ACCEPTED => {}
-        Ok(reply) => {
-            tracing::info!(%node, status = %reply.status(), "a node did not start reading its quota");
-        }
-        Err(_) => tracing::info!(%node, "a node took too long to start reading its quota"),
+/// Asks `node` to read its subscriptions' quota again `within` its
+/// deadline, for `caller`, which it tells the hub as it reads a hub
+/// account's. A node that does not start is no longer awaited.
+async fn ask_to_read(
+    state: &AppState,
+    links: &LinkHub,
+    caller: Caller,
+    node: String,
+    within: Duration,
+) {
+    let reply = post_to_node(&state.nodes, caller, &node, ACCOUNTS_REFRESH_PATH, within).await;
+    if reply.status() != StatusCode::ACCEPTED {
+        tracing::info!(%node, status = %reply.status(), "a node did not start reading its quota");
+        links.hub_accounts.stop_awaiting(&node);
     }
 }
 

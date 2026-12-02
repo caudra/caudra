@@ -1,7 +1,7 @@
 use std::mem;
 use std::process;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
@@ -25,6 +25,7 @@ use hyper::ext::Protocol;
 use hyper::upgrade::OnUpgrade;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 use crate::access::{Action, Requester, Resource, Target, authorize};
@@ -432,7 +433,7 @@ async fn forward(
     {
         caller.principal = Some(holder);
     }
-    delivered(&state.nodes, class, caller, request).await
+    delivered(&state.nodes, class, caller, request, None).await
 }
 
 /// Asks the node `request` addresses to admit a socket, and once it does,
@@ -449,7 +450,7 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
             path: format!("{parent}{CONNECT_SEGMENT}"),
             instance: instance_of(request.uri()),
         });
-    let admitted = delivered(&state.nodes, NodeClass::Interface, caller, request).await;
+    let admitted = delivered(&state.nodes, NodeClass::Interface, caller, request, None).await;
     let (Some(holder), Some(scope)) = (holder, scope) else {
         return admitted;
     };
@@ -482,31 +483,53 @@ fn noted_caller(state: &AppState, request: &Request) -> Caller {
     caller
 }
 
-/// What node `id` answers a `POST` of its route `path`, sent for `caller` as
-/// a page of this hub would send it, and audited the same way.
-pub(crate) async fn post_to_node(nodes: &Nodes, caller: Caller, id: &str, path: &str) -> Response {
+/// What node `id` answers a `POST` of its route `path` `within` its
+/// deadline, sent for `caller` as a page of this hub would send it, and
+/// audited the same way, a node too slow to answer as a gateway timeout.
+pub(crate) async fn post_to_node(
+    nodes: &Nodes,
+    caller: Caller,
+    id: &str,
+    path: &str,
+    within: Duration,
+) -> Response {
     let mut request = Request::new(Body::empty());
     *request.method_mut() = Method::POST;
     match format!("{NODES_PREFIX}{id}{path}").parse() {
         Ok(uri) => *request.uri_mut() = uri,
         Err(_) => return (StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response(),
     }
-    delivered(nodes, NodeClass::Interface, caller, request).await
+    delivered(nodes, NodeClass::Interface, caller, request, Some(within)).await
 }
 
 /// What the node `request` addresses answers, [`NodeClass::confined`], or
-/// why the hub refused it. Each request that manages a node is audited.
-async fn delivered(nodes: &Nodes, class: NodeClass, caller: Caller, request: Request) -> Response {
+/// why the hub refused it, a gateway timeout once `within` passes. Each
+/// request that manages a node is audited.
+async fn delivered(
+    nodes: &Nodes,
+    class: NodeClass,
+    caller: Caller,
+    request: Request,
+    within: Option<Duration>,
+) -> Response {
     let audit = ManageAudit::of(class, &caller, &request);
-    let (response, keys) = match addressed(nodes, class, caller, request).await {
-        Ok((node, request)) => {
-            let reply = node.http(request).await;
-            let keys = audit
-                .as_ref()
-                .and_then(|audit| audited_keys(&reply, audit.operation));
-            (class.confined(reply), keys)
+    let answered = async {
+        match addressed(nodes, class, caller, request).await {
+            Ok((node, request)) => {
+                let reply = node.http(request).await;
+                let keys = audit
+                    .as_ref()
+                    .and_then(|audit| audited_keys(&reply, audit.operation));
+                (class.confined(reply), keys)
+            }
+            Err(refusal) => (*refusal, None),
         }
-        Err(refusal) => (*refusal, None),
+    };
+    let (response, keys) = match within {
+        Some(within) => time::timeout(within, answered)
+            .await
+            .unwrap_or_else(|_| (StatusCode::GATEWAY_TIMEOUT.into_response(), None)),
+        None => answered.await,
     };
     if let Some(audit) = audit {
         audit.log(response.status(), keys);
@@ -1345,7 +1368,7 @@ mod tests {
             same_origin: true,
         };
 
-        let reply = future::block_on(delivered(&nodes, class, caller, request));
+        let reply = future::block_on(delivered(&nodes, class, caller, request, None));
 
         assert_eq!(reply.status(), StatusCode::NOT_FOUND);
         assert_eq!(body(reply), NO_NODE_ROUTE);
@@ -1521,7 +1544,7 @@ mod tests {
         let sandbox = sandbox_of(request.uri().path());
         hardened(
             sandbox,
-            future::block_on(delivered(&nodes, class, caller, request)),
+            future::block_on(delivered(&nodes, class, caller, request, None)),
         )
     }
 
