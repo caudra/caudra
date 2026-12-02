@@ -111,7 +111,7 @@ function pagesIn(view: HTMLElement): Pages {
  * `revision` of the step that selected it. */
 type PageFind = { term: string; selected?: number; revision: number }
 
-function PdfPage({
+export function PdfPage({
   document,
   page,
   width,

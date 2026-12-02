@@ -18,6 +18,7 @@ const PANES: Record<VisualKindName, ComponentType<{ source: BinarySource }>> = {
   image: lazy(async () => ({ default: (await import("./image")).ImageDiff })),
   sheet: lazy(async () => ({ default: (await import("./sheet")).WorkbookDiff })),
   drawing: lazy(async () => ({ default: (await import("./drawing")).DrawingDiff })),
+  pdf: lazy(async () => ({ default: (await import("./pdf")).PdfDiff })),
 }
 
 type VisualDiffProps = {

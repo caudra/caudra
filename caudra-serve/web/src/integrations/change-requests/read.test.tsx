@@ -111,7 +111,7 @@ test("checks and file sections fetch independently and show their details", asyn
 })
 
 test.each([false, true])("binary files fetch revisions and retain the sentence only on failure: %s", async fails => {
-  const path = "assets/manual.pdf"
+  const path = "assets/table.csv"
   const tab = { kind: "change-request" as const, host: HOST, repo: REPO, number: REQUEST.number }
   let reads = 0
   await mount(<ChangeRequestTab id={tabId(tab)} tab={tab} />, async url => {
