@@ -2,12 +2,16 @@
 //! [`DocumentExtractor`] and the mutation tools refuse to change. Without an extractor both are
 //! files like any other: a binary one is refused as binary.
 
-use std::{fmt::Debug, path::Path, sync::Arc};
+use std::{ffi::OsStr, fmt::Debug, path::Path};
 
 use tokio::{fs, io::AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::{FilesystemError, operations::FilesystemCore, text::check_cancelled};
+use crate::{
+    FilesystemError,
+    operations::FilesystemCore,
+    text::{check_cancelled, read_bounded},
+};
 
 /// Opens a read that shows a converted document instead of the file's own text.
 pub const CONVERTED_READ_NOTICE: &str = "[This is Markdown converted from the file, for reading only. Edits to this text cannot change the file.]";
@@ -15,9 +19,13 @@ pub const CONVERTED_READ_NOTICE: &str = "[This is Markdown converted from the fi
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 const COMPOUND_FILE_MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 const PDF_MAGIC: &[u8] = b"%PDF-";
+/// The entry that lists an Office archive's parts, which Office writes first.
+const OFFICE_ARCHIVE_ENTRY: &[u8] = b"[Content_Types].xml";
 /// How far into a file a PDF's header may start, as PDF readers allow.
 const PDF_HEADER_WINDOW: usize = 1024;
 const CONVERSION_WORKER_FAILED: &str = "Document conversion worker failed";
+const READ_ONLY: &str = "read-only here";
+const NAMED_AS_DOCUMENT: &str = "has the extension of";
 
 /// Extensions as each application saves them: documents, templates, and macro-enabled files.
 const EXTENSIONS: &[(&str, Container)] = &[
@@ -92,14 +100,14 @@ pub trait DocumentExtractor: Debug + Send + Sync {
     /// The largest document read for conversion, which may be over `maxFileBytes`.
     fn max_input_bytes(&self) -> usize;
 
-    /// `bytes`, from a file with `extension`, as Markdown.
-    fn extract(
+    /// A converter for a `kind` document, once the host has room for one. Workcell asks before it
+    /// reads the document, so that reads waiting for room hold none of its bytes, and drops the
+    /// converter once its conversion ends.
+    fn converter(
         &self,
         kind: DocumentKind,
-        extension: &str,
-        bytes: &[u8],
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<String, DocumentExtractionError>;
+    ) -> Result<Box<dyn DocumentConverter>, DocumentExtractionError>;
 
     /// What changes a `kind` document instead, which a converted read and a refused change add.
     fn edit_hint(&self, _kind: DocumentKind) -> Option<String> {
@@ -107,47 +115,86 @@ pub trait DocumentExtractor: Debug + Send + Sync {
     }
 }
 
-/// A file whose extension names a document format.
+/// Converts one document, holding the host's room for it while it lives.
+pub trait DocumentConverter: Send {
+    /// `bytes`, from a file with `extension`, as Markdown.
+    fn extract(
+        &self,
+        extension: &str,
+        bytes: &[u8],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, DocumentExtractionError>;
+}
+
+/// A file that holds a document.
 pub(crate) struct DocumentFile {
     kind: DocumentKind,
-    container: Container,
     extension: String,
 }
 
 impl DocumentFile {
-    fn named(path: &Path) -> Option<Self> {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        let container = EXTENSIONS
-            .iter()
-            .find_map(|(known, container)| (*known == extension).then_some(*container))?;
-        let kind = match container {
-            Container::Pdf => DocumentKind::Pdf,
-            Container::Zip | Container::CompoundFile => DocumentKind::Office,
+    /// The document `header`, the start of the file at `path`, holds. A ZIP archive is an Office
+    /// document when its name says so or it starts with the entry every Office archive has, and
+    /// a compound file when its name says so, which an encrypted DOCX, PPTX or XLSX file also is.
+    /// A PDF is one whatever its name, so that a PDF named as text stays read-only.
+    pub(crate) fn found(path: &Path, header: &[u8]) -> Option<Self> {
+        let named = named(path);
+        let kind = if header.starts_with(ZIP_MAGIC) {
+            let office = matches!(named, Some((_, Container::Zip)))
+                || contains(header, OFFICE_ARCHIVE_ENTRY);
+            office.then_some(DocumentKind::Office)?
+        } else if header.starts_with(COMPOUND_FILE_MAGIC) {
+            let office = matches!(named, Some((_, Container::Zip | Container::CompoundFile)));
+            office.then_some(DocumentKind::Office)?
+        } else if contains(&header[..header.len().min(PDF_HEADER_WINDOW)], PDF_MAGIC) {
+            DocumentKind::Pdf
+        } else {
+            return None;
         };
-        Some(Self {
-            kind,
-            container,
-            extension,
-        })
-    }
-
-    /// Whether `bytes` start as this format's files do, so that a text file with a document's name
-    /// stays text.
-    pub(crate) fn holds(&self, bytes: &[u8]) -> bool {
-        match self.container {
-            Container::Zip => bytes.starts_with(ZIP_MAGIC),
-            Container::CompoundFile => bytes.starts_with(COMPOUND_FILE_MAGIC),
-            Container::Pdf => bytes[..bytes.len().min(PDF_HEADER_WINDOW)]
-                .windows(PDF_MAGIC.len())
-                .any(|window| window == PDF_MAGIC),
-        }
+        let extension = named.map_or_else(
+            || {
+                path.extension()
+                    .and_then(OsStr::to_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+            },
+            |(extension, _)| extension,
+        );
+        Some(Self { kind, extension })
     }
 }
 
 /// The document `path` names by its extension, whatever the file holds.
 #[must_use]
 pub fn document_kind(path: &Path) -> Option<DocumentKind> {
-    DocumentFile::named(path).map(|file| file.kind)
+    named(path).map(|(_, container)| match container {
+        Container::Pdf => DocumentKind::Pdf,
+        Container::Zip | Container::CompoundFile => DocumentKind::Office,
+    })
+}
+
+/// The document extension `path` has, lowercased, as given or as Windows opens it.
+fn named(path: &Path) -> Option<(String, Container)> {
+    let name = path.file_name()?.to_str()?;
+    [name, windows_name(name)].into_iter().find_map(|name| {
+        let extension = Path::new(name).extension()?.to_str()?.to_ascii_lowercase();
+        EXTENSIONS
+            .iter()
+            .find_map(|(known, container)| (*known == extension).then_some(*container))
+            .map(|container| (extension, container))
+    })
+}
+
+/// The file Windows opens for `name`: what precedes a `:stream` suffix, without the trailing dots
+/// and spaces it drops, so `report.docx.` and `report.docx::$DATA` name `report.docx`.
+fn windows_name(name: &str) -> &str {
+    name.split_once(':')
+        .map_or(name, |(file, _)| file)
+        .trim_end_matches(['.', ' '])
+}
+
+fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
 }
 
 /// A converted read's notice, and the text it shows.
@@ -157,71 +204,82 @@ pub(crate) struct Converted {
 }
 
 impl FilesystemCore {
-    /// The extractor and the document `path` names, when the host converts documents.
-    pub(crate) fn document(
+    /// The file at `path` as Markdown, when it holds a document and the host converts documents.
+    /// The file is read only once the host has room to convert it.
+    pub(crate) async fn converted(
         &self,
-        path: &Path,
-    ) -> Option<(Arc<dyn DocumentExtractor>, DocumentFile)> {
-        self.documents.clone().zip(DocumentFile::named(path))
-    }
-
-    /// The most bytes a read of `path` takes in: a document's own bound, else `maxFileBytes`.
-    pub(crate) fn read_maximum(
-        &self,
-        document: Option<&(Arc<dyn DocumentExtractor>, DocumentFile)>,
-    ) -> usize {
-        document.map_or(self.limits.max_file_bytes, |(extractor, _)| {
-            extractor.max_input_bytes().max(self.limits.max_file_bytes)
-        })
-    }
-
-    pub(crate) async fn convert(
-        &self,
-        (extractor, file): (Arc<dyn DocumentExtractor>, DocumentFile),
-        bytes: Vec<u8>,
         path: &Path,
         token: &CancellationToken,
-    ) -> Result<Converted, FilesystemError> {
-        let cancelled = token.clone();
+    ) -> Result<Option<Converted>, FilesystemError> {
+        let Some(extractor) = self.documents.clone() else {
+            return Ok(None);
+        };
+        let Some(file) = DocumentFile::found(path, &header(path).await) else {
+            return Ok(None);
+        };
         let notice = with_hint(
             CONVERTED_READ_NOTICE.to_owned(),
             extractor.edit_hint(file.kind),
         );
-        let extracted = tokio::task::spawn_blocking(move || {
-            extractor.extract(file.kind, &file.extension, &bytes, &|| {
-                cancelled.is_cancelled()
-            })
+        let maximum = extractor.max_input_bytes().max(self.limits.max_file_bytes);
+        let cancelled = token.clone();
+        let converter =
+            blocking(move || extractor.converter(file.kind, &|| cancelled.is_cancelled())).await?;
+        check_cancelled(token)?;
+        let converter = converter.map_err(|error| conversion_error(path, error))?;
+        let bytes = read_bounded(path, maximum, token).await?;
+        let cancelled = token.clone();
+        let extracted = blocking(move || {
+            converter.extract(&file.extension, &bytes, &|| cancelled.is_cancelled())
         })
-        .await
-        .map_err(|_| FilesystemError::message(CONVERSION_WORKER_FAILED))?;
+        .await?;
         check_cancelled(token)?;
         let text = extracted.map_err(|error| conversion_error(path, error))?;
-        Ok(Converted { notice, text })
+        Ok(Some(Converted { notice, text }))
     }
 
-    /// Refuses to change `path` when it names a document this host converts: by its name alone
-    /// when `existing` is false, as for a file a write creates or replaces, else when the file
-    /// there starts as such a document does.
+    /// Refuses to change `path` when this host converts documents and the file there holds one,
+    /// or, unless `existing` says the change keeps the file, when its name has a document's
+    /// extension, as for a file a write creates or replaces.
     pub(crate) async fn refuse_document(
         &self,
         path: &Path,
         existing: bool,
     ) -> Result<(), FilesystemError> {
-        let Some((extractor, file)) = self.document(path) else {
+        let Some(extractor) = &self.documents else {
             return Ok(());
         };
-        if existing && !file.holds(&header(path).await) {
-            return Ok(());
-        }
-        Err(FilesystemError::invalid(with_hint(
-            format!(
-                "{} is {}, read-only here. file_write, file_edit and file_apply_patch cannot change it.",
-                path.to_string_lossy(),
-                file.kind.described()
+        let path_text = path.to_string_lossy();
+        let message = match DocumentFile::found(path, &header(path).await) {
+            Some(file) => with_hint(
+                format!(
+                    "{path_text} is {}, {READ_ONLY}. file_write, file_edit and file_apply_patch cannot change it.",
+                    file.kind.described()
+                ),
+                extractor.edit_hint(file.kind),
             ),
-            extractor.edit_hint(file.kind),
-        )))
+            None => match document_kind(path).filter(|_| !existing) {
+                Some(kind) => with_hint(
+                    format!(
+                        "{path_text} {NAMED_AS_DOCUMENT} {}, so file_write and file_apply_patch cannot create or replace it, even with text. Choose another name for a text file.",
+                        kind.described()
+                    ),
+                    extractor.edit_hint(kind),
+                ),
+                None => return Ok(()),
+            },
+        };
+        Err(FilesystemError::invalid(message))
     }
+}
+
+/// Runs `work` on the blocking pool.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, FilesystemError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| FilesystemError::message(CONVERSION_WORKER_FAILED))
 }
 
 fn with_hint(mut message: String, hint: Option<String>) -> String {
@@ -260,14 +318,19 @@ async fn header(path: &Path) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, sync::Arc};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
 
     use tempfile::TempDir;
+    use test_case::test_case;
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        CONVERTED_READ_NOTICE, DocumentExtractionError, DocumentExtractor, DocumentKind,
-        PDF_HEADER_WINDOW,
+        CONVERTED_READ_NOTICE, DocumentConverter, DocumentExtractionError, DocumentExtractor,
+        DocumentKind, NAMED_AS_DOCUMENT, PDF_HEADER_WINDOW, READ_ONLY, document_kind,
     };
     use crate::{
         FileApplyPatchInput, FileEditInput, FileReadInput, FileReadOutput, FileToolGroup,
@@ -279,31 +342,38 @@ mod tests {
     const PDF_HINT: &str = "Change it with the pdf tool.";
     const PASSWORD: &str = "locked";
     const DOCX: &[u8] = b"PK\x03\x04word/document.xml";
+    const OFFICE_ARCHIVE: &[u8] = b"PK\x03\x04\x14\0\x06\0[Content_Types].xml";
+    const ZIP: &[u8] = b"PK\x03\x04\x14\0\0\0notes.txt";
+    const COMPOUND_FILE: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1EncryptedPackage";
     const PDF: &[u8] = b"%PDF-1.7\n1 0 obj\n";
+    /// A PDF whose header follows a line of text, which no binary check takes for binary.
+    const LATE_PDF: &[u8] = b"text first\n%PDF-1.4\n1 0 obj\n";
     const PLAIN: &str = "plain text\n";
-    const READ_ONLY: &str = "read-only here";
     const BINARY: &str = "Cannot operate on binary file";
     const MAX_FILE_BYTES: usize = 64;
 
-    #[derive(Debug)]
-    struct Fake;
+    /// Converts every document to [`MARKDOWN`] and the kind and extension it was given. Asked for
+    /// a converter, it first writes `rewrite`'s bytes to its path, as a file can change while a
+    /// read waits.
+    #[derive(Debug, Default)]
+    struct Fake {
+        rewrite: Option<(PathBuf, Vec<u8>)>,
+    }
 
     impl DocumentExtractor for Fake {
         fn max_input_bytes(&self) -> usize {
             MAX_FILE_BYTES * 4
         }
 
-        fn extract(
+        fn converter(
             &self,
             kind: DocumentKind,
-            extension: &str,
-            bytes: &[u8],
             _cancelled: &dyn Fn() -> bool,
-        ) -> Result<String, DocumentExtractionError> {
-            if bytes.ends_with(PASSWORD.as_bytes()) {
-                return Err(DocumentExtractionError::PasswordProtected);
+        ) -> Result<Box<dyn DocumentConverter>, DocumentExtractionError> {
+            if let Some((path, bytes)) = &self.rewrite {
+                fs::write(path, bytes).unwrap();
             }
-            Ok(format!("{MARKDOWN}\n{kind:?} {extension}"))
+            Ok(Box::new(FakeConverter(kind)))
         }
 
         fn edit_hint(&self, kind: DocumentKind) -> Option<String> {
@@ -317,19 +387,38 @@ mod tests {
         }
     }
 
+    struct FakeConverter(DocumentKind);
+
+    impl DocumentConverter for FakeConverter {
+        fn extract(
+            &self,
+            extension: &str,
+            bytes: &[u8],
+            _cancelled: &dyn Fn() -> bool,
+        ) -> Result<String, DocumentExtractionError> {
+            if bytes.ends_with(PASSWORD.as_bytes()) {
+                return Err(DocumentExtractionError::PasswordProtected);
+            }
+            Ok(format!("{MARKDOWN}\n{:?} {extension}", self.0))
+        }
+    }
+
     async fn group(root: &TempDir, extractor: bool) -> FileToolGroup {
+        let files = bare_group(root).await;
+        match extractor {
+            true => files.with_document_extractor(Arc::new(Fake::default())),
+            false => files,
+        }
+    }
+
+    async fn bare_group(root: &TempDir) -> FileToolGroup {
         let limits = FilesystemLimits {
             max_file_bytes: MAX_FILE_BYTES,
             ..FilesystemLimits::default()
         };
-        let group = FileToolGroup::new(root.path(), true, Some(limits))
+        FileToolGroup::new(root.path(), true, Some(limits))
             .await
-            .unwrap();
-        if extractor {
-            group.with_document_extractor(Arc::new(Fake))
-        } else {
-            group
-        }
+            .unwrap()
     }
 
     async fn read(
@@ -402,6 +491,109 @@ mod tests {
         };
         assert!(text.ends_with("Pdf pdf"), "{text}");
         assert!(read_only_notice.unwrap().ends_with(PDF_HINT));
+    }
+
+    /// The kind and extension the extractor was given for `name`, the last line it wrote.
+    async fn converted_as(files: &FileToolGroup, name: &str) -> String {
+        let FileReadOutput::File {
+            text,
+            read_only_notice,
+            ..
+        } = read(files, name, None, None).await.unwrap()
+        else {
+            panic!("a document reads as a file");
+        };
+        assert!(read_only_notice.is_some(), "{name} converts");
+        text.lines().last().unwrap().to_owned()
+    }
+
+    async fn edit(files: &FileToolGroup, name: &str, old: &str) -> Result<(), FilesystemError> {
+        files
+            .file_edit(
+                FileEditInput {
+                    file_path: name.into(),
+                    old_string: old.into(),
+                    new_string: "edited".into(),
+                    replace_all: None,
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .map(drop)
+    }
+
+    /// What a file holds decides what it is, so that renaming a document to text neither shows its
+    /// raw bytes nor lets an edit corrupt it.
+    #[test_case("paper.pdf", "Pdf pdf" ; "named_as_a_pdf")]
+    #[test_case("paper.txt", "Pdf txt" ; "named_as_text")]
+    #[test_case("paper", "Pdf " ; "without_an_extension")]
+    #[tokio::test]
+    async fn a_pdf_is_a_document_whatever_its_name(name: &str, converted: &str) {
+        let root = TempDir::new().unwrap();
+        write(&root, name, LATE_PDF);
+        let files = group(&root, true).await;
+        assert_eq!(converted_as(&files, name).await, converted);
+        let refused = edit(&files, name, "text first").await.unwrap_err();
+        assert!(refused.to_string().contains(READ_ONLY), "{refused}");
+        assert_eq!(fs::read(root.path().join(name)).unwrap(), LATE_PDF);
+    }
+
+    /// An archive that lists Office parts is an Office document under any name, and a compound
+    /// file is one under an Office name, which an encrypted DOCX file is.
+    #[test_case("report.bin", OFFICE_ARCHIVE, "Office bin" ; "office_archive_named_otherwise")]
+    #[test_case("locked.docx", COMPOUND_FILE, "Office docx" ; "encrypted_docx")]
+    #[test_case("legacy.xls", COMPOUND_FILE, "Office xls" ; "legacy_workbook")]
+    #[tokio::test]
+    async fn office_files_are_found_by_what_they_hold(name: &str, bytes: &[u8], converted: &str) {
+        let root = TempDir::new().unwrap();
+        write(&root, name, bytes);
+        let files = group(&root, true).await;
+        assert_eq!(converted_as(&files, name).await, converted);
+    }
+
+    /// A ZIP archive that lists no Office parts, or a compound file under another name, is any
+    /// binary file.
+    #[test_case("archive.zip", ZIP ; "archive")]
+    #[test_case("mail.msg", COMPOUND_FILE ; "compound_file")]
+    #[tokio::test]
+    async fn other_containers_stay_binary(name: &str, bytes: &[u8]) {
+        let root = TempDir::new().unwrap();
+        write(&root, name, bytes);
+        let files = group(&root, true).await;
+        let error = read(&files, name, None, None).await.unwrap_err();
+        assert!(error.to_string().starts_with(BINARY), "{error}");
+    }
+
+    /// The document is read only once the host has room to convert it, so a read waiting for
+    /// room holds none of its bytes: here the file changes while the read waits, and the
+    /// conversion sees the change.
+    #[tokio::test]
+    async fn a_document_is_read_once_the_host_has_room_for_it() {
+        let root = TempDir::new().unwrap();
+        write(&root, "report.docx", DOCX);
+        let rewrite = [DOCX, PASSWORD.as_bytes()].concat();
+        let fake = Fake {
+            rewrite: Some((root.path().join("report.docx"), rewrite)),
+        };
+        let files = bare_group(&root)
+            .await
+            .with_document_extractor(Arc::new(fake));
+        let error = read(&files, "report.docx", None, None).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .ends_with(&DocumentExtractionError::PasswordProtected.to_string()),
+            "{error}"
+        );
+    }
+
+    /// Windows opens `report.docx` for each of these names, so each has a document's name.
+    #[test_case("report.docx." ; "trailing_dot")]
+    #[test_case("report.docx  " ; "trailing_spaces")]
+    #[test_case("report.docx::$DATA" ; "data_stream")]
+    #[test_case("report.docx:notes" ; "named_stream")]
+    fn windows_aliases_of_a_document_name_name_it(name: &str) {
+        assert_eq!(document_kind(Path::new(name)), Some(DocumentKind::Office));
     }
 
     #[tokio::test]
@@ -517,16 +709,19 @@ mod tests {
                 .await
                 .map(drop),
         ];
-        for (refusal, hint) in
-            refusals
-                .into_iter()
-                .zip([OFFICE_HINT, OFFICE_HINT, OFFICE_HINT, PDF_HINT, OFFICE_HINT])
-        {
+        let expected = [
+            (NAMED_AS_DOCUMENT, OFFICE_HINT),
+            (READ_ONLY, OFFICE_HINT),
+            (NAMED_AS_DOCUMENT, OFFICE_HINT),
+            (READ_ONLY, PDF_HINT),
+            (NAMED_AS_DOCUMENT, OFFICE_HINT),
+        ];
+        for (refusal, (why, hint)) in refusals.into_iter().zip(expected) {
             let error = refusal.expect_err("a document change is refused");
             let message = error.to_string();
             assert_eq!(error.code(), "invalid_input");
             assert!(
-                message.contains(READ_ONLY) && message.ends_with(hint),
+                message.contains(why) && message.ends_with(hint),
                 "{message}"
             );
         }

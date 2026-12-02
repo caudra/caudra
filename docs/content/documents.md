@@ -131,6 +131,8 @@ Summarize the tracked changes and open comments in contract.docx.
 
 `file_read` returns a converted copy of the document with line numbers, under a note that says it is for reading only. It does the same for PDFs, one section per page. `file_edit`, `file_write` and `file_apply_patch` refuse these files, because a text edit would break them, and reading the converted copy does not count as reading the file before an edit.
 
+Caudra recognizes these files by what they hold. A PDF renamed to `.txt` still reads as a converted copy and stays read-only, and a text file named `notes.docx` stays text that the agent can edit. These tools never create a file with an Office or PDF extension, or replace one.
+
 The [`docs` calls in `code`](/docs/code/#docs) do more:
 
 - `docs.read` returns the document as Markdown or plain text.

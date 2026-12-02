@@ -12576,6 +12576,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "test-case",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",

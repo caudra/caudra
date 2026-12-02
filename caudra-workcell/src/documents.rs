@@ -4,13 +4,17 @@
 
 use std::fmt::Write;
 
-use caudra_agent::code::office::engine::{Engine as OfficeEngine, OfficeEngineError};
-use caudra_agent::code::pdf::engine::{Engine as PdfEngine, PdfEngineError};
+use caudra_agent::code::office::engine::{
+    Engine as OfficeEngine, OfficeEngineError, Place as OfficePlace,
+};
+use caudra_agent::code::pdf::engine::{Engine as PdfEngine, PdfEngineError, Place as PdfPlace};
 use caudra_office::{Format, OfficeError, Output};
 use caudra_pdf::{PdfError, TextOptions, TextPages};
-use workcell::files::{DocumentExtractionError, DocumentExtractor, DocumentKind};
+use workcell::files::{
+    DocumentConverter, DocumentExtractionError, DocumentExtractor, DocumentKind,
+};
 
-const OFFICE_HINT: &str = "Use the `code` tool's `docs` module to change it.";
+const OFFICE_HINT: &str = "The `code` tool's `sheet` module edits `.xlsx` workbooks. Word and PowerPoint files cannot be changed here, and the `docs` module converts them to Markdown or PDF.";
 const PDF_HINT: &str = "Use the `code` tool's `pdf` module to work with its pages.";
 /// The most PDF text one read converts; the pages past it are left out with a note.
 const MAX_PDF_TEXT_BYTES: usize = 32 * 1024 * 1024;
@@ -27,17 +31,21 @@ impl DocumentExtractor for EngineDocumentExtractor {
             .unwrap_or(usize::MAX)
     }
 
-    fn extract(
+    fn converter(
         &self,
         kind: DocumentKind,
-        extension: &str,
-        bytes: &[u8],
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<String, DocumentExtractionError> {
-        match kind {
-            DocumentKind::Office => office_markdown(extension, bytes, cancelled),
-            DocumentKind::Pdf => pdf_markdown(bytes, cancelled),
-        }
+    ) -> Result<Box<dyn DocumentConverter>, DocumentExtractionError> {
+        Ok(match kind {
+            DocumentKind::Office => Box::new(OfficeConverter(
+                OfficeEngine::current()
+                    .place(cancelled)
+                    .map_err(office_error)?,
+            )),
+            DocumentKind::Pdf => Box::new(PdfConverter(
+                PdfEngine::current().place(cancelled).map_err(pdf_error)?,
+            )),
+        })
     }
 
     fn edit_hint(&self, kind: DocumentKind) -> Option<String> {
@@ -51,31 +59,43 @@ impl DocumentExtractor for EngineDocumentExtractor {
     }
 }
 
-fn office_markdown(
-    extension: &str,
-    bytes: &[u8],
-    cancelled: &dyn Fn() -> bool,
-) -> Result<String, DocumentExtractionError> {
-    let format = Format::detect(bytes, Some(extension))
-        .map_err(|error| office_error(OfficeEngineError::Office(error)))?;
-    OfficeEngine::current()
-        .convert(bytes, format, Output::Markdown, cancelled)
-        .map_err(office_error)
+/// Converts in the Office engine's place it holds.
+struct OfficeConverter(OfficePlace);
+
+impl DocumentConverter for OfficeConverter {
+    /// The format comes from the file's contents, so an encrypted DOCX, PPTX or XLSX file, a
+    /// compound file whatever its extension, is refused as protected by a password.
+    fn extract(
+        &self,
+        extension: &str,
+        bytes: &[u8],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, DocumentExtractionError> {
+        let format = Format::detect(bytes, Some(extension))
+            .map_err(|error| office_error(OfficeEngineError::Office(error)))?;
+        self.0
+            .convert(bytes, format, Output::Markdown, cancelled)
+            .map_err(office_error)
+    }
 }
 
-fn pdf_markdown(
-    bytes: &[u8],
-    cancelled: &dyn Fn() -> bool,
-) -> Result<String, DocumentExtractionError> {
-    let options = TextOptions {
-        budget: Some(MAX_PDF_TEXT_BYTES),
-        ..TextOptions::default()
-    };
-    let read = PdfEngine::current()
-        .place(cancelled)
-        .and_then(|place| place.text(bytes, options, cancelled))
-        .map_err(pdf_error)?;
-    Ok(pages_markdown(&read))
+/// Converts in the PDF engine's place it holds.
+struct PdfConverter(PdfPlace);
+
+impl DocumentConverter for PdfConverter {
+    fn extract(
+        &self,
+        _extension: &str,
+        bytes: &[u8],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<String, DocumentExtractionError> {
+        let options = TextOptions {
+            budget: Some(MAX_PDF_TEXT_BYTES),
+            ..TextOptions::default()
+        };
+        let read = self.0.text(bytes, options, cancelled).map_err(pdf_error)?;
+        Ok(pages_markdown(&read))
+    }
 }
 
 /// Each page under a heading that names it, then a note naming the page the text stops before.
@@ -183,8 +203,10 @@ mod tests {
         "{>>Carol Counsel: COMMENTBODY Please confirm this amount with finance.<<}";
     const PDF: &str = "caudra-pdf/fixtures/multilingual-two-column.pdf";
     const ENCRYPTED_PDF: &str = "caudra-pdf/fixtures/encrypted-password.pdf";
+    const ENCRYPTED_DOCX: &str = "caudra-office/fixtures/encrypted.docx";
     const FIRST_PAGE: &str = "## Page 1\n";
     const READ_ONLY: &str = "read-only here";
+    const NAMED_AS_DOCUMENT: &str = "has the extension of";
     const PLAIN: &str = "plain text\n";
 
     fn fixture(relative: &str) -> PathBuf {
@@ -286,27 +308,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_password_protected_pdf_says_so() {
+    /// An encrypted DOCX file is a compound file, not a ZIP archive, and reads as locked rather
+    /// than as binary.
+    #[test_case(ENCRYPTED_PDF ; "pdf")]
+    #[test_case(ENCRYPTED_DOCX ; "docx")]
+    fn a_password_protected_document_says_so(relative: &str) {
         let root = TempDir::new().unwrap();
-        let (result, _) = run(
-            &root,
-            ENCRYPTED_PDF,
-            "file_read",
-            json!({"filePath": "encrypted-password.pdf"}),
-        );
-        let error = result.output.expect_err("a locked PDF does not read");
+        let name = Path::new(relative).file_name().unwrap().to_str().unwrap();
+        let (result, _) = run(&root, relative, "file_read", json!({"filePath": name}));
+        let error = result.output.expect_err("a locked document does not read");
         assert!(
             error.ends_with(&DocumentExtractionError::PasswordProtected.to_string()),
             "{error}"
         );
     }
 
-    #[test_case("file_edit", json!({"filePath": "review.docx", "oldString": "a", "newString": "b"}), OFFICE_HINT ; "edit_a_docx")]
-    #[test_case("file_write", json!({"filePath": "notes.docx", "content": PLAIN}), OFFICE_HINT ; "write_a_new_docx")]
-    #[test_case("file_write", json!({"filePath": "notes.pdf", "content": PLAIN}), PDF_HINT ; "write_a_new_pdf")]
-    #[test_case("file_apply_patch", json!({"patchText": "*** Begin Patch\n*** Delete File: review.docx\n*** End Patch"}), OFFICE_HINT ; "patch_away_a_docx")]
-    fn changes_to_documents_are_refused(tool: &str, input: Value, hint: &str) {
+    #[test_case("file_edit", json!({"filePath": "review.docx", "oldString": "a", "newString": "b"}), READ_ONLY, OFFICE_HINT ; "edit_a_docx")]
+    #[test_case("file_write", json!({"filePath": "notes.docx", "content": PLAIN}), NAMED_AS_DOCUMENT, OFFICE_HINT ; "write_a_new_docx")]
+    #[test_case("file_write", json!({"filePath": "notes.pdf", "content": PLAIN}), NAMED_AS_DOCUMENT, PDF_HINT ; "write_a_new_pdf")]
+    #[test_case("file_apply_patch", json!({"patchText": "*** Begin Patch\n*** Delete File: review.docx\n*** End Patch"}), READ_ONLY, OFFICE_HINT ; "patch_away_a_docx")]
+    fn changes_to_documents_are_refused(tool: &str, input: Value, why: &str, hint: &str) {
         let root = TempDir::new().unwrap();
         let (_host, registry) = host_and_registry(root.path());
         let ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
@@ -318,10 +339,7 @@ mod tests {
                 .output
                 .expect_err("a document change is refused"),
         };
-        assert!(
-            error.contains(READ_ONLY) && error.ends_with(hint),
-            "{error}"
-        );
+        assert!(error.contains(why) && error.ends_with(hint), "{error}");
         assert_eq!(
             std::fs::read(root.path().join("review.docx")).unwrap(),
             std::fs::read(fixture(REVIEW)).unwrap()
