@@ -153,6 +153,13 @@ const typstOutputSchema = z.strictObject({
   templates: z.array(z.strictObject({ name: z.string(), description: z.string(), source: z.enum(["builtin", "user", "project"]) })).optional(),
   errors: count, warnings: count, text: z.string(),
 })
+/** What a `pdf` call did: `other` is a diff's second PDF, `written` names the images `images` wrote and
+ * `media` their versions, `shown` names the pages a render drew and `previews` holds their images. */
+const pdfOutputSchema = z.strictObject({
+  action: z.enum(["info", "text", "render", "images", "diff"]), path: z.string(), other: z.string().optional(), pages: count,
+  written: strings.optional(), media: z.array(storedMediaSchema).optional(), shown: z.array(count).optional(),
+  previews: z.array(imageSource).optional(), changed_ratio: z.number().optional(), text: z.string(),
+})
 
 export const toolOutputSchema = z.union([
   z.strictObject({ Plain: textOutput }), z.strictObject({ Markdown: textOutput }), z.strictObject({ ReadDir: textOutput }),
@@ -179,6 +186,7 @@ export const toolOutputSchema = z.union([
   z.strictObject({ Sheet: sheetOutputSchema }),
   z.strictObject({ Drawing: drawingOutputSchema }),
   z.strictObject({ Typst: typstOutputSchema }),
+  z.strictObject({ Pdf: pdfOutputSchema }),
   z.strictObject({ Tasks: z.array(taskCardSchema) }),
   z.strictObject({ Peers: peers }), z.strictObject({ Mcp: mcpOutput }), z.strictObject({ Code: codeOutput }),
 ])

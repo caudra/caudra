@@ -158,3 +158,18 @@ export function TypstBody({ value }: BodyProps<OutputOf<"Typst">>) {
     </>
   )
 }
+
+/** A PDF as a `pdf` call read it: the pages a render drew, the image files `images` wrote, and the
+ * second PDF a diff compared, then the call's note. */
+export function PdfBody({ value }: BodyProps<OutputOf<"Pdf">>) {
+  return (
+    <>
+      {outputMedia({ Pdf: value }).map((item) => (
+        <MediaRow key={item.title} item={item} />
+      ))}
+      {value.other && <FileLink path={value.other} />}
+      {value.written?.map((path) => <FileLink key={path} path={path} />)}
+      <Text text={value.text} />
+    </>
+  )
+}

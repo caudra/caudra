@@ -219,8 +219,8 @@ function ownMedia(output: ToolOutput): MediaItem[] {
     const { source, text } = output.Image
     return [outputImage(source, text)]
   }
-  if ("Typst" in output) {
-    const { path, shown = [], previews = [] } = output.Typst
+  if ("Typst" in output || "Pdf" in output) {
+    const { path, shown = [], previews = [] } = "Typst" in output ? output.Typst : output.Pdf
     return previews.map((source, index) => outputImage(source, `${baseName(path)}, page ${shown[index] ?? index + 1}`))
   }
   if ("WriteCode" in output || "ReadCode" in output) {

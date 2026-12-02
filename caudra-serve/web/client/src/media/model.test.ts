@@ -62,6 +62,12 @@ test("a typst preview shows each page image it rendered, named for its file and 
   ])
 })
 
+test("a pdf render shows each page image it drew, named for its file and page", () => {
+  const png = { type: "media" as const, media_type: "image/png", ...MEDIA }
+  const output = { action: "render" as const, path: "/project/paper.pdf", pages: 1, shown: [3], previews: [png], text: "" }
+  expect(outputMedia({ Pdf: output })).toEqual([{ kind: "image", title: "paper.pdf, page 3", source: png }])
+})
+
 test.each([
   [{ filename: "books/Budget.XLSX" }, "sheet"],
   [{ contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }, "sheet"],
