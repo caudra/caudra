@@ -178,7 +178,12 @@ impl Drop for Slot<'_> {
             .unwrap_or_else(PoisonError::into_inner);
         running.all -= 1;
         running.unreserved -= usize::from(self.unreserved);
-        self.slots.ended.notify_all();
+        // Waiters of a pool that reserves places wait for different places, so one woken
+        // alone could be one that still cannot take the place that freed up.
+        match self.slots.reserved {
+            0 => self.slots.ended.notify_one(),
+            _ => self.slots.ended.notify_all(),
+        }
     }
 }
 
