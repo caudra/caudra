@@ -113,6 +113,8 @@ test("the Models tab adds, tests, picks, and removes a node's decision and embed
     await expect(bad.getByTestId("model-test-result")).toHaveAttribute("data-outcome", "failed")
     await expect(bad.getByTestId("model-key-state")).toContainText(KEY_LABELS.stored)
 
+    await chooseActive(page, "embeddings", OFF)
+    await expect(page.getByTestId("models-notice")).toHaveText(TURNED_OFF)
     await chooseActive(page, "embeddings", vectors)
     await expect(page.getByTestId("models-notice")).toHaveText(NOW_IN_USE)
     await expect(good.getByTestId("model-in-use")).toBeVisible()
