@@ -269,11 +269,13 @@ impl Snapshot {
     }
 }
 
-/// The rows a revision covers beside `providers.toml`.
+/// The rows a revision covers beside `providers.toml`, and what the hub
+/// lends now.
 struct Rows {
     decisions: Option<EndpointSelection>,
     embeddings: Option<EndpointSelection>,
     key_generation: u64,
+    lending: Vec<u8>,
 }
 
 impl Rows {
@@ -282,6 +284,7 @@ impl Rows {
             decisions: ACTIVE_DECISION_ENDPOINT.selection(dir),
             embeddings: ACTIVE_EMBEDDING_ENDPOINT.selection(dir),
             key_generation: key_generation(dir),
+            lending: lending(),
         }
     }
 
@@ -293,8 +296,8 @@ impl Rows {
         }
     }
 
-    /// One hash over `file`'s bytes, both active rows, and how many times a
-    /// key changed, never a key itself.
+    /// One hash over `file`'s bytes, both active rows, how many times a key
+    /// changed, and what the hub lends, never a key itself.
     fn revision(&self, file: &ProvidersFile) -> String {
         let mut hasher = Sha256::new();
         if let Some(FileRevision::Present(digest)) = file.revision() {
@@ -306,6 +309,8 @@ impl Rows {
         }
         hasher.update(SEPARATOR);
         hasher.update(self.key_generation.to_le_bytes());
+        hasher.update(SEPARATOR);
+        hasher.update(&self.lending);
         hasher
             .finalize()
             .iter()
@@ -314,6 +319,32 @@ impl Rows {
                 text
             })
     }
+}
+
+/// What the hub lends now as a revision covers it: its hub, each endpoint's
+/// class, name and definition, and whether its key is leased now, never the
+/// key.
+fn lending() -> Vec<u8> {
+    let lent = lent_endpoints();
+    let mut state = lent.hub.clone().into_bytes();
+    let mut add =
+        |(class, label): (ModelClass, &str), name: &str, keyed: bool, definition: &str| {
+            let leased = keyed && lent_key(class, name, definition).is_some();
+            for part in [label.as_bytes(), name.as_bytes(), definition.as_bytes()] {
+                state.extend_from_slice(SEPARATOR);
+                state.extend_from_slice(part);
+            }
+            state.extend([u8::from(keyed), u8::from(leased)]);
+        };
+    for lent in &lent.decisions {
+        let class = (DecisionEndpoints::MODEL_CLASS, DecisionEndpoints::CLASS);
+        add(class, &lent.endpoint.name, lent.keyed, &lent.definition);
+    }
+    for lent in &lent.embeddings {
+        let class = (EmbeddingEndpoints::MODEL_CLASS, EmbeddingEndpoints::CLASS);
+        add(class, &lent.endpoint.name, lent.keyed, &lent.definition);
+    }
+    state
 }
 
 /// The endpoints and the revision a remote editor names them at, once what

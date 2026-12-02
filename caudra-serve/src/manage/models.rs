@@ -2054,4 +2054,51 @@ mod tests {
         assert!(lent_requests.try_recv().is_err());
         println!("{OWN_CONFIG_DONE}");
     }
+
+    /// A choice made against the models as they were read is refused once
+    /// what the hub lends changed since, as when a key lease ended, so the
+    /// page never picks an endpoint it did not see as it is.
+    #[test]
+    fn a_lending_change_moves_the_models_revision() {
+        if !own_config("a_lending_change_moves_the_models_revision") {
+            return;
+        }
+        let node = Node::start();
+        let mut endpoint = EmbeddingEndpointDef {
+            protocol: EmbeddingProtocol::OpenAI,
+            base_url: REMOTE_HTTP.to_owned(),
+            model: MODEL.to_owned(),
+            dimensions: None,
+            api_key_env: None,
+            allow_http: Some(true),
+        }
+        .resolve(LENT)
+        .unwrap();
+        endpoint.lent = true;
+        let hub = Arc::new(LendingHub::lending(endpoint));
+        install_hub_credentials(Arc::clone(&hub) as Arc<dyn HubCredentials>);
+        let leased = node.revision();
+
+        *hub.key.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let ended = node.revision();
+        let (stale, refusal) = node.write(
+            Method::PUT,
+            &class_path(EMBEDDINGS_CLASS),
+            Some(&leased),
+            Some(json!({ "active": LENT, "source": HUB_SOURCE })),
+        );
+        *hub.lending.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        let withdrawn = node.revision();
+
+        assert_ne!(leased, ended);
+        assert_ne!(ended, withdrawn);
+        assert_eq!(
+            stale.status,
+            StatusCode::PRECONDITION_FAILED,
+            "{}",
+            stale.body
+        );
+        assert_eq!(refusal[KIND_FIELD], STALE_KIND);
+        println!("{OWN_CONFIG_DONE}");
+    }
 }
