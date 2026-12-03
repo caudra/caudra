@@ -229,6 +229,9 @@ const REFERENCES_GRID = `1,4,=${REFERENCES_FORMULA}\n2\n3`
 const setBudget = (cells: Record<string, string | number>) => ({ name: "code", arguments: { code: `return await sheet.set(${JSON.stringify(SHEET_BOOK)}, ${JSON.stringify(cells)})` } })
 /** The start of a `sheet.write` of the budget's rent, as far as a draft names the workbook and starts its grid. */
 const WRITING_RENT = `sheet.write(${JSON.stringify(SHEET_BOOK)}, "Q1!B2", "${String(SHEET_AGENT_RENT).slice(0, 2)}`
+export const GRAPH_PROMPT = "Read the schema of the people graph."
+export const GRAPH_REPLY = "The people graph holds people and the companies they work at."
+export const GRAPH_FILE = "people.cgraph"
 export const DRAWING_PROMPT = "Draw the review flow, then mark its check."
 export const DRAWING_REPLY = "The review flow is drawn, with its check marked."
 export const DRAWING_FILE = "flow.excalidraw"
@@ -612,6 +615,10 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: SHEET_AGAIN_PROMPT, turns: [
     { text: SHEET_AGAIN_WAIT, hold: true, tool: setBudget({ "Q1!B2": SHEET_AGAIN_RENT }) },
     { text: SHEET_AGAIN_REPLY },
+  ] },
+  { prompt: GRAPH_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `return await graph.schema(${JSON.stringify(GRAPH_FILE)})` } } },
+    { text: GRAPH_REPLY },
   ] },
   { prompt: DRAWING_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: `return await drawing.create(${JSON.stringify(DRAWING_FILE)}, { elements: ${JSON.stringify(DRAWING_FLOW)} })` } } },
