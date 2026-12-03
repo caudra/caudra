@@ -114,6 +114,7 @@ export function useBrowserPage(
   const [feed] = useState(pageFeed)
   const [downloads, setDownloads] = useState<Download[]>([])
   const [picker, setPicker] = useQuietState<Extract<ServerMessage, { type: "picker" }> | null>(null)
+  const [blocked, setBlocked] = useQuietState<Extract<ServerMessage, { type: "blockedRequests" }> | null>(null)
   const [retry, setRetry] = useState(0)
   const [grabbing, setGrabbing] = useQuietState(false)
   const [selecting, setSelecting] = useQuietState(false)
@@ -143,6 +144,7 @@ export function useBrowserPage(
   })
 
   const rawSend = useCallback((message: ClientMessage) => viewer.current?.send(message), [])
+  const askBlocked = useCallback(() => rawSend({ type: "blockedRequests" }), [rawSend])
   const failDom = useCallback(
     (reason: BrowserFallback) => {
       const id = currentRef.current?.id
@@ -266,6 +268,9 @@ export function useBrowserPage(
           case "console":
             dispatchConsole({ type: "add", tab: message.tab, entry: message.entry })
             break
+          case "blockedRequests":
+            setBlocked(message)
+            break
           case "grab":
             if (kind === "screencast") {
               if (keepGrabbing.current) socket.send({ type: "grab", on: true })
@@ -360,6 +365,8 @@ export function useBrowserPage(
     feed,
     downloads,
     picker,
+    blockedRequests: blocked && blocked.tab === current?.id ? blocked.requests : null,
+    askBlocked,
     grab: {
       on: grabbing,
       /** Chromium leaves inspect mode after each pick, so the screencast turns it on again once

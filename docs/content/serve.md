@@ -1092,6 +1092,8 @@ Taking the tab over also ends the approval without running the action. When you 
 
 Filter lists block ads and trackers in Adblock Plus syntax. An entry is `easylist`, `easyprivacy`, the `http` or `https` URL of a list, or the absolute path of a list on the server's machine. The server downloads lists through the [network proxy](/docs/cli/#network-proxies) and refreshes them every 24 hours. A local list applies again once its file changes. Filters block what a page loads and hide the elements a list names, but never the page a tab navigates to. They apply to every tab of the profile, incognito ones too. Renders, such as `render.screenshot` and pages that `webfetch` renders, run outside them.
 
+The shield next to the address bar counts the requests blocked on the page. Click it to list the latest 100, newest first. Each entry shows the address, the resource type, and the rule that blocked it, plus a copy button for the address. The entry also names the rule's list when the profile has one list, or when the filter engine kept the rule apart from others. The list clears when the tab loads another page.
+
 A project's own profile uses `[browser] filter_lists` from the global `caudra.toml`, which is EasyList and EasyPrivacy unless you set it. `filter_lists = []` blocks nothing. A named profile starts with that list and keeps its own afterwards. Change it in the **Browser profile** picker or from a terminal:
 
 ```sh

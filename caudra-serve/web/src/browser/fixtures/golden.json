@@ -139,6 +139,17 @@
       }
     },
     {
+      "type": "blockedRequests",
+      "tab": "tab_github-pulls",
+      "requests": [
+        {
+          "url": "https://ads.example/banner.js",
+          "resource": "Script",
+          "reason": "easylist: ||ads.example^"
+        }
+      ]
+    },
+    {
       "type": "picker",
       "tab": "tab_github-pulls",
       "picker": {
@@ -496,6 +507,9 @@
     },
     {
       "type": "takeControl"
+    },
+    {
+      "type": "blockedRequests"
     },
     {
       "type": "handBack",

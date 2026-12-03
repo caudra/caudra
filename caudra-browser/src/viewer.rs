@@ -216,6 +216,7 @@ fn ordered(message: &ClientMessage) -> bool {
             | ClientMessage::Ack { .. }
             | ClientMessage::Resize { .. }
             | ClientMessage::Ping { .. }
+            | ClientMessage::BlockedRequests
             | ClientMessage::CloseTab { .. }
             | ClientMessage::Screenshot { .. }
             | ClientMessage::TakeControl
@@ -639,6 +640,13 @@ pub(crate) async fn control(
     let claimed = || claim(browser, session);
     match message {
         ClientMessage::Ping { t } => send(out, &ServerMessage::Pong { t }),
+        ClientMessage::BlockedRequests => {
+            if let Some(session) = session {
+                let tab = session.tab().to_owned();
+                let requests = browser.blocked_requests(&tab);
+                send(out, &ServerMessage::BlockedRequests { tab, requests });
+            }
+        }
         ClientMessage::CloseTab { id } => match (view.holding)(&id) {
             Some(holding) => holding.close_tab(&id).await?,
             None => return Err(BrowserError::NoTab(id)),

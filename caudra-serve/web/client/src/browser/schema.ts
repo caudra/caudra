@@ -132,11 +132,16 @@ const shotSchema = z.strictObject({
   clip: z.tuple([z.number(), z.number(), z.number(), z.number()]),
 })
 
+/** A request the tab's policies blocked: `resource` is Chromium's type, such as `Script`, and `reason` names the
+ * filter list or policy. */
+const blockedRequestSchema = z.strictObject({ url: z.string(), resource: z.string(), reason: z.string() })
+
 export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("hello"), protocol: natural, frameFormat: natural, kind: viewerKindSchema, devtools: z.boolean() }),
   z.strictObject({ type: z.literal("tabs"), tabs: z.array(tabSchema), active: z.string().nullable() }),
   z.strictObject({ type: z.literal("viewport"), width: natural, height: natural, dpr: z.number(), mobile: z.boolean() }),
   z.strictObject({ type: z.literal("console"), tab: z.string(), entry: consoleEntrySchema }),
+  z.strictObject({ type: z.literal("blockedRequests"), tab: z.string(), requests: z.array(blockedRequestSchema) }),
   z.strictObject({ type: z.literal("picker"), tab: z.string(), picker: pickerSchema }),
   z.strictObject({ type: z.literal("selection"), tab: z.string(), text: z.string() }),
   z.strictObject({ type: z.literal("download"), download: downloadSchema }),
@@ -194,6 +199,7 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("dialog"), id: z.number().int(), accept: z.boolean(), text: z.string().optional() }),
   z.strictObject({ type: z.literal("files"), files: z.array(z.strictObject({ name: z.string(), data: z.string() })) }),
   z.strictObject({ type: z.literal("takeControl") }),
+  z.strictObject({ type: z.literal("blockedRequests") }),
   z.strictObject({ type: z.literal("handBack"), note: z.string().max(MAX_NOTE_CHARS).nullable().optional() }),
   z.strictObject({ type: z.literal("stopWaiting") }),
   z.strictObject({ type: z.literal("approve"), approval: z.string() }),
@@ -316,6 +322,7 @@ export type DomFallbackReason = z.infer<typeof domFallbackReasonSchema>
 export type RegionHeader = z.infer<typeof regionHeaderSchema>
 export type ShotArea = z.infer<typeof shotAreaSchema>
 export type ScreenshotMessage = Extract<ServerMessage, { type: "screenshot" }>
+export type BlockedRequest = z.infer<typeof blockedRequestSchema>
 export type RunStepMessage = Extract<ServerMessage, { type: "runStep" }>
 export type Driving = NonNullable<Tab["driving"]>
 export type TabHold = NonNullable<Tab["hold"]>

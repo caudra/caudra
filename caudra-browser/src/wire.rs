@@ -136,6 +136,16 @@ pub struct NetworkEntry {
     pub failed: Option<String>,
 }
 
+/// A request a tab's policies blocked: what it asked for, as what, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedRequest {
+    pub url: String,
+    /// Chromium's resource type, such as `Script` or `Image`.
+    pub resource: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DownloadState {
@@ -410,6 +420,12 @@ pub enum ServerMessage {
         tab: String,
         entry: ConsoleEntry,
     },
+    /// The latest requests the shown tab's policies blocked since its page loaded, oldest first,
+    /// answering a [`ClientMessage::BlockedRequests`].
+    BlockedRequests {
+        tab: String,
+        requests: Vec<BlockedRequest>,
+    },
     Picker {
         tab: String,
         picker: Picker,
@@ -683,6 +699,8 @@ pub enum ClientMessage {
         files: Vec<UploadFile>,
     },
     TakeControl,
+    /// Asks for the requests the shown tab's policies blocked, which needs no control of the tab.
+    BlockedRequests,
     /// Gives the tab back, waking the session that waits for it with the user's `note`.
     HandBack {
         #[serde(default)]

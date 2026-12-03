@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
+use adblock::sourcemap::FilterRuleDebugInfo;
 use caudra_config::browser::FilterList;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -41,6 +42,8 @@ const PARTIAL_EXTENSION: &str = "partial";
 const URL_PREFIX: &str = "url-";
 const URL_NAME_BYTES: usize = 8;
 pub const FILTERED: &str = "a filter list blocks it";
+/// Tells engines that keep each rule's list and line from those kept before they did.
+const ENGINE_FORMAT: &[u8] = b"rules-traced";
 /// The isolated world the cosmetic script runs in, which the page cannot reach.
 pub(crate) const COSMETIC_WORLD: &str = "caudra-filters";
 pub(crate) const COSMETIC_BINDING: &str = "__caudraCosmetic";
@@ -67,9 +70,29 @@ pub struct FilterEngine {
     engine: Engine,
     /// When the lists it holds were read, which a local list changed since makes it due.
     built: SystemTime,
+    /// The lists it holds, in the order the engine numbers them.
+    sources: Vec<String>,
 }
 
 impl FilterEngine {
+    /// Why `rule` blocks: its list and line, as much of them as the engine kept. A rule the
+    /// engine fused with others keeps its line but not its list, which only a single list names.
+    fn blamed(&self, rule: Option<&FilterRuleDebugInfo>) -> String {
+        let list = match rule.and_then(|rule| rule.source_location.as_ref()) {
+            Some(location) => self.sources.get(location.source_index as usize),
+            None => match self.sources.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            },
+        };
+        match (list, rule.and_then(|rule| rule.raw_line.as_ref())) {
+            (Some(list), Some(line)) => format!("{list}: {line}"),
+            (Some(list), None) => list.clone(),
+            (None, Some(line)) => line.clone(),
+            (None, None) => FILTERED.to_owned(),
+        }
+    }
+
     /// The selectors to hide in the frame that sent `report`, and whether to keep watching its
     /// new class names and ids.
     fn hidden(&self, report: &CosmeticReport) -> (Vec<String>, bool) {
@@ -103,8 +126,9 @@ impl RequestPolicy for FilterEngine {
         ) else {
             return Verdict::Allow;
         };
-        match self.engine.check_network_request(&checked).should_block() {
-            true => Verdict::Block(FILTERED.into()),
+        let checked = self.engine.check_network_request(&checked);
+        match checked.should_block() {
+            true => Verdict::Block(self.blamed(checked.filter.as_ref()).into()),
             false => Verdict::Allow,
         }
     }
@@ -205,9 +229,11 @@ impl FilterLists {
         if let Some(engine) = locked(&self.built).get(&key).and_then(Weak::upgrade) {
             return Some(engine);
         }
+        let sources = texts.iter().map(|(list, _)| list.to_string()).collect();
         let engine = Arc::new(FilterEngine {
             engine: self.load_or_compile(&key, texts),
             built,
+            sources,
         });
         let mut cached = locked(&self.built);
         cached.retain(|_, engine| engine.strong_count() > 0);
@@ -321,7 +347,7 @@ impl FilterLists {
                 Err(error) => tracing::warn!(?error, "compiling a filter engine that did not load"),
             }
         }
-        let mut set = FilterSet::new(false);
+        let mut set = FilterSet::new(true);
         for (_, text) in texts {
             set.add_filter_list(text, ParseOptions::default());
         }
@@ -367,6 +393,7 @@ impl FilterLists {
 /// What tells one set of lists' texts from another: each list and its text's digest, in order.
 fn engine_key(texts: &[(&FilterList, String)]) -> String {
     let mut key = Sha256::new();
+    key.update(ENGINE_FORMAT);
     for (list, text) in texts {
         key.update(list.to_string().as_bytes());
         key.update([0]);
@@ -421,11 +448,14 @@ mod tests {
     use url::Url;
 
     use super::{
-        Clock, ENGINE_EXTENSION, ENGINES_DIRECTORY, FILTERED, Fetch, FilterError, FilterLists,
-        REFRESH_EVERY, RETRY_EVERY, cosmetic_answer,
+        Clock, ENGINE_EXTENSION, ENGINES_DIRECTORY, Fetch, FilterError, FilterLists, REFRESH_EVERY,
+        RETRY_EVERY, cosmetic_answer,
     };
     use crate::policy::{DOCUMENT, Paused, RequestPolicy, Verdict};
 
+    const BANNER_RULE: &str = "/ads/banner.js";
+    const TRACKER_RULE: &str = "||tracker.example^$third-party";
+    const PROMO_RULE: &str = "/promo/";
     const LIST: &str = "! Title: Caudra fixture
 /ads/banner.js
 ||tracker.example^$third-party
@@ -506,24 +536,48 @@ news.example##.sponsored
         }
     }
 
-    #[test_case(BANNER, PAGE, "Script", true ; "listed_script")]
-    #[test_case(ALLOWED, PAGE, "Script", false ; "excepted_script")]
-    #[test_case(ARTICLE, PAGE, "Script", false ; "unlisted_script")]
-    #[test_case(TRACKER, PAGE, "Image", true ; "third_party_tracker")]
-    #[test_case(TRACKER, TRACKER_PAGE, "Image", false ; "first_party_tracker")]
-    #[test_case(BANNER, PAGE, DOCUMENT, true ; "listed_subframe")]
-    fn the_lists_decide_what_a_page_loads(url: &str, page: &str, resource: &str, blocked: bool) {
+    /// The verdict of `rule` in the list at [`LIST_URL`].
+    fn blocked_by(rule: &str) -> Verdict {
+        Verdict::Block(format!("{LIST_URL}: {rule}").into())
+    }
+
+    #[test_case(BANNER, PAGE, "Script", Some(BANNER_RULE) ; "listed_script")]
+    #[test_case(ALLOWED, PAGE, "Script", None ; "excepted_script")]
+    #[test_case(ARTICLE, PAGE, "Script", None ; "unlisted_script")]
+    #[test_case(TRACKER, PAGE, "Image", Some(TRACKER_RULE) ; "third_party_tracker")]
+    #[test_case(TRACKER, TRACKER_PAGE, "Image", None ; "first_party_tracker")]
+    #[test_case(BANNER, PAGE, DOCUMENT, Some(BANNER_RULE) ; "listed_subframe")]
+    fn the_lists_decide_what_a_page_loads(
+        url: &str,
+        page: &str,
+        resource: &str,
+        rule: Option<&str>,
+    ) {
         let fixture = Fixture::new();
         let engine = fixture.lists().engine(&[url_list()]).unwrap();
 
         let verdict = engine.decide(&request(url, page, resource));
 
+        assert_eq!(verdict, rule.map_or(Verdict::Allow, blocked_by));
+    }
+
+    #[test]
+    fn of_several_lists_a_block_names_the_rule_and_the_list_the_engine_kept() {
+        let fixture = Fixture::new();
+        let local = fixture.state.path().join("mine.txt");
+        fs::write(&local, OTHER_LIST).unwrap();
+        let engine = fixture
+            .lists()
+            .engine(&[url_list(), FilterList::File(local)])
+            .unwrap();
+
         assert_eq!(
-            verdict,
-            match blocked {
-                true => Verdict::Block(FILTERED.into()),
-                false => Verdict::Allow,
-            }
+            engine.decide(&request(TRACKER, PAGE, "Image")),
+            blocked_by(TRACKER_RULE)
+        );
+        assert_eq!(
+            engine.decide(&request(PROMO, PAGE, "Image")),
+            Verdict::Block(PROMO_RULE.into())
         );
     }
 
@@ -554,7 +608,7 @@ news.example##.sponsored
         assert_eq!(fixture.fetched(), 2);
         assert_eq!(
             engine.decide(&request(BANNER, PAGE, "Script")),
-            Verdict::Block(FILTERED.into())
+            blocked_by(BANNER_RULE)
         );
         assert!(!lists.due(&[url_list()], Some(&engine)));
 
@@ -569,7 +623,7 @@ news.example##.sponsored
         assert_eq!(fixture.fetched(), 3);
         assert_eq!(
             refreshed.decide(&request(PROMO, PAGE, "Image")),
-            Verdict::Block(FILTERED.into())
+            blocked_by(PROMO_RULE)
         );
         assert_eq!(
             refreshed.decide(&request(BANNER, PAGE, "Script")),
@@ -589,7 +643,7 @@ news.example##.sponsored
 
         assert_eq!(
             engine.decide(&request(BANNER, PAGE, "Script")),
-            Verdict::Block(FILTERED.into())
+            blocked_by(BANNER_RULE)
         );
         let kept: Vec<_> = fs::read_dir(fixture.state.path().join(ENGINES_DIRECTORY))
             .unwrap()

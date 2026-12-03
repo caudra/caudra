@@ -4209,12 +4209,36 @@ async fn filter_lists_block_ads_and_hide_them_but_never_the_page_itself(incognit
     blocked_reaches(&lab, &tab, BLOCKED_ADS).await;
 
     let browser = lab.supervisor.current().unwrap();
+    let list = format!("{}{FILTER_LIST_PATH}", lab.site);
+    let mut blocked: Vec<_> = browser
+        .blocked_requests(&tab)
+        .into_iter()
+        .map(|request| (request.url, request.resource, request.reason))
+        .collect();
+    blocked.sort();
+    assert_eq!(
+        blocked,
+        [
+            (
+                format!("{}{BANNER_PATH}", lab.site),
+                "Script".to_owned(),
+                format!("{list}: {BANNER_PATH}"),
+            ),
+            (
+                format!("{}{PIXEL_PATH}", lab.site),
+                "Image".to_owned(),
+                format!("{list}: {PIXEL_PATH}"),
+            ),
+        ]
+    );
+
     browser
         .navigate(&tab, &format!("{}{BANNER_PATH}", lab.site))
         .await
         .unwrap();
     evaluates_to(&lab, &tab, SHOWS_BANNER_SOURCE, true).await;
     blocked_reaches(&lab, &tab, 0).await;
+    assert_eq!(browser.blocked_requests(&tab), []);
 }
 
 #[tokio::test(flavor = "multi_thread")]
