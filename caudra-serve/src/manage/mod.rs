@@ -9,6 +9,7 @@
 pub(crate) mod accounts;
 pub(crate) mod limits;
 pub(crate) mod logins;
+pub(crate) mod mcp;
 pub(crate) mod models;
 pub(crate) mod settings;
 
@@ -34,7 +35,7 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 15] = [
+const OPERATIONS: [&str; 18] = [
     accounts::READ_OPERATION,
     accounts::REFRESH_OPERATION,
     accounts::WRITE_OPERATION,
@@ -50,12 +51,15 @@ const OPERATIONS: [&str; 15] = [
     models::READ_OPERATION,
     models::WRITE_OPERATION,
     models::TEST_OPERATION,
+    mcp::READ_OPERATION,
+    mcp::WRITE_OPERATION,
+    mcp::AUTH_OPERATION,
 ];
 const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 20] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 28] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (
         Method::GET,
@@ -112,6 +116,14 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 20] = [
         models::WRITE_OPERATION,
     ),
     (Method::POST, models::TEST_PATH, models::TEST_OPERATION),
+    (Method::GET, mcp::MCP_PATH, mcp::READ_OPERATION),
+    (Method::PUT, mcp::SERVER_PATH, mcp::WRITE_OPERATION),
+    (Method::PATCH, mcp::SERVER_PATH, mcp::WRITE_OPERATION),
+    (Method::DELETE, mcp::SERVER_PATH, mcp::WRITE_OPERATION),
+    (Method::POST, mcp::RECONNECT_PATH, mcp::WRITE_OPERATION),
+    (Method::POST, mcp::AUTH_PATH, mcp::AUTH_OPERATION),
+    (Method::DELETE, mcp::AUTH_PATH, mcp::AUTH_OPERATION),
+    (Method::POST, mcp::FINISH_PATH, mcp::AUTH_OPERATION),
 ];
 const NOT_MANAGING: &str =
     "This node does not let the hub manage it. On the node, caudra link manage hands it management";
@@ -258,6 +270,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .merge(settings::routes())
         .merge(limits::routes())
         .merge(models::routes())
+        .merge(mcp::routes())
         .route_layer(middleware::from_fn(
             move |principal: Extension<Principal>, request: Request, next: Next| {
                 managed_only(managers.clone(), principal.0, request, next)
@@ -301,6 +314,7 @@ pub(crate) fn writes_key(operation: &str, key: &str) -> bool {
         settings::WRITE_OPERATION => SettingKey::find(key).is_some(),
         limits::WRITE_OPERATION => link_limits::KEYS.contains(&key),
         accounts::WRITE_OPERATION => accounts::WRITE_FIELDS.contains(&key),
+        mcp::WRITE_OPERATION => mcp::WRITE_FIELDS.contains(&key),
         _ => false,
     }
 }
@@ -366,7 +380,7 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 15] = [
+    const OPERATIONS: [&str; 18] = [
         "accounts.read",
         "accounts.refresh",
         "accounts.write",
@@ -382,6 +396,9 @@ mod tests {
         "models.read",
         "models.write",
         "models.test",
+        "mcp.read",
+        "mcp.write",
+        "mcp.auth",
     ];
     const MANAGING_HUB: &str = "managing";
     const OTHER_HUB: &str = "other";
@@ -449,6 +466,14 @@ mod tests {
     #[test_case(Method::PUT, "manage/models/embeddings/local", "models.write" ; "models_save")]
     #[test_case(Method::DELETE, "manage/models/embeddings/local", "models.write" ; "models_remove")]
     #[test_case(Method::POST, "manage/models/decisions/typesafe/test", "models.test" ; "models_test")]
+    #[test_case(Method::GET, "manage/mcp", "mcp.read" ; "mcp_read")]
+    #[test_case(Method::PUT, "manage/mcp/docs", "mcp.write" ; "mcp_save")]
+    #[test_case(Method::PATCH, "manage/mcp/docs", "mcp.write" ; "mcp_toggle")]
+    #[test_case(Method::DELETE, "manage/mcp/docs", "mcp.write" ; "mcp_remove")]
+    #[test_case(Method::POST, "manage/mcp/docs/reconnect", "mcp.write" ; "mcp_reconnect")]
+    #[test_case(Method::POST, "manage/mcp/docs/auth", "mcp.auth" ; "mcp_sign_in")]
+    #[test_case(Method::DELETE, "manage/mcp/docs/auth", "mcp.auth" ; "mcp_sign_out")]
+    #[test_case(Method::POST, "manage/mcp/docs/auth/abc/finish", "mcp.auth" ; "mcp_sign_in_finish")]
     #[test_case(Method::POST, "manage/logins//finish", UNKNOWN ; "an_empty_login_id")]
     #[test_case(Method::GET, "manage/accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
     #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]

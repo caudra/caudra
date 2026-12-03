@@ -95,13 +95,13 @@ const LOGIN_PANICKED: &str = "a login did not finish";
 /// Who began a login: the hub across a link and whom it acted for, or the
 /// command line or device on the hub's own node.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Owner {
+pub(super) struct Owner {
     hub: Option<String>,
     acting: Option<Acting>,
 }
 
 impl Owner {
-    fn of(principal: &Principal) -> Self {
+    pub(super) fn of(principal: &Principal) -> Self {
         Self {
             hub: match principal {
                 Principal::Hub(caller) => Some(caller.hub.clone()),

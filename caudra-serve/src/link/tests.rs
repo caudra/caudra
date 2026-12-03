@@ -86,6 +86,7 @@ use crate::events::{
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
 use crate::manage::accounts::{self, Accounts};
+use crate::manage::mcp::McpSignIns;
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
 };
@@ -477,6 +478,7 @@ impl TestNode {
                 managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
                 limits: None,
                 model_tests: Arc::default(),
+                mcp_sign_ins: McpSignIns::default(),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (

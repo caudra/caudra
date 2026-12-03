@@ -143,6 +143,7 @@ use link::{HostedSessions, LinkHub, VaultQuota, node_deadlines};
 #[cfg(test)]
 use manage::accounts::AccountSource;
 use manage::accounts::{self, Accounts};
+use manage::mcp::McpSignIns;
 use manage::settings;
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
@@ -829,6 +830,7 @@ impl Server {
             managers: None,
             limits: None,
             model_tests: Arc::default(),
+            mcp_sign_ins: McpSignIns::default(),
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());

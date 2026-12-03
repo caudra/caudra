@@ -42,6 +42,7 @@ use crate::link::{
     RoutingRefusal, Selection,
 };
 use crate::manage::accounts::Accounts;
+use crate::manage::mcp::McpSignIns;
 use crate::manage::models::ModelTests;
 use crate::manage::{self, Managers};
 use crate::projects::{
@@ -418,6 +419,7 @@ pub(crate) struct NodeState {
     /// hub's own node and a policy held as it is.
     pub limits: Option<NodeLimits>,
     pub model_tests: Arc<ModelTests>,
+    pub mcp_sign_ins: McpSignIns,
 }
 
 impl NodeState {
