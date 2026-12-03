@@ -226,6 +226,9 @@ pub(super) type Tenures = BTreeMap<String, Locator>;
 /// code calls it off the runtime's workers.
 pub(crate) struct HubAccountsStore {
     file: PrivateFile,
+    /// Held across each save and what it moves on in memory: the nodes'
+    /// generations and the readings and leases they lost. A lease is noted
+    /// as granted under it too, so neither sees the other half done.
     writing: Mutex<()>,
     /// Moves with each saved change, so each link tells its node again.
     changed: watch::Sender<u64>,
@@ -242,7 +245,22 @@ pub(crate) struct HubAccountsStore {
     grants: Mutex<BTreeMap<(String, Assignment), Grant>>,
     /// The nodes the latest refresh asked that have yet to report.
     awaited: Mutex<Awaited>,
+    #[cfg(test)]
+    pauses: Mutex<Vec<(Pause, Hold)>>,
 }
+
+/// Where a test holds a save or a lease once, to race another against it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pause {
+    /// A change is saved and what it moves on in memory is not yet.
+    Saved,
+    /// A lease is made and not yet noted as granted.
+    Granting,
+}
+
+#[cfg(test)]
+type Hold = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct Awaited {
@@ -290,7 +308,36 @@ impl HubAccountsStore {
             refusals: Mutex::default(),
             grants: Mutex::default(),
             awaited: Mutex::default(),
+            #[cfg(test)]
+            pauses: Mutex::default(),
         })
+    }
+
+    /// Runs `hold` the next time a save or a lease reaches `at`.
+    #[cfg(test)]
+    pub(crate) fn pause_once(&self, at: Pause, hold: impl FnOnce() + Send + 'static) {
+        self.pauses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((at, Box::new(hold)));
+    }
+
+    #[cfg(test)]
+    fn paused(&self, at: Pause) {
+        let hold = {
+            let mut pauses = self.pauses.lock().unwrap_or_else(PoisonError::into_inner);
+            pauses
+                .iter()
+                .position(|(pause, _)| *pause == at)
+                .map(|found| pauses.remove(found).1)
+        };
+        if let Some(hold) = hold {
+            hold();
+        }
+    }
+
+    fn writing(&self) -> MutexGuard<'_, ()> {
+        self.writing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn awaited(&self) -> MutexGuard<'_, Awaited> {
@@ -322,8 +369,21 @@ impl HubAccountsStore {
         self.grants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes that node `id` was lent `assignment` in `tenure` at `now_ms`.
-    fn note_grant(&self, id: &str, assignment: Assignment, tenure: Locator, now_ms: u64) {
+    /// Notes that node `id` was lent `assignment` in `tenure` at `now_ms`,
+    /// unless its accounts moved on from `generation`: answers whether it
+    /// noted it.
+    fn note_grant(
+        &self,
+        id: &str,
+        generation: u64,
+        assignment: Assignment,
+        tenure: Locator,
+        now_ms: u64,
+    ) -> bool {
+        let _writing = self.writing();
+        if self.generation(id) != generation {
+            return false;
+        }
         self.grants().insert(
             (id.to_owned(), assignment),
             Grant {
@@ -331,6 +391,7 @@ impl HubAccountsStore {
                 until_ms: now_ms.saturating_add(LEASE_TERM.as_millis() as u64),
             },
         );
+        true
     }
 
     /// The accounts each node holds a lease of at `now_ms`, of those lent
@@ -580,7 +641,8 @@ impl HubAccountsStore {
     ) -> Result<Option<u64>, StoreError> {
         assigned.sort();
         assigned.dedup();
-        let saved = self.update(|stored| {
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
             if stored.revision != expected {
                 return None;
             }
@@ -592,11 +654,12 @@ impl HubAccountsStore {
         if saved.is_some() {
             self.settle(id, &assigned);
         }
+        self.announce(saved);
         Ok(saved)
     }
 
     /// Moves node `id` on after its accounts became `assigned`, dropping
-    /// the readings and leases of those it lost.
+    /// the readings and leases of those it lost. Runs under `writing`.
     fn settle(&self, id: &str, assigned: &[Assignment]) {
         self.moved_on(id);
         self.readings
@@ -629,7 +692,8 @@ impl HubAccountsStore {
     ) -> Result<Option<u64>, StoreError> {
         let mut stale = false;
         let mut moved = BTreeMap::new();
-        let saved = self.update(|stored| {
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
             moved.clear();
             stale = stored.revision != expected;
             if stale {
@@ -656,6 +720,7 @@ impl HubAccountsStore {
         for (id, accounts) in &moved {
             self.settle(id, accounts);
         }
+        self.announce(saved);
         Ok(Some(saved.unwrap_or(expected)))
     }
 
@@ -671,7 +736,8 @@ impl HubAccountsStore {
     ) -> Result<Option<u64>, StoreError> {
         endpoints.sort();
         endpoints.dedup();
-        let saved = self.update(|stored| {
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
             if stored.revision != expected {
                 return None;
             }
@@ -683,6 +749,7 @@ impl HubAccountsStore {
         if saved.is_some() {
             self.moved_on(id);
         }
+        self.announce(saved);
         Ok(saved)
     }
 
@@ -709,14 +776,18 @@ impl HubAccountsStore {
         if tenure.is_some() && !stale(&self.read()?) {
             return Ok(());
         }
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            stale(stored).then(|| drop(stored.nodes.remove(id)))
+        });
         self.moved_on(id);
         self.readings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(node, _), _| node != id);
         self.grants().retain(|(node, _), _| node != id);
-        self.update(|stored| stale(stored).then(|| drop(stored.nodes.remove(id))))
-            .map(drop)
+        self.announce(saved?);
+        Ok(())
     }
 
     fn read(&self) -> Result<Stored, StoreError> {
@@ -724,12 +795,14 @@ impl HubAccountsStore {
     }
 
     /// Saves what `change` made of the store, with the revision moved on,
-    /// unless it changed nothing, and answers the revision saved.
-    fn update(
+    /// unless it changed nothing, and answers the revision saved. The
+    /// caller holds `writing` until it moved on in memory too, then
+    /// announces the revision.
+    fn save(
         &self,
+        _writing: &MutexGuard<'_, ()>,
         mut change: impl FnMut(&mut Stored) -> Option<()>,
     ) -> Result<Option<u64>, StoreError> {
-        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             let snapshot = self.file.load()?;
             let mut stored = decode(snapshot.data.as_deref())?;
@@ -740,12 +813,21 @@ impl HubAccountsStore {
             let bytes = serde_json::to_vec(&stored).map_err(|_| StoreError::Corrupt)?;
             match self.file.compare_exchange(&snapshot.revision, Some(&bytes)) {
                 Ok(_) => {
-                    self.changed.send_replace(stored.revision);
+                    #[cfg(test)]
+                    self.paused(Pause::Saved);
                     return Ok(Some(stored.revision));
                 }
                 Err(PrivateFileError::Conflict) => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+    }
+
+    /// Wakes each link to tell its node the store at `saved`, when a save
+    /// changed it.
+    fn announce(&self, saved: Option<u64>) {
+        if let Some(revision) = saved {
+            self.changed.send_replace(revision);
         }
     }
 }
@@ -948,7 +1030,7 @@ pub(super) fn lend(
     let refused = |code: &str| LeaseOutcome::Refused {
         code: code.to_owned(),
     };
-    let generation = links.hub_accounts.generation(id);
+    let mut generation = links.hub_accounts.generation(id);
     let (name, tenure) = match may_lend(links, id, provider, account) {
         Ok(lendable) => lendable,
         Err(code) => {
@@ -978,17 +1060,6 @@ pub(super) fn lend(
                 Lent::Failed
             }
         });
-    if links.hub_accounts.generation(id) != generation {
-        let code = match may_lend(links, id, provider, account) {
-            Ok((_, still)) if still == tenure => None,
-            Ok(_) => Some(LEASE_NOT_MANAGING),
-            Err(code) => Some(code),
-        };
-        if let Some(code) = code {
-            tracing::info!(node = %id, %provider, %account, code, "withheld a lease the node lost while it was made");
-            return refused(code);
-        }
-    }
     let grant = match lent {
         Lent::Lease(Lease::Access(tokens)) => LeaseGrant::Access {
             access: LeasedSecret::new(tokens.access),
@@ -1002,17 +1073,29 @@ pub(super) fn lend(
         Lent::SignedOut => return refused(LEASE_SIGNED_OUT),
         Lent::Failed => return refused(LEASE_FAILED),
     };
-    links.hub_accounts.note_grant(
-        id,
-        Assignment {
-            provider: provider.to_owned(),
-            account: name,
-            keyless: false,
-        },
-        tenure.clone(),
-        now_millis(),
-    );
-    LeaseOutcome::Granted { grant, tenure }
+    let lent = Assignment {
+        provider: provider.to_owned(),
+        account: name,
+        keyless: false,
+    };
+    loop {
+        #[cfg(test)]
+        links.hub_accounts.paused(Pause::Granting);
+        if links
+            .hub_accounts
+            .note_grant(id, generation, lent.clone(), tenure.clone(), now_millis())
+        {
+            return LeaseOutcome::Granted { grant, tenure };
+        }
+        generation = links.hub_accounts.generation(id);
+        let code = match may_lend(links, id, provider, account) {
+            Ok((_, still)) if still == tenure => continue,
+            Ok(_) => LEASE_NOT_MANAGING,
+            Err(code) => code,
+        };
+        tracing::info!(node = %id, %provider, %account, code, "withheld a lease the node lost while it was made");
+        return refused(code);
+    }
 }
 
 /// One of the hub's accounts, as a node's page lists it.

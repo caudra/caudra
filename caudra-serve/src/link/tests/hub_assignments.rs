@@ -3,7 +3,9 @@
 //! what a removal takes with it.
 
 use std::env;
-use std::sync::Arc;
+use std::slice;
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
 use caudra_config::providers::ProvidersFile;
@@ -21,7 +23,8 @@ use super::hub_accounts::{
     put, read, store, vault, work, work_name,
 };
 use super::{KIND_FIELD, Rig, TestNode, eventually, now_ms};
-use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, lend, tenures};
+use crate::link::LinkHub;
+use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, Pause, lend, tenures};
 use crate::test_logs::capture_logs;
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
 
@@ -137,6 +140,95 @@ fn nodes(ids: &[&str]) -> Value {
 
 fn outcome(node: &str, outcome: &str, code: Option<&str>) -> (String, String, Option<String>) {
     (node.to_owned(), outcome.to_owned(), code.map(str::to_owned))
+}
+
+/// The nodes that hold a lease of a hub account now.
+fn borrowers(links: &LinkHub) -> Vec<String> {
+    links
+        .hub_accounts
+        .borrowed(&tenures(links).unwrap(), now_ms())
+        .into_keys()
+        .collect()
+}
+
+fn give_work(rig: &Rig, node: &str) -> Reply {
+    change_now(
+        rig,
+        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[node]) }]),
+    )
+}
+
+fn take_work(rig: &Rig, node: &str) -> Reply {
+    change_now(
+        rig,
+        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "remove": nodes(&[node]) }]),
+    )
+}
+
+/// Holds the next save or lease at `at` until the test passes the barrier
+/// twice: once to know it is held, once to let it go.
+fn hold(links: &LinkHub, at: Pause) -> Arc<Barrier> {
+    let barrier = Arc::new(Barrier::new(2));
+    let held = Arc::clone(&barrier);
+    links.hub_accounts.pause_once(at, move || {
+        held.wait();
+        held.wait();
+    });
+    barrier
+}
+
+/// A removal moves its node on before a later change gives the account
+/// back, so the earlier removal never drops the lease the later change let
+/// the node take.
+#[test]
+fn a_removal_settles_before_a_later_change_gives_the_account_back() {
+    let linked = managed(TestNode::local(Arc::default()));
+    vault(&linked.rig);
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    give_work(&linked.rig, &linked.id);
+    let saved = hold(&links, Pause::Saved);
+
+    thread::scope(|scope| {
+        let removal = scope.spawn(|| take_work(&linked.rig, &linked.id));
+        saved.wait();
+        let given_back = scope.spawn(|| {
+            give_work(&linked.rig, &linked.id);
+            lend(&links, &linked.id, SUBSCRIPTION_PROVIDER, WORK, None, None)
+        });
+        saved.wait();
+        removal.join().unwrap();
+        let lent = given_back.join().unwrap();
+        assert!(matches!(lent, LeaseOutcome::Granted { .. }), "{lent:?}");
+    });
+
+    assert_eq!(borrowers(&links), slice::from_ref(&linked.id));
+}
+
+/// A lease made while its account is taken off the node is withheld and
+/// never noted as granted.
+#[test]
+fn a_lease_made_while_its_account_is_taken_off_is_withheld() {
+    let linked = managed(TestNode::local(Arc::default()));
+    vault(&linked.rig);
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    give_work(&linked.rig, &linked.id);
+    let granting = hold(&links, Pause::Granting);
+
+    thread::scope(|scope| {
+        let lease =
+            scope.spawn(|| lend(&links, &linked.id, SUBSCRIPTION_PROVIDER, WORK, None, None));
+        granting.wait();
+        take_work(&linked.rig, &linked.id);
+        granting.wait();
+        assert_eq!(
+            lease.join().unwrap(),
+            LeaseOutcome::Refused {
+                code: LEASE_NOT_ASSIGNED.to_owned()
+            }
+        );
+    });
+
+    assert!(borrowers(&links).is_empty());
 }
 
 /// One change gives two nodes an account in one save, beside what one of
@@ -288,22 +380,12 @@ fn taking_an_account_off_one_node_withdraws_its_lease_and_keeps_the_others() {
         json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&second.id()]) }]),
     );
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
-    let borrowers = || {
-        links
-            .hub_accounts
-            .borrowed(&tenures(&links).unwrap(), now_ms())
-            .into_keys()
-            .collect::<Vec<_>>()
-    };
-    eventually(NEVER_LEASED, || borrowers() == [linked.id.clone()]);
+    eventually(NEVER_LEASED, || borrowers(&links) == [linked.id.clone()]);
 
-    let changed = change_now(
-        &linked.rig,
-        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "remove": nodes(&[&linked.id]) }]),
-    );
+    let changed = take_work(&linked.rig, &linked.id);
 
     assert_eq!(outcomes(&changed), [outcome(&linked.id, REMOVED, None)]);
-    assert!(borrowers().is_empty());
+    assert!(borrowers(&links).is_empty());
     assert_eq!(holding(&changed, &second.id())["accounts"], work());
     let (leases, hub) = (leases(&linked), hub_id(&linked));
     eventually(NEVER_WITHDRAWN, || {
