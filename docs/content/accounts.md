@@ -197,13 +197,13 @@ When the pinned account is spent, or every account is spent on Auto, a card asks
 
 A machine's **Accounts** tab under **Nodes** in [`caudra serve`](/docs/serve/#nodes-in-the-web-ui) shows a card for each provider, on this server or on a node it [manages](/docs/serve/#manage-a-node). The card makes the same changes as `/accounts` in the TUI:
 
-- **Selection** chooses **Auto**, or **Pinned** and the account to pin.
+- **Selection** chooses **Auto**, or **Pinned** and the account to pin. A pin can name an account that is signed in, or a hub's account while its hub lends it.
 - **How Auto chooses** sets the strategy. **Use the quota that resets soonest first** is `drain`, **Keep to my order** is `ordered`, and **Spread use evenly** is `paced`.
-- **When a conversation moves** sets `prefer_below` and `switch_below` in percent left. Each quota bar marks both, and the marks move as you type.
+- **When a conversation moves** sets `prefer_below` and `switch_below` in percent left, with the two handles of the slider or the two fields. Each quota bar marks both, and the marks move as you change them.
 - **Order** moves an account when you drag its handle. From the keyboard, focus the handle, press `Space`, move the account with the arrow keys, and press `Space` again. `Esc` puts it back. Accounts from a hub and keys with no `providers.toml` entry stay below the others, as the TUI lists them.
 - A switch on each saved API key sets its `fallback`.
 
-**Next up** names the account Auto gives a new conversation now. With two or more providers, **Across providers** sets the [order across providers](#across-providers). A bar at the bottom of the page counts the unsaved changes and saves them together. When the accounts changed elsewhere since the page read them, it saves nothing more and offers **Reload**. When the server runs with `--account` or `CAUDRA_ACCOUNT`, the card says that a new selection reaches the server only once it runs without them. Every other change applies at once.
+**Next new session** names the account Auto gives a new session now, and says when that account is out of quota and the session waits for its reset. It ignores limits that apply to one model only. With two or more providers, **Across providers** sets the [order across providers](#across-providers). A bar at the bottom of the page counts the unsaved changes and saves them together, and nothing can be edited while it saves. When the accounts changed elsewhere since the page read them, it saves nothing more, names the providers it already saved, and offers **Reload**. When the server runs with `--account` or `CAUDRA_ACCOUNT`, the card shows the account that process uses and the saved selection, which every other Caudra process on the node uses. The saved selection reaches the server once it runs without them. A new order across providers applies to new sessions, and a running session keeps the one it started with. Every other change applies at once.
 
 ## Configuration
 
