@@ -3,7 +3,7 @@ import { ExternalLinkIcon } from "lucide-react"
 
 import type { GraphClient } from "@/graph/client"
 import { claimValue, confidenceOf, field, fields, plainText, quoteOf, validInterval, webAddress, type ClaimEvidence, type EvidenceItem } from "@/graph/evidence"
-import { nodeName, typeName } from "@/graph/focus"
+import { nodeName, propName, typeName } from "@/graph/focus"
 import type { GraphTarget, Outline, View } from "@/graph/schema"
 import {
   BATCH, CLAIMS, CONFIDENCE, CONTRADICTED_BY, CONTRADICTS, EVIDENCE, FACTS, LINK_EVIDENCE, NO_EVIDENCE, NOT_AT_VIEW, NOTES, OPENS_SOURCE, PICK_EVIDENCE,
@@ -52,7 +52,7 @@ export function EvidencePane({ graph, target, view, scope, outline, id, show }: 
     {facts.kind === "ready" && facts.data.items.length > 0 && <Part title={FACTS}>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
         {facts.data.items.map(fact => <div key={fact.predicate} className="contents">
-          <dt className="text-muted-foreground">{typeName(outline, fact.predicate)}</dt>
+          <dt className="text-muted-foreground">{propName(outline, fact.predicate)}</dt>
           <dd className="break-words">{fact.values.map(value => value.object ?? plainText(value.value)).join(", ")}</dd>
         </div>)}
       </dl>
@@ -103,13 +103,13 @@ function Claim({ item, outline, show }: { item: ClaimEvidence; outline: Outline 
     <dd className="flex flex-wrap gap-1">{ids.map(id => <button key={id} type="button" className="font-mono underline underline-offset-2" onClick={() => show(id)}>{id}</button>)}</dd>
   </>
   const confidence = confidenceOf(claim)
-  return <article className="rounded-md border p-2" aria-label={`${typeName(outline, field(claim, "predicate") ?? "")} ${claimValue(claim)}`}>
+  return <article className="rounded-md border p-2" aria-label={`${propName(outline, field(claim, "predicate") ?? "")} ${claimValue(claim)}`}>
     <div className="flex flex-wrap items-baseline gap-2">
       <span className="font-semibold break-words">{claimValue(claim)}</span>
       <span className="rounded-full border px-1.5 text-xs">{item.state}</span>
       <span className="ml-auto font-mono text-xs text-muted-foreground">{claim.id}</span>
     </div>
-    <p className="text-xs text-muted-foreground">{typeName(outline, field(claim, "predicate") ?? "")}</p>
+    <p className="text-xs text-muted-foreground">{propName(outline, field(claim, "predicate") ?? "")}</p>
     <dl className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5 text-xs">
       {validInterval(claim) && <><dt className="text-muted-foreground">{VALID}</dt><dd>{validInterval(claim)}</dd></>}
       <dt className="text-muted-foreground">{RECEIVED}</dt>

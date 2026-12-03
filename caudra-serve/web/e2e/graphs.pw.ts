@@ -4,7 +4,7 @@ import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { ADD_TO_CHAT, EVIDENCE, FOCUS_CANVAS, GRAPH_PANES_LABEL, OPS, PANE_NAMES, ROWS_LABEL, SEARCH_LABEL } from "../src/graph/graph-words"
+import { ADD_TO_CHAT, EVIDENCE, FOCUS_CANVAS, GRAPH_PANES_LABEL, OPS, PANE_NAMES, ROWS_LABEL, SEARCH_LABEL, VALID_AT, viewSummary } from "../src/graph/graph-words"
 import { startSession } from "./actions"
 import { recordPrompts } from "./annotate"
 import { GRAPH_FILE, GRAPH_PROMPT, GRAPH_REPLY } from "./model"
@@ -23,6 +23,11 @@ const ADA_LINE = 'object "o_ada" "Ada" types "t:local/Person"'
 const NOTE = "Checked with Ada."
 const SOURCE_TITLE = "Team page"
 const SOURCE_URL = "https://example.com/team"
+/** The label the fixture's schema gives `p:local/role`, and Ada's value of it. */
+const ROLE_FACT = { label: "role", id: "p:local/role", value: "engineer" }
+const VALID_DATE = "2025-03-01"
+/** The most height the folded time controls may take on a phone: one row. */
+const FOLDED_TIME_PX = 56
 /** More Tab presses than any control in the tab is away from the one before it. */
 const MOST_TABS = 25
 
@@ -134,5 +139,57 @@ test("the changes pane lists what the working tree changed since the last commit
   await expect(change).toContainText("Bo → Bob")
   await expect(change.getByRole("definition")).toHaveText("Bo → Bob")
   await shoot(page, info, SHOTS, "changes")
+  expect(errors).toEqual([])
+})
+
+test("facts name a prop by the label the schema gives it", async ({ page }, info) => {
+  const { errors } = await graphFlow(page, info, "graph-props")
+  await page.goto(`${new URL(page.url()).pathname}?file=${GRAPH_FILE}`)
+  const view = page.getByTestId("graph-view").filter({ visible: true })
+  const ada = view.getByRole("listbox", { name: ROWS_LABEL, exact: true }).getByRole("option", { name: /Ada/ })
+  await expect(ada).toContainText(`${ROLE_FACT.label}: ${ROLE_FACT.value}`)
+  await ada.click()
+  const evidence = view.getByRole("complementary", { name: EVIDENCE, exact: true })
+  await expect(evidence.getByRole("term").filter({ hasText: ROLE_FACT.label })).toHaveText(ROLE_FACT.label)
+  await expect(evidence).not.toContainText(ROLE_FACT.id)
+  expect(errors).toEqual([])
+})
+
+test("a phone folds the time controls behind one button that names the view, and the address keeps the view", async ({ page }, info) => {
+  const { errors } = await graphFlow(page, info, "graph-time")
+  await page.goto(`${new URL(page.url()).pathname}?file=${GRAPH_FILE}`)
+  const view = page.getByTestId("graph-view").filter({ visible: true })
+  await expect(view.getByRole("listbox", { name: ROWS_LABEL, exact: true }).getByRole("option")).toHaveText([/Acme/, /Ada/, /Bob/])
+
+  const time = view.getByTestId("graph-time")
+  const toggle = time.getByRole("button", { name: viewSummary({}), exact: true })
+  const valid = time.getByLabel(VALID_AT, { exact: true })
+  const phone = info.project.name === "phone"
+  if (phone) {
+    await expect(toggle).toHaveAttribute("aria-expanded", "false")
+    await expect(valid).toBeHidden()
+    expect((await time.boundingBox())!.height).toBeLessThanOrEqual(FOLDED_TIME_PX)
+    await shoot(page, info, SHOTS, "time-folded")
+    await toggle.focus()
+    await page.keyboard.press("Enter")
+    await expect(toggle).toHaveAttribute("aria-expanded", "true")
+  } else {
+    await expect(toggle).toBeHidden()
+  }
+  await expect(valid).toBeVisible()
+  await valid.fill(VALID_DATE)
+  const summary = time.getByRole("button", { name: viewSummary({ valid: VALID_DATE }), exact: true })
+  await expect.poll(() => new URL(page.url()).searchParams.get("graph")).toContain(VALID_DATE)
+  await shoot(page, info, SHOTS, "time")
+  if (phone) {
+    await valid.focus()
+    await page.keyboard.press("Escape")
+    await expect(summary).toBeFocused()
+    await expect(valid).toBeHidden()
+  }
+
+  await page.reload()
+  await expect(valid).toHaveValue(VALID_DATE)
+  if (phone) await expect(summary).toBeVisible()
   expect(errors).toEqual([])
 })

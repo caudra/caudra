@@ -10,7 +10,7 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { workbenchClient } from "@/workbench/client"
 import GraphView from "./graph-view"
 import {
-  ADD_TO_CHAT, AGAINST_LINK, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, OPEN_AS_TEXT, PANE_NAMES, ROWS_LABEL, SEARCH_LABEL,
+  ADD_TO_CHAT, AGAINST_LINK, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, OPEN_AS_TEXT, PANE_NAMES, ROWS_LABEL, SEARCH_LABEL, viewSummary,
 } from "./graph-words"
 
 const golden: Record<string, unknown> = await Bun.file(new URL("../../client/src/graph/fixtures/golden.json", import.meta.url)).json()
@@ -147,6 +147,8 @@ test("Enter on a hit selects it, focuses it and shows its evidence", async () =>
   expect(evidence).toContain("Ada is an engineer")
   expect(evidence).toContain("Checked with Ada.")
   expect(evidence).toContain("Team page")
+  expect([...host.querySelectorAll("[data-testid=graph-evidence] dt")].map(term => term.textContent)).toContain("role")
+  expect(evidence).not.toContain("p:local/role")
   expect(linkState()).toMatchObject({ tab: TAB, pane: "focus", selected: [ADA], focus: ADA })
 })
 
@@ -186,6 +188,21 @@ test("every read passes the view the time controls set", async () => {
   expect(sent.filter(read => read.route === "outline").at(-1)?.body.view).toEqual({ valid_at: "2025-03-01" })
   expect(sent.filter(read => read.route === "rows").at(-1)?.body.view).toEqual({ valid_at: "2025-03-01" })
   expect(linkState()?.valid).toBe("2025-03-01")
+})
+
+test("one button names the view and folds the time controls, and Escape folds them back onto it", async () => {
+  const { host } = await shown()
+  const toggle = button(host, viewSummary({}))
+  const controls = host.querySelector<HTMLElement>(`#${CSS.escape(toggle.getAttribute("aria-controls")!)}`)!
+  expect(toggle.getAttribute("aria-expanded")).toBe("false")
+  expect(controls.tagName).toBe("FIELDSET")
+  await act(async () => toggle.click())
+  expect(toggle.getAttribute("aria-expanded")).toBe("true")
+  await type(controls.querySelector<HTMLInputElement>("input[type=date]")!, "2025-03-01")
+  expect(toggle.textContent).toBe(viewSummary({ valid: "2025-03-01" }))
+  await press(controls.querySelector("input[type=date]")!, "Escape")
+  expect(toggle.getAttribute("aria-expanded")).toBe("false")
+  expect(document.activeElement).toBe(toggle)
 })
 
 test("the table is a listbox the arrows move through, and Enter focuses the row", async () => {
