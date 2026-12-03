@@ -6,6 +6,7 @@ mod diffs;
 mod download;
 mod files;
 mod git;
+mod graphs;
 pub(crate) mod intel;
 mod merges;
 mod overview;
@@ -27,6 +28,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use caudra_agent::code::graph::protocol::{Focus, Paths, Rows, Search};
 use caudra_agent::code::sheet::MAX_ENGINE_BYTES;
 use caudra_config::LinkService;
 use caudra_files::fs::confined::{self, MAX_DRAWING_BYTES, MAX_FILE_BYTES, Root};
@@ -182,11 +184,15 @@ impl From<ProjectError> for ApiError {
 impl From<ScmError> for ApiError {
     fn from(error: ScmError) -> Self {
         let status = match error {
-            ScmError::TooLarge | ScmError::TooLargeToCompare => StatusCode::PAYLOAD_TOO_LARGE,
+            ScmError::TooLarge
+            | ScmError::ObjectTooLarge
+            | ScmError::TooLargeToCompare
+            | ScmError::MemoryLimit(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) | ScmError::NoSuchPath(_) => {
                 StatusCode::NOT_FOUND
             }
             ScmError::InvalidRevision(_) | ScmError::NotAFolder(_) => StatusCode::BAD_REQUEST,
+            ScmError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         };
         Self::new(status, error)
@@ -399,6 +405,36 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/typst", get(typst::preview))
         .route("/worktrees/{id}/typst/templates", get(typst::templates))
         .route("/worktrees/{id}/typst/plan", get(typst::plan_document))
+        .route("/worktrees/{id}/graph/revisions", get(graphs::revisions))
+        .route(
+            "/worktrees/{id}/graph/outline",
+            post(graphs::read::<graphs::OutlineAsk>),
+        )
+        .route("/worktrees/{id}/graph/rows", post(graphs::read::<Rows>))
+        .route("/worktrees/{id}/graph/search", post(graphs::read::<Search>))
+        .route("/worktrees/{id}/graph/focus", post(graphs::read::<Focus>))
+        .route("/worktrees/{id}/graph/routes", post(graphs::read::<Paths>))
+        .route(
+            "/worktrees/{id}/graph/records",
+            post(graphs::read::<graphs::RecordsAsk>),
+        )
+        .route(
+            "/worktrees/{id}/graph/facts",
+            post(graphs::read::<graphs::FactsAsk>),
+        )
+        .route(
+            "/worktrees/{id}/graph/evidence",
+            post(graphs::read::<graphs::EvidenceAsk>),
+        )
+        .route(
+            "/worktrees/{id}/graph/batches",
+            post(graphs::read::<graphs::BatchesAsk>),
+        )
+        .route(
+            "/worktrees/{id}/graph/attachment",
+            post(graphs::read::<graphs::AttachAsk>),
+        )
+        .route("/worktrees/{id}/graph/diff", post(graphs::diff))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 

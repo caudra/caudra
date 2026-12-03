@@ -1,0 +1,569 @@
+//! The git engine as the `caudra` binary runs it, the only place its limits hold: the engine's
+//! own tests run it in their own process. The binary's engines read objects without gix's
+//! allocation limit, as gix 0.92 does, so only the engine's own limits bound them.
+#![cfg(debug_assertions)]
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::iter;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use caudra_agent::tools::ToolContext;
+use caudra_agent::tools::native::drawing::DrawingTool;
+#[cfg(target_os = "linux")]
+use caudra_agent::tools::registry::ToolFailure;
+use caudra_agent::tools::registry::{Tool, ToolInvocation};
+use caudra_agent::tools::test_support::stub_ctx;
+use caudra_agent::{AgentMode, CancelToken};
+use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
+use caudra_files::scm::engine::{
+    Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, REPOSITORY_CHANGED,
+    WALK_LIMITS, start_from,
+};
+use caudra_files::scm::repo::{HISTORY_PAGE_LIMIT, Repo, ScmError};
+use gix::ObjectId;
+use gix::object::Kind;
+use gix::objs::Write as _;
+use serde_json::json;
+use tempfile::TempDir;
+use test_case::test_case;
+use workcell_git::MAX_DELTA_CHAIN;
+#[cfg(unix)]
+use workcell_git::OpenError;
+use workcell_git::testing::{Link, write_pack};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
+const MEBIBYTE: u64 = 1024 * 1024;
+const TIP: &[u8] = b"tip";
+#[cfg(target_os = "linux")]
+const LINK: &[u8] = b"link";
+/// Doublings that swell [`LINK`] to 32 MiB, which takes a few milliseconds to copy.
+#[cfg(target_os = "linux")]
+const SWOLLEN_DOUBLINGS: usize = 23;
+const OBJECTS: &str = "objects";
+/// The file, in the object directory, that names the other object directories a repository
+/// borrows from.
+const ALTERNATES: &str = "info/alternates";
+#[cfg(unix)]
+const MKFIFO: &str = "mkfifo";
+/// An alternates file four times what [`SMALL`] lets the engine hold.
+#[cfg(target_os = "linux")]
+const OVERSIZED_ALTERNATES: u64 = 4 * SMALL_MEBIBYTES * MEBIBYTE;
+const SMALL_BASE: u64 = 1024;
+const SMALL_MEBIBYTES: u64 = 256;
+/// A memory cap a test reaches in a moment.
+const SMALL: Limits = Limits {
+    time: INTERACTIVE_LIMITS.time,
+    memory: SMALL_MEBIBYTES * MEBIBYTE,
+};
+/// A base twice what [`SMALL`] lets the engine hold.
+const HUGE_BASE: u64 = 2 * SMALL_MEBIBYTES * MEBIBYTE;
+const SHORT: Limits = Limits {
+    time: Duration::from_secs(1),
+    memory: INTERACTIVE_LIMITS.memory,
+};
+/// How long past its time limit a job may take to be refused, its start included.
+const TIME_LIMIT_GRACE: Duration = Duration::from_secs(1);
+/// How long a stopped job may take to end its engine: far less than its time limit.
+const PROMPTLY: Duration = Duration::from_secs(5);
+/// Jobs started at once: twice the engines that may run.
+const FLOOD: usize = 2 * MAX_ENGINES;
+/// How much more of its memory the asking process may hold at its peak once the engine is
+/// refused: far less than [`HUGE_BASE`].
+#[cfg(target_os = "linux")]
+const PARENT_GROWTH: u64 = 64 * MEBIBYTE;
+/// Set in this test binary's environment when it runs as the child of
+/// [`the_engine_keeps_only_the_global_git_configuration_of_the_environment`].
+const ENVIRONMENT_MARKER: &str = "CAUDRA_TEST_GIT_ENGINE_ENVIRONMENT";
+const ENVIRONMENT_TEST: &str =
+    "the_engine_keeps_only_the_global_git_configuration_of_the_environment";
+/// Variables the asking process sets, with the value each, only the first two of which reach
+/// the engine.
+const GIT_VARIABLES: [(&str, &str); 4] = [
+    ("GIT_CONFIG_GLOBAL", "/nonexistent/gitconfig"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_DIR", "/nonexistent/git"),
+    ("GIT_CONFIG_COUNT", "0"),
+];
+const KEPT_GIT_VARIABLES: [&str; 2] = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"];
+const GIT_PREFIX: &str = "GIT_";
+const STANDARD_STREAMS: [&str; 3] = ["0", "1", "2"];
+#[cfg(target_os = "linux")]
+const PEAK_FIELD: &str = "VmHWM:";
+#[cfg(target_os = "linux")]
+const KIBIBYTE: u64 = 1024;
+const GRAPH: &str = "people.cgraph";
+const TEXT: &str = "notes.txt";
+const DRAWING: &str = "flow.excalidraw";
+const DRAWN: &str = r#"{"type":"excalidraw","elements":[]}"#;
+const DIFF: &str = "diff";
+const HEAD: &str = "HEAD";
+const FILE_MODE: &str = "100644";
+const SIGNATURES: &str =
+    "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
+
+fn engine(limits: Limits) -> Engine {
+    Engine::Binary(PathBuf::from(BINARY), limits)
+}
+
+/// The binary's engine with its memory capped as macOS caps it, in mimalloc's arena with no data
+/// limit, so that cap is proved where these tests run.
+#[cfg(target_os = "linux")]
+fn arena(limits: Limits) -> Engine {
+    Engine::Arena(PathBuf::from(BINARY), limits)
+}
+
+/// A repository whose objects hold a pack of `chain` over a zero blob of `base_size` bytes, the
+/// id of the blob its last link rebuilds, and the places it was approved to read objects from.
+struct Packed {
+    _dir: TempDir,
+    objects: PathBuf,
+    repo: Repo,
+    tip: String,
+    approved: Vec<PathBuf>,
+}
+
+impl Packed {
+    fn new(base_size: u64, chain: &[Link]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = gix::init(dir.path()).unwrap().git_dir().join(OBJECTS);
+        let tip = write_pack(&objects, base_size, chain).to_string();
+        let repo = Repo::discover(dir.path()).unwrap();
+        let approved = engine(INTERACTIVE_LIMITS)
+            .object_sources(&repo, &never)
+            .unwrap();
+        Self {
+            _dir: dir,
+            objects,
+            repo,
+            tip,
+            approved,
+        }
+    }
+
+    fn read(&self, engine: &Engine) -> Result<Vec<u8>, ScmError> {
+        engine.blob(&self.repo, &self.approved, &self.tip, &never)
+    }
+
+    fn alternates(&self) -> PathBuf {
+        self.objects.join(ALTERNATES)
+    }
+}
+
+/// A repository whose `HEAD` holds [`DRAWING`] as a blob that a delta rebuilds over a zero base
+/// of `base_size` bytes, with a drawing in its worktree, for the agent's `drawing` tool to diff
+/// against `HEAD` through the binary's engine.
+struct Drawn {
+    dir: TempDir,
+}
+
+impl Drawn {
+    fn new(base_size: u64, chain: &[Link]) -> Self {
+        start_from(PathBuf::from(BINARY), SMALL);
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let blob = write_pack(&repo.git_dir().join(OBJECTS), base_size, chain);
+        let mut tree = format!("{FILE_MODE} {DRAWING}\0").into_bytes();
+        tree.extend(blob.as_bytes());
+        let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+        let commit = format!("tree {tree}\n{SIGNATURES}\n\ndrawn\n");
+        let commit = repo
+            .objects
+            .write_buf(Kind::Commit, commit.as_bytes())
+            .unwrap();
+        fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+        fs::write(dir.path().join(DRAWING), DRAWN).unwrap();
+        Self { dir }
+    }
+
+    fn call(&self) -> Box<dyn ToolInvocation> {
+        let path = self.dir.path().join(DRAWING);
+        DrawingTool
+            .parse(&json!({"action": DIFF, "path": path}))
+            .unwrap()
+    }
+}
+
+/// A chain the engine takes a while to rebuild: [`LINK`] doubled to [`SWOLLEN_DOUBLINGS`] times
+/// its size and back, over and over, up to [`MAX_DELTA_CHAIN`] links, ending in [`TIP`].
+#[cfg(target_os = "linux")]
+fn slow_chain() -> Vec<Link> {
+    let swell =
+        iter::once(Link::Insert(LINK)).chain(iter::repeat_n(Link::Double, SWOLLEN_DOUBLINGS));
+    let mut chain: Vec<_> = swell.cycle().take(MAX_DELTA_CHAIN as usize - 1).collect();
+    chain.push(Link::Insert(TIP));
+    chain
+}
+
+/// A session's context for a tool call that `cancel` stops.
+fn context(cancel: CancelToken) -> ToolContext {
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.cancel = cancel;
+    ctx
+}
+
+fn never() -> bool {
+    false
+}
+
+/// The children of this process, those ended but not yet waited for included.
+#[cfg(target_os = "linux")]
+fn children() -> usize {
+    fs::read_dir("/proc/self/task")
+        .unwrap()
+        .map(|task| fs::read_to_string(task.unwrap().path().join("children")).unwrap_or_default())
+        .map(|children| children.split_whitespace().count())
+        .sum()
+}
+
+/// The most memory this process has held at once.
+#[cfg(target_os = "linux")]
+fn peak_memory() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status
+        .lines()
+        .find(|line| line.starts_with(PEAK_FIELD))
+        .unwrap();
+    let kibibytes: u64 = line[PEAK_FIELD.len()..]
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .unwrap();
+    kibibytes * KIBIBYTE
+}
+
+#[test_case(engine(INTERACTIVE_LIMITS) ; "as_this_system_caps_it")]
+#[cfg_attr(target_os = "linux", test_case(arena(INTERACTIVE_LIMITS) ; "as_macos_caps_it"))]
+fn a_blob_reads_through_the_binarys_engine(engine: Engine) {
+    assert_eq!(
+        Packed::new(SMALL_BASE, &[Link::Insert(TIP)])
+            .read(&engine)
+            .unwrap(),
+        TIP
+    );
+}
+
+/// A small blob stored as a delta over a base past the memory cap ends the engine that rebuilds
+/// it, never the process that asked, which goes on to start the next.
+#[test_case(engine(SMALL) ; "as_this_system_caps_it")]
+#[cfg_attr(target_os = "linux", test_case(arena(SMALL) ; "as_macos_caps_it"))]
+fn a_blob_rebuilt_past_the_memory_cap_is_refused(engine: Engine) {
+    let packed = Packed::new(HUGE_BASE, &[Link::Insert(TIP)]);
+    #[cfg(target_os = "linux")]
+    let peak = peak_memory();
+    let read = packed.read(&engine);
+    assert!(
+        matches!(read, Err(ScmError::MemoryLimit(SMALL_MEBIBYTES))),
+        "{read:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+    engine.noop().unwrap();
+}
+
+#[test]
+fn a_blob_past_the_longest_delta_chain_is_refused_before_it_is_rebuilt() {
+    let chain = vec![Link::Insert(TIP); MAX_DELTA_CHAIN as usize + 1];
+    assert!(matches!(
+        Packed::new(SMALL_BASE, &chain).read(&engine(INTERACTIVE_LIMITS)),
+        Err(ScmError::DeltaChainTooLong)
+    ));
+}
+
+/// A repository whose `HEAD` holds `bytes` as the file `name`, and that commit's id.
+fn committed(name: &str, bytes: &[u8]) -> (TempDir, ObjectId) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let blob = repo.objects.write_buf(Kind::Blob, bytes).unwrap();
+    let mut tree = format!("{FILE_MODE} {name}\0").into_bytes();
+    tree.extend(blob.as_bytes());
+    let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+    let commit = format!("tree {tree}\n{SIGNATURES}\n\ncommitted\n");
+    let commit = repo
+        .objects
+        .write_buf(Kind::Commit, commit.as_bytes())
+        .unwrap();
+    fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+    (dir, commit)
+}
+
+/// A file at a revision reads through the binary's engine, held to an interactive read's limits,
+/// up to the limit of its kind: a `.cgraph` graph's, which is past any other file's.
+#[test_case(GRAPH, MAX_GRAPH_BYTES => true ; "a_graph_at_its_limit")]
+#[test_case(GRAPH, MAX_GRAPH_BYTES + 1 => false ; "a_graph_past_its_limit")]
+#[test_case(TEXT, MAX_FILE_BYTES => true ; "a_file_at_its_limit")]
+#[test_case(TEXT, MAX_FILE_BYTES + 1 => false ; "a_file_past_its_limit")]
+fn a_file_at_a_revision_reads_up_to_the_limit_of_its_kind(name: &str, size: u64) -> bool {
+    let (dir, _) = committed(name, &vec![b'a'; size as usize]);
+    let engine = engine(INTERACTIVE_LIMITS);
+    let repository = engine.locate(dir.path(), &never).unwrap();
+    match engine.revision_bytes(&repository, HEAD, name, &never) {
+        Ok(bytes) => bytes.map(|bytes| bytes.len() as u64) == Some(size),
+        Err(ScmError::TooLarge) => false,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+#[test]
+fn a_files_history_is_walked_in_the_binarys_engine() {
+    let (dir, commit) = committed(GRAPH, TIP);
+    let engine = engine(WALK_LIMITS);
+    let repository = engine.locate(dir.path(), &never).unwrap();
+    let log = engine
+        .file_log(&repository, GRAPH, 0, HISTORY_PAGE_LIMIT, &never)
+        .unwrap();
+    let ids: Vec<String> = log
+        .revisions
+        .into_iter()
+        .map(|revision| revision.commit.id)
+        .collect();
+    assert_eq!(ids, [commit.to_string()]);
+    assert_eq!(log.next, None);
+}
+
+/// The agent's diff of a drawing against a revision whose blob rebuilds past the memory cap is
+/// refused with that cap, and the asking process, which never held the base, starts the next
+/// engine.
+#[test]
+fn a_drawing_diff_against_a_revision_rebuilt_past_the_memory_cap_is_refused() {
+    let drawn = Drawn::new(HUGE_BASE, &[Link::Insert(TIP)]);
+    #[cfg(target_os = "linux")]
+    let peak = peak_memory();
+    let refused = smol::block_on(drawn.call().execute(&context(CancelToken::none())));
+    assert_eq!(
+        refused.output.unwrap_err(),
+        ScmError::MemoryLimit(SMALL_MEBIBYTES).to_string()
+    );
+    #[cfg(target_os = "linux")]
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+    Engine::current().noop().unwrap();
+}
+
+/// A diff cancelled while the engine reads the drawing's revision, before or after the call's
+/// object stores were approved, ends that engine at once and waits for it. The revision takes
+/// the engine a while to rebuild through a long chain of deltas.
+#[cfg(target_os = "linux")]
+#[test_case(false ; "before_its_object_stores_were_approved")]
+#[test_case(true ; "once_its_object_stores_were_approved")]
+fn a_cancelled_drawing_diff_ends_its_engine_at_once(approved_first: bool) {
+    let drawn = Drawn::new(SMALL_BASE, &slow_chain());
+    let (trigger, cancel) = CancelToken::new();
+    let ctx = context(cancel);
+    let call = drawn.call();
+    if approved_first {
+        smol::block_on(call.preflight(&ctx)).unwrap();
+    }
+    let ended = AtomicBool::new(false);
+    let (refused, cancelled) = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while children() == 0 && !ended.load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            trigger.cancel();
+            Instant::now()
+        });
+        let refused = smol::block_on(call.execute(&ctx));
+        ended.store(true, Ordering::Relaxed);
+        (refused, watcher.join().unwrap())
+    });
+    assert_eq!(refused.failure, Some(ToolFailure::Cancelled));
+    assert_eq!(refused.output.unwrap_err(), ScmError::Cancelled.to_string());
+    assert!(cancelled.elapsed() < PROMPTLY, "{:?}", cancelled.elapsed());
+    assert_eq!(children(), 0);
+}
+
+/// A repository that borrows objects from another store since its stores were approved is
+/// refused, though the store it borrows from now holds no object of its own.
+#[test]
+fn an_object_store_added_after_approval_is_refused() {
+    let packed = Packed::new(SMALL_BASE, &[Link::Insert(TIP)]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(
+        packed.alternates(),
+        elsewhere.path().as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    assert!(matches!(
+        packed.read(&engine(INTERACTIVE_LIMITS)),
+        Err(ScmError::Read(why)) if why == REPOSITORY_CHANGED
+    ));
+}
+
+/// An alternates file that is a FIFO no one writes is refused before the engine opens the
+/// repository, so neither the engine nor the process that asked waits on it.
+#[cfg(unix)]
+#[test]
+fn alternates_that_are_a_fifo_are_refused_at_once() {
+    let packed = Packed::new(SMALL_BASE, &[Link::Insert(TIP)]);
+    let made = Command::new(MKFIFO)
+        .arg(packed.alternates())
+        .status()
+        .unwrap();
+    assert!(made.success(), "{made}");
+    let expected = OpenError::NotRegularFile(packed.alternates()).to_string();
+    let engine = engine(SHORT);
+    let started = Instant::now();
+    let sources = engine.object_sources(&packed.repo, &never);
+    let read = packed.read(&engine);
+    for refused in [sources.map(drop), read.map(drop)] {
+        assert!(
+            matches!(&refused, Err(ScmError::Read(why)) if *why == expected),
+            "{refused:?}"
+        );
+    }
+    assert!(started.elapsed() < SHORT.time, "{:?}", started.elapsed());
+}
+
+/// An alternates file past the memory cap ends the engine that reads it, never swelling the
+/// process that asked.
+#[cfg(target_os = "linux")]
+#[test]
+fn alternates_past_the_memory_cap_never_reach_the_asking_process() {
+    let packed = Packed::new(SMALL_BASE, &[Link::Insert(TIP)]);
+    File::create(packed.alternates())
+        .unwrap()
+        .set_len(OVERSIZED_ALTERNATES)
+        .unwrap();
+    let engine = engine(SMALL);
+    let peak = peak_memory();
+    assert!(engine.object_sources(&packed.repo, &never).is_err());
+    assert!(packed.read(&engine).is_err());
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+}
+
+#[test]
+fn a_job_past_its_time_limit_is_refused_within_a_second_of_it() {
+    let started = Instant::now();
+    assert!(matches!(
+        engine(SHORT).spin(Class::Interactive, &never),
+        Err(ScmError::TimeLimit(seconds)) if seconds == SHORT.time.as_secs()
+    ));
+    assert!(
+        started.elapsed() < SHORT.time + TIME_LIMIT_GRACE,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A request for an interactive job that asks for a merge's limits is held to an interactive
+/// job's, which the engine tells from the job it reads.
+#[test]
+fn a_request_asking_past_its_jobs_class_is_held_to_the_class() {
+    let held = engine(INTERACTIVE_LIMITS)
+        .confined(&MERGE_LIMITS)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (held.time, held.memory),
+        (INTERACTIVE_LIMITS.time, INTERACTIVE_LIMITS.memory)
+    );
+}
+
+/// Twice as many jobs as engines may run, interactive and walks, never run more engines at once
+/// than that. Each job either runs to its time limit or is refused as busy, and every engine is
+/// waited for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_flood_of_jobs_runs_no_more_engines_at_once_than_it_may() {
+    let most = Mutex::new(0);
+    let refusals = thread::scope(|scope| {
+        let jobs: Vec<_> = (0..FLOOD)
+            .map(|job| {
+                let class = match job % 2 {
+                    0 => Class::Interactive,
+                    _ => Class::Walk,
+                };
+                scope.spawn(move || engine(SHORT).spin(class, &never).unwrap_err())
+            })
+            .collect();
+        while !jobs.iter().all(|job| job.is_finished()) {
+            let mut most = most.lock().unwrap();
+            *most = children().max(*most);
+        }
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let most = most.into_inner().unwrap();
+    assert!((1..=MAX_ENGINES).contains(&most), "{most}");
+    for refusal in refusals {
+        assert!(
+            matches!(refusal, ScmError::TimeLimit(_) | ScmError::Busy),
+            "{refusal}"
+        );
+    }
+    assert_eq!(children(), 0);
+}
+
+/// A job stopped while its engine computes ends that engine at once and waits for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stopped_job_ends_its_engine_at_once() {
+    let stopped = Mutex::new(None);
+    let stop = || {
+        let mut stopped = stopped.lock().unwrap();
+        if stopped.is_none() && children() > 0 {
+            *stopped = Some(Instant::now());
+        }
+        stopped.is_some()
+    };
+    assert!(matches!(
+        engine(INTERACTIVE_LIMITS).spin(Class::Interactive, &stop),
+        Err(ScmError::Cancelled)
+    ));
+    let stopped = stopped.into_inner().unwrap().unwrap();
+    assert!(stopped.elapsed() < PROMPTLY, "{:?}", stopped.elapsed());
+    assert_eq!(children(), 0);
+}
+
+/// The engine starts with none of the asking process's `GIT_*` variables but those naming the
+/// global configuration. This test runs itself again as a child with those variables set, so
+/// this process never writes its own environment.
+#[test]
+fn the_engine_keeps_only_the_global_git_configuration_of_the_environment() {
+    if env::var_os(ENVIRONMENT_MARKER).is_none() {
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", ENVIRONMENT_TEST, "--nocapture"])
+            .env(ENVIRONMENT_MARKER, "1")
+            .envs(GIT_VARIABLES)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+        return;
+    }
+    let git: HashSet<String> = engine(INTERACTIVE_LIMITS)
+        .environment()
+        .unwrap()
+        .into_iter()
+        .filter(|name| name.starts_with(GIT_PREFIX))
+        .collect();
+    assert_eq!(git, KEPT_GIT_VARIABLES.map(str::to_owned).into());
+}
+
+/// A descriptor this process holds without close-on-exec, as one a library opened carelessly
+/// is, never stays open in the engine.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_engine_holds_no_descriptor_but_its_standard_streams() {
+    let inherited = File::open(BINARY).unwrap();
+    // SAFETY: clears the close-on-exec flag of a descriptor `inherited` owns for the whole call.
+    let cleared = unsafe { libc::fcntl(inherited.as_raw_fd(), libc::F_SETFD, 0) };
+    assert_eq!(cleared, 0);
+    assert_eq!(
+        engine(INTERACTIVE_LIMITS).descriptors().unwrap(),
+        STANDARD_STREAMS
+    );
+}

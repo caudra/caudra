@@ -6,7 +6,7 @@ import { SESSION_FIELD } from "@/media/source"
 import { instancePath } from "@/nodes/routing"
 
 /** The kinds of stored version the node tells the changes between. */
-export type SummaryKind = "drawing" | "workbook"
+export type SummaryKind = "drawing" | "workbook" | "graph"
 /** The most changes a card lists before it counts the rest. */
 export const CARD_SUMMARY_LINES = 3
 const SUMMARY_ROUTE = "/summary"

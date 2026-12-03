@@ -132,6 +132,16 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
             "camera": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0},
             "text": "Changed flow.excalidraw: 2 added, 2 updated."
         }}),
+        json!({"Graph": {
+            "action": "patch", "path": "/project/deps.cgraph",
+            "media": {"sha256": STORED_HASH, "bytes": 5},
+            "before_media": {"sha256": EARLIER_HASH, "bytes": 5},
+            "size": {"nodes": 2, "links": 1, "claims": 0},
+            "changes": {"changed": 1, "added": 2, "removed": 0, "manifest": 0},
+            "problems": ["o_app: types names t:software/Missing, which no type declares"],
+            "more_problems": 2,
+            "text": "{\"path\":\"deps.cgraph\",\"written\":[\"o_serde\"]}"
+        }}),
         json!({"Typst": {
             "action": "compile", "path": "/project/report.typ",
             "written": ["/project/report.pdf"],
@@ -249,6 +259,7 @@ pub(crate) fn variant(output: &ToolOutput) -> &'static str {
         ToolOutput::HtmlRender { .. } => "HtmlRender",
         ToolOutput::Sheet(_) => "Sheet",
         ToolOutput::Drawing(_) => "Drawing",
+        ToolOutput::Graph(_) => "Graph",
         ToolOutput::Typst(_) => "Typst",
         ToolOutput::Pdf(_) => "Pdf",
         ToolOutput::Docs(_) => "Docs",

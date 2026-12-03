@@ -65,7 +65,7 @@ const MICROS_PER_MILLI: u64 = 1_000;
 const RUNNING: &str = "running";
 const TYPE_ERROR: &str = "TypeError";
 const ERROR: &str = "Error";
-const CALL_LIMIT: &str = "this run reached its limit of host calls; continue in another run, keeping what you need with store()";
+const CALL_LIMIT: &str = "This run made as many host calls as one run may. Batch the work into fewer calls. Pass a whole list where a call takes one, such as every id to one `graph.get(g, ids)` and every op to one `graph.patch(g, ops)`. Continue in another run, keeping what you need with `store()`.";
 const NEVER_SETTLES: &str =
     "the snippet awaits a promise nothing will settle, so it can never finish";
 const INTERRUPTED: &str =
@@ -958,7 +958,7 @@ fn limit(termination: Termination) -> String {
             MEMORY_BYTES / BYTES_PER_MIB
         ),
         Termination::HostCallCap => {
-            "The snippet kept making host calls past its limit and was stopped.".to_owned()
+            "The snippet kept making host calls past its limit and was stopped. Batch the work into fewer calls.".to_owned()
         }
         Termination::StackOverflow => "The snippet recursed too deeply and was stopped.".to_owned(),
         Termination::Host(reason) => reason,

@@ -248,7 +248,7 @@ impl Linked {
         self.admitted(selection, selection.session.is_some())
     }
 
-    fn serving_instance(&self, instance: &str) -> Result<&Attached, RoutingRefusal> {
+    pub(super) fn serving_instance(&self, instance: &str) -> Result<&Attached, RoutingRefusal> {
         let instance = Locator::parse(instance).map_err(|_| RoutingRefusal::UnknownInstance)?;
         self.serving()
             .find(|attached| attached.instance == instance)

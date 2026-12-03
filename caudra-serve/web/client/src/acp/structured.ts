@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { documentSchema, drawingOutputSchema, htmlRenderSchema, sheetOutputSchema, storedMediaSchema } from "../media/schema"
+import { documentSchema, drawingOutputSchema, graphOutputSchema, htmlRenderSchema, sheetOutputSchema, storedMediaSchema } from "../media/schema"
 import { commissionStateSchema } from "@/inbox/api"
 import { taskOutputSchema } from "@/acp/tasks"
 
@@ -193,6 +193,7 @@ export const toolOutputSchema = z.union([
   z.strictObject({ HtmlRender: htmlRenderSchema }),
   z.strictObject({ Sheet: sheetOutputSchema }),
   z.strictObject({ Drawing: drawingOutputSchema }),
+  z.strictObject({ Graph: graphOutputSchema }),
   z.strictObject({ Typst: typstOutputSchema }),
   z.strictObject({ Pdf: pdfOutputSchema }),
   z.strictObject({ Docs: docsOutputSchema }),

@@ -1,6 +1,7 @@
 import type { ArtifactChoice } from "@/media/artifacts"
 import type { TokenStorage } from "@/store/shell"
 import { mediaHashSchema } from "@/media/schema"
+import { parseGraphLink, type GraphAddress } from "@/graph/link"
 
 export const PANEL_IDS = ["files", "changes", "preview", "tasks", "docs"] as const
 export type PanelId = (typeof PANEL_IDS)[number]
@@ -33,6 +34,8 @@ export interface PanelSearch extends SearchLink, ArtifactChoice {
    * which carries sign-in codes. */
   doc?: string
   section?: string
+  /** What the graph tab with the keyboard shows. */
+  graph?: GraphAddress
 }
 export interface SessionLayout {
   panel: PanelSelection
@@ -64,6 +67,8 @@ export function panelSearch(search: Record<string, unknown>): PanelSearch {
     if (value) result[key] = value
   }
   if (result.diff !== undefined && isFlag(search.staged)) result.staged = true
+  const graph = parseGraphLink(search.graph)
+  if (graph) result.graph = graph
   const query = linkText(search.search)
   if (!query) return result
   result.search = query

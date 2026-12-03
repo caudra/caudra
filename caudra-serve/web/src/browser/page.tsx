@@ -12,7 +12,6 @@ import {
   NetworkIcon,
   RotateCwIcon,
   ScanIcon,
-  ShieldIcon,
   SquareIcon,
   SquareTerminalIcon,
   Undo2Icon,
@@ -40,17 +39,21 @@ import { Control } from "./control"
 import { fallbackText } from "./dom-messages"
 import { receiveGrab, selectionContext } from "./grab"
 import { ActionItem, BrowserMenu, type MenuAction } from "./menu"
-import { INCOGNITO, blockedLabel, installing } from "./model"
+import { INCOGNITO, installing } from "./model"
 import { groupPorts, PortSections, useBrowserProject } from "./ports"
 import { ProfilePicker } from "./profile-picker"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
-import type { BrowserStatus, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
+import type { BrowserStatus, ClientMessage, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
+import { ownerControl, reachingForPage } from "@/browser/take-over"
+import { ApprovalBar, ApprovalTarget } from "./approval"
+import { BlockedRequests } from "./blocked"
 import { HoldBar } from "./hold"
 import { RunBar, RunStepOverlay } from "./run"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
 import { useSendTarget } from "./send-to"
 import { BrowserHome } from "./home"
 import { BrowserSplit } from "./split"
+import { TakeOverBar } from "./take-over"
 import type { TargetSession } from "./target"
 import { useBrowserPage, type BrowserSession } from "./use-browser"
 import { BrowserView } from "./views"
@@ -67,11 +70,6 @@ const CONNECTION: Record<Exclude<ConnectionState, "live"> | "paused", string> = 
   reconnecting: "Reconnecting…",
   failed: "Disconnected",
   paused: "Paused"
-}
-const OWNERS: Record<Tab["owner"], { chip: string; title: string }> = {
-  agent: { chip: "Agent", title: "Agent is using this tab" },
-  user: { chip: "You", title: "You control this tab" },
-  unclaimed: { chip: "Free", title: "Ready for you or the agent" }
 }
 const OPENING = "The tab is still opening."
 const AGENT_TAB = "The agent is using this tab. Take over first."
@@ -92,7 +90,6 @@ const SHOTS: { label: string; icon: LucideIcon; area: ShotArea | null }[] = [
 export const NO_PAGE = "Open a page first."
 export const NEW_INCOGNITO_TAB = "New incognito tab"
 const INCOGNITO_TITLE = "This tab shares no cookies or storage with other tabs, and forgets them when it closes"
-const BLOCKED_TITLE = "Requests the profile's filter lists blocked on this page"
 const BLANK_URL = "about:blank"
 
 export type BrowserTab = Extract<CenterTab, { kind: "browser" | "browser-new" }>
@@ -132,6 +129,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     clearConsole,
     client,
     connection,
+    askBlocked,
+    blockedRequests,
     dismissPicker,
     dom,
     downloads,
@@ -194,6 +193,17 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const devtoolsOpen = !!devtools && devtools.tab === current?.id && live
   const driving = current?.driving ?? null
   const controlled = current?.owner === "agent" && !driving
+  const [reaching] = useState(reachingForPage)
+  const [asked, setAsked] = useState<string | null>(null)
+  const driven = current?.owner === "agent" ? current.id : null
+  const owner = current && ownerControl(current)
+  useEffect(() => {
+    setAsked(null)
+  }, [driven])
+  const sendToPage = useCallback((message: ClientMessage) => {
+    if (driven && reaching(message)) setAsked(driven)
+    send(message)
+  }, [driven, reaching, send])
   const away = !visible ? "paused" : connection === "live" ? null : connection
   const offline = away && OFFLINE[away]
   const tabBlocked = offline ?? (current ? null : OPENING)
@@ -305,29 +315,23 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           <span role="status" className="browser-connection">
             {away && CONNECTION[away]}
           </span>
-          {current && (
-            <StatusPill
-              size="sm"
-              tone={current.owner === "agent" ? "busy" : "muted"}
-              label={OWNERS[current.owner].chip}
+          {owner && current && (
+            <Control
+              className="browser-button browser-owner"
+              unavailable={offline}
+              aria-label={owner.title}
+              title={owner.title}
               data-owner={current.owner}
               data-testid="browser-owner"
-              title={OWNERS[current.owner].title}
-            />
+              onClick={() => claim(owner.claim)}
+            >
+              <StatusPill size="sm" tone={current.owner === "agent" ? "busy" : "muted"} label={owner.chip} />
+            </Control>
           )}
           {current?.incognito && (
             <StatusPill size="sm" tone="muted" label={INCOGNITO} data-testid="browser-incognito" title={INCOGNITO_TITLE} />
           )}
-          {!!current?.blocked && (
-            <StatusPill
-              size="sm"
-              tone="muted"
-              icon={ShieldIcon}
-              label={blockedLabel(current.blocked)}
-              data-testid="browser-blocked"
-              title={BLOCKED_TITLE}
-            />
-          )}
+          {!!current?.blocked && <BlockedRequests count={current.blocked} requests={blockedRequests} ask={askBlocked} />}
           <ProfilePicker
             profile={status?.profile ?? null}
             filterLists={status?.filterLists ?? []}
@@ -396,7 +400,13 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
         </div>
       </div>
       {driving && <RunBar driving={driving} send={send} unavailable={offline} />}
+      {driven && asked === driven && (
+        <TakeOverBar send={send} unavailable={offline} dismiss={() => setAsked(null)} />
+      )}
       {current?.hold && <HoldBar key={current.id} hold={current.hold} send={send} unavailable={offline} />}
+      {current?.approval && (
+        <ApprovalBar key={current.approval.id} approval={current.approval} send={send} unavailable={offline} />
+      )}
       {fallback && (
         <Notice tone="info" role="status">
           {fallbackText[fallback]} Showing the screencast until you choose DOM view in
@@ -413,7 +423,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                 key={`${current.id}:${connection}:${kind}`}
                 kind={kind}
                 subscribe={subscribe}
-                send={send}
+                send={sendToPage}
                 ack={rawSend}
                 enabled
                 feed={feed}
@@ -430,6 +440,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               </div>
             )}
             {current && live && driving && <RunStepOverlay feed={feed} tab={current.id} run={driving.run} />}
+            {live && current?.approval?.rect && <ApprovalTarget feed={feed} rect={current.approval.rect} />}
             {picking && (
               <p className="browser-stage-hint" role="status">
                 {grabbing ? GRABBING : SELECTING}
@@ -676,7 +687,7 @@ function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !controlled) send({ type: "dialog", accept: false })
+        if (!open && !controlled) send({ type: "dialog", id: dialog.id, accept: false })
       }}
     >
       <DialogContent showCloseButton={false}>
@@ -717,14 +728,14 @@ function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
               {dialog.kind !== "alert" && (
                 <button
                   className="browser-button border"
-                  onClick={() => send({ type: "dialog", accept: false })}
+                  onClick={() => send({ type: "dialog", id: dialog.id, accept: false })}
                 >
                   Cancel
                 </button>
               )}
               <button
                 className="browser-button border"
-                onClick={() => send({ type: "dialog", accept: true, text })}
+                onClick={() => send({ type: "dialog", id: dialog.id, accept: true, text })}
               >
                 {dialog.kind === "beforeunload" ? "Leave page" : "OK"}
               </button>

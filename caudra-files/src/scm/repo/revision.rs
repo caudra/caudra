@@ -1,7 +1,6 @@
 //! Reading a file as a commit holds it, through one repository handle whose object stores are
-//! loaded once and never refreshed, so every read comes from the stores the caller checked.
-
-use std::path::{Path, PathBuf};
+//! loaded once and never refreshed, so every read comes from the stores the caller checked. The
+//! git engine runs it, as [`crate::scm::engine::Engine::revision_bytes`].
 
 use gix::hash::{Kind as HashKind, Prefix};
 use gix::object::Kind;
@@ -10,7 +9,8 @@ use gix::refs::{FullName, Reference, Target};
 use gix::{ObjectId, Repository};
 
 use super::{
-    MAX_REVISION_BYTES, MAX_TAG_LINKS, OPTION_PREFIX, Repo, ScmError, nested_repository, read_error,
+    MAX_REVISION_BYTES, MAX_TAG_LINKS, OPTION_PREFIX, ScmError, blob_limit, checked_header,
+    nested_repository, read_error,
 };
 use crate::fs::confined::MAX_FILE_BYTES;
 
@@ -20,52 +20,23 @@ const REF_PREFIXES: [&str; 3] = ["refs/heads/", "refs/tags/", "refs/remotes/"];
 /// How many symbolic references, such as `HEAD` to its branch, a name may lead through.
 const MAX_SYMBOLIC_LINKS: usize = 4;
 
-/// A repository opened once to read files at revisions. Its object stores, the git directory's
-/// own and every alternate, are loaded when it opens and never looked up again, so
-/// [`Self::object_sources`] names every place a read takes objects from.
-pub struct RevisionReader {
+/// A repository opened to read files at revisions, whose object stores the opener loaded once
+/// and checked, never to be looked up again.
+pub(in crate::scm) struct RevisionReader {
     repo: Repository,
-    sources: Vec<PathBuf>,
-}
-
-impl Repo {
-    pub fn revision_reader(&self) -> Result<RevisionReader, ScmError> {
-        let mut repo = self.open()?;
-        repo.objects.refresh_never();
-        let store = repo.objects.store_ref();
-        let alternates = store.alternate_db_paths().map_err(read_error)?;
-        let sources = [repo.common_dir(), store.path()]
-            .into_iter()
-            .chain(alternates.iter().map(PathBuf::as_path))
-            .map(source)
-            .collect::<Result<_, _>>()?;
-        Ok(RevisionReader { repo, sources })
-    }
-}
-
-/// `path` canonical, refused when it is not UTF-8: a permission check names a folder by its text,
-/// so a name that text cannot spell exactly could stand for another folder.
-fn source(path: &Path) -> Result<PathBuf, ScmError> {
-    let canonical = path.canonicalize().map_err(read_error)?;
-    match canonical.to_str() {
-        Some(_) => Ok(canonical),
-        None => Err(ScmError::NotUtf8(canonical)),
-    }
 }
 
 impl RevisionReader {
-    /// Where every read takes objects from, each canonical: the git directory every worktree
-    /// shares, its own object directory, then every alternate object directory it borrows from.
-    pub fn object_sources(&self) -> &[PathBuf] {
-        &self.sources
-    }
-
-    pub fn workdir(&self) -> Option<&Path> {
-        self.repo.workdir()
+    pub(in crate::scm) fn new(repo: Repository) -> Self {
+        Self { repo }
     }
 
     /// The path's bytes in the commit `revision` names, `None` when that commit has no such file.
-    pub fn bytes(&self, revision: &str, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
+    pub(in crate::scm) fn bytes(
+        &self,
+        revision: &str,
+        relative: &str,
+    ) -> Result<Option<Vec<u8>>, ScmError> {
         self.read(&self.repo, revision, relative)
     }
 
@@ -75,7 +46,7 @@ impl RevisionReader {
         revision: &str,
         relative: &str,
     ) -> Result<Option<Vec<u8>>, ScmError> {
-        if let Some(workdir) = self.workdir() {
+        if let Some(workdir) = self.repo.workdir() {
             nested_repository(workdir, relative)?;
         }
         let hash = self.repo.object_hash();
@@ -169,7 +140,7 @@ trait Objects {
 
 impl Objects for Repository {
     fn header(&self, id: ObjectId) -> Result<(Kind, u64), ScmError> {
-        let header = self.find_header(id).map_err(read_error)?;
+        let header = checked_header(self, id)?;
         Ok((header.kind(), header.size()))
     }
 
@@ -178,13 +149,18 @@ impl Objects for Repository {
     }
 }
 
-/// The body of `id` once its header says it is of `kind` and within the size limit.
-fn checked_body(objects: &impl Objects, id: ObjectId, kind: Kind) -> Result<Vec<u8>, ScmError> {
+/// The body of `id` once its header says it is of `kind` and at most `limit` bytes.
+fn checked_body(
+    objects: &impl Objects,
+    id: ObjectId,
+    kind: Kind,
+    limit: u64,
+) -> Result<Vec<u8>, ScmError> {
     let (found, size) = objects.header(id)?;
     if found != kind {
         return Err(ScmError::Read(format!("{id} is a {found}, not a {kind}")));
     }
-    if size > MAX_FILE_BYTES {
+    if size > limit {
         return Err(ScmError::TooLarge);
     }
     objects.body(id)
@@ -226,8 +202,8 @@ fn commit_tree(
 }
 
 /// The bytes of the file or link at `relative` under `tree`, `None` when nothing, a folder or a
-/// submodule stands there. Each tree on the way is refused unread when its header is over the size
-/// limit.
+/// submodule stands there. Each tree on the way, and the file past its [`blob_limit`], is refused
+/// unread when its header is over the size limit.
 fn file_in(
     objects: &impl Objects,
     hash: HashKind,
@@ -236,7 +212,7 @@ fn file_in(
 ) -> Result<Option<Vec<u8>>, ScmError> {
     let mut parts = relative.split('/').peekable();
     while let Some(part) = parts.next() {
-        let body = checked_body(objects, tree, Kind::Tree)?;
+        let body = checked_body(objects, tree, Kind::Tree, MAX_FILE_BYTES)?;
         let entry = TreeRefIter::from_bytes(&body, hash)
             .map(|entry| entry.map_err(read_error))
             .find(|entry| {
@@ -251,7 +227,8 @@ fn file_in(
         match parts.peek() {
             Some(_) if entry.mode.is_tree() => tree = entry.oid.to_owned(),
             None if entry.mode.is_blob_or_symlink() => {
-                return checked_body(objects, entry.oid.to_owned(), Kind::Blob).map(Some);
+                let limit = blob_limit(relative);
+                return checked_body(objects, entry.oid.to_owned(), Kind::Blob, limit).map(Some);
             }
             _ => return Ok(None),
         }
@@ -272,10 +249,15 @@ mod tests {
     use gix::zlib::stream::deflate;
     use tempfile::TempDir;
     use test_case::test_case;
+    use workcell_git::testing::{Link, write_pack};
+    use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
     use super::*;
+    use crate::fs::confined::MAX_GRAPH_BYTES;
+    use crate::scm::repo::Repo;
 
     const FILE: &str = "tracked.txt";
+    const GRAPH: &str = "people.CGRAPH";
     const CONTENT: &[u8] = b"one\n";
     const MAIN: &str = "main";
     const LIGHT_TAG: &str = "v1";
@@ -348,8 +330,14 @@ mod tests {
         git(dir, &["update-ref", "refs/remotes/origin/main", MAIN]);
         git(dir, &["branch", TWICE]);
         git(dir, &["tag", TWICE]);
-        let reader = Repo::discover(dir).unwrap().revision_reader().unwrap();
+        let reader = reader_of(&Repo::discover(dir).unwrap());
         (tmp, reader)
+    }
+
+    fn reader_of(repo: &Repo) -> RevisionReader {
+        let mut opened = repo.open().unwrap();
+        opened.objects.refresh_never();
+        RevisionReader::new(opened)
     }
 
     /// Writes a loose object `id` that holds only a header claiming `kind` and a size past the
@@ -465,5 +453,67 @@ mod tests {
 
         assert!(matches!(read, Err(ScmError::TooLarge)), "{read:?}");
         assert!(counting.bodies.borrow().is_empty());
+    }
+
+    #[test_case(GRAPH, MAX_GRAPH_BYTES => true ; "a_graph_at_its_limit")]
+    #[test_case(GRAPH, MAX_GRAPH_BYTES + 1 => false ; "a_graph_past_its_limit")]
+    #[test_case(FILE, MAX_FILE_BYTES => true ; "a_file_at_its_limit")]
+    #[test_case(FILE, MAX_FILE_BYTES + 1 => false ; "a_file_past_its_limit")]
+    fn a_file_reads_up_to_the_limit_of_its_kind(relative: &str, size: u64) -> bool {
+        let (tmp, reader) = repository();
+        fs::write(tmp.path().join(relative), vec![b'a'; size as usize]).unwrap();
+        git(tmp.path(), &["add", relative]);
+        git(tmp.path(), &["commit", "-q", "-m", "large"]);
+
+        match reader.bytes(HEAD, relative) {
+            Ok(bytes) => bytes.map(|bytes| bytes.len() as u64) == Some(size),
+            Err(ScmError::TooLarge) => false,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    /// A small file whose blob rebuilds from a delta over a base past the git object limit, or
+    /// through a chain past the delta limit. Its header passes the file limit, and the read is
+    /// refused before it allocates the base or follows the chain.
+    #[test_case(
+        MAX_OBJECT_ALLOCATION_BYTES as u64 + 1,
+        1,
+        |error| matches!(error, ScmError::ObjectTooLarge) ;
+        "a_delta_of_a_huge_base"
+    )]
+    #[test_case(
+        1,
+        MAX_DELTA_CHAIN as usize + 1,
+        |error| matches!(error, ScmError::DeltaChainTooLong) ;
+        "a_chain_too_long"
+    )]
+    fn a_small_file_too_costly_to_rebuild_is_refused(
+        base: u64,
+        links: usize,
+        refused: fn(&ScmError) -> bool,
+    ) {
+        const TIP: &[u8] = b"tip";
+        let (tmp, reader) = repository();
+        let chain = vec![Link::Insert(TIP); links];
+        let blob = write_pack(&tmp.path().join(".git/objects"), base, &chain);
+        let mut tree = format!("100644 {FILE}\0").into_bytes();
+        tree.extend(blob.as_bytes());
+        let tree = reader.repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+        let commit = format!(
+            "tree {tree}\nauthor A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000\n\ndelta\n"
+        );
+        let commit = reader
+            .repo
+            .objects
+            .write_buf(Kind::Commit, commit.as_bytes())
+            .unwrap();
+        git(tmp.path(), &["update-ref", HEAD, &commit.to_string()]);
+        let repo = Repo::discover(tmp.path()).unwrap();
+
+        let at_revision = reader_of(&repo).bytes(HEAD, FILE);
+        let at_head = repo.head_bytes(FILE);
+
+        assert!(at_revision.as_ref().is_err_and(refused), "{at_revision:?}");
+        assert!(at_head.as_ref().is_err_and(refused), "{at_head:?}");
     }
 }

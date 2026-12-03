@@ -64,7 +64,7 @@ use crate::SERVE_LIMITS;
 use crate::compression::COMPRESSIBLE_ROUTE;
 use crate::media::{self, PLAYBACK_CACHE};
 use crate::node::{SELF_FRAME_PREFIX, SELF_PREFIX};
-use crate::projects::PROJECTS_PATH;
+use crate::projects::{PROJECTS_PATH, Projects};
 use crate::removals::{Access, Removals};
 use crate::routes::NO_REFERRER;
 use crate::sessions::tests::Message as TranscriptMessage;
@@ -75,6 +75,8 @@ mod caudra;
 mod compare;
 mod conflict;
 mod drawings;
+#[cfg(debug_assertions)]
+mod graphs;
 mod hunk;
 mod intel;
 mod merge;
@@ -225,6 +227,11 @@ impl Fixture {
     }
 
     fn with_code_intel(config: CodeIntelConfig) -> Self {
+        Self::configured(move |projects| projects.with_code_intel(config))
+    }
+
+    /// A git project holding the fixture file, served by projects `adjust` sets up.
+    fn configured(adjust: impl FnOnce(Projects) -> Projects + Send + 'static) -> Self {
         let root = TempDir::new().unwrap();
         git(root.path(), &["init", "-b", MAIN]);
         for (key, value) in [
@@ -245,20 +252,20 @@ impl Fixture {
         fs::write(root.path().join(FILE), ORIGINAL).unwrap();
         git(root.path(), &["add", FILE]);
         git(root.path(), &["commit", "-m", INITIAL]);
-        Self::serving(root, config)
+        Self::serving(root, adjust)
     }
 
     /// A project outside git holding the fixture file, browsed by its id.
     fn outside_git() -> Self {
         let root = TempDir::new().unwrap();
         fs::write(root.path().join(FILE), ORIGINAL).unwrap();
-        Self::serving(root, CodeIntelConfig::default())
+        Self::serving(root, |projects| projects)
     }
 
-    fn serving(root: TempDir, config: CodeIntelConfig) -> Self {
+    fn serving(root: TempDir, adjust: impl FnOnce(Projects) -> Projects + Send + 'static) -> Self {
         let (sender, receiver) = mpsc::channel();
         let server = TestServer::start_with_projects(SERVE_LIMITS, move |state| {
-            let projects = projects_of(state).with_code_intel(config);
+            let projects = adjust(projects_of(state));
             sender.send(projects.removals()).unwrap();
             projects
         });

@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 8
+export const STREAM_PROTOCOL_VERSION = 9
 export const FRAME_FORMAT_VERSION = 1
 
 /** The longest note a hand-back carries: `MAX_NOTE_CHARS` in `caudra-browser/src/hold.rs`. */
@@ -16,6 +16,8 @@ const optionalNatural = natural.optional()
 export const viewerKindSchema = z.enum(["screencast", "dom"])
 export const ownerSchema = z.enum(["unclaimed", "user", "agent"])
 export const flavorSchema = z.enum(["headlessShell", "full"])
+/** What the agent does on a page: `Op` in `caudra-browser/src/observe.rs`. */
+export const opSchema = z.enum(["click", "type", "select", "press", "scroll_up", "scroll_down", "wait"])
 
 export const tabSchema = z.strictObject({
   id: z.string(),
@@ -28,7 +30,7 @@ export const tabSchema = z.strictObject({
   active: z.boolean(),
   canBack: z.boolean(),
   canForward: z.boolean(),
-  dialog: z.strictObject({ kind: z.string(), message: z.string(), defaultPrompt: z.string() }).nullable(),
+  dialog: z.strictObject({ id: z.number().int(), kind: z.string(), message: z.string(), defaultPrompt: z.string() }).nullable(),
   fileChooser: z.strictObject({ mode: z.string() }).nullable(),
   /** The run that drives the tab: `Driving` in `caudra-browser/src/codrive.rs`. */
   driving: z.strictObject({
@@ -40,6 +42,23 @@ export const tabSchema = z.strictObject({
    * `title` is the session's, when the server knows it, and `since` is in Unix epoch milliseconds. */
   hold: z.strictObject({
     session: z.string(), title: z.string().nullable(), reason: z.string().nullable(), since: natural,
+  }).nullable(),
+  /** An op the agent asked the user to approve, which runs only once they do: `TabApproval` in
+   * `caudra-browser/src/wire.rs`. `rect` is where the element was, `[x, y, width, height]` in CSS
+   * pixels of the viewport, `value` is `null` for a sensitive field, and `clipped` says it stops
+   * short of what the op types. */
+  approval: z.strictObject({
+    id: z.string(),
+    session: z.string(),
+    title: z.string().nullable(),
+    reason: z.string(),
+    op: opSchema,
+    label: z.string().nullable(),
+    role: z.string().nullable(),
+    value: z.string().nullable(),
+    clipped: z.boolean(),
+    rect: z.tuple([z.number().int(), z.number().int(), natural, natural]).nullable(),
+    since: natural,
   }).nullable(),
 })
 
@@ -113,11 +132,16 @@ const shotSchema = z.strictObject({
   clip: z.tuple([z.number(), z.number(), z.number(), z.number()]),
 })
 
+/** A request the tab's policies blocked: `resource` is Chromium's type, such as `Script`, and `reason` names the
+ * filter list or policy. */
+const blockedRequestSchema = z.strictObject({ url: z.string(), resource: z.string(), reason: z.string() })
+
 export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("hello"), protocol: natural, frameFormat: natural, kind: viewerKindSchema, devtools: z.boolean() }),
   z.strictObject({ type: z.literal("tabs"), tabs: z.array(tabSchema), active: z.string().nullable() }),
   z.strictObject({ type: z.literal("viewport"), width: natural, height: natural, dpr: z.number(), mobile: z.boolean() }),
   z.strictObject({ type: z.literal("console"), tab: z.string(), entry: consoleEntrySchema }),
+  z.strictObject({ type: z.literal("blockedRequests"), tab: z.string(), requests: z.array(blockedRequestSchema) }),
   z.strictObject({ type: z.literal("picker"), tab: z.string(), picker: pickerSchema }),
   z.strictObject({ type: z.literal("selection"), tab: z.string(), text: z.string() }),
   z.strictObject({ type: z.literal("download"), download: downloadSchema }),
@@ -172,11 +196,15 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("grab"), on: z.boolean() }),
   z.strictObject({ type: z.literal("screenshot"), area: shotAreaSchema }),
   z.strictObject({ type: z.literal("pick"), index: z.number().int() }),
-  z.strictObject({ type: z.literal("dialog"), accept: z.boolean(), text: z.string().optional() }),
+  z.strictObject({ type: z.literal("dialog"), id: z.number().int(), accept: z.boolean(), text: z.string().optional() }),
   z.strictObject({ type: z.literal("files"), files: z.array(z.strictObject({ name: z.string(), data: z.string() })) }),
   z.strictObject({ type: z.literal("takeControl") }),
+  z.strictObject({ type: z.literal("blockedRequests") }),
   z.strictObject({ type: z.literal("handBack"), note: z.string().max(MAX_NOTE_CHARS).nullable().optional() }),
   z.strictObject({ type: z.literal("stopWaiting") }),
+  z.strictObject({ type: z.literal("approve"), approval: z.string() }),
+  z.strictObject({ type: z.literal("reject"), approval: z.string(), note: z.string().max(MAX_NOTE_CHARS).nullable().optional() }),
+  z.strictObject({ type: z.literal("takeOverApproval"), approval: z.string() }),
   z.strictObject({ type: z.literal("steer"), text: z.string().refine((text) => text.trim().length > 0) }),
   z.strictObject({ type: z.literal("pause") }),
   z.strictObject({ type: z.literal("resume") }),
@@ -294,6 +322,8 @@ export type DomFallbackReason = z.infer<typeof domFallbackReasonSchema>
 export type RegionHeader = z.infer<typeof regionHeaderSchema>
 export type ShotArea = z.infer<typeof shotAreaSchema>
 export type ScreenshotMessage = Extract<ServerMessage, { type: "screenshot" }>
+export type BlockedRequest = z.infer<typeof blockedRequestSchema>
 export type RunStepMessage = Extract<ServerMessage, { type: "runStep" }>
 export type Driving = NonNullable<Tab["driving"]>
 export type TabHold = NonNullable<Tab["hold"]>
+export type TabApproval = NonNullable<Tab["approval"]>

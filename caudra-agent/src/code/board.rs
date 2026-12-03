@@ -297,7 +297,7 @@ impl HostModule for BoardModule {
 /// canonical git common directory of the repository `root` is in, shared by
 /// all its worktrees, else `root` itself, canonical, outside any repository.
 pub fn repository_key(root: &Path) -> io::Result<PathBuf> {
-    match gix::discover(root) {
+    match workcell_git::discover(root) {
         Ok(repository) => repository.common_dir().canonicalize(),
         Err(error) if error.is_not_found() => root.canonicalize(),
         Err(error) => Err(io::Error::other(error)),

@@ -17,6 +17,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 tokio-util.workspace = true
 uuid = { workspace = true, features = ["v4"] }
+workcell-git.workspace = true
 workcell-host-contract.workspace = true
 workcell-mcp-files.workspace = true
 workspace-hack.workspace = true

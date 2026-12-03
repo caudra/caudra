@@ -177,17 +177,28 @@ impl Nodes {
         Self { own, links }
     }
 
+    /// The node `id` names. A process of this machine reaches the browsers of the server its
+    /// state directory shares, so its browser routes go to the hub's own node.
     pub(crate) async fn lookup(&self, id: &str, selection: &Selection) -> NodeLookup {
+        let own = || NodeLookup::Found(Arc::clone(&self.own), Scope::held(Scope::all(), true));
         if id == SELF_NODE {
             if selection.instance.is_some() {
                 return NodeLookup::Refused(RoutingRefusal::UnknownInstance);
             }
-            return NodeLookup::Found(Arc::clone(&self.own), Scope::held(Scope::all(), true));
+            return own();
         }
-        match &self.links {
-            Ok(links) => links.lookup(id, selection).await,
-            Err(_) => NodeLookup::Unknown,
+        let Ok(links) = &self.links else {
+            return NodeLookup::Unknown;
+        };
+        if selection.service == Some(LinkService::Browser)
+            && let Some(local) = links.local(id, selection.instance.as_deref())
+        {
+            return match local {
+                Ok(()) => own(),
+                Err(refusal) => NodeLookup::Refused(refusal),
+            };
         }
+        links.lookup(id, selection).await
     }
 
     pub(crate) fn links(&self) -> Result<&Arc<LinkHub>, &LinkingUnavailable> {
@@ -509,6 +520,12 @@ fn services(state: Arc<NodeState>) -> Router {
             served_only(serves(policy.as_ref(), service), service, request, next)
         }))
     };
+    let browsing = |routes: Router<Arc<NodeState>>| {
+        serving(LinkService::Browser, routes).route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            browser::unless_served_elsewhere,
+        ))
+    };
     let command_line = browser::command_line_routes().route_layer(middleware::from_fn(require_cli));
     let terminals = Router::new()
         .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
@@ -522,7 +539,7 @@ fn services(state: Arc<NodeState>) -> Router {
             workbench::reads(),
         )))
         .merge(serving(LinkService::Workbench, workbench::routes()))
-        .merge(serving(LinkService::Browser, browser::routes()))
+        .merge(browsing(browser::routes()))
         .route(projects::PROJECTS_PATH, post(projects::add))
         .route(PROJECT_WORKTREES_PATH, post(projects::create))
         .route(projects::CLONE_PATH, post(projects::clone))
@@ -536,12 +553,12 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TAKE_OVER_PATH, post(take_over::take_over))
         .merge(serving(LinkService::Terminal, terminals))
         .merge(serving(LinkService::Workbench, workbench::socket_routes()))
-        .merge(serving(LinkService::Browser, browser::socket_routes()))
+        .merge(browsing(browser::socket_routes()))
         .merge(command_line)
         .route_layer(middleware::from_fn(require_principal));
     let interfaces = credentialed.route_layer(middleware::from_fn(require_admitted_origin));
     let frames = Router::new()
-        .merge(serving(LinkService::Browser, browser::frame_routes()))
+        .merge(browsing(browser::frame_routes()))
         .merge(serving(LinkService::Workbench, workbench::frame_routes()))
         .merge(media::frame_routes());
     let management = manage::routes(state.managers.clone())

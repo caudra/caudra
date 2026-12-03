@@ -1,0 +1,22 @@
+[package]
+name = "caudra-graph-index"
+description = "The query index over a Caudra graph document: GQL, traversals and BM25 search on Grafeo."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+caudra-graph.workspace = true
+grafeo.workspace = true
+ryu.workspace = true
+thiserror.workspace = true
+workspace-hack.workspace = true
+
+[dev-dependencies]
+test-case.workspace = true
+
+[lints]
+workspace = true

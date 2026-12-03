@@ -1,7 +1,8 @@
 //! The built-in browser of `caudra serve`. `[browser] executable` names the Chrome or Chromium it
 //! runs instead of the one discovery finds, `allow_unsandboxed` lets it run where Chromium's
 //! sandbox cannot, `driver` picks who drives `browser.run`, `filter_lists` are the lists a new
-//! profile blocks requests with, and `extensions` the unpacked extensions it loads.
+//! profile blocks requests with, `extensions` the unpacked extensions it loads, and `user_agent`
+//! what it tells sites it is.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -11,13 +12,14 @@ use caudra_config_macro::ConfigSection;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{ConfigError, ConfigField, ConfigValue, FieldScope};
+use crate::{ConfigError, ConfigField, ConfigValue, FieldScope, WebUserAgent};
 
 pub const BROWSER_TABLE: &str = "browser";
 pub const EASYLIST: &str = "easylist";
 pub const EASYPRIVACY: &str = "easyprivacy";
 const EASYLIST_URL: &str = "https://easylist.to/easylist/easylist.txt";
 const EASYPRIVACY_URL: &str = "https://easylist.to/easylist/easyprivacy.txt";
+const DEFAULT_FILTER_LISTS: [FilterList; 2] = [FilterList::EasyList, FilterList::EasyPrivacy];
 const HTTP: &str = "http";
 const HTTPS: &str = "https";
 pub const FILTER_LIST_INVALID: &str =
@@ -129,14 +131,15 @@ pub struct BrowserConfig {
         choices = ["auto", "decisions", "agent"]
     )]
     pub driver: Option<BrowserDriver>,
+    #[serde(default)]
     #[config(
-        default = Vec::new(),
+        default = Some(DEFAULT_FILTER_LISTS.to_vec()),
         ty = "string[]",
-        default_doc = "[]",
+        default_doc = "[\"easylist\", \"easyprivacy\"]",
         secret,
-        desc = "Filter lists that block ads and trackers in each project's own browser profile and in each new named profile. Each entry is `easylist`, `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the absolute path of one on this machine. Downloaded lists refresh every 24 hours. Filters never block the page a tab navigates to, only what the page loads. A named profile keeps the lists it was made with until `caudra browser profile filters` changes them"
+        desc = "Filter lists that block ads and trackers in each project's own browser profile and in each new named profile. Each entry is `easylist`, `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the absolute path of one on this machine. `[]` blocks nothing. Downloaded lists refresh every 24 hours. Filters never block the page a tab navigates to, only what the page loads. A named profile keeps the lists it was made with until `caudra browser profile filters` changes them"
     )]
-    pub filter_lists: Vec<FilterList>,
+    pub filter_lists: Option<Vec<FilterList>>,
     #[config(
         default = Vec::new(),
         ty = "string[]",
@@ -144,11 +147,22 @@ pub struct BrowserConfig {
         desc = "Unpacked Manifest V3 extensions that each project's own browser profile and each new named profile load. Each entry is the absolute path of a directory that holds `manifest.json`. An extension can read and change every page its profile opens, but not incognito tabs. Extensions need a full build, not `chrome-headless-shell`, and on Windows Chromium or Chrome for Testing. A named profile keeps the extensions it was made with until `caudra browser profile extensions` changes them"
     )]
     pub extensions: Vec<PathBuf>,
+    #[serde(default)]
+    #[config(
+        default = Some(WebUserAgent::Auto),
+        ty = "string",
+        default_doc = "auto",
+        desc = "The `User-Agent` the built-in browser sends and shows to pages, in every tab and in the pages `webfetch` loads in it. `auto` sends the browser's own with `HeadlessChrome` changed to `Chrome`, and client hints that match. Caudra sends any other value as written, without client hints. `[web] user_agent` sets what `webfetch` sends by itself"
+    )]
+    pub user_agent: Option<WebUserAgent>,
 }
 
 impl BrowserConfig {
     pub(crate) fn from_file(mut file: Self) -> Self {
         file.driver.get_or_insert_default();
+        file.filter_lists
+            .get_or_insert_with(|| DEFAULT_FILTER_LISTS.to_vec());
+        file.user_agent.get_or_insert_default();
         file
     }
 
@@ -158,12 +172,11 @@ impl BrowserConfig {
         }
         self.allow_unsandboxed |= overlay.allow_unsandboxed;
         self.driver = overlay.driver.or(self.driver);
-        if !overlay.filter_lists.is_empty() {
-            self.filter_lists = overlay.filter_lists;
-        }
+        self.filter_lists = overlay.filter_lists.or(self.filter_lists.take());
         if !overlay.extensions.is_empty() {
             self.extensions = overlay.extensions;
         }
+        self.user_agent = overlay.user_agent.or(self.user_agent.take());
     }
 }
 
@@ -175,8 +188,11 @@ mod tests {
     use url::Url;
 
     use super::{BrowserConfig, BrowserDriver, FILTER_LIST_INVALID, FilterList, FilterListError};
+    use crate::WebUserAgent;
+    use crate::web::NOT_HEADER_TEXT;
 
     const LIST_URL: &str = "https://lists.example/ads.txt";
+    const CUSTOM_AGENT: &str = "Agent/1.0 (+x)";
     #[cfg(unix)]
     const LIST_FILE: &str = "/etc/caudra/ads.txt";
     #[cfg(windows)]
@@ -217,11 +233,35 @@ mod tests {
 
         assert_eq!(
             config.filter_lists,
-            [
+            Some(vec![
                 FilterList::EasyPrivacy,
                 FilterList::Url(Url::parse(LIST_URL).unwrap())
-            ]
+            ])
         );
+    }
+
+    #[test_case("", Some(vec![FilterList::EasyList, FilterList::EasyPrivacy]) ; "unnamed_blocks_ads_and_trackers")]
+    #[test_case("filter_lists = []", Some(Vec::new()) ; "empty_blocks_nothing")]
+    fn a_file_without_filter_lists_gets_easylist_and_easyprivacy(
+        table: &str,
+        expected: Option<Vec<FilterList>>,
+    ) {
+        let config = BrowserConfig::from_file(toml::from_str(table).unwrap());
+
+        assert_eq!(config.filter_lists, expected);
+    }
+
+    #[test_case("filter_lists = []", Some(Vec::new()) ; "named_empty_wins")]
+    #[test_case("", Some(vec![FilterList::EasyPrivacy]) ; "unnamed_keeps_the_earlier")]
+    fn a_later_layer_sets_the_filter_lists_only_when_it_names_them(
+        overlay: &str,
+        expected: Option<Vec<FilterList>>,
+    ) {
+        let mut config: BrowserConfig = toml::from_str("filter_lists = [\"easyprivacy\"]").unwrap();
+
+        config.merge(toml::from_str(overlay).unwrap());
+
+        assert_eq!(config.filter_lists, expected);
     }
 
     #[test_case("driver = \"auto\"", Some(BrowserDriver::Auto) ; "named_default_wins")]
@@ -235,6 +275,36 @@ mod tests {
         config.merge(toml::from_str(overlay).unwrap());
 
         assert_eq!(config.driver, expected);
+    }
+
+    #[test_case("user_agent = \"auto\"", Some(WebUserAgent::Auto) ; "auto")]
+    #[test_case("user_agent = \" Agent/1.0 (+x) \"", Some(WebUserAgent::Custom(CUSTOM_AGENT.to_owned())) ; "custom_trimmed")]
+    #[test_case("", None ; "unnamed")]
+    fn a_config_reads_its_user_agent(table: &str, expected: Option<WebUserAgent>) {
+        let config: BrowserConfig = toml::from_str(table).unwrap();
+
+        assert_eq!(config.user_agent, expected);
+    }
+
+    #[test]
+    fn a_user_agent_no_header_can_carry_is_refused() {
+        let refused = toml::from_str::<BrowserConfig>("user_agent = \"Agent\\n/1.0\"").unwrap_err();
+
+        assert!(refused.message().contains(NOT_HEADER_TEXT), "{refused}");
+    }
+
+    #[test_case("user_agent = \"auto\"", Some(WebUserAgent::Auto) ; "named_wins")]
+    #[test_case("", Some(WebUserAgent::Custom(CUSTOM_AGENT.to_owned())) ; "unnamed_keeps_the_earlier")]
+    fn a_later_layer_sets_the_user_agent_only_when_it_names_one(
+        overlay: &str,
+        expected: Option<WebUserAgent>,
+    ) {
+        let mut config: BrowserConfig =
+            toml::from_str(&format!("user_agent = \"{CUSTOM_AGENT}\"")).unwrap();
+
+        config.merge(toml::from_str(overlay).unwrap());
+
+        assert_eq!(config.user_agent, expected);
     }
 
     #[test]

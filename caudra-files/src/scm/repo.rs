@@ -7,6 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::error::Error;
 use std::fmt::Display;
 use std::fs;
 use std::io::BufWriter;
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
+use caudra_engine::{MEBIBYTE, process};
 use gix::ObjectId;
 use gix::Repository;
 use gix::attrs::StateRef;
@@ -23,11 +25,13 @@ use gix::config::tree::Status;
 use gix::diff::Rewrites;
 use gix::diff::blob::Platform as DiffCache;
 use gix::dir::entry::Kind as DiskKind;
+use gix::fs::SharedPermissions;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::lock::File as LockFile;
 use gix::lock::acquire::Fail;
 use gix::object::Kind;
 use gix::object::tree::diff::{Action, Change as TreeChange, ChangeDetached};
+use gix::odb::find::Header;
 use gix::prelude::TreeDiffChangeExt;
 use gix::refs::{FullName, FullNameRef, TargetRef};
 use gix::remote::Direction;
@@ -44,14 +48,16 @@ use gix::url::Scheme;
 use gix::worktree::stack::state::attributes::Source as AttributeSource;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
+use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
-use crate::fs::confined::MAX_FILE_BYTES;
+use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use crate::fs::tree::GitMark;
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
 use crate::scm::remote::{NamedWebRemote, WebRemote};
 
 mod compare;
 mod conflict;
+mod file_log;
 mod hunk;
 mod merge;
 mod revision;
@@ -65,17 +71,20 @@ pub use conflict::{
     Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
     ResolveError, STALE_CONFLICT, WorkingResult,
 };
+pub use file_log::{FileLog, FileRevision};
+pub(in crate::scm) use file_log::file_log_in;
 pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
 pub use merge::{MERGE_CONFLICT_FILES, MergeConflict, MergeConflictKind, Mergeability};
-pub use revision::RevisionReader;
+pub(in crate::scm) use revision::RevisionReader;
 pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 
 pub const NOT_UTF8_SOURCE: &str = "is not a UTF-8 path, so a permission check cannot name it";
 pub const SEPARATE_REPOSITORY: &str =
     "is a separate git repository. Open it on its own to see or commit its changes";
 const LOG_LIMIT: usize = 200;
+const GRAPH_EXTENSION: &str = "cgraph";
 pub(crate) const ID_LENGTH: usize = 7;
 /// How many commits one history walk reads before it stops. The view pages
 /// through what the walk found, so this bounds the work behind every page.
@@ -131,8 +140,9 @@ const DIFF_ATTRIBUTE: &str = "diff";
 const MAX_REVISION_BYTES: usize = 256;
 /// How many annotated tags a revision may point through to its commit.
 const MAX_TAG_LINKS: usize = 4;
+const MIB: usize = 1024 * 1024;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, Serialize, Deserialize)]
 pub enum ScmError {
     #[error("{0} is not inside a git repository")]
     NotARepository(PathBuf),
@@ -142,6 +152,15 @@ pub enum ScmError {
     Write(String),
     #[error("Git file exceeds the 8 MiB limit")]
     TooLarge,
+    #[error(
+        "Reading this Git object needs more than {} MiB of memory",
+        MAX_OBJECT_ALLOCATION_BYTES / MIB
+    )]
+    ObjectTooLarge,
+    #[error(
+        "Git stores this object as a chain of more than {MAX_DELTA_CHAIN} deltas, which takes too long to read"
+    )]
+    DeltaChainTooLong,
     #[error("no branch, remote branch or tag is named {0}")]
     UnknownRef(String),
     #[error("no commit is named {0}")]
@@ -156,8 +175,20 @@ pub enum ScmError {
     NotAFolder(String),
     #[error("{TOO_LARGE_TO_COMPARE}")]
     TooLargeToCompare,
-    #[error("{} {NOT_UTF8_SOURCE}", .0.display())]
-    NotUtf8(PathBuf),
+    #[error("{0} {NOT_UTF8_SOURCE}")]
+    NotUtf8(String),
+    #[error("Reading the repository took longer than the {0}-second limit")]
+    TimeLimit(u64),
+    #[error("Reading the repository needed more than {0} MiB of memory")]
+    MemoryLimit(u64),
+    #[error("Git reads stayed busy with other requests. Try again shortly")]
+    Busy,
+    #[error(
+        "the Caudra binary on disk is missing or a different version from the one running. Restart Caudra to read the repository"
+    )]
+    Restart,
+    #[error("reading the repository was cancelled")]
+    Cancelled,
 }
 
 /// An operation git stopped partway through, which it either finishes or
@@ -203,7 +234,7 @@ pub struct Change {
 /// The message is kept whole. A workspace session only ever learns a body from
 /// the log page it already asked for, so a body dropped here is one no later
 /// read can recover.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Commit {
     pub id: String,
     pub summary: String,
@@ -456,7 +487,7 @@ impl Repo {
     /// Walks up from `root` looking for a repository, so opening a workbench
     /// inside a subdirectory still finds it.
     pub fn discover(root: &Path) -> Result<Self, ScmError> {
-        let repo = gix::discover(root).map_err(|error| ScmError::Read(error.to_string()))?;
+        let repo = workcell_git::discover(root).map_err(read_error)?;
         let workdir = repo
             .workdir()
             .ok_or_else(|| ScmError::NotARepository(root.to_path_buf()))?
@@ -472,31 +503,21 @@ impl Repo {
     /// pane that stages and then reads straight back beats that clock: a shared
     /// handle would report the index it staged against.
     fn open(&self) -> Result<Repository, ScmError> {
-        gix::open(&self.git_dir).map_err(|error| ScmError::Read(error.to_string()))
+        workcell_git::open(&self.git_dir).map_err(read_error)
     }
 
     pub fn workdir(&self) -> &Path {
         &self.workdir
     }
 
+    pub(super) fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
     /// The canonical git directory every worktree of the repository shares,
     /// which names the repository whichever worktree it is opened from.
     pub fn common_dir(&self) -> Result<PathBuf, ScmError> {
         self.open()?.common_dir().canonicalize().map_err(read_error)
-    }
-
-    /// Where the repository reads its objects from, each canonical: the git
-    /// directory every worktree shares, its own object directory, then every
-    /// alternate object directory it borrows from.
-    pub fn object_sources(&self) -> Result<Vec<PathBuf>, ScmError> {
-        let repo = self.open()?;
-        let store = repo.objects.store_ref();
-        let alternates = store.alternate_db_paths().map_err(read_error)?;
-        [repo.common_dir(), store.path()]
-            .into_iter()
-            .chain(alternates.iter().map(PathBuf::as_path))
-            .map(|path| path.canonicalize().map_err(read_error))
-            .collect()
     }
 
     /// Whether the repository is a shallow clone, missing the history past
@@ -521,17 +542,14 @@ impl Repo {
         let repo = self.open()?;
         let platform = repo
             .status(gix::progress::Discard)
-            .map_err(|error| ScmError::Read(error.to_string()))?
+            .map_err(read_error)?
             .untracked_files(untracked_files(&repo))
             .index_worktree_rewrites(Rewrites::default())
             .tree_index_track_renames(TrackRenames::Given(Rewrites::default()));
 
         let mut changes = Vec::new();
-        for item in platform
-            .into_iter(None)
-            .map_err(|error| ScmError::Read(error.to_string()))?
-        {
-            let item = item.map_err(|error| ScmError::Read(error.to_string()))?;
+        for item in platform.into_iter(None).map_err(read_error)? {
+            let item = item.map_err(read_error)?;
             let relative = item.location().to_str_lossy().into_owned();
             let (staged, (mark, from), repository) = match &item {
                 gix::status::Item::TreeIndex(change) => (true, staged_mark(change), false),
@@ -573,10 +591,7 @@ impl Repo {
         let Ok(head) = repo.head_id() else {
             return Ok(Vec::new());
         };
-        let walk = head
-            .ancestors()
-            .all()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let walk = head.ancestors().all().map_err(read_error)?;
 
         walk.skip(offset)
             .take(limit.min(LOG_LIMIT))
@@ -1066,15 +1081,9 @@ impl Repo {
         repo: &'a Repository,
         id: &str,
     ) -> Result<(gix::Tree<'a>, gix::Tree<'a>), ScmError> {
-        let object = repo
-            .rev_parse_single(id)
-            .map_err(|error| ScmError::Read(error.to_string()))?;
-        let commit = repo
-            .find_commit(object)
-            .map_err(|error| ScmError::Read(error.to_string()))?;
-        let tree = commit
-            .tree()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let object = repo.rev_parse_single(id).map_err(read_error)?;
+        let commit = repo.find_commit(object).map_err(read_error)?;
+        let tree = commit.tree().map_err(read_error)?;
         let parent = match commit
             .parent_ids()
             .next()
@@ -1082,9 +1091,9 @@ impl Repo {
         {
             Some(parent) => repo
                 .find_commit(parent)
-                .map_err(|error| ScmError::Read(error.to_string()))?
+                .map_err(read_error)?
                 .tree()
-                .map_err(|error| ScmError::Read(error.to_string()))?,
+                .map_err(read_error)?,
             None => repo.empty_tree(),
         };
         Ok((tree, parent))
@@ -1158,7 +1167,7 @@ impl Repo {
                     IndexKind::Executable => Mode::FILE_EXECUTABLE,
                     IndexKind::Symlink => Mode::SYMLINK,
                 };
-                Ok((id, mode, Stat::default()))
+                Ok::<_, ScmError>((id, mode, Stat::default()))
             })
             .transpose()?;
         self.update_index(&repo, relative, file)
@@ -1208,7 +1217,7 @@ impl Repo {
             repo.index_path(),
             Fail::AfterDurationWithBackoff(INDEX_LOCK_WAIT),
             None,
-            0,
+            SharedPermissions::Umask,
         )
         .map_err(write_error)?;
         let mut index = self.open_index(repo)?;
@@ -1390,12 +1399,10 @@ impl Repo {
         let Ok(head) = repo.head_commit() else {
             return Ok(None);
         };
-        let mut tree = head
-            .tree()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let mut tree = head.tree().map_err(read_error)?;
         let Some(entry) = tree
             .peel_to_entry_by_path(Path::new(relative))
-            .map_err(|error| ScmError::Read(error.to_string()))?
+            .map_err(read_error)?
         else {
             return Ok(None);
         };
@@ -1426,15 +1433,11 @@ impl Repo {
         repo: &Repository,
         path: &BStr,
     ) -> Result<Option<Vec<u8>>, ScmError> {
-        let index = repo
-            .index_or_empty()
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let index = repo.index_or_empty().map_err(read_error)?;
         let Some(entry) = index.entry_by_path_and_stage(path, Stage::Unconflicted) else {
             return Ok(None);
         };
-        let object = repo
-            .find_object(entry.id)
-            .map_err(|error| ScmError::Read(error.to_string()))?;
+        let object = repo.find_object(entry.id).map_err(read_error)?;
         Ok(Some(object.data.clone()))
     }
 }
@@ -1505,7 +1508,37 @@ fn head_label(repo: &Repository) -> Option<String> {
     }
 }
 
-fn read_error(error: impl Display) -> ScmError {
+/// Where `repo` reads its objects from, each canonical: the git directory every worktree shares,
+/// its own object directory, then every alternate object directory it borrows from.
+pub(super) fn object_sources_of(repo: &Repository) -> Result<Vec<PathBuf>, ScmError> {
+    let store = repo.objects.store_ref();
+    let alternates = store.alternate_db_paths().map_err(read_error)?;
+    [repo.common_dir(), store.path()]
+        .into_iter()
+        .chain(alternates.iter().map(PathBuf::as_path))
+        .map(object_source)
+        .collect()
+}
+
+/// `path` canonical, refused when it is not UTF-8: a permission check names a folder by its text,
+/// so a name that text cannot spell exactly could stand for another folder.
+fn object_source(path: &Path) -> Result<PathBuf, ScmError> {
+    let canonical = path.canonicalize().map_err(read_error)?;
+    match canonical.to_str() {
+        Some(_) => Ok(canonical),
+        None => Err(ScmError::NotUtf8(canonical.display().to_string())),
+    }
+}
+
+pub(super) fn read_error(error: impl Error + 'static) -> ScmError {
+    if workcell_git::is_over_limit(&error) {
+        return ScmError::ObjectTooLarge;
+    }
+    if workcell_git::is_out_of_memory(&error)
+        && let Some(limits) = process::confined_to()
+    {
+        return ScmError::MemoryLimit(limits.memory / MEBIBYTE);
+    }
     ScmError::Read(error.to_string())
 }
 
@@ -2256,9 +2289,7 @@ fn line_stats(
 
 /// Whether the index holds `path` only as the stages of an unresolved merge.
 fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
-    let index = repo
-        .index_or_empty()
-        .map_err(|error| ScmError::Read(error.to_string()))?;
+    let index = repo.index_or_empty().map_err(read_error)?;
     Ok(index.entry_range(path).is_some_and(|range| {
         index.entries()[range]
             .iter()
@@ -2271,7 +2302,7 @@ fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
 fn entry_id(tree: &mut gix::Tree<'_>, relative: &str) -> Result<Option<ObjectId>, ScmError> {
     let entry = tree
         .peel_to_entry_by_path(Path::new(relative))
-        .map_err(|error| ScmError::Read(error.to_string()))?;
+        .map_err(read_error)?;
     Ok(entry
         .filter(|entry| entry.mode().is_blob_or_symlink())
         .map(|entry| entry.id().detach()))
@@ -2301,25 +2332,48 @@ fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u
     id.map(|id| bounded_blob(repo, id)).transpose()
 }
 
-fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
-    if repo
-        .find_header(id)
-        .map_err(|error| ScmError::Read(error.to_string()))?
-        .size()
-        > MAX_FILE_BYTES
-    {
+pub(super) fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
+    blob_within(repo, id, MAX_FILE_BYTES)
+}
+
+/// The most bytes a version of the file at `relative` may hold to be read from git:
+/// [`MAX_GRAPH_BYTES`] for a `.cgraph` graph, else [`MAX_FILE_BYTES`].
+pub(super) fn blob_limit(relative: &str) -> u64 {
+    let graph = Path::new(relative)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(GRAPH_EXTENSION));
+    if graph {
+        MAX_GRAPH_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
+
+pub(super) fn blob_within(
+    repo: &Repository,
+    id: ObjectId,
+    limit: u64,
+) -> Result<Vec<u8>, ScmError> {
+    let header = checked_header(repo, id)?;
+    if header.size() > limit {
         return Err(ScmError::TooLarge);
     }
-    let blob = repo
-        .find_blob(id)
-        .map_err(|error| ScmError::Read(error.to_string()))?;
+    let blob = repo.find_blob(id).map_err(read_error)?;
     Ok(blob.data.to_vec())
 }
 
+/// The header of `id`, refused when rebuilding the object takes more than
+/// [`MAX_DELTA_CHAIN`] deltas.
+fn checked_header(repo: &Repository, id: ObjectId) -> Result<Header, ScmError> {
+    let header = repo.find_header(id).map_err(read_error)?;
+    match workcell_git::chain_too_long(&header) {
+        true => Err(ScmError::DeltaChainTooLong),
+        false => Ok(header),
+    }
+}
+
 fn text_of(repo: &Repository, id: gix::ObjectId) -> Result<String, ScmError> {
-    let object = repo
-        .find_object(id)
-        .map_err(|error| ScmError::Read(error.to_string()))?;
+    let object = repo.find_object(id).map_err(read_error)?;
     Ok(String::from_utf8_lossy(&object.data).into_owned())
 }
 
@@ -2413,10 +2467,13 @@ mod tests {
         MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, lane_name, mirrored,
         split_remote_branch,
     };
+    use crate::scm::engine::Engine;
     use crate::scm::graph::RowKind;
     use gix::bstr::BString;
     use gix::zlib::Compression;
     use gix::zlib::stream::deflate;
+    #[cfg(unix)]
+    use rustix::fs::{CWD, Mode, mkfifoat};
     use std::collections::HashMap;
     use std::fs;
     use std::io::Write;
@@ -2537,6 +2594,17 @@ mod tests {
     /// answers `index()` from the snapshot it took beforehand.
     fn commit(workdir: &Path, message: &str) {
         commit_to(workdir, "HEAD", message);
+    }
+
+    /// The bytes of `relative` at `revision`, read by the engine from the repository it found.
+    fn at_revision(
+        repo: &Repo,
+        revision: &str,
+        relative: &str,
+    ) -> Result<Option<Vec<u8>>, ScmError> {
+        let engine = Engine::current();
+        let located = engine.locate(repo.workdir(), &|| false)?;
+        engine.revision_bytes(&located, revision, relative, &|| false)
     }
 
     fn commit_to(workdir: &Path, reference: &str, message: &str) {
@@ -2661,6 +2729,24 @@ mod tests {
         let (tmp, repo) = repository();
         fs::write(tmp.path().join(".git/index"), b"invalid index").unwrap();
         assert!(matches!(repo.status(), Err(ScmError::Read(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_for_alternates_is_a_read_error_rather_than_a_hang() {
+        let tmp = TempDir::new().unwrap();
+        gix::init(tmp.path()).unwrap();
+        let alternates = tmp.path().join(".git/objects/info/alternates");
+        fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+        mkfifoat(CWD, &alternates, Mode::RUSR | Mode::WUSR).unwrap();
+        let expected = workcell_git::OpenError::NotRegularFile(alternates).to_string();
+
+        let error = Repo::discover(tmp.path()).err();
+
+        assert!(
+            matches!(&error, Some(ScmError::Read(message)) if *message == expected),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -3178,7 +3264,7 @@ mod tests {
         commit(tmp.path(), "second");
 
         let first = git(tmp.path(), &["rev-parse", "HEAD~1"]);
-        let at = |revision, relative| repo.revision_reader().unwrap().bytes(revision, relative);
+        let at = |revision, relative| at_revision(&repo, revision, relative);
 
         assert_eq!(
             at(first.trim(), "tracked.txt").unwrap(),
@@ -3201,10 +3287,7 @@ mod tests {
         git(tmp.path(), &["tag", "-a", "-m", "release", "v1"]);
 
         assert_eq!(
-            repo.revision_reader()
-                .unwrap()
-                .bytes("v1", "tracked.txt")
-                .unwrap(),
+            at_revision(&repo, "v1", "tracked.txt").unwrap(),
             Some(b"one\ntwo\n".to_vec())
         );
     }
@@ -3236,9 +3319,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    repo.revision_reader()
-                        .unwrap()
-                        .bytes(revision, "tracked.txt"),
+                    at_revision(&repo, revision, "tracked.txt"),
                     Err(ScmError::UnknownCommit(_))
                 ),
                 "{revision}"

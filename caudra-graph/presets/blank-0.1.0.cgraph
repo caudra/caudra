@@ -1,0 +1,2 @@
+{"cgraph":0,"id":"blank","namespaces":{"blank":"urn:cgraph:blank:"},"presets":[],"title":"Blank","version":"0.1.0"}
+{"kind":"type","id":"t:blank/Thing","batch":"blank-schema","label":"Thing","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}

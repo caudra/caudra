@@ -11,9 +11,10 @@ use serde_json::Value;
 use crate::codrive::{Driving, Likely, StepStatus};
 use crate::discover::{Flavor, Found};
 use crate::extensions::Extension;
+use crate::observe::Op;
 
 /// The JSON messages both ways. Raise it when a message changes shape or meaning.
-pub const STREAM_PROTOCOL_VERSION: u32 = 8;
+pub const STREAM_PROTOCOL_VERSION: u32 = 9;
 /// The binary frame layout: `u32` big-endian header length, JSON [`FrameHeader`], JPEG bytes.
 pub const FRAME_FORMAT_VERSION: u32 = 1;
 const HEADER_LENGTH_BYTES: usize = 4;
@@ -49,6 +50,34 @@ pub struct TabSummary {
     pub blocked: u64,
     /// The user took the tab from a session that waits for them to hand it back.
     pub hold: Option<TabHold>,
+    /// An op the agent waits for the user to approve before it runs.
+    pub approval: Option<TabApproval>,
+}
+
+/// An op on a tab the agent asked the user to approve, which runs only once they do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabApproval {
+    pub id: String,
+    /// The session that asked, which waits for the answer.
+    pub session: String,
+    /// The session's title, when the server knows the session.
+    pub title: Option<String>,
+    pub reason: String,
+    pub op: Op,
+    /// The label of the element the op works on, `None` for an op on the page.
+    pub label: Option<String>,
+    pub role: Option<String>,
+    /// What the op types, chooses or presses, as typed but clipped, and `None` for a sensitive
+    /// field.
+    pub value: Option<String>,
+    /// Whether `value` stops short of what the op types.
+    pub clipped: bool,
+    /// Where the element was in view when the agent asked: `x`, `y`, width and height in CSS
+    /// pixels of the viewport.
+    pub rect: Option<[i64; 4]>,
+    /// When the agent asked, in milliseconds since the Unix epoch.
+    pub since: u64,
 }
 
 /// The user's hold of a tab, while the session that used it waits for the hand-back.
@@ -68,6 +97,8 @@ pub struct TabHold {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Dialog {
+    /// Numbers the dialog, so an answer meant for one that closed reaches no other.
+    pub id: u64,
     /// `alert`, `confirm`, `prompt` or `beforeunload`.
     pub kind: String,
     pub message: String,
@@ -103,6 +134,16 @@ pub struct NetworkEntry {
     pub status: Option<u16>,
     pub mime: Option<String>,
     pub failed: Option<String>,
+}
+
+/// A request a tab's policies blocked: what it asked for, as what, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedRequest {
+    pub url: String,
+    /// Chromium's resource type, such as `Script` or `Image`.
+    pub resource: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +420,12 @@ pub enum ServerMessage {
         tab: String,
         entry: ConsoleEntry,
     },
+    /// The latest requests the shown tab's policies blocked since its page loaded, oldest first,
+    /// answering a [`ClientMessage::BlockedRequests`].
+    BlockedRequests {
+        tab: String,
+        requests: Vec<BlockedRequest>,
+    },
     Picker {
         tab: String,
         picker: Picker,
@@ -640,8 +687,9 @@ pub enum ClientMessage {
     Pick {
         index: i64,
     },
-    /// Answers the tab's open [`Dialog`].
+    /// Answers the tab's open [`Dialog`] `id`, unless it closed.
     Dialog {
+        id: u64,
         accept: bool,
         #[serde(default)]
         text: String,
@@ -651,6 +699,8 @@ pub enum ClientMessage {
         files: Vec<UploadFile>,
     },
     TakeControl,
+    /// Asks for the requests the shown tab's policies blocked, which needs no control of the tab.
+    BlockedRequests,
     /// Gives the tab back, waking the session that waits for it with the user's `note`.
     HandBack {
         #[serde(default)]
@@ -658,6 +708,21 @@ pub enum ClientMessage {
     },
     /// Keeps the tab and tells the session that waits for it to stop using it.
     StopWaiting,
+    /// Runs the op of approval `approval` as the agent's.
+    Approve {
+        approval: String,
+    },
+    /// Refuses the op of approval `approval`, telling the agent why in `note`.
+    Reject {
+        approval: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// Takes the tab over to do the op of approval `approval` by hand: the agent waits for the
+    /// hand-back.
+    TakeOverApproval {
+        approval: String,
+    },
     /// Text the run that drives the tab reads as guidance before its next step.
     Steer {
         text: String,

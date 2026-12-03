@@ -42,6 +42,7 @@ caudra-automation = { workspace = true }
 caudra-acp = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
+caudra-files = { workspace = true }
 caudra-sandbox = { workspace = true }
 caudra-providers = { workspace = true }
 caudra-serve = { workspace = true }
@@ -87,8 +88,10 @@ async-lock = { workspace = true }
 caudra-office = { workspace = true }
 caudra-pdf = { workspace = true }
 futures-util = { workspace = true, features = ["sink"] }
+gix = { workspace = true }
 test-case = { workspace = true }
 tokio-tungstenite = { workspace = true }
+workcell-git = { workspace = true }
 
 [workspace]
 exclude = [
@@ -113,8 +116,11 @@ members = [
   "caudra-docgen",
   "caudra-docs",
   "caudra-emil",
+  "caudra-engine",
   "caudra-files",
   "caudra-grab",
+  "caudra-graph",
+  "caudra-graph-index",
   "caudra-h3",
   "caudra-highlight",
   "caudra-integrations",
@@ -149,6 +155,7 @@ members = [
   "workcell/crates/source-code-graph",
   "workcell/crates/code-intel",
   "workcell/crates/environment",
+  "workcell/crates/git",
   "workcell/crates/js-runtime",
   "workcell/crates/mcp-code",
   "workcell/crates/mcp-source-code-graph",
@@ -225,12 +232,15 @@ caudra-language = { path = "caudra-language" }
 caudra-link = { path = "caudra-link" }
 caudra-markdown = { path = "caudra-markdown" }
 caudra-emil = { path = "caudra-emil" }
+caudra-engine = { path = "caudra-engine" }
 caudra-mattpocock = { path = "caudra-mattpocock" }
 caudra-mobile-transport = { path = "caudra-mobile-transport" }
 caudra-models = { path = "caudra-models" }
 caudra-office = { path = "caudra-office" }
 caudra-otel = { path = "caudra-otel" }
 caudra-pdf = { path = "caudra-pdf" }
+caudra-graph = { path = "caudra-graph" }
+caudra-graph-index = { path = "caudra-graph-index" }
 caudra-workbench = { path = "caudra-workbench" }
 caudra-files = { path = "caudra-files" }
 caudra-workcell = { path = "caudra-workcell" }
@@ -239,6 +249,7 @@ workcell = { path = "workcell/crates/workcell", default-features = false }
 workcell-source-code-graph = { path = "workcell/crates/source-code-graph" }
 workcell-code-intel = { path = "workcell/crates/code-intel" }
 workcell-environment = { path = "workcell/crates/environment" }
+workcell-git = { path = "workcell/crates/git" }
 workcell-host-contract = { path = "workcell/crates/workcell-host-contract" }
 workcell-js-runtime = { path = "workcell/crates/js-runtime" }
 workcell-mcp-code = { path = "workcell/crates/mcp-code" }
@@ -260,6 +271,7 @@ workcell-workspace-snapshot = { path = "workcell/crates/workspace-snapshot" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_path_to_error = "0.1"
+ryu = "1"
 semver = "1.0.28"
 rusqlite = { version = "0.41", default-features = false, features = ["backup", "bundled", "cache", "hooks", "limits"] }
 bs58 = "0.5"
@@ -301,7 +313,7 @@ htmd = "=0.5.6"
 tempfile = "3"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 tiktoken-rs = "0.12"
-gix = { version = "0.90", default-features = false, features = [
+gix = { version = "0.91", default-features = false, features = [
     "sha1",
     "status",
     "index",
@@ -309,6 +321,7 @@ gix = { version = "0.90", default-features = false, features = [
     "blob-diff",
     "merge",
     "max-performance",
+    "unstable",
 ] }
 globset = "0.4"
 grep-matcher = "0.1"
@@ -430,6 +443,8 @@ typst-layout = "=0.15.1"
 typst-pdf = "=0.15.1"
 typst-render = "=0.15.1"
 typst-svg = "=0.15.1"
+# 0.7 makes `Config` fields private. `parallel` starts a rayon pool, and the default `embedded` brings Tokio.
+grafeo = { version = "=0.6.3", default-features = false, features = ["gql", "vector-index", "text-index", "hybrid-search", "algos", "spill"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -34,6 +34,7 @@ use crate::{StateClass, StateDir, StorageError, atomic_write, sync_parent_dir};
 
 pub(crate) const GIT_MARKER: &str = ".git";
 pub(crate) const PROJECTS_DIR: &str = "projects";
+const GRAPHS_DIR: &str = "graphs";
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -252,6 +253,14 @@ pub fn project_subdir(cwd: &Path) -> PathBuf {
 pub fn project_document_dirs(state_dir: &StateDir, cwd: &Path) -> [PathBuf; 2] {
     let project = state_dir.persistent_path().join(project_subdir(cwd));
     [project.join(PLANS_DIR), project.join(MEMORIES_DIR)]
+}
+
+/// The directory holding `cwd`'s private graph files, created when missing. It sits beside the
+/// project's plans and notes, outside the project, so its graphs never reach the repository.
+pub fn project_graphs_dir(state_dir: &StateDir, cwd: &Path) -> Result<PathBuf, StorageError> {
+    state_dir
+        .for_class(StateClass::Persistent)
+        .ensure_subdir(project_subdir(cwd).join(GRAPHS_DIR))
 }
 
 fn state_id(cwd: &Path) -> String {

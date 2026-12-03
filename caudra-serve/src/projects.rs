@@ -1089,6 +1089,9 @@ pub struct Projects {
     #[cfg(unix)]
     terminal_holders: Option<TerminalHolders>,
     caudra_dirs: CaudraDirs,
+    /// Whether `[experimental] graphs` was on when the server started, so the graph routes
+    /// answer.
+    graphs: bool,
     /// Runs while a worktree changes, at its step.
     #[cfg(test)]
     pause: Option<(Step, Pause)>,
@@ -1253,6 +1256,7 @@ impl Projects {
             #[cfg(unix)]
             terminal_holders: None,
             caudra_dirs: CaudraDirs::resolve(),
+            graphs: false,
             #[cfg(test)]
             pause: None,
             #[cfg(test)]
@@ -1305,6 +1309,16 @@ impl Projects {
         self
     }
 
+    /// Serves graph documents to the web while `graphs` says the experiment is on.
+    pub fn with_graphs(mut self, graphs: bool) -> Self {
+        self.graphs = graphs;
+        self
+    }
+
+    pub(crate) fn graphs(&self) -> bool {
+        self.graphs
+    }
+
     /// Runs each project's browser as `[browser]` says: its executable in place of the one
     /// discovery finds, without Chromium's sandbox where it cannot run when it allows that, and
     /// with its filter lists and extensions. Keeps the browser the user downloads under `cache`.
@@ -1312,8 +1326,9 @@ impl Projects {
         self.browsers = Arc::new(
             Browsers::new(&self.storage)
                 .configured(config.executable, cache, config.allow_unsandboxed)
-                .filtering(config.filter_lists)
+                .filtering(config.filter_lists.unwrap_or_default())
                 .extending(config.extensions)
+                .identifying(config.user_agent.unwrap_or_default())
                 .telling(self.changes.clone()),
         );
         self

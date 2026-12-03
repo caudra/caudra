@@ -6,10 +6,12 @@
 //!
 //! An engine is an [`EngineProcess`]: its [`Spec`], and the [`EngineProcess::answer`] that
 //! turns a job and its parts into an answer and its parts, in any process. [`frame`] carries
-//! both across, and [`process`] runs the child.
+//! both across, and [`process`] runs the child. An engine that keeps what it loaded across
+//! requests is a [`session::SessionEngine`], whose child [`session::Session`] runs.
 
 pub mod frame;
 pub mod process;
+pub mod session;
 #[cfg(debug_assertions)]
 pub mod testing;
 
@@ -81,6 +83,12 @@ pub trait EngineProcess: 'static {
     type Error: Serialize + DeserializeOwned + From<EngineError> + Send + 'static;
 
     const SPEC: Spec;
+
+    /// The most `job` may take, within [`Spec::limits`]: those limits, unless the engine tells
+    /// its jobs apart.
+    fn limits(_job: &Self::Job) -> Limits {
+        Self::SPEC.limits
+    }
 
     /// Runs `job` on `parts`, which it owns: what the engine's process does with a request.
     fn answer(job: Self::Job, parts: Vec<Vec<u8>>) -> Response<Self>;

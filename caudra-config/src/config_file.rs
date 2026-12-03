@@ -542,7 +542,7 @@ auto_local = false
 # services = [\"workbench\", \"terminal\"]
 mail_hub = \"home\"
 ";
-    const EVERY_FLAG: &str = "[experimental]\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\n";
+    const EVERY_FLAG: &str = "[experimental]\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\nagent_messaging = true\nautomations = true\nserve = true\nconnect = true\npush = true\ngraphs = true\n";
 
     fn write(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();

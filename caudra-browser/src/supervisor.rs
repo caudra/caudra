@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use caudra_config::WebUserAgent;
 use futures_util::future::BoxFuture;
 use tokio::sync::{broadcast, watch};
 use tokio::task;
@@ -53,6 +54,8 @@ pub struct Launch {
     pub sandbox: Sandbox,
     /// The tab names every browser of the server draws from.
     pub names: TabNames,
+    /// What the browser tells sites it is.
+    pub user_agent: WebUserAgent,
 }
 
 pub struct Supervisor {
@@ -286,6 +289,7 @@ impl Supervisor {
             &setup.log,
             &setup.sandbox,
             &extensions,
+            &setup.user_agent,
         )
         .await?;
         let browser = Browser::start(
@@ -397,6 +401,7 @@ async fn restore(browser: &Arc<Browser>, tabs: Vec<Reopen>) {
 mod tests {
     use std::sync::Arc;
 
+    use caudra_config::WebUserAgent;
     use tempfile::TempDir;
 
     use super::{Launch, Supervisor, TabNames};
@@ -432,6 +437,7 @@ mod tests {
             log: state.path().join("chrome.log"),
             sandbox: Sandbox::of_this_machine(true),
             names: TabNames::default(),
+            user_agent: WebUserAgent::Auto,
         });
 
         let started = supervisor.browser().await.map(drop);

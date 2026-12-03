@@ -418,7 +418,11 @@ impl LinkedProcess {
             ));
         }
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
-        browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
+        browser::serve_linked_sessions(
+            Arc::clone(&browsers),
+            runtime.handle().clone(),
+            state_dir.clone(),
+        );
         let limits = limits
             .map(|defaults| {
                 store.limits().map(|limits| {

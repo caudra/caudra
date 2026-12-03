@@ -10,7 +10,7 @@ use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitCode, ExitStatus};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,10 +22,10 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use super::frame::{self, FrameError};
-use super::{EngineError, EngineProcess, Limits, Response};
 #[cfg(any(target_os = "macos", all(debug_assertions, target_os = "linux")))]
-use super::{MEBIBYTE, Spec};
+use super::MEBIBYTE;
+use super::frame::{self, FrameError};
+use super::{EngineError, EngineProcess, Limits, Response, Spec};
 
 /// How long past its time limit an engine whose asking process is gone ends itself.
 const ORPHAN_GRACE: Duration = Duration::from_secs(5);
@@ -33,14 +33,14 @@ const ORPHAN_GRACE: Duration = Duration::from_secs(5);
 /// engine whose asking process is gone, since that process kills it at the time limit first.
 #[cfg(unix)]
 const CPU_GRACE_SECONDS: u64 = 2;
-const ORPHANED_EXIT: i32 = 124;
+pub(super) const ORPHANED_EXIT: i32 = 124;
 /// How often a job waiting for a place checks whether it was stopped.
-const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(target_os = "linux")]
 const OWN_EXECUTABLE: &str = "/proc/self/exe";
 /// Whether an engine starts from the path of this binary, which an upgrade can remove, rather than
 /// from the running binary itself, as on Linux.
-const STARTS_FROM_PATH: bool = cfg!(not(target_os = "linux"));
+pub(super) const STARTS_FROM_PATH: bool = cfg!(not(target_os = "linux"));
 /// mimalloc commits an arena of 1 GiB when it reserves one, unless told not to, and the memory
 /// cap counts committed memory, so the engine has it commit only what it uses.
 const ENGINE_ENVIRONMENT: &[(&str, &str)] = &[("MIMALLOC_ARENA_EAGER_COMMIT", "0")];
@@ -74,37 +74,79 @@ const CALL_INPUT: &str = "the call's input";
 #[cfg(not(target_os = "linux"))]
 const NOT_ABSOLUTE: &str = "the path of the running Caudra binary is not absolute";
 
+/// The limits this process runs an engine's job within, once it read the request.
+static CONFINED: OnceLock<Limits> = OnceLock::new();
+
 #[derive(Serialize, Deserialize)]
 struct RequestHead<J> {
     limits: Limits,
     job: J,
 }
 
-/// The places for an engine's processes that run at once.
+/// The places for an engine's processes that run at once, some of them kept for jobs that take
+/// any place.
 pub struct Slots {
     max: usize,
-    running: Mutex<usize>,
+    reserved: usize,
+    running: Mutex<Running>,
     ended: Condvar,
 }
 
+/// How many places are taken, and how many of them by jobs that leave the reserved ones free.
+struct Running {
+    all: usize,
+    unreserved: usize,
+}
+
 /// A place among [`Slots`], given back when dropped.
-pub struct Slot<'a>(&'a Slots);
+pub struct Slot<'a> {
+    slots: &'a Slots,
+    unreserved: bool,
+}
 
 impl Slots {
     pub const fn new(max: usize) -> Self {
+        Self::reserving(max, 0)
+    }
+
+    /// `max` places, `reserved` of them only for jobs that take any place with [`Self::take`].
+    pub const fn reserving(max: usize, reserved: usize) -> Self {
         Self {
             max,
-            running: Mutex::new(0),
+            reserved,
+            running: Mutex::new(Running {
+                all: 0,
+                unreserved: 0,
+            }),
             ended: Condvar::new(),
         }
     }
 
-    /// A place once one is free, refused as [`EngineError::Busy`] when none is within `wait`, or
+    /// Any place once one is free, refused as [`EngineError::Busy`] when none is within `wait`, or
     /// as [`EngineError::Cancelled`] once `stop` answers true.
     pub fn take(&self, wait: Duration, stop: &dyn Fn() -> bool) -> Result<Slot<'_>, EngineError> {
+        self.claim(false, wait, stop)
+    }
+
+    /// A place that leaves the reserved ones free, once one is, refused as [`Self::take`] refuses.
+    pub fn take_unreserved(
+        &self,
+        wait: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Slot<'_>, EngineError> {
+        self.claim(true, wait, stop)
+    }
+
+    fn claim(
+        &self,
+        unreserved: bool,
+        wait: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Slot<'_>, EngineError> {
         let deadline = Instant::now() + wait;
+        let unreserved_max = self.max.saturating_sub(self.reserved);
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        while *running >= self.max {
+        while running.all >= self.max || (unreserved && running.unreserved >= unreserved_max) {
             if stop() {
                 return Err(EngineError::Cancelled);
             }
@@ -118,19 +160,30 @@ impl Slots {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        *running += 1;
-        Ok(Slot(self))
+        running.all += 1;
+        running.unreserved += usize::from(unreserved);
+        Ok(Slot {
+            slots: self,
+            unreserved,
+        })
     }
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        *self
-            .0
+        let mut running = self
+            .slots
             .running
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) -= 1;
-        self.0.ended.notify_one();
+            .unwrap_or_else(PoisonError::into_inner);
+        running.all -= 1;
+        running.unreserved -= usize::from(self.unreserved);
+        // Waiters of a pool that reserves places wait for different places, so one woken
+        // alone could be one that still cannot take the place that freed up.
+        match self.slots.reserved {
+            0 => self.slots.ended.notify_one(),
+            _ => self.slots.ended.notify_all(),
+        }
     }
 }
 
@@ -140,13 +193,28 @@ pub fn run_if_asked<E: EngineProcess>() -> Option<ExitCode> {
     env::args_os()
         .nth(1)
         .is_some_and(|command| command == E::SPEC.command)
-        .then(main::<E>)
+        .then(started::<E>)
+}
+
+/// The engine's process as this binary starts it: it closes every descriptor it inherited past
+/// its standard streams, which a parent that opened one without close-on-exec would leave open in
+/// it, then answers as [`main`] does.
+fn started<E: EngineProcess>() -> ExitCode {
+    #[cfg(unix)]
+    if let Err(error) = bounded_process::close_inherited_descriptors() {
+        return write_answer::<E>(Err(failed(error).into()));
+    }
+    main::<E>()
 }
 
 /// The engine's process: answers the request on standard input. What the engine's library
 /// prints goes out before the answer, which the asking process skips.
 pub fn main<E: EngineProcess>() -> ExitCode {
-    let (head, parts) = match respond::<E>() {
+    write_answer::<E>(respond::<E>())
+}
+
+fn write_answer<E: EngineProcess>(response: Response<E>) -> ExitCode {
+    let (head, parts) = match response {
         Ok((answer, parts)) => (Ok(answer), parts),
         Err(error) => (Err(error), Vec::new()),
     };
@@ -167,7 +235,9 @@ fn respond<E: EngineProcess>() -> Response<E> {
     let request = frame::read(&mut io::stdin().lock(), &spec.frame).map_err(refusal)?;
     let RequestHead::<E::Job> { limits, job } =
         serde_json::from_slice(&request.head).map_err(failed)?;
+    let limits = held_to::<E>(&limits, &job);
     confine(&limits, Some(watched))?;
+    CONFINED.get_or_init(|| limits);
     let parts = request.parts;
     thread::Builder::new()
         .name(spec.thread.to_owned())
@@ -178,6 +248,12 @@ fn respond<E: EngineProcess>() -> Response<E> {
         .map_err(|_| EngineError::Failed(spec.panicked.to_owned()))?
 }
 
+/// The limits this process runs an engine's job within, for a job that tells an allocation it
+/// could not make apart from other failures; none in any other process.
+pub fn confined_to() -> Option<&'static Limits> {
+    CONFINED.get()
+}
+
 /// Holds this process to `limits` from now on: its memory on Linux and Windows, its CPU time on
 /// Unix, and its time everywhere, so an engine whose asking process is gone never outlives its
 /// deadline by much. On macOS the arena the asking process named holds its memory from the
@@ -185,21 +261,7 @@ fn respond<E: EngineProcess>() -> Response<E> {
 /// deadline already set, comes first. Gives the deadline that holds. An engine stopped at its
 /// memory cap aborts, and writes no core file where it ran.
 fn confine(limits: &Limits, watched: Option<Instant>) -> Result<Instant, EngineError> {
-    #[cfg(target_os = "linux")]
-    if !arena_caps() {
-        cap(Resource::Data, limits.memory)?;
-    }
-    #[cfg(windows)]
-    bounded_process::cap_memory(limits.memory)
-        .map_err(|error| failed(format!("{UNCAPPED}: {error}")))?;
-    #[cfg(unix)]
-    {
-        cap(
-            Resource::Cpu,
-            limits.time.as_secs().saturating_add(CPU_GRACE_SECONDS),
-        )?;
-        cap(Resource::Core, 0)?;
-    }
+    cap_resources(limits.memory, limits.time)?;
     let deadline = Instant::now() + limits.time.saturating_add(ORPHAN_GRACE);
     if let Some(watched) = watched.filter(|watched| *watched <= deadline) {
         return Ok(watched);
@@ -211,6 +273,30 @@ fn confine(limits: &Limits, watched: Option<Instant>) -> Result<Instant, EngineE
         })
         .map_err(failed)?;
     Ok(deadline)
+}
+
+/// Holds this process to `memory` bytes on Linux and Windows, and to `cpu` of CPU time and a
+/// little more on Unix, never raising a limit already set, and has it write no core file.
+pub(super) fn cap_resources(memory: u64, cpu: Duration) -> Result<(), EngineError> {
+    #[cfg(target_os = "linux")]
+    if !arena_caps() {
+        cap(Resource::Data, memory)?;
+    }
+    #[cfg(windows)]
+    bounded_process::cap_memory(memory).map_err(|error| failed(format!("{UNCAPPED}: {error}")))?;
+    #[cfg(unix)]
+    {
+        cap(
+            Resource::Cpu,
+            cpu.as_secs().saturating_add(CPU_GRACE_SECONDS),
+        )?;
+        cap(Resource::Core, 0)?;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = memory;
+    #[cfg(not(unix))]
+    let _ = cpu;
+    Ok(())
 }
 
 /// Lowers the limit on `resource` to `limit`, or keeps a lower one already set.
@@ -320,12 +406,38 @@ fn held<E: EngineProcess>(
     parts: &[&[u8]],
     stop: &dyn Fn() -> bool,
 ) -> Response<E> {
+    held_with::<E>(command, &E::SPEC.limits, job, parts, stop)
+}
+
+/// Runs `job` in the child process `command` starts, held to `limits` but never past what its
+/// engine allows the job, in a place the caller holds, and ends it once `stop` answers true.
+pub fn held_with<E: EngineProcess>(
+    command: Command,
+    limits: &Limits,
+    job: E::Job,
+    parts: &[&[u8]],
+    stop: &dyn Fn() -> bool,
+) -> Response<E> {
     if stop() {
         return Err(EngineError::Cancelled.into());
     }
-    let limits = &E::SPEC.limits;
-    let head = request::<E>(limits, job)?;
-    exchange::<E>(command, limits, &head, parts, stop)
+    let limits = held_to::<E>(limits, &job);
+    let head = request::<E>(&limits, job)?;
+    exchange::<E>(command, &limits, &head, parts, stop)
+}
+
+/// `limits`, lowered to what `E` lets `job` take, so neither process holds a job to more than its
+/// engine allows it whatever a request asks.
+fn held_to<E: EngineProcess>(limits: &Limits, job: &E::Job) -> Limits {
+    within(limits, &within(&E::limits(job), &E::SPEC.limits))
+}
+
+/// `limits`, each lowered to `ceiling`'s where it is past it.
+fn within(limits: &Limits, ceiling: &Limits) -> Limits {
+    Limits {
+        time: limits.time.min(ceiling.time),
+        memory: limits.memory.min(ceiling.memory),
+    }
 }
 
 /// Runs `job` on `parts` in a child process that `command` starts, held to `limits`, for tests.
@@ -403,7 +515,7 @@ fn exchange<E: EngineProcess>(
 /// Why an engine did not start. `path` is the binary it starts from where an upgrade can remove
 /// it, and only when no file is there does a restart mend it. A file there that still does not
 /// start, such as a script whose interpreter is missing, answers as a failure.
-fn unstarted(error: io::Error, path: Option<&Path>) -> EngineError {
+pub(super) fn unstarted(error: io::Error, path: Option<&Path>) -> EngineError {
     match error.kind() == io::ErrorKind::NotFound && path.is_some_and(|path| !path.exists()) {
         true => EngineError::Restart,
         false => failed(ProcessError::Spawn(error)),
@@ -411,7 +523,12 @@ fn unstarted(error: io::Error, path: Option<&Path>) -> EngineError {
 }
 
 /// Why an engine stopped without a readable answer.
-fn stopped(error: FrameError, status: ExitStatus, stderr: &[u8], limits: &Limits) -> EngineError {
+pub(super) fn stopped(
+    error: FrameError,
+    status: ExitStatus,
+    stderr: &[u8],
+    limits: &Limits,
+) -> EngineError {
     if out_of_memory(status, stderr) {
         return EngineError::MemoryLimit(limits.memory / super::MEBIBYTE);
     }
@@ -479,28 +596,39 @@ fn aborted(_: ExitStatus) -> bool {
     false
 }
 
-fn refusal(error: FrameError) -> EngineError {
+pub(super) fn refusal(error: FrameError) -> EngineError {
     match error {
         FrameError::Stamp(_) => EngineError::Restart,
         error => failed(error),
     }
 }
 
-fn failed(error: impl ToString) -> EngineError {
+pub(super) fn failed(error: impl ToString) -> EngineError {
     EngineError::Failed(error.to_string())
 }
 
 /// The command that starts this binary's engine of `E`. On Linux it names the running binary
 /// itself, which still works once the file on disk was replaced or deleted.
-fn own_command<E: EngineProcess>() -> Result<Command, EngineError> {
-    Ok(engine_command::<E>(executable()?))
+pub fn own_command<E: EngineProcess>() -> Result<Command, EngineError> {
+    own_spec_command(&E::SPEC)
+}
+
+/// The command that starts this binary's engine that `spec` names, as [`own_command`] does.
+pub(super) fn own_spec_command(spec: &Spec) -> Result<Command, EngineError> {
+    Ok(spec_command(spec, executable()?))
 }
 
 /// The command that starts the engine of `E` in the `caudra` binary at `binary`, with the
 /// variables of this process's environment that `E`'s spec keeps.
 pub fn engine_command<E: EngineProcess>(binary: impl AsRef<OsStr>) -> Command {
+    spec_command(&E::SPEC, binary)
+}
+
+/// The command that starts the engine `spec` names in the `caudra` binary at `binary`, with the
+/// variables of this process's environment that the spec keeps.
+pub(super) fn spec_command(spec: &Spec, binary: impl AsRef<OsStr>) -> Command {
     let mut command = command(binary);
-    command.arg(E::SPEC.command).envs(kept_environment::<E>());
+    command.arg(spec.command).envs(kept_environment(spec));
     command
 }
 
@@ -526,10 +654,9 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-/// The variables of this process's environment that `E`'s spec has its engine keep, those set.
-fn kept_environment<E: EngineProcess>() -> impl Iterator<Item = (&'static str, OsString)> {
-    E::SPEC
-        .environment
+/// The variables of this process's environment that `spec` has its engine keep, those set.
+fn kept_environment(spec: &Spec) -> impl Iterator<Item = (&'static str, OsString)> + use<> {
+    spec.environment
         .iter()
         .filter_map(|name| Some((*name, env::var_os(name)?)))
 }
@@ -556,15 +683,78 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::frame::{Layout, MAGIC_START};
+    use crate::{MEBIBYTE, Spec};
 
     const BINARY: &str = "caudra";
     const MISSING_INTERPRETER: &str = "#!/nonexistent/interpreter\n";
     const MAX_ENGINES: usize = 2;
+    const RESERVED: usize = 1;
+    const CEILING: Limits = Limits {
+        time: Duration::from_secs(30),
+        memory: 1024 * MEBIBYTE,
+    };
+    const SHORTER: Duration = Duration::from_secs(1);
+    const LONGER: Duration = Duration::from_secs(60);
+    const SMALLER: u64 = 128 * MEBIBYTE;
+    const LARGER: u64 = 2048 * MEBIBYTE;
     const STOP_AFTER: Duration = Duration::from_millis(100);
     const LONG_WAIT: Duration = Duration::from_secs(600);
     /// How long a job stopped while it waits may take to end: far less than [`LONG_WAIT`], even
     /// on a busy machine.
     const PROMPTLY: Duration = Duration::from_secs(10);
+    const LIGHT: Limits = Limits {
+        time: SHORTER,
+        memory: SMALLER,
+    };
+    static TIERED_SLOTS: Slots = Slots::new(MAX_ENGINES);
+
+    /// An engine whose light jobs may take less than its spec allows.
+    struct Tiered;
+
+    #[derive(Serialize, Deserialize)]
+    struct Refused;
+
+    impl From<EngineError> for Refused {
+        fn from(_: EngineError) -> Self {
+            Self
+        }
+    }
+
+    impl EngineProcess for Tiered {
+        /// Whether the job is light.
+        type Job = bool;
+        type Answer = ();
+        type Error = Refused;
+
+        const SPEC: Spec = Spec {
+            command: "__tiered-engine",
+            name: "the tiered engine",
+            thread: "tiered-engine",
+            limits: CEILING,
+            stack_bytes: 0,
+            environment: &[],
+            slots: &TIERED_SLOTS,
+            frame: Layout {
+                magic: [MAGIC_START, b'T', b'I', b'R'],
+                max_head_bytes: 0,
+                max_frame_bytes: 0,
+                max_parts: 0,
+            },
+            panicked: "the tiered engine panicked",
+        };
+
+        fn limits(light: &bool) -> Limits {
+            match light {
+                true => LIGHT,
+                false => CEILING,
+            }
+        }
+
+        fn answer(_: bool, _: Vec<Vec<u8>>) -> Response<Self> {
+            Ok(((), Vec::new()))
+        }
+    }
 
     /// A start that finds nothing at the engine's path asks for a restart. A file there that
     /// fails to start answers `NotFound` too, as execve(2) does for a missing script or ELF
@@ -608,6 +798,60 @@ mod tests {
         slots.take(Duration::ZERO, &never).unwrap();
     }
 
+    /// Jobs that leave the reserved place free never take it, and one that takes any place finds
+    /// it while they hold every other.
+    #[test]
+    fn a_reserved_place_stays_free_for_a_job_that_takes_any() {
+        let slots = Slots::reserving(MAX_ENGINES, RESERVED);
+        let unreserved: Vec<Slot> = (0..MAX_ENGINES - RESERVED)
+            .map(|_| slots.take_unreserved(Duration::ZERO, &never).unwrap())
+            .collect();
+        assert_eq!(
+            slots.take_unreserved(Duration::ZERO, &never).err(),
+            Some(EngineError::Busy)
+        );
+        let any = slots.take(Duration::ZERO, &never).unwrap();
+        assert_eq!(
+            slots.take(Duration::ZERO, &never).err(),
+            Some(EngineError::Busy)
+        );
+        drop(any);
+        assert_eq!(
+            slots.take_unreserved(Duration::ZERO, &never).err(),
+            Some(EngineError::Busy)
+        );
+        drop(unreserved);
+        slots.take_unreserved(Duration::ZERO, &never).unwrap();
+    }
+
+    #[test_case(SHORTER, SMALLER, SHORTER, SMALLER ; "within_its_spec")]
+    #[test_case(LONGER, LARGER, CEILING.time, CEILING.memory ; "past_its_spec")]
+    #[test_case(LONGER, SMALLER, CEILING.time, SMALLER ; "partly_past_its_spec")]
+    fn a_job_is_held_to_no_more_than_its_spec_allows(
+        time: Duration,
+        memory: u64,
+        held_time: Duration,
+        held_memory: u64,
+    ) {
+        let held = within(&Limits { time, memory }, &CEILING);
+        assert_eq!((held.time, held.memory), (held_time, held_memory));
+    }
+
+    #[test_case(true, LIGHT.time, LIGHT.memory ; "to_the_jobs_own_limits")]
+    #[test_case(false, CEILING.time, CEILING.memory ; "to_its_specs_limits")]
+    fn a_request_asking_for_more_is_held_to_what_its_engine_allows_the_job(
+        light: bool,
+        time: Duration,
+        memory: u64,
+    ) {
+        let asked = Limits {
+            time: LONGER,
+            memory: LARGER,
+        };
+        let held = held_to::<Tiered>(&asked, &light);
+        assert_eq!((held.time, held.memory), (time, memory));
+    }
+
     /// A job stopped while every place is taken stops waiting at once, long before the time it
     /// may wait.
     #[test]
@@ -630,7 +874,7 @@ mod tests {
         use test_case::test_case;
 
         use super::*;
-        use crate::engine::frame::{Layout, MAGIC_START};
+        use crate::frame::{Layout, MAGIC_START};
 
         const STACK_BYTES: usize = 64 * 1024 * 1024;
         static SLOTS: Slots = Slots::new(MAX_ENGINES);

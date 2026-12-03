@@ -28,7 +28,7 @@ use crate::supervisor::{Hold, Supervisor};
 use crate::tabs::{Browser, CAPTURE_DEADLINE, ViewerSession};
 use crate::viewer::{
     self, GRAB_FAILED, IME_EVENT, INSERT_TEXT, InputGate, KEY_EVENT, MOUSE_EVENT, Outgoing,
-    ProjectView, TOUCH_EVENT, Viewport, clipped, key_params,
+    PAGE_CHANGED, ProjectView, TOUCH_EVENT, Viewport, clipped, key_params,
 };
 use crate::wire::{
     ClientMessage, DomFallbackReason, DomInputError, DomInputKind, DomTarget, FRAME_FORMAT_VERSION,
@@ -296,15 +296,10 @@ pub async fn run(
                 None => break,
             },
             opened = dom.gate.opened() => {
-                match opened {
-                    Ok(queued) => {
-                        for message in queued {
-                            if !dom.moved {
-                                dom.take(message).await;
-                            }
-                        }
+                for message in viewer::released(&dom.browser, &dom.out, opened) {
+                    if !dom.moved {
+                        dom.take(message).await;
                     }
-                    Err(queued) => viewer::dropped(&dom.out, queued),
                 }
                 if dom.moved {
                     break;
@@ -689,6 +684,9 @@ impl DomViewer {
 
     /// Handles `message` now, unless the input gate holds it back.
     async fn take(&mut self, message: ClientMessage) {
+        if matches!(message, ClientMessage::Dialog { .. }) {
+            viewer::dropped(&self.out, self.gate.discard(), PAGE_CHANGED);
+        }
         let (browser, attached) = (&self.browser, &self.attached);
         let take_over = || browser.take_over(attached.as_ref()?.session.tab());
         if let Some(message) = self.gate.admit(message, take_over) {
@@ -803,15 +801,16 @@ impl DomViewer {
         self.attached.as_ref()?.copy.as_ref()?.recorder.caller()
     }
 
-    /// Whether `input` may reach the tab: a pointer passing over it or scrolling it claims
-    /// nothing, and anything else makes the tab the user's.
+    /// Whether `input` may reach the tab: none while the agent controls it, and otherwise a
+    /// pointer passing over it or scrolling it claims nothing, and anything else makes the tab
+    /// the user's.
     async fn may_input(&self, input: &DomInputKind) -> bool {
         let session = self.attached.as_ref().map(|attached| &attached.session);
         match viewer::passes_over(input) {
             true => self
                 .tab()
                 .is_some_and(|tab| self.browser.owner(tab) != Some(Owner::Agent)),
-            false => viewer::claim(&self.browser, session).await.is_some(),
+            false => viewer::claim_input(&self.browser, session).await.is_some(),
         }
     }
 

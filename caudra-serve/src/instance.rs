@@ -14,6 +14,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,9 @@ use caudra_integrations::default_transport;
 use caudra_storage::serve_record::{
     SERVE_RECORD_FILE, ServeRecordError, read_serve_record, serve_record_path,
 };
-use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
+use caudra_storage::{
+    ServeLock, StateDir, atomic_write_permissions, serve_lock_held, try_serve_lock,
+};
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, statat, unlinkat};
 #[cfg(unix)]
@@ -40,7 +43,7 @@ use crate::{
 };
 
 pub const RECORD_FILE: &str = SERVE_RECORD_FILE;
-const RECORD_MODE: u32 = 0o600;
+pub(crate) const RECORD_MODE: u32 = 0o600;
 /// Holds what the server keeps besides its record: its socket and the
 /// signed-in devices.
 pub(crate) const SERVE_DIRECTORY: &str = "serve";
@@ -68,6 +71,9 @@ const LEAST_ATTEMPT: Duration = Duration::from_millis(50);
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub const HTTP_SCHEME: &str = "http://";
 const NOT_SERVER_URL: &str = "is not an http:// URL of an IP address and port";
+
+/// How many serve claims this process holds: a process that holds one is `caudra serve`.
+static CLAIMS: AtomicUsize = AtomicUsize::new(0);
 
 /// Where a browser on this machine reaches a server: plain HTTP on an IP
 /// address and port, the only kind a client trusts `serve.json` to name.
@@ -318,6 +324,7 @@ impl Instance {
             #[cfg(unix)]
             bound_in: None,
         };
+        CLAIMS.fetch_add(1, Ordering::Relaxed);
         remove_if_present(&instance.record_path)?;
         Ok(Some(instance))
     }
@@ -391,6 +398,7 @@ impl Instance {
 impl Drop for Instance {
     fn drop(&mut self) {
         self.withdraw();
+        CLAIMS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -523,6 +531,23 @@ pub(crate) fn read_record(path: &Path) -> Result<Option<ServeRecord>, ServeError
         ServeRecordError::NotFile { path } => ServeError::RecordNotFile { path },
         ServeRecordError::Io(error) => error.into(),
     })
+}
+
+/// Whether a `caudra serve` other than this process serves `state_dir` now. A process that holds
+/// a serve claim is that server, and answers without touching the disk.
+pub(crate) fn served_elsewhere(state_dir: &StateDir) -> bool {
+    if serves_here() {
+        return false;
+    }
+    serve_lock_held(state_dir).unwrap_or_else(|error| {
+        tracing::debug!(%error, "could not tell whether `caudra serve` runs");
+        false
+    })
+}
+
+/// Whether this process holds a serve claim.
+pub(crate) fn serves_here() -> bool {
+    CLAIMS.load(Ordering::Relaxed) > 0
 }
 
 fn remove_own_record(path: &Path) -> Result<(), ServeError> {
@@ -747,6 +772,29 @@ mod tests {
         fs::symlink_metadata(path)
             .ok()
             .map(|metadata| (metadata.file_type(), metadata.mode() & MODE_BITS))
+    }
+
+    enum Serving {
+        Nobody,
+        DeadServer,
+        ThisProcess,
+        AnotherProcess,
+    }
+
+    #[test_case(Serving::Nobody => false; "no_server")]
+    #[test_case(Serving::DeadServer => false; "a_record_a_dead_server_left")]
+    #[test_case(Serving::ThisProcess => false; "this_process")]
+    #[test_case(Serving::AnotherProcess => true; "another_process")]
+    fn only_another_live_server_serves_elsewhere(serving: Serving) -> bool {
+        let (_temp, state_dir) = state_dir();
+        if matches!(serving, Serving::DeadServer) {
+            write_record(&state_dir, &closed().record(process::id().wrapping_add(1)));
+        }
+        let _claim = matches!(serving, Serving::ThisProcess).then(|| won(&state_dir));
+        let _other = matches!(serving, Serving::AnotherProcess)
+            .then(|| try_serve_lock(&state_dir).unwrap().unwrap());
+
+        served_elsewhere(&state_dir)
     }
 
     #[test_case(false; "absent")]

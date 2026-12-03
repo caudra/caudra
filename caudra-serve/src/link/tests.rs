@@ -448,6 +448,22 @@ impl TestNode {
         Self::local_with(Some(NodeIdentity::load_or_create(&root).unwrap()), agent)
     }
 
+    /// A process that shares the state at `shared`, and so its key, and only notes the requests
+    /// the hub sends it.
+    fn probing_sharing(shared: &StateDir, probe: Arc<Probe>) -> Self {
+        let root = shared.persistent_path().canonicalize().unwrap();
+        Self::new(
+            Some(NodeIdentity::load_or_create(&root).unwrap()),
+            |state_dir, _| {
+                (
+                    probe as _,
+                    Arc::new(NoSessions) as _,
+                    Arc::new(projects_of(state_dir)),
+                )
+            },
+        )
+    }
+
     fn local_with(identity: Option<NodeIdentity>, agent: Arc<Agent>) -> Self {
         Self::new(identity, |state_dir, prefix| {
             let feed = no_status();
@@ -2522,6 +2538,7 @@ mod over_the_socket {
     use caudra_agent::peers::hub::WakeRequest;
     use caudra_agent::session::live_media::LiveMedia;
     use caudra_agent::{AgentEvent, Envelope, StoredSession, ToolOutput};
+    use caudra_link::identity::random_id;
     use caudra_link::transport::{Transport, UnixTransport};
     use caudra_link::{Invitation, LinkError, Session};
     use caudra_storage::StateDir;
@@ -2536,17 +2553,20 @@ mod over_the_socket {
     use tokio::net::UnixStream;
 
     use super::{
-        HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH,
-        LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH, NODES_PREFIX, OpenLink, PROJECTS_PATH,
-        Probe, Rig, SELF_NODE, SWITCHED, TERMINALS_PATH, TestNode, UNPAIRED_NODE, URL_FIELD, WAIT,
-        eventually, now_ms,
+        FRAMES_PREFIX, HEAD_END, ID_FIELD, INSTANCES_FIELD, INVITATIONS_PATH, KIND_FIELD,
+        LABEL_FIELD, LINK_PATH, LINKED_AT_FIELD, LOCAL_KIND, MODEL, NODES_PATH, NODES_PREFIX,
+        OpenLink, PROBED_PATH, PROJECTS_PATH, Probe, Rig, SELF_NODE, SWITCHED, TERMINALS_PATH,
+        TestNode, UNPAIRED_NODE, URL_FIELD, WAIT, eventually, now_ms,
     };
     use crate::access::{Refusal, Scope};
+    use crate::browser;
     use crate::link::api::LINK_PROTOCOL;
     use crate::link::{
-        LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, SHELL_HISTORY_LINE, node_path,
+        LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, RoutingRefusal,
+        SHELL_HISTORY_LINE, node_path,
     };
-    use crate::node::{Node, SELF_PREFIX};
+    use crate::node::{FRAME_ROUTES, Node, SELF_PREFIX};
+    use crate::routes::UNKNOWN_NODE;
     use crate::test_server::TestServer;
     use crate::{
         Claim, Instance, Running, ServeError, ServeRecord, grant_node, invite_node, node_lines,
@@ -2574,6 +2594,10 @@ mod over_the_socket {
     const FRAME_TICKET_ROUTE: &str = "/frame-ticket";
     const BOTH_INSTANCES_UNLISTED: &str = "the hub did not list both processes";
     const EXITED_INSTANCE_LISTED: &str = "the exited process stayed listed";
+    const BROWSER_PORTS: &str = "/browser/ports";
+    const DEVTOOLS_FILE: &str = "/browser/project/devtools-ui/devtools_app.html";
+    const ERROR_FIELD: &str = "error";
+    const INSTANCE_QUERY: &str = "?instance=";
 
     /// The server's socket, switched to link records as a process of this
     /// machine asks.
@@ -2682,6 +2706,80 @@ mod over_the_socket {
         rig.until_online(&process.id(), true);
         let listed = rig.node(&process.id()).unwrap();
         assert_eq!(listed[KIND_FIELD], Value::from(LOCAL_KIND));
+    }
+
+    /// The hub answers a process of this machine's browser routes from its own node, which runs
+    /// the browsers of the state directory they share, and forwards every other route.
+    #[test_case(NODES_PREFIX, BROWSER_PORTS, BROWSER_PORTS => (StatusCode::OK, None, 0); "a_browser_interface")]
+    #[test_case(FRAMES_PREFIX, DEVTOOLS_FILE, &format!("{FRAME_ROUTES}{DEVTOOLS_FILE}") => (StatusCode::NOT_FOUND, Some(browser::NOT_RUNNING.to_owned()), 0); "a_browser_frame")]
+    #[test_case(NODES_PREFIX, PROBED_PATH, PROBED_PATH => (StatusCode::NO_CONTENT, None, 1); "another_route")]
+    fn a_process_of_this_machine_leaves_its_browser_routes_to_the_hub(
+        prefix: &str,
+        path: &str,
+        reaches: &str,
+    ) -> (StatusCode, Option<String>, usize) {
+        let rig = Rig::around(TestServer::start_claimed());
+        let probe = Arc::new(Probe::default());
+        let process = TestNode::probing_sharing(&rig.hub.state_dir, Arc::clone(&probe));
+        let _open = link_locally(&rig, &process);
+        rig.until_online(&process.id(), true);
+
+        let reply = rig.send(
+            Method::GET,
+            &format!("{prefix}{}{path}", process.id()),
+            None,
+        );
+
+        let error = serde_json::from_str::<Value>(&reply.body)
+            .ok()
+            .and_then(|body| body[ERROR_FIELD].as_str().map(str::to_owned));
+        (reply.status, error, probe.asked(reaches))
+    }
+
+    enum LocalLink {
+        Linked,
+        Instance,
+        BogusInstance,
+        Unlinked,
+    }
+
+    /// The hub answers a browser route of this machine from its own node only while a process of
+    /// it is linked, and only for an instance that process serves.
+    #[test_case(LocalLink::Linked => StatusCode::OK; "a_linked_process")]
+    #[test_case(LocalLink::Instance => StatusCode::OK; "its_instance")]
+    #[test_case(LocalLink::BogusInstance => StatusCode::NOT_FOUND; "an_instance_it_does_not_serve")]
+    #[test_case(LocalLink::Unlinked => StatusCode::NOT_FOUND; "a_process_no_longer_linked")]
+    fn a_browser_route_of_this_machine_needs_a_linked_process(link: LocalLink) -> StatusCode {
+        let rig = Rig::around(TestServer::start_claimed());
+        let process = TestNode::probing_sharing(&rig.hub.state_dir, Arc::default());
+        let open = link_locally(&rig, &process);
+        let id = process.id();
+        rig.until_online(&id, true);
+        let instance = match link {
+            LocalLink::Linked | LocalLink::Unlinked => String::new(),
+            LocalLink::Instance => format!("{INSTANCE_QUERY}{}", process.instance),
+            LocalLink::BogusInstance => format!("{INSTANCE_QUERY}{}", random_id().unwrap()),
+        };
+        if let LocalLink::Unlinked = link {
+            process.lose(open);
+            eventually(EXITED_INSTANCE_LISTED, || instances(&rig, &id) == 0);
+        }
+
+        let reply = rig.send(
+            Method::GET,
+            &format!("{NODES_PREFIX}{id}{BROWSER_PORTS}{instance}"),
+            None,
+        );
+
+        match link {
+            LocalLink::BogusInstance => assert_eq!(
+                serde_json::from_str::<Value>(&reply.body).unwrap()[ERROR_FIELD],
+                RoutingRefusal::UnknownInstance.to_string()
+            ),
+            LocalLink::Unlinked => assert_eq!(reply.body, UNKNOWN_NODE),
+            LocalLink::Linked | LocalLink::Instance => {}
+        }
+        reply.status
     }
 
     enum Asked {

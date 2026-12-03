@@ -72,6 +72,7 @@ impl Project for ToolOutput {
             | Self::HtmlRender { .. }
             | Self::Sheet(_)
             | Self::Drawing(_)
+            | Self::Graph(_)
             | Self::Typst(_)
             | Self::Pdf(_)
             | Self::Docs(_)

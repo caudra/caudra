@@ -65,6 +65,7 @@ const BODIES: { [K in Exclude<OutputKind, MediaKind>]: Body<K> } = {
   Code: CodeBody,
   Sheet: PlainBody,
   Drawing: PlainBody,
+  Graph: PlainBody,
   Typst: WrittenBody,
   Pdf: WrittenBody,
   Docs: WrittenBody,

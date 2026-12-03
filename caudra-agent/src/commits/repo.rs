@@ -188,7 +188,7 @@ fn files_of(
 /// Walks up from `root`, so a session opened in a subdirectory still finds the
 /// repository it is inside.
 fn discover(root: &Path) -> Result<gix::Repository, CommitError> {
-    gix::discover(root).map_err(|_| CommitError::NotARepository(root.to_path_buf()))
+    workcell_git::discover(root).map_err(|_| CommitError::NotARepository(root.to_path_buf()))
 }
 
 fn subject_of(commit: &gix::Commit<'_>) -> Result<String, CommitError> {
