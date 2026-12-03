@@ -115,7 +115,9 @@ test.describe("on a phone", () => {
     await signIn(page)
     await page.goto(PAGE)
     const card = page.getByRole("region", { name: "Anthropic" })
-    const rows = card.getByRole("list", { name: "Anthropic Order" }).getByRole("listitem")
+    const order = card.getByRole("list", { name: "Anthropic Order" })
+    const rows = order.getByRole("listitem")
+    await order.scrollIntoViewIfNeeded()
     const from = (await card.getByRole("button", { name: moveLabel(WORK, 0, 2) }).boundingBox())!
     const to = (await rows.nth(1).boundingBox())!
 
