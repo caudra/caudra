@@ -316,6 +316,8 @@ Print, SDK, and ACP sessions fail with an actionable error when project startup 
 
 Open the MCP picker with `/mcp` to turn servers on or off. Caudra saves changes to the project or global config file that defined the server.
 
+A [hub that manages](/docs/serve/#manage-a-node) the machine can add, change, turn on or off, and sign in to the servers of its global `mcp.toml` from the web. See [Node MCP servers](/docs/serve/#node-mcp-servers).
+
 A running server's row reads like `stdio · 12 tools via code as my_server`. The model reaches its tools through the `code` tool, and `as` names the [namespace](#naming-and-namespacing) to call when it differs from the server name.
 
 Select a running server to see what it reported when it connected: its name and version, the protocol version, the features it offers (resources, completions, and list changes), and the first lines of its [instructions](#server-instructions). A [recognised server](#recognised-servers) shows its kind beside its name.
