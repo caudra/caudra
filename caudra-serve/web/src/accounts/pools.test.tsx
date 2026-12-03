@@ -3,7 +3,7 @@ import { act } from "react"
 
 import { providerAccountsPath, switchingPath, type Account, type Accounts } from "@/accounts/api"
 import { PROVIDER } from "@/accounts/fixture"
-import { ACCOUNTS_SAVED, ACCOUNTS_SAVED_RESTART, HUB_ORDER, lockedText, nextUpText, STALE_ACCOUNTS, STRATEGY_LABELS } from "@/accounts/pool"
+import { ACCOUNTS_SAVED, ACCOUNTS_SAVED_RESTART, AUTO, HUB_ORDER, lockedText, nextUpText, partlySavedText, STALE_ACCOUNTS, STRATEGY_LABELS } from "@/accounts/pool"
 import { SELF_NODE } from "@/lib/node"
 import { AccountPools } from "#web/accounts/pools"
 import { dropped, pickedUp, REORDER_HELP } from "#web/accounts/reorder-list"
@@ -16,6 +16,7 @@ const HOME = "home"
 const LENT = "lent"
 const STALE_STATUS = 412
 const LOCKED_BY = `anthropic:${WORK}`
+const UNREAD = "the node did not answer"
 
 afterEach(cleanup)
 
@@ -28,7 +29,7 @@ function listed(overrides: Partial<Accounts["providers"][number]> = {}): Account
     providers: [{
       ...PROVIDER,
       strategy: "drain",
-      next: WORK,
+      next: { account: WORK, exhausted: false },
       accounts: [account(WORK), account(HOME), account(LENT, { hub_account: WORK, orderable: false })],
       ...overrides,
     }],
@@ -37,17 +38,40 @@ function listed(overrides: Partial<Accounts["providers"][number]> = {}): Account
 
 interface Sent { method: string; path: string; match: string | null; body: unknown }
 
-/** The pools of `accounts`, answering each change with `status`, and what the page sent and read again. */
-async function pools(accounts: Accounts, status = 200, applies = "now") {
+interface Answers {
+  /** The status each change gets, by its method. */
+  status?: number | ((method: string) => number)
+  applies?: string
+  /** Each change waits for it before the node answers. */
+  gate?: Promise<void>
+  /** A read of the accounts again fails. */
+  unread?: boolean
+}
+
+/** The pools of `accounts`, answering each change as `answers` say, and what the page sent and read again. */
+async function pools(accounts: Accounts, { status = 200, applies = "now", gate, unread = false }: Answers = {}) {
   const sent: Sent[] = []
   let reloads = 0
-  const { container } = await mount(<AccountPools node={SELF_NODE} accounts={accounts} reload={async () => { reloads += 1 }} />, async (path, init) => {
+  const reload = async () => {
+    reloads += 1
+    if (unread) throw new Error(UNREAD)
+  }
+  const { container } = await mount(<AccountPools node={SELF_NODE} accounts={accounts} reload={reload} />, async (path, init) => {
     const headers = new Headers(init?.headers)
-    sent.push({ method: init?.method ?? "GET", path, match: headers.get("If-Match"), body: JSON.parse(String(init?.body)) })
-    if (status !== 200) return Response.json({ error: "changed", kind: "stale_revision" }, { status })
+    const method = init?.method ?? "GET"
+    sent.push({ method, path, match: headers.get("If-Match"), body: JSON.parse(String(init?.body)) })
+    await gate
+    const answered = typeof status === "number" ? status : status(method)
+    if (answered !== 200) return Response.json({ error: "changed", kind: "stale_revision" }, { status: answered })
     return Response.json({ revision: NEXT_REVISION, applies })
   })
   return { container, sent, reloads: () => reloads }
+}
+
+/** `listed()` with a second provider, so the providers to move across show. */
+function twoProviders(): Accounts {
+  const accounts = listed()
+  return { ...accounts, providers: [...accounts.providers, { ...accounts.providers[0]!, provider: "openai", name: "OpenAI" }] }
 }
 
 const byTestId = (container: HTMLElement, id: string) => container.querySelector<HTMLElement>(`[data-testid="${id}"]`)
@@ -57,7 +81,7 @@ const save = (container: HTMLElement) => click(byTestId(container, "accounts-sav
 test("a card says which account comes next, how Auto chooses, and marks both thresholds on each bar", async () => {
   const { container } = await pools(listed())
 
-  expect(byTestId(container, "next-up")?.textContent).toBe(nextUpText(WORK))
+  expect(byTestId(container, "next-up")?.textContent).toBe(nextUpText({ account: WORK, exhausted: false }))
   const strategies = [...container.querySelectorAll<HTMLInputElement>('[data-testid="strategy"] input')]
   expect(strategies.map((radio) => [radio.parentElement?.textContent, radio.checked])).toEqual([
     [STRATEGY_LABELS.drain, true],
@@ -129,10 +153,12 @@ test("thresholds out of order cannot be saved", async () => {
   expect((byTestId(container, "accounts-save") as HTMLButtonElement).disabled).toBe(true)
 })
 
-test("a pin the serving process overrides says it applies to new runs", async () => {
-  const { container } = await pools(listed({ overridden: true, locked_by: LOCKED_BY }), 200, "restart")
+test("a pin the serving process overrides says it holds there alone, beside the saved selection", async () => {
+  const overridden = listed({ overridden: true, auto: false, locked_by: LOCKED_BY, selection: AUTO, effective_selection: WORK })
+  overridden.providers[0]!.accounts[0]!.pinned = true
+  const { container } = await pools(overridden, { applies: "restart" })
 
-  expect(byTestId(container, "locked-by")?.textContent).toBe(lockedText(LOCKED_BY))
+  expect(byTestId(container, "locked-by")?.textContent).toBe(lockedText(LOCKED_BY, WORK, "Auto"))
   await click(byTestId(container, "selection-pinned")!)
   await save(container)
 
@@ -140,7 +166,7 @@ test("a pin the serving process overrides says it applies to new runs", async ()
 })
 
 test("a change made elsewhere first keeps the edit and offers to read the accounts again", async () => {
-  const { container, reloads } = await pools(listed(), STALE_STATUS)
+  const { container, reloads } = await pools(listed(), { status: STALE_STATUS })
 
   await click(container.querySelector<HTMLInputElement>('input[value="paced"]')!)
   await save(container)
@@ -151,9 +177,7 @@ test("a change made elsewhere first keeps the edit and offers to read the accoun
 })
 
 test("the providers to move across are saved after the providers' own changes, each against the revision the last left", async () => {
-  const accounts = listed()
-  const openai = { ...accounts.providers[0]!, provider: "openai", name: "OpenAI" }
-  const { container, sent } = await pools({ ...accounts, providers: [...accounts.providers, openai] })
+  const { container, sent } = await pools(twoProviders())
   const across = byTestId(container, "across-providers")!
 
   await click(container.querySelector<HTMLInputElement>('input[value="ordered"]')!)
@@ -165,4 +189,31 @@ test("the providers to move across are saved after the providers' own changes, e
     ["PUT", switchingPath(SELF_NODE), `"${NEXT_REVISION}"`],
   ])
   expect(sent[1]!.body).toEqual({ providers: ["anthropic", "openai"] })
+})
+
+test("a save in flight holds every control still", async () => {
+  let open = () => {}
+  const { container } = await pools(listed(), { gate: new Promise<void>((resolve) => { open = resolve }) })
+
+  await click(container.querySelector<HTMLInputElement>('input[value="paced"]')!)
+  await save(container)
+
+  expect(container.querySelector("fieldset")!.disabled).toBe(true)
+  await act(async () => open())
+  expect(container.querySelector("fieldset")!.disabled).toBe(false)
+})
+
+test("a change the node took stays on the page when the next one is refused and the list does not read again", async () => {
+  const { container, reloads } = await pools(twoProviders(), { status: (method) => (method === "PUT" ? STALE_STATUS : 200), unread: true })
+  const across = byTestId(container, "across-providers")!
+
+  await click(container.querySelector<HTMLInputElement>('input[value="ordered"]')!)
+  for (const box of across.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')) await click(box)
+  await save(container)
+
+  expect(reloads()).toBe(1)
+  expect(byTestId(container, "accounts-partly-saved")?.textContent).toBe(partlySavedText(["Anthropic"]))
+  expect(byTestId(container, "accounts-save-bar")?.textContent).toContain("1 unsaved change")
+  expect(container.querySelector<HTMLInputElement>('input[value="ordered"]')!.checked).toBe(true)
+  expect([...across.querySelectorAll('button[role="checkbox"]')].map((box) => box.getAttribute("aria-checked"))).toEqual(["true", "true"])
 })

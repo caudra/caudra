@@ -7,15 +7,21 @@ import {
   ACROSS_OFF,
   acrossProblem,
   AUTO,
+  effectiveSelection,
   FALLBACK_DETAIL,
   FALLBACK_LABEL,
   firstPin,
   fixedInOrder,
   HUB_ORDER,
   lockedText,
+  NEXT_UP_DETAIL,
   nextUpText,
+  partlySavedText,
   pinnable,
+  pinnedBy,
+  pinOf,
   PREFER_LABEL,
+  storedSelection,
   STRATEGY_LABELS,
   SWITCH_LABEL,
   THRESHOLDS_DETAIL,
@@ -32,11 +38,12 @@ import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
-import { Card, CardAction, CardContent, CardHeader, CardTitle } from "#web/components/ui/card"
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "#web/components/ui/card"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { Slider } from "#web/components/ui/slider"
 import { Switch } from "#web/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
@@ -50,6 +57,8 @@ export const THRESHOLDS = "When a conversation moves"
 export const ORDER = "Order"
 export const ACROSS = "Across providers"
 export const ACROSS_ORDER = "Providers to move across"
+export const THRESHOLD_SLIDER = "Thresholds"
+const MAX_PERCENT = 100
 const STATE_TONES: Record<Account["state"], PillTone> = { healthy: "ok", low: "warn", spent: "error", signed_out: "muted", hub_unreachable: "warn" }
 const SEGMENT = "px-3 text-muted-foreground data-[state=on]:bg-primary data-[state=on]:text-primary-foreground pointer-coarse:min-h-11"
 
@@ -75,8 +84,10 @@ export function AccountPools({ node, accounts, reload }: { node: NodeId; account
   const editor = useAccountsEditor(node, accounts, reload)
   return (
     <div className="flex flex-col gap-4" data-testid="account-pools">
-      {accounts.providers.map((provider) => <PoolCard key={provider.provider} provider={provider} editor={editor} />)}
-      {accounts.providers.length > 1 && <AcrossCard accounts={accounts} editor={editor} />}
+      <fieldset disabled={editor.saving} aria-busy={editor.saving} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
+        {accounts.providers.map((provider) => <PoolCard key={provider.provider} provider={provider} editor={editor} />)}
+        {accounts.providers.length > 1 && <AcrossCard accounts={accounts} editor={editor} />}
+      </fieldset>
       <SaveBar editor={editor} />
     </div>
   )
@@ -90,20 +101,34 @@ function PoolCard({ provider, editor }: { provider: ProviderAccounts; editor: Ac
   const problem = thresholdProblem(draft)
   const byName = new Map(provider.accounts.map((account) => [account.name, account]))
   const pinned = draft.selection !== AUTO
+  const nameOf = (account: string) => {
+    const listed = byName.get(account)
+    return listed ? accountName(listed) : account
+  }
+  const selectionName = (selection: string) => {
+    if (selection === AUTO) return "Auto"
+    const account = pinnedBy(provider, selection)
+    return account ? accountName(account) : selection
+  }
   return (
     <Card role="region" aria-label={provider.name} data-testid="provider-pool" className="gap-4">
       <CardHeader>
         <CardTitle className="text-base">{provider.name}</CardTitle>
+        {provider.auto && <CardDescription className="text-xs">{NEXT_UP_DETAIL}</CardDescription>}
         <CardAction>
           {provider.auto ? (
-            <StatusPill size="sm" tone="busy" icon={ArrowRightIcon} label={nextUpText(provider.next)} data-testid="next-up" />
+            <StatusPill size="sm" tone={provider.next?.exhausted ? "warn" : "busy"} icon={ArrowRightIcon} label={nextUpText(provider.next, nameOf)} data-testid="next-up" />
           ) : (
-            <StatusPill size="sm" icon={PinIcon} label={`${PINNED}: ${provider.accounts.find((account) => account.pinned)?.name ?? ""}`} data-testid="next-up" />
+            <StatusPill size="sm" icon={PinIcon} label={`${PINNED}: ${selectionName(effectiveSelection(provider))}`} data-testid="next-up" />
           )}
         </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-5">
-        {provider.locked_by && <Notice tone="warning" data-testid="locked-by">{lockedText(provider.locked_by)}</Notice>}
+        {provider.locked_by && (
+          <Notice tone="warning" data-testid="locked-by">
+            {lockedText(provider.locked_by, selectionName(effectiveSelection(provider)), selectionName(storedSelection(provider)))}
+          </Notice>
+        )}
         <Group title={SELECTION} topic="account-selection" id={`${ids}-selection`}>
           <div className="flex flex-wrap items-center gap-2">
             <ToggleGroup
@@ -122,7 +147,7 @@ function PoolCard({ provider, editor }: { provider: ProviderAccounts; editor: Ac
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {pinnable(provider).map((account) => <SelectItem key={account.name} value={account.name}>{accountName(account)}</SelectItem>)}
+                  {pinnable(provider).map((account) => <SelectItem key={account.name} value={pinOf(account)}>{accountName(account)}</SelectItem>)}
                 </SelectContent>
               </Select>
             )}
@@ -140,6 +165,12 @@ function PoolCard({ provider, editor }: { provider: ProviderAccounts; editor: Ac
         </Group>
         <Group title={THRESHOLDS} topic="account-thresholds" id={`${ids}-thresholds`}>
           <p className="text-xs text-muted-foreground">{THRESHOLDS_DETAIL}</p>
+          <Slider
+            min={0} max={MAX_PERCENT} step={1} minStepsBetweenThumbs={1} className="my-2 pointer-coarse:my-4" data-testid="threshold-slider"
+            value={[sliderValue(draft.switchBelow, 0), sliderValue(draft.preferBelow, MAX_PERCENT)]}
+            thumbLabels={[SWITCH_LABEL, PREFER_LABEL]} aria-label={THRESHOLD_SLIDER}
+            onValueChange={([switchBelow, preferBelow]) => edit({ switchBelow: switchBelow!, preferBelow: preferBelow! })}
+          />
           <div className="flex flex-wrap gap-x-6 gap-y-2">
             <Threshold id={`${ids}-prefer`} label={PREFER_LABEL} value={draft.preferBelow} invalid={problem !== null} onChange={(preferBelow) => edit({ preferBelow })} />
             <Threshold id={`${ids}-switch`} label={SWITCH_LABEL} value={draft.switchBelow} invalid={problem !== null} onChange={(switchBelow) => edit({ switchBelow })} />
@@ -173,6 +204,9 @@ function PoolCard({ provider, editor }: { provider: ProviderAccounts; editor: Ac
   )
 }
 
+/** Where a slider thumb sits for a threshold being typed, `fallback` while the field is empty. */
+const sliderValue = (value: number, fallback: number) => (Number.isFinite(value) ? Math.min(MAX_PERCENT, Math.max(0, value)) : fallback)
+
 function Threshold({ id, label, value, invalid, onChange }: { id: string; label: string; value: number; invalid: boolean; onChange: (value: number) => void }) {
   return (
     <div className="flex items-center gap-2">
@@ -197,7 +231,7 @@ function AccountRow({ account, thresholds, draft, edit, note }: { account: Accou
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="font-medium break-words">{name}</span>
         <StatusPill size="sm" tone={STATE_TONES[account.state]} label={accountStates[account.state]} />
-        {draft.selection === account.name && <StatusPill size="sm" icon={PinIcon} label={PINNED} />}
+        {draft.selection === pinOf(account) && <StatusPill size="sm" icon={PinIcon} label={PINNED} />}
         {account.kind === "api_key" && <Badge variant="outline" className="text-muted-foreground">Key</Badge>}
         <span className="ml-auto text-xs text-muted-foreground">{[account.plan, readingAge(account.reading_age_secs)].filter(Boolean).join(" · ")}</span>
       </div>
@@ -283,9 +317,13 @@ function SaveBar({ editor }: { editor: AccountsEditor }) {
         (failure.kind === "stale" ? (
           <Notice tone="warning" data-testid="accounts-conflict" action={<Button size="sm" variant="outline" onClick={editor.reload} className="pointer-coarse:min-h-11">{RELOAD}</Button>}>
             {failure.message}
+            {failure.saved && <span className="block" data-testid="accounts-partly-saved">{partlySavedText(failure.saved)}</span>}
           </Notice>
         ) : (
-          <Notice tone="danger" data-testid="accounts-error">{failure.message}</Notice>
+          <Notice tone="danger" data-testid="accounts-error">
+            {failure.message}
+            {failure.saved && <span className="block" data-testid="accounts-partly-saved">{partlySavedText(failure.saved)}</span>}
+          </Notice>
         ))}
       {notice && <Notice tone="info" data-testid="accounts-saved">{notice}</Notice>}
       {changes > 0 && (

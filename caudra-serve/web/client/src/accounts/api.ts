@@ -35,7 +35,12 @@ const accountSchema = z.object({
   kind: z.enum(["subscription", "api_key", "keyless", "signed_out"]),
   /** `hub_unreachable`: a hub account with no lease while its hub cannot be reached. */
   state: z.enum(["healthy", "low", "spent", "signed_out", "hub_unreachable"]),
+  /** The serving process uses it. */
   pinned: z.boolean(),
+  /** What a change's `selection` names to pin it: its name, or `hub:HUB/ACCOUNT` for a hub's account. */
+  pin: z.string().nullable().optional(),
+  /** Signed in, or lent by a hub that lends it now, so a pin may name it. */
+  pinnable: z.boolean().optional(),
   /** Its place in the order can change. A hub's account and a key no `providers.toml` entry names come after
    * every one that can. Absent on a node older than account changes from the hub. */
   orderable: z.boolean().optional(),
@@ -57,8 +62,12 @@ const providerSchema = z.object({
   /** The provider's id, such as `anthropic`. */
   provider: z.string(),
   name: z.string(),
-  /** Auto chooses the account, else one is pinned. */
+  /** Auto chooses the account in the serving process, else one is pinned. */
   auto: z.boolean(),
+  /** The saved selection: `auto`, or an account's `pin`. */
+  selection: z.string().optional(),
+  /** The selection the serving process uses, which `--account` or `CAUDRA_ACCOUNT` may hold apart from the saved one. */
+  effective_selection: z.string().optional(),
   /** The selection comes from `--account` or `CAUDRA_ACCOUNT`. */
   overridden: z.boolean(),
   /** What `--account` or `CAUDRA_ACCOUNT` chose for the serving process, as `PROVIDER:ACCOUNT` or `PROVIDER:auto`. */
@@ -68,8 +77,9 @@ const providerSchema = z.object({
   prefer_below: z.number(),
   /** The windows the thresholds watch, null for every window. */
   windows: z.array(z.string()).nullable().optional(),
-  /** The account Auto gives a new conversation now, null while none is usable. */
-  next: z.string().nullable().optional(),
+  /** The account Auto gives a new session now, for any model, null while none is usable. `exhausted`: it is spent,
+   * so the session waits for its quota to reset. */
+  next: z.object({ account: z.string(), exhausted: z.boolean() }).nullable().optional(),
   accounts: z.array(accountSchema),
 })
 
@@ -85,7 +95,8 @@ export const accountsSchema = z.object({
 
 const changedSchema = z.object({
   revision: z.string(),
-  /** `restart` when `--account` or `CAUDRA_ACCOUNT` holds the serving process to its own choice. */
+  /** `restart` when `--account` or `CAUDRA_ACCOUNT` holds the serving process to its own choice, `new_session` for the
+   * providers to move across, which a running session keeps. */
   applies: appliesSchema,
 })
 
@@ -97,7 +108,7 @@ export type Changed = z.infer<typeof changedSchema>
 
 /** A change of how Auto chooses among one provider's accounts. Each field left out keeps what is there. */
 export interface PoolPatch {
-  /** `auto`, or the account to pin. */
+  /** `auto`, or the `pin` of the account to pin. */
   selection?: string
   strategy?: Strategy
   switch_below?: number

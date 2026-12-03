@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { ACCOUNTS_SAVED, nextUpText, STRATEGY_LABELS } from "../client/src/accounts/pool"
+import { ACCOUNTS_SAVED, nextUpText, STRATEGY_LABELS, SWITCH_LABEL } from "../client/src/accounts/pool"
 import { dropped, moveLabel } from "../src/accounts/reorder-list"
 
 const exec = promisify(execFile)
@@ -18,6 +18,7 @@ const HOME = "home"
 const LENT = "lent"
 const LIST_FIRST = 0
 const DEVICE_TOKEN = "caudra-device-token"
+const PHONE = { width: 390, height: 844 }
 
 interface Pool {
   revision: number
@@ -42,8 +43,9 @@ function listing(pool: Pool) {
     across: [],
     providers: [{
       provider: "anthropic", name: "Anthropic", auto: pool.selection === "auto", overridden: false, locked_by: null, strategy: pool.strategy,
-      switch_below: 5, prefer_below: 20, windows: null, next: pool.order[LIST_FIRST],
-      accounts: accounts.map((listed) => ({ ...listed, pinned: listed.name === pool.selection })),
+      switch_below: 5, prefer_below: 20, windows: null, next: { account: pool.order[LIST_FIRST]!, exhausted: false },
+      selection: pool.selection, effective_selection: pool.selection,
+      accounts: accounts.map((listed) => ({ ...listed, pin: listed.name, pinnable: true, pinned: listed.name === pool.selection })),
     }],
   }
 }
@@ -77,7 +79,7 @@ test("a strategy, a keyboard reorder and a pin taken back each save as one chang
   await signIn(page)
   await page.goto(PAGE)
   const card = page.getByRole("region", { name: "Anthropic" })
-  await expect(card.getByTestId("next-up")).toHaveText(nextUpText(WORK))
+  await expect(card.getByTestId("next-up")).toHaveText(nextUpText({ account: WORK, exhausted: false }))
   await expect(card.getByTestId("quota-tick")).toHaveCount(6)
 
   await card.getByText(STRATEGY_LABELS.ordered).click()
@@ -94,7 +96,7 @@ test("a strategy, a keyboard reorder and a pin taken back each save as one chang
   await expect(card.getByTestId("reorder-announcement")).toHaveText(dropped(WORK, 1, 2))
   await expect(card.getByRole("button", { name: moveLabel(WORK, 1, 2) })).toBeFocused()
   await page.getByTestId("accounts-save").click()
-  await expect(card.getByTestId("next-up")).toHaveText(nextUpText(HOME))
+  await expect(card.getByTestId("next-up")).toHaveText(nextUpText({ account: HOME, exhausted: false }))
 
   await card.getByTestId("selection-pinned").click()
   await expect(card.getByTestId("pinned-account")).toBeVisible()
@@ -103,6 +105,44 @@ test("a strategy, a keyboard reorder and a pin taken back each save as one chang
   await expect(page.getByTestId("accounts-save-bar")).toHaveCount(0)
 
   expect(changes).toEqual([{ strategy: "ordered" }, { order: [HOME, WORK] }])
+})
+
+test.describe("on a phone", () => {
+  test.use({ viewport: PHONE })
+
+  test("dragging a handle reorders the accounts, and the order saved is the one shown", async ({ page }) => {
+    const changes = await serve(page, { revision: 1, strategy: "ordered", order: [WORK, HOME], selection: "auto" })
+    await signIn(page)
+    await page.goto(PAGE)
+    const card = page.getByRole("region", { name: "Anthropic" })
+    const rows = card.getByRole("list", { name: "Anthropic Order" }).getByRole("listitem")
+    const from = (await card.getByRole("button", { name: moveLabel(WORK, 0, 2) }).boundingBox())!
+    const to = (await rows.nth(1).boundingBox())!
+
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(from.x + from.width / 2, to.y + to.height / 2, { steps: 8 })
+    await page.mouse.up()
+    await expect(card.getByTestId("reorder-announcement")).toHaveText(dropped(WORK, 1, 2))
+    await page.getByTestId("accounts-save").click()
+    await expect(page.getByTestId("accounts-saved")).toHaveText(ACCOUNTS_SAVED)
+
+    expect(changes).toEqual([{ order: [HOME, WORK] }])
+    await expect(card.getByTestId("next-up")).toHaveText(nextUpText({ account: HOME, exhausted: false }))
+  })
+
+  test("the threshold slider and the number fields move together", async ({ page }) => {
+    await serve(page, { revision: 1, strategy: "drain", order: [WORK, HOME], selection: "auto" })
+    await signIn(page)
+    await page.goto(PAGE)
+    const card = page.getByRole("region", { name: "Anthropic" })
+
+    await card.getByRole("slider", { name: SWITCH_LABEL }).focus()
+    await page.keyboard.press("ArrowRight")
+
+    await expect(card.getByLabel(SWITCH_LABEL, { exact: true }).and(page.locator("input"))).toHaveValue("6")
+    await expect(page.getByTestId("accounts-save-bar")).toContainText("1 unsaved change")
+  })
 })
 
 test("a hub's account stays below the node's own and its handle is never offered", async ({ page }) => {

@@ -1,15 +1,17 @@
-import { lazy, Suspense, useEffect, useMemo, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react"
 import { Link, Outlet, useNavigate } from "@tanstack/react-router"
 import { NetworkIcon, RefreshCwIcon } from "lucide-react"
 import { cn } from "cn"
 
 import { MachineAccounts } from "#web/accounts/panel"
 import { EmptyState } from "#web/components/surfaces/empty-state"
+import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import type { HelpTopic } from "#web/docs/help-button"
 import { PageHeader } from "#web/fleet/layout"
 import { NodeHubAccounts } from "#web/hub-accounts/node-assignment"
+import type { Accounts } from "@/accounts/api"
 import { useFleetAccounts } from "@/headless/use-accounts"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, type NodeSection } from "@/nodes/fleet"
@@ -21,6 +23,7 @@ import { hubName, listedNodes, useApp } from "@/store"
 
 export const NO_SUCH_NODE = "No node with this id is paired with this server."
 export const NODE_PICKER = "Node"
+export const ACCOUNTS_NOT_READ_AGAIN = "Caudra could not read the accounts again. The page shows them as last read and keeps your unsaved changes."
 const SECTION_LINK =
   "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
@@ -128,13 +131,18 @@ export function NodeAccountsPage() {
   return id === null ? null : <NodeAccounts key={id} node={id} />
 }
 
-/** One machine's accounts, read again with new readings each time the page opens, and polled while it shows them. */
+/** One machine's accounts, read again with new readings each time the page opens, and polled while it shows them. A
+ * read that fails keeps the accounts last read on the page, and with them every unsaved change. */
 function NodeAccounts({ node }: { node: NodeId }) {
   const { nodes, busy, refresh, reload } = useFleetAccounts(true, node, true)
   const revoked = useApp((state) => listedNodes(state).some((listed) => listed.id === node && listed.revoked_at !== null))
   const row = nodes?.find((shown) => shown.node === node)
   const status = nodes === null ? LOADING_ACCOUNTS : revoked ? REVOKED_ACCOUNTS : ACCOUNTS_NOT_READ
-  const changeable = row?.problem === null && row.accounts?.revision !== undefined && row.accounts.providers.length > 0 ? row.accounts : null
+  const read = row?.problem === null && row.accounts?.revision !== undefined && row.accounts.providers.length > 0 ? row.accounts : null
+  const [held, setHeld] = useState<Accounts | null>(null)
+  if (read !== null && read !== held) setHeld(read)
+  const unread = row !== undefined && row.problem !== null
+  const changeable = revoked ? null : (read ?? (unread ? held : null))
   return (
     <section aria-label="Accounts" className="flex flex-col gap-3" data-testid="node-accounts">
       <div className="flex items-center">
@@ -144,9 +152,12 @@ function NodeAccounts({ node }: { node: NodeId }) {
         </Button>
       </div>
       {row && changeable ? (
-        <Suspense fallback={<MachineAccounts row={row} named={false} />}>
-          <AccountPools node={node} accounts={changeable} reload={reload} />
-        </Suspense>
+        <>
+          {unread && <Notice tone="warning" data-testid="accounts-not-read-again">{ACCOUNTS_NOT_READ_AGAIN}</Notice>}
+          <Suspense fallback={<MachineAccounts row={row} named={false} />}>
+            <AccountPools node={node} accounts={changeable} reload={reload} />
+          </Suspense>
+        </>
       ) : row ? (
         <MachineAccounts row={row} named={false} />
       ) : (
