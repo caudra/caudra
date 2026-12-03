@@ -207,6 +207,10 @@ fn experiment_scope(feature: Feature) -> &'static str {
              [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, \
              or fails reaches each phone whose app is not connected. Needs `serve` too."
         }
+        Feature::Graphs => {
+            "The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which \
+             create, query and patch `.cgraph` files of objects, links and sourced claims."
+        }
     }
 }
 

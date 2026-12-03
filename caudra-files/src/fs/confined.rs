@@ -18,6 +18,8 @@ pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// The largest Excalidraw drawing the workbench reads or writes. A drawing keeps its images inside
 /// the file, so it may hold more than [`MAX_FILE_BYTES`].
 pub const MAX_DRAWING_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest `.cgraph` graph read from a commit, the same cap the graph engine holds a file to.
+pub const MAX_GRAPH_BYTES: u64 = 20_000_000;
 pub const MAX_UPLOAD_BYTES: u64 = 1 << 30;
 const DRAWING_EXTENSION: &str = "excalidraw";
 pub const MAX_TREE_ENTRIES: usize = 10_000;

@@ -1,0 +1,13 @@
+{"cgraph":0,"id":"people"}
+{"kind":"type","id":"t:local/Person","label":"Person","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"type","id":"t:local/Company","label":"Company","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"link_type","id":"lt:local/works_at","label":"works at","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"source","id":"s_web","title":"Team page","url":"https://example.com/team","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"object","id":"o_acme","label":"Acme","types":["t:local/Company"],"recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"object","id":"o_ada","label":"Ada","types":["t:local/Person"],"recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"object","id":"o_bo","label":"Bo","types":["t:local/Person"],"recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"link","id":"l_ada_acme","from":"o_ada","to":"o_acme","type":"lt:local/works_at","evidence":[{"source":"s_web","selector":{"exact":"Ada works at Acme"}}],"recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"link","id":"l_bo_acme","from":"o_bo","to":"o_acme","type":"lt:local/works_at","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"prop","id":"p:local/role","datatype":"string","label":"role","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
+{"kind":"claim","id":"c_role","subject":"o_ada","predicate":"p:local/role","value":"engineer","source":"s_web","selector":{"exact":"Ada is an engineer"},"recorded_at":"2025-02-01T00:00:00Z","recorded_by":"user","batch":"b_import"}
+{"kind":"note","id":"n_ada","author":"user","body":"Checked with Ada.","targets":["o_ada"],"recorded_at":"2025-02-01T00:00:01Z","recorded_by":"user","batch":"b_import"}

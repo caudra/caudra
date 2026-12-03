@@ -5,8 +5,11 @@
 //! A frame starts with 0xFF, which UTF-8 text never holds, so a reader skips everything before
 //! that byte. The magic and the stamp keep their layout in every build, so each build tells a
 //! frame of another build apart before it reads further.
+//!
+//! A session engine's frames follow one another on the same pipe, and [`read_next`] reads them
+//! one at a time, with nothing between them.
 
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, BufRead, Cursor, Read, Write};
 
 use thiserror::Error;
 
@@ -113,10 +116,36 @@ pub fn read(input: &mut dyn Read, layout: &Layout) -> Result<Frame, FrameError> 
         }
     };
     let mut input = Cursor::new(&chunk[start..]).chain(input);
-    if exact::<4>(&mut input)? != layout.magic {
+    let frame = decode(&mut input, layout)?;
+    match input.read(&mut [0])? {
+        0 => Ok(frame),
+        _ => Err(FrameError::Malformed),
+    }
+}
+
+/// The next frame in `layout` that `input` holds right where it stands, read no further than the
+/// frame's own end and the layout's bounds, or none when `input` ends before a frame starts. Ends
+/// anywhere else, and bytes that start no frame, refuse it.
+pub fn read_next(input: &mut impl BufRead, layout: &Layout) -> Result<Option<Frame>, FrameError> {
+    let ended = loop {
+        match input.fill_buf() {
+            Ok(buffered) => break buffered.is_empty(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    match ended {
+        true => Ok(None),
+        false => decode(input, layout).map(Some),
+    }
+}
+
+/// The frame `input` holds from its magic on.
+fn decode(input: &mut impl Read, layout: &Layout) -> Result<Frame, FrameError> {
+    if exact::<4>(input)? != layout.magic {
         return Err(FrameError::Malformed);
     }
-    let stamp = part(&mut input, MAX_STAMP_BYTES, MAX_STAMP_BYTES)?;
+    let stamp = part(input, MAX_STAMP_BYTES, MAX_STAMP_BYTES)?;
     if stamp != self::stamp().as_bytes() {
         return Err(FrameError::Stamp(
             String::from_utf8_lossy(&stamp).into_owned(),
@@ -124,22 +153,19 @@ pub fn read(input: &mut dyn Read, layout: &Layout) -> Result<Frame, FrameError> 
     }
     let bound = layout.max_frame_bytes;
     let mut budget = bound;
-    let head = part(&mut input, layout.max_head_bytes.min(budget), bound)?;
+    let head = part(input, layout.max_head_bytes.min(budget), bound)?;
     budget -= head.len();
-    let [count] = exact::<1>(&mut input)?;
+    let [count] = exact::<1>(input)?;
     if count > layout.max_parts {
         return Err(FrameError::Malformed);
     }
     let mut parts = Vec::with_capacity(count.into());
     for _ in 0..count {
-        let part = part(&mut input, budget, bound)?;
+        let part = part(input, budget, bound)?;
         budget -= part.len();
         parts.push(part);
     }
-    match input.read(&mut [0])? {
-        0 => Ok(Frame { head, parts }),
-        _ => Err(FrameError::Malformed),
-    }
+    Ok(Frame { head, parts })
 }
 
 fn exact<const N: usize>(input: &mut impl Read) -> Result<[u8; N], FrameError> {
@@ -282,5 +308,90 @@ mod tests {
         bytes.truncate(bytes.len() - 1);
         bytes.push(LAYOUT.max_parts + 1);
         assert_eq!(read_all(&bytes), Err(FrameError::Malformed));
+    }
+
+    /// Gives what it holds one byte per read, as a pipe may.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let Some((&first, rest)) = self.0.split_first() else {
+                return Ok(0);
+            };
+            match buffer.first_mut() {
+                Some(byte) => {
+                    *byte = first;
+                    self.0 = rest;
+                    Ok(1)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    fn read_each(input: &mut impl BufRead) -> Result<Vec<Frame>, FrameError> {
+        let mut frames = Vec::new();
+        while let Some(frame) = read_next(input, &LAYOUT)? {
+            frames.push(frame);
+        }
+        Ok(frames)
+    }
+
+    fn sequence() -> (Vec<u8>, Vec<Vec<&'static [u8]>>) {
+        let written: Vec<Vec<&[u8]>> = vec![vec![], vec![PART], vec![PART, b""]];
+        let bytes = written
+            .iter()
+            .flat_map(|parts| framed(stamp(), parts))
+            .collect();
+        (bytes, written)
+    }
+
+    #[test_case(false ; "read_whole")]
+    #[test_case(true ; "read_a_byte_at_a_time")]
+    fn frames_one_after_another_read_back_in_turn(trickled: bool) {
+        let (bytes, written) = sequence();
+        let frames = match trickled {
+            true => read_each(&mut io::BufReader::with_capacity(1, Trickle(&bytes))),
+            false => read_each(&mut Cursor::new(bytes.as_slice())),
+        }
+        .unwrap();
+        let parts: Vec<Vec<Vec<u8>>> = frames.into_iter().map(|frame| frame.parts).collect();
+        assert_eq!(parts, written);
+    }
+
+    #[test]
+    fn a_stream_cut_anywhere_but_between_frames_is_refused() {
+        let (bytes, _) = sequence();
+        let first = framed(stamp(), &[]).len();
+        for end in 1..bytes.len() {
+            let read = read_each(&mut Cursor::new(&bytes[..end]));
+            let between = end == first || end == first + framed(stamp(), &[PART]).len();
+            assert_eq!(read.is_ok(), between, "cut at {end}");
+            if !between {
+                assert_eq!(read, Err(FrameError::Truncated), "cut at {end}");
+            }
+        }
+    }
+
+    #[test_case(PRINTED ; "text_before_a_frame")]
+    #[test_case(&[MAGIC_START, b'O', b'T', b'H'] ; "another_engines_magic")]
+    fn a_stream_that_starts_no_frame_is_refused(start: &[u8]) {
+        let bytes = [start, &framed(stamp(), &[])].concat();
+        assert_eq!(
+            read_next(&mut Cursor::new(bytes.as_slice()), &LAYOUT),
+            Err(FrameError::Malformed)
+        );
+    }
+
+    #[test]
+    fn a_part_past_the_bound_is_refused_before_the_next_frame_is_read() {
+        let mut bytes = framed(stamp(), &[]);
+        bytes.truncate(bytes.len() - 1);
+        bytes.push(1);
+        bytes.extend_from_slice(&(LAYOUT.max_frame_bytes as u64).to_le_bytes());
+        assert_eq!(
+            read_next(&mut Cursor::new(bytes.as_slice()), &LAYOUT),
+            Err(FrameError::Oversize(LAYOUT.max_frame_bytes))
+        );
     }
 }

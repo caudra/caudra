@@ -82,6 +82,10 @@ version = 9
 # Type: bool.
 # push = false
 
+# Turn on graph documents and the `graph` tool.
+# Type: bool.
+# graphs = false
+
 [ui]
 
 # Show splash animation on startup.
@@ -286,7 +290,7 @@ version = 9
 # read = 3
 
 # Rows for `file_write`, `file_edit`, `file_apply_patch`, `image_generate`,
-# `memory`, `plan`, `sheet`, `drawing`, `typst`, `pdf`, `docs`.
+# `memory`, `plan`, `sheet`, `drawing`, `graph`, `typst`, `pdf`, `docs`.
 # Type: usize, at least 1.
 # write = 7
 

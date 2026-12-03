@@ -3,7 +3,7 @@
 
 pub use caudra_engine::{
     EngineError, EngineProcess, Limits, MEBIBYTE, Response, Slot, Slots, Spec, frame, process,
-    run_if_asked,
+    run_if_asked, session,
 };
 #[cfg(debug_assertions)]
 pub use caudra_engine::{run_in_process, testing};

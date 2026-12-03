@@ -22,10 +22,10 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use super::frame::{self, FrameError};
-use super::{EngineError, EngineProcess, Limits, Response};
 #[cfg(any(target_os = "macos", all(debug_assertions, target_os = "linux")))]
-use super::{MEBIBYTE, Spec};
+use super::MEBIBYTE;
+use super::frame::{self, FrameError};
+use super::{EngineError, EngineProcess, Limits, Response, Spec};
 
 /// How long past its time limit an engine whose asking process is gone ends itself.
 const ORPHAN_GRACE: Duration = Duration::from_secs(5);
@@ -33,14 +33,14 @@ const ORPHAN_GRACE: Duration = Duration::from_secs(5);
 /// engine whose asking process is gone, since that process kills it at the time limit first.
 #[cfg(unix)]
 const CPU_GRACE_SECONDS: u64 = 2;
-const ORPHANED_EXIT: i32 = 124;
+pub(super) const ORPHANED_EXIT: i32 = 124;
 /// How often a job waiting for a place checks whether it was stopped.
-const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const STOP_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(target_os = "linux")]
 const OWN_EXECUTABLE: &str = "/proc/self/exe";
 /// Whether an engine starts from the path of this binary, which an upgrade can remove, rather than
 /// from the running binary itself, as on Linux.
-const STARTS_FROM_PATH: bool = cfg!(not(target_os = "linux"));
+pub(super) const STARTS_FROM_PATH: bool = cfg!(not(target_os = "linux"));
 /// mimalloc commits an arena of 1 GiB when it reserves one, unless told not to, and the memory
 /// cap counts committed memory, so the engine has it commit only what it uses.
 const ENGINE_ENVIRONMENT: &[(&str, &str)] = &[("MIMALLOC_ARENA_EAGER_COMMIT", "0")];
@@ -261,21 +261,7 @@ pub fn confined_to() -> Option<&'static Limits> {
 /// deadline already set, comes first. Gives the deadline that holds. An engine stopped at its
 /// memory cap aborts, and writes no core file where it ran.
 fn confine(limits: &Limits, watched: Option<Instant>) -> Result<Instant, EngineError> {
-    #[cfg(target_os = "linux")]
-    if !arena_caps() {
-        cap(Resource::Data, limits.memory)?;
-    }
-    #[cfg(windows)]
-    bounded_process::cap_memory(limits.memory)
-        .map_err(|error| failed(format!("{UNCAPPED}: {error}")))?;
-    #[cfg(unix)]
-    {
-        cap(
-            Resource::Cpu,
-            limits.time.as_secs().saturating_add(CPU_GRACE_SECONDS),
-        )?;
-        cap(Resource::Core, 0)?;
-    }
+    cap_resources(limits.memory, limits.time)?;
     let deadline = Instant::now() + limits.time.saturating_add(ORPHAN_GRACE);
     if let Some(watched) = watched.filter(|watched| *watched <= deadline) {
         return Ok(watched);
@@ -287,6 +273,30 @@ fn confine(limits: &Limits, watched: Option<Instant>) -> Result<Instant, EngineE
         })
         .map_err(failed)?;
     Ok(deadline)
+}
+
+/// Holds this process to `memory` bytes on Linux and Windows, and to `cpu` of CPU time and a
+/// little more on Unix, never raising a limit already set, and has it write no core file.
+pub(super) fn cap_resources(memory: u64, cpu: Duration) -> Result<(), EngineError> {
+    #[cfg(target_os = "linux")]
+    if !arena_caps() {
+        cap(Resource::Data, memory)?;
+    }
+    #[cfg(windows)]
+    bounded_process::cap_memory(memory).map_err(|error| failed(format!("{UNCAPPED}: {error}")))?;
+    #[cfg(unix)]
+    {
+        cap(
+            Resource::Cpu,
+            cpu.as_secs().saturating_add(CPU_GRACE_SECONDS),
+        )?;
+        cap(Resource::Core, 0)?;
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = memory;
+    #[cfg(not(unix))]
+    let _ = cpu;
+    Ok(())
 }
 
 /// Lowers the limit on `resource` to `limit`, or keeps a lower one already set.
@@ -505,7 +515,7 @@ fn exchange<E: EngineProcess>(
 /// Why an engine did not start. `path` is the binary it starts from where an upgrade can remove
 /// it, and only when no file is there does a restart mend it. A file there that still does not
 /// start, such as a script whose interpreter is missing, answers as a failure.
-fn unstarted(error: io::Error, path: Option<&Path>) -> EngineError {
+pub(super) fn unstarted(error: io::Error, path: Option<&Path>) -> EngineError {
     match error.kind() == io::ErrorKind::NotFound && path.is_some_and(|path| !path.exists()) {
         true => EngineError::Restart,
         false => failed(ProcessError::Spawn(error)),
@@ -513,7 +523,12 @@ fn unstarted(error: io::Error, path: Option<&Path>) -> EngineError {
 }
 
 /// Why an engine stopped without a readable answer.
-fn stopped(error: FrameError, status: ExitStatus, stderr: &[u8], limits: &Limits) -> EngineError {
+pub(super) fn stopped(
+    error: FrameError,
+    status: ExitStatus,
+    stderr: &[u8],
+    limits: &Limits,
+) -> EngineError {
     if out_of_memory(status, stderr) {
         return EngineError::MemoryLimit(limits.memory / super::MEBIBYTE);
     }
@@ -581,28 +596,39 @@ fn aborted(_: ExitStatus) -> bool {
     false
 }
 
-fn refusal(error: FrameError) -> EngineError {
+pub(super) fn refusal(error: FrameError) -> EngineError {
     match error {
         FrameError::Stamp(_) => EngineError::Restart,
         error => failed(error),
     }
 }
 
-fn failed(error: impl ToString) -> EngineError {
+pub(super) fn failed(error: impl ToString) -> EngineError {
     EngineError::Failed(error.to_string())
 }
 
 /// The command that starts this binary's engine of `E`. On Linux it names the running binary
 /// itself, which still works once the file on disk was replaced or deleted.
 pub fn own_command<E: EngineProcess>() -> Result<Command, EngineError> {
-    Ok(engine_command::<E>(executable()?))
+    own_spec_command(&E::SPEC)
+}
+
+/// The command that starts this binary's engine that `spec` names, as [`own_command`] does.
+pub(super) fn own_spec_command(spec: &Spec) -> Result<Command, EngineError> {
+    Ok(spec_command(spec, executable()?))
 }
 
 /// The command that starts the engine of `E` in the `caudra` binary at `binary`, with the
 /// variables of this process's environment that `E`'s spec keeps.
 pub fn engine_command<E: EngineProcess>(binary: impl AsRef<OsStr>) -> Command {
+    spec_command(&E::SPEC, binary)
+}
+
+/// The command that starts the engine `spec` names in the `caudra` binary at `binary`, with the
+/// variables of this process's environment that the spec keeps.
+pub(super) fn spec_command(spec: &Spec, binary: impl AsRef<OsStr>) -> Command {
     let mut command = command(binary);
-    command.arg(E::SPEC.command).envs(kept_environment::<E>());
+    command.arg(spec.command).envs(kept_environment(spec));
     command
 }
 
@@ -628,10 +654,9 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-/// The variables of this process's environment that `E`'s spec has its engine keep, those set.
-fn kept_environment<E: EngineProcess>() -> impl Iterator<Item = (&'static str, OsString)> {
-    E::SPEC
-        .environment
+/// The variables of this process's environment that `spec` has its engine keep, those set.
+fn kept_environment(spec: &Spec) -> impl Iterator<Item = (&'static str, OsString)> + use<> {
+    spec.environment
         .iter()
         .filter_map(|name| Some((*name, env::var_os(name)?)))
 }

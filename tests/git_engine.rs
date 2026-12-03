@@ -27,11 +27,13 @@ use caudra_agent::tools::registry::ToolFailure;
 use caudra_agent::tools::registry::{Tool, ToolInvocation};
 use caudra_agent::tools::test_support::stub_ctx;
 use caudra_agent::{AgentMode, CancelToken};
+use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use caudra_files::scm::engine::{
     Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, REPOSITORY_CHANGED,
-    start_from,
+    WALK_LIMITS, start_from,
 };
-use caudra_files::scm::repo::{Repo, ScmError};
+use caudra_files::scm::repo::{HISTORY_PAGE_LIMIT, Repo, ScmError};
+use gix::ObjectId;
 use gix::object::Kind;
 use gix::objs::Write as _;
 use serde_json::json;
@@ -102,6 +104,8 @@ const STANDARD_STREAMS: [&str; 3] = ["0", "1", "2"];
 const PEAK_FIELD: &str = "VmHWM:";
 #[cfg(target_os = "linux")]
 const KIBIBYTE: u64 = 1024;
+const GRAPH: &str = "people.cgraph";
+const TEXT: &str = "notes.txt";
 const DRAWING: &str = "flow.excalidraw";
 const DRAWN: &str = r#"{"type":"excalidraw","elements":[]}"#;
 const DIFF: &str = "diff";
@@ -277,6 +281,57 @@ fn a_blob_past_the_longest_delta_chain_is_refused_before_it_is_rebuilt() {
         Packed::new(SMALL_BASE, &chain).read(&engine(INTERACTIVE_LIMITS)),
         Err(ScmError::DeltaChainTooLong)
     ));
+}
+
+/// A repository whose `HEAD` holds `bytes` as the file `name`, and that commit's id.
+fn committed(name: &str, bytes: &[u8]) -> (TempDir, ObjectId) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let blob = repo.objects.write_buf(Kind::Blob, bytes).unwrap();
+    let mut tree = format!("{FILE_MODE} {name}\0").into_bytes();
+    tree.extend(blob.as_bytes());
+    let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+    let commit = format!("tree {tree}\n{SIGNATURES}\n\ncommitted\n");
+    let commit = repo
+        .objects
+        .write_buf(Kind::Commit, commit.as_bytes())
+        .unwrap();
+    fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+    (dir, commit)
+}
+
+/// A file at a revision reads through the binary's engine, held to an interactive read's limits,
+/// up to the limit of its kind: a `.cgraph` graph's, which is past any other file's.
+#[test_case(GRAPH, MAX_GRAPH_BYTES => true ; "a_graph_at_its_limit")]
+#[test_case(GRAPH, MAX_GRAPH_BYTES + 1 => false ; "a_graph_past_its_limit")]
+#[test_case(TEXT, MAX_FILE_BYTES => true ; "a_file_at_its_limit")]
+#[test_case(TEXT, MAX_FILE_BYTES + 1 => false ; "a_file_past_its_limit")]
+fn a_file_at_a_revision_reads_up_to_the_limit_of_its_kind(name: &str, size: u64) -> bool {
+    let (dir, _) = committed(name, &vec![b'a'; size as usize]);
+    let engine = engine(INTERACTIVE_LIMITS);
+    let repository = engine.locate(dir.path(), &never).unwrap();
+    match engine.revision_bytes(&repository, HEAD, name, &never) {
+        Ok(bytes) => bytes.map(|bytes| bytes.len() as u64) == Some(size),
+        Err(ScmError::TooLarge) => false,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+#[test]
+fn a_files_history_is_walked_in_the_binarys_engine() {
+    let (dir, commit) = committed(GRAPH, TIP);
+    let engine = engine(WALK_LIMITS);
+    let repository = engine.locate(dir.path(), &never).unwrap();
+    let log = engine
+        .file_log(&repository, GRAPH, 0, HISTORY_PAGE_LIMIT, &never)
+        .unwrap();
+    let ids: Vec<String> = log
+        .revisions
+        .into_iter()
+        .map(|revision| revision.commit.id)
+        .collect();
+    assert_eq!(ids, [commit.to_string()]);
+    assert_eq!(log.next, None);
 }
 
 /// The agent's diff of a drawing against a revision whose blob rebuilds past the memory cap is

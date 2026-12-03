@@ -763,6 +763,241 @@
         "manifest_sha256": "dd213de338ca98b7ef7a2562bcf4e4214d215d1a8277750a6a72b4e809c8d0dd",
         "verification": "The published archive SHA-256 matches Cargo.lock. All 14 original packaged files, Cargo.toml.orig and 13 others, match the repository root at the exact upstream revision; the remaining two are Cargo's generated manifest and VCS metadata. The revision has no legal file; its only child on master adds the MIT LICENSE and changes nothing else, and no NOTICE was found in the repository or published source."
       }
+    },
+    "grafeo@0.6.3": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE and NOTICE cover its crates/grafeo workspace member, which declares Apache-2.0 through the workspace. Preserve both verbatim, the NOTICE as Apache-2.0 section 4(d) requires; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "72d265bf65f1b0e818d9bda9f0d68d5b665c01e7d8b6d542a2d51e96f592f5d5",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa"
+          },
+          "path_in_vcs": "crates/grafeo"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-0.6.3/LICENSE",
+          "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-0.6.3/NOTICE",
+          "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-0.6.3/LICENSE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-0.6.3/NOTICE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/GrafeoDB/grafeo",
+        "upstream_revision": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "7253883bfbeeea614777edeece02ac823f396a8d",
+            "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+          },
+          {
+            "upstream_path": "NOTICE",
+            "git_blob_sha1": "3f188e347f9b8d77feec77602866620cfd153044",
+            "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+          }
+        ],
+        "manifest_git_blob_sha1": "2c564181c567d26b64d198f411f7b48b3ee485de",
+        "manifest_sha256": "06a8f4e33889b565f920f7f6cf22605aaff8aeacc6d338f820002b22aab1dc19",
+        "verification": "The published archive SHA-256 matches Cargo.lock. All 9 original packaged files, Cargo.toml.orig and 8 others, match the crates/grafeo directory at the exact upstream revision; the remaining three are Cargo's generated manifest, lockfile and VCS metadata. The original manifest takes its version and license from the upstream workspace, whose root Cargo.toml declares Apache-2.0 at that revision. LICENSE and NOTICE at the repository root are the only legal files covering the Rust crates; the other LICENSE files belong to the Dart binding and the dataset packages. No other copyright or license notice was found in the published source."
+      }
+    },
+    "grafeo-adapters@0.6.3": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE and NOTICE cover its crates/grafeo-adapters workspace member, which declares Apache-2.0 through the workspace. Preserve both verbatim, the NOTICE as Apache-2.0 section 4(d) requires; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "9a220ac12ce7aade26f4f7f6527e7e478d0d5bb40b1ea89db99a6372e46cfdef",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa"
+          },
+          "path_in_vcs": "crates/grafeo-adapters"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-adapters-0.6.3/LICENSE",
+          "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-adapters-0.6.3/NOTICE",
+          "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-adapters-0.6.3/LICENSE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-adapters-0.6.3/NOTICE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/GrafeoDB/grafeo",
+        "upstream_revision": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "7253883bfbeeea614777edeece02ac823f396a8d",
+            "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+          },
+          {
+            "upstream_path": "NOTICE",
+            "git_blob_sha1": "3f188e347f9b8d77feec77602866620cfd153044",
+            "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+          }
+        ],
+        "manifest_git_blob_sha1": "34fd76b59f582af0552599acb4ceb2f44d75d0ac",
+        "manifest_sha256": "93ffdb8621b2c2642ddee2275593aa6e8537a2eae4f116694690c660377e3857",
+        "verification": "The published archive SHA-256 matches Cargo.lock. All 56 original packaged files, Cargo.toml.orig and 55 others, match the crates/grafeo-adapters directory at the exact upstream revision; the remaining three are Cargo's generated manifest, lockfile and VCS metadata. The original manifest takes its version and license from the upstream workspace, whose root Cargo.toml declares Apache-2.0 at that revision. LICENSE and NOTICE at the repository root are the only legal files covering the Rust crates; the other LICENSE files belong to the Dart binding and the dataset packages. No other copyright or license notice was found in the published source."
+      }
+    },
+    "grafeo-common@0.6.3": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE and NOTICE cover its crates/grafeo-common workspace member, which declares Apache-2.0 through the workspace. Preserve both verbatim, the NOTICE as Apache-2.0 section 4(d) requires; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "13d340edc5bb7d445358238f08847c5c38411d5e8b58a93c1f58f2f3c7f1c3e2",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa"
+          },
+          "path_in_vcs": "crates/grafeo-common"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-common-0.6.3/LICENSE",
+          "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-common-0.6.3/NOTICE",
+          "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-common-0.6.3/LICENSE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-common-0.6.3/NOTICE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/GrafeoDB/grafeo",
+        "upstream_revision": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "7253883bfbeeea614777edeece02ac823f396a8d",
+            "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+          },
+          {
+            "upstream_path": "NOTICE",
+            "git_blob_sha1": "3f188e347f9b8d77feec77602866620cfd153044",
+            "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+          }
+        ],
+        "manifest_git_blob_sha1": "40f576a5acca7416097411bceb46e521e7ae69f1",
+        "manifest_sha256": "39bfb69f5725eb675618570108beb38762c4a1f7c36ff356e9ed89d20eb17620",
+        "verification": "The published archive SHA-256 matches Cargo.lock. All 75 original packaged files, Cargo.toml.orig and 74 others, match the crates/grafeo-common directory at the exact upstream revision; the remaining three are Cargo's generated manifest, lockfile and VCS metadata. The original manifest takes its version and license from the upstream workspace, whose root Cargo.toml declares Apache-2.0 at that revision. LICENSE and NOTICE at the repository root are the only legal files covering the Rust crates; the other LICENSE files belong to the Dart binding and the dataset packages. No other copyright or license notice was found in the published source."
+      }
+    },
+    "grafeo-core@0.6.3": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE and NOTICE cover its crates/grafeo-core workspace member, which declares Apache-2.0 through the workspace. Preserve both verbatim, the NOTICE as Apache-2.0 section 4(d) requires; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "c9c2266a7e15b5cc98acc7efd6e834fc57ad878b6059b5e31553e3286459cfb0",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa"
+          },
+          "path_in_vcs": "crates/grafeo-core"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-core-0.6.3/LICENSE",
+          "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-core-0.6.3/NOTICE",
+          "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-core-0.6.3/LICENSE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-core-0.6.3/NOTICE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/GrafeoDB/grafeo",
+        "upstream_revision": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "7253883bfbeeea614777edeece02ac823f396a8d",
+            "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+          },
+          {
+            "upstream_path": "NOTICE",
+            "git_blob_sha1": "3f188e347f9b8d77feec77602866620cfd153044",
+            "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+          }
+        ],
+        "manifest_git_blob_sha1": "d05a239091e1858cdb2634b6887c3301ff916862",
+        "manifest_sha256": "6a38c5699a10703f51f64898eb102411aa89d52ff63d99f57dd047ae0aee77df",
+        "verification": "The published archive SHA-256 matches Cargo.lock. All 278 original packaged files, Cargo.toml.orig and 277 others, match the crates/grafeo-core directory at the exact upstream revision; the remaining three are Cargo's generated manifest, lockfile and VCS metadata. The original manifest takes its version and license from the upstream workspace, whose root Cargo.toml declares Apache-2.0 at that revision. LICENSE and NOTICE at the repository root are the only legal files covering the Rust crates; the other LICENSE files belong to the Dart binding and the dataset packages. No other copyright or license notice was found in the published source."
+      }
+    },
+    "grafeo-engine@0.6.3": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE and NOTICE cover its crates/grafeo-engine workspace member, which declares Apache-2.0 through the workspace. Preserve both verbatim, the NOTICE as Apache-2.0 section 4(d) requires; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "0a6ee5fad8b3bc169253bbe7be3895a540ca5651a8a10c0768cb8789b0bbaf5a",
+        "declared_license": "Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa"
+          },
+          "path_in_vcs": "crates/grafeo-engine"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-engine-0.6.3/LICENSE",
+          "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/grafeo-engine-0.6.3/NOTICE",
+          "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-engine-0.6.3/LICENSE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/grafeo-engine-0.6.3/NOTICE"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/GrafeoDB/grafeo",
+        "upstream_revision": "aa42b90d5b2d5ecdb4072190f1438b049f2511aa",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE",
+            "git_blob_sha1": "7253883bfbeeea614777edeece02ac823f396a8d",
+            "sha256": "2d6bff1af360f595205e8d7c845cacc6d57a2e0e4f3ba6e7476b45bce4da1d1b"
+          },
+          {
+            "upstream_path": "NOTICE",
+            "git_blob_sha1": "3f188e347f9b8d77feec77602866620cfd153044",
+            "sha256": "f5e5d9753b49102269872cb9a34f53fa20309f127b13be1c76c4265861e3f3a7"
+          }
+        ],
+        "manifest_git_blob_sha1": "d9a6cc6acd3d46f1cbc058ea1da0bea3e4d616b5",
+        "manifest_sha256": "91bdc089f715e247ecbb99f9588dbc6dab8ce07f1fe581c23e28a6191ea708ce",
+        "verification": "The published archive SHA-256 matches Cargo.lock. All 760 original packaged files, Cargo.toml.orig and 759 others, match the crates/grafeo-engine directory at the exact upstream revision; the remaining three are Cargo's generated manifest, lockfile and VCS metadata. The original manifest takes its version and license from the upstream workspace, whose root Cargo.toml declares Apache-2.0 at that revision. LICENSE and NOTICE at the repository root are the only legal files covering the Rust crates; the other LICENSE files belong to the Dart binding and the dataset packages. Four integration tests (tests/path_semantics.rs, tests/values_and_types.rs, tests/group_by_names.rs, tests/group_by_keys_beside_aggregates.rs) quote queries from Microsoft Fabric's GQL documentation, noted there as MIT, Copyright (c) Microsoft Corporation; Cargo builds no integration test into a dependent, so none ships. No other copyright or license notice was found in the published source."
+      }
     }
   },
   "native_license_reviews": {

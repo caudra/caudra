@@ -25,7 +25,7 @@ use crate::permissions::{
     filesystem_permission_resource,
 };
 use crate::session::shown_media::session_shows_file;
-use crate::tools::native::{drawing, sheet};
+use crate::tools::native::{drawing, graph, sheet};
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PermissionScopes, PlanModeAccess, ToolEffect, ToolError, ToolExecResult, ToolFailure,
@@ -136,11 +136,7 @@ impl DiffCall {
         let files = smol::unblock(move || {
             let path = locate(kind, &raw, &cwd)?;
             let repository = match &against {
-                Against::Revision(_) => Some(
-                    Engine::current()
-                        .locate(path.parent().unwrap_or(&path), &|| cancel.is_cancelled())
-                        .map_err(scm_error)?,
-                ),
+                Against::Revision(_) => Some(repository_of(&path, &|| cancel.is_cancelled())?),
                 Against::File(_) | Against::Version(_) => None,
             };
             Ok::<_, ToolError>(Files {
@@ -212,6 +208,7 @@ fn locate(kind: MediaKind, raw: &str, cwd: &Path) -> Result<PathBuf, ToolError> 
     match kind {
         MediaKind::Drawing => require_excalidraw(&path).map_err(drawing::tool_error)?,
         MediaKind::Workbook => require_xlsx(&path).map_err(sheet::tool_error)?,
+        MediaKind::Graph => graph::require_cgraph(&path)?,
     }
     Ok(path)
 }
@@ -220,6 +217,7 @@ fn read(kind: MediaKind, path: &Path) -> Result<Vec<u8>, ToolError> {
     match kind {
         MediaKind::Drawing => read_drawing(path).map_err(drawing::tool_error),
         MediaKind::Workbook => read_workbook(path).map_err(sheet::tool_error),
+        MediaKind::Graph => graph::read_graph(path),
     }
 }
 
@@ -238,17 +236,26 @@ fn scm_error(error: ScmError) -> ToolError {
     ToolError::new(failure, error.to_string())
 }
 
+/// The repository holding `path` and where it reads its objects from, as the git engine finds
+/// them for a read of `path` at a revision. The search ends once `stop` answers true.
+pub(crate) fn repository_of(path: &Path, stop: &dyn Fn() -> bool) -> Result<Checked, ToolError> {
+    Engine::current()
+        .locate(path.parent().unwrap_or(path), stop)
+        .map_err(scm_error)
+}
+
 /// The bytes of `path`, which [`locate`] keeps UTF-8 so its name in git is exact, in the commit
 /// `revision` names, `None` when that commit has no such file. The git engine reads them from
 /// the `repository` approved as holding `path`, only while it still reads its objects from the
 /// places approved, and ends once `stop` answers true.
-fn at_revision(
+pub(crate) fn at_revision(
     path: &Path,
     revision: &str,
-    repository: &Checked,
+    repository: Option<&Checked>,
     stop: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<u8>>, ToolError> {
     let not_inside = || scm_error(ScmError::NotARepository(path.to_path_buf()));
+    let repository = repository.ok_or_else(not_inside)?;
     let workdir = repository.workdir().ok_or_else(not_inside)?;
     let relative = path
         .strip_prefix(workdir)
@@ -386,10 +393,9 @@ impl ToolInvocation for DiffCall {
                         .map(|other| read(self.kind, other))
                         .transpose()?,
                     Against::Revision(revision) => {
-                        let repository = files.repository.as_ref().ok_or_else(|| {
-                            scm_error(ScmError::NotARepository(files.path.clone()))
-                        })?;
-                        at_revision(&files.path, revision, repository, &|| cancel.is_cancelled())?
+                        at_revision(&files.path, revision, files.repository.as_ref(), &|| {
+                            cancel.is_cancelled()
+                        })?
                     }
                     Against::Version(version) => {
                         Some(kept(self.kind, state.as_ref(), session, version)?)

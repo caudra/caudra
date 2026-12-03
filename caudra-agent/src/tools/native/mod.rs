@@ -15,6 +15,7 @@ pub mod browser;
 pub mod code;
 pub mod docs;
 pub mod drawing;
+pub mod graph;
 pub mod html_render;
 pub mod image_generate;
 pub(crate) mod media_diff_call;
@@ -172,6 +173,13 @@ fn entries(
                 browser::DESCRIPTION,
             ),
         ]);
+    }
+    if features.enabled(Feature::Graphs) {
+        entries.push(entry(
+            graph::GraphTool,
+            ToolEffect::Mutating,
+            graph::DESCRIPTION,
+        ));
     }
     if features.enabled(Feature::Automations) {
         entries.push(entry(
@@ -464,6 +472,7 @@ pub(crate) mod tests {
     }
 
     #[test_case(Feature::Automations, crate::tools::AUTOMATION_TOOL_NAME; "automation")]
+    #[test_case(Feature::Graphs, crate::tools::native::graph::NAME; "graph")]
     fn experimental_tool_registers_only_when_its_experiment_is_on(feature: Feature, name: &str) {
         let registers = |features| {
             entries(skill::SkillTool::remote(&[]), features)

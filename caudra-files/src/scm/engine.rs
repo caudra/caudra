@@ -28,8 +28,11 @@ use serde::{Deserialize, Serialize};
 
 pub use caudra_engine::Limits;
 
-use super::repo::{Repo, RevisionReader, ScmError, bounded_blob, object_sources_of, read_error};
-use crate::fs::confined::MAX_FILE_BYTES;
+use super::repo::{
+    FileLog, Repo, RevisionReader, ScmError, bounded_blob, file_log_in, object_sources_of,
+    read_error,
+};
+use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 
 /// The hidden subcommand that runs the engine.
 pub const ENGINE_COMMAND: &str = "__git-engine";
@@ -56,6 +59,12 @@ const MAGIC: [u8; 4] = [MAGIC_START, b'G', b'I', b'T'];
 const MAX_HEAD_BYTES: usize = 16 * 1024 * 1024;
 /// The most files one frame carries: a path's two sides.
 const MAX_FILES: u8 = 2;
+/// The most bytes one file a frame carries may hold: the larger of a file's limit and a graph's.
+const MAX_PART_BYTES: u64 = if MAX_GRAPH_BYTES > MAX_FILE_BYTES {
+    MAX_GRAPH_BYTES
+} else {
+    MAX_FILE_BYTES
+};
 /// Where the engine runs, so no relative path it meets resolves against the asking process's
 /// folder.
 const WORKING_DIRECTORY: &str = "/";
@@ -207,7 +216,7 @@ impl EngineProcess for Git {
         frame: Layout {
             magic: MAGIC,
             max_head_bytes: MAX_HEAD_BYTES,
-            max_frame_bytes: MAX_HEAD_BYTES + MAX_FILES as usize * MAX_FILE_BYTES as usize,
+            max_frame_bytes: MAX_HEAD_BYTES + MAX_FILES as usize * MAX_PART_BYTES as usize,
             max_parts: MAX_FILES,
         },
         panicked: PANICKED,
@@ -281,6 +290,14 @@ enum Job {
         revision: String,
         relative: String,
     },
+    /// Lists the page from `offset` of at most `limit` commits `HEAD` reaches that wrote the file
+    /// at `relative` new bytes.
+    FileLog {
+        repository: Checked,
+        relative: String,
+        offset: usize,
+        limit: usize,
+    },
     /// Computes as a job of the class given until a limit ends it.
     #[cfg(debug_assertions)]
     Spin(Class),
@@ -304,6 +321,7 @@ enum Answer {
     Blob,
     /// Gives the file's bytes, or nothing when the commit has no such file.
     Revision,
+    FileLog(FileLog),
     #[cfg(debug_assertions)]
     Names(Vec<String>),
     #[cfg(debug_assertions)]
@@ -318,6 +336,7 @@ impl Job {
             | Self::Locate { .. }
             | Self::Blob { .. }
             | Self::RevisionBytes { .. } => Class::Interactive,
+            Self::FileLog { .. } => Class::Walk,
             #[cfg(debug_assertions)]
             Self::Spin(class) => *class,
             #[cfg(debug_assertions)]
@@ -407,8 +426,8 @@ impl Engine {
     /// The bytes of the file at `relative` in the commit `revision` names exactly in
     /// `repository`, which [`Self::locate`] found when the caller approved its object stores,
     /// `None` when that commit has no such file. Read only while the repository's worktree and
-    /// object stores are still those, and refused past [`MAX_FILE_BYTES`] or once `stop` answers
-    /// true.
+    /// object stores are still those, and refused past [`MAX_GRAPH_BYTES`] for a `.cgraph` graph
+    /// and [`MAX_FILE_BYTES`] for any other file, or once `stop` answers true.
     pub fn revision_bytes(
         &self,
         repository: &Checked,
@@ -423,6 +442,30 @@ impl Engine {
         };
         match self.run(job, stop)? {
             (Answer::Revision, files) if files.len() <= 1 => Ok(files.into_iter().next()),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// One page, from `offset` and at most `limit` long, of the commits `HEAD` reaches in
+    /// `repository` that wrote the file at `relative` new bytes, newest first, each with the
+    /// SHA-256 of what it wrote. Walked only while the repository's worktree and object stores
+    /// are those [`Self::locate`] found, and refused once `stop` answers true.
+    pub fn file_log(
+        &self,
+        repository: &Checked,
+        relative: &str,
+        offset: usize,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FileLog, ScmError> {
+        let job = Job::FileLog {
+            repository: repository.clone(),
+            relative: relative.to_owned(),
+            offset,
+            limit,
+        };
+        match self.run(job, stop)? {
+            (Answer::FileLog(log), files) if files.is_empty() => Ok(log),
             _ => Err(mismatched()),
         }
     }
@@ -535,6 +578,15 @@ fn answer(job: Job) -> Response {
         } => {
             let bytes = RevisionReader::new(repository.open()?).bytes(&revision, &relative)?;
             Ok((Answer::Revision, bytes.into_iter().collect()))
+        }
+        Job::FileLog {
+            repository,
+            relative,
+            offset,
+            limit,
+        } => {
+            let log = file_log_in(&repository.open()?, &relative, offset, limit)?;
+            Ok((Answer::FileLog(log), Vec::new()))
         }
         #[cfg(debug_assertions)]
         Job::Spin(_) => loop {
