@@ -177,8 +177,10 @@ fn check_repository_at(folder: &Path) -> Result<bool, OpenError> {
     Ok(false)
 }
 
-/// The private and common git directories of `candidate` when gix takes it for a git directory
-/// or a `.git` file, checking each file gix reads to tell, as `gix::discover::is_git` does.
+/// The private and common git directories gix opens for `candidate` when it takes `candidate` for
+/// a git directory or a `.git` file, checking each file gix reads to tell. It tells as
+/// `gix::discover::is_git` does, by a `commondir` only when a `gitdir` names a worktree back, but
+/// opens by any `commondir` there.
 fn git_dirs(candidate: &Path) -> Result<Option<(PathBuf, PathBuf)>, OpenError> {
     let Ok(metadata) = fs::metadata(candidate) else {
         return Ok(None);
@@ -198,14 +200,17 @@ fn git_dirs(candidate: &Path) -> Result<Option<(PathBuf, PathBuf)>, OpenError> {
     }
     let common_dir_file = private.join(COMMON_DIR_FILE);
     check(&common_dir_file, MAX_POINTER_FILE_BYTES)?;
-    let common = match from_plain_file(&common_dir_file) {
-        Some(Ok(common)) if linked || names_a_worktree(&private.join(GIT_DIR_FILE))? => {
-            private.join(common)
-        }
+    let opened = match from_plain_file(&common_dir_file) {
+        Some(Ok(common)) => Some(private.join(common)),
         Some(Err(_)) if linked => return Ok(None),
-        _ => private.clone(),
+        _ => None,
     };
-    let is_git_dir = common.join(OBJECTS).is_dir() && common.join(REFS).is_dir();
+    let told_by = match &opened {
+        Some(common) if linked || names_a_worktree(&private.join(GIT_DIR_FILE))? => common,
+        _ => &private,
+    };
+    let is_git_dir = told_by.join(OBJECTS).is_dir() && told_by.join(REFS).is_dir();
+    let common = opened.unwrap_or_else(|| private.clone());
     Ok(is_git_dir.then_some((private, common)))
 }
 
@@ -413,6 +418,8 @@ mod guard_tests {
     const WORKTREE_GIT_DIR: &str = "r/.git/worktrees/wt";
     const SUBMODULE_GIT_DIR: &str = "r/.git/modules/m";
     const FIFO: &str = "fifo";
+    const OTHER: &str = "o";
+    const COMMON_DIR_FILE_OF_REPOSITORY: &str = "r/.git/commondir";
 
     enum Opener {
         Open(&'static str),
@@ -504,6 +511,25 @@ mod guard_tests {
         let fifo = fifo_at(dir.path(), relative);
 
         let error = opener.run(dir.path()).unwrap_err();
+
+        assert!(
+            matches!(&error, OpenError::NotRegularFile(path) if same_file(path, &fifo)),
+            "{error:?}"
+        );
+    }
+
+    /// A git directory whose `commondir` names another with no `gitdir` naming a worktree back
+    /// is told a repository by itself, yet gix opens the one its `commondir` names.
+    #[test_case("o/config" ; "config")]
+    #[test_case("o/packed-refs" ; "packed_refs")]
+    #[test_case("o/objects/info/alternates" ; "alternates")]
+    fn a_fifo_where_a_commondir_without_a_backlink_points_is_refused(relative: &str) {
+        let dir = layout();
+        gix::init_bare(dir.path().join(OTHER)).unwrap();
+        fs::write(dir.path().join(COMMON_DIR_FILE_OF_REPOSITORY), "../../o\n").unwrap();
+        let fifo = fifo_at(dir.path(), relative);
+
+        let error = open(dir.path().join(REPOSITORY)).unwrap_err();
 
         assert!(
             matches!(&error, OpenError::NotRegularFile(path) if same_file(path, &fifo)),
