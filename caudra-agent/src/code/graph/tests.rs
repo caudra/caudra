@@ -437,6 +437,56 @@ fn a_patch_from_an_old_base_is_refused_with_the_current_one() {
     );
 }
 
+fn propose(graph: &Graph, base: &str) -> Result<protocol::Proposed, GraphError> {
+    let Json::Object(fields) = json!({"label": "Dan", "types": [PERSON]}) else {
+        unreachable!("an object literal");
+    };
+    let propose = protocol::Propose {
+        base: base.to_owned(),
+        records: vec![protocol::Proposal {
+            kind: protocol::ProposalKind::Object,
+            id: None,
+            fields,
+        }],
+        texts: Default::default(),
+        reason: None,
+        writer: WRITER.to_owned(),
+    };
+    smol::block_on(graph.propose(propose, never()))
+}
+
+#[test]
+fn a_proposal_is_written_from_its_base_and_queued_once() {
+    let directory = TempDir::new().unwrap();
+    let path = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let graphs = registry(BUDGET, FakeClock::new());
+    let graph = smol::block_on(graphs.open(&path)).unwrap();
+    let base = graph.sha256().to_owned();
+
+    let first = propose(&graph, &base).unwrap();
+    let again = propose(&graph, &first.sha256).unwrap();
+
+    assert_eq!((first.written.len(), first.queued.len()), (1, 1));
+    assert_eq!(first.sha256, sha256(&fs::read(&path).unwrap()));
+    assert_eq!(
+        (again.sha256.as_str(), again.unchanged.as_slice()),
+        (first.sha256.as_str(), first.written.as_slice())
+    );
+    assert!(matches!(
+        propose(&graph, &base),
+        Err(GraphError::StaleBase { .. })
+    ));
+    let proposed = View {
+        include_proposed: true,
+        ..View::default()
+    };
+    let shown = |view: View| {
+        records(smol::block_on(graph.read(find_people(view, Window::default()), never())).unwrap())
+            .total
+    };
+    assert_eq!(shown(proposed), shown(View::default()) + 1);
+}
+
 /// Two registries, as two processes, patch the file from one base at once: both check and
 /// validate before either writes, and only one write lands.
 #[test]

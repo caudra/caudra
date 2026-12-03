@@ -11,9 +11,9 @@ use serde_json::Value as Json;
 use super::protocol::PatchOp;
 use super::{GraphError, value_of};
 
-const RECORDED_AT: &str = "recorded_at";
-const RECORDED_BY: &str = "recorded_by";
-const BATCH: &str = "batch";
+pub(super) const RECORDED_AT: &str = "recorded_at";
+pub(super) const RECORDED_BY: &str = "recorded_by";
+pub(super) const BATCH: &str = "batch";
 const BATCH_PREFIX: &str = "b";
 /// Records the file keeps once written: their changes are `review` records.
 const IMMUTABLE: [Kind; 3] = [Kind::Claim, Kind::Review, Kind::Note];
@@ -48,7 +48,7 @@ pub(super) fn apply(
         .iter()
         .map(|record| (record.id().to_owned(), record.clone()))
         .collect();
-    let batch = (ops.len() > 1).then(|| format!("{BATCH_PREFIX}_{}", ulid()));
+    let batch = (ops.len() > 1).then(new_batch);
     let mut written = Vec::new();
     let mut removed = Vec::new();
     for op in ops {
@@ -175,7 +175,7 @@ fn kind_of_id(id: &str) -> Option<Kind> {
 }
 
 /// A new id for a record of `kind`: its prefix and a ULID. Schema records name themselves.
-fn generated(kind: &Kind) -> Result<String, GraphError> {
+pub(super) fn generated(kind: &Kind) -> Result<String, GraphError> {
     let prefix = match kind {
         Kind::Object => "o",
         Kind::Link => "l",
@@ -198,6 +198,11 @@ fn generated(kind: &Kind) -> Result<String, GraphError> {
     Ok(format!("{prefix}_{}", ulid()))
 }
 
+/// The id of a new batch: its prefix and a ULID.
+pub(super) fn new_batch() -> String {
+    format!("{BATCH_PREFIX}_{}", ulid())
+}
+
 /// A ULID: 48 bits of milliseconds since the epoch, then 80 random bits, in [`ULID_ALPHABET`].
 pub(super) fn ulid() -> String {
     let millis = SystemTime::now()
@@ -214,7 +219,7 @@ pub(super) fn ulid() -> String {
         .collect()
 }
 
-fn stamp(fields: &mut Fields, recorded_at: &str, writer: &str, batch: Option<&str>) {
+pub(super) fn stamp(fields: &mut Fields, recorded_at: &str, writer: &str, batch: Option<&str>) {
     fields.insert(
         RECORDED_AT.to_owned(),
         Value::String(recorded_at.to_owned()),
@@ -226,14 +231,14 @@ fn stamp(fields: &mut Fields, recorded_at: &str, writer: &str, batch: Option<&st
     };
 }
 
-fn record(kind: &Kind, id: &str, fields: Fields) -> Result<Record, GraphError> {
+pub(super) fn record(kind: &Kind, id: &str, fields: Fields) -> Result<Record, GraphError> {
     Record::new(kind.clone(), id, fields).map_err(|reason| GraphError::BadRecord {
         id: id.to_owned(),
         reason: reason.to_string(),
     })
 }
 
-fn field_value(id: &str, name: &str, value: &Json) -> Result<Value, GraphError> {
+pub(super) fn field_value(id: &str, name: &str, value: &Json) -> Result<Value, GraphError> {
     value_of(value).map_err(|reason| GraphError::BadRecord {
         id: id.to_owned(),
         reason: format!("{name} is {reason}"),

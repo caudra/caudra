@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use caudra_files::fs::confined::MAX_GRAPH_BYTES;
 use caudra_files::fs::read::{SaveError, replace_snapshot};
-use caudra_graph::{Instant as Moment, SIZE_CAP_BYTES, check_limits};
+use caudra_graph::{Document, Instant as Moment, SIZE_CAP_BYTES, check_limits};
 use futures_lite::FutureExt;
 use smol::Timer;
 use smol::channel::{self, Receiver, Sender};
@@ -39,8 +39,8 @@ use tracing::{info, warn};
 use super::engine::{GraphEngine, LIMITS, MAX_ENGINES, memory_for};
 #[cfg(debug_assertions)]
 use super::protocol::Probe;
-use super::protocol::{Answer, Identity, Patch, Patched, Read, Request, Window};
-use super::{GraphError, parse, patch, sha256};
+use super::protocol::{Answer, Identity, Patch, Patched, Propose, Proposed, Read, Request, Window};
+use super::{GraphError, parse, patch, proposal, sha256};
 use crate::engine::session::{Launch, Session, SessionLimits};
 use crate::engine::{MEBIBYTE, frame};
 
@@ -179,6 +179,13 @@ struct Checkout {
     session: Session<GraphEngine>,
     /// The memory the call holds in the budget.
     reserved: u64,
+}
+
+/// What a write left: the file's SHA-256, the warnings it added, and what the change reports.
+struct Wrote<T> {
+    sha256: String,
+    warnings: Vec<String>,
+    report: T,
 }
 
 /// An open graph file. Calls on it go to the registry's engine for the file as this handle
@@ -424,44 +431,50 @@ impl Graphs {
         let _ = self.wake.try_send(());
     }
 
-    /// Writes `patch` to the file, then moves the engine to it when one is loaded: an engine
-    /// that does not confirm the move is ended, so the next call loads the file as written.
-    fn patch(
+    /// Writes what `change` makes of the file, then moves the engine to it when one is loaded:
+    /// an engine that does not confirm the move is ended, so the next call loads the file as
+    /// written.
+    fn change<T>(
         &self,
         graph: &Graph,
-        patch: &Patch,
+        base: &str,
+        change: impl FnOnce(&Document, Moment) -> Result<(Document, T), GraphError>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Patched, GraphError> {
+    ) -> Result<Wrote<T>, GraphError> {
         let mut checkout = self.checkout(graph, false, stop)?;
-        let patched = self.write(&mut checkout, patch, stop);
+        let wrote = self.write(&mut checkout, base, change, stop);
         self.give_back(checkout);
-        patched
+        wrote
     }
 
-    fn write(
+    /// Changes the file only while it still hashes to `base`, the version the change was made
+    /// against, and only to a document that validates no worse.
+    fn write<T>(
         &self,
         checkout: &mut Checkout,
-        patch: &Patch,
+        base: &str,
+        change: impl FnOnce(&Document, Moment) -> Result<(Document, T), GraphError>,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Patched, GraphError> {
+    ) -> Result<Wrote<T>, GraphError> {
         let bytes = read(&checkout.path)?;
-        let base = sha256(&bytes);
-        if base != patch.base {
-            return Err(stale_base(patch, base));
+        let current = sha256(&bytes);
+        if current != base {
+            return Err(stale_base(base, current));
         }
         let document = parse(&bytes)?;
         let now = Moment::now();
-        let applied = patch::apply(&document, &patch.ops, &patch.writer, &now.to_string())?;
-        let warnings = patch::check(&document, &applied.document, now)?;
-        let next = applied.document.to_canonical();
-        check_limits(next.len(), applied.document.records().len())
+        let (changed, report) = change(&document, now)?;
+        let warnings = patch::check(&document, &changed, now)?;
+        let next = changed.to_canonical();
+        check_limits(next.len(), changed.records().len())
             .map_err(|error| GraphError::Invalid(vec![error.to_string()]))?;
+        drop((document, changed));
         let sha256 = super::sha256(&next);
-        if sha256 != base {
+        if sha256 != current {
             self.replace(&checkout.path, &next, &bytes, stop)
                 .map_err(|error| match error {
                     SaveError::Stale(_) => match read(&checkout.path) {
-                        Ok(current) => stale_base(patch, super::sha256(&current)),
+                        Ok(now) => stale_base(base, super::sha256(&now)),
                         Err(error) => error,
                     },
                     SaveError::Stopped(_) => GraphError::Cancelled,
@@ -472,7 +485,7 @@ impl Graphs {
             self.wrote(checkout);
             if checkout.session.loaded() {
                 let request = Request::ApplyPatch {
-                    base,
+                    base: current,
                     next: sha256.clone(),
                 };
                 let time = self.options.request;
@@ -485,11 +498,10 @@ impl Graphs {
                 }
             }
         }
-        Ok(Patched {
+        Ok(Wrote {
             sha256,
-            written: applied.written,
-            removed: applied.removed,
             warnings,
+            report,
         })
     }
 
@@ -688,7 +700,40 @@ impl Graph {
     /// Validates `patch` against the file, writes it, and brings the engine to it.
     pub async fn patch(&self, patch: Patch, stop: Stop) -> Result<Patched, GraphError> {
         let graph = self.clone();
-        smol::unblock(move || graph.graphs.patch(&graph, &patch, &*stop)).await
+        smol::unblock(move || {
+            let Patch { base, ops, writer } = patch;
+            let apply = |document: &Document, now: Moment| {
+                let applied = patch::apply(document, &ops, &writer, &now.to_string())?;
+                Ok((applied.document, (applied.written, applied.removed)))
+            };
+            let wrote = graph.graphs.change(&graph, &base, apply, &*stop)?;
+            let (written, removed) = wrote.report;
+            Ok(Patched {
+                sha256: wrote.sha256,
+                written,
+                removed,
+                warnings: wrote.warnings,
+            })
+        })
+        .await
+    }
+
+    /// Checks `propose` against the file, then writes its records as proposed, each with an
+    /// entry in the review queue.
+    pub async fn propose(&self, propose: Propose, stop: Stop) -> Result<Proposed, GraphError> {
+        let graph = self.clone();
+        smol::unblock(move || {
+            let apply = |document: &Document, now: Moment| proposal::apply(document, &propose, now);
+            let wrote = graph.graphs.change(&graph, &propose.base, apply, &*stop)?;
+            Ok(Proposed {
+                sha256: wrote.sha256,
+                written: wrote.report.written,
+                queued: wrote.report.queued,
+                unchanged: wrote.report.unchanged,
+                warnings: wrote.warnings,
+            })
+        })
+        .await
     }
 
     /// Sends a test probe within `time`. Debug builds only.
@@ -762,9 +807,9 @@ fn locked(error: &SaveError) -> bool {
     }
 }
 
-fn stale_base(patch: &Patch, current: String) -> GraphError {
+fn stale_base(base: &str, current: String) -> GraphError {
     GraphError::StaleBase {
-        base: patch.base.clone(),
+        base: base.to_owned(),
         current,
     }
 }

@@ -2,6 +2,8 @@
 //! JSON in the shape the `.cgraph` file writes them, and every list comes as a [`Page`] that
 //! says how many items the view holds and whether some were left out.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
@@ -811,6 +813,54 @@ pub enum PatchOp {
     Remove {
         id: String,
     },
+}
+
+/// New records for review, made against the file `base`. Objects, links and claims are written
+/// with status `proposed`, each with an entry in the review queue. Sources are written as they
+/// are, so claims and quotes can cite them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Propose {
+    pub base: String,
+    pub records: Vec<Proposal>,
+    /// Source ids to the text read from each, to find every quote that cites it in.
+    #[serde(default)]
+    pub texts: BTreeMap<String, String>,
+    /// Why the records are proposed, which each queue entry keeps.
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub writer: String,
+}
+
+/// One record to propose: its fields as a patch writes them, without `status` or the receipt,
+/// which the host sets. Without an id, it gets a generated one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub kind: ProposalKind,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub fields: Map<String, Json>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalKind {
+    Object,
+    Link,
+    Claim,
+    Source,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposed {
+    pub sha256: String,
+    /// Every record written, generated ids included, in the proposal's order.
+    pub written: Vec<String>,
+    /// The review records that queue them, one per object, link or claim written.
+    pub queued: Vec<String>,
+    /// Records the file already held with the same content, which nothing was added for.
+    pub unchanged: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

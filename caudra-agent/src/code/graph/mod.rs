@@ -11,6 +11,7 @@ mod browse;
 pub mod engine;
 pub mod output;
 mod patch;
+mod proposal;
 pub mod protocol;
 mod registry;
 mod resolution;
@@ -136,6 +137,8 @@ pub enum GraphError {
     NeedsId { kind: String, example: String },
     #[error("a patch cannot write {id} because {reason}. Fix that and patch again")]
     BadRecord { id: String, reason: String },
+    #[error("{record} cannot be proposed. {reason}")]
+    Unproposable { record: String, reason: String },
     #[error("Caudra has no graph preset named {name}. Use one of {known}")]
     UnknownPreset { name: String, known: String },
 }
