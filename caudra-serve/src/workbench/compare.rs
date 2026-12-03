@@ -110,7 +110,8 @@ pub(super) enum Pending {
 
 /// How merging `head` into `base` goes. A merge still being worked out after
 /// [`MERGEABILITY_WAIT`] answers `checking`, without an ETag, and finishes
-/// into the cache for the next request.
+/// into the cache for the next request. One every request for which left
+/// before it answered ends its git engine.
 pub(super) async fn mergeability(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
@@ -139,8 +140,8 @@ pub(super) async fn mergeability(
     }
     let (base, head) = (key.base.clone(), key.head.clone());
     let known = merges
-        .mergeability(key, MERGEABILITY_WAIT, move || {
-            Ok(Engine::current().mergeability(&repository, &base, &head, &|| false)?)
+        .mergeability(key, MERGEABILITY_WAIT, move |stop| {
+            Ok(Engine::current().mergeability(&repository, &base, &head, stop)?)
         })
         .await?;
     Ok(match known {

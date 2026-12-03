@@ -944,6 +944,11 @@ mod git_engine {
     const SERVER_GROWTH: u64 = 160 * MEBIBYTE;
     const PEAK_FIELD: &str = "VmHWM:";
     const KIBIBYTE: u64 = 1024;
+    const CONFLICTS: &str = "conflicts";
+    const NO_MERGE_READ: &str = "the merge never waited on the index";
+    /// Where Linux tells what a thread waits in, and what it tells for a FIFO's open.
+    const WAIT_CHANNEL: &str = "wchan";
+    const FIFO_OPEN_WAIT: &str = "wait_for_partner";
     const NO_ENGINE: &str = "the diff started no git engine";
     const ENGINES_LEFT: &str = "a git engine outlived the request that started it";
 
@@ -991,6 +996,11 @@ mod git_engine {
 
     /// The git engines the process `pid` runs.
     fn engines(pid: u32) -> usize {
+        engine_pids(pid).len()
+    }
+
+    /// The process ids of the git engines the process `pid` runs.
+    fn engine_pids(pid: u32) -> Vec<String> {
         fs::read_dir(format!("/proc/{pid}/task"))
             .expect("the server's threads")
             .flat_map(|task| {
@@ -1008,7 +1018,7 @@ mod git_engine {
                         .any(|argument| argument == ENGINE_COMMAND.as_bytes())
                 })
             })
-            .count()
+            .collect()
     }
 
     impl Browser {
@@ -1121,6 +1131,69 @@ mod git_engine {
             .trim_end_matches("kB")
             .trim();
         kibibytes.parse::<u64>().expect("kibibytes") * KIBIBYTE
+    }
+
+    /// A repository in `home` whose two commits each change [`TRACKED`] from their parent's
+    /// differently, and the ids of both.
+    fn diverged_repository(home: &Home) -> (PathBuf, [String; 2]) {
+        let (root, repo) = repository(home);
+        let commit = |text: &str, parents: &[String]| {
+            let blob = repo
+                .objects
+                .write_buf(Kind::Blob, text.as_bytes())
+                .expect("a blob");
+            let mut tree = format!("{FILE_MODE} {TRACKED}\0").into_bytes();
+            tree.extend(blob.as_bytes());
+            let tree = repo.objects.write_buf(Kind::Tree, &tree).expect("a tree");
+            let parents: String = parents.iter().map(|id| format!("parent {id}\n")).collect();
+            let commit = format!("tree {tree}\n{parents}{SIGNATURES}\n\n{text}");
+            repo.objects
+                .write_buf(Kind::Commit, commit.as_bytes())
+                .expect("a commit")
+                .to_string()
+        };
+        let parent = commit("parent\n", &[]);
+        let ours = commit("ours\n", std::slice::from_ref(&parent));
+        let theirs = commit("theirs\n", &[parent]);
+        fs::write(repo.git_dir().join(HEAD), format!("{ours}\n")).expect("a HEAD");
+        (root, [ours, theirs])
+    }
+
+    /// Whether a git engine of the process `pid` waits to open a FIFO.
+    fn engine_waits_on_a_fifo(pid: u32) -> bool {
+        engine_pids(pid).iter().any(|engine| {
+            fs::read_dir(format!("/proc/{engine}/task"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|task| {
+                    fs::read_to_string(task.path().join(WAIT_CHANNEL))
+                        .is_ok_and(|channel| channel == FIFO_OPEN_WAIT)
+                })
+        })
+    }
+
+    /// A mergeability check whose page left while its engine reads ends that engine at once,
+    /// and the next check works the merge out afresh.
+    #[test]
+    fn a_mergeability_whose_page_left_ends_its_git_engine_promptly() {
+        let home = Home::new();
+        let (root, [ours, theirs]) = diverged_repository(&home);
+        let (server, browser) = home.started(home.serve(), None);
+        let worktree = browser.worktree(&root);
+        stall_index(&root);
+        let mergeability =
+            format!("{WORKTREES_API}/{worktree}/git/mergeability?base={ours}&head={theirs}");
+        let request = browser.hold(&mergeability);
+        let pid = server.child.id();
+        eventually(NO_MERGE_READ, || engine_waits_on_a_fifo(pid));
+        drop(request);
+        let left = Instant::now();
+        eventually(ENGINES_LEFT, || engines(pid) == 0);
+        assert!(left.elapsed() < ENDED_PROMPTLY, "{:?}", left.elapsed());
+        fs::remove_file(root.join(".git").join(INDEX)).expect("the FIFO removed");
+        let answered = browser.json(Method::GET, &mergeability, None);
+        assert_eq!(answered["state"], CONFLICTS);
     }
 
     /// A diff whose page left while its engine reads ends that engine at once.
