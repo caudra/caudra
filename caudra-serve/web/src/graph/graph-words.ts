@@ -1,5 +1,5 @@
 import type { Direction } from "@/graph/schema"
-import type { GraphPane } from "@/graph/link"
+import type { GraphPane, GraphState } from "@/graph/link"
 
 export const GRAPHS_OFF_TITLE = "Graph documents are off on this server"
 export const GRAPHS_OFF_STEPS = "Set graphs = true under [experimental] in the global caudra.toml, then restart Caudra."
@@ -86,6 +86,8 @@ export const KNOWN_HINT = "A date, or a date and time with an offset"
 export const NOW = "Now"
 export const JUMP_TO_BATCH = "Jump to batch"
 export const INCLUDE_PROPOSED = "Include proposed"
+export const VIEW_NOW = "now"
+export const WITH_PROPOSED = "with proposals"
 export const BAD_TIME = "That time cannot be read. Enter a date like 2025-03-01, or a date and time with an offset."
 
 export const REVISION = "Revision"
@@ -123,6 +125,12 @@ export const NO_SESSION = "Open a chat first. The selection goes into its messag
 /** `count` with the noun that fits it. */
 export function counted(count: number, one: string, many: string): string {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`
+}
+
+/** The view in a few words: its valid time, known time and whether proposals count, else "now". */
+export function viewSummary({ valid, known, proposed }: Pick<GraphState, "valid" | "known" | "proposed">): string {
+  const parts = [valid && `${VALID_AT.toLowerCase()} ${valid}`, known && `${KNOWN_AS_OF.toLowerCase()} ${known}`, proposed && WITH_PROPOSED].filter(Boolean)
+  return `${TIME_LABEL}: ${parts.length ? parts.join(", ") : VIEW_NOW}`
 }
 
 /** The heading of a group of paths: their length and how many there are. */
