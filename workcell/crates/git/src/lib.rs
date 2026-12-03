@@ -85,6 +85,12 @@ const MAX_CONFIG_INCLUDES: usize = 64;
 /// The most entries gix may meet walking for one repository's replace refs: a repository replaces
 /// a handful of objects, and gix reads each loose ref there whole.
 const MAX_REPLACE_REF_ENTRIES: usize = 4096;
+/// The most distinct replace ref bases and namespaces, the default base included, that the
+/// environment and configuration of one repository may set: gix walks for every pair of them,
+/// and git takes one of each.
+const MAX_REPLACE_REF_NAMES: usize = 16;
+/// The most bytes all those bases and namespaces may take.
+const MAX_REPLACE_REF_NAME_BYTES: usize = 4 * KIB as usize;
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const DOT_GIT: &str = ".git";
@@ -128,6 +134,8 @@ pub enum OpenError {
     TooManyIncludes(PathBuf),
     #[error("{} holds more than {MAX_REPLACE_REF_ENTRIES} entries where replace refs are looked up", .0.display())]
     TooManyReplaceRefs(PathBuf),
+    #[error("the configuration that {} reads sets more than {MAX_REPLACE_REF_NAMES} replace ref bases and namespaces, or more than {} of them", .0.display(), size(MAX_REPLACE_REF_NAME_BYTES as u64))]
+    TooManyReplaceRefNames(PathBuf),
     #[error("{0}")]
     Git(#[from] gix::Error),
 }
@@ -400,8 +408,9 @@ fn check_included(path: &Path) -> Result<bool, OpenError> {
 /// Checks the loose refs gix reads to find replacement objects, those named by the replace ref
 /// base under the namespace, in each git directory in `git_dirs`. Every base and namespace the
 /// environment or a configuration file in `configs` sets counts, whether or not gix takes it or
-/// uses replacements at all. Refuses more than [`MAX_REPLACE_REF_ENTRIES`] entries in the
-/// folders gix walks to find them.
+/// uses replacements at all. Refuses more than [`MAX_REPLACE_REF_NAMES`] distinct bases and
+/// namespaces, or [`MAX_REPLACE_REF_NAME_BYTES`] of them, before walking for each pair, and more
+/// than [`MAX_REPLACE_REF_ENTRIES`] entries in the folders gix walks to find them.
 fn check_replace_refs(
     git_dirs: &[&Path],
     configs: &[ConfigFile],
@@ -412,17 +421,38 @@ fn check_replace_refs(
             .iter()
             .flat_map(move |config| config.raw_values(key).unwrap_or_default())
     };
-    let bases: Vec<BString> = iter::once(DEFAULT_REPLACE_REF_BASE.into())
-        .chain(environment.replace_ref_base.clone())
+    let set_bases = environment
+        .replace_ref_base
+        .iter()
+        .cloned()
         .chain(values(REPLACE_REF_BASE_KEY))
-        .collect();
+        .map(|base| (base, true));
+    let set_namespaces = environment
+        .namespace
+        .iter()
+        .cloned()
+        .chain(values(NAMESPACE_KEY))
+        .map(|namespace| (namespace, false));
+    let mut bases = HashSet::from([BString::from(DEFAULT_REPLACE_REF_BASE)]);
+    let mut namespaces = HashSet::new();
+    let mut bytes = DEFAULT_REPLACE_REF_BASE.len();
+    for (name, is_base) in set_bases.chain(set_namespaces) {
+        let size = name.len();
+        let added = match is_base {
+            true => bases.insert(name),
+            false => namespaces.insert(name),
+        };
+        bytes += if added { size } else { 0 };
+        if bases.len() + namespaces.len() > MAX_REPLACE_REF_NAMES
+            || bytes > MAX_REPLACE_REF_NAME_BYTES
+        {
+            return Err(OpenError::TooManyReplaceRefNames(git_dirs[0].to_path_buf()));
+        }
+    }
     let namespaces: Vec<Option<Namespace>> = iter::once(None)
         .chain(
-            environment
-                .namespace
-                .clone()
-                .into_iter()
-                .chain(values(NAMESPACE_KEY))
+            namespaces
+                .iter()
                 .filter_map(|namespace| expand(namespace.as_bstr()).ok())
                 .map(Some),
         )
@@ -1346,6 +1376,60 @@ mod guard_tests {
         match check_repository(dir.path(), &environment(dir.path(), &[], &[])) {
             Ok(()) => true,
             Err(OpenError::TooManyReplaceRefs(_)) => false,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    const REPEATS: usize = 1000;
+
+    fn replace_ref_base(base: &str) -> String {
+        format!("[gitoxide \"objects\"]\n\treplaceRefBase = {base}\n")
+    }
+
+    fn refs_namespace(namespace: &str) -> String {
+        format!("[gitoxide \"core\"]\n\trefsNamespace = {namespace}\n")
+    }
+
+    #[test]
+    fn a_base_and_a_namespace_set_many_times_count_once() {
+        let dir = layout();
+        let config = replace_ref_base("refs/alt/") + &refs_namespace("n");
+        append(dir.path(), CONFIG_OF_REPOSITORY, &config.repeat(REPEATS));
+
+        check_repository(dir.path(), &environment(dir.path(), &[], &[])).unwrap();
+    }
+
+    #[test_case(MAX_REPLACE_REF_NAMES - 1, 0 => true ; "bases_at_the_limit")]
+    #[test_case(MAX_REPLACE_REF_NAMES, 0 => false ; "bases_past_the_limit")]
+    #[test_case(1, MAX_REPLACE_REF_NAMES - 2 => true ; "with_namespaces_at_the_limit")]
+    #[test_case(1, MAX_REPLACE_REF_NAMES - 1 => false ; "with_namespaces_past_the_limit")]
+    fn replace_ref_names_past_the_limit_are_refused(bases: usize, namespaces: usize) -> bool {
+        let dir = layout();
+        let bases = (0..bases).map(|base| replace_ref_base(&format!("refs/b{base}/")));
+        let namespaces = (0..namespaces).map(|namespace| refs_namespace(&format!("n{namespace}")));
+        append(
+            dir.path(),
+            CONFIG_OF_REPOSITORY,
+            &bases.chain(namespaces).collect::<String>(),
+        );
+
+        match check_repository(dir.path(), &environment(dir.path(), &[], &[])) {
+            Ok(()) => true,
+            Err(OpenError::TooManyReplaceRefNames(_)) => false,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    #[test_case(MAX_REPLACE_REF_NAME_BYTES - DEFAULT_REPLACE_REF_BASE.len() => true ; "at_the_limit")]
+    #[test_case(MAX_REPLACE_REF_NAME_BYTES - DEFAULT_REPLACE_REF_BASE.len() + 1 => false ; "past_the_limit")]
+    fn replace_ref_name_bytes_past_the_limit_are_refused(bytes: usize) -> bool {
+        let dir = layout();
+        let namespace = "n".repeat(bytes);
+        let environment = environment(dir.path(), &[], &[(NAMESPACE_VARIABLE, &namespace)]);
+
+        match check_repository(dir.path(), &environment) {
+            Ok(()) => true,
+            Err(OpenError::TooManyReplaceRefNames(_)) => false,
             Err(error) => panic!("{error:?}"),
         }
     }
