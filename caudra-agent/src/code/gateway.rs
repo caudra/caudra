@@ -21,6 +21,7 @@ use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 use futures_lite::future;
 use serde_json::{Map, Value};
 
+use super::MODULE_DOCS;
 use super::args::{bind, text};
 use super::board::BoardModule;
 use super::decide::DecisionsModule;
@@ -29,8 +30,8 @@ use super::history::HistoryModule;
 use super::hosted::{HostedCall, HostedRun};
 use super::messaging::MessagingModule;
 use super::module::{
-    AbsentModule, CallFailure, DurablePlan, HostCallPlan, HostModule, MemberDoc, ModuleDoc,
-    Prepared, ToolCallPlan,
+    AbsentModule, CallFailure, DurablePlan, HostCallPlan, HostModule, MODULE_INTERFACE, MemberDoc,
+    ModuleDoc, Prepared, ToolCallPlan,
 };
 use super::names::{HELP, MCP_MODULE, MESSAGING_MODULE, renamed};
 use super::output::{
@@ -73,6 +74,11 @@ const CAUTION_FIELD: &str = "caution";
 const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only. To vouch for this server or tool, mark it `read_only` in your global permissions.toml and approve it in /permissions";
 const UNFINISHED: &str = "did not finish: the run stopped first";
 const UNKNOWN_NAME: &str = "Cannot find name '";
+const NO_PROPERTY: &str = "Property '";
+const NOT_ON_TYPE: &str = "' does not exist on type '";
+/// What the checker says of a value put into an empty array literal, which it types `never[]`.
+const NEVER_TYPE: &str = "type 'never";
+pub(crate) const EMPTY_ARRAY_HINT: &str = "An empty array `[]` without a type is `never[]`, so nothing fits into it. Declare its type, as in `const ids: string[] = []`, or with a type a module declares, as in `const ops: graph.PatchOp[] = []`.";
 const GUARD_NAME_SEPARATOR: &str = ":";
 const NO_MCP: &str = "mcp is unavailable: no MCP server is enabled; add one in mcp.toml";
 const HELP_PARAMS: &[&str] = &[HELP_TOPIC];
@@ -550,6 +556,12 @@ impl Gateway {
             .iter()
             .flat_map(|module| module.rejection_hints(errors))
             .chain(unknown_names(errors).filter_map(renamed))
+            .chain(nested_modules(errors).map(called_directly))
+            .chain(
+                errors
+                    .contains(NEVER_TYPE)
+                    .then(|| EMPTY_ARRAY_HINT.to_owned()),
+            )
             .collect();
         hints.dedup();
         if !hints.is_empty() {
@@ -1660,6 +1672,23 @@ fn unknown_names(errors: &str) -> impl Iterator<Item = &str> {
         .split(UNKNOWN_NAME)
         .skip(1)
         .filter_map(|rest| rest.split_once('\'').map(|(name, _)| name))
+}
+
+/// The modules a snippet reached as a member of another namespace, as `mcp.graph` is reported:
+/// `Property 'graph' does not exist on type 'Module'.`
+fn nested_modules(errors: &str) -> impl Iterator<Item = &str> {
+    let on_a_module = format!("{NOT_ON_TYPE}{MODULE_INTERFACE}'");
+    errors
+        .split(NO_PROPERTY)
+        .skip(1)
+        .filter_map(move |rest| rest.split_once(on_a_module.as_str()).map(|(name, _)| name))
+        .filter(|name| MODULE_DOCS.iter().any(|doc| doc.namespace == *name))
+}
+
+pub(crate) fn called_directly(namespace: &str) -> String {
+    format!(
+        "`{namespace}` is a module of its own, not an MCP server. Call `{namespace}.<call>(...)` directly, never `{MCP_MODULE}.{namespace}.<call>(...)`."
+    )
 }
 
 /// Whether a hosted tool would call `input` anything but a read. A read-only policy admits only

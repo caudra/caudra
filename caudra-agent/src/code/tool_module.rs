@@ -827,6 +827,9 @@ static EVIDENCE: NamedType = NamedType {
             Param::required("claim", Type::Named(&RECORD), ""),
             Param::required("state", Type::Str, ""),
             Param::required("source", Type::Nullable(&Type::Named(&RECORD)), ""),
+            Param::required("received_at", Type::Nullable(&Type::Str), ""),
+            Param::required("superseded_by", Type::List(&Type::Str), ""),
+            Param::required("contradicted_by", Type::List(&Type::Str), ""),
         ]),
         Type::Object(&[
             Param::required("from", Type::OneOf(&["note"]), ""),
@@ -1076,7 +1079,7 @@ Example: `const g = await graph.create(\"private:deps.cgraph\", { preset: \"soft
             ]),
             replay_safe: true,
             read_first: false,
-            page: "Returns what backs each of `ids`: a link's quotes with their sources, the active claims about an object or behind a link, and the notes on each. Check `from` before reading an item's other fields.",
+            page: "Returns what backs each of `ids`: a link's quotes with their sources, the active claims about an object or behind a link, and the notes on each. Check `from` before reading an item's other fields. A claim's item lists in `superseded_by` and `contradicted_by` the claims the view knows that supersede or contradict it.",
         },
         MemberDoc {
             name: "claims",

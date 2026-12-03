@@ -622,9 +622,7 @@ pub enum Evidence {
         state: String,
         source: Option<Json>,
         received_at: Option<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         superseded_by: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         contradicted_by: Vec<String>,
     },
     Note {

@@ -220,6 +220,10 @@ errors.
 - Write record shapes are part of the typed input schema the `code` tool renders, and every write
   error says how to fix the call. In the trial, a model that never saw the patch shape failed every
   write.
+- Every list an answer declares is present, empty when there is nothing, so a snippet never reads
+  `undefined` where its type says an array. A rejected snippet gets a hint for an untyped `[]`
+  (`never[]`) and for `mcp.graph.x` written for `graph.x`, and the call-limit error tells the
+  snippet to batch.
 - Embeddings come from Caudra's `[embeddings.<name>]` endpoints when configured. Without them,
   label search is lexical.
 
@@ -262,8 +266,6 @@ Before v1 ships:
   repeated runs.
 - Measure the engine's memory and load time on Linux and macOS.
 - Keyboard and screen-reader completion of the web tasks, and a phone-width layout.
-- `code` tool fixes: empty collections never undefined, typed empty-array hints, `mcp.graph.x`
-  corrected to `graph.x`, and a call-budget error that suggests batching.
 
 After v1 ships:
 

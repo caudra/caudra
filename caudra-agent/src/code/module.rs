@@ -21,7 +21,7 @@ use crate::tools::registry::BoxFuture;
 use crate::tools::{ToolContext, ToolFailure};
 
 /// The interface a module's namespace is typed as, inside the namespace's own declarations.
-const MODULE_INTERFACE: &str = "Module";
+pub(super) const MODULE_INTERFACE: &str = "Module";
 const OPTIONS_SUFFIX: &str = "Options";
 const OPTIONS_PARAM: &str = "options";
 /// A member's name that TypeScript reads as a construct signature in an interface unless quoted.

@@ -1044,12 +1044,14 @@ mod tests {
 
     use super::*;
     use crate::agent::tool_dispatch::{self, Emit};
-    use crate::code::gateway::builtin_modules;
+    use crate::code::gateway::{EMPTY_ARRAY_HINT, builtin_modules, called_directly};
     use crate::code::hosted::HostedCall;
     use crate::code::js::JsRunner;
     use crate::code::names::GRAPH_MODULE;
     use crate::code::output::{CodeCallStatus, CodeOutcome};
     use crate::code::runner::install;
+    use crate::code::tool_module::GRAPH_DOC;
+    use crate::code::types::Type;
     use crate::media_diff::GraphCounts;
     use crate::media_diff::tests::{BREAKOUT, BREAKOUT_INSTRUCTION, assert_fenced};
     use crate::tools::CODE_TOOL_NAME;
@@ -1387,6 +1389,98 @@ return {
 
         assert!(!done.is_error, "{:?}", done.output);
         assert_eq!(answer(&done)["total"], json!(0));
+    }
+
+    /// The fields of `value` that `ty` requires and `value` lacks, each by its path from `at`.
+    fn missing(ty: &Type, value: &Value, at: &str) -> Vec<String> {
+        match (ty, value) {
+            (Type::Named(named), _) => missing(&named.ty, value, at),
+            (Type::Nullable(_), Value::Null) => Vec::new(),
+            (Type::Nullable(inner), _) => missing(inner, value, at),
+            (Type::List(item), Value::Array(items)) => items
+                .iter()
+                .enumerate()
+                .flat_map(|(index, value)| missing(item, value, &format!("{at}[{index}]")))
+                .collect(),
+            (Type::Object(fields) | Type::Open(fields), Value::Object(object)) => fields
+                .iter()
+                .filter(|field| !field.in_options())
+                .flat_map(|field| {
+                    let at = format!("{at}.{}", field.name);
+                    match object.get(field.name) {
+                        Some(value) => missing(&field.ty, value, &at),
+                        None => vec![at],
+                    }
+                })
+                .collect(),
+            (Type::Union(types), _) => types
+                .iter()
+                .map(|ty| missing(ty, value, at))
+                .min_by_key(Vec::len)
+                .unwrap_or_default(),
+            (Type::List(_) | Type::Object(_) | Type::Open(_), _) => vec![at.to_owned()],
+            _ => Vec::new(),
+        }
+    }
+
+    /// A claim backed by a quote, a quoted link and a note, so every kind of answer has items.
+    fn backed(project: &Project) -> Value {
+        let created = answer(
+            &project.dispatched(json!({"action": "create", "path": DEPS, "preset": "software"})),
+        );
+        let ops = json!([
+            {"op": "upsert", "id": "o_app", "fields": {"label": "app"}},
+            {"op": "upsert", "id": SERDE, "fields": {"label": "serde"}},
+            {"op": "upsert", "id": "s_docs", "fields": {"title": "Docs", "url": "https://example.com"}},
+            {"op": "upsert", "id": "l_app_serde", "fields": {"from": "o_app", "to": SERDE, "type": "lt:software/depends_on", "evidence": [{"source": "s_docs", "selector": {"exact": "app uses serde"}}]}},
+            {"op": "upsert", "id": "c_version", "fields": {"subject": SERDE, "predicate": "p:software/version", "value": "1.0", "source": "s_docs", "selector": {"exact": "serde 1.0"}}},
+            {"op": "upsert", "id": "n_app", "fields": {"author": "user", "body": "Checked.", "targets": ["o_app"]}},
+        ]);
+        let done = project.dispatched(json!({"action": "patch", "graph": created, "ops": ops}));
+        assert!(!done.is_error, "{:?}", done.output);
+        answer(&done)
+    }
+
+    #[test_case("open", json!({}))]
+    #[test_case("schema", json!({}))]
+    #[test_case("get", json!({"ids": [SERDE, "o_gone"]}))]
+    #[test_case("find", json!({}))]
+    #[test_case("neighbors", json!({"ids": ["o_app"]}))]
+    #[test_case("paths", json!({"from": "o_app", "to": SERDE}))]
+    #[test_case("evidence", json!({"ids": [SERDE, "l_app_serde", "o_app"]}))]
+    #[test_case("claims", json!({}))]
+    #[test_case("facts", json!({"id": SERDE}))]
+    #[test_case("query", json!({"gql": "MATCH (a) RETURN a.label LIMIT 5"}))]
+    #[test_case("validate", json!({}))]
+    #[test_case("patch", json!({"ops": [{"op": "upsert", "id": "o_new", "fields": {"label": "new"}}]}))]
+    fn every_answer_holds_every_field_its_declaration_requires(action: &str, fields: Value) {
+        let project = Project::new();
+        let graph = backed(&project);
+        let mut input = json!({"action": action, "graph": graph});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let done = project.dispatched(input);
+        assert!(!done.is_error, "{:?}", done.output);
+        let declared = &GRAPH_DOC.member(action).unwrap().returns;
+        assert_eq!(
+            missing(declared, &answer(&done), action),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test_case("return await mcp.graph.find(\"deps.cgraph\");", &called_directly(GRAPH_MODULE) ; "a_module_reached_through_mcp")]
+    #[test_case("const ops = [];\nops.push({ op: \"remove\", id: \"o_a\" });\nreturn await graph.patch(\"deps.cgraph\", ops);", EMPTY_ARRAY_HINT ; "an_untyped_empty_array")]
+    fn a_rejected_snippet_says_how_to_fix_a_common_mistake(snippet: &str, hint: &str) {
+        let done = Project::new().snippet(snippet);
+        let ToolOutput::Code(run) = &done.output else {
+            panic!("a code card, got {:?}", done.output);
+        };
+        let CodeOutcome::Rejected { message } = &run.outcome else {
+            panic!("a rejected run, got {run:?}");
+        };
+        assert!(message.contains(hint), "{message}");
     }
 
     #[test_case("private:a/b.cgraph" ; "a_folder")]
