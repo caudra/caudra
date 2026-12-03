@@ -138,7 +138,7 @@ pub fn validate_auth_server(meta: &AuthServerMetadata, server_url: &str) -> Resu
 
 /// RFC 8414 3.3: the issuer must be the identifier the metadata URL was built
 /// from. One trailing slash is tolerated, since servers disagree on it.
-pub(super) fn issuer_matches(expected: &str, found: &str) -> bool {
+fn issuer_matches(expected: &str, found: &str) -> bool {
     expected.strip_suffix('/').unwrap_or(expected) == found.strip_suffix('/').unwrap_or(found)
 }
 

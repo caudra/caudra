@@ -23,7 +23,6 @@ use url::Url;
 
 pub use self::callback::paste_redirect_uri;
 use self::callback::{CallbackResult, CallbackServer};
-use self::discovery::issuer_matches;
 pub use self::pending::{AuthTarget, FinishError, PendingAuth, begin};
 pub use self::redirect::RedirectError;
 use self::rejection::Rejection;
@@ -142,7 +141,7 @@ pub async fn authenticate(
             eprintln!("the full redirect URL ({redirect_uri}?...) here:");
 
             let callback_or_paste = future::race(
-                callback.wait_for_callback(state),
+                callback.wait_for_callback(redirect_uri, state),
                 manual::wait_for_paste(redirect_uri, state),
             );
 
@@ -158,7 +157,13 @@ pub async fn authenticate(
             };
             match cause {
                 Some(cause) => Err(format!("{cause}; run 'caudra mcp auth {server_name}'")),
-                None => future::race(callback.wait_for_callback(state), auth_timeout()).await,
+                None => {
+                    future::race(
+                        callback.wait_for_callback(redirect_uri, state),
+                        auth_timeout(),
+                    )
+                    .await
+                }
             }
         }
     }
@@ -270,43 +275,46 @@ async fn discover_auth_server_for(
 }
 
 enum ClientChoice {
-    Known(registration::ClientRegistration),
+    /// A client registered for the redirect URI every server's sign-in
+    /// shares: a configured one, or Caudra's metadata document.
+    Shared(registration::ClientRegistration),
+    /// The client this issuer gave us for this server's own redirect URI.
+    Stored(registration::ClientRegistration),
+    /// Register one for this server's own redirect URI at this endpoint.
     Register(String),
 }
 
 /// MCP client registration order: a configured client, then the client this
 /// issuer already gave us, then Caudra's Client ID Metadata Document, then
-/// dynamic registration. A stored client is bound to its issuer and redirect
-/// URI, since client IDs are unique per authorization server.
+/// dynamic registration. A stored client is bound to its issuer and to
+/// `server_redirect_uri`, since client IDs are unique per authorization
+/// server.
 fn choose_client(
     static_client: Option<OauthClientConfig>,
     stored: Option<McpAuthData>,
-    redirect_uri: &str,
+    server_redirect_uri: &str,
     issuer: &str,
     auth_server: &discovery::AuthServerMetadata,
 ) -> Result<ClientChoice, OAuthError> {
     if let Some(client) = static_client {
-        return Ok(ClientChoice::Known(registration::ClientRegistration {
+        return Ok(ClientChoice::Shared(registration::ClientRegistration {
             client_id: client.client_id,
             client_secret: client.client_secret,
             client_secret_expires_at: None,
         }));
     }
     if let Some(existing) = stored
-        && existing.redirect_uri.as_deref() == Some(redirect_uri)
-        && existing
-            .issuer
-            .as_deref()
-            .is_some_and(|stored_issuer| issuer_matches(issuer, stored_issuer))
+        && existing.redirect_uri.as_deref() == Some(server_redirect_uri)
+        && existing.issuer.as_deref() == Some(issuer)
     {
-        return Ok(ClientChoice::Known(registration::ClientRegistration {
+        return Ok(ClientChoice::Stored(registration::ClientRegistration {
             client_id: existing.client_id,
             client_secret: existing.client_secret,
             client_secret_expires_at: existing.client_secret_expires_at,
         }));
     }
     if auth_server.client_id_metadata_document_supported {
-        return Ok(ClientChoice::Known(registration::ClientRegistration {
+        return Ok(ClientChoice::Shared(registration::ClientRegistration {
             client_id: CLIENT_METADATA_URL.into(),
             client_secret: None,
             client_secret_expires_at: None,
@@ -337,15 +345,15 @@ fn require_pkce(auth_server: &discovery::AuthServerMetadata) -> Result<(), OAuth
     }
 }
 
-/// RFC 9207: a code must come from the issuer the flow started with. `iss` is
-/// mandatory only when the server advertises it.
+/// RFC 9207: a code must come from the issuer the flow started with, named
+/// exactly. `iss` is mandatory only when the server advertises it.
 fn check_response_issuer(
     expected: &str,
     advertised: bool,
     received: Option<&str>,
 ) -> Result<(), OAuthError> {
     match received {
-        Some(found) if !issuer_matches(expected, found) => Err(OAuthError::Other(format!(
+        Some(found) if found != expected => Err(OAuthError::Other(format!(
             "the authorization response names another issuer than {expected}"
         ))),
         None if advertised => Err(OAuthError::Other(
@@ -677,7 +685,7 @@ mod tests {
 
     fn chosen(choice: ClientChoice) -> String {
         match choice {
-            ClientChoice::Known(reg) => reg.client_id,
+            ClientChoice::Shared(reg) | ClientChoice::Stored(reg) => reg.client_id,
             ClientChoice::Register(endpoint) => {
                 assert_eq!(endpoint, REGISTRATION_ENDPOINT);
                 REGISTER.into()
@@ -689,6 +697,7 @@ mod tests {
     #[test_case(false, Some(stored(REDIRECT_URI, Some(ISSUER))),       true,  true,  STORED_ID           ; "stored_client_of_same_issuer")]
     #[test_case(false, Some(stored(REDIRECT_URI, Some(OTHER_ISSUER))), false, true,  REGISTER            ; "stored_client_of_other_issuer_dropped")]
     #[test_case(false, Some(stored(REDIRECT_URI, None)),               true,  false, CLIENT_METADATA_URL ; "stored_client_without_issuer_dropped")]
+    #[test_case(false, Some(stored(REDIRECT_URI, Some("https://auth.example.com/"))), false, true, REGISTER ; "stored_client_of_slashed_issuer_dropped")]
     #[test_case(false, Some(stored("http://127.0.0.1:1/cb", Some(ISSUER))), false, true, REGISTER        ; "stored_client_of_other_redirect_dropped")]
     #[test_case(false, None,                                           true,  true,  CLIENT_METADATA_URL ; "metadata_document_before_registration")]
     #[test_case(false, None,                                           false, true,  REGISTER            ; "registration_without_metadata_document")]
@@ -736,7 +745,7 @@ mod tests {
     #[test_case(false, None,                         true  ; "not_advertised_absent")]
     #[test_case(true,  None,                         false ; "advertised_absent")]
     #[test_case(true,  Some(ISSUER),                 true  ; "advertised_matching")]
-    #[test_case(false, Some("https://auth.example.com/"), true ; "trailing_slash")]
+    #[test_case(false, Some("https://auth.example.com/"), false ; "trailing_slash_refused")]
     #[test_case(false, Some(OTHER_ISSUER),           false ; "mismatch_refused_even_unadvertised")]
     fn response_issuer(advertised: bool, received: Option<&str>, should_pass: bool) {
         assert_eq!(

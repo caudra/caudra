@@ -1,11 +1,13 @@
 use caudra_config::mcp::{DEFAULT_CALLBACK_HOSTNAME, DEFAULT_CALLBACK_PATH};
 use futures_lite::AsyncWriteExt;
+use sha2::{Digest, Sha256};
 use smol::net::TcpListener;
 
 use super::redirect::{RedirectError, read_redirect};
 use crate::mcp::config::OauthClientConfig;
 
 const PREFERRED_PORT: u16 = 19876;
+const SERVER_ID_BYTES: usize = 8;
 const MAX_HEADER_SIZE: usize = 8192;
 const SUCCESS_HTML: &str =
     "<html><body><h1>Authentication successful</h1><p>You can close this tab.</p></body></html>";
@@ -33,6 +35,21 @@ pub fn paste_redirect_uri(client: Option<&OauthClientConfig>) -> String {
             .and_then(|c| c.callback_path.as_deref())
             .unwrap_or(DEFAULT_CALLBACK_PATH),
     )
+}
+
+/// `shared` with a path of its own for the MCP server `name` at `url`, so a
+/// code meant for another server's sign-in misses it.
+pub(super) fn server_redirect_uri(shared: &str, name: &str, url: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(name)
+        .chain_update([0u8])
+        .chain_update(url)
+        .finalize();
+    let id: String = digest[..SERVER_ID_BYTES]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{shared}/{id}")
 }
 
 fn redirect_uri(hostname: &str, port: u16, path: &str) -> String {
@@ -81,10 +98,13 @@ impl CallbackServer {
     }
 
     /// Answers requests until one is the redirect of the sign-in `state`
-    /// names, read like a pasted one. Only an error of that sign-in ends the
-    /// wait without a code.
-    pub async fn wait_for_callback(self, state: &str) -> Result<CallbackResult, String> {
-        let expected = self.redirect_uri();
+    /// names, to `expected` on this listener, read like a pasted one. Only an
+    /// error of that sign-in ends the wait without a code.
+    pub async fn wait_for_callback(
+        self,
+        expected: &str,
+        state: &str,
+    ) -> Result<CallbackResult, String> {
         let origin = redirect_uri(&self.hostname, self.port, "");
         loop {
             let (mut stream, _) = self
@@ -117,7 +137,7 @@ impl CallbackServer {
                 continue;
             };
 
-            match read_redirect(&format!("{origin}{target}"), &expected, state) {
+            match read_redirect(&format!("{origin}{target}"), expected, state) {
                 Ok(result) => {
                     let _ = respond(&mut stream, 200, SUCCESS_HTML).await;
                     return Ok(result);
@@ -184,12 +204,34 @@ mod tests {
     }
 
     #[test]
+    fn each_server_gets_a_callback_path_of_its_own() {
+        let shared = paste_redirect_uri(None);
+        let own = server_redirect_uri(&shared, "srv", "https://mcp.example.com/mcp");
+
+        assert!(own.starts_with(&format!("{shared}/")), "{own}");
+        assert_eq!(
+            own,
+            server_redirect_uri(&shared, "srv", "https://mcp.example.com/mcp")
+        );
+        assert_ne!(
+            own,
+            server_redirect_uri(&shared, "other", "https://mcp.example.com/mcp")
+        );
+        assert_ne!(
+            own,
+            server_redirect_uri(&shared, "srv", "https://mcp.example.com/other")
+        );
+    }
+
+    #[test]
     fn callback_receives_code() {
         smol::block_on(async {
             let server = CallbackServer::bind(None, None, None).await.unwrap();
             let port = server.port;
 
-            let handle = smol::spawn(async move { server.wait_for_callback("test-state").await });
+            let expected = server.redirect_uri();
+            let handle =
+                smol::spawn(async move { server.wait_for_callback(&expected, "test-state").await });
 
             let mut stream = smol::net::TcpStream::connect(format!("127.0.0.1:{port}"))
                 .await
@@ -213,7 +255,9 @@ mod tests {
                 .unwrap();
             let port = server.port;
 
-            let handle = smol::spawn(async move { server.wait_for_callback("test-state").await });
+            let expected = server.redirect_uri();
+            let handle =
+                smol::spawn(async move { server.wait_for_callback(&expected, "test-state").await });
 
             let mut stream = smol::net::TcpStream::connect(format!("127.0.0.1:{port}"))
                 .await

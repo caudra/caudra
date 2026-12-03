@@ -8,7 +8,7 @@ use caudra_storage::StateDir;
 use caudra_storage::auth::{McpAuthData, load_mcp_auth, save_mcp_auth};
 use tracing::info;
 
-use super::callback::CallbackResult;
+use super::callback::{CallbackResult, server_redirect_uri};
 use super::discovery::{self, parse_www_authenticate};
 use super::redirect::{RedirectError, read_redirect};
 use super::registration::{self, ClientRegistration};
@@ -75,8 +75,10 @@ pub enum FinishError {
 /// Prepares a sign-in to `target` that returns to `redirect_uri`: discovers
 /// its authorization server, picks the client (configured, stored, Caudra's
 /// metadata document, then registration), and builds the PKCE authorization
-/// URL. Nothing opens a browser or listens; the caller shows the URL and
-/// hands the redirect to [`PendingAuth::finish`].
+/// URL. A stored or registered client gets a path of its own below
+/// `redirect_uri`, which [`PendingAuth::redirect_uri`] names. Nothing opens a
+/// browser or listens; the caller shows the URL and hands the redirect to
+/// [`PendingAuth::finish`].
 pub async fn begin(
     target: AuthTarget,
     www_authenticate: Option<&str>,
@@ -118,22 +120,25 @@ pub async fn begin(
     .map_err(|e| target.failed(e))?;
 
     let stored = load_mcp_auth(storage, &target.name, &target.url);
+    let own_redirect_uri = server_redirect_uri(&redirect_uri, &target.name, &target.url);
     let choice = choose_client(
         target.static_client.clone(),
         stored,
-        &redirect_uri,
+        &own_redirect_uri,
         &issuer,
         &auth_server,
     )
     .map_err(|e| target.failed(e))?;
-    let client = match choice {
-        ClientChoice::Known(client) => client,
+    let (client, redirect_uri) = match choice {
+        ClientChoice::Shared(client) => (client, redirect_uri),
+        ClientChoice::Stored(client) => (client, own_redirect_uri),
         ClientChoice::Register(endpoint) => {
             let http = build_http_client(&endpoint, &target.url, addresses, HTTP_TIMEOUT)
                 .map_err(|e| target.failed(e))?;
-            registration::register_client(&http, &endpoint, &redirect_uri)
+            let client = registration::register_client(&http, &endpoint, &own_redirect_uri)
                 .await
-                .map_err(|e| target.failed(e))?
+                .map_err(|e| target.failed(e))?;
+            (client, own_redirect_uri)
         }
     };
     info!(server = %target.name, %issuer, client_id = %client.client_id, "using OAuth client");
@@ -274,10 +279,14 @@ mod tests {
     use std::sync::mpsc::{self, Receiver};
     use std::thread;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use caudra_storage::StateDir;
     use caudra_storage::auth::load_mcp_auth;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use test_case::test_case;
-    use url::Url;
+    use url::{Url, form_urlencoded};
 
     use super::{AuthTarget, FinishError, PendingAuth, begin};
     use crate::mcp::config::OauthClientConfig;
@@ -286,11 +295,14 @@ mod tests {
     use crate::mcp::oauth::{RedirectError, paste_redirect_uri};
 
     const SERVER: &str = "srv";
+    const STATE_PARAM: &str = "state";
     const CLIENT_ID: &str = "static-client";
     const CODE: &str = "the-code";
     const ACCESS: &str = "minted-access";
     const OTHER_ISSUER: &str = "https://evil.example.com";
     const TOKEN_PATH: &str = "/token";
+    const REGISTER_PATH: &str = "/register";
+    const REGISTERED_ID: &str = "registered-client";
     const OK: &str = "200 OK";
     const BAD_REQUEST: &str = "400 Bad Request";
     const BODY_CANARY: &str = "body-canary-9d41";
@@ -318,11 +330,19 @@ mod tests {
 
     /// An MCP origin that is its own authorization server, answering
     /// discovery and the token endpoint, and reporting every request.
-    fn spawn_auth_server(issuer_advertised: bool, token: TokenAnswer) -> (String, Receiver<Seen>) {
+    fn spawn_auth_server(
+        issuer_advertised: bool,
+        registration: bool,
+        token: TokenAnswer,
+    ) -> (String, Receiver<Seen>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (seen_tx, seen) = mpsc::channel();
         let origin = base.clone();
+        let registration_endpoint = match registration {
+            true => format!(r#","registration_endpoint":"{origin}{REGISTER_PATH}""#),
+            false => String::new(),
+        };
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
@@ -361,9 +381,11 @@ mod tests {
                     (
                         OK,
                         format!(
-                            r#"{{"issuer":"{origin}","authorization_endpoint":"{origin}/authorize","token_endpoint":"{origin}{TOKEN_PATH}","code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":{issuer_advertised}}}"#
+                            r#"{{"issuer":"{origin}","authorization_endpoint":"{origin}/authorize","token_endpoint":"{origin}{TOKEN_PATH}","code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":{issuer_advertised}{registration_endpoint}}}"#
                         ),
                     )
+                } else if path == REGISTER_PATH {
+                    (OK, format!(r#"{{"client_id":"{REGISTERED_ID}"}}"#))
                 } else if path == TOKEN_PATH {
                     (token.status, token.body.replace(REQUEST_BODY, &body))
                 } else {
@@ -397,30 +419,39 @@ mod tests {
         }
     }
 
-    fn begun(base: &str, storage: &StateDir) -> PendingAuth {
+    fn begun(
+        base: &str,
+        storage: &StateDir,
+        static_client: Option<OauthClientConfig>,
+    ) -> PendingAuth {
+        let redirect_uri = paste_redirect_uri(static_client.as_ref());
         let target = AuthTarget {
             name: SERVER.into(),
             url: format!("{base}/mcp"),
-            static_client: Some(client()),
+            static_client,
             addresses: Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
         };
-        smol::block_on(begin(
-            target,
-            None,
-            paste_redirect_uri(Some(&client())),
-            storage,
-        ))
-        .unwrap()
+        smol::block_on(begin(target, None, redirect_uri, storage)).unwrap()
+    }
+
+    fn param(pairs: impl Iterator<Item = (String, String)>, name: &str) -> String {
+        let mut values = pairs.filter(|(key, _)| key == name);
+        let (_, value) = values.next().unwrap_or_else(|| panic!("no {name}"));
+        assert!(values.next().is_none(), "{name} repeated");
+        value
+    }
+
+    fn authorize_param(pending: &PendingAuth, name: &str) -> String {
+        let url = Url::parse(pending.authorize_url()).unwrap();
+        param(url.query_pairs().into_owned(), name)
+    }
+
+    fn form_param(body: &str, name: &str) -> String {
+        param(form_urlencoded::parse(body.as_bytes()).into_owned(), name)
     }
 
     fn state_of(pending: &PendingAuth) -> String {
-        Url::parse(pending.authorize_url())
-            .unwrap()
-            .query_pairs()
-            .find(|(key, _)| key == "state")
-            .unwrap()
-            .1
-            .into_owned()
+        authorize_param(pending, STATE_PARAM)
     }
 
     fn redirect(pending: &PendingAuth, state: &str, extra: &str) -> String {
@@ -432,10 +463,10 @@ mod tests {
 
     #[test]
     fn a_pasted_redirect_finishes_the_sign_in_once() {
-        let (base, seen) = spawn_auth_server(false, minted());
+        let (base, seen) = spawn_auth_server(false, false, minted());
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let pending = begun(&base, &storage);
+        let pending = begun(&base, &storage, Some(client()));
         let state = state_of(&pending);
         assert_eq!(pending.redirect_uri(), paste_redirect_uri(None));
         assert!(
@@ -460,7 +491,59 @@ mod tests {
 
         let again = smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage));
         assert!(matches!(again, Err(FinishError::Spent)));
-        assert_eq!(token_requests(&seen).len(), 1);
+        let [exchange] = token_requests(&seen).try_into().unwrap();
+        let verifier = form_param(&exchange, "code_verifier");
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier)),
+            authorize_param(&pending, "code_challenge")
+        );
+        assert_eq!(authorize_param(&pending, "code_challenge_method"), "S256");
+        for name in ["redirect_uri", "resource"] {
+            assert_eq!(form_param(&exchange, name), authorize_param(&pending, name));
+        }
+        assert_eq!(
+            form_param(&exchange, "redirect_uri"),
+            pending.redirect_uri()
+        );
+        assert_eq!(form_param(&exchange, "resource"), format!("{base}/mcp"));
+        assert_eq!(form_param(&exchange, "code"), CODE);
+    }
+
+    /// A client Caudra registers returns to a path of its own for this
+    /// server, so a code pasted into another server's sign-in on the shared
+    /// path misses it. The next sign-in reuses the client and the path.
+    #[test]
+    fn a_registered_client_returns_to_a_path_of_its_own() {
+        let (base, seen) = spawn_auth_server(false, true, minted());
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let shared = paste_redirect_uri(None);
+
+        let pending = begun(&base, &storage, None);
+
+        let own = pending.redirect_uri().to_owned();
+        assert!(own.starts_with(&format!("{shared}/")), "{own}");
+        assert_eq!(authorize_param(&pending, "client_id"), REGISTERED_ID);
+        assert_eq!(authorize_param(&pending, "redirect_uri"), own);
+        let registration = seen
+            .try_iter()
+            .find(|seen| seen.path == REGISTER_PATH)
+            .unwrap();
+        let registration: Value = serde_json::from_str(&registration.body).unwrap();
+        assert_eq!(registration["redirect_uris"], json!([own]));
+        let state = state_of(&pending);
+        let on_shared = format!("{shared}?code={CODE}&state={state}");
+        assert!(matches!(
+            smol::block_on(pending.finish(&on_shared, &storage)),
+            Err(FinishError::Redirect(RedirectError::Elsewhere { .. }))
+        ));
+        smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage)).unwrap();
+
+        let again = begun(&base, &storage, None);
+
+        assert_eq!(again.redirect_uri(), own);
+        assert_eq!(authorize_param(&again, "client_id"), REGISTERED_ID);
+        assert!(seen.try_iter().all(|seen| seen.path != REGISTER_PATH));
     }
 
     /// RFC 9207: a code from another issuer, or none named where the server
@@ -468,10 +551,10 @@ mod tests {
     #[test_case(false, &format!("&iss={}", urlencoding(OTHER_ISSUER)) ; "other_issuer")]
     #[test_case(true,  ""                                              ; "advertised_but_absent")]
     fn a_code_from_the_wrong_issuer_is_not_exchanged(issuer_advertised: bool, extra: &str) {
-        let (base, seen) = spawn_auth_server(issuer_advertised, minted());
+        let (base, seen) = spawn_auth_server(issuer_advertised, false, minted());
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
-        let pending = begun(&base, &storage);
+        let pending = begun(&base, &storage, Some(client()));
         let state = state_of(&pending);
 
         let result = smol::block_on(pending.finish(&redirect(&pending, &state, extra), &storage));
@@ -491,6 +574,7 @@ mod tests {
     fn a_refused_exchange_repeats_no_secret() {
         let (base, seen) = spawn_auth_server(
             false,
+            false,
             TokenAnswer {
                 status: BAD_REQUEST,
                 body: format!(
@@ -501,7 +585,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let logs = capture_logs();
-        let pending = begun(&base, &storage);
+        let pending = begun(&base, &storage, Some(client()));
         let state = state_of(&pending);
 
         let result = smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage));
