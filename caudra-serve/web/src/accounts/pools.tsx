@@ -49,7 +49,7 @@ import { Slider } from "#web/components/ui/slider"
 import { Switch } from "#web/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
-import { DISCARD, RELOAD, SAVE, unsaved } from "#web/settings/settings-page"
+import { DISCARD, RELOAD, SAVE, unsaved } from "#web/settings/save-words"
 import { listedNodes, useApp } from "@/store"
 
 export const PINNED = "Pinned"

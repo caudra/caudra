@@ -23,7 +23,6 @@ import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, matchingNodes, NODE_SECTION_LABELS
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
-import { SettingsPage } from "#web/settings/settings-page"
 import { hubName, listedNodes, useApp } from "@/store"
 
 export const NO_SUCH_NODE = "No node with this id is paired with this server."
@@ -37,6 +36,7 @@ export const selectedCount = (count: number) => `${count} selected`
 const SECTION_LINK =
   "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
+const SettingsPage = lazy(() => import("#web/settings/settings-page").then((module) => ({ default: module.SettingsPage })))
 const AccountPools = lazy(() => import("#web/accounts/pools").then((module) => ({ default: module.AccountPools })))
 const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "node-accounts", models: "node-models", settings: "node-settings" }
 
@@ -246,7 +246,12 @@ export function NodeSettingsPage() {
     () => (id === SELF_NODE ? listed.filter((local) => local.kind === "local").flatMap((local) => local.instances) : (node?.instances ?? [])),
     [id, listed, node],
   )
-  return id === null ? null : <SettingsPage key={id} node={id} section={section} instances={instances} />
+  if (id === null) return null
+  return (
+    <Suspense fallback={null}>
+      <SettingsPage key={id} node={id} section={section} instances={instances} />
+    </Suspense>
+  )
 }
 
 export function NodeModelsPage() {
