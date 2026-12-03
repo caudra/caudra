@@ -11,8 +11,11 @@
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::iter;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -50,6 +53,11 @@ const KEY_SEPARATOR: char = '=';
 const QUOTE: char = '"';
 /// What git reads as true in a boolean config value.
 const TRUE_VALUES: [&str; 4] = ["true", "yes", "on", "1"];
+/// The most of a `.git` file, `HEAD`, `gitdir` or `commondir` read, as the git engine's open
+/// reads them.
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
+/// The most of a repository's `config` read, as the git engine's open reads it.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// A repository's identity: the canonical git common directory every checkout
 /// of it shares.
@@ -314,7 +322,7 @@ fn submodule(root: &Path, marker: &Path) -> Option<Checkout> {
 
 fn linked_member(repository: &RepositoryKey, admin: &Path) -> Option<CheckoutMember> {
     let name = admin.file_name()?.to_string_lossy().into_owned();
-    let recorded = fs::read_to_string(admin.join(GITDIR_FILE)).ok()?;
+    let recorded = record(&admin.join(GITDIR_FILE), MAX_RECORD_BYTES)?;
     let marker = admin.join(recorded.trim_end());
     let root = marker.parent()?;
     if !marker.exists() {
@@ -340,7 +348,7 @@ fn linked_member(repository: &RepositoryKey, admin: &Path) -> Option<CheckoutMem
 /// A path git recorded in `file`, resolved as git resolves it: relative to
 /// the directory holding the file.
 fn recorded_path(file: &Path, prefix: &str) -> Option<PathBuf> {
-    let content = fs::read_to_string(file).ok()?;
+    let content = record(file, MAX_RECORD_BYTES)?;
     let recorded =
         Some(content.strip_prefix(prefix)?.trim_end()).filter(|recorded| !recorded.is_empty())?;
     file.parent()?.join(recorded).canonicalize().ok()
@@ -368,7 +376,7 @@ fn main_checkout(common: &Path) -> Option<PathBuf> {
 /// `git_dir`, read the way git writes it: one key per line, unquoted or in
 /// plain double quotes.
 fn core_value(git_dir: &Path, key: &str) -> Option<String> {
-    let config = fs::read_to_string(git_dir.join(CONFIG_FILE)).ok()?;
+    let config = record(&git_dir.join(CONFIG_FILE), MAX_CONFIG_BYTES)?;
     let mut in_core = false;
     let mut value = None;
     for line in config.lines().map(str::trim) {
@@ -389,9 +397,26 @@ fn core_value(git_dir: &Path, key: &str) -> Option<String> {
 
 /// `None` when `HEAD` is detached or unreadable.
 fn branch(git_dir: &Path) -> Option<String> {
-    let head = fs::read_to_string(git_dir.join(HEAD_FILE)).ok()?;
+    let head = record(&git_dir.join(HEAD_FILE), MAX_RECORD_BYTES)?;
     head.strip_prefix(BRANCH_REF_PREFIX)
         .map(|name| name.trim_end().to_owned())
+}
+
+/// The text of the file git keeps at `path`, `None` unless it is a regular file of at most
+/// `limit` bytes. `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer.
+fn record(path: &Path, limit: u64) -> Option<String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= limit).then_some(text)
 }
 
 /// Git layouts written by hand, so tests need no git binary.
@@ -577,6 +602,14 @@ pub(crate) mod fixture {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::process::Command;
+    #[cfg(unix)]
+    use std::sync::mpsc;
+    #[cfg(unix)]
+    use std::thread;
+    #[cfg(unix)]
+    use std::time::Duration;
 
     use test_case::test_case;
 
@@ -596,6 +629,80 @@ mod tests {
     const OTHER_BRANCH: &str = "feature/gone";
     const NESTED: &str = "crates/app";
     const NOT_LINKED: &str = "an unverifiable .git file must not join a repository";
+    #[cfg(unix)]
+    const MKFIFO: &str = "mkfifo";
+    /// How long reading a checkout's records may take: far longer than reading them does.
+    #[cfg(unix)]
+    const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
+    #[cfg(unix)]
+    const WAITED_ON_A_FIFO: &str = "reading the checkout's records waited on a FIFO";
+    const OVERSIZED: &str = "a record past its limit must be refused";
+
+    /// A linked pair's file git keeps, by the main checkout and the worktree.
+    #[cfg(unix)]
+    type RecordOf = fn(&Path, &Path) -> PathBuf;
+
+    #[cfg(unix)]
+    fn admin(main: &Path) -> PathBuf {
+        main.join(GIT_MARKER).join(WORKTREES_DIR).join(ADMIN)
+    }
+
+    /// Each file git keeps for a checkout, made a FIFO no one writes, is passed over at once,
+    /// so a listing of every project never waits on one.
+    #[cfg(unix)]
+    #[test_case(|_, worktree| worktree.join(GIT_MARKER) ; "git_file")]
+    #[test_case(|main, _| admin(main).join(GITDIR_FILE) ; "gitdir")]
+    #[test_case(|main, _| admin(main).join(COMMONDIR_FILE) ; "commondir")]
+    #[test_case(|main, _| admin(main).join(HEAD_FILE) ; "worktree_head")]
+    #[test_case(|main, _| main.join(GIT_MARKER).join(HEAD_FILE) ; "head")]
+    #[test_case(|main, _| main.join(GIT_MARKER).join(CONFIG_FILE) ; "config")]
+    fn a_record_that_is_a_fifo_is_passed_over_at_once(record: RecordOf) {
+        let (_temp, base) = canonical_tempdir();
+        let (main, worktree) = linked_pair(&base);
+        let fifo = record(&main, &worktree);
+        fs::remove_file(&fifo).ok();
+        let made = Command::new(MKFIFO).arg(&fifo).status().unwrap();
+        assert!(made.success(), "{made}");
+        let repository = RepositoryKey(main.join(GIT_MARKER));
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let read = (
+                discover(&worktree),
+                members(&repository),
+                bare_repository(repository.as_path()),
+            );
+            sender.send(read).ok();
+        });
+        assert!(
+            receiver.recv_timeout(ANSWERS_WITHIN).is_ok(),
+            "{WAITED_ON_A_FIFO}"
+        );
+    }
+
+    #[test]
+    fn a_head_past_its_limit_names_no_branch() {
+        let (_temp, base) = canonical_tempdir();
+        let common = main_checkout(&base.join(CHECKOUT_DIR));
+        let branch_name = "b".repeat(MAX_RECORD_BYTES as usize);
+        git_dir(&common, &branch_name);
+
+        assert_eq!(branch(&common), None, "{OVERSIZED}");
+    }
+
+    #[test]
+    fn a_config_past_its_limit_is_not_read() {
+        let (_temp, base) = canonical_tempdir();
+        let common = base.join(BARE_DIR);
+        bare(&common);
+        let padding = " ".repeat(MAX_CONFIG_BYTES as usize);
+        fs::write(
+            common.join(CONFIG_FILE),
+            format!("[core]\n\t{BARE_KEY} = true\n{padding}"),
+        )
+        .unwrap();
+
+        assert_eq!(bare_repository(&common), None, "{OVERSIZED}");
+    }
 
     #[test]
     fn a_git_directory_is_a_main_checkout_from_any_subdirectory() {

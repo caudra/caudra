@@ -945,6 +945,14 @@ mod git_engine {
     const PEAK_FIELD: &str = "VmHWM:";
     const KIBIBYTE: u64 = 1024;
     const CONFLICTS: &str = "conflicts";
+    const STALLED_FOLDER: &str = "stalled";
+    const LINKED_ADMIN: &str = ".git/worktrees/linked";
+    const GITDIR: &str = "gitdir";
+    const ANSWERED: &[u8] = b"HTTP/1.1 200";
+    /// How long a request may take to answer while another project's records stall: far
+    /// longer than a listing takes.
+    const ANSWERED_WITHIN: Duration = Duration::from_secs(10);
+    const HELD_UP: &str = "a stalled project's records held up a request for another";
     /// Lines of each side of a merge whose preview would have the server hold a slice of each
     /// line of all three, far more than [`SERVER_GROWTH`].
     const MANY_LINES: usize = 4 * MEBIBYTE as usize;
@@ -1159,6 +1167,33 @@ mod git_engine {
         assert_eq!(kinds, [json!("conflict"), json!("unchanged")]);
         let grown = peak_memory(pid).saturating_sub(before);
         assert!(grown < SERVER_GROWTH, "{grown}");
+    }
+
+    /// A checkout record that is a FIFO no one writes, a linked worktree's `gitdir` here, never
+    /// holds up a request for another project, though every request lists them all.
+    #[test]
+    fn a_checkout_record_that_is_a_fifo_never_holds_up_another_project() {
+        let home = Home::new();
+        let (root, _) = repository(&home);
+        let stalled = home.0.path().join(STALLED_FOLDER);
+        gix::init(&stalled).expect("a repository");
+        let (_server, browser) = home.started(home.serve(), None);
+        let worktree = browser.worktree(&root);
+        browser.worktree(&stalled);
+        let admin = stalled.join(LINKED_ADMIN);
+        fs::create_dir_all(&admin).expect("an admin directory");
+        let made = Command::new(MKFIFO)
+            .arg(admin.join(GITDIR))
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "{made}");
+        let mut request = browser.hold(&format!("{WORKTREES_API}/{worktree}/git/refs"));
+        request
+            .set_read_timeout(Some(ANSWERED_WITHIN))
+            .expect("a read timeout");
+        let mut status = [0; ANSWERED.len()];
+        request.read_exact(&mut status).expect(HELD_UP);
+        assert_eq!(status, ANSWERED, "{}", String::from_utf8_lossy(&status));
     }
 
     /// The most memory the process `pid` has held at once.
