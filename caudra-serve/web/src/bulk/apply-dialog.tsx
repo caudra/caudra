@@ -123,7 +123,7 @@ export function BulkApplyDialog({ start, preset, open, onOpenChange, opener }: B
           {flow.step === "review" && <Review flow={flow} />}
           {flow.step === "results" && <Results flow={flow} />}
           <p role="status" className="sr-only" data-testid="bulk-apply-progress">
-            {flow.progress === null ? "" : flow.step === "review" ? reading(flow.progress) : writing(flow.progress)}
+            {flow.progress !== null ? (flow.step === "review" ? reading(flow.progress) : writing(flow.progress)) : flow.step === "results" ? outcomeSummary(flow.results) : ""}
           </p>
         </DialogBody>
         <DialogFooter>

@@ -24,6 +24,7 @@ export const ACCOUNTS_FAILED = "Reading its accounts failed"
 export const LOADING_ACCOUNTS = "Loading accounts…"
 export const REVOKED_ACCOUNTS = "You revoked this node, so this server no longer reads its accounts."
 export const ACCOUNTS_NOT_READ = "This server does not read this machine's accounts."
+export const selectNode = (label: string) => `Select ${label}`
 
 /** How far the hub manages `node`: null for a process of its own machine, which it always does. */
 export function management(node: Pick<LinkedNode, "kind" | "managed" | "no_manage">): Management | null {

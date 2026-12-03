@@ -15,7 +15,7 @@ import { formatTime } from "@/devices/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
 import { NodeLimits } from "#web/nodes/limits-panel"
-import { attention, management, MANAGEMENT_TEXT, matchingNodes, NEEDS_ATTENTION, quotaSummary } from "@/nodes/fleet"
+import { attention, management, MANAGEMENT_TEXT, matchingNodes, NEEDS_ATTENTION, quotaSummary, selectNode } from "@/nodes/fleet"
 import { routeDetail, routeLabel, TRANSPORTS, type Route } from "@/lib/route"
 import { hubName, listedNodes, localProcesses, OFFLINE, ONLINE, PAUSED, sessionCount, useApp } from "@/store"
 
@@ -53,8 +53,6 @@ function count(total: number, noun: string, nouns = `${noun}s`): string {
 function nodeActions(label: string): string {
   return `Actions for ${label}`
 }
-
-export const selectNode = (label: string) => `Select ${label}`
 
 /** The machines chosen on the Nodes page for a change to many at once, and the search that narrows the list. */
 export interface NodeSelection {
