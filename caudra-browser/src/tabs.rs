@@ -758,6 +758,8 @@ pub struct Browser {
     /// Bumped whenever a hold ends or a tab goes, which wakes the sessions awaiting a hand-back.
     holds: watch::Sender<u64>,
     names: TabNames,
+    /// What every page is told the browser is, as `Emulation.setUserAgentOverride` takes it.
+    user_agent: Value,
 }
 
 fn refused(refusal: &'static str) -> BrowserError {
@@ -780,7 +782,11 @@ impl Browser {
         filters: watch::Receiver<Option<Arc<FilterEngine>>>,
         names: TabNames,
     ) -> Result<Arc<Self>, BrowserError> {
-        let Launched { child, cdp } = launched;
+        let Launched {
+            child,
+            cdp,
+            user_agent,
+        } = launched;
         let browser = Arc::new(Self {
             cdp: Arc::clone(&cdp),
             registry: Mutex::default(),
@@ -793,12 +799,25 @@ impl Browser {
             blocked_due: AtomicBool::new(false),
             holds: watch::Sender::new(0),
             names,
+            user_agent,
         });
         if let Err(error) = browser.prepare().await {
             browser.reap().await;
             return Err(error);
         }
         Ok(browser)
+    }
+
+    /// Tells the page behind `session` what the browser is, before it loads anything more.
+    pub(crate) async fn identify(&self, session: &str) -> Result<(), BrowserError> {
+        self.cdp
+            .call(
+                "Emulation.setUserAgentOverride",
+                self.user_agent.clone(),
+                Some(session),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn prepare(self: &Arc<Self>) -> Result<(), BrowserError> {
@@ -1796,6 +1815,7 @@ impl Browser {
                 watcher.on_tab_event(&tab, &event);
             }
         });
+        self.identify(&session).await?;
         let session = Some(session.as_str());
         for method in TAB_DOMAINS {
             self.cdp.call(method, json!({}), session).await?;

@@ -49,6 +49,7 @@ use caudra_browser::wire::{
 use caudra_browser::{
     Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor, TabNames,
 };
+use caudra_config::WebUserAgent;
 use caudra_config::browser::FilterList;
 use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
@@ -527,15 +528,21 @@ fn project_view(supervisor: &Arc<Supervisor>, project: &str) -> ProjectView {
 }
 
 fn supervisor(executable: Found, state: &Path, name: &str) -> Arc<Supervisor> {
-    supervisor_loading(executable, state, name, Arc::new(|| Ok(Some(Vec::new()))))
+    supervisor_loading(executable, state, name, no_extensions(), WebUserAgent::Auto)
 }
 
-/// A supervisor whose profile loads the extensions `extensions` names at each launch.
+fn no_extensions() -> ProfileCheck {
+    Arc::new(|| Ok(Some(Vec::new())))
+}
+
+/// A supervisor whose profile loads the extensions `extensions` names at each launch, and whose
+/// browser tells sites it is what `user_agent` says.
 fn supervisor_loading(
     executable: Found,
     state: &Path,
     name: &str,
     extensions: ProfileCheck,
+    user_agent: WebUserAgent,
 ) -> Arc<Supervisor> {
     let files = state.join(FILES).join(name);
     Supervisor::new(Launch {
@@ -554,17 +561,19 @@ fn supervisor_loading(
         log: state.join(format!("{name}.log")),
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
         names: TabNames::default(),
+        user_agent,
     })
 }
 
 /// A browser on a fresh profile and a loopback site, or `None` with the reason printed.
 fn lab() -> Option<Lab> {
-    lab_loading(Arc::new(|| Ok(Some(Vec::new()))))
+    lab_loading(no_extensions(), WebUserAgent::Auto)
 }
 
-/// [`lab`] whose profile loads the extensions `extensions` names at each launch, `None` with the
-/// reason printed where the browser found runs none.
-fn lab_loading(extensions: ProfileCheck) -> Option<Lab> {
+/// [`lab`] whose profile loads the extensions `extensions` names at each launch and whose browser
+/// tells sites it is what `user_agent` says, `None` with the reason printed where the browser
+/// found runs none.
+fn lab_loading(extensions: ProfileCheck, user_agent: WebUserAgent) -> Option<Lab> {
     let state = TempDir::new().unwrap();
     let found = match discover(&Places::of_this_machine(None, state.path().join("cache"))) {
         Ok(found) => found,
@@ -578,7 +587,7 @@ fn lab_loading(extensions: ProfileCheck) -> Option<Lab> {
         return None;
     }
     Some(Lab {
-        supervisor: supervisor_loading(found, state.path(), PROFILE, extensions),
+        supervisor: supervisor_loading(found, state.path(), PROFILE, extensions, user_agent),
         profile: state.path().join(PROFILES).join(PROFILE),
         site: serve_site(),
         state,
@@ -4682,7 +4691,7 @@ async fn published(
 #[tokio::test(flavor = "multi_thread")]
 async fn an_extension_marks_default_tabs_never_incognito_ones_and_loads_again_after_a_crash() {
     let (extensions, _) = fixture_extension(true);
-    let Some(lab) = lab_loading(extensions) else {
+    let Some(lab) = lab_loading(extensions, WebUserAgent::Auto) else {
         return;
     };
 
@@ -4706,7 +4715,7 @@ async fn an_extension_marks_default_tabs_never_incognito_ones_and_loads_again_af
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_loads_the_extensions_as_they_are_now_with_the_tabs_reopened() {
     let (extensions, switch) = fixture_extension(false);
-    let Some(lab) = lab_loading(extensions) else {
+    let Some(lab) = lab_loading(extensions, WebUserAgent::Auto) else {
         return;
     };
     let tab = open(&lab, LAB).await;
@@ -4772,7 +4781,8 @@ async fn the_headless_shell_refuses_to_start_a_profile_with_extensions() {
     };
     let state = TempDir::new().unwrap();
     let (extensions, _) = fixture_extension(true);
-    let supervisor = supervisor_loading(shell, state.path(), PROFILE, extensions);
+    let supervisor =
+        supervisor_loading(shell, state.path(), PROFILE, extensions, WebUserAgent::Auto);
 
     let refused = supervisor.browser().await.map(drop).unwrap_err();
 
@@ -4781,4 +4791,191 @@ async fn the_headless_shell_refuses_to_start_a_profile_with_extensions() {
         "{refused}"
     );
     assert!(supervisor.current().is_none());
+}
+
+const AGENT_PATH: &str = "/agent";
+const AGENT_WORKER_PATH: &str = "/agent-worker.js";
+const AGENT_SERVICE_WORKER_PATH: &str = "/agent-service-worker.js";
+const AGENT_PAGE: &str = "<!doctype html><title>Agent</title>";
+const WORKER_REPORT: &str = "postMessage(navigator.userAgent)";
+const SERVICE_WORKER_REPORT: &str =
+    "onmessage = message => message.source.postMessage(navigator.userAgent)";
+const PAGE_AGENT: &str = "navigator.userAgent";
+const PAGE_BRANDS: &str = "navigator.userAgentData.brands.map(brand => brand.brand).join()";
+const WORKER_AGENT: &str = "new Promise(done => { new Worker('/agent-worker.js').onmessage = message => done(message.data) })";
+const SERVICE_WORKER_AGENT: &str = "navigator.serviceWorker.register('/agent-service-worker.js').then(() => navigator.serviceWorker.ready).then(ready => new Promise(done => { navigator.serviceWorker.onmessage = message => done(message.data); ready.active.postMessage('') }))";
+const HEADLESS: &str = "Headless";
+const WINDOWED_PRODUCT: &str = "Chrome/";
+const CHROMIUM_BRAND: &str = "Chromium";
+const CUSTOM_AGENT: &str = "CaudraLab/1.0 (+https://lab.invalid)";
+const USER_AGENT_HEADER: &str = "user-agent:";
+const CLIENT_HINTS_HEADER: &str = "sec-ch-ua:";
+
+/// What a tab, its workers, and the requests of the tab and of a `webfetch` render told a site
+/// the browser is.
+struct Introduced {
+    page: String,
+    brands: String,
+    worker: String,
+    service_worker: String,
+    sent: Vec<String>,
+    hints: Vec<String>,
+}
+
+fn agent_site() -> Recorder {
+    Recorder::new(vec![
+        (AGENT_PATH, html(AGENT_PAGE)),
+        (AGENT_WORKER_PATH, javascript(WORKER_REPORT)),
+        (AGENT_SERVICE_WORKER_PATH, javascript(SERVICE_WORKER_REPORT)),
+    ])
+}
+
+async fn evaluated(supervisor: &Arc<Supervisor>, tab: &str, expression: &str) -> String {
+    let reply = agent::run(
+        supervisor,
+        PROJECT,
+        Some(SESSION),
+        AgentRequest::Evaluate {
+            tab: Some(tab.to_owned()),
+            expression: expression.to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    reply["value"].as_str().unwrap_or_default().to_owned()
+}
+
+/// The values of header `name` in the requests for `site`'s agent page.
+fn header_values(site: &Recorder, name: &str) -> Vec<String> {
+    site.heads_for(AGENT_PATH)
+        .iter()
+        .flat_map(|head| head.lines())
+        .filter(|line| line.to_ascii_lowercase().starts_with(name))
+        .map(|line| line[name.len()..].trim().to_owned())
+        .collect()
+}
+
+/// What `supervisor`'s browser tells `site` it is, in a tab of the agent's and in a render.
+async fn introduced(supervisor: &Arc<Supervisor>, site: &Recorder) -> Introduced {
+    let url = format!("{}{AGENT_PATH}", site.site);
+    let opened = agent::run(
+        supervisor,
+        PROJECT,
+        Some(SESSION),
+        AgentRequest::Open {
+            url: url.clone(),
+            profile: None,
+            incognito: false,
+            name: None,
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+    let tab = opened["tab"].as_str().unwrap();
+    let page = evaluated(supervisor, tab, PAGE_AGENT).await;
+    let brands = evaluated(supervisor, tab, PAGE_BRANDS).await;
+    let worker = evaluated(supervisor, tab, WORKER_AGENT).await;
+    let service_worker = evaluated(supervisor, tab, SERVICE_WORKER_AGENT).await;
+    agent::run(
+        supervisor,
+        PROJECT,
+        None,
+        prerender_call(url, admitting(&[site])),
+    )
+    .await
+    .unwrap();
+    Introduced {
+        page,
+        brands,
+        worker,
+        service_worker,
+        sent: header_values(site, USER_AGENT_HEADER),
+        hints: header_values(site, CLIENT_HINTS_HEADER),
+    }
+}
+
+fn assert_windowed(introduced: &Introduced) {
+    for agent in [
+        &introduced.page,
+        &introduced.worker,
+        &introduced.service_worker,
+    ]
+    .into_iter()
+    .chain(&introduced.sent)
+    {
+        assert!(
+            agent.contains(WINDOWED_PRODUCT) && !agent.contains(HEADLESS),
+            "{agent}"
+        );
+    }
+    assert_eq!(introduced.sent.len(), 2, "{:?}", introduced.sent);
+    assert!(
+        introduced.brands.contains(CHROMIUM_BRAND) && !introduced.brands.contains(HEADLESS),
+        "{}",
+        introduced.brands
+    );
+    assert_eq!(introduced.hints.len(), 2, "{:?}", introduced.hints);
+    assert!(
+        introduced
+            .hints
+            .iter()
+            .all(|hints| !hints.contains(HEADLESS)),
+        "{:?}",
+        introduced.hints
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_tells_pages_workers_and_renders_the_browser_has_a_window() {
+    let Some(lab) = lab() else { return };
+    let site = agent_site();
+
+    let introduced = introduced(&lab.supervisor, &site).await;
+
+    assert_windowed(&introduced);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_hides_the_headless_brand_of_the_headless_shell() {
+    let Some(shell) = headless_shell() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let supervisor = supervisor_loading(
+        shell,
+        state.path(),
+        PROFILE,
+        no_extensions(),
+        WebUserAgent::Auto,
+    );
+    let site = agent_site();
+
+    let introduced = introduced(&supervisor, &site).await;
+
+    assert_windowed(&introduced);
+    supervisor.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_custom_user_agent_reaches_pages_workers_and_renders_as_written() {
+    let Some(lab) = lab_loading(
+        no_extensions(),
+        WebUserAgent::Custom(CUSTOM_AGENT.to_owned()),
+    ) else {
+        return;
+    };
+    let site = agent_site();
+
+    let introduced = introduced(&lab.supervisor, &site).await;
+
+    assert_eq!(
+        [
+            &introduced.page,
+            &introduced.worker,
+            &introduced.service_worker
+        ],
+        [CUSTOM_AGENT; 3]
+    );
+    assert_eq!(introduced.sent, [CUSTOM_AGENT; 2]);
 }

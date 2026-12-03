@@ -31,6 +31,7 @@ use caudra_browser::wire::{
 use caudra_browser::{
     Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor, TabNames,
 };
+use caudra_config::WebUserAgent;
 use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
 use caudra_storage::browser_profiles::{BrowserProfile, ProfileRemoval};
@@ -191,6 +192,8 @@ pub(crate) struct Browsers {
     filtering: Arc<Mutex<HashMap<String, Vec<FilterList>>>>,
     /// `[browser] extensions`: a project's own profile's, and a new named profile's.
     extensions: Vec<PathBuf>,
+    /// `[browser] user_agent`: what every profile's browser tells sites it is.
+    user_agent: WebUserAgent,
     /// The titles of the sessions that wait for a tab the user holds.
     names: Mutex<SessionNames>,
     /// The tab names every profile's browser draws from, so none repeats while the server runs.
@@ -246,6 +249,7 @@ impl Browsers {
             filter_lists: Vec::new(),
             filtering: Arc::default(),
             extensions: Vec::new(),
+            user_agent: WebUserAgent::Auto,
             names: Mutex::default(),
             tab_names: TabNames::default(),
         }
@@ -278,6 +282,12 @@ impl Browsers {
     /// Loads `extensions` in each project's own profile, and in each new named one.
     pub(crate) fn extending(mut self, extensions: Vec<PathBuf>) -> Self {
         self.extensions = extensions;
+        self
+    }
+
+    /// Has every profile's browser tell sites it is what `user_agent` says.
+    pub(crate) fn identifying(mut self, user_agent: WebUserAgent) -> Self {
+        self.user_agent = user_agent;
         self
     }
 
@@ -764,6 +774,7 @@ impl Browsers {
             },
             sandbox: self.sandbox.clone(),
             names: self.tab_names.clone(),
+            user_agent: self.user_agent.clone(),
         }
     }
 

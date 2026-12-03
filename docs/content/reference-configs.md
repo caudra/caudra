@@ -1643,6 +1643,14 @@ version = 9
 # Type: string[].
 # extensions = []
 
+# The `User-Agent` the built-in browser sends and shows to pages, in every tab
+# and in the pages `webfetch` loads in it. `auto` sends the browser's own with
+# `HeadlessChrome` changed to `Chrome`, and client hints that match. Caudra
+# sends any other value as written, without client hints. `[web] user_agent`
+# sets what `webfetch` sends by itself.
+# Type: string.
+# user_agent = "auto"
+
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this
 # table and its backend tables, because they hold credentials and decide where

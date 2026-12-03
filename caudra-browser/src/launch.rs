@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
+use caudra_config::WebUserAgent;
+use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 
 use crate::BrowserError;
 use crate::cdp::Cdp;
 use crate::discover::{Flavor, Found};
-use crate::extensions;
 use crate::sandbox::{Sandbox, SandboxBlocker};
+use crate::{extensions, identity};
 
 const NO_SANDBOX: &str = "--no-sandbox";
 const FLAGS: &[&str] = &[
@@ -36,22 +38,32 @@ const FIRST_PAGE: &str = "about:blank";
 pub(crate) struct Launched {
     pub child: Child,
     pub cdp: Arc<Cdp>,
+    /// What every page is told the browser is, as `Emulation.setUserAgentOverride` takes it.
+    pub user_agent: Value,
 }
 
-/// Starts `executable` on `profile`, ready to load `extensions`, writing its stderr to `log`,
-/// unless `sandbox` refuses.
+/// Starts `executable` on `profile`, ready to load `extensions` and introducing itself as
+/// `user_agent` says, writing its stderr to `log`, unless `sandbox` refuses.
 pub(crate) async fn launch(
     executable: &Found,
     profile: &Path,
     log: &Path,
     sandbox: &Sandbox,
     extensions: &[PathBuf],
+    user_agent: &WebUserAgent,
 ) -> Result<Launched, BrowserError> {
     let failed = |error: std::io::Error| BrowserError::Launch(error.to_string());
-    let mut command = command(executable, profile, sandbox, extensions)?;
+    let flag = identity::launch_flag(user_agent, &executable.path).await;
+    let mut command = command(executable, profile, sandbox, extensions, flag.as_deref())?;
     fs::create_dir_all(profile).map_err(failed)?;
     command.stderr(File::create(log).map_err(failed)?);
-    transport::start(command, profile).await
+    let (child, cdp) = transport::start(command, profile).await?;
+    let version = cdp.call("Browser.getVersion", json!({}), None).await?;
+    Ok(Launched {
+        child,
+        cdp,
+        user_agent: identity::page_override(user_agent, &version),
+    })
 }
 
 fn command(
@@ -59,6 +71,7 @@ fn command(
     profile: &Path,
     sandbox: &Sandbox,
     extensions: &[PathBuf],
+    user_agent_flag: Option<&str>,
 ) -> Result<Command, SandboxBlocker> {
     let unsandboxed = sandbox.unsandboxed()?;
     let mut command = Command::new(&executable.path);
@@ -78,6 +91,7 @@ fn command(
         .args(FLAGS)
         .args(probes::flags())
         .args(extensions::flags(extensions))
+        .args(user_agent_flag)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .kill_on_drop(true);
@@ -90,10 +104,11 @@ mod transport {
     use std::io;
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::path::Path;
+    use std::sync::Arc;
 
-    use tokio::process::Command;
+    use tokio::process::{Child, Command};
 
-    use super::{FIRST_PAGE, Launched};
+    use super::FIRST_PAGE;
     use crate::BrowserError;
     use crate::cdp::Cdp;
 
@@ -120,7 +135,7 @@ mod transport {
     pub(super) async fn start(
         mut command: Command,
         _profile: &Path,
-    ) -> Result<Launched, BrowserError> {
+    ) -> Result<(Child, Arc<Cdp>), BrowserError> {
         let failed = |error: io::Error| BrowserError::Launch(error.to_string());
         if let Some(short) = short_temp_dir(&env::temp_dir()) {
             command.env(TEMP_DIR_VAR, short);
@@ -151,8 +166,7 @@ mod transport {
         }
         let child = command.spawn().map_err(failed)?;
         drop((browser_reads, browser_writes));
-        let cdp = Cdp::over_pipe(we_write, we_read);
-        Ok(Launched { child, cdp })
+        Ok((child, Cdp::over_pipe(we_write, we_read)))
     }
 }
 
@@ -163,12 +177,13 @@ mod transport {
 mod transport {
     use std::fs;
     use std::path::Path;
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use tokio::process::Command;
+    use tokio::process::{Child, Command};
     use tokio::time::{self, Instant};
 
-    use super::{FIRST_PAGE, Launched};
+    use super::FIRST_PAGE;
     use crate::BrowserError;
     use crate::cdp::Cdp;
 
@@ -179,7 +194,7 @@ mod transport {
     pub(super) async fn start(
         mut command: Command,
         profile: &Path,
-    ) -> Result<Launched, BrowserError> {
+    ) -> Result<(Child, Arc<Cdp>), BrowserError> {
         let active = profile.join(ACTIVE_PORT_FILE);
         let _ = fs::remove_file(&active);
         command
@@ -207,7 +222,7 @@ mod transport {
             time::sleep(ACTIVE_PORT_POLL).await;
         };
         let cdp = Cdp::over_websocket(&format!("ws://127.0.0.1:{port}{path}")).await?;
-        Ok(Launched { child, cdp })
+        Ok((child, cdp))
     }
 }
 
@@ -264,7 +279,7 @@ mod tests {
             source: Source::Config,
             flavor: Flavor::Full,
         };
-        let built = command(&found, Path::new(PROFILE), sandbox, &[])?;
+        let built = command(&found, Path::new(PROFILE), sandbox, &[], None)?;
         Ok(built
             .as_std()
             .get_args()
