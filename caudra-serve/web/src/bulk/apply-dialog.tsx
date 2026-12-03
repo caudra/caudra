@@ -175,7 +175,7 @@ function Footer({ flow }: { flow: BulkFlow }) {
       return (
         <>
           {flow.changed.length > 0 && <Button variant="outline" disabled={flow.running} onClick={flow.reviewChanged} className={TALL} data-testid="bulk-apply-review-changed">{REVIEW_CHANGED}</Button>}
-          {flow.failed.length > 0 && <Button variant="outline" disabled={flow.running} onClick={() => void flow.retryFailed()} className={TALL} data-testid="bulk-apply-retry">{RETRY_FAILED}</Button>}
+          {flow.retryable.length > 0 && <Button variant="outline" disabled={flow.running} onClick={() => void flow.retryFailed()} className={TALL} data-testid="bulk-apply-retry">{RETRY_FAILED}</Button>}
           <DialogClose asChild><Button disabled={flow.running} className={TALL} data-testid="bulk-apply-done">{DONE}</Button></DialogClose>
         </>
       )

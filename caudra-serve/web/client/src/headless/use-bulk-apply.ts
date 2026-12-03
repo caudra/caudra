@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react"
 import type { Accounts } from "@/accounts/api"
 import { eachAtMost, NODES_AT_ONCE } from "@/accounts/fleet"
 import { applyTo, bulkPort, operationTitle, plannedResult, SETTINGS_TOO_OLD, targetRows, type BulkOperation, type BulkPort, type NodeRead, type TargetRow } from "@/bulk/apply"
-import { NOT_SENT_DETAIL, type NodeResult, type Receipt, type Unanswered } from "@/bulk/outcomes"
+import { NOT_SENT_DETAIL, type NodeResult, type Outcome, type Receipt, type Unanswered } from "@/bulk/outcomes"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
 import { READ_OPERATION, type SettingsReply, type SettingsSchema } from "@/settings/api"
@@ -13,6 +13,8 @@ import { hubName, listedNodes, useApp } from "@/store"
 export type BulkStep = "what" | "targets" | "review" | "results"
 
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+const RETRIED: ReadonlySet<Outcome> = new Set(["failed", "unknown"])
 
 /** The newest run of this page, the only one whose receipt the page keeps. */
 let newestRun = 0
@@ -193,13 +195,14 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
 
   const apply = () => run(targets, reads, carried)
 
-  const failed = results.filter((result) => result.outcome === "failed")
+  /** The nodes Retry failed writes to again: each that failed, or got the change without an answer coming back. */
+  const retryable = results.filter((result) => RETRIED.has(result.outcome))
   const changed = results.filter((result) => result.outcome === "changed")
 
-  /** Writes to each failed node again against the revision the review read, so a node changed since saves nothing
-   * and goes to Review changed nodes. */
+  /** Writes to each retryable node again against the revision the review read, so a node changed since, by someone
+   * else or by the write that went unanswered, saves nothing and goes to Review changed nodes. */
   const retryFailed = () =>
-    run(rows.filter((row) => failed.some((result) => result.node === row.id)), reads, results.filter((result) => result.outcome !== "failed"))
+    run(rows.filter((row) => retryable.some((result) => result.node === row.id)), reads, results.filter((result) => !RETRIED.has(result.outcome)))
 
   /** Goes back to the review with only the nodes that changed under the write, as they read now, keeping the
    * results of the rest for the next run. */
@@ -211,7 +214,7 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
 
   return {
     operation, pick, step, setStep, rows, targets, chosen, choose, chooseAll, query, setQuery,
-    reads, review, replace, setReplace, apply, results, failed, changed, retryFailed, reviewChanged, progress, running,
+    reads, review, replace, setReplace, apply, results, retryable, changed, retryFailed, reviewChanged, progress, running,
   }
 }
 

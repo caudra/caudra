@@ -38,6 +38,7 @@ export const EVERY_WINDOW = "every window"
 export const lockedOut = (holder: string) => `${lockedBy(holder)}, so Caudra leaves it.`
 export const noProvider = (provider: string) => `This node has no ${provider} accounts.`
 export const readFailed = (message: string) => `Could not read it: ${message}`
+export const noAnswer = (message: string) => `Caudra sent the change, but no answer came back (${message}). Check the node, or retry.`
 export const notSetText = (fallback: string | null) => (fallback === null ? NOT_SET : `${NOT_SET}, default ${fallback}`)
 export const strategyText = (values: StrategyValues) =>
   `${STRATEGY_LABELS[values.strategy]}. ${PREFER_LABEL} ${values.prefer_below}%, ${SWITCH_LABEL.toLowerCase()} ${values.switch_below}%, watching ${values.windows === null ? EVERY_WINDOW : values.windows.join(", ")}.`
@@ -263,7 +264,7 @@ export async function applyTo(port: BulkPort, row: Pick<TargetRow, "id" | "label
   try {
     return { result: result("saved", null, await port.write(row.id, read)) }
   } catch (error) {
-    if (!(error instanceof Refused)) return { result: result("failed", errorMessage(error)) }
+    if (!(error instanceof Refused)) return { result: result("unknown", noAnswer(errorMessage(error))) }
     if (error.status === STALE_STATUS) return { result: result("changed", CHANGED_ON_NODE), fresh: await port.read(row.id) }
     if (kindOf(error) === PARTLY_SAVED_KIND) {
       const now = await port.read(row.id)

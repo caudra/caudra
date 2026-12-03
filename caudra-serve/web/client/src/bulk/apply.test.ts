@@ -8,6 +8,7 @@ import {
   DEFAULT_SWITCHING,
   FIRST_BACKOFF_MS,
   lockedOut,
+  noAnswer,
   NOT_PLAIN_ON_NODE,
   notSetText,
   REMOVES_SETTING,
@@ -36,6 +37,7 @@ const GPU = nodeIdSchema.parse("g".repeat(43))
 const ROW = { id: GPU, label: "gpu" }
 const BUSY = new Refused("busy", 503, { error: "busy", kind: "accounts_busy" })
 const OFFLINE = new Refused("This node is paired but not linked now", 503)
+const NO_ANSWER = new TypeError("Failed to fetch")
 const DRAINING = new Refused("The server is shutting down", 503, { error: "draining", kind: "shutting_down" })
 const STALE = new Refused("stale", 412, { error: "stale", kind: "stale_revision" })
 const PARTLY = new Refused("partly", 500, { error: "partly", kind: "partly_saved" })
@@ -143,6 +145,7 @@ test.each([
   ["a node gone offline is offline", OFFLINE, "offline", WENT_OFFLINE],
   ["a node still busy failed with its reason", BUSY, "failed", BUSY.message],
   ["another unavailable answer failed with its reason", DRAINING, "failed", DRAINING.message],
+  ["a write that got no answer has an unknown outcome", NO_ANSWER, "unknown", noAnswer(NO_ANSWER.message)],
 ] as const)("%s", async (_, error, outcome, reason) => {
   const { answer } = port([() => Promise.reject(error)])
   expect((await applyTo(answer, ROW, READ)).result).toEqual({ node: GPU, label: "gpu", outcome, reason })
