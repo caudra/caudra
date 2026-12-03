@@ -1,9 +1,10 @@
 import type { z } from "zod"
 import { WorkbenchError, type workbenchClient } from "@/workbench/client"
 import {
-  attachmentSchema, batchesSchema, changesSchema, evidenceSchema, factsSchema, focusSchema, GRAPHS_OFF_REASON, hitsSchema, outlineSchema, recordsSchema, revisionsSchema,
-  routesSchema, rowsSchema,
-  type DiffQuery, type EvidenceQuery, type FocusQuery, type GraphTarget, type RoutesQuery, type RowsQuery, type SearchQuery, type View, type Window,
+  attachmentSchema, batchesSchema, changesSchema, evidenceSchema, factsSchema, focusSchema, GRAPHS_OFF_REASON, hitsSchema, outlineSchema, queueSchema, recordsSchema,
+  reviewedSchema, revisionsSchema, routesSchema, rowsSchema,
+  type Decision, type DiffQuery, type EvidenceQuery, type FocusQuery, type GraphTarget, type QueueQuery, type RoutesQuery, type RowsQuery, type SearchQuery, type View,
+  type Window,
 } from "./schema"
 
 type Reads = { signal?: AbortSignal }
@@ -37,6 +38,10 @@ export function graphClient(client: ReturnType<typeof workbenchClient>) {
     /** The selection `ids` as a resource for chat, with the text the engine renders for the model. */
     attachment: (target: GraphTarget, ids: string[], view: View = {}, options?: Reads) => read(attachmentSchema, "attachment", { ...target, ids, view }, options),
     diff: (query: DiffQuery, options?: Reads) => read(changesSchema, "diff", query, options),
+    queue: (target: GraphTarget, query: QueueQuery = {}, options?: Reads) => read(queueSchema, "queue", { ...target, ...query }, options),
+    /** Records each decision as a review of the worktree's graph at `path`, which must still be
+     * version `base`. */
+    review: (path: string, base: string, decisions: Decision[], options?: Reads) => read(reviewedSchema, "review", { path, base, decisions }, options),
   }
 }
 

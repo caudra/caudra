@@ -28,7 +28,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use caudra_agent::code::graph::protocol::{Focus, Paths, Rows, Search};
+use caudra_agent::code::graph::protocol::{Focus, Paths, Queue, Rows, Search};
 use caudra_agent::code::sheet::MAX_ENGINE_BYTES;
 use caudra_config::LinkService;
 use caudra_files::fs::confined::{self, MAX_DRAWING_BYTES, MAX_FILE_BYTES, Root};
@@ -435,6 +435,7 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
             post(graphs::read::<graphs::AttachAsk>),
         )
         .route("/worktrees/{id}/graph/diff", post(graphs::diff))
+        .route("/worktrees/{id}/graph/queue", post(graphs::read::<Queue>))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
@@ -467,6 +468,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
             post(files::create).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
         )
         .route("/worktrees/{id}/typst/new", post(typst::new_document))
+        .route("/worktrees/{id}/graph/review", post(graphs::review))
         .route("/worktrees/{id}/rename", post(files::rename))
         .route("/worktrees/{id}/delete", post(files::delete))
         .route("/worktrees/{id}/upload", put(upload::upload))

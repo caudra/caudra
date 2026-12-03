@@ -4,7 +4,7 @@ import { within } from "@/lib/paths"
 import type { Direction, GraphTarget, View } from "./schema"
 
 /** The parts of a graph tab. */
-export const GRAPH_PANES = ["table", "focus", "paths", "changes"] as const
+export const GRAPH_PANES = ["table", "focus", "paths", "changes", "review"] as const
 export type GraphPane = (typeof GRAPH_PANES)[number]
 export const MAX_HOPS = 4
 const GRAPH_EXTENSION = ".cgraph"

@@ -10,7 +10,8 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { workbenchClient } from "@/workbench/client"
 import GraphView from "./graph-view"
 import {
-  ADD_TO_CHAT, AGAINST_LINK, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, OPEN_AS_TEXT, PANE_NAMES, ROWS_LABEL, SEARCH_LABEL, viewSummary,
+  ADD_TO_CHAT, AGAINST_LINK, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, OPEN_AS_TEXT, PANE_NAMES, REVIEW_WORKING_TREE, ROWS_LABEL, SEARCH_LABEL,
+  VERDICT_NAMES, viewSummary,
 } from "./graph-words"
 
 const golden: Record<string, unknown> = await Bun.file(new URL("../../client/src/graph/fixtures/golden.json", import.meta.url)).json()
@@ -22,6 +23,7 @@ const VIEWPORT_PX = 600
 const OFF_STATUS = 409
 const ADA = "o_ada"
 const ACME = "o_acme"
+const DEE = "o_dee"
 /** A quote and a source a hostile file could hold: markup in its text and a script address. */
 const HOSTILE_QUOTE = '<img src=x onerror="alert(1)">Ada'
 const HOSTILE_URL = "javascript:alert(1)"
@@ -268,4 +270,32 @@ test("the changes pane lists each change with both sides and its field diffs", a
   expect(change.getAttribute("aria-label")).toBe("Changed object o_cy")
   expect(change.querySelector("p")?.textContent).toBe("Cy → Cyrus")
   expect([...change.querySelectorAll("dt, dd")].map(cell => cell.textContent)).toEqual(["label", "Cy → Cyrus"])
+})
+
+test("the review pane lists what waits and writes a review only when a button is pressed", async () => {
+  const queue = golden.queue as { page: { items: Record<string, unknown>[] } }
+  const suggested = { ...queue, page: { ...queue.page, items: [{ ...queue.page.items[0], suggestion: { review: "r_1", answer: "different", verdict: "accept", confidence: 0.9, model: null, about: ACME } }] } }
+  const kept = linkOf(TAB, { ...EMPTY_GRAPH_STATE, pane: "review" })
+  const { host, sent } = await shown({ replies: { queue: suggested }, search: `?graph=${encodeURIComponent(JSON.stringify(kept))}` })
+  const entry = host.querySelector("[data-testid=graph-review] article")!
+  expect(entry.getAttribute("aria-label")).toBe(`object ${DEE}`)
+  expect(entry.textContent).toContain("Dee")
+  expect(entry.textContent).toContain("different (o_acme), so accept, 90% sure")
+  expect(sent.some(read => read.route === "review")).toBe(false)
+
+  const queued = sent.filter(read => read.route === "queue").length
+  await act(async () => button(entry, VERDICT_NAMES.reject).click())
+  await settle()
+
+  const working = (golden.revisions as { working: { sha256: string } }).working.sha256
+  expect(sent.find(read => read.route === "review")?.body).toEqual({ path: PATH, base: working, decisions: [{ target: DEE, verdict: "reject" }] })
+  expect(sent.filter(read => read.route === "queue").length).toBeGreaterThan(queued)
+})
+
+test("a revision's version is read only in the review pane", async () => {
+  const kept = linkOf(TAB, { ...EMPTY_GRAPH_STATE, pane: "review", revision: "2222222222222222222222222222222222222222" })
+  const { host } = await shown({ search: `?graph=${encodeURIComponent(JSON.stringify(kept))}` })
+  const review = host.querySelector("[data-testid=graph-review]")!
+  expect(review.textContent).toContain(REVIEW_WORKING_TREE)
+  expect(button(review, VERDICT_NAMES.accept).disabled).toBe(true)
 })
