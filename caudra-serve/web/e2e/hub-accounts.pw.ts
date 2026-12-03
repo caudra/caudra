@@ -228,10 +228,12 @@ test("taking the last node off an account this server cannot lend keeps the resu
   await expect(dialog.getByRole("checkbox", { name: "nas" })).toBeDisabled()
   await dialog.getByRole("checkbox", { name: "gpu" }).uncheck()
   await dialog.getByTestId("manage-nodes-review").click()
+  const reloaded = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/hub-accounts")
   await dialog.getByTestId("manage-nodes-save").click()
 
-  await expect(card).not.toContainText(NO_READING)
+  await reloaded
   await expect(dialog.getByTestId("manage-nodes-summary")).toHaveText("1 removed")
   await dialog.getByTestId("manage-nodes-done").click()
+  await expect(card).not.toContainText(NO_READING)
   await expect(card.getByTestId("manage-nodes")).toBeFocused()
 })
