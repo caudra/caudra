@@ -1624,13 +1624,17 @@ mod tests {
 
     /// Two transports on one state directory, as a TUI and a server would
     /// be, both turned away with the old token: the token lock lets one spend
-    /// the rotating refresh token, and the other takes what it stored.
+    /// the rotating refresh token, and the other takes what it stored. Both
+    /// old-token requests are held until each arrived, so neither holder
+    /// starts out with the rotated token.
     #[test]
     fn two_holders_spend_a_rotating_refresh_token_once() {
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let refreshes = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&refreshes);
+        let (arrived_tx, arrived) = flume::unbounded();
+        let (release, released) = flume::unbounded();
         let base = spawn_server(move |base| {
             move |req: &Req| {
                 if req.path == "/token" {
@@ -1644,6 +1648,11 @@ mod tests {
                 }
                 match req.auth.as_deref() {
                     Some(NEW_BEARER) => (200, rpc_ok(req.id())),
+                    Some(OLD_BEARER) => {
+                        arrived_tx.send(()).unwrap();
+                        released.recv_timeout(CLIENT_WAIT).unwrap();
+                        (401, String::new())
+                    }
                     _ => (401, String::new()),
                 }
             }
@@ -1657,6 +1666,12 @@ mod tests {
                 thread::spawn(move || send(&transport, TOOLS_LIST_METHOD))
             })
             .collect();
+        for _ in 0..holders.len() {
+            arrived.recv_timeout(CLIENT_WAIT).unwrap();
+        }
+        for _ in 0..holders.len() {
+            release.send(()).unwrap();
+        }
         for holder in holders {
             assert_eq!(holder.join().unwrap().unwrap(), json!({"ok": true}));
         }
