@@ -595,7 +595,7 @@ pub fn risky_ip(address: IpAddr) -> bool {
 
 /// `value` with its user, password and query values redacted and its fragment dropped, for
 /// whoever reads a server's URL without connecting to it.
-pub(crate) fn safe_review_url(value: &str) -> String {
+pub fn safe_review_url(value: &str) -> String {
     let Ok(url) = Url::parse(value) else {
         return "<invalid URL>".into();
     };
@@ -626,7 +626,7 @@ fn redacted_url(mut url: Url) -> String {
 /// arguments as they are, the value after a flag with a secret-like name, after the `=` of an
 /// argument whose name is secret-like, or after the `:` of a `Name: value` header whose name
 /// is secret-like, redacted, and every URL argument as [`safe_review_url`] leaves it.
-pub(crate) fn safe_review_command(command: &[String]) -> Vec<String> {
+pub fn safe_review_command(command: &[String]) -> Vec<String> {
     let mut secret_next = false;
     command
         .iter()
@@ -898,7 +898,10 @@ pub fn validate_project(_path: &Path, text: &str) -> Result<(), String> {
 
 /// Only the global file may read the environment: a project file runs no
 /// review before an HTTPS server connects, so it could send a secret anywhere.
-fn read_config(path: &Path, source: McpConfigSource) -> Result<Option<McpConfig>, McpConfigError> {
+pub fn read_config(
+    path: &Path,
+    source: McpConfigSource,
+) -> Result<Option<McpConfig>, McpConfigError> {
     let lookup = match source {
         McpConfigSource::Global => Lookup::Global(path),
         McpConfigSource::Project | McpConfigSource::Runtime => Lookup::Refused,

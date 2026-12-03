@@ -50,7 +50,7 @@ pub(crate) fn parse_base_url(base_url: &str, allow_http: bool) -> Result<Url, Ba
 
 /// Whether `base_url` parses only with `allow_http`, which is when login
 /// flows ask for consent.
-pub(crate) fn needs_allow_http(base_url: &str) -> bool {
+pub fn needs_allow_http(base_url: &str) -> bool {
     parse_base_url(base_url, false) == Err(BaseUrlError::PlainHttp)
         && parse_base_url(base_url, true).is_ok()
 }

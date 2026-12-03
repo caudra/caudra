@@ -24,6 +24,7 @@ pub mod elicitation;
 pub mod elicitor;
 pub mod era;
 pub mod error;
+pub mod file;
 pub mod http;
 pub mod inbound;
 pub mod kind;
@@ -46,7 +47,9 @@ use std::time::Duration;
 use crate::tools::{ToolContext, ToolFilter};
 use crate::{AgentError, McpPromptRef, Message};
 use arc_swap::{ArcSwap, Guard};
-use caudra_config::{AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource};
+use caudra_config::{
+    AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource, global_config_dir,
+};
 use caudra_storage::StateDir;
 use caudra_storage::mcp_trust::{is_project_trusted, revoke_project_trust, trust_project};
 use event_listener::{Event, EventListener};
@@ -62,9 +65,9 @@ use self::config::STDIO_TRANSPORT;
 use self::config::{
     LocalExecutionPolicy, McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary,
     McpServerInfo, McpServerStatus, OauthClientConfig, RawServerConfig, RawTransport, ServerConfig,
-    Transport, authority_digest, load_config, load_global_config, parse_server,
-    requires_project_trust, resolve_http_addresses, review_summary, risky_ip, security_digest,
-    transport_kind,
+    Transport, authority_digest, complete, load_config, load_config_from, load_global_config,
+    load_global_config_from, parse_server, requires_project_trust, resolve_http_addresses,
+    review_summary, risky_ip, security_digest, transport_kind,
 };
 use self::elicitor::ElicitorFactory;
 use self::error::McpError;
@@ -482,6 +485,10 @@ struct McpManagerInner {
     generation: u64,
     /// Fixed at startup: a reload may never relax how local servers run.
     local_execution: LocalExecutionPolicy,
+    /// Where [`McpCommand::Reread`] reads the files from: the project the
+    /// servers started for, and the global config directory.
+    project_root: Option<PathBuf>,
+    global_dir: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -894,6 +901,9 @@ pub enum McpCommand {
     Reload {
         config: McpConfig,
     },
+    /// Reads the files the servers started from again and applies them as
+    /// [`Self::Reload`] does, for a writer that does not know where they came from.
+    Reread,
     /// Drain every running transport and stop the loop. The loop sends `()` on `ack` once
     /// every shutdown has finished, so callers can wait with a timeout.
     Shutdown {
@@ -1201,6 +1211,11 @@ impl McpHandle {
     /// now claims the name.
     pub fn reload(&self, config: McpConfig) {
         self.send(McpCommand::Reload { config });
+    }
+
+    /// Whether both handles reach the same running servers.
+    pub fn same_servers(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.snapshot, &other.snapshot)
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
@@ -1542,6 +1557,11 @@ async fn run(
             Step::Command(McpCommand::Reload { config }) => {
                 handle_reload(&mut inner, &mut connects, &connected_tx, config).await;
             }
+            Step::Command(McpCommand::Reread) => {
+                if let Some(config) = reread(&inner).await {
+                    handle_reload(&mut inner, &mut connects, &connected_tx, config).await;
+                }
+            }
             Step::Command(McpCommand::Toggle { server, enabled }) => {
                 handle_toggle(&mut inner, &server, enabled).await;
             }
@@ -1796,6 +1816,30 @@ async fn handle_reject(inner: &mut McpManagerInner, server_name: &str) {
         }
     }
     handle_toggle(inner, server_name, false).await;
+}
+
+/// The files `inner` started from as they are now: the global file alone for
+/// servers that run under a remote session's rules, else the global and the
+/// project's. `None` when it started from no file or one does not load, which
+/// keeps the servers it runs.
+async fn reread(inner: &McpManagerInner) -> Option<McpConfig> {
+    let policy = inner.local_execution;
+    let root = inner.project_root.clone();
+    let global_dir = inner.global_dir.clone();
+    let loaded = smol::unblock(move || match (policy, root) {
+        (LocalExecutionPolicy::RemoteLocal, root) => Some(complete(load_global_config_from(
+            root.as_deref().unwrap_or(Path::new("")),
+            global_dir.as_deref(),
+        ))),
+        (LocalExecutionPolicy::Embedded, Some(root)) => {
+            Some(complete(load_config_from(&root, global_dir.as_deref())))
+        }
+        (LocalExecutionPolicy::Embedded, None) => None,
+    })
+    .await?;
+    loaded
+        .inspect_err(|errors| warn!(%errors, "MCP config reread failed; keeping the servers"))
+        .ok()
 }
 
 /// Logs names and counts only: a definition may carry secrets from `{env:NAME}`.
@@ -2209,6 +2253,8 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         state_dir,
         generation: 0,
         local_execution,
+        project_root,
+        global_dir: global_config_dir(),
     }
 }
 
@@ -2568,6 +2614,8 @@ fn stub_session_from(
         state_dir: None,
         generation: 0,
         local_execution: LocalExecutionPolicy::Embedded,
+        project_root: None,
+        global_dir: None,
     };
     let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
     let snapshot = Arc::<Published>::default();
@@ -2578,6 +2626,20 @@ fn stub_session_from(
         snapshot,
         ready_rx: flume::bounded(0).1,
     })
+}
+
+/// A handle of no servers whose commands arrive on the receiver, for tests of
+/// what other crates tell running servers.
+#[cfg(debug_assertions)]
+pub fn listening_handle() -> (McpHandle, flume::Receiver<McpCommand>) {
+    let (cmd_tx, commands) = flume::unbounded();
+    let handle = McpHandle {
+        cmd_tx,
+        index: Arc::new(ArcSwap::from_pointee(ToolIndex::default())),
+        snapshot: Arc::default(),
+        ready_rx: flume::bounded(0).1,
+    };
+    (handle, commands)
 }
 
 #[cfg(test)]
@@ -2916,6 +2978,8 @@ mod tests {
             state_dir: None,
             generation: 0,
             local_execution: LocalExecutionPolicy::Embedded,
+            project_root: None,
+            global_dir: None,
         };
         let handle = published(&inner);
         (inner, McpSession::new(handle))
@@ -3529,6 +3593,8 @@ mod tests {
                 state_dir: None,
                 generation: 0,
                 local_execution: LocalExecutionPolicy::Embedded,
+                project_root: None,
+                global_dir: None,
             };
             let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
             let snapshot = Arc::<Published>::default();
@@ -3859,6 +3925,45 @@ mod tests {
             assert_eq!(
                 transport.as_ref().map(|transport| transport.shutdowns()),
                 shutdowns
+            );
+        });
+    }
+
+    #[test_case(false; "local")]
+    #[test_case(true; "remote")]
+    fn reread_applies_the_files_as_they_are_now(remote: bool) {
+        smol::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("global");
+            std::fs::create_dir(&global).unwrap();
+            let write = |enabled: bool| {
+                std::fs::write(
+                    global.join(MCP_FILE),
+                    format!(
+                        "{CONFIG_VERSION_KEY} = {MCP_VERSION}\n[mcp.{RELOAD_SERVER}]\ncommand = ['{MISSING_PROGRAM}']\nenabled = {enabled}\n"
+                    ),
+                )
+                .unwrap();
+            };
+            write(true);
+            let loaded = if remote {
+                config::load_global_config_from(tmp.path(), Some(&global))
+            } else {
+                config::load_config_from(tmp.path(), Some(&global))
+            };
+            let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
+            inner.global_dir = Some(global.clone());
+            let transport = connect_fake(&mut inner, RELOAD_SERVER);
+            write(false);
+
+            let config = reread(&inner).await.unwrap();
+            let (connects, _rx) = reload(&mut inner, config).await;
+
+            assert!(connects.is_empty());
+            assert_eq!(transport.shutdowns(), 1);
+            assert_eq!(
+                entry(&inner, RELOAD_SERVER).status,
+                McpServerStatus::Disabled
             );
         });
     }
