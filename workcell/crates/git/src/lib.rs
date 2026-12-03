@@ -9,23 +9,31 @@
 //! Opening a repository reads files from its git directories before any object, and gix reads
 //! each whole and without checking what it is, so a FIFO there blocks the open forever and a huge
 //! file takes as much memory. [`open`] and [`discover`] first check every file gix reads to open
-//! the repository it would pick, and refuse one that is not a regular file or is too large.
+//! the repository it would pick, and refuse one that is not a regular file or is too large: the
+//! repository's records, its alternates, the user's and the system's configuration and every
+//! file their includes name, and its replace refs.
 
 use std::collections::HashSet;
-#[cfg(debug_assertions)]
 use std::env;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::iter;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use gix::bstr::{BStr, BString, ByteSlice};
+use gix::config::path::interpolate::{Context, home_for_user};
+use gix::config::{File as ConfigFile, Path as ConfigPath, Source};
 use gix::discover::path::{from_gitdir_file, from_plain_file, from_plain_file_relative_to_file};
 use gix::error::{Class, ResourceExhaustionKind, classify};
 use gix::odb::alternate;
 use gix::odb::find::Header;
 use gix::open::Options;
+use gix::path::RelativePath;
+use gix::refs::Namespace;
+use gix::refs::namespace::expand;
 use gix::{Repository, ThreadSafeRepository};
 
 #[cfg(debug_assertions)]
@@ -62,6 +70,15 @@ const MAX_PACKED_REFS_BYTES: u64 = 256 * MIB;
 const MAX_OBJECT_STORES: usize = 32;
 /// The most entries gix reads from all of one repository's alternates files.
 const MAX_ALTERNATE_ENTRIES: usize = 128;
+/// How deep gix follows includes before it refuses the configuration, as git does.
+const MAX_INCLUDE_DEPTH: u8 = 10;
+/// The most includes the configuration gix reads for one repository may name, counting each as
+/// often as it is named: gix reads an include each time it is named, so a file naming itself ten
+/// times takes ten billion reads.
+const MAX_CONFIG_INCLUDES: usize = 64;
+/// The most entries gix may meet walking for one repository's replace refs: a repository replaces
+/// a handful of objects, and gix reads each loose ref there whole.
+const MAX_REPLACE_REF_ENTRIES: usize = 4096;
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const DOT_GIT: &str = ".git";
@@ -72,11 +89,18 @@ const OBJECTS: &str = "objects";
 const REFS: &str = "refs";
 const INFO: &str = "info";
 const ALTERNATES: &str = "alternates";
-const PRIVATE_FILES: [(&str, u64); 1] = [("config.worktree", MAX_CONFIG_BYTES)];
-const COMMON_FILES: [(&str, u64); 2] = [
-    ("config", MAX_CONFIG_BYTES),
-    ("packed-refs", MAX_PACKED_REFS_BYTES),
-];
+const CONFIG: &str = "config";
+const WORKTREE_CONFIG: &str = "config.worktree";
+const PACKED_REFS: &str = "packed-refs";
+const HOME_VARIABLE: &str = "HOME";
+const REPLACE_REF_BASE_VARIABLE: &str = "GIT_REPLACE_REF_BASE";
+const NAMESPACE_VARIABLE: &str = "GIT_NAMESPACE";
+const REPLACE_REF_BASE_KEY: &str = "gitoxide.objects.replaceRefBase";
+const NAMESPACE_KEY: &str = "gitoxide.core.refsNamespace";
+const DEFAULT_REPLACE_REF_BASE: &str = "refs/replace/";
+const INCLUDE_SECTION: &str = "include";
+const INCLUDE_IF_SECTION: &str = "includeIf";
+const INCLUDE_PATH_KEY: &str = "path";
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -88,6 +112,10 @@ pub enum OpenError {
     TooManyObjectStores(PathBuf),
     #[error("the alternates of {} name more than {MAX_ALTERNATE_ENTRIES} object directories", .0.display())]
     TooManyAlternates(PathBuf),
+    #[error("the configuration that {} reads includes more than {MAX_CONFIG_INCLUDES} files", .0.display())]
+    TooManyIncludes(PathBuf),
+    #[error("{} holds more than {MAX_REPLACE_REF_ENTRIES} entries where replace refs are looked up", .0.display())]
+    TooManyReplaceRefs(PathBuf),
     #[error("{0}")]
     Git(#[from] gix::Error),
 }
@@ -173,17 +201,251 @@ fn check_repository_at(folder: &Path) -> Result<bool, OpenError> {
     let dot_git = (!folder.ends_with(DOT_GIT)).then(|| folder.join(DOT_GIT));
     for candidate in dot_git.iter().map(PathBuf::as_path).chain([folder]) {
         if let Some((private, common)) = git_dirs(candidate)? {
-            for (name, limit) in PRIVATE_FILES {
-                check(&private.join(name), limit)?;
-            }
-            for (name, limit) in COMMON_FILES {
-                check(&common.join(name), limit)?;
-            }
-            check_alternates(&common.join(OBJECTS))?;
+            check_git_dirs(&private, &common, &Environment::current())?;
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// What gix reads from the process environment to open a repository.
+struct Environment {
+    /// The configuration files gix reads before a repository's own: the installation's, the
+    /// system's, and the user's.
+    globals: Vec<PathBuf>,
+    /// Configuration given by `GIT_CONFIG_COUNT` and the keys and values it numbers.
+    variables: Option<ConfigFile>,
+    home: Option<PathBuf>,
+    install_dir: Option<PathBuf>,
+    replace_ref_base: Option<BString>,
+    namespace: Option<BString>,
+}
+
+impl Environment {
+    fn current() -> Self {
+        Self {
+            variables: ConfigFile::from_env(Default::default()).ok().flatten(),
+            home: gix::path::env::home_dir(),
+            ..Self::of(gix::path::env::var)
+        }
+    }
+
+    /// The environment `var` describes, finding the configuration files as gix does.
+    fn of(mut var: impl FnMut(&str) -> Option<OsString>) -> Self {
+        let globals = [
+            Source::GitInstallation,
+            Source::System,
+            Source::Git,
+            Source::User,
+        ]
+        .into_iter()
+        .filter_map(|source| source.storage_location(&mut var))
+        .collect();
+        let home = var(HOME_VARIABLE).map(PathBuf::from);
+        let mut text = |name| var(name).and_then(|value| value.into_string().ok());
+        Self {
+            globals,
+            variables: None,
+            home,
+            install_dir: env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf)),
+            replace_ref_base: text(REPLACE_REF_BASE_VARIABLE).map(BString::from),
+            namespace: text(NAMESPACE_VARIABLE).map(BString::from),
+        }
+    }
+
+    fn interpolation(&self) -> Context<'_> {
+        Context {
+            git_install_dir: self.install_dir.as_deref(),
+            home_dir: self.home.as_deref(),
+            home_for_user: Some(home_for_user),
+        }
+    }
+}
+
+/// Checks the files gix reads to open the repository whose git directory is `private`, and whose
+/// common one is `common`, in `environment`.
+fn check_git_dirs(
+    private: &Path,
+    common: &Path,
+    environment: &Environment,
+) -> Result<(), OpenError> {
+    check(&common.join(PACKED_REFS), MAX_PACKED_REFS_BYTES)?;
+    let configs = read_configs(
+        &[common.join(CONFIG), private.join(WORKTREE_CONFIG)],
+        environment,
+    )?;
+    check_alternates(&common.join(OBJECTS))?;
+    check_replace_refs(&[private, common], &configs, environment)
+}
+
+/// Checks every configuration file gix reads besides a repository's own, `locals`, and every file
+/// an include in one of them names, however deep gix follows it, and answers them parsed. Every
+/// include counts, whatever its condition, as many times as it is named.
+fn read_configs(
+    locals: &[PathBuf],
+    environment: &Environment,
+) -> Result<Vec<ConfigFile>, OpenError> {
+    let mut pending = Vec::new();
+    for path in environment.globals.iter().chain(locals) {
+        if check(path, MAX_CONFIG_BYTES)? {
+            pending.extend(parse_config(path).map(|file| (file, 0)));
+        }
+    }
+    pending.extend(environment.variables.clone().map(|file| (file, 0)));
+    let mut includes = 0;
+    let mut read = Vec::new();
+    while let Some((file, depth)) = pending.pop() {
+        if depth < MAX_INCLUDE_DEPTH {
+            for path in included(&file, environment) {
+                includes += 1;
+                if includes > MAX_CONFIG_INCLUDES {
+                    return Err(OpenError::TooManyIncludes(locals[0].clone()));
+                }
+                if check_included(&path)? {
+                    pending.extend(parse_config(&path).map(|file| (file, depth + 1)));
+                }
+            }
+        }
+        read.push(file);
+    }
+    Ok(read)
+}
+
+fn parse_config(path: &Path) -> Option<ConfigFile> {
+    ConfigFile::from_path_no_includes(path.to_path_buf(), Source::Local).ok()
+}
+
+/// The files `include.path` and every `includeIf.<condition>.path` of `file` name, resolved as
+/// gix resolves them: interpolated, and a relative one from the folder of `file`.
+fn included(file: &ConfigFile, environment: &Environment) -> Vec<PathBuf> {
+    let folder = file.meta().path.as_deref().and_then(Path::parent);
+    file.sections()
+        .filter(|section| {
+            let header = section.header();
+            let name = match header.subsection_name() {
+                None => INCLUDE_SECTION,
+                Some(_) => INCLUDE_IF_SECTION,
+            };
+            header.name().eq_ignore_ascii_case(name.as_bytes())
+        })
+        .flat_map(|section| section.values(INCLUDE_PATH_KEY))
+        .filter_map(|value| {
+            let path = ConfigPath::from(value)
+                .interpolate(environment.interpolation())
+                .ok()?;
+            match path.is_relative() {
+                true => Some(folder?.join(path)),
+                false => Some(path),
+            }
+        })
+        .collect()
+}
+
+/// Checks an included configuration file, which gix passes over unless it is a regular file and
+/// otherwise reads whole, answering whether gix reads it.
+fn check_included(path: &Path) -> Result<bool, OpenError> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => check(path, MAX_CONFIG_BYTES),
+        _ => Ok(false),
+    }
+}
+
+/// Checks the loose refs gix reads to find replacement objects, those named by the replace ref
+/// base under the namespace, in each git directory in `git_dirs`. Every base and namespace the
+/// environment or a configuration file in `configs` sets counts, whether or not gix takes it or
+/// uses replacements at all. Refuses more than [`MAX_REPLACE_REF_ENTRIES`] entries in the
+/// folders gix walks to find them.
+fn check_replace_refs(
+    git_dirs: &[&Path],
+    configs: &[ConfigFile],
+    environment: &Environment,
+) -> Result<(), OpenError> {
+    let values = |key: &'static str| {
+        configs
+            .iter()
+            .flat_map(move |config| config.raw_values(key).unwrap_or_default())
+    };
+    let bases: Vec<BString> = iter::once(DEFAULT_REPLACE_REF_BASE.into())
+        .chain(environment.replace_ref_base.clone())
+        .chain(values(REPLACE_REF_BASE_KEY))
+        .collect();
+    let namespaces: Vec<Option<Namespace>> = iter::once(None)
+        .chain(
+            environment
+                .namespace
+                .clone()
+                .into_iter()
+                .chain(values(NAMESPACE_KEY))
+                .filter_map(|namespace| expand(namespace.as_bstr()).ok())
+                .map(Some),
+        )
+        .collect();
+    let mut walks = HashSet::new();
+    for base in &bases {
+        let Ok(relative) = <&RelativePath>::try_from(base.as_bstr()) else {
+            continue;
+        };
+        for namespace in &namespaces {
+            let prefix = match namespace.clone() {
+                Some(namespace) => namespace.into_namespaced_prefix(relative),
+                None => base.clone(),
+            };
+            walks.extend(git_dirs.iter().map(|git_dir| (*git_dir, prefix.clone())));
+        }
+    }
+    let mut entries = 0;
+    for (git_dir, prefix) in walks {
+        check_loose_refs(git_dir, prefix.as_bstr(), &mut entries)?;
+    }
+    Ok(())
+}
+
+/// Checks each regular file whose name in `git_dir` starts with `prefix`, in the folder gix walks
+/// for it: `prefix` itself when it ends in a slash, else the folder holding it. gix follows no
+/// symbolic link there and passes over anything but a folder or a regular file. Counts every
+/// entry it meets into `entries`.
+fn check_loose_refs(git_dir: &Path, prefix: &BStr, entries: &mut usize) -> Result<(), OpenError> {
+    let Ok(folder) = gix::path::from_bstr(prefix) else {
+        return Ok(());
+    };
+    let named = git_dir.join(folder);
+    let root = match prefix.ends_with(b"/") {
+        true => named,
+        false => named.parent().map_or(named.clone(), Path::to_path_buf),
+    };
+    let mut pending = vec![root.clone()];
+    while let Some(folder) = pending.pop() {
+        let Ok(listing) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in listing.flatten() {
+            *entries += 1;
+            if *entries > MAX_REPLACE_REF_ENTRIES {
+                return Err(OpenError::TooManyReplaceRefs(root));
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() && ref_name(git_dir, &path).starts_with(prefix) {
+                check(&path, MAX_POINTER_FILE_BYTES)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The name of the loose ref at `path` in `git_dir`.
+fn ref_name(git_dir: &Path, path: &Path) -> BString {
+    path.strip_prefix(git_dir)
+        .ok()
+        .and_then(|relative| gix::path::into_bstr(relative).ok())
+        .map(|name| gix::path::to_unix_separators_on_windows(name).into_owned())
+        .unwrap_or_default()
 }
 
 /// The private and common git directories gix opens for `candidate` when it takes `candidate` for
@@ -427,6 +689,7 @@ mod guard_tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
+    use gix::config::file::Metadata;
     use rustix::fs::{CWD, Mode, mkfifoat};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -657,5 +920,267 @@ mod guard_tests {
 
         let alternates = repo.objects.store_ref().alternate_db_paths().unwrap();
         assert_eq!(alternates.len(), 2, "{alternates:?}");
+    }
+
+    const GIT_DIR: &str = "r/.git";
+    const CONFIG_OF_REPOSITORY: &str = "r/.git/config";
+    const HOME_FOLDER: &str = "home";
+    const BIG: &str = "big";
+    const REPLACE_REF: &str = "r/.git/refs/replace/0123456789012345678901234567890123456789";
+
+    /// The environment whose variables are `paths`, each a path in `root`, and `texts`.
+    fn environment(root: &Path, paths: &[(&str, &str)], texts: &[(&str, &str)]) -> Environment {
+        let paths = paths
+            .iter()
+            .map(|(name, path)| (*name, root.join(path).into_os_string()));
+        let texts = texts
+            .iter()
+            .map(|(name, text)| (*name, OsString::from(text)));
+        let variables: Vec<(&str, OsString)> = paths.chain(texts).collect();
+        Environment::of(|name| {
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| value.clone())
+        })
+    }
+
+    fn check_repository(root: &Path, environment: &Environment) -> Result<(), OpenError> {
+        let git_dir = root.join(GIT_DIR);
+        check_git_dirs(&git_dir, &git_dir, environment)
+    }
+
+    fn append(root: &Path, relative: &str, text: &str) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut content = fs::read_to_string(&path).unwrap_or_default();
+        content.push_str(text);
+        fs::write(path, content).unwrap();
+    }
+
+    /// Puts a file of `size` bytes that takes no room on disk at `relative`.
+    fn sparse_at(root: &Path, relative: &str, size: u64) -> PathBuf {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        File::create(&path).unwrap().set_len(size).unwrap();
+        path
+    }
+
+    fn include(path: &str) -> String {
+        format!("[include]\n\tpath = {path}\n")
+    }
+
+    #[test_case(("GIT_CONFIG_GLOBAL", "g"), "g" ; "global_configuration_variable")]
+    #[test_case(("HOME", HOME_FOLDER), "home/.gitconfig" ; "home_configuration")]
+    #[test_case(("HOME", HOME_FOLDER), "home/.config/git/config" ; "configuration_in_the_home_configuration_folder")]
+    #[test_case(("XDG_CONFIG_HOME", "x"), "x/git/config" ; "configuration_in_the_configuration_folder")]
+    #[test_case(("GIT_CONFIG_SYSTEM", "sys"), "sys" ; "system_configuration_variable")]
+    fn a_fifo_among_the_configuration_gix_reads_first_is_refused(
+        variable: (&str, &str),
+        relative: &str,
+    ) {
+        let dir = layout();
+        let fifo = fifo_at(dir.path(), relative);
+
+        let error =
+            check_repository(dir.path(), &environment(dir.path(), &[variable], &[])).unwrap_err();
+
+        assert!(
+            matches!(&error, OpenError::NotRegularFile(path) if *path == fifo),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_system_configuration_git_is_told_to_pass_over_is_not_checked() {
+        let dir = layout();
+        fifo_at(dir.path(), FIFO);
+        let environment = environment(
+            dir.path(),
+            &[("GIT_CONFIG_SYSTEM", FIFO)],
+            &[("GIT_CONFIG_NOSYSTEM", "1")],
+        );
+
+        check_repository(dir.path(), &environment).unwrap();
+    }
+
+    #[test_case(&[(CONFIG_OF_REPOSITORY, include("../../big"))], BIG ; "relative_to_the_including_file")]
+    #[test_case(&[(CONFIG_OF_REPOSITORY, "[includeIf \"gitdir:/nowhere/\"]\n\tpath = ../../big\n".into())], BIG ; "under_a_condition_that_does_not_hold")]
+    #[test_case(&[(CONFIG_OF_REPOSITORY, "[includeIf \"onbranch:main\"]\n\tpath = ../../big\n".into())], BIG ; "under_a_branch_condition")]
+    #[test_case(&[(CONFIG_OF_REPOSITORY, include("~/big"))], "home/big" ; "in_the_home_folder")]
+    #[test_case(&[("r/.git/config.worktree", include("../../big"))], BIG ; "from_the_worktree_configuration")]
+    #[test_case(&[("home/.gitconfig", include(BIG))], "home/big" ; "from_the_home_configuration")]
+    #[test_case(&[(CONFIG_OF_REPOSITORY, include("../../a")), ("a", include("b/c")), ("b/c", include("../big"))], BIG ; "nested")]
+    fn an_included_configuration_past_its_limit_is_refused(
+        configs: &[(&str, String)],
+        relative: &str,
+    ) {
+        let dir = layout();
+        for (config, text) in configs {
+            append(dir.path(), config, text);
+        }
+        let big = sparse_at(dir.path(), relative, MAX_CONFIG_BYTES + 1);
+        let environment = environment(dir.path(), &[("HOME", HOME_FOLDER)], &[]);
+
+        let error = check_repository(dir.path(), &environment).unwrap_err();
+
+        assert!(
+            matches!(&error, OpenError::TooLarge { path, limit } if same_file(path, &big) && *limit == MAX_CONFIG_BYTES),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_included_configuration_from_the_environment_past_its_limit_is_refused() {
+        let dir = layout();
+        let big = sparse_at(dir.path(), BIG, MAX_CONFIG_BYTES + 1);
+        let mut environment = environment(dir.path(), &[], &[]);
+        environment.variables = Some(
+            ConfigFile::from_bytes_no_includes(
+                include(&big.display().to_string()).as_bytes(),
+                Metadata::from(Source::Env),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+
+        let error = check_repository(dir.path(), &environment).unwrap_err();
+
+        assert!(
+            matches!(&error, OpenError::TooLarge { path, .. } if *path == big),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_fifo_an_include_names_is_passed_over_as_gix_does() {
+        let dir = layout();
+        fifo_at(dir.path(), FIFO);
+        append(dir.path(), CONFIG_OF_REPOSITORY, &include("../../fifo"));
+
+        check_repository(dir.path(), &environment(dir.path(), &[], &[])).unwrap();
+    }
+
+    /// Has the repository's configuration include a chain of files, the last of which is past its
+    /// limit `depth` includes deep.
+    #[test_case(MAX_INCLUDE_DEPTH => false ; "as_deep_as_gix_reads")]
+    #[test_case(MAX_INCLUDE_DEPTH + 1 => true ; "deeper_than_gix_reads")]
+    fn includes_are_checked_as_deep_as_gix_reads_them(depth: u8) -> bool {
+        let dir = layout();
+        append(dir.path(), CONFIG_OF_REPOSITORY, &include("../../i1"));
+        for level in 1..depth {
+            append(
+                dir.path(),
+                &format!("i{level}"),
+                &include(&format!("i{}", level + 1)),
+            );
+        }
+        sparse_at(dir.path(), &format!("i{depth}"), MAX_CONFIG_BYTES + 1);
+
+        match check_repository(dir.path(), &environment(dir.path(), &[], &[])) {
+            Ok(()) => true,
+            Err(OpenError::TooLarge { .. }) => false,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    #[test_case(MAX_CONFIG_INCLUDES => true ; "at_the_limit")]
+    #[test_case(MAX_CONFIG_INCLUDES + 1 => false ; "past_the_limit")]
+    fn includes_past_the_limit_are_refused(includes: usize) -> bool {
+        let dir = layout();
+        append(dir.path(), "small", "");
+        append(
+            dir.path(),
+            CONFIG_OF_REPOSITORY,
+            &include("../../small").repeat(includes),
+        );
+
+        match check_repository(dir.path(), &environment(dir.path(), &[], &[])) {
+            Ok(()) => true,
+            Err(OpenError::TooManyIncludes(_)) => false,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    #[test_case(&[], "", REPLACE_REF ; "under_the_default_base")]
+    #[test_case(&[], "", "r/.git/refs/replace/a/b" ; "nested")]
+    #[test_case(&[("GIT_REPLACE_REF_BASE", "refs/alt/")], "", "r/.git/refs/alt/x" ; "under_a_base_from_the_environment")]
+    #[test_case(&[], "[gitoxide \"objects\"]\n\treplaceRefBase = refs/alt/\n", "r/.git/refs/alt/x" ; "under_a_base_from_the_configuration")]
+    #[test_case(&[("GIT_REPLACE_REF_BASE", "refs/al")], "", "r/.git/refs/alt/x" ; "under_a_base_naming_part_of_a_folder")]
+    #[test_case(&[("GIT_NAMESPACE", "n")], "", "r/.git/refs/namespaces/n/refs/replace/x" ; "in_a_namespace_from_the_environment")]
+    #[test_case(&[], "[gitoxide \"core\"]\n\trefsNamespace = n/m\n", "r/.git/refs/namespaces/n/refs/namespaces/m/refs/replace/x" ; "in_a_nested_namespace_from_the_configuration")]
+    #[test_case(&[], "[core]\n\tuseReplaceRefs = false\n", REPLACE_REF ; "with_replacements_turned_off")]
+    fn a_replace_ref_past_its_limit_is_refused(
+        texts: &[(&str, &str)],
+        config: &str,
+        relative: &str,
+    ) {
+        let dir = layout();
+        append(dir.path(), CONFIG_OF_REPOSITORY, config);
+        let big = sparse_at(dir.path(), relative, MAX_POINTER_FILE_BYTES + 1);
+
+        let error = check_repository(dir.path(), &environment(dir.path(), &[], texts)).unwrap_err();
+
+        assert!(
+            matches!(&error, OpenError::TooLarge { path, limit } if *path == big && *limit == MAX_POINTER_FILE_BYTES),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_replace_ref_in_a_linked_worktree_past_its_limit_is_refused() {
+        let dir = layout();
+        let big = sparse_at(
+            dir.path(),
+            "r/.git/worktrees/wt/refs/replace/x",
+            MAX_POINTER_FILE_BYTES + 1,
+        );
+        let environment = environment(dir.path(), &[], &[]);
+
+        let error = check_git_dirs(
+            &dir.path().join(WORKTREE_GIT_DIR),
+            &dir.path().join(GIT_DIR),
+            &environment,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, OpenError::TooLarge { path, .. } if *path == big),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_large_file_gix_never_takes_for_a_replace_ref_is_not_checked() {
+        let dir = layout();
+        let big = sparse_at(dir.path(), BIG, MAX_POINTER_FILE_BYTES + 1);
+        fs::create_dir_all(dir.path().join("r/.git/refs/replace")).unwrap();
+        symlink(&big, dir.path().join(REPLACE_REF)).unwrap();
+        fifo_at(dir.path(), "r/.git/refs/replace/fifo");
+        sparse_at(
+            dir.path(),
+            "r/.git/refs/other/x",
+            MAX_POINTER_FILE_BYTES + 1,
+        );
+        let environment = environment(dir.path(), &[], &[("GIT_REPLACE_REF_BASE", "refs/al")]);
+
+        check_repository(dir.path(), &environment).unwrap();
+    }
+
+    #[test_case(MAX_REPLACE_REF_ENTRIES => true ; "at_the_limit")]
+    #[test_case(MAX_REPLACE_REF_ENTRIES + 1 => false ; "past_the_limit")]
+    fn replace_ref_entries_past_the_limit_are_refused(entries: usize) -> bool {
+        let dir = layout();
+        let replace = dir.path().join("r/.git/refs/replace");
+        fs::create_dir_all(&replace).unwrap();
+        for entry in 0..entries {
+            File::create(replace.join(entry.to_string())).unwrap();
+        }
+
+        match check_repository(dir.path(), &environment(dir.path(), &[], &[])) {
+            Ok(()) => true,
+            Err(OpenError::TooManyReplaceRefs(_)) => false,
+            Err(error) => panic!("{error:?}"),
+        }
     }
 }
