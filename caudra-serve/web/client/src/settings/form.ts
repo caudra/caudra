@@ -108,6 +108,10 @@ export function storedText(stored: Stored): string {
   }
 }
 
+/** Whether a key may be copied to other nodes: never a secret, and only a plain value or none. */
+export const copyable = (field: SettingField, envelope: Envelope | undefined) =>
+  !field.secret && envelope !== undefined && (envelope.stored === null || envelope.stored.state === "value")
+
 /** What the form holds for a key the user changed: a value as typed, or the key removed, so the default applies. */
 export type Input = boolean | string | string[]
 export type Draft = { op: "set"; input: Input } | { op: "unset" }

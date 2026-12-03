@@ -9,12 +9,13 @@ import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
+import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import { formatTime } from "@/devices/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
 import { NodeLimits } from "#web/nodes/limits-panel"
-import { attention, management, MANAGEMENT_TEXT, NEEDS_ATTENTION, quotaSummary } from "@/nodes/fleet"
+import { attention, management, MANAGEMENT_TEXT, matchingNodes, NEEDS_ATTENTION, quotaSummary } from "@/nodes/fleet"
 import { routeDetail, routeLabel, TRANSPORTS, type Route } from "@/lib/route"
 import { hubName, listedNodes, localProcesses, OFFLINE, ONLINE, PAUSED, sessionCount, useApp } from "@/store"
 
@@ -51,6 +52,29 @@ function count(total: number, noun: string, nouns = `${noun}s`): string {
 
 function nodeActions(label: string): string {
   return `Actions for ${label}`
+}
+
+export const selectNode = (label: string) => `Select ${label}`
+
+/** The machines chosen on the Nodes page for a change to many at once, and the search that narrows the list. */
+export interface NodeSelection {
+  chosen: ReadonlySet<NodeId>
+  choose: (node: NodeId, on: boolean) => void
+  query: string
+}
+
+/** The box that chooses one machine, null without a selection. */
+function SelectBox({ node, label, selection }: { node: NodeId; label: string; selection?: NodeSelection }) {
+  if (!selection) return null
+  return (
+    <Checkbox
+      checked={selection.chosen.has(node)}
+      onCheckedChange={(checked) => selection.choose(node, checked === true)}
+      aria-label={selectNode(label)}
+      className="mt-2 pointer-coarse:size-5"
+      data-testid="node-select"
+    />
+  )
 }
 
 function paired(node: LinkedNode): boolean {
@@ -222,7 +246,7 @@ function AttentionPill({ reasons }: { reasons: string[] }) {
 
 /** The server itself, by the name every device shows for it, with the
  * processes of its machine that link to it. */
-function HubCard({ locals, accounts, onOpen }: { locals: LinkedNode[]; accounts: NodeAccounts | undefined; onOpen: () => void }) {
+function HubCard({ locals, accounts, onOpen, selection }: { locals: LinkedNode[]; accounts: NodeAccounts | undefined; onOpen: () => void; selection?: NodeSelection }) {
   const name = useApp(hubName)
   const host = useApp((state) => state.info?.host ?? null)
   const renameHub = useApp((state) => state.renameHub)
@@ -243,6 +267,7 @@ function HubCard({ locals, accounts, onOpen }: { locals: LinkedNode[]; accounts:
       icon={ServerIcon}
       title={<span data-testid="hub-label">{name}</span>}
       onOpen={onOpen}
+      leading={<SelectBox node={SELF_NODE} label={name} selection={selection} />}
       data-testid="hub-card"
       data-node-id={SELF_NODE}
       pills={
@@ -268,7 +293,7 @@ function HubCard({ locals, accounts, onOpen }: { locals: LinkedNode[]; accounts:
   )
 }
 
-function NodeCard({ node, accounts, onOpen }: { node: LinkedNode; accounts: NodeAccounts | undefined; onOpen: () => void }) {
+function NodeCard({ node, accounts, onOpen, selection }: { node: LinkedNode; accounts: NodeAccounts | undefined; onOpen: () => void; selection?: NodeSelection }) {
   const renameNode = useApp((state) => state.renameNode)
   const skew = useSkew([node])
   const { summary, reasons } = quotaOf(accounts, skew)
@@ -288,6 +313,7 @@ function NodeCard({ node, accounts, onOpen }: { node: LinkedNode; accounts: Node
       icon={NetworkIcon}
       title={<span data-testid="node-label">{node.label}</span>}
       onOpen={onOpen}
+      leading={paired(node) && <SelectBox node={node.id} label={node.label} selection={selection} />}
       data-testid="node-card"
       data-node-id={node.id}
       pills={
@@ -334,19 +360,24 @@ export function NodesProblem() {
   )
 }
 
-/** The server's own card, then each paired node's, with its quotas from `accounts`. `onOpen` shows a machine's pages. */
-export function NodeList({ accounts, onOpen }: { accounts?: NodeAccounts[] | null; onOpen: (node: NodeId) => void }) {
+/** The server's own card, then each paired node's, with its quotas from `accounts`. `onOpen` shows a machine's pages.
+ * With `selection`, each machine that can be chosen has a box, and the list shows only those matching its search. */
+export function NodeList({ accounts, onOpen, selection }: { accounts?: NodeAccounts[] | null; onOpen: (node: NodeId) => void; selection?: NodeSelection }) {
   const listing = useApp((state) => state.nodeListing)
+  const hub = useApp(hubName)
   const listed = listing?.kind === "listed" ? listing.nodes : []
   const locals = listed.filter((node) => node.kind === "local")
   const nodes = listed.filter((node) => node.kind !== "local")
+  const query = selection?.query ?? ""
+  const shown = matchingNodes(nodes, query)
+  const hubShown = matchingNodes([{ id: SELF_NODE, label: hub }], query).length > 0
   const accountsOf = (node: NodeId) => accounts?.find((row) => row.node === node)
   return (
     <div className="flex flex-col gap-3">
       <ul className="flex flex-col gap-2">
-        <HubCard locals={locals} accounts={accountsOf(SELF_NODE)} onOpen={() => onOpen(SELF_NODE)} />
-        {nodes.map((node) => (
-          <NodeCard key={node.id} node={node} accounts={accountsOf(node.id)} onOpen={() => onOpen(node.id)} />
+        {hubShown && <HubCard locals={locals} accounts={accountsOf(SELF_NODE)} onOpen={() => onOpen(SELF_NODE)} selection={selection} />}
+        {shown.map((node) => (
+          <NodeCard key={node.id} node={node} accounts={accountsOf(node.id)} onOpen={() => onOpen(node.id)} selection={selection} />
         ))}
       </ul>
       <NodesProblem />

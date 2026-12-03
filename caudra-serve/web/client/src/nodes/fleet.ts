@@ -53,3 +53,9 @@ export function attention(skew: string | null, row: NodeAccounts | undefined): s
     row?.problem?.failed && ACCOUNTS_FAILED,
   ].filter((reason): reason is string => typeof reason === "string")
 }
+
+/** The rows whose label or id holds every word of `query`. */
+export function matchingNodes<T extends { id: string; label: string }>(rows: readonly T[], query: string): T[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  return rows.filter((row) => words.every((word) => `${row.label} ${row.id}`.toLowerCase().includes(word)))
+}

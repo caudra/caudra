@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
 import type { NodeInstance } from "@/nodes/api"
-import { READ_OPERATION, SCHEMA_VERSION, type SettingsClient, type SettingsReply, type SettingsSchema } from "@/settings/api"
+import { READ_OPERATION, SCHEMA_VERSION, type SettingsClient, type SettingsReply, type SettingsSchema, type Stored } from "@/settings/api"
 import { changesNothing, fieldsOf, pendingEdits, saveFailure, savedNotice, unsentDrafts, type Draft, type Drafts, type SaveFailure } from "@/settings/form"
 import { useApp } from "@/store"
 
@@ -33,6 +33,8 @@ export interface SettingsForm {
   /** What the last save needs of running processes, null when nothing. */
   notice: string | null
   saving: boolean
+  /** What each key saved from this page held before its last save, which tells other nodes still on it apart. */
+  previous: Readonly<Record<string, Stored | null>>
   edit: (key: string, draft: Draft | null) => void
   save: () => Promise<void>
   /** Reads the node's settings again and drops every draft. */
@@ -64,6 +66,7 @@ export function useNodeSettings(node: NodeId, instances: readonly NodeInstance[]
   const [saving, setSaving] = useState(false)
   const [generation, setGeneration] = useState(0)
   const [saves, setSaves] = useState(0)
+  const [previous, setPrevious] = useState<Readonly<Record<string, Stored | null>>>({})
 
   useEffect(() => {
     const cancel = new AbortController()
@@ -120,6 +123,7 @@ export function useNodeSettings(node: NodeId, instances: readonly NodeInstance[]
     setSaving(true)
     try {
       const written = await client.write(node, view.reply.revision, edits)
+      setPrevious((held) => ({ ...held, ...Object.fromEntries(edits.map((sent) => [sent.key, view.reply.settings[sent.key]?.stored ?? null])) }))
       setNotice(savedNotice(written, instances))
       setDrafts((current) => unsentDrafts(current, submitted))
       const reply = await client.read(node)
@@ -134,5 +138,5 @@ export function useNodeSettings(node: NodeId, instances: readonly NodeInstance[]
     }
   }, [client, node, view, drafts, instances])
 
-  return { view, project, chooseProject: setProjectRoot, drafts, problems, failure, notice, saving, edit, save, reload }
+  return { view, project, chooseProject: setProjectRoot, drafts, problems, failure, notice, saving, previous, edit, save, reload }
 }

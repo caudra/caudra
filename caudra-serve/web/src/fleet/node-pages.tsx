@@ -1,12 +1,17 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { Link, Outlet, useNavigate } from "@tanstack/react-router"
-import { NetworkIcon, RefreshCwIcon } from "lucide-react"
+import { NetworkIcon, RefreshCwIcon, SearchIcon } from "lucide-react"
 import { cn } from "cn"
 
 import { MachineAccounts } from "#web/accounts/panel"
+import { APPLY_SETTING, APPLY_STRATEGY, BulkApply } from "#web/bulk/bulk-apply"
+import { BulkReceipt } from "#web/bulk/receipt"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
+import { Checkbox } from "#web/components/ui/checkbox"
+import { Input } from "#web/components/ui/input"
+import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import type { HelpTopic } from "#web/docs/help-button"
 import { PageHeader } from "#web/fleet/layout"
@@ -14,7 +19,7 @@ import { NodeHubAccounts } from "#web/hub-accounts/node-assignment"
 import type { Accounts } from "@/accounts/api"
 import { useFleetAccounts } from "@/headless/use-accounts"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
-import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, type NodeSection } from "@/nodes/fleet"
+import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, type NodeSection } from "@/nodes/fleet"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
@@ -24,6 +29,11 @@ import { hubName, listedNodes, useApp } from "@/store"
 export const NO_SUCH_NODE = "No node with this id is paired with this server."
 export const NODE_PICKER = "Node"
 export const ACCOUNTS_NOT_READ_AGAIN = "Caudra could not read the accounts again. The page shows them as last read and keeps your unsaved changes."
+export const SEARCH_MACHINES = "Search nodes"
+export const SELECT_ALL_NODES = "Select all"
+export const SELECT_MATCHING_NODES = "Select all matching"
+export const CLEAR_SELECTION = "Clear"
+export const selectedCount = (count: number) => `${count} selected`
 const SECTION_LINK =
   "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
@@ -52,15 +62,75 @@ function useListedNodes() {
   }, [refresh])
 }
 
-/** Every machine with its state and quotas; each opens its own pages. */
+/** Every machine with its state and quotas; each opens its own pages. Once another machine is paired, a search
+ * narrows the list and boxes choose machines to apply a setting or an account strategy to at once. */
 export function NodesPage() {
   const navigate = useNavigate()
   const { nodes } = useFleetAccounts()
   useListedNodes()
+  const hub = useApp(hubName)
+  const paired = useApp(listedNodes).filter((node) => node.kind === "remote" && node.revoked_at === null)
+  const [chosen, setChosen] = useState<ReadonlySet<NodeId>>(new Set())
+  const [query, setQuery] = useState("")
+  const [applying, setApplying] = useState<"setting" | "strategy" | null>(null)
+  const [open, setOpen] = useState(false)
+  const opener = useRef<HTMLButtonElement | null>(null)
+  const id = useId()
+  const choose = (node: NodeId, on: boolean) => {
+    const next = new Set(chosen)
+    if (on) next.add(node)
+    else next.delete(node)
+    setChosen(next)
+  }
+  const matching = matchingNodes([{ id: SELF_NODE, label: hub }, ...paired], query).map((node) => node.id)
+  const chosenMatching = matching.filter((node) => chosen.has(node)).length
+  const chooseMatching = () => {
+    const on = chosenMatching < matching.length
+    const next = new Set(chosen)
+    for (const node of matching) {
+      if (on) next.add(node)
+      else next.delete(node)
+    }
+    setChosen(next)
+  }
+  const start = (kind: "setting" | "strategy", button: HTMLButtonElement) => {
+    opener.current = button
+    setApplying(kind)
+    setOpen(true)
+  }
+  const selecting = paired.length > 0
   return (
     <>
       <PageHeader title="Nodes" topic="nodes" description={NODES_DETAIL} actions={<PairDialog />} />
-      <NodeList accounts={nodes} onOpen={(node) => void navigate({ to: "/nodes/$node/overview", params: { node } })} />
+      <BulkReceipt seen={open} />
+      {selecting && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="relative min-w-48 flex-1">
+            <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" aria-label={SEARCH_MACHINES} placeholder={SEARCH_MACHINES} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="nodes-search" />
+          </div>
+          {matching.length > 0 && (
+            <div className="flex items-center gap-2">
+              <Checkbox id={`${id}-all`} checked={chosenMatching === 0 ? false : chosenMatching === matching.length ? true : "indeterminate"} onCheckedChange={chooseMatching} className="pointer-coarse:size-5" data-testid="nodes-select-all" />
+              <Label htmlFor={`${id}-all`}>{query.trim() === "" ? SELECT_ALL_NODES : SELECT_MATCHING_NODES}</Label>
+            </div>
+          )}
+        </div>
+      )}
+      <NodeList accounts={nodes} onOpen={(node) => void navigate({ to: "/nodes/$node/overview", params: { node } })} selection={selecting ? { chosen, choose, query } : undefined} />
+      {chosen.size > 0 && (
+        <div role="region" aria-label={selectedCount(chosen.size)} className="sticky bottom-0 z-10 -mx-1 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80" data-testid="nodes-selection-bar">
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
+            <span role="status" className="text-sm font-medium">{selectedCount(chosen.size)}</span>
+            <Button size="sm" variant="ghost" onClick={() => setChosen(new Set())} className="pointer-coarse:min-h-11" data-testid="nodes-clear-selection">{CLEAR_SELECTION}</Button>
+            <div className="ml-auto flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={(event) => start("setting", event.currentTarget)} className="pointer-coarse:min-h-11" data-testid="nodes-apply-setting">{APPLY_SETTING}</Button>
+              <Button size="sm" variant="outline" onClick={(event) => start("strategy", event.currentTarget)} className="pointer-coarse:min-h-11" data-testid="nodes-apply-strategy">{APPLY_STRATEGY}</Button>
+            </div>
+          </div>
+        </div>
+      )}
+      {applying && <BulkApply key={applying} start={applying} preset={[...chosen]} open={open} onOpenChange={setOpen} opener={opener} />}
     </>
   )
 }

@@ -113,6 +113,8 @@ export interface PoolPatch {
   strategy?: Strategy
   switch_below?: number
   prefer_below?: number
+  /** The windows the thresholds watch, null for every window. */
+  windows?: string[] | null
   /** Every account whose place can change, first to last. */
   order?: string[]
   fallback?: Record<string, boolean>

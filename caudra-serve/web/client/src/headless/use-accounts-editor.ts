@@ -15,6 +15,7 @@ import {
   type AccountsFailure,
   type PoolDraft,
 } from "@/accounts/pool"
+import { strategyValues, type StrategyValues } from "@/bulk/apply"
 import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 
@@ -33,6 +34,8 @@ export interface AccountsEditor {
   saving: boolean
   failure: AccountsFailure | null
   notice: string | null
+  /** How Auto chose for each provider saved from this page before its last save, which tells other nodes still on it apart. */
+  previous: Readonly<Record<string, StrategyValues>>
   save: () => Promise<void>
   /** Drops every edit. */
   discard: () => void
@@ -56,6 +59,7 @@ export function useAccountsEditor(node: NodeId, accounts: Accounts | null, reloa
   const [saving, setSaving] = useState(false)
   const [failure, setFailure] = useState<AccountsFailure | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [previous, setPrevious] = useState<Readonly<Record<string, StrategyValues>>>({})
 
   const read = accounts?.revision
   const editing = Object.keys(drafts).length > 0 || acrossDraft !== null
@@ -118,6 +122,7 @@ export function useAccountsEditor(node: NodeId, accounts: Accounts | null, reloa
     try {
       for (const { provider, draft: sent, patch } of patches) {
         const changed = await writer.change(node, provider.provider, current, patch)
+        setPrevious((held) => ({ ...held, [provider.provider]: strategyValues(provider) }))
         current = changed.revision
         done.push(provider.name)
         wrote = true
@@ -153,6 +158,7 @@ export function useAccountsEditor(node: NodeId, accounts: Accounts | null, reloa
     saving,
     failure,
     notice,
+    previous,
     save,
     discard,
     reload: () => {

@@ -20,6 +20,7 @@
   "hub-accounts": "serve#hub-accounts",
   "hub-models": "serve#hub-models",
   "hub-assignments": "serve#managing-nodes-in-bulk",
+  "bulk-apply": "serve#applying-a-setting-to-many-nodes",
   "node-settings": "serve#node-settings",
   "node-models": "serve#node-models",
   "decision-endpoints": "providers#decision-endpoints",

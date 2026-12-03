@@ -1,5 +1,5 @@
-import { useId, type ReactNode } from "react"
-import { ArrowRightIcon, LockIcon, PinIcon } from "lucide-react"
+import { useId, useRef, useState, type ReactNode } from "react"
+import { ArrowRightIcon, LockIcon, PinIcon, Share2Icon } from "lucide-react"
 
 import { STRATEGIES, type Account, type Accounts, type ProviderAccounts } from "@/accounts/api"
 import {
@@ -30,9 +30,11 @@ import {
   type PoolDraft,
 } from "@/accounts/pool"
 import { accountName, accountStates, readingAge } from "@/accounts/usage"
+import { strategyOperation } from "@/bulk/apply"
 import { useAccountsEditor, type AccountsEditor } from "@/headless/use-accounts-editor"
-import type { NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { QuotaWindowRow } from "#web/accounts/quota-bar"
+import { APPLY_TO_OTHERS, BulkApply } from "#web/bulk/bulk-apply"
 import { ReorderList } from "#web/accounts/reorder-list"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
@@ -48,6 +50,7 @@ import { Switch } from "#web/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
 import { DISCARD, RELOAD, SAVE, unsaved } from "#web/settings/settings-page"
+import { listedNodes, useApp } from "@/store"
 
 export const PINNED = "Pinned"
 export const SELECTION = "Selection"
@@ -58,6 +61,8 @@ export const ORDER = "Order"
 export const ACROSS = "Across providers"
 export const ACROSS_ORDER = "Providers to move across"
 export const THRESHOLD_SLIDER = "Thresholds"
+export const SAVE_BEFORE_APPLYING = "Save or discard your changes first. Pins and account order stay as each node has them."
+export const APPLY_STRATEGY_DETAIL = "Copies how Auto chooses and when a conversation moves. Pins and account order stay as each node has them."
 const MAX_PERCENT = 100
 const STATE_TONES: Record<Account["state"], PillTone> = { healthy: "ok", low: "warn", spent: "error", signed_out: "muted", hub_unreachable: "warn" }
 const SEGMENT = "px-3 text-muted-foreground data-[state=on]:bg-primary data-[state=on]:text-primary-foreground pointer-coarse:min-h-11"
@@ -85,7 +90,7 @@ export function AccountPools({ node, accounts, reload }: { node: NodeId; account
   return (
     <div className="flex flex-col gap-4" data-testid="account-pools">
       <fieldset disabled={editor.saving} aria-busy={editor.saving} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
-        {accounts.providers.map((provider) => <PoolCard key={provider.provider} provider={provider} editor={editor} />)}
+        {accounts.providers.map((provider) => <PoolCard key={provider.provider} node={node} provider={provider} editor={editor} />)}
         {accounts.providers.length > 1 && <AcrossCard accounts={accounts} editor={editor} />}
       </fieldset>
       <SaveBar editor={editor} />
@@ -93,7 +98,7 @@ export function AccountPools({ node, accounts, reload }: { node: NodeId; account
   )
 }
 
-function PoolCard({ provider, editor }: { provider: ProviderAccounts; editor: AccountsEditor }) {
+function PoolCard({ node, provider, editor }: { node: NodeId; provider: ProviderAccounts; editor: AccountsEditor }) {
   const draft = editor.draft(provider)
   const edit = (change: Partial<PoolDraft>) => editor.edit(provider, change)
   const ids = useId()
@@ -199,8 +204,29 @@ function PoolCard({ provider, editor }: { provider: ProviderAccounts; editor: Ac
             </ul>
           )}
         </Group>
+        <ApplyToOthers node={node} provider={provider} editor={editor} />
       </CardContent>
     </Card>
+  )
+}
+
+/** Copies the provider's strategy and thresholds, as saved, to other nodes. Shown once another node is paired. */
+function ApplyToOthers({ node, provider, editor }: { node: NodeId; provider: ProviderAccounts; editor: AccountsEditor }) {
+  const others = useApp((state) => node !== SELF_NODE || listedNodes(state).some((listed) => listed.kind === "remote" && listed.revoked_at === null))
+  const [open, setOpen] = useState(false)
+  const opener = useRef<HTMLButtonElement>(null)
+  const id = useId()
+  if (!others) return null
+  const unsavedHere = editor.changes > 0
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+      <p id={id} className="min-w-0 flex-1 basis-48 text-xs text-muted-foreground">{unsavedHere ? SAVE_BEFORE_APPLYING : APPLY_STRATEGY_DETAIL}</p>
+      <Button ref={opener} size="sm" variant="outline" disabled={unsavedHere} aria-describedby={id} onClick={() => setOpen(true)} className="pointer-coarse:min-h-11" data-testid="strategy-apply-others">
+        <Share2Icon />
+        {APPLY_TO_OTHERS}
+      </Button>
+      <BulkApply start={strategyOperation(node, provider, editor.previous[provider.provider])} open={open} onOpenChange={setOpen} opener={opener} />
+    </div>
   )
 }
 
