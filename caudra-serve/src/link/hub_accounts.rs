@@ -65,27 +65,27 @@ const HUB_ACCOUNTS_LIMIT: usize = 1024 * 1024;
 const SHARED_WARNING_PROVIDER: &str = "anthropic";
 const COPILOT_SHARED_WARNING: &str = "This Copilot account is lent to more than one node, so every one of them uses the same GitHub Copilot subscription. GitHub may count that as account sharing.";
 const NO_NODE: &str = "No node with this id is paired with this server";
-const NO_NODE_KIND: &str = "unknown_node";
+pub(super) const NO_NODE_KIND: &str = "unknown_node";
 const REVISION_REQUIRED: &str = "Send the ETag the list was read with in If-Match";
 const STALE: &str = "The node's hub accounts changed since they were read. Read them again";
 const INVALID_BODY: &str = "Send {\"assigned\": [{\"provider\": ..., \"account\": ...}]}";
 const INVALID_BODY_KIND: &str = "invalid_body";
 const UNKNOWN_ACCOUNT: &str = "The hub stores no account by that name";
-const UNKNOWN_ACCOUNT_KIND: &str = "unknown_account";
+pub(super) const UNKNOWN_ACCOUNT_KIND: &str = "unknown_account";
 const UNREADABLE: &str = "The hub could not read its accounts; see the server's log";
 const UNREADABLE_KIND: &str = "unreadable";
 const NOT_MANAGING: &str = "This hub does not manage the node, so it lends it no accounts";
-const NOT_MANAGING_KIND: &str = "not_managing";
+pub(super) const NOT_MANAGING_KIND: &str = "not_managing";
 const NOT_LEASABLE: &str = "This server lends a Copilot account only when its own GitHub sign-in got the token. Sign in to GitHub again on this server to lend this one";
-const NOT_LEASABLE_KIND: &str = "not_leasable";
+pub(super) const NOT_LEASABLE_KIND: &str = "not_leasable";
 const NOT_EXPORTABLE: &str = "This server keeps this custom provider's definition to itself, as its name, base URL, or models read a variable or a file, or its base URL is not one a node takes. Change it in providers.toml to lend its accounts";
 /// What [`unlendable`] says of a Copilot token the hub's own GitHub
 /// sign-in did not get.
 const UNLENDABLE_TOKEN: &str = "token_origin";
 const UNKNOWN_ENDPOINT: &str = "The hub has no model endpoint by that name";
-const UNKNOWN_ENDPOINT_KIND: &str = "unknown_endpoint";
+pub(super) const UNKNOWN_ENDPOINT_KIND: &str = "unknown_endpoint";
 const TOO_MANY: &str = "The list must fit in one link message. Assign fewer accounts";
-const TOO_MANY_KIND: &str = "too_many_accounts";
+pub(super) const TOO_MANY_KIND: &str = "too_many_accounts";
 const LIMIT_FIELD: &str = "limit_bytes";
 pub(crate) const LEASE_NOT_ASSIGNED: &str = "not_assigned";
 pub(crate) const LEASE_NOT_MANAGING: &str = "not_managing";
@@ -172,6 +172,44 @@ fn give(stored: &mut Stored, id: &str, tenure: Option<&Locator>, change: impl Fn
     if !given.assigned.is_empty() || !given.endpoints.is_empty() {
         stored.nodes.insert(id.to_owned(), given);
     }
+}
+
+/// What one node may use of the hub's in the tenure the hub manages it in
+/// now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub accounts: Vec<Assignment>,
+    pub endpoints: Vec<EndpointAssignment>,
+}
+
+impl Held {
+    fn sorted(mut self) -> Self {
+        self.accounts.sort();
+        self.accounts.dedup();
+        self.endpoints.sort();
+        self.endpoints.dedup();
+        self
+    }
+}
+
+/// What each node `tenures` names holds in `stored`, of what it was given
+/// in that tenure, nothing for the rest.
+fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
+    tenures
+        .iter()
+        .map(|(id, tenure)| {
+            let held = stored
+                .nodes
+                .get(id)
+                .filter(|given| given.tenure == *tenure)
+                .map(|given| Held {
+                    accounts: given.assigned.clone(),
+                    endpoints: given.endpoints.clone(),
+                })
+                .unwrap_or_default();
+            (id.clone(), held.sorted())
+        })
+        .collect()
 }
 
 /// The hub's custom providers and model endpoints a node last refused.
@@ -297,7 +335,11 @@ impl HubAccountsStore {
 
     /// The accounts each node holds a lease of at `now_ms`, of those lent
     /// in the tenure `tenures` names.
-    fn borrowed(&self, tenures: &Tenures, now_ms: u64) -> BTreeMap<String, Vec<Assignment>> {
+    pub(super) fn borrowed(
+        &self,
+        tenures: &Tenures,
+        now_ms: u64,
+    ) -> BTreeMap<String, Vec<Assignment>> {
         let mut grants = self.grants();
         grants.retain(|_, grant| grant.until_ms > now_ms);
         let mut borrowed: BTreeMap<String, Vec<Assignment>> = BTreeMap::new();
@@ -548,15 +590,73 @@ impl HubAccountsStore {
             Some(())
         })?;
         if saved.is_some() {
-            self.moved_on(id);
-            self.readings
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|(node, held), _| node != id || assigned.contains(held));
-            self.grants()
-                .retain(|(node, held), _| node != id || assigned.contains(held));
+            self.settle(id, &assigned);
         }
         Ok(saved)
+    }
+
+    /// Moves node `id` on after its accounts became `assigned`, dropping
+    /// the readings and leases of those it lost.
+    fn settle(&self, id: &str, assigned: &[Assignment]) {
+        self.moved_on(id);
+        self.readings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(node, held), _| node != id || assigned.contains(held));
+        self.grants()
+            .retain(|(node, held), _| node != id || assigned.contains(held));
+    }
+
+    /// The store's revision and what each node `tenures` names holds now.
+    pub(super) fn held(
+        &self,
+        tenures: &Tenures,
+    ) -> Result<(u64, BTreeMap<String, Held>), StoreError> {
+        let stored = self.read()?;
+        Ok((stored.revision, held_in(&stored, tenures)))
+    }
+
+    /// Changes what the nodes `tenures` names hold, as `change` makes of
+    /// it, in one save while the store is still at `expected`. `change`
+    /// runs again should another process save first. Answers the revision
+    /// saved, `expected` when `change` changed nothing, `None` when the
+    /// store moved on.
+    pub(super) fn change_held(
+        &self,
+        expected: u64,
+        tenures: &Tenures,
+        mut change: impl FnMut(&mut BTreeMap<String, Held>),
+    ) -> Result<Option<u64>, StoreError> {
+        let mut stale = false;
+        let mut moved = BTreeMap::new();
+        let saved = self.update(|stored| {
+            moved.clear();
+            stale = stored.revision != expected;
+            if stale {
+                return None;
+            }
+            let before = held_in(stored, tenures);
+            let mut after = before.clone();
+            change(&mut after);
+            for (id, held) in after {
+                let held = held.sorted();
+                if before.get(&id).is_some_and(|was| *was != held) {
+                    give(stored, &id, tenures.get(&id), |given| {
+                        given.assigned = held.accounts.clone();
+                        given.endpoints = held.endpoints.clone();
+                    });
+                    moved.insert(id, held.accounts);
+                }
+            }
+            (!moved.is_empty()).then_some(())
+        })?;
+        if stale {
+            return Ok(None);
+        }
+        for (id, accounts) in &moved {
+            self.settle(id, accounts);
+        }
+        Ok(Some(saved.unwrap_or(expected)))
     }
 
     /// Replaces node `id`'s model endpoints with `endpoints`, given in
@@ -732,7 +832,7 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
 /// Why the hub may not lend `account`: a Copilot token its own GitHub
 /// sign-in did not get, or a custom provider whose definition may not
 /// leave the hub. `None` when it may.
-fn unlendable(account: &VaultAccount, exports: &Exports) -> Option<&'static str> {
+pub(super) fn unlendable(account: &VaultAccount, exports: &Exports) -> Option<&'static str> {
     if account.leasable {
         exports.refusal(&account.provider)
     } else {
@@ -1016,6 +1116,10 @@ pub(crate) struct FleetAccount {
     pub thresholds: Thresholds,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// What the user must know before this consumer subscription is lent
+    /// to more than one node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharing_warning: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1058,6 +1162,10 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                         .then(|| quota.reading(&key, now_ms)),
                     thresholds: thresholds(&config, &account.provider),
                     base_url: base_url(&exports, &account.provider),
+                    sharing_warning: (account.kind == HubAccountKind::Subscription)
+                        .then(|| shared_subscription_warning(&account.provider))
+                        .flatten()
+                        .map(str::to_owned),
                     leasable: unlendable.is_none(),
                     unlendable: unlendable.map(str::to_owned),
                     provider: account.provider,

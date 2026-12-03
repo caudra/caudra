@@ -12,6 +12,7 @@ mod dial;
 mod directory;
 mod headless;
 mod hub_accounts;
+mod hub_assignments;
 mod hub_endpoints;
 mod hub_leases;
 mod hub_providers;

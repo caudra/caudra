@@ -129,6 +129,23 @@ impl EndpointExports {
         (endpoint.keyed != held.keyless).then_some((endpoint, digest.as_deref()))
     }
 
+    /// Whether `class`'s endpoint `name` may leave the hub, and keyed, or
+    /// why it stays; `None` when the hub defines no such endpoint.
+    pub(super) fn offered(
+        &self,
+        class: ModelClass,
+        name: &str,
+    ) -> Option<Result<bool, &'static str>> {
+        let exported = self.0.get(&(class, name.to_owned()))?;
+        Some(
+            exported
+                .lent
+                .as_ref()
+                .map(|(endpoint, _)| endpoint.keyed)
+                .map_err(|code| *code),
+        )
+    }
+
     /// The definitions a node gets for each of `held` it may use now.
     pub(super) fn lendable_all(&self, held: &[EndpointAssignment]) -> Vec<HubEndpoint> {
         held.iter()

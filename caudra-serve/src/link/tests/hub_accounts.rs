@@ -56,13 +56,13 @@ use crate::manage::accounts::{ACCOUNTS_REFRESH_PATH, AccountSource, ProviderPool
 use crate::test_logs::{LogCapture, capture_logs};
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
 
-const SUBSCRIPTION_PROVIDER: &str = "anthropic";
-const KEY_PROVIDER: &str = "openrouter";
-const WORK: &str = "work";
-const SPARE: &str = "spare";
-const ACCESS: &str = "sk-ant-oat-canary-access";
-const REFRESH: &str = "sk-ant-ort-canary-refresh";
-const KEY: &str = "sk-or-canary-key";
+pub(super) const SUBSCRIPTION_PROVIDER: &str = "anthropic";
+pub(super) const KEY_PROVIDER: &str = "openrouter";
+pub(super) const WORK: &str = "work";
+pub(super) const SPARE: &str = "spare";
+pub(super) const ACCESS: &str = "sk-ant-oat-canary-access";
+pub(super) const REFRESH: &str = "sk-ant-ort-canary-refresh";
+pub(super) const KEY: &str = "sk-or-canary-key";
 const CREATED_AT: u64 = 1_767_225_600_000;
 const STALE_REVISION: &str = "\"41\"";
 const ACCOUNTS_FIELD: &str = "accounts";
@@ -117,12 +117,12 @@ const NEVER_SET: &str = "the node's pins stayed busy";
 const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
 const NEVER_ROTATED: &str = "the node never held the hub's new key";
 const NEVER_TOLD: &str = "the node never heard its whole list";
-const DEFINED: &str = "ninfer";
+pub(super) const DEFINED: &str = "ninfer";
 const DEFINED_PROTOCOL: &str = "openai";
-const DEFINED_URL: &str = "https://ninfer.example.com/v1";
+pub(super) const DEFINED_URL: &str = "https://ninfer.example.com/v1";
 const UNSAFE_URL: &str = "https://ninfer.example.com/v1?key=sk";
 const KEYLESS_KIND: &str = "keyless";
-const KEYLESS_ACCOUNT: &str = "default";
+pub(super) const KEYLESS_ACCOUNT: &str = "default";
 const BASE_URL_FIELD: &str = "base_url";
 const REFUSED_FIELD: &str = "refused";
 const NEVER_REFUSED: &str = "the hub never showed the node's refusal";
@@ -159,7 +159,7 @@ fn path(id: &str) -> String {
     format!("/api/nodes/{id}/hub-accounts")
 }
 
-fn store(rig: &Rig, provider: &str, name: &str, secret: StoredSecret) {
+pub(super) fn store(rig: &Rig, provider: &str, name: &str, secret: StoredSecret) {
     save_account(
         &rig.hub.state_dir,
         &AccountId::new(provider, AccountName::new(name).unwrap()),
@@ -172,7 +172,7 @@ fn store(rig: &Rig, provider: &str, name: &str, secret: StoredSecret) {
     .unwrap();
 }
 
-fn vault(rig: &Rig) {
+pub(super) fn vault(rig: &Rig) {
     store(
         rig,
         SUBSCRIPTION_PROVIDER,
@@ -196,7 +196,7 @@ fn vault(rig: &Rig) {
     );
 }
 
-fn key(key: &str) -> StoredSecret {
+pub(super) fn key(key: &str) -> StoredSecret {
     StoredSecret::ApiKey(ProviderCredentials {
         api_key: key.into(),
         host: None,
@@ -232,7 +232,7 @@ pub(super) fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, manag
 }
 
 /// A hub that manages a node it linked with.
-fn managed(node: TestNode) -> Linked {
+pub(super) fn managed(node: TestNode) -> Linked {
     let linked = Linked::start_with(node);
     manage(&linked.rig, &linked.node, &linked.open);
     linked
@@ -244,13 +244,13 @@ fn managers_of(linked: &Linked) -> Managers {
     Arc::new(HubTrust::open(&linked.node.root().canonicalize().unwrap()).unwrap())
 }
 
-fn read(rig: &Rig, id: &str) -> Reply {
+pub(super) fn read(rig: &Rig, id: &str) -> Reply {
     rig.hub.send(Method::GET, &path(id), |request| {
         request.bearer_auth(&rig.token)
     })
 }
 
-fn put(rig: &Rig, id: &str, revision: Option<&str>, assigned: Value) -> Reply {
+pub(super) fn put(rig: &Rig, id: &str, revision: Option<&str>, assigned: Value) -> Reply {
     rig.hub.send(Method::PUT, &path(id), |request| {
         let request = request
             .bearer_auth(&rig.token)
@@ -262,7 +262,7 @@ fn put(rig: &Rig, id: &str, revision: Option<&str>, assigned: Value) -> Reply {
     })
 }
 
-fn etag(reply: &Reply) -> String {
+pub(super) fn etag(reply: &Reply) -> String {
     let body: Value = serde_json::from_str(&reply.body).unwrap();
     format!("\"{}\"", body[REVISION_FIELD].as_str().unwrap())
 }
@@ -283,7 +283,7 @@ fn assigned(reply: &Reply) -> Vec<(String, String)> {
         .collect()
 }
 
-fn work() -> Value {
+pub(super) fn work() -> Value {
     json!([{ "provider": SUBSCRIPTION_PROVIDER, "account": WORK }])
 }
 
@@ -375,20 +375,20 @@ fn warnings(listing: &Value) -> Vec<&str> {
 }
 
 /// The hub's id, as the node pinned it.
-fn hub_id(linked: &Linked) -> String {
+pub(super) fn hub_id(linked: &Linked) -> String {
     linked.node.trust.list().unwrap().pop().unwrap().id
 }
 
-fn leases(linked: &Linked) -> Arc<HubLeases> {
+pub(super) fn leases(linked: &Linked) -> Arc<HubLeases> {
     Arc::clone(linked.node.store.as_ref().unwrap().hub_leases())
 }
 
-fn work_name() -> AccountName {
+pub(super) fn work_name() -> AccountName {
     AccountName::new(WORK).unwrap()
 }
 
 /// Gives the node `work` and waits until it holds the hub's lease.
-fn leased() -> Linked {
+pub(super) fn leased() -> Linked {
     let linked = managed(TestNode::local(Arc::default()).with_store());
     vault(&linked.rig);
     let listed = read(&linked.rig, &linked.id);
@@ -1380,7 +1380,7 @@ fn a_node_too_slow_to_start_reading_is_audited_as_a_timeout() {
     assert!(line.contains(&device), "{line}");
 }
 
-fn add_provider(rig: &Rig, base_url: &str) -> Reply {
+pub(super) fn add_provider(rig: &Rig, base_url: &str) -> Reply {
     rig.send(
         Method::POST,
         HUB_PROVIDERS_PATH,
@@ -1437,7 +1437,7 @@ fn a_hub_shows_which_custom_provider_a_node_refused() {
     println!("{OWN_CONFIG_DONE}");
 }
 
-fn keyless_default() -> Value {
+pub(super) fn keyless_default() -> Value {
     json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT, "keyless": true }])
 }
 

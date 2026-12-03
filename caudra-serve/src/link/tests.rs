@@ -2421,6 +2421,7 @@ mod connect;
 mod directory;
 mod headless;
 mod hub_accounts;
+mod hub_assignments;
 mod hub_endpoints;
 mod limits;
 #[cfg(unix)]
