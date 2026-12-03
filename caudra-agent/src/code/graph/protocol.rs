@@ -130,6 +130,108 @@ pub enum Read {
     Batches(Window),
     Attachment(Attach),
     Resolve(Resolve),
+    Queue(Queue),
+}
+
+/// The review queue: objects, links and claims whose latest status is `proposed`, in the order
+/// they were received, of `kinds` only when it names any and of `targets` only when it names
+/// any.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Queue {
+    pub kinds: Vec<Reviewable>,
+    pub targets: Vec<String>,
+    pub window: Window,
+}
+
+/// The kinds of record a review gives a status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reviewable {
+    Object,
+    Link,
+    Claim,
+}
+
+/// A page of the queue, and how many of each kind wait in all.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pending {
+    pub page: Page<Entry>,
+    pub counts: QueueCounts,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueCounts {
+    pub objects: usize,
+    pub links: usize,
+    pub claims: usize,
+}
+
+/// A record waiting for review, with what a reviewer reads to decide on it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub target: String,
+    pub kind: Reviewable,
+    pub record: Json,
+    /// A link's type, or a claim's predicate.
+    pub predicate: Option<Named>,
+    /// A link's endpoints, or a claim's subject and the object it names.
+    pub ends: Vec<Node>,
+    /// The source a claim cites, or the one a link's first quote names, with that quote.
+    pub source: Option<Json>,
+    pub quote: Option<String>,
+    pub proposed_at: Option<String>,
+    pub proposed_by: Option<String>,
+    /// Why it was proposed or reopened, from its latest review.
+    pub reason: Option<String>,
+    /// For an object, the objects outside the queue whose label or an alias equals its label,
+    /// normalised.
+    pub namesakes: Vec<Node>,
+    pub suggestion: Option<Suggestion>,
+    /// The reviews of it, oldest first.
+    pub reviews: Vec<String>,
+}
+
+/// What a decision model answered about an entry. It decides nothing: the entry stays proposed
+/// until someone reviews it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Judgement {
+    /// `same` or `different` for a namesake, `supports`, `reversed` or `unrelated` for a quote,
+    /// or the link type id a link's quote reads as, else `none`.
+    pub answer: String,
+    /// The review the answer points to, if any.
+    pub verdict: Option<Verdict>,
+    pub confidence: f64,
+    pub model: Option<String>,
+    /// The record it was compared with: the namesake, or the link type the quote reads as.
+    pub about: Option<String>,
+}
+
+/// A judgement as the file keeps it, in the review record `review`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Suggestion {
+    pub review: String,
+    #[serde(flatten)]
+    pub judgement: Judgement,
+}
+
+/// What a screening kept: the file's SHA-256 once it wrote, the reviews that keep the
+/// judgements, and the entries the model gave no answer for in time, which wait without one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Screened {
+    pub sha256: Option<String>,
+    pub suggestions: Vec<String>,
+    pub unanswered: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Accept,
+    Reject,
+    Dispute,
+    /// Back to `proposed`, into the queue.
+    Reopen,
 }
 
 /// The objects the view shows that `label` may name, best first. `type` keeps only objects of
@@ -428,6 +530,7 @@ pub enum Answer {
     Attachment(Attachment),
     Changes(Changes),
     Resolved(Resolution),
+    Queue(Pending),
     #[cfg(debug_assertions)]
     Pid(u32),
 }
@@ -859,6 +962,33 @@ pub struct Proposed {
     /// The review records that queue them, one per object, link or claim written.
     pub queued: Vec<String>,
     /// Records the file already held with the same content, which nothing was added for.
+    pub unchanged: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Statuses for queued records, made against the file `base`. Each is a new `review` record,
+/// so a later review can reverse it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Review {
+    pub base: String,
+    pub decisions: Vec<Decision>,
+    pub writer: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub target: String,
+    pub verdict: Verdict,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reviewed {
+    pub sha256: String,
+    /// The review records written, in the decisions' order.
+    pub written: Vec<String>,
+    /// Targets that already had the status asked, which nothing was written for.
     pub unchanged: Vec<String>,
     pub warnings: Vec<String>,
 }

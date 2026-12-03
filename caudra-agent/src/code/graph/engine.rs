@@ -36,7 +36,8 @@ use super::protocol::{
     Step, View, Way, Window,
 };
 use super::{
-    GraphError, attachment, browse, parse, record_json, resolution, sha256, value_json, value_of,
+    GraphError, attachment, browse, parse, queue, record_json, resolution, sha256, value_json,
+    value_of,
 };
 use crate::engine::frame::{self, Layout, MAGIC_START};
 use crate::engine::session::{self, Answered, SessionEngine};
@@ -267,6 +268,7 @@ fn answer(state: &Loaded, read: Read, query_time: Duration) -> Result<Answer, Gr
         Read::Batches(window) => browse::batches(state, &window),
         Read::Attachment(request) => attachment::attachment(state, &request),
         Read::Resolve(request) => resolution::resolve_label(state, &request),
+        Read::Queue(request) => queue::queue(state, &request),
     }
 }
 

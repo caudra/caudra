@@ -616,3 +616,210 @@ fn the_least_recently_used_engine_makes_room_for_another() {
     assert!(!graphs.is_loaded(&first));
     assert!(graphs.is_loaded(&second));
 }
+
+fn queued(graph: &Graph) -> protocol::Pending {
+    match smol::block_on(graph.read(Read::Queue(protocol::Queue::default()), never())) {
+        Ok(Answer::Queue(pending)) => pending,
+        other => panic!("not a queue: {other:?}"),
+    }
+}
+
+fn review(
+    graph: &Graph,
+    base: &str,
+    target: &str,
+    verdict: protocol::Verdict,
+) -> Result<protocol::Reviewed, GraphError> {
+    let review = protocol::Review {
+        base: base.to_owned(),
+        decisions: vec![protocol::Decision {
+            target: target.to_owned(),
+            verdict,
+            reason: None,
+        }],
+        writer: WRITER.to_owned(),
+    };
+    smol::block_on(graph.review(review, never()))
+}
+
+#[test]
+fn a_reviewed_entry_leaves_the_queue_and_a_reopen_brings_it_back() {
+    let directory = TempDir::new().unwrap();
+    let path = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let graphs = registry(BUDGET, FakeClock::new());
+    let graph = smol::block_on(graphs.open(&path)).unwrap();
+    let proposed = propose(&graph, graph.sha256()).unwrap();
+    let dan = proposed.written[0].as_str();
+
+    let accepted = review(&graph, &proposed.sha256, dan, protocol::Verdict::Accept).unwrap();
+    let emptied = queued(&graph).page.total;
+    let reopened = review(&graph, &accepted.sha256, dan, protocol::Verdict::Reopen).unwrap();
+
+    assert_eq!(queued(&graph).page.items[0].reviews.len(), 3);
+    assert_eq!(emptied, 0);
+    assert_eq!(reopened.sha256, sha256(&fs::read(&path).unwrap()));
+    assert!(matches!(
+        review(&graph, &proposed.sha256, dan, protocol::Verdict::Reject),
+        Err(GraphError::StaleBase { .. })
+    ));
+}
+
+mod screening {
+    use async_trait::async_trait;
+    use caudra_config::decisions::{
+        DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig,
+    };
+    use caudra_decision::{
+        Answer as DecisionAnswer, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest,
+        DecisionResponse, Usage,
+    };
+    use caudra_storage::StateDir;
+
+    use super::super::screening::{SAME, Screener};
+    use super::*;
+    use crate::CancelToken;
+    use crate::decisions::{DecisionContext, Decisions};
+
+    const MODEL: &str = "screening-model";
+    const BASE_URL: &str = "http://127.0.0.1:1";
+    const CONFIDENCE: f64 = 0.8;
+    /// Ada's label written another way, so the proposal is new but has her as a namesake.
+    const ADA_AGAIN: &str = "ADA";
+
+    /// Answers every choice with `answer`, or gives no answer in time without one.
+    struct Judge {
+        answer: Option<&'static str>,
+    }
+
+    #[async_trait]
+    impl DecisionEngine for Judge {
+        async fn decide(
+            &self,
+            request: &DecisionRequest,
+            _deadline: Instant,
+        ) -> Result<DecisionResponse, DecisionError> {
+            let answer = self.answer.ok_or(DecisionError::Timeout)?;
+            let answers = request
+                .questions
+                .iter()
+                .map(|(id, question)| {
+                    let criteria = question.criteria.clone().unwrap_or_default();
+                    let options = criteria.as_object().unwrap().keys().cloned();
+                    let choice = ChoiceAnswer {
+                        choice: answer.to_owned(),
+                        probabilities: options
+                            .map(|option| {
+                                let chosen = f64::from(u8::from(option == answer));
+                                (option, chosen)
+                            })
+                            .collect(),
+                        confidence: CONFIDENCE,
+                    };
+                    (id.clone(), DecisionAnswer::Choice(choice))
+                })
+                .collect();
+            Ok(DecisionResponse {
+                model: MODEL.to_owned(),
+                answers,
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                },
+                cache_hit: false,
+            })
+        }
+    }
+
+    fn screener(directory: &TempDir, answer: Option<&'static str>) -> Screener {
+        let config = DecisionsConfig {
+            endpoint: Some(DecisionEndpoint::new(
+                DecisionProtocol::TypeSafe.as_str(),
+                DecisionProtocol::TypeSafe,
+                BASE_URL.parse().unwrap(),
+            )),
+            features: DecisionFeatures::OFF,
+            ..Default::default()
+        };
+        let state = StateDir::from_path(directory.path().join("state"));
+        Screener {
+            decisions: Decisions::with_engine(config, &state, Judge { answer }).unwrap(),
+            context: DecisionContext {
+                project: None,
+                meta: Json::Null,
+            },
+            cancel: CancelToken::none(),
+        }
+    }
+
+    /// A graph holding a proposed object with Ada as its namesake, and that object's id.
+    fn proposed_namesake(directory: &TempDir) -> (Graph, String) {
+        let path = graph_file(directory, GRAPH_FILE, GRAPH);
+        let graphs = registry(BUDGET, FakeClock::new());
+        let graph = smol::block_on(graphs.open(&path)).unwrap();
+        let Json::Object(fields) = json!({"label": ADA_AGAIN, "types": [PERSON]}) else {
+            unreachable!("an object literal");
+        };
+        let propose = protocol::Propose {
+            base: graph.sha256().to_owned(),
+            records: vec![protocol::Proposal {
+                kind: protocol::ProposalKind::Object,
+                id: None,
+                fields,
+            }],
+            texts: Default::default(),
+            reason: None,
+            writer: WRITER.to_owned(),
+        };
+        let proposed = smol::block_on(graph.propose(propose, never())).unwrap();
+        (graph, proposed.written[0].clone())
+    }
+
+    #[test]
+    fn a_judgement_is_kept_as_a_suggestion_and_the_entry_stays_queued() {
+        let directory = TempDir::new().unwrap();
+        let (graph, target) = proposed_namesake(&directory);
+        let screener = screener(&directory, Some(SAME));
+
+        let screened =
+            smol::block_on(screener.screen(&graph, vec![target.clone()], never())).unwrap();
+        let again = smol::block_on(screener.screen(&graph, vec![target.clone()], never())).unwrap();
+
+        let pending = queued(&graph);
+        let entry = &pending.page.items[0];
+        assert_eq!(entry.target, target);
+        let suggestion = entry.suggestion.as_ref().unwrap();
+        assert_eq!(screened.suggestions, [suggestion.review.as_str()]);
+        assert_eq!(
+            suggestion.judgement,
+            protocol::Judgement {
+                answer: SAME.to_owned(),
+                verdict: Some(protocol::Verdict::Reject),
+                confidence: CONFIDENCE,
+                model: Some(MODEL.to_owned()),
+                about: Some(ADA.to_owned()),
+            }
+        );
+        assert_eq!(again, protocol::Screened::default());
+    }
+
+    #[test]
+    fn an_entry_without_an_answer_in_time_stays_queued_without_a_judgement() {
+        let directory = TempDir::new().unwrap();
+        let (graph, target) = proposed_namesake(&directory);
+        let before = fs::read(graph.path()).unwrap();
+
+        let screened = smol::block_on(screener(&directory, None).screen(
+            &graph,
+            vec![target.clone()],
+            never(),
+        ))
+        .unwrap();
+
+        assert_eq!(screened.unanswered, [target]);
+        assert_eq!(screened.sha256, None);
+        assert_eq!(fs::read(graph.path()).unwrap(), before);
+        assert_eq!(queued(&graph).page.items[0].suggestion, None);
+    }
+}

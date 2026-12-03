@@ -39,8 +39,11 @@ use tracing::{info, warn};
 use super::engine::{GraphEngine, LIMITS, MAX_ENGINES, memory_for};
 #[cfg(debug_assertions)]
 use super::protocol::Probe;
-use super::protocol::{Answer, Identity, Patch, Patched, Propose, Proposed, Read, Request, Window};
-use super::{GraphError, parse, patch, proposal, sha256};
+use super::protocol::{
+    Answer, Identity, Judgement, Patch, Patched, Propose, Proposed, Read, Request, Review,
+    Reviewed, Window,
+};
+use super::{GraphError, parse, patch, proposal, review, sha256};
 use crate::engine::session::{Launch, Session, SessionLimits};
 use crate::engine::{MEBIBYTE, frame};
 
@@ -437,7 +440,7 @@ impl Graphs {
     fn change<T>(
         &self,
         graph: &Graph,
-        base: &str,
+        base: Option<&str>,
         change: impl FnOnce(&Document, Moment) -> Result<(Document, T), GraphError>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Wrote<T>, GraphError> {
@@ -448,17 +451,19 @@ impl Graphs {
     }
 
     /// Changes the file only while it still hashes to `base`, the version the change was made
-    /// against, and only to a document that validates no worse.
+    /// against, when one is given, and only to a document that validates no worse.
     fn write<T>(
         &self,
         checkout: &mut Checkout,
-        base: &str,
+        base: Option<&str>,
         change: impl FnOnce(&Document, Moment) -> Result<(Document, T), GraphError>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Wrote<T>, GraphError> {
         let bytes = read(&checkout.path)?;
         let current = sha256(&bytes);
-        if current != base {
+        if let Some(base) = base
+            && current != base
+        {
             return Err(stale_base(base, current));
         }
         let document = parse(&bytes)?;
@@ -474,7 +479,7 @@ impl Graphs {
             self.replace(&checkout.path, &next, &bytes, stop)
                 .map_err(|error| match error {
                     SaveError::Stale(_) => match read(&checkout.path) {
-                        Ok(now) => stale_base(base, super::sha256(&now)),
+                        Ok(now) => stale_base(base.unwrap_or(&current), super::sha256(&now)),
                         Err(error) => error,
                     },
                     SaveError::Stopped(_) => GraphError::Cancelled,
@@ -706,7 +711,7 @@ impl Graph {
                 let applied = patch::apply(document, &ops, &writer, &now.to_string())?;
                 Ok((applied.document, (applied.written, applied.removed)))
             };
-            let wrote = graph.graphs.change(&graph, &base, apply, &*stop)?;
+            let wrote = graph.graphs.change(&graph, Some(&base), apply, &*stop)?;
             let (written, removed) = wrote.report;
             Ok(Patched {
                 sha256: wrote.sha256,
@@ -724,11 +729,54 @@ impl Graph {
         let graph = self.clone();
         smol::unblock(move || {
             let apply = |document: &Document, now: Moment| proposal::apply(document, &propose, now);
-            let wrote = graph.graphs.change(&graph, &propose.base, apply, &*stop)?;
+            let wrote = graph
+                .graphs
+                .change(&graph, Some(&propose.base), apply, &*stop)?;
             Ok(Proposed {
                 sha256: wrote.sha256,
                 written: wrote.report.written,
                 queued: wrote.report.queued,
+                unchanged: wrote.report.unchanged,
+                warnings: wrote.warnings,
+            })
+        })
+        .await
+    }
+
+    /// Writes a review for each decision of `request`, each giving its target a new status.
+    pub async fn review(&self, request: Review, stop: Stop) -> Result<Reviewed, GraphError> {
+        let graph = self.clone();
+        smol::unblock(move || {
+            let apply = |document: &Document, now: Moment| review::decide(document, &request, now);
+            let wrote = graph
+                .graphs
+                .change(&graph, Some(&request.base), apply, &*stop)?;
+            Ok(Reviewed {
+                sha256: wrote.sha256,
+                written: wrote.report.written,
+                unchanged: wrote.report.unchanged,
+                warnings: wrote.warnings,
+            })
+        })
+        .await
+    }
+
+    /// Keeps each judgement in a review of its target, written by `writer`, onto the file as it
+    /// is now. A target no longer proposed, or judged already, is left as it is.
+    pub async fn suggest(
+        &self,
+        judged: Vec<(String, Judgement)>,
+        writer: String,
+        stop: Stop,
+    ) -> Result<Reviewed, GraphError> {
+        let graph = self.clone();
+        smol::unblock(move || {
+            let apply =
+                |document: &Document, now: Moment| review::suggest(document, &judged, &writer, now);
+            let wrote = graph.graphs.change(&graph, None, apply, &*stop)?;
+            Ok(Reviewed {
+                sha256: wrote.sha256,
+                written: wrote.report.written,
                 unchanged: wrote.report.unchanged,
                 warnings: wrote.warnings,
             })
