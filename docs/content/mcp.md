@@ -354,7 +354,9 @@ Caudra then picks the OAuth client in this order:
 1. The static client you set as `oauth` for the server.
 2. The client this authorization server gave Caudra at the last login.
 3. Caudra's client metadata document at `https://caudra.ai/oauth/client-metadata.json`, when the server supports client ID metadata documents. The server fetches that file to check the redirect URI, so it must be able to reach caudra.ai. The file lists the callback port 19876. When that port is busy, Caudra listens on another, which only servers that allow any loopback port accept.
-4. A new client from dynamic client registration, when the server offers it.
+4. A new client from dynamic client registration, when the server offers it. Its redirect URI has a path of its own for each server, `/mcp/oauth/callback/<id>`, where the ID comes from the server's name and URL. The next login reuses this client while the redirect URI stays the same.
+
+The redirect must name the issuer the login started with. Caudra compares the `iss` parameter to the issuer exactly, so `https://auth.example.com` and `https://auth.example.com/` differ. When the authorization server advertises `iss`, a redirect without it is refused. Many MCP authorization servers send no `iss`. With those, a code pasted into another server's login fails the exact path match when the client came from dynamic registration. Logins through Caudra's client metadata document or a static client share one redirect URI, so there only the login's own `state` ties a code to its server.
 
 A server that offers neither, or that cannot reach caudra.ai, needs a client you registered yourself, such as your own app on its platform. Add it as `oauth` in the server table, or as a `[mcp.NAME.oauth]` table:
 
@@ -374,7 +376,7 @@ Set `callback_port` when the server only accepts exact redirect URIs. Otherwise 
 
 ### Headless machines
 
-On a machine without a browser, such as a dev server over SSH, run `caudra mcp auth <server-name>`. Caudra prints the login URL. Open it on your laptop and log in. The browser opens a `http://127.0.0.1:19876/...` page that fails to load. Copy that full URL from the address bar and paste it into the terminal to finish the login.
+On a machine without a browser, such as a dev server over SSH, run `caudra mcp auth <server-name>`. Caudra prints the login URL. Open it on your laptop and log in. The browser opens a `http://127.0.0.1:19876/...` page that fails to load. Copy that full URL from the address bar and paste it into the terminal to finish the login. The query alone is refused. The scheme, host, port, and path must match the redirect URI exactly, including any trailing slash.
 
 ## Resources
 
