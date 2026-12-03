@@ -1504,6 +1504,24 @@ impl ProvidersFile {
         Ok(())
     }
 
+    /// Puts back `earlier`, this file as loaded before an edit saved over it,
+    /// for a change that failed after that save. Refused with
+    /// [`AtomicFileError::Conflict`] once another edit changed the file since.
+    pub fn restore_with(
+        &mut self,
+        earlier: &Self,
+        locking: Locking,
+    ) -> Result<(), ProvidersFileError> {
+        let path = providers_file_path(paths::config_dir());
+        let expected = self.revision.clone().unwrap_or(FileRevision::Missing);
+        let restored = atomic_file::commit(&path, &expected, earlier.render().as_bytes(), locking)?;
+        *self = Self {
+            revision: Some(restored),
+            ..earlier.clone()
+        };
+        Ok(())
+    }
+
     /// Edits land in the upgraded document, so a save writes the latest shape.
     fn parse(text: &str) -> Result<Self, ProvidersParseError> {
         let loaded = migration::upgrade_text(text.to_owned(), &PROVIDERS_FORMAT)?;

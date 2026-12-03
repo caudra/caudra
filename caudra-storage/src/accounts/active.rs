@@ -78,8 +78,10 @@ impl Default for SavedSelection {
     }
 }
 
-impl SavedSelection {
-    fn parse(value: &str) -> Result<Self, AccountNameError> {
+impl FromStr for SavedSelection {
+    type Err = AccountNameError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let Some(pinned) = value.strip_prefix(HUB_PIN_PREFIX) else {
             return value.parse().map(Self::Own);
         };
@@ -113,22 +115,29 @@ impl fmt::Display for SavedSelection {
 /// an entry that no longer parses is skipped, so a damaged value never keeps
 /// a provider from answering.
 pub fn read_account_selections(dir: &StateDir) -> BTreeMap<String, SavedSelection> {
-    let stored = state::get::<BTreeMap<String, String>>(dir, SCOPE_GLOBAL, ACTIVE)
-        .unwrap_or_else(|error| {
-            warn!(%error, "failed to read the account selections");
-            None
-        })
-        .unwrap_or_default();
-    stored
+    try_read_account_selections(dir).unwrap_or_else(|error| {
+        warn!(%error, "failed to read the account selections");
+        BTreeMap::new()
+    })
+}
+
+/// [`read_account_selections`] for a caller that must not take an unreadable
+/// row for every provider on Auto, such as one naming a revision of it.
+pub fn try_read_account_selections(
+    dir: &StateDir,
+) -> Result<BTreeMap<String, SavedSelection>, StorageError> {
+    let stored =
+        state::get::<BTreeMap<String, String>>(dir, SCOPE_GLOBAL, ACTIVE)?.unwrap_or_default();
+    Ok(stored
         .into_iter()
-        .filter_map(|(provider, value)| match SavedSelection::parse(&value) {
+        .filter_map(|(provider, value)| match value.parse() {
             Ok(selection) => Some((provider, selection)),
             Err(error) => {
                 warn!(%provider, %value, %error, "ignoring an invalid account selection");
                 None
             }
         })
-        .collect()
+        .collect())
 }
 
 pub fn read_saved_selection(dir: &StateDir, provider: &str) -> SavedSelection {
@@ -253,6 +262,17 @@ mod tests {
         );
     }
 
+    /// A row that does not read is an error to a caller naming a revision,
+    /// and every provider on Auto to one that only routes.
+    #[test]
+    fn an_unreadable_row_is_an_error_only_where_asked() {
+        let (_temp, dir) = state();
+        state::set(&dir, SCOPE_GLOBAL, ACTIVE, &PERSONAL).unwrap();
+
+        assert!(try_read_account_selections(&dir).is_err());
+        assert!(read_account_selections(&dir).is_empty());
+    }
+
     /// A hub account's pin names the hub and the hub's own account, and
     /// reads as automatic to code that knows only this machine's accounts.
     #[test]
@@ -275,7 +295,7 @@ mod tests {
     #[test_case("hub:/work" ; "no_hub")]
     #[test_case("hub:abc" ; "no_account")]
     fn a_malformed_hub_pin_is_refused(value: &str) {
-        assert!(SavedSelection::parse(value).is_err());
+        assert!(value.parse::<SavedSelection>().is_err());
     }
 
     #[test_case(AUTO_SELECTION, AccountSelection::Auto ; "auto")]

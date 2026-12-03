@@ -24,13 +24,14 @@ pub use login::{
     LoginCredential, LoginTarget, SavedLogin, login_target, save_login, suggest_account_name,
 };
 pub use manage::{
-    PoolChange, PoolChangeError, PoolChanged, SignedOut, accounts_revision, change_pool,
-    change_provider_order, forget_account, move_account, orderable, rename_account,
-    set_provider_order, set_strategy, set_thresholds, sign_out, takes_fallback,
+    EditableAccounts, PoolChange, PoolChangeError, PoolChanged, SignedOut, accounts_revision,
+    change_pool, change_provider_order, editable_accounts, forget_account, move_account, orderable,
+    pinnable, rename_account, set_provider_order, set_strategy, set_thresholds, sign_out,
+    takes_fallback,
 };
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{
-    AccountKind, AccountOverrideError, AccountStatus, PoolStatus, account_providers,
+    AccountKind, AccountOverrideError, AccountStatus, NextUp, PoolStatus, account_providers,
     api_key_account, fetch_account_usage, fetch_quota, invalidate, listed_providers, oauth_account,
     parse_account_override, parse_account_overrides, pool_status, report_reading_to_hub,
     require_account, select_account, set_process_selection,

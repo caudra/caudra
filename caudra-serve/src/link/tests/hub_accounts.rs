@@ -52,7 +52,7 @@ use crate::link::hub_leases::HubLeases;
 use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
-use crate::manage::accounts::{ACCOUNTS_REFRESH_PATH, AccountSource, ProviderPool};
+use crate::manage::accounts::{ACCOUNTS_REFRESH_PATH, AccountSource, Editable, ProviderPool};
 use crate::test_logs::{LogCapture, capture_logs};
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
 
@@ -915,6 +915,10 @@ impl AccountSource for ProviderQuota {
         Vec::new()
     }
 
+    fn editable(&self, _: &StateDir) -> Result<Editable, PoolChangeError> {
+        Err(PoolChangeError::Stale)
+    }
+
     fn read_quota(&self, _: &str, _: &str) -> Result<(), AgentError> {
         Ok(())
     }
@@ -936,14 +940,6 @@ impl AccountSource for ProviderQuota {
 
     fn tell_hub(&self, _: &str, _: &str) -> Result<(), AgentError> {
         Ok(())
-    }
-
-    fn revision(&self, _: &StateDir) -> String {
-        String::new()
-    }
-
-    fn across(&self) -> Vec<String> {
-        Vec::new()
     }
 
     fn change(

@@ -2,44 +2,44 @@
 //! `/accounts`, and the hub's `manage/accounts`. Each keeps the stored
 //! credential, its quota readings, the `providers.toml` entry, and the saved
 //! selection in step, then makes every routed provider of the slug re-read
-//! its pool.
+//! its pool. Each holds [`lock_account_edits`] while it writes, so a change
+//! checked against an [`accounts_revision`] in one process cannot interleave
+//! with another process's.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
-use std::sync::{Mutex, PoisonError};
 
 use caudra_config::atomic_file::Locking;
 use caudra_config::providers::{
-    AccountDef, AccountsConfigError, MIN_PROVIDER_ORDER, ProvidersFile, ProvidersFileError,
-    QuotaWindowName, SwitchStrategy, SwitchingDef,
+    AccountDef, AccountsConfigError, MIN_PROVIDER_ORDER, ProvidersConfig, ProvidersFile,
+    ProvidersFileError, QuotaWindowName, SwitchStrategy, SwitchingDef,
 };
 use caudra_storage::accounts::{
-    AccountId, AccountName, AccountSelection, delete_account, delete_account_health, load_account,
-    persist_account_selection, read_account_selection, read_account_selections,
-    rename_account_health,
+    AccountId, AccountName, AccountSelection, SavedSelection, delete_account,
+    delete_account_health, load_account, lock_account_edits, persist_account_selection,
+    persist_saved_selection, read_account_selection, rename_account_health,
+    try_read_account_selections,
 };
 use caudra_storage::private_file::FileRevision;
 use caudra_storage::{StateDir, StorageError};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tracing::{error, warn};
 
 use super::registry::{
     AccountKind, AccountStatus, PoolStatus, follow_rename, invalidate, listed_providers,
-    pool_status, select_account,
+    pool_status,
 };
 use crate::AgentError;
 
 const REVISION_SEPARATOR: &[u8] = &[0];
 
-/// Holds this process's revision-checked edits apart, so two never pass the
-/// check together.
-static CHECKED_EDITS: Mutex<()> = Mutex::new(());
-
 /// One change of a provider's accounts, as the hub's `manage/accounts` asks
 /// for it. Each `None` keeps what is there.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PoolChange {
-    pub selection: Option<AccountSelection>,
+    /// A hub's account is pinned by its hub and the hub's own name for it.
+    pub selection: Option<SavedSelection>,
     pub strategy: Option<SwitchStrategy>,
     pub switch_below: Option<u8>,
     pub prefer_below: Option<u8>,
@@ -59,8 +59,8 @@ impl PoolChange {
     }
 
     /// Refuses what `pool` cannot take, before anything is written:
-    /// thresholds out of order, a pin of an account it lacks or that is
-    /// signed out, an order that is not every saved account once, and
+    /// thresholds out of order, a pin of an account it lacks or that is not
+    /// [`pinnable`], an order that is not every saved account once, and
     /// `fallback` on what is not a saved key.
     pub fn check(&self, pool: &PoolStatus) -> Result<(), PoolChangeError> {
         let provider = &pool.provider;
@@ -82,13 +82,30 @@ impl PoolChange {
                     name: name.to_owned(),
                 })
         };
-        if let Some(AccountSelection::Pinned(name)) = &self.selection
-            && account(name.as_str())?.kind == AccountKind::SignedOut
+        if let Some(pin) = &self.selection
+            && *pin != SavedSelection::default()
         {
-            return Err(PoolChangeError::SignedOut {
-                provider: provider.clone(),
-                name: name.to_string(),
-            });
+            let pinned = pool
+                .accounts
+                .iter()
+                .find(|account| account.pin().as_ref() == Some(pin))
+                .ok_or_else(|| PoolChangeError::UnknownAccount {
+                    provider: provider.clone(),
+                    name: pin.to_string(),
+                })?;
+            if !pinnable(pinned) {
+                let name = pinned.name.clone();
+                return Err(match pinned.kind {
+                    AccountKind::HubUnreachable => PoolChangeError::Unreachable {
+                        provider: provider.clone(),
+                        name,
+                    },
+                    _ => PoolChangeError::SignedOut {
+                        provider: provider.clone(),
+                        name,
+                    },
+                });
+            }
         }
         if let Some(order) = &self.order {
             let mut seen = HashSet::new();
@@ -142,6 +159,10 @@ pub enum PoolChangeError {
     #[error("{provider} account `{name}` is signed out, so it cannot be pinned")]
     SignedOut { provider: String, name: String },
     #[error(
+        "{provider} account `{name}` is lent by a hub this machine cannot reach, so it cannot be pinned"
+    )]
+    Unreachable { provider: String, name: String },
+    #[error(
         "{provider} account `{name}` is lent by a hub, so it is always tried after this machine's own"
     )]
     HubAccount { provider: String, name: String },
@@ -149,6 +170,8 @@ pub enum PoolChangeError {
     NotOrderable { provider: String, name: String },
     #[error("the order lists `{name}` more than once")]
     Repeated { name: String },
+    #[error("a conversation moves across two providers or more, so name at least two, or none")]
+    TooFewProviders,
     #[error("{provider} account `{name}` is not a saved API key, so it takes no fallback")]
     NotAKey { provider: String, name: String },
     #[error(transparent)]
@@ -157,19 +180,34 @@ pub enum PoolChangeError {
     File(#[from] ProvidersFileError),
     #[error(transparent)]
     Selection(#[from] StorageError),
+    /// The selection failed after `providers.toml` took the rest of the
+    /// change, and putting the file back failed too.
+    #[error("the selection was not saved, but providers.toml kept the rest of the change: {0}")]
+    PartlySaved(StorageError),
     #[error(transparent)]
     Pool(#[from] AgentError),
 }
 
 /// What a remote editor names the accounts at: one hash over
 /// `providers.toml` as `file` read it, none when it did not load, and every
-/// provider's saved selection.
-pub fn accounts_revision(dir: &StateDir, file: Option<&ProvidersFile>) -> String {
+/// provider's saved selection. A selection row that cannot be read is an
+/// error, never every provider on Auto.
+pub fn accounts_revision(
+    dir: &StateDir,
+    file: Option<&ProvidersFile>,
+) -> Result<String, StorageError> {
+    Ok(revision_of(file, &try_read_account_selections(dir)?))
+}
+
+fn revision_of(
+    file: Option<&ProvidersFile>,
+    selections: &BTreeMap<String, SavedSelection>,
+) -> String {
     let mut hasher = Sha256::new();
     if let Some(FileRevision::Present(digest)) = file.and_then(ProvidersFile::revision) {
         hasher.update(digest);
     }
-    for (provider, selection) in read_account_selections(dir) {
+    for (provider, selection) in selections {
         hasher.update(REVISION_SEPARATOR);
         hasher.update(provider);
         hasher.update(REVISION_SEPARATOR);
@@ -195,7 +233,8 @@ pub struct PoolChanged {
 
 /// Makes `change` to `provider`'s accounts in one write of `providers.toml`,
 /// then saves the selection. With `expected`, refuses unless the accounts
-/// are still at that [`accounts_revision`].
+/// are still at that [`accounts_revision`]. A selection that fails to save
+/// puts the file back as it was, so the change lands whole or not at all.
 pub fn change_pool(
     dir: &StateDir,
     provider: &str,
@@ -203,16 +242,29 @@ pub fn change_pool(
     locking: Locking,
     change: &PoolChange,
 ) -> Result<PoolChanged, PoolChangeError> {
-    let _checked = CHECKED_EDITS.lock().unwrap_or_else(PoisonError::into_inner);
+    change_pool_with(dir, provider, expected, locking, change, |selection| {
+        persist_saved_selection(dir, provider, selection)
+    })
+}
+
+fn change_pool_with(
+    dir: &StateDir,
+    provider: &str,
+    expected: Option<&str>,
+    locking: Locking,
+    change: &PoolChange,
+    save_selection: impl FnOnce(&SavedSelection) -> Result<(), StorageError>,
+) -> Result<PoolChanged, PoolChangeError> {
+    let _edits = lock_account_edits(dir)?;
     let mut file = ProvidersFile::load()?;
-    if expected.is_some_and(|expected| accounts_revision(dir, Some(&file)) != expected) {
-        return Err(PoolChangeError::Stale);
-    }
+    check_revision(dir, &file, expected)?;
     if !listed_providers().iter().any(|listed| listed == provider) {
         return Err(PoolChangeError::UnknownProvider(provider.to_owned()));
     }
     let pool = pool_status(provider, None)?;
     change.check(&pool)?;
+    let earlier = file.clone();
+    let edits_file = change.switching() || change.order.is_some() || !change.fallback.is_empty();
     if change.order.is_some() || !change.fallback.is_empty() {
         list_saved_accounts(&mut file, &pool)?;
     }
@@ -263,40 +315,103 @@ pub fn change_pool(
             }
         })?;
     }
-    if change.switching() || change.order.is_some() || !change.fallback.is_empty() {
+    if edits_file {
         file.save_with(locking)?;
     }
-    if let Some(selection) = &change.selection {
-        select_account(dir, provider, selection)?;
-    }
+    let saved = change.selection.as_ref().map_or(Ok(()), save_selection);
     invalidate(Some(provider));
+    if let Err(failed) = saved {
+        if !edits_file {
+            return Err(failed.into());
+        }
+        return match file.restore_with(&earlier, locking) {
+            Ok(()) => Err(failed.into()),
+            Err(restore) => {
+                error!(%provider, kind = restore.kind(), "providers.toml kept a change whose selection failed");
+                Err(PoolChangeError::PartlySaved(failed))
+            }
+        };
+    }
     Ok(PoolChanged {
-        revision: accounts_revision(dir, Some(&file)),
+        revision: accounts_revision(dir, Some(&file))?,
         overridden: pool.overridden,
     })
 }
 
+fn check_revision(
+    dir: &StateDir,
+    file: &ProvidersFile,
+    expected: Option<&str>,
+) -> Result<(), PoolChangeError> {
+    match expected {
+        Some(expected) if accounts_revision(dir, Some(file))? != expected => {
+            Err(PoolChangeError::Stale)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// [`set_provider_order`] while the accounts are still at `expected`.
-/// Answers the revision after.
+/// Answers the revision after. One provider alone is refused, where
+/// [`set_provider_order`] takes it for none.
 pub fn change_provider_order(
     dir: &StateDir,
     expected: Option<&str>,
     locking: Locking,
     providers: &[String],
 ) -> Result<String, PoolChangeError> {
-    let _checked = CHECKED_EDITS.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut file = ProvidersFile::load()?;
-    if expected.is_some_and(|expected| accounts_revision(dir, Some(&file)) != expected) {
-        return Err(PoolChangeError::Stale);
+    if (1..MIN_PROVIDER_ORDER).contains(&providers.len()) {
+        return Err(PoolChangeError::TooFewProviders);
     }
+    let _edits = lock_account_edits(dir)?;
+    let mut file = ProvidersFile::load()?;
+    check_revision(dir, &file, expected)?;
     let listed = listed_providers();
     if let Some(unknown) = providers.iter().find(|provider| !listed.contains(provider)) {
         return Err(PoolChangeError::UnknownProvider(unknown.clone()));
     }
-    file.set_provider_order(kept_order(providers))?;
+    file.set_provider_order(providers)?;
     file.save_with(locking)?;
     invalidate(None);
-    Ok(accounts_revision(dir, Some(&file)))
+    Ok(accounts_revision(dir, Some(&file))?)
+}
+
+/// Every provider's accounts as a remote editor reads them, at one revision.
+#[derive(Debug, Clone)]
+pub struct EditableAccounts {
+    /// Read before the rest, so a change made while they were read leaves
+    /// it stale rather than naming values it never saw.
+    pub revision: String,
+    pub pools: Vec<PoolStatus>,
+    /// Each provider's saved selection, which `--account` or
+    /// `CAUDRA_ACCOUNT` may override in this process.
+    pub stored: BTreeMap<String, SavedSelection>,
+    /// The providers Auto moves a conversation across, first to last.
+    pub across: Vec<String>,
+}
+
+/// Reads [`EditableAccounts`] while no account edit can run, and fails when
+/// the saved selections cannot be read.
+pub fn editable_accounts(dir: &StateDir) -> Result<EditableAccounts, PoolChangeError> {
+    let _edits = lock_account_edits(dir)?;
+    let stored = try_read_account_selections(dir)?;
+    let revision = revision_of(ProvidersFile::load().ok().as_ref(), &stored);
+    let pools = listed_providers()
+        .into_iter()
+        .filter_map(|provider| match pool_status(&provider, None) {
+            Ok(pool) => Some(pool),
+            Err(error) => {
+                warn!(%provider, kind = error.kind(), status = error.status(), "provider left out of the accounts list");
+                None
+            }
+        })
+        .collect();
+    Ok(EditableAccounts {
+        revision,
+        pools,
+        stored,
+        across: ProvidersConfig::load().provider_order().to_vec(),
+    })
 }
 
 fn offset(from: usize, to: usize) -> isize {
@@ -321,6 +436,7 @@ pub fn rename_account(
     from: &AccountName,
     to: &AccountName,
 ) -> Result<(), AgentError> {
+    let _edits = lock_account_edits(dir)?;
     let mut file = ProvidersFile::load().map_err(config_error)?;
     let configured = file.get(provider).is_some_and(|definition| {
         definition
@@ -357,6 +473,15 @@ pub fn sign_out(
     provider: &str,
     name: &AccountName,
 ) -> Result<SignedOut, AgentError> {
+    let _edits = lock_account_edits(dir)?;
+    sign_out_locked(dir, provider, name)
+}
+
+fn sign_out_locked(
+    dir: &StateDir,
+    provider: &str,
+    name: &AccountName,
+) -> Result<SignedOut, AgentError> {
     let had_credential = delete_account(dir, &AccountId::new(provider, name.clone()))?;
     delete_account_health(dir, provider, name.as_str())?;
     let unpinned = read_account_selection(dir, provider) == AccountSelection::Pinned(name.clone());
@@ -376,18 +501,25 @@ pub fn forget_account(
     provider: &str,
     name: &AccountName,
 ) -> Result<SignedOut, AgentError> {
+    let _edits = lock_account_edits(dir)?;
     let mut file = ProvidersFile::load().map_err(config_error)?;
     if file.remove_account(provider, name.as_str()) {
         file.save().map_err(config_error)?;
     }
-    sign_out(dir, provider, name)
+    sign_out_locked(dir, provider, name)
 }
 
 /// Moves `name` by `offset` places in the order Auto tries the accounts,
 /// towards the front when negative. That order lives in `providers.toml`, so
 /// the saved accounts it does not list yet join it first, in the order they
 /// are tried now. False when the account was already at that end.
-pub fn move_account(provider: &str, name: &AccountName, offset: isize) -> Result<bool, AgentError> {
+pub fn move_account(
+    dir: &StateDir,
+    provider: &str,
+    name: &AccountName,
+    offset: isize,
+) -> Result<bool, AgentError> {
+    let _edits = lock_account_edits(dir)?;
     let pool = pool_status(provider, None)?;
     let account = pool
         .accounts
@@ -412,23 +544,33 @@ pub fn move_account(provider: &str, name: &AccountName, offset: isize) -> Result
 }
 
 /// Keeps the thresholds and windows `[SLUG.switching]` already sets.
-pub fn set_strategy(provider: &str, strategy: SwitchStrategy) -> Result<(), AgentError> {
-    edit_switching(provider, |switching| switching.strategy = strategy)
+pub fn set_strategy(
+    dir: &StateDir,
+    provider: &str,
+    strategy: SwitchStrategy,
+) -> Result<(), AgentError> {
+    edit_switching(dir, provider, |switching| switching.strategy = strategy)
 }
 
 /// Keeps the strategy and windows `[SLUG.switching]` already sets.
 pub fn set_thresholds(
+    dir: &StateDir,
     provider: &str,
     switch_below: u8,
     prefer_below: u8,
 ) -> Result<(), AgentError> {
-    edit_switching(provider, |switching| {
+    edit_switching(dir, provider, |switching| {
         switching.switch_below = switch_below;
         switching.prefer_below = prefer_below;
     })
 }
 
-fn edit_switching(provider: &str, edit: impl FnOnce(&mut SwitchingDef)) -> Result<(), AgentError> {
+fn edit_switching(
+    dir: &StateDir,
+    provider: &str,
+    edit: impl FnOnce(&mut SwitchingDef),
+) -> Result<(), AgentError> {
+    let _edits = lock_account_edits(dir)?;
     let mut file = ProvidersFile::load().map_err(config_error)?;
     edit_switching_in(&mut file, provider, edit)
         .and_then(|()| file.save())
@@ -452,7 +594,8 @@ fn edit_switching_in(
 
 /// The providers Auto moves a conversation across, first to last. Fewer
 /// than two drops the order, which keeps every conversation on its provider.
-pub fn set_provider_order(providers: &[String]) -> Result<(), AgentError> {
+pub fn set_provider_order(dir: &StateDir, providers: &[String]) -> Result<(), AgentError> {
+    let _edits = lock_account_edits(dir)?;
     let mut file = ProvidersFile::load().map_err(config_error)?;
     file.set_provider_order(kept_order(providers))
         .and_then(|()| file.save())
@@ -486,6 +629,15 @@ fn list_saved_accounts(
         file.upsert_account(&pool.provider, &entry)?;
     }
     Ok(())
+}
+
+/// What a pin may name: an account signed in here, or a hub's that its hub
+/// lends now. `/accounts` signs in to any other instead.
+pub fn pinnable(account: &AccountStatus) -> bool {
+    !matches!(
+        account.kind,
+        AccountKind::SignedOut | AccountKind::HubUnreachable
+    )
 }
 
 /// What `providers.toml` can list: its own entries and the credentials
@@ -524,7 +676,7 @@ fn config_error(error: ProvidersFileError) -> AgentError {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::accounts::{AccountIdentity, SavedSelection, persist_saved_selection};
+    use caudra_storage::accounts::AccountIdentity;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -538,13 +690,16 @@ mod tests {
     const SPARE_KEY: &str = "spare";
     const ENV_KEY: &str = "env-1";
     const LENT: &str = "team-hub";
+    const STALE: &str = "0";
     const GONE: &str = "gone";
+    const AWAY: &str = "away-hub";
     const HUB: &str = "hub-fingerprint";
 
     fn account(name: &str, kind: AccountKind) -> AccountStatus {
         AccountStatus {
             name: name.to_owned(),
             hub_account: None,
+            hub: None,
             kind,
             billing: Billing::Subscription,
             fallback: false,
@@ -577,8 +732,14 @@ mod tests {
                 account(SPARE_KEY, AccountKind::StoredKey),
                 account(ENV_KEY, AccountKind::EnvKey),
                 AccountStatus {
-                    hub_account: Some(LENT.to_owned()),
+                    hub_account: Some(WORK.to_owned()),
+                    hub: Some(HUB.to_owned()),
                     ..account(LENT, AccountKind::HubSubscription)
+                },
+                AccountStatus {
+                    hub_account: Some(AWAY.to_owned()),
+                    hub: Some(HUB.to_owned()),
+                    ..account(AWAY, AccountKind::HubUnreachable)
                 },
                 AccountStatus {
                     configured: true,
@@ -616,16 +777,30 @@ mod tests {
         assert!(format!("{refused:?}").starts_with(refusal), "{refused:?}");
     }
 
-    #[test_case(GONE, false ; "signed_out")]
-    #[test_case(LENT, true ; "a_hub_account")]
-    #[test_case(ENV_KEY, true ; "an_environment_key")]
-    fn a_pin_needs_an_account_signed_in(name: &str, accepted: bool) {
+    /// A hub's account is pinned by its hub and the hub's own name, never
+    /// by the name the pool shows for it.
+    #[test_case(GONE, Some("SignedOut") ; "signed_out")]
+    #[test_case("hub:hub-fingerprint/away-hub", Some("Unreachable") ; "a_hub_account_its_hub_does_not_lend_now")]
+    #[test_case("hub:hub-fingerprint/work", None ; "a_hub_account")]
+    #[test_case(LENT, Some("UnknownAccount") ; "a_hub_account_by_the_pools_name")]
+    #[test_case(ENV_KEY, None ; "an_environment_key")]
+    fn a_pin_needs_an_account_signed_in(pin: &str, refusal: Option<&str>) {
         let change = PoolChange {
-            selection: Some(AccountSelection::Pinned(AccountName::new(name).unwrap())),
+            selection: Some(pin.parse().unwrap()),
             ..PoolChange::default()
         };
 
-        assert_eq!(change.check(&pool()).is_ok(), accepted);
+        let refused = change
+            .check(&pool())
+            .err()
+            .map(|error| format!("{error:?}"));
+
+        assert_eq!(
+            refused
+                .as_deref()
+                .map(|error| error.split([' ', '{']).next().unwrap()),
+            refusal
+        );
     }
 
     /// The pool's own thresholds are 5 and 20, which a change of one keeps
@@ -667,21 +842,201 @@ mod tests {
     fn the_revision_follows_the_selection() {
         let temp = TempDir::new().unwrap();
         let dir = StateDir::from_path(temp.path().to_path_buf());
-        let auto = accounts_revision(&dir, None);
+        let revision = || accounts_revision(&dir, None).unwrap();
+        let auto = revision();
         let pinned = AccountSelection::Pinned(AccountName::new(WORK).unwrap());
 
         persist_account_selection(&dir, PROVIDER, &pinned).unwrap();
-        let pinned_revision = accounts_revision(&dir, None);
+        let pinned_revision = revision();
         let hub_pin = SavedSelection::Hub {
             hub: HUB.to_owned(),
             account: AccountName::new(WORK).unwrap(),
         };
         persist_saved_selection(&dir, PROVIDER, &hub_pin).unwrap();
-        let hub_revision = accounts_revision(&dir, None);
+        let hub_revision = revision();
         persist_account_selection(&dir, PROVIDER, &AccountSelection::Auto).unwrap();
 
         assert_ne!(auto, pinned_revision);
         assert_ne!(pinned_revision, hub_revision);
-        assert_eq!(accounts_revision(&dir, None), auto);
+        assert_eq!(revision(), auto);
+    }
+
+    #[test_case(&[PROVIDER], false ; "one_provider")]
+    #[test_case(&[], true ; "none_clears_it")]
+    fn a_provider_order_of_one_is_refused(providers: &[&str], accepted: bool) {
+        let temp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        let providers: Vec<String> = providers
+            .iter()
+            .map(|provider| (*provider).to_owned())
+            .collect();
+
+        let refused = change_provider_order(&dir, Some(STALE), Locking::BestEffort, &providers);
+
+        let expected = match accepted {
+            true => "Stale",
+            false => "TooFewProviders",
+        };
+        assert_eq!(format!("{:?}", refused.unwrap_err()), expected);
+    }
+
+    /// `providers.toml` lives in the config directory the whole test run
+    /// shares, so these run in a child of the test binary with one of its
+    /// own.
+    #[cfg(target_os = "linux")]
+    mod own_config {
+        use std::env;
+        use std::fs;
+        use std::path::PathBuf;
+        use std::process::Command;
+        use std::thread;
+
+        use caudra_storage::paths;
+
+        use super::*;
+
+        const CHILD_ENV: &str = "CAUDRA_TEST_MANAGE_ACCOUNTS";
+        const KEY_ENV: &str = "CAUDRA_TEST_MANAGE_ACCOUNTS_KEY";
+        const PROVIDER_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+        const KEY: &str = "sk-ant-test";
+        const TESTS: &str = "accounts::manage::tests::own_config::";
+        const FILE: &str = "providers.toml";
+        /// What the child's test harness prints once it ran the one test it
+        /// names, which a misspelt name would not.
+        const RAN_ONE: &str = "1 passed";
+
+        /// Runs `body` in a child of this test binary whose config
+        /// directory holds `providers.toml` with two accounts, [`WORK`] and
+        /// [`PERSONAL`], over a state directory of its own.
+        fn in_own_config(test: &str, body: impl FnOnce(&StateDir)) {
+            let Some(root) = env::var_os(CHILD_ENV) else {
+                let root = TempDir::new().unwrap();
+                let output = Command::new(env::current_exe().unwrap())
+                    .args(["--exact", &format!("{TESTS}{test}"), "--nocapture"])
+                    .env(CHILD_ENV, root.path())
+                    .env("HOME", root.path())
+                    .env("XDG_CONFIG_HOME", root.path().join("config"))
+                    .env(KEY_ENV, KEY)
+                    .env_remove(PROVIDER_KEY_ENV)
+                    .env_remove("CAUDRA_NAMESPACE")
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).contains(RAN_ONE),
+                    "{output:?}"
+                );
+                return;
+            };
+            let mut file = ProvidersFile::load().unwrap();
+            for name in [WORK, PERSONAL] {
+                let entry = AccountDef {
+                    name: name.to_owned(),
+                    api_key_env: Some(KEY_ENV.to_owned()),
+                    fallback: false,
+                };
+                file.upsert_account(PROVIDER, &entry).unwrap();
+            }
+            file.save().unwrap();
+            body(&StateDir::from_path(PathBuf::from(root).join("state")));
+        }
+
+        fn pin(name: &str) -> PoolChange {
+            PoolChange {
+                selection: Some(SavedSelection::Own(AccountSelection::Pinned(
+                    AccountName::new(name).unwrap(),
+                ))),
+                ..PoolChange::default()
+            }
+        }
+
+        fn revision(dir: &StateDir) -> String {
+            accounts_revision(dir, Some(&ProvidersFile::load().unwrap())).unwrap()
+        }
+
+        /// Two edits checked against one revision, each holding the lock
+        /// apart as two processes would: one lands, the other is stale.
+        #[test]
+        fn two_edits_of_one_revision_land_one() {
+            in_own_config("two_edits_of_one_revision_land_one", |dir| {
+                let read = revision(dir);
+
+                let outcomes: Vec<_> = thread::scope(|scope| {
+                    [WORK, PERSONAL]
+                        .map(|name| {
+                            let read = &read;
+                            scope.spawn(move || {
+                                change_pool(
+                                    dir,
+                                    PROVIDER,
+                                    Some(read),
+                                    Locking::BestEffort,
+                                    &pin(name),
+                                )
+                            })
+                        })
+                        .map(|edit| edit.join().unwrap())
+                        .into_iter()
+                        .collect()
+                });
+
+                let landed = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+                let stale = outcomes
+                    .iter()
+                    .filter(|outcome| matches!(outcome, Err(PoolChangeError::Stale)))
+                    .count();
+                assert_eq!((landed, stale), (1, 1), "{outcomes:?}");
+            });
+        }
+
+        /// A selection that fails after `providers.toml` saved the rest of
+        /// the change puts the file back, so the accounts stay at the
+        /// revision the page read.
+        #[test]
+        fn a_failed_selection_puts_providers_toml_back() {
+            in_own_config("a_failed_selection_puts_providers_toml_back", |dir| {
+                let path = paths::config_dir().unwrap().join(FILE);
+                let before = fs::read(&path).unwrap();
+                let read = revision(dir);
+                let change = PoolChange {
+                    strategy: Some(SwitchStrategy::Ordered),
+                    ..pin(WORK)
+                };
+
+                let failed = change_pool_with(
+                    dir,
+                    PROVIDER,
+                    Some(&read),
+                    Locking::BestEffort,
+                    &change,
+                    |_| Err(StorageError::AccountsBusy),
+                );
+
+                assert!(
+                    matches!(failed, Err(PoolChangeError::Selection(_))),
+                    "{failed:?}"
+                );
+                assert_eq!(fs::read(&path).unwrap(), before);
+                assert_eq!(revision(dir), read);
+            });
+        }
+
+        #[test]
+        fn a_change_answers_the_revision_a_new_read_names() {
+            in_own_config("a_change_answers_the_revision_a_new_read_names", |dir| {
+                let read = editable_accounts(dir).unwrap().revision;
+                let change = PoolChange {
+                    strategy: Some(SwitchStrategy::Paced),
+                    ..pin(PERSONAL)
+                };
+
+                let changed =
+                    change_pool(dir, PROVIDER, Some(&read), Locking::BestEffort, &change).unwrap();
+
+                let after = editable_accounts(dir).unwrap();
+                assert_eq!(after.revision, changed.revision);
+                assert_eq!(after.stored.get(PROVIDER), change.selection.as_ref());
+            });
+        }
     }
 }

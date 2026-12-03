@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -15,7 +16,7 @@ use crate::auth::{
     read_private_credential, save_auth,
 };
 use crate::{
-    StateDir, StorageError, durable_rename, exclusive_state_lock, sync_parent_dir,
+    StateDir, StorageError, durable_rename, exclusive_state_lock, lock_until, sync_parent_dir,
     try_exclusive_state_lock,
 };
 
@@ -24,6 +25,11 @@ const RECORD_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 pub(super) const RECORD_EXTENSION: &str = "json";
 pub(super) const LOCK_EXTENSION: &str = "lock";
+/// Beside the provider directories, where no listing takes it for one.
+const EDITS_LOCK: &str = "edits.lock";
+/// Every edit holds the lock for one file write and one row, so a longer
+/// wait means another process is stuck.
+const EDITS_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// What signs an account in. Tagged by `kind` so a record names its own
 /// shape rather than leaving a reader to sniff fields.
@@ -166,6 +172,19 @@ pub fn lock_account(dir: &StateDir, id: &AccountId) -> Result<File, StorageError
 
 pub fn try_lock_account(dir: &StateDir, id: &AccountId) -> Result<Option<File>, StorageError> {
     try_exclusive_state_lock(&account_file(dir, id, LOCK_EXTENSION)?, AUTH_FILE_MODE)
+}
+
+/// Holds every other change of the accounts' order, strategy, thresholds or
+/// selection, in this process and any other on the same state directory,
+/// until dropped, so a change checked against a revision cannot interleave
+/// with another. Waits a moment, then refuses with
+/// [`StorageError::AccountsBusy`].
+pub fn lock_account_edits(dir: &StateDir) -> Result<File, StorageError> {
+    let path = accounts_root(dir).join(EDITS_LOCK);
+    lock_until(Instant::now() + EDITS_LOCK_WAIT, || {
+        try_exclusive_state_lock(&path, AUTH_FILE_MODE)
+    })?
+    .ok_or(StorageError::AccountsBusy)
 }
 
 pub fn delete_account(dir: &StateDir, id: &AccountId) -> Result<bool, StorageError> {
@@ -513,6 +532,21 @@ mod tests {
 
         assert!(save_account_tokens_locked(&dir, &account_id, &tokens(ACCESS)).is_err());
         assert_eq!(load_account(&dir, &account_id).unwrap(), existing);
+    }
+
+    /// Two holders on one state directory, as two processes would be: the
+    /// second waits, then refuses while the first still holds it.
+    #[test]
+    fn account_edits_wait_for_each_other() {
+        let (_temp, dir) = state();
+        let held = lock_account_edits(&dir).unwrap();
+
+        assert!(matches!(
+            lock_account_edits(&dir),
+            Err(StorageError::AccountsBusy)
+        ));
+        drop(held);
+        assert!(lock_account_edits(&dir).is_ok());
     }
 
     #[test]

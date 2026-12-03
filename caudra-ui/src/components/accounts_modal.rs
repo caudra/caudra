@@ -11,7 +11,7 @@ use caudra_grab::grab_scope;
 use caudra_providers::Billing;
 use caudra_providers::accounts::{
     AccountExhaustion, AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow,
-    SelectionMode,
+    SelectionMode, pinnable,
 };
 use caudra_storage::accounts::{AccountIdentity, AccountName, AccountSelection};
 use caudra_workbench::keys::list_end;
@@ -1135,10 +1135,7 @@ fn account_row(
         detail: account_detail(account, view.now_ms),
         info,
         tier: account.tier,
-        signed_out: matches!(
-            account.kind,
-            AccountKind::SignedOut | AccountKind::HubUnreachable
-        ),
+        signed_out: !pinnable(account),
     }
 }
 
@@ -1421,6 +1418,7 @@ pub(crate) mod tests {
         AccountStatus {
             name: name.into(),
             hub_account: None,
+            hub: None,
             kind,
             billing,
             fallback: false,

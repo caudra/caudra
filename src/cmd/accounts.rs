@@ -200,6 +200,11 @@ pub(super) fn use_account(
                     "{slug} account `{name}` is signed out; run: caudra auth login {slug} --name {name}"
                 )
             }
+            Some(account) if account.kind == AccountKind::HubUnreachable => {
+                bail!(
+                    "{slug} account `{name}` is lent by a hub this machine cannot reach, so it cannot be pinned"
+                )
+            }
             Some(_) => {}
         }
     }
@@ -480,6 +485,7 @@ mod tests {
         AccountStatus {
             name: name.into(),
             hub_account: None,
+            hub: None,
             kind,
             billing: Billing::from_oauth(kind == AccountKind::Subscription),
             fallback: false,

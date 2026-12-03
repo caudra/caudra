@@ -19,7 +19,7 @@ use caudra_config::providers::{
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
     AccountId, AccountIdentity, AccountName, AccountSelection, SavedSelection, StoredAccount,
-    StoredAccountHealth, StoredSecret, list_account_providers, list_accounts,
+    StoredAccountHealth, StoredSecret, list_account_providers, list_accounts, lock_account_edits,
     persist_saved_selection, read_saved_selection, save_account_health,
 };
 use caudra_storage::auth::now_millis;
@@ -1049,6 +1049,7 @@ pub fn select_account(
     provider: &str,
     selection: &AccountSelection,
 ) -> Result<(), AgentError> {
+    let _edits = lock_account_edits(dir)?;
     persist_saved_selection(dir, provider, &saved_selection(provider, selection)).map_err(
         |error| AgentError::Config {
             message: format!("failed to save the {provider} account selection: {error}"),
@@ -1157,6 +1158,8 @@ pub struct AccountStatus {
     /// The hub's own name for an account a hub lends, which listings show
     /// as `work (hub)`.
     pub hub_account: Option<String>,
+    /// The hub that lends it, by the hub's id.
+    pub hub: Option<String>,
     pub kind: AccountKind,
     pub billing: Billing,
     pub fallback: bool,
@@ -1176,6 +1179,30 @@ pub struct AccountStatus {
     pub tightest_window: Option<WindowKind>,
 }
 
+impl AccountStatus {
+    /// The saved selection that pins it: a hub's account by its hub and the
+    /// hub's own name, which keep naming it whatever name the pool gives it.
+    pub fn pin(&self) -> Option<SavedSelection> {
+        match (&self.hub, &self.hub_account) {
+            (Some(hub), Some(account)) => Some(SavedSelection::Hub {
+                hub: hub.clone(),
+                account: AccountName::new(account).ok()?,
+            }),
+            _ => AccountName::new(&self.name)
+                .ok()
+                .map(|name| SavedSelection::Own(AccountSelection::Pinned(name))),
+        }
+    }
+}
+
+/// The account Auto gives a new conversation now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextUp {
+    pub name: String,
+    /// It is spent, so the conversation waits for its quota to reset.
+    pub exhausted: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct PoolStatus {
     pub provider: String,
@@ -1188,9 +1215,9 @@ pub struct PoolStatus {
     /// The windows the thresholds watch, `None` for every window.
     pub windows: Option<Vec<QuotaWindowName>>,
     pub accounts: Vec<AccountStatus>,
-    /// The account Auto gives a new conversation now, `None` while every
-    /// one is spent or unusable.
-    pub next: Option<String>,
+    /// The account Auto gives a new conversation now, for any model, `None`
+    /// while no account is usable.
+    pub next: Option<NextUp>,
 }
 
 /// Where every account of the slug stands, as of the latest readings.
@@ -1230,7 +1257,10 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
         lineage: Lineage::New { parent: None },
         now_ms,
     })
-    .map(|index| snapshot.accounts[index].name.to_string());
+    .map(|(index, exhausted)| NextUp {
+        name: snapshot.accounts[index].name.to_string(),
+        exhausted,
+    });
     let accounts = snapshot
         .accounts
         .iter()
@@ -1247,6 +1277,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
             AccountStatus {
                 name: slot.name.to_string(),
                 hub_account: slot.hub.as_ref().map(|lent| lent.account.to_string()),
+                hub: slot.hub.as_ref().map(|lent| lent.hub.clone()),
                 kind: account_kind(slot),
                 billing: slot.billing(),
                 fallback: slot.fallback,

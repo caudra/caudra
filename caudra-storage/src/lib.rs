@@ -364,6 +364,8 @@ pub enum StorageError {
     EphemeralAlreadyActive,
     #[error("state database: {0}")]
     Database(Box<sessions::SessionError>),
+    #[error("another Caudra process is changing the accounts. Try again")]
+    AccountsBusy,
 }
 
 impl From<sessions::SessionError> for StorageError {

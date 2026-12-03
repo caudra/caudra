@@ -127,14 +127,14 @@ impl App {
             }
             AccountsAction::Move { name, offset } => {
                 keep = Some(name.to_string());
-                move_account(&provider, &name, offset).map(drop)
+                move_account(&self.storage, &provider, &name, offset).map(drop)
             }
-            AccountsAction::Strategy(strategy) => set_strategy(&provider, strategy),
+            AccountsAction::Strategy(strategy) => set_strategy(&self.storage, &provider, strategy),
             AccountsAction::Thresholds {
                 switch_below,
                 prefer_below,
-            } => set_thresholds(&provider, switch_below, prefer_below),
-            AccountsAction::ProviderOrder(order) => set_provider_order(&order),
+            } => set_thresholds(&self.storage, &provider, switch_below, prefer_below),
+            AccountsAction::ProviderOrder(order) => set_provider_order(&self.storage, &order),
             AccountsAction::Browse => Ok(()),
         };
         self.reload_accounts(result.err().map(|error| error.to_string()));
@@ -523,6 +523,7 @@ mod tests {
         AccountStatus {
             name: name.into(),
             hub_account: None,
+            hub: None,
             kind,
             billing: Billing::from_oauth(kind == AccountKind::Subscription),
             fallback: false,
