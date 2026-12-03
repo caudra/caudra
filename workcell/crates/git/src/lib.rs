@@ -12,6 +12,11 @@
 //! the repository it would pick, and refuse one that is not a regular file or is too large: the
 //! repository's records, its alternates, the user's and the system's configuration and every
 //! file their includes name, and its replace refs.
+//!
+//! The check is best effort, and misses a path gix spells differently (a symbolic link before a
+//! `..`, `core.precomposeUnicode`), a repository whose `HEAD` cannot be read that discovery passes
+//! over for one further up, a file that reports a size of 0 though it reads more, as files under
+//! `/proc` do, and a file swapped in between the check and gix's read.
 
 use std::collections::HashSet;
 use std::env;
@@ -20,7 +25,7 @@ use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::iter;
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
@@ -30,10 +35,11 @@ use gix::discover::path::{from_gitdir_file, from_plain_file, from_plain_file_rel
 use gix::error::{Class, ResourceExhaustionKind, classify};
 use gix::odb::alternate;
 use gix::odb::find::Header;
-use gix::open::Options;
+use gix::open::{Options, Permissions};
 use gix::path::RelativePath;
 use gix::refs::Namespace;
 use gix::refs::namespace::expand;
+use gix::sec::Permission;
 use gix::{Repository, ThreadSafeRepository};
 
 #[cfg(debug_assertions)]
@@ -93,6 +99,12 @@ const CONFIG: &str = "config";
 const WORKTREE_CONFIG: &str = "config.worktree";
 const PACKED_REFS: &str = "packed-refs";
 const HOME_VARIABLE: &str = "HOME";
+const XDG_CONFIG_HOME_VARIABLE: &str = "XDG_CONFIG_HOME";
+const GIT_VARIABLE_PREFIX: &str = "GIT_";
+#[cfg(unix)]
+const NULL_DEVICE: &str = "/dev/null";
+#[cfg(not(unix))]
+const NULL_DEVICE: &str = "NUL";
 const REPLACE_REF_BASE_VARIABLE: &str = "GIT_REPLACE_REF_BASE";
 const NAMESPACE_VARIABLE: &str = "GIT_NAMESPACE";
 const REPLACE_REF_BASE_KEY: &str = "gitoxide.objects.replaceRefBase";
@@ -142,17 +154,20 @@ pub fn open(path: impl Into<PathBuf>) -> Result<Repository, OpenError> {
     open_opts(path, Options::default())
 }
 
-/// [`gix::open_opts`] with every object read bounded and every file it opens with checked.
+/// [`gix::open_opts`] with every object read bounded and every file it opens with checked, as
+/// `options.permissions` let gix read them. The check cannot see the CLI overrides and the
+/// configuration paths `options` may set, which gix keeps private, so leave those unset.
 pub fn open_opts(path: impl Into<PathBuf>, options: Options) -> Result<Repository, OpenError> {
     let path = path.into();
-    check_opened(&path)?;
+    check_repository_at(&path, &Environment::current(&options.permissions))?;
     Ok(gix::open_opts(path, bounded(options))?)
 }
 
 /// [`gix::discover`] with every object read bounded and every file it opens with checked,
-/// keeping the options gix picks for the repository's trust level.
+/// keeping the options gix picks for the repository's trust level, all of which permit
+/// everything.
 pub fn discover(directory: &Path) -> Result<Repository, OpenError> {
-    check_discovered(directory)?;
+    check_discovered(directory, &Environment::current(&Permissions::all()))?;
     let repository =
         ThreadSafeRepository::discover_opts(directory, Default::default(), |options, _| {
             bounded(options)
@@ -160,14 +175,9 @@ pub fn discover(directory: &Path) -> Result<Repository, OpenError> {
     Ok(repository.into())
 }
 
-/// Checks the repository `gix::open_opts` picks for `path`.
-fn check_opened(path: &Path) -> Result<(), OpenError> {
-    check_repository_at(path).map(drop)
-}
-
 /// Checks the repository `gix::discover` picks: the first of `directory` and each folder above
 /// it, physically and on the same file system, holding a `.git` or being one.
-fn check_discovered(directory: &Path) -> Result<(), OpenError> {
+fn check_discovered(directory: &Path, environment: &Environment) -> Result<(), OpenError> {
     let Ok(start) = fs::metadata(directory) else {
         return Ok(());
     };
@@ -178,7 +188,7 @@ fn check_discovered(directory: &Path) -> Result<(), OpenError> {
         if fs::metadata(folder).map_or(true, |metadata| device(&metadata) != device(&start)) {
             return Ok(());
         }
-        if check_repository_at(folder)? {
+        if check_repository_at(folder, environment)? {
             return Ok(());
         }
     }
@@ -195,26 +205,40 @@ fn device(_: &Metadata) -> Option<u64> {
     None
 }
 
+/// Whether `metadata`, at `path`, is the null device's, as a global configuration set to it to
+/// turn it off is.
+#[cfg(unix)]
+fn is_null_device(_: &Path, metadata: &Metadata) -> bool {
+    metadata.file_type().is_char_device()
+        && fs::metadata(NULL_DEVICE).is_ok_and(|null| null.rdev() == metadata.rdev())
+}
+
+#[cfg(not(unix))]
+fn is_null_device(path: &Path, _: &Metadata) -> bool {
+    path.as_os_str().eq_ignore_ascii_case(NULL_DEVICE)
+}
+
 /// Checks the files gix reads to open the repository at `folder`, from `folder/.git`, else
 /// `folder` itself, answering whether gix finds one there.
-fn check_repository_at(folder: &Path) -> Result<bool, OpenError> {
+fn check_repository_at(folder: &Path, environment: &Environment) -> Result<bool, OpenError> {
     let dot_git = (!folder.ends_with(DOT_GIT)).then(|| folder.join(DOT_GIT));
     for candidate in dot_git.iter().map(PathBuf::as_path).chain([folder]) {
         if let Some((private, common)) = git_dirs(candidate)? {
-            check_git_dirs(&private, &common, &Environment::current())?;
+            check_git_dirs(&private, &common, environment)?;
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// What gix reads from the process environment to open a repository.
+/// What gix reads from the process environment to open a repository with some permissions.
 struct Environment {
     /// The configuration files gix reads before a repository's own: the installation's, the
     /// system's, and the user's.
     globals: Vec<PathBuf>,
     /// Configuration given by `GIT_CONFIG_COUNT` and the keys and values it numbers.
     variables: Option<ConfigFile>,
+    follows_includes: bool,
     home: Option<PathBuf>,
     install_dir: Option<PathBuf>,
     replace_ref_base: Option<BString>,
@@ -222,36 +246,57 @@ struct Environment {
 }
 
 impl Environment {
-    fn current() -> Self {
+    fn current(permissions: &Permissions) -> Self {
         Self {
-            variables: ConfigFile::from_env(Default::default()).ok().flatten(),
-            home: gix::path::env::home_dir(),
-            ..Self::of(gix::path::env::var)
+            variables: permissions
+                .config
+                .env
+                .then(|| ConfigFile::from_env(Default::default()).ok().flatten())
+                .flatten(),
+            ..Self::of(permissions, gix::path::env::var)
         }
     }
 
-    /// The environment `var` describes, finding the configuration files as gix does.
-    fn of(mut var: impl FnMut(&str) -> Option<OsString>) -> Self {
+    /// The environment `var` describes, read as gix reads it with `permissions`.
+    fn of(permissions: &Permissions, mut var: impl FnMut(&str) -> Option<OsString>) -> Self {
+        let allowed = permissions.env;
+        let mut permitted =
+            |permission: Permission, name: &str| permission.check_opt(name).and_then(&mut var);
+        let mut source_variable = |name: &str| {
+            let permission = match name {
+                HOME_VARIABLE => allowed.home,
+                XDG_CONFIG_HOME_VARIABLE => allowed.xdg_config_home,
+                git if git.starts_with(GIT_VARIABLE_PREFIX) => allowed.git_prefix,
+                _ => Permission::Deny,
+            };
+            permitted(permission, name)
+        };
+        let config = permissions.config;
         let globals = [
-            Source::GitInstallation,
-            Source::System,
-            Source::Git,
-            Source::User,
+            (Source::GitInstallation, config.git_binary),
+            (Source::System, config.system),
+            (Source::Git, config.git),
+            (Source::User, config.user),
         ]
         .into_iter()
-        .filter_map(|source| source.storage_location(&mut var))
+        .filter(|(_, read)| *read)
+        .filter_map(|(source, _)| source.storage_location(&mut source_variable))
         .collect();
-        let home = var(HOME_VARIABLE).map(PathBuf::from);
-        let mut text = |name| var(name).and_then(|value| value.into_string().ok());
+        let home = permitted(allowed.home, HOME_VARIABLE).map(PathBuf::from);
+        let mut bytes = |permission, name| {
+            permitted(permission, name)
+                .and_then(|value| gix::path::os_string_into_bstring(value).ok())
+        };
         Self {
             globals,
             variables: None,
+            follows_includes: config.includes,
             home,
             install_dir: env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_path_buf)),
-            replace_ref_base: text(REPLACE_REF_BASE_VARIABLE).map(BString::from),
-            namespace: text(NAMESPACE_VARIABLE).map(BString::from),
+            replace_ref_base: bytes(allowed.objects, REPLACE_REF_BASE_VARIABLE),
+            namespace: bytes(allowed.git_prefix, NAMESPACE_VARIABLE),
         }
     }
 
@@ -297,7 +342,7 @@ fn read_configs(
     let mut includes = 0;
     let mut read = Vec::new();
     while let Some((file, depth)) = pending.pop() {
-        if depth < MAX_INCLUDE_DEPTH {
+        if environment.follows_includes && depth < MAX_INCLUDE_DEPTH {
             for path in included(&file, environment) {
                 includes += 1;
                 if includes > MAX_CONFIG_INCLUDES {
@@ -531,10 +576,11 @@ fn check_alternates(objects: &Path) -> Result<(), OpenError> {
 }
 
 /// Refuses the file at `path` when it is not a regular file, as a FIFO or a device is not, or is
-/// larger than `limit` bytes, following symbolic links as gix does, and answers whether it is
-/// there. Not covered: a file swapped in between this check and gix's read.
+/// larger than `limit` bytes, following symbolic links as gix does, and answers whether there is
+/// something to read there: the null device, which reads nothing, passes as absent.
 fn check(path: &Path, limit: u64) -> Result<bool, OpenError> {
     match fs::metadata(path) {
+        Ok(metadata) if is_null_device(path, &metadata) => Ok(false),
         Ok(metadata) if !metadata.is_file() => Err(OpenError::NotRegularFile(path.to_path_buf())),
         Ok(metadata) if metadata.len() > limit => Err(OpenError::TooLarge {
             path: path.to_path_buf(),
@@ -685,7 +731,9 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod guard_tests {
+    use std::ffi::OsStr;
     use std::fs::{self, File};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
@@ -932,14 +980,27 @@ mod guard_tests {
 
     /// The environment whose variables are `paths`, each a path in `root`, and `texts`.
     fn environment(root: &Path, paths: &[(&str, &str)], texts: &[(&str, &str)]) -> Environment {
+        permitted_environment(&Permissions::all(), root, paths, texts)
+    }
+
+    /// [`environment`] as gix reads it with `permissions`.
+    fn permitted_environment(
+        permissions: &Permissions,
+        root: &Path,
+        paths: &[(&str, &str)],
+        texts: &[(&str, &str)],
+    ) -> Environment {
         let paths = paths
             .iter()
             .map(|(name, path)| (*name, root.join(path).into_os_string()));
         let texts = texts
             .iter()
             .map(|(name, text)| (*name, OsString::from(text)));
-        let variables: Vec<(&str, OsString)> = paths.chain(texts).collect();
-        Environment::of(|name| {
+        environment_of(permissions, paths.chain(texts).collect())
+    }
+
+    fn environment_of(permissions: &Permissions, variables: Vec<(&str, OsString)>) -> Environment {
+        Environment::of(permissions, |name| {
             variables
                 .iter()
                 .find(|(variable, _)| *variable == name)
@@ -1004,6 +1065,109 @@ mod guard_tests {
         );
 
         check_repository(dir.path(), &environment).unwrap();
+    }
+
+    #[test_case("GIT_CONFIG_GLOBAL" ; "global")]
+    #[test_case("GIT_CONFIG_SYSTEM" ; "system")]
+    fn a_configuration_turned_off_with_the_null_device_opens(variable: &str) {
+        let dir = layout();
+        let environment = environment(dir.path(), &[], &[(variable, NULL_DEVICE)]);
+
+        check_repository(dir.path(), &environment).unwrap();
+    }
+
+    #[test]
+    fn a_home_configuration_linked_to_the_null_device_opens() {
+        let dir = layout();
+        fs::create_dir(dir.path().join(HOME_FOLDER)).unwrap();
+        symlink(NULL_DEVICE, dir.path().join("home/.gitconfig")).unwrap();
+        let environment = environment(dir.path(), &[("HOME", HOME_FOLDER)], &[]);
+
+        check_repository(dir.path(), &environment).unwrap();
+    }
+
+    fn without_user_configuration(permissions: &mut Permissions) {
+        permissions.config.user = false;
+    }
+
+    fn without_git_configuration(permissions: &mut Permissions) {
+        permissions.config.git = false;
+    }
+
+    fn without_system_configuration(permissions: &mut Permissions) {
+        permissions.config.system = false;
+    }
+
+    fn without_home(permissions: &mut Permissions) {
+        permissions.env.home = Permission::Deny;
+    }
+
+    fn without_git_variables(permissions: &mut Permissions) {
+        permissions.env.git_prefix = Permission::Deny;
+    }
+
+    fn without_configuration_folder(permissions: &mut Permissions) {
+        permissions.env.xdg_config_home = Permission::Deny;
+    }
+
+    #[test_case(without_user_configuration, ("HOME", HOME_FOLDER), "home/.gitconfig" ; "user_configuration_turned_off")]
+    #[test_case(without_git_configuration, ("HOME", HOME_FOLDER), "home/.config/git/config" ; "git_configuration_turned_off")]
+    #[test_case(without_system_configuration, ("GIT_CONFIG_SYSTEM", "sys"), "sys" ; "system_configuration_turned_off")]
+    #[test_case(without_home, ("HOME", HOME_FOLDER), "home/.gitconfig" ; "home_variable_denied")]
+    #[test_case(without_git_variables, ("GIT_CONFIG_GLOBAL", "g"), "g" ; "git_variables_denied")]
+    #[test_case(without_configuration_folder, ("XDG_CONFIG_HOME", "x"), "x/git/config" ; "configuration_folder_denied")]
+    fn a_configuration_the_permissions_keep_gix_from_is_not_checked(
+        restrict: fn(&mut Permissions),
+        variable: (&str, &str),
+        relative: &str,
+    ) {
+        let dir = layout();
+        fifo_at(dir.path(), relative);
+        let mut permissions = Permissions::all();
+        restrict(&mut permissions);
+        let environment = permitted_environment(&permissions, dir.path(), &[variable], &[]);
+
+        check_repository(dir.path(), &environment).unwrap();
+    }
+
+    #[test]
+    fn includes_the_permissions_keep_gix_from_are_not_checked() {
+        let dir = layout();
+        append(dir.path(), CONFIG_OF_REPOSITORY, &include("../../big"));
+        sparse_at(dir.path(), BIG, MAX_CONFIG_BYTES + 1);
+        let repository = dir.path().join(REPOSITORY);
+
+        let refused = open(&repository).unwrap_err();
+        open_opts(&repository, Options::isolated()).unwrap();
+
+        assert!(matches!(refused, OpenError::TooLarge { .. }), "{refused:?}");
+    }
+
+    #[test_case(REPLACE_REF_BASE_VARIABLE, b"refs/\xff/", b"r/.git/refs/\xff/x" ; "replace_ref_base")]
+    #[test_case(NAMESPACE_VARIABLE, b"\xff", b"r/.git/refs/namespaces/\xff/refs/replace/x" ; "namespace")]
+    fn a_replace_ref_under_a_variable_that_is_not_text_past_its_limit_is_refused(
+        variable: &str,
+        value: &[u8],
+        relative: &[u8],
+    ) {
+        let dir = layout();
+        let big = dir.path().join(OsStr::from_bytes(relative));
+        fs::create_dir_all(big.parent().unwrap()).unwrap();
+        File::create(&big)
+            .unwrap()
+            .set_len(MAX_POINTER_FILE_BYTES + 1)
+            .unwrap();
+        let environment = environment_of(
+            &Permissions::all(),
+            vec![(variable, OsString::from_vec(value.to_vec()))],
+        );
+
+        let error = check_repository(dir.path(), &environment).unwrap_err();
+
+        assert!(
+            matches!(&error, OpenError::TooLarge { path, .. } if *path == big),
+            "{error:?}"
+        );
     }
 
     #[test_case(&[(CONFIG_OF_REPOSITORY, include("../../big"))], BIG ; "relative_to_the_including_file")]
