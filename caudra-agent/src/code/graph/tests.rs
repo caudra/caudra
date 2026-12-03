@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use event_listener::Event;
@@ -398,6 +400,51 @@ fn a_patch_from_an_old_base_is_refused_with_the_current_one() {
         Err(GraphError::StaleBase {
             base,
             current: first.sha256,
+        })
+    );
+}
+
+/// Two registries, as two processes, patch the file from one base at once: both check and
+/// validate before either writes, and only one write lands.
+#[test]
+fn of_two_concurrent_patches_from_one_base_one_is_refused_as_stale() {
+    let directory = TempDir::new().unwrap();
+    let path = graph_file(&directory, GRAPH_FILE, GRAPH);
+    let base = sha256(GRAPH.as_bytes());
+    let checked = Arc::new(Barrier::new(2));
+    let patched: Vec<_> = ["o_dan", "o_eve"]
+        .map(|id| {
+            let (path, base, checked) = (path.clone(), base.clone(), Arc::clone(&checked));
+            thread::spawn(move || {
+                let graphs = registry(BUDGET, FakeClock::new());
+                let graph = smol::block_on(graphs.open(&path)).unwrap();
+                let waited = AtomicBool::new(false);
+                let stop: Stop = Arc::new(move || {
+                    if !waited.swap(true, Ordering::SeqCst) {
+                        checked.wait();
+                    }
+                    false
+                });
+                let patch = Patch {
+                    base,
+                    ops: vec![upsert(id, json!({"label": id}))],
+                    writer: WRITER.to_owned(),
+                };
+                smol::block_on(graph.patch(patch, stop))
+            })
+        })
+        .into_iter()
+        .map(|patching| patching.join().unwrap())
+        .collect();
+    let written = sha256(&fs::read(&path).unwrap());
+    let (landed, refused): (Vec<_>, Vec<_>) = patched.into_iter().partition(Result::is_ok);
+    assert_eq!(landed.len(), 1, "{refused:?}");
+    assert_eq!(landed[0].as_ref().unwrap().sha256, written);
+    assert_eq!(
+        refused[0],
+        Err(GraphError::StaleBase {
+            base,
+            current: written,
         })
     );
 }

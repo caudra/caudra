@@ -25,9 +25,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use caudra_files::fs::confined::MAX_GRAPH_BYTES;
+use caudra_files::fs::read::{SaveError, replace_snapshot};
 use caudra_graph::{Instant as Moment, SIZE_CAP_BYTES, check_limits};
 use futures_lite::FutureExt;
 use smol::Timer;
@@ -445,10 +447,7 @@ impl Graphs {
         let bytes = read(&checkout.path)?;
         let base = sha256(&bytes);
         if base != patch.base {
-            return Err(GraphError::StaleBase {
-                base: patch.base.clone(),
-                current: base,
-            });
+            return Err(stale_base(patch, base));
         }
         let document = parse(&bytes)?;
         let now = Moment::now();
@@ -459,8 +458,15 @@ impl Graphs {
             .map_err(|error| GraphError::Invalid(vec![error.to_string()]))?;
         let sha256 = super::sha256(&next);
         if sha256 != base {
-            caudra_storage::atomic_write(&checkout.path, &next)
-                .map_err(|error| io_error(&checkout.path, &error))?;
+            self.replace(&checkout.path, &next, &bytes, stop)
+                .map_err(|error| match error {
+                    SaveError::Stale(_) => match read(&checkout.path) {
+                        Ok(current) => stale_base(patch, super::sha256(&current)),
+                        Err(error) => error,
+                    },
+                    SaveError::Stopped(_) => GraphError::Cancelled,
+                    error => io_error(&checkout.path, &error),
+                })?;
             checkout.identity.sha256 = sha256.clone();
             checkout.memory = memory_for(next.len() as u64);
             self.wrote(checkout);
@@ -485,6 +491,28 @@ impl Graphs {
             removed: applied.removed,
             warnings,
         })
+    }
+
+    /// Writes `next` over the file at `path` only while it still holds `current`, the bytes the
+    /// patch was checked against. The file stays locked from that last comparison through the
+    /// rename, so a patch from another process cannot land in between. While another writer holds
+    /// the lock, this one waits for it within the admission time, and then finds the file changed.
+    fn replace(
+        &self,
+        path: &Path,
+        next: &[u8],
+        current: &[u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), SaveError> {
+        let deadline = Instant::now() + self.options.admission;
+        loop {
+            match replace_snapshot(path, next, current, MAX_GRAPH_BYTES, None, stop) {
+                Err(error) if locked(&error) && Instant::now() < deadline && !stop() => {
+                    thread::sleep(WAIT_STEP);
+                }
+                saved => return saved.map(drop),
+            }
+        }
     }
 
     /// Records the file `checkout` wrote as its graph's current one.
@@ -721,6 +749,24 @@ fn fingerprint(path: &Path) -> io::Result<Fingerprint> {
         #[cfg(unix)]
         inode: metadata.ino(),
     })
+}
+
+/// Whether a save failed only because another writer holds the file's lock. Only Unix saves lock.
+fn locked(error: &SaveError) -> bool {
+    #[cfg(unix)]
+    return matches!(error, SaveError::Busy(_));
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn stale_base(patch: &Patch, current: String) -> GraphError {
+    GraphError::StaleBase {
+        base: patch.base.clone(),
+        current,
+    }
 }
 
 fn io_error(path: &Path, error: &dyn Display) -> GraphError {

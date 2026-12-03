@@ -202,9 +202,11 @@ errors.
   `evidence`, `claims` and `facts`. Every page returns `total` and `truncated`. Traversals keep
   parallel links apart and report each step's real direction.
 - Writes go through Caudra only. `patch({base, ops})` checks the base hash, validates, writes the
-  file atomically and then updates the engine. `propose` adds `proposed` records plus review-queue
-  entries, after checking the snapshot hash, the selector, resolved endpoints, link-type domain and
-  range, and valid time.
+  file atomically and then updates the engine. On Unix the file stays locked from a last
+  comparison with the checked bytes through the rename, so of two patches from one base, in one
+  process or two, the second is refused as stale. `propose` adds `proposed` records plus
+  review-queue entries, after checking the snapshot hash, the selector, resolved endpoints,
+  link-type domain and range, and valid time.
 - `resolve({label, type?, context?})` returns ranked object ids with evidence and may abstain.
   Similarity never counts as identity.
 - Decision models make three closed judgements: screening same-label pairs, checking that a quote
@@ -257,7 +259,7 @@ Before v1 ships:
 - Re-test GQL plus the typed layer against GQL alone on held-out schemas, with a weaker model and
   repeated runs.
 - Measure the engine's memory and load time on Linux and macOS.
-- A file lock on patch, and a cheaper timeline than one rebuild per read.
+- A cheaper timeline than one rebuild per read.
 - Keyboard and screen-reader completion of the web tasks, and a phone-width layout.
 - `code` tool fixes: empty collections never undefined, typed empty-array hints, `mcp.graph.x`
   corrected to `graph.x`, and a call-budget error that suggests batching.
