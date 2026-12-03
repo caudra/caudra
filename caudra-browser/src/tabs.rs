@@ -91,6 +91,7 @@ const ALLOW_AND_NAME: &str = "allowAndName";
 /// Ended holds a tab keeps until their waiters hear how they ended.
 const MAX_ENDED_HOLDS: usize = 4;
 const HOLD_PREFIX: &str = "hld_";
+const AGENT_CONTROLS: &str = "the agent controls this tab; take it over first";
 const PICK_SCRIPT: &str = "function(index) { const select = document.activeElement; if (!(select instanceof HTMLSelectElement)) return false; select.selectedIndex = index; select.dispatchEvent(new Event('input', { bubbles: true })); select.dispatchEvent(new Event('change', { bubbles: true })); return true; }";
 
 /// The browser context a tab's cookies and storage live in.
@@ -1177,6 +1178,25 @@ impl Browser {
         let taken = self
             .take_over(id)
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        Self::after_action(taken).await
+    }
+
+    /// Lets input the user gave `id`'s page reach it, which makes a tab no one controls the
+    /// user's but never takes one from the agent: only an explicit take-over does that.
+    pub(crate) async fn claim_for_input(&self, id: &str) -> Result<(), BrowserError> {
+        let taken = self
+            .take_over_for_input(id)
+            .ok_or_else(|| refused(AGENT_CONTROLS))?;
+        Self::after_action(taken).await
+    }
+
+    /// [`Self::take_over`] for input the user gave `id`'s page: `None` when the agent controls
+    /// the tab, or it is gone.
+    pub(crate) fn take_over_for_input(&self, id: &str) -> Option<Taken> {
+        self.take_over_when(id, |tab| tab.owner != Owner::Agent)
+    }
+
+    async fn after_action(taken: Taken) -> Result<(), BrowserError> {
         time::timeout(FENCE_WAIT, taken.fence.lock())
             .await
             .map(drop)

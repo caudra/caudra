@@ -8,7 +8,7 @@ import { addsRegions } from "./regions"
 
 const MAX_REGIONS = 16
 const MAX_LOG_LENGTH = 4096
-const STALE_INPUT_ERRORS = new Set(["document", "generation", "stale", "detached"])
+const STALE_INPUT_ERRORS = new Set(["document", "generation", "stale", "detached", "blocked"])
 const GRAB_CURSOR = "* { cursor: crosshair !important; }"
 
 type ReplayInternals = Pick<

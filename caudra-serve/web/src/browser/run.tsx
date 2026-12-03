@@ -7,7 +7,7 @@ import type { ClientMessage, Driving } from "@/browser/schema"
 import { Control } from "./control"
 import { usePageSize, useRunStep, type PageFeed } from "./use-browser"
 
-export const DRIVING = "Agent is driving. Click or type to take over."
+export const DRIVING = "Agent is driving. Take over to use the page."
 export const STEER = "Steer the agent"
 /** `MAX_STEER_CHARS` in `caudra-browser/src/codrive.rs`. */
 const MAX_STEER_CHARS = 500

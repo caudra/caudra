@@ -52,6 +52,7 @@ import { receiveScreenshot, type ReceivedShot } from "./screenshot"
 import { useSendTarget } from "./send-to"
 import { BrowserHome } from "./home"
 import { BrowserSplit } from "./split"
+import { TakeOverBar } from "./take-over"
 import type { TargetSession } from "./target"
 import { useBrowserPage, type BrowserSession } from "./use-browser"
 import { BrowserView } from "./views"
@@ -68,11 +69,6 @@ const CONNECTION: Record<Exclude<ConnectionState, "live"> | "paused", string> = 
   reconnecting: "Reconnecting…",
   failed: "Disconnected",
   paused: "Paused"
-}
-const OWNERS: Record<Tab["owner"], { chip: string; title: string }> = {
-  agent: { chip: "Agent", title: "Agent is using this tab" },
-  user: { chip: "You", title: "You control this tab" },
-  unclaimed: { chip: "Free", title: "Ready for you or the agent" }
 }
 const OPENING = "The tab is still opening."
 const AGENT_TAB = "The agent is using this tab. Take over first."
@@ -195,6 +191,17 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const devtoolsOpen = !!devtools && devtools.tab === current?.id && live
   const driving = current?.driving ?? null
   const controlled = current?.owner === "agent" && !driving
+  const [reaching] = useState(reachingForPage)
+  const [asked, setAsked] = useState<string | null>(null)
+  const driven = current?.owner === "agent" ? current.id : null
+  const owner = current && ownerControl(current)
+  useEffect(() => {
+    setAsked(null)
+  }, [driven])
+  const sendToPage = useCallback((message: ClientMessage) => {
+    if (driven && reaching(message)) setAsked(driven)
+    send(message)
+  }, [driven, reaching, send])
   const away = !visible ? "paused" : connection === "live" ? null : connection
   const offline = away && OFFLINE[away]
   const tabBlocked = offline ?? (current ? null : OPENING)
@@ -306,15 +313,18 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           <span role="status" className="browser-connection">
             {away && CONNECTION[away]}
           </span>
-          {current && (
-            <StatusPill
-              size="sm"
-              tone={current.owner === "agent" ? "busy" : "muted"}
-              label={OWNERS[current.owner].chip}
+          {owner && current && (
+            <Control
+              className="browser-button browser-owner"
+              unavailable={offline}
+              aria-label={owner.title}
+              title={owner.title}
               data-owner={current.owner}
               data-testid="browser-owner"
-              title={OWNERS[current.owner].title}
-            />
+              onClick={() => claim(owner.claim)}
+            >
+              <StatusPill size="sm" tone={current.owner === "agent" ? "busy" : "muted"} label={owner.chip} />
+            </Control>
           )}
           {current?.incognito && (
             <StatusPill size="sm" tone="muted" label={INCOGNITO} data-testid="browser-incognito" title={INCOGNITO_TITLE} />
@@ -397,6 +407,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
         </div>
       </div>
       {driving && <RunBar driving={driving} send={send} unavailable={offline} />}
+      {driven && asked === driven && (
+        <TakeOverBar send={send} unavailable={offline} dismiss={() => setAsked(null)} />
+      )}
       {current?.hold && <HoldBar key={current.id} hold={current.hold} send={send} unavailable={offline} />}
       {current?.approval && (
         <ApprovalBar key={current.approval.id} approval={current.approval} send={send} unavailable={offline} />
@@ -417,7 +430,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
                 key={`${current.id}:${connection}:${kind}`}
                 kind={kind}
                 subscribe={subscribe}
-                send={send}
+                send={sendToPage}
                 ack={rawSend}
                 enabled
                 feed={feed}

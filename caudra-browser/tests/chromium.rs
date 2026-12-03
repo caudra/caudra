@@ -1536,6 +1536,68 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewers_input_never_takes_a_tab_the_agent_controls() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
+    let (out, mut outgoing) = mpsc::unbounded_channel();
+    tokio::spawn(viewer::run(
+        Arc::clone(&lab.supervisor),
+        lab.view(),
+        incoming,
+        out,
+    ));
+    let pressed = |event| ClientMessage::Mouse {
+        event,
+        x: 100.0,
+        y: 100.0,
+        button: MouseButton::Left,
+        buttons: 1,
+        click_count: 1,
+        modifiers: 0,
+    };
+    for message in [
+        ClientMessage::Attach {
+            id: Some(tab.clone()),
+        },
+        pressed(MouseEvent::Pressed),
+        pressed(MouseEvent::Released),
+        ClientMessage::InsertText {
+            text: CLICKED.to_owned(),
+        },
+        ClientMessage::Ping { t: PING },
+    ] {
+        to_viewer.send(message).await.unwrap();
+    }
+    time::timeout(DEADLINE, async {
+        while let Some(message) = outgoing.recv().await {
+            if let Outgoing::Text(text) = message
+                && let Ok(ServerMessage::Pong { .. }) = serde_json::from_str(&text)
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("no pong");
+
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
+    assert_ne!(
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.id == tab)
+            .unwrap()
+            .title,
+        CLICKED
+    );
+
+    to_viewer.send(ClientMessage::TakeControl).await.unwrap();
+    eventually(|| async { (browser.owner(&tab) == Some(Owner::User)).then_some(()) }).await;
+}
+
 /// The hold [`SESSION`] waits for once the user takes over `tab`, which its agent drove.
 async fn take_over(browser: &Browser, tab: &str) -> Held {
     browser.claim_for_user(tab).await.unwrap();
@@ -2252,6 +2314,7 @@ async fn input_during_the_agents_action_reaches_the_page_only_after_it() {
     let fence = browser.fence(&tab).unwrap();
     eventually(|| async { fence.try_lock().is_err().then_some(()) }).await;
 
+    to_viewer.send(ClientMessage::TakeControl).await.unwrap();
     to_viewer.send(ClientMessage::Key(key_a())).await.unwrap();
     to_viewer
         .send(ClientMessage::Ping { t: 1.0 })
@@ -2307,6 +2370,7 @@ async fn a_page_asking_before_it_unloads_pauses_the_navigation_for_an_answer() {
         ClientMessage::Attach {
             id: Some(tab.clone()),
         },
+        ClientMessage::TakeControl,
         ClientMessage::Key(key_a()),
         ClientMessage::Dialog {
             id: paused["dialog"]["id"].as_u64().unwrap(),

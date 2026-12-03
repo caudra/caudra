@@ -234,9 +234,25 @@ fn ordered(message: &ClientMessage) -> bool {
     )
 }
 
-/// Whether `message` takes a tab the agent controls over: a click, a key, a touch, text, a
-/// picker answer, or the toolbar. A pointer passing over the page or scrolling it does not.
+/// Whether `message` makes the tab the user's: input on its page, or the toolbar, a picker
+/// answer, or files. A pointer passing over the page or scrolling it does not.
 fn takes_over(message: &ClientMessage) -> bool {
+    page_input(message)
+        || matches!(
+            message,
+            ClientMessage::Navigate { .. }
+                | ClientMessage::Back
+                | ClientMessage::Forward
+                | ClientMessage::Reload
+                | ClientMessage::Stop
+                | ClientMessage::Pick { .. }
+                | ClientMessage::Files { .. }
+        )
+}
+
+/// Whether `message` is a click, a key, a touch, or text on the page, which takes a tab no one
+/// controls but never one the agent controls, as a stray one would.
+fn page_input(message: &ClientMessage) -> bool {
     match message {
         ClientMessage::Mouse { event, .. } => *event != MouseEvent::Moved,
         ClientMessage::DomInput { input, .. } => !passes_over(input),
@@ -245,14 +261,7 @@ fn takes_over(message: &ClientMessage) -> bool {
         | ClientMessage::Ime { .. }
         | ClientMessage::InsertText { .. }
         | ClientMessage::Paste { .. }
-        | ClientMessage::Navigate { .. }
-        | ClientMessage::Back
-        | ClientMessage::Forward
-        | ClientMessage::Reload
-        | ClientMessage::Stop
-        | ClientMessage::Grab { .. }
-        | ClientMessage::Pick { .. }
-        | ClientMessage::Files { .. } => true,
+        | ClientMessage::Grab { .. } => true,
         _ => false,
     }
 }
@@ -543,6 +552,16 @@ pub(crate) async fn claim(browser: &Browser, session: Option<&ViewerSession>) ->
     browser.claim_for_user(&tab).await.ok().map(|()| tab)
 }
 
+/// The tab of `session` once input the user gave its page may reach it: `None` when it is gone,
+/// or the agent controls it, which only an explicit take-over hands the user.
+pub(crate) async fn claim_input(
+    browser: &Browser,
+    session: Option<&ViewerSession>,
+) -> Option<String> {
+    let tab = session?.tab().to_owned();
+    browser.claim_for_input(&tab).await.ok().map(|()| tab)
+}
+
 /// Whether a viewer of project `project` showing `shown` passes `event` on: news of another tab
 /// or project stays back, and the tab list goes as the viewer's own project's.
 pub(crate) fn concerns(project: &str, shown: Option<&str>, event: &ServerMessage) -> bool {
@@ -659,7 +678,7 @@ pub(crate) async fn control(
         ClientMessage::Resume => steer(browser, session, CoDrive::resume)?,
         ClientMessage::Step => steer(browser, session, CoDrive::step)?,
         ClientMessage::InsertText { text } | ClientMessage::Paste { text } => {
-            if claimed().await.is_some()
+            if claim_input(browser, session).await.is_some()
                 && let Some(session) = session
             {
                 session.notify(INSERT_TEXT, json!({ "text": clipped(&text) }));
@@ -1053,7 +1072,7 @@ impl Viewer {
     }
 
     async fn may_input(&self) -> Option<String> {
-        claim(&self.browser, self.session.as_ref()).await
+        claim_input(&self.browser, self.session.as_ref()).await
     }
 
     async fn input(&self, method: &str, params: Value) {
@@ -1080,7 +1099,14 @@ impl Viewer {
             dropped(&self.out, self.gate.discard(), PAGE_CHANGED);
         }
         let (browser, session) = (&self.browser, &self.session);
-        let take_over = || browser.take_over(session.as_ref()?.tab());
+        let page = page_input(&message);
+        let take_over = || {
+            let tab = session.as_ref()?.tab();
+            match page {
+                true => browser.take_over_for_input(tab),
+                false => browser.take_over(tab),
+            }
+        };
         if let Some(message) = self.gate.admit(message, take_over) {
             self.handle(message).await;
         }
