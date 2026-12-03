@@ -57,6 +57,11 @@ const MAX_CONFIG_BYTES: u64 = MIB;
 /// gix maps a large `packed-refs` rather than reading it, and every ref of Godot's, pull
 /// requests included, takes 4 MiB.
 const MAX_PACKED_REFS_BYTES: u64 = 256 * MIB;
+/// The most object directories gix reads objects from for one repository, its own included: gix
+/// follows alternates without a depth limit, and git stops five deep.
+const MAX_OBJECT_STORES: usize = 32;
+/// The most entries gix reads from all of one repository's alternates files.
+const MAX_ALTERNATE_ENTRIES: usize = 128;
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const DOT_GIT: &str = ".git";
@@ -79,6 +84,10 @@ pub enum OpenError {
     NotRegularFile(PathBuf),
     #[error("{} is larger than {}", .path.display(), size(*.limit))]
     TooLarge { path: PathBuf, limit: u64 },
+    #[error("{} borrows objects from more than {MAX_OBJECT_STORES} object directories", .0.display())]
+    TooManyObjectStores(PathBuf),
+    #[error("the alternates of {} name more than {MAX_ALTERNATE_ENTRIES} object directories", .0.display())]
+    TooManyAlternates(PathBuf),
     #[error("{0}")]
     Git(#[from] gix::Error),
 }
@@ -223,10 +232,13 @@ fn names_a_worktree(git_dir_file: &Path) -> Result<bool, OpenError> {
 }
 
 /// Checks `objects/info/alternates` and those of every alternate it names, however deep, as gix
-/// resolves them: each relative entry from `objects`, and each directory once.
+/// resolves them: each relative entry from `objects`, and each directory once. Refuses more than
+/// [`MAX_OBJECT_STORES`] directories or [`MAX_ALTERNATE_ENTRIES`] entries, all of which gix
+/// would read.
 fn check_alternates(objects: &Path) -> Result<(), OpenError> {
     let mut pending = vec![objects.to_path_buf()];
     let mut seen = HashSet::new();
+    let mut entries = 0;
     while let Some(directory) = pending.pop() {
         let Ok(canonical) = directory.canonicalize() else {
             continue;
@@ -234,17 +246,24 @@ fn check_alternates(objects: &Path) -> Result<(), OpenError> {
         if !seen.insert(canonical) {
             continue;
         }
+        if seen.len() > MAX_OBJECT_STORES {
+            return Err(OpenError::TooManyObjectStores(objects.to_path_buf()));
+        }
         let file = directory.join(INFO).join(ALTERNATES);
         if !check(&file, MAX_POINTER_FILE_BYTES)? {
             continue;
         }
-        let Some(entries) = fs::read(&file)
+        let Some(found) = fs::read(&file)
             .ok()
             .and_then(|content| alternate::parse(&content).ok())
         else {
             continue;
         };
-        pending.extend(entries.into_iter().map(|entry| objects.join(entry)));
+        entries += found.len();
+        if entries > MAX_ALTERNATE_ENTRIES {
+            return Err(OpenError::TooManyAlternates(objects.to_path_buf()));
+        }
+        pending.extend(found.into_iter().map(|entry| objects.join(entry)));
     }
     Ok(())
 }
@@ -588,6 +607,46 @@ mod guard_tests {
         let dir = layout();
 
         opener.run(dir.path()).unwrap();
+    }
+
+    /// Has the objects of `r` borrow from `names`, each a directory, created where missing.
+    fn borrow_from(root: &Path, names: &[String]) {
+        let entries: String = names
+            .iter()
+            .map(|name| {
+                let objects = root.join(name);
+                fs::create_dir_all(&objects).unwrap();
+                format!("{}\n", objects.display())
+            })
+            .collect();
+        fs::write(root.join("r/.git/objects/info/alternates"), entries).unwrap();
+    }
+
+    #[test_case(MAX_OBJECT_STORES - 1 => true ; "at_the_limit")]
+    #[test_case(MAX_OBJECT_STORES => false ; "past_the_limit")]
+    fn object_stores_past_the_limit_are_refused(borrowed: usize) -> bool {
+        let dir = layout();
+        let names: Vec<String> = (0..borrowed).map(|store| format!("a{store}")).collect();
+        borrow_from(dir.path(), &names);
+
+        match open(dir.path().join(REPOSITORY)) {
+            Ok(_) => true,
+            Err(OpenError::TooManyObjectStores(_)) => false,
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    #[test_case(MAX_ALTERNATE_ENTRIES => true ; "at_the_limit")]
+    #[test_case(MAX_ALTERNATE_ENTRIES + 1 => false ; "past_the_limit")]
+    fn alternates_entries_past_the_limit_are_refused(entries: usize) -> bool {
+        let dir = layout();
+        borrow_from(dir.path(), &vec![OTHER.to_owned(); entries]);
+
+        match open(dir.path().join(REPOSITORY)) {
+            Ok(_) => true,
+            Err(OpenError::TooManyAlternates(_)) => false,
+            Err(error) => panic!("{error:?}"),
+        }
     }
 
     #[test]
