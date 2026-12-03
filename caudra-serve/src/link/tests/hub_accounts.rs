@@ -2,13 +2,16 @@
 //! replaced against its revision, with no secret in any answer, and what
 //! the hub lends a node over its link.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::control::{
@@ -19,7 +22,8 @@ use caudra_link::{HubTrust, Management};
 use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{HubCredentials, Lease};
 use caudra_providers::accounts::{
-    AccountCredential, AccountSecret, CredentialSource, QuotaWindow, WindowKind,
+    AccountCredential, AccountSecret, CredentialSource, PoolChange, PoolChangeError, PoolChanged,
+    QuotaWindow, WindowKind,
 };
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
@@ -28,33 +32,37 @@ use caudra_storage::accounts::{
 };
 use caudra_storage::auth::{KeyOrigin, OAuthTokens, ProviderCredentials};
 use caudra_storage::paths::config_dir_path;
+use futures_lite::future;
 use http::header::{ETAG, IF_MATCH};
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
+use tokio::sync::Semaphore;
 
-use super::{KIND_FIELD, Linked, OpenLink, Rig, TestNode, eventually, now_ms};
+use super::{KIND_FIELD, Linked, OpenLink, Probe, Rig, TestNode, eventually, now_ms};
 use crate::Access;
 use crate::instance::SERVE_DIRECTORY;
+use crate::link::NodeDeadlines;
 use crate::link::hub_accounts::{
-    Assignment, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, fits, lend, lent_to, managed_in,
+    Assignment, HubAccountsStore, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, NODES_AT_ONCE,
+    NodeReading, ask_each, fits, lend, lent_to, lessees, managed_in,
 };
 use crate::link::hub_leases::HubLeases;
 use crate::link::hub_providers::{Exports, HUB_PROVIDERS_PATH, REFERENCE_KIND};
 use crate::link::vault_quota::SIGN_IN_REFUSED;
 use crate::manage::Managers;
-use crate::manage::accounts::{AccountSource, ProviderPool};
-use crate::test_logs::capture_logs;
-use crate::test_server::{Reply, TestServer};
+use crate::manage::accounts::{ACCOUNTS_REFRESH_PATH, AccountSource, Editable, ProviderPool};
+use crate::test_logs::{LogCapture, capture_logs};
+use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config};
 
-const SUBSCRIPTION_PROVIDER: &str = "anthropic";
-const KEY_PROVIDER: &str = "openrouter";
-const WORK: &str = "work";
-const SPARE: &str = "spare";
-const ACCESS: &str = "sk-ant-oat-canary-access";
-const REFRESH: &str = "sk-ant-ort-canary-refresh";
-const KEY: &str = "sk-or-canary-key";
+pub(super) const SUBSCRIPTION_PROVIDER: &str = "anthropic";
+pub(super) const KEY_PROVIDER: &str = "openrouter";
+pub(super) const WORK: &str = "work";
+pub(super) const SPARE: &str = "spare";
+pub(super) const ACCESS: &str = "sk-ant-oat-canary-access";
+pub(super) const REFRESH: &str = "sk-ant-ort-canary-refresh";
+pub(super) const KEY: &str = "sk-or-canary-key";
 const CREATED_AT: u64 = 1_767_225_600_000;
 const STALE_REVISION: &str = "\"41\"";
 const ACCOUNTS_FIELD: &str = "accounts";
@@ -70,7 +78,21 @@ const FLEET_REFRESH_PATH: &str = "/api/hub-accounts/refresh";
 const HUB_READING_FIELD: &str = "hub_reading";
 const STATE_FIELD: &str = "state";
 const NOT_READ: &str = "not_read";
+const READ_STATE: &str = "read";
+const UNSUPPORTED_STATE: &str = "unsupported";
 const NEVER_READ_ITSELF: &str = "the hub never read its own account's quota";
+const NEVER_ASKED_NODE: &str = "the hub never asked the node to read its quota";
+/// More nodes than a refresh asks at once.
+const MANY_NODES: usize = 6;
+const LEASED_NODE: &str = "leased";
+const IDLE_NODE: &str = "idle";
+/// What a refresh waits for a node's report in the tests that never let it
+/// pass.
+const REPORT_WITHIN: Duration = Duration::from_secs(20);
+const MANAGED_A_NODE: &str = "a request managed a node";
+const REFRESH_OPERATION: &str = "accounts.refresh";
+const ACCEPTED_STATUS: &str = "status=202";
+const TIMEOUT_STATUS: &str = "status=504";
 /// What a provider that refuses a read says, which the hub must never pass on.
 const PROVIDER_ANSWER: &str = "ada@example.com may not read sk-ant-oat-canary-access";
 const UNAUTHORIZED: u16 = 401;
@@ -95,22 +117,18 @@ const NEVER_SET: &str = "the node's pins stayed busy";
 const NEVER_MANAGED: &str = "the hub never heard that it manages the node";
 const NEVER_ROTATED: &str = "the node never held the hub's new key";
 const NEVER_TOLD: &str = "the node never heard its whole list";
-const DEFINED: &str = "ninfer";
+pub(super) const DEFINED: &str = "ninfer";
 const DEFINED_PROTOCOL: &str = "openai";
-const DEFINED_URL: &str = "https://ninfer.example.com/v1";
+pub(super) const DEFINED_URL: &str = "https://ninfer.example.com/v1";
 const UNSAFE_URL: &str = "https://ninfer.example.com/v1?key=sk";
 const KEYLESS_KIND: &str = "keyless";
-const KEYLESS_ACCOUNT: &str = "default";
+pub(super) const KEYLESS_ACCOUNT: &str = "default";
 const BASE_URL_FIELD: &str = "base_url";
 const REFUSED_FIELD: &str = "refused";
 const NEVER_REFUSED: &str = "the hub never showed the node's refusal";
-const OWN_CONFIG_ENV: &str = "CAUDRA_TEST_OWN_CONFIG";
-const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
 const REFUSAL_TEST: &str =
     "link::tests::hub_accounts::a_hub_shows_which_custom_provider_a_node_refused";
 const EXPORT_TEST: &str = "link::tests::hub_accounts::a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub";
-/// What a test in its own config prints once it ran to its end.
-const OWN_CONFIG_DONE: &str = "ran to its end with a config of its own";
 const CANARY_ENV: &str = "CAUDRA_TEST_GATEWAY_CANARY";
 const CANARY: &str = "sk-canary-gateway";
 const USER_CANARY: &str = "sk-canary-user";
@@ -141,7 +159,7 @@ fn path(id: &str) -> String {
     format!("/api/nodes/{id}/hub-accounts")
 }
 
-fn store(rig: &Rig, provider: &str, name: &str, secret: StoredSecret) {
+pub(super) fn store(rig: &Rig, provider: &str, name: &str, secret: StoredSecret) {
     save_account(
         &rig.hub.state_dir,
         &AccountId::new(provider, AccountName::new(name).unwrap()),
@@ -154,7 +172,7 @@ fn store(rig: &Rig, provider: &str, name: &str, secret: StoredSecret) {
     .unwrap();
 }
 
-fn vault(rig: &Rig) {
+pub(super) fn vault(rig: &Rig) {
     store(
         rig,
         SUBSCRIPTION_PROVIDER,
@@ -178,7 +196,7 @@ fn vault(rig: &Rig) {
     );
 }
 
-fn key(key: &str) -> StoredSecret {
+pub(super) fn key(key: &str) -> StoredSecret {
     StoredSecret::ApiKey(ProviderCredentials {
         api_key: key.into(),
         host: None,
@@ -188,11 +206,11 @@ fn key(key: &str) -> StoredSecret {
 
 /// Lets the hub manage the node, as `caudra link manage` does, and waits
 /// until the hub heard it.
-fn manage(rig: &Rig, node: &TestNode, open: &OpenLink) {
+pub(super) fn manage(rig: &Rig, node: &TestNode, open: &OpenLink) {
     tell_management(rig, node, open, Management::Managing);
 }
 
-fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, management: Management) {
+pub(super) fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, management: Management) {
     let pin = node.trust.list().unwrap().pop().unwrap();
     eventually(NEVER_SET, || {
         node.trust.set_management(&pin.id, management).is_ok()
@@ -214,7 +232,7 @@ fn tell_management(rig: &Rig, node: &TestNode, open: &OpenLink, management: Mana
 }
 
 /// A hub that manages a node it linked with.
-fn managed(node: TestNode) -> Linked {
+pub(super) fn managed(node: TestNode) -> Linked {
     let linked = Linked::start_with(node);
     manage(&linked.rig, &linked.node, &linked.open);
     linked
@@ -226,13 +244,13 @@ fn managers_of(linked: &Linked) -> Managers {
     Arc::new(HubTrust::open(&linked.node.root().canonicalize().unwrap()).unwrap())
 }
 
-fn read(rig: &Rig, id: &str) -> Reply {
+pub(super) fn read(rig: &Rig, id: &str) -> Reply {
     rig.hub.send(Method::GET, &path(id), |request| {
         request.bearer_auth(&rig.token)
     })
 }
 
-fn put(rig: &Rig, id: &str, revision: Option<&str>, assigned: Value) -> Reply {
+pub(super) fn put(rig: &Rig, id: &str, revision: Option<&str>, assigned: Value) -> Reply {
     rig.hub.send(Method::PUT, &path(id), |request| {
         let request = request
             .bearer_auth(&rig.token)
@@ -244,7 +262,7 @@ fn put(rig: &Rig, id: &str, revision: Option<&str>, assigned: Value) -> Reply {
     })
 }
 
-fn etag(reply: &Reply) -> String {
+pub(super) fn etag(reply: &Reply) -> String {
     let body: Value = serde_json::from_str(&reply.body).unwrap();
     format!("\"{}\"", body[REVISION_FIELD].as_str().unwrap())
 }
@@ -265,7 +283,7 @@ fn assigned(reply: &Reply) -> Vec<(String, String)> {
         .collect()
 }
 
-fn work() -> Value {
+pub(super) fn work() -> Value {
     json!([{ "provider": SUBSCRIPTION_PROVIDER, "account": WORK }])
 }
 
@@ -357,20 +375,20 @@ fn warnings(listing: &Value) -> Vec<&str> {
 }
 
 /// The hub's id, as the node pinned it.
-fn hub_id(linked: &Linked) -> String {
+pub(super) fn hub_id(linked: &Linked) -> String {
     linked.node.trust.list().unwrap().pop().unwrap().id
 }
 
-fn leases(linked: &Linked) -> Arc<HubLeases> {
+pub(super) fn leases(linked: &Linked) -> Arc<HubLeases> {
     Arc::clone(linked.node.store.as_ref().unwrap().hub_leases())
 }
 
-fn work_name() -> AccountName {
+pub(super) fn work_name() -> AccountName {
     AccountName::new(WORK).unwrap()
 }
 
 /// Gives the node `work` and waits until it holds the hub's lease.
-fn leased() -> Linked {
+pub(super) fn leased() -> Linked {
     let linked = managed(TestNode::local(Arc::default()).with_store());
     vault(&linked.rig);
     let listed = read(&linked.rig, &linked.id);
@@ -806,7 +824,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
     };
     let exports = Exports::read().unwrap();
     let most = (1..)
-        .find(|count| !fits(&assignments(*count), &exports))
+        .find(|count| !fits(&assignments(*count), &exports, Vec::new()))
         .unwrap()
         - 1;
     for index in 0..=most {
@@ -856,6 +874,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
             })
             .collect(),
         providers: Vec::new(),
+        endpoints: Vec::new(),
     };
     assert!(encoded.encode().is_ok());
 }
@@ -865,7 +884,7 @@ fn a_nodes_list_is_bounded_by_one_control_message() {
 /// keeps the credential each read was given. A gated one answers only once
 /// the test opens its gate.
 struct ProviderQuota {
-    answer: Result<Option<Vec<QuotaWindow>>, u16>,
+    answer: Mutex<Result<Option<Vec<QuotaWindow>>, u16>>,
     asked: Mutex<Vec<AccountCredential>>,
     gate: Mutex<Option<Receiver<()>>>,
 }
@@ -873,7 +892,7 @@ struct ProviderQuota {
 impl ProviderQuota {
     fn answering(answer: Result<Option<Vec<QuotaWindow>>, u16>) -> Arc<Self> {
         Arc::new(Self {
-            answer,
+            answer: Mutex::new(answer),
             asked: Mutex::default(),
             gate: Mutex::default(),
         })
@@ -896,6 +915,10 @@ impl AccountSource for ProviderQuota {
         Vec::new()
     }
 
+    fn editable(&self, _: &StateDir) -> Result<Editable, PoolChangeError> {
+        Err(PoolChangeError::Stale)
+    }
+
     fn read_quota(&self, _: &str, _: &str) -> Result<(), AgentError> {
         Ok(())
     }
@@ -909,8 +932,33 @@ impl AccountSource for ProviderQuota {
             gate.recv().unwrap();
         }
         self.answer
+            .lock()
+            .unwrap()
             .clone()
             .map_err(|status| AgentError::api(status, PROVIDER_ANSWER.to_owned()))
+    }
+
+    fn tell_hub(&self, _: &str, _: &str) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn change(
+        &self,
+        _: &StateDir,
+        _: &str,
+        _: &str,
+        _: &PoolChange,
+    ) -> Result<PoolChanged, PoolChangeError> {
+        Err(PoolChangeError::Stale)
+    }
+
+    fn change_across(
+        &self,
+        _: &StateDir,
+        _: &str,
+        _: &[String],
+    ) -> Result<String, PoolChangeError> {
+        Err(PoolChangeError::Stale)
     }
 }
 
@@ -1051,29 +1099,284 @@ fn simultaneous_refreshes_share_one_scan_that_the_list_shows_until_it_ends() {
     assert_eq!(source.asked().len(), 1);
 }
 
-/// Runs `test` again in a process of its own, with a config directory no
-/// other test shares and `vars` set, as it writes `providers.toml`, and
-/// fails unless the test printed [`OWN_CONFIG_DONE`] there at its end.
-fn in_own_config(test: &str, vars: &[(&str, &str)]) {
-    let config = TempDir::new().unwrap();
-    let output = Command::new(env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env(OWN_CONFIG_ENV, config.path())
-        .env(CONFIG_HOME_ENV, config.path())
-        .envs(vars.iter().copied())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{test} failed in its own process: {output:?}"
-    );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains(OWN_CONFIG_DONE),
-        "{test} never ran to its end: {output:?}"
+/// Opening the page again within a minute of a reading asks no provider.
+#[test]
+fn a_refresh_within_a_minute_of_the_last_reading_asks_no_provider_again() {
+    let source = ProviderQuota::answering(Ok(Some(five_hours_used())));
+    let rig = reading_hub(Arc::clone(&source));
+    vault(&rig);
+
+    refresh_and_wait(&rig);
+    refresh_and_wait(&rig);
+
+    assert_eq!(source.asked().len(), 1);
+}
+
+/// Only windows hold the next refresh off: one right after a failed read
+/// asks the provider again.
+#[test]
+fn a_refresh_right_after_a_failed_read_asks_the_provider_again() {
+    let source = ProviderQuota::answering(Err(UNAUTHORIZED));
+    let rig = reading_hub(Arc::clone(&source));
+    vault(&rig);
+    refresh_and_wait(&rig);
+    *source.answer.lock().unwrap() = Ok(Some(five_hours_used()));
+
+    refresh_and_wait(&rig);
+
+    assert_eq!(source.asked().len(), 2);
+    assert_eq!(
+        hub_reading(&rig, SUBSCRIPTION_PROVIDER)[STATE_FIELD],
+        READ_STATE
     );
 }
 
-fn add_provider(rig: &Rig, base_url: &str) -> Reply {
+/// A refresh asks only the managed nodes that may use one of the hub's
+/// subscriptions now: a key or a keyless provider has no quota to read.
+#[test]
+fn a_refresh_asks_only_the_nodes_that_may_use_a_hub_subscription() {
+    let subscription = Assignment {
+        provider: SUBSCRIPTION_PROVIDER.to_owned(),
+        account: work_name(),
+        keyless: false,
+    };
+    let assigned = BTreeMap::from([
+        (LEASED_NODE.to_owned(), vec![subscription.clone()]),
+        (
+            KEY_PROVIDER.to_owned(),
+            vec![Assignment {
+                provider: KEY_PROVIDER.to_owned(),
+                account: AccountName::new(SPARE).unwrap(),
+                keyless: false,
+            }],
+        ),
+        (
+            DEFINED.to_owned(),
+            vec![Assignment {
+                provider: DEFINED.to_owned(),
+                account: AccountName::new(KEYLESS_ACCOUNT).unwrap(),
+                keyless: true,
+            }],
+        ),
+    ]);
+
+    assert_eq!(lessees(assigned, &[subscription]), [LEASED_NODE]);
+}
+
+#[test]
+fn a_refresh_asks_at_most_four_nodes_at_once() {
+    let started = AtomicUsize::new(0);
+    let gate = Semaphore::new(0);
+    let nodes = (0..MANY_NODES).map(|node| node.to_string()).collect();
+    let (started_ref, gate_ref) = (&started, &gate);
+
+    future::block_on(async {
+        let mut asking = pin!(ask_each(nodes, move |_| async move {
+            started_ref.fetch_add(1, Ordering::SeqCst);
+            drop(gate_ref.acquire().await.unwrap());
+        }));
+        assert!(future::poll_once(&mut asking).await.is_none());
+        assert_eq!(started.load(Ordering::SeqCst), NODES_AT_ONCE);
+        gate.add_permits(MANY_NODES);
+        asking.await;
+    });
+
+    assert_eq!(started.load(Ordering::SeqCst), MANY_NODES);
+}
+
+/// A node given a subscription it never leased has no reading to take, so
+/// a refresh asks only the node that borrowed it.
+#[test]
+fn a_refresh_asks_only_a_node_that_holds_a_subscriptions_lease() {
+    let rig = reading_hub(ProviderQuota::answering(Ok(None)));
+    vault(&rig);
+    let leased = Arc::new(Probe::default());
+    let linked = Linked::around(rig, TestNode::probing(Arc::clone(&leased)));
+    manage(&linked.rig, &linked.node, &linked.open);
+    let idle = Arc::new(Probe::default());
+    let other = TestNode::probing(Arc::clone(&idle));
+    let open = other.pair(&linked.rig.invite()).unwrap();
+    manage(&linked.rig, &other, &open);
+    borrow_work(&linked.rig, &linked.id);
+    let listed = read(&linked.rig, &other.id());
+    let given = put(&linked.rig, &other.id(), Some(&etag(&listed)), work());
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+
+    refresh_and_wait(&linked.rig);
+
+    eventually(NEVER_ASKED_NODE, || {
+        leased.asked(ACCOUNTS_REFRESH_PATH) == 1
+    });
+    assert_eq!(idle.asked(ACCOUNTS_REFRESH_PATH), 0);
+}
+
+/// Gives node `id` `work` and lends it, as its first use of the account does.
+fn borrow_work(rig: &Rig, id: &str) {
+    let listed = read(rig, id);
+    let given = put(rig, id, Some(&etag(&listed)), work());
+    assert_eq!(given.status, StatusCode::OK, "{}", given.body);
+    let links = Arc::clone(rig.hub.server.links().unwrap());
+    let lent = lend(&links, id, SUBSCRIPTION_PROVIDER, WORK, None, None);
+    assert!(matches!(lent, LeaseOutcome::Granted { .. }), "{lent:?}");
+}
+
+/// A second refresh while the nodes the first asked have not answered
+/// joins it, though the hub's own read is over: no node is asked twice.
+#[test]
+fn a_refresh_holds_its_claim_until_every_node_it_asked_answered() {
+    let rig = reading_hub(ProviderQuota::answering(Ok(None)));
+    vault(&rig);
+    let (first, first_gate) = Probe::gated();
+    let linked = Linked::around(rig, TestNode::probing(Arc::clone(&first)));
+    manage(&linked.rig, &linked.node, &linked.open);
+    let (second, second_gate) = Probe::gated();
+    let other = TestNode::probing(Arc::clone(&second));
+    let open = other.pair(&linked.rig.invite()).unwrap();
+    manage(&linked.rig, &other, &open);
+    borrow_work(&linked.rig, &linked.id);
+    borrow_work(&linked.rig, &other.id());
+    let probes = [&first, &second];
+    let asked = || probes.map(|probe| probe.asked(ACCOUNTS_REFRESH_PATH));
+
+    let started = linked.rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    eventually(NEVER_ASKED_NODE, || asked() == [1, 1]);
+    eventually(NEVER_READ_ITSELF, || {
+        hub_reading(&linked.rig, SUBSCRIPTION_PROVIDER)[STATE_FIELD] == UNSUPPORTED_STATE
+    });
+    let during = fleet(&linked.rig)[REFRESHING_FIELD].clone();
+    let joined = linked.rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    for gate in [first_gate, second_gate] {
+        gate.add_permits(MANY_NODES);
+    }
+
+    assert_eq!(
+        (started.status, joined.status),
+        (StatusCode::ACCEPTED, StatusCode::ACCEPTED)
+    );
+    assert_eq!(during, true);
+    eventually(NEVER_READ_ITSELF, || {
+        fleet(&linked.rig)[REFRESHING_FIELD] == false
+    });
+    assert_eq!(asked(), [1, 1]);
+}
+
+fn reading(observed_at_ms: u64) -> NodeReading {
+    NodeReading {
+        node: LEASED_NODE.to_owned(),
+        observed_at_ms,
+        windows: Vec::new(),
+    }
+}
+
+/// A refresh waits on each node it asked until that node reports, says it
+/// will not, or the deadline passes, whichever comes first.
+#[test]
+fn a_refresh_awaits_each_node_it_asked_until_it_reports_or_the_deadline_passes() {
+    let dir = TempDir::new().unwrap();
+    let store = HubAccountsStore::open(dir.path()).unwrap();
+    let now = Instant::now();
+    let until = now + REPORT_WITHIN;
+    let nodes = [LEASED_NODE.to_owned(), IDLE_NODE.to_owned()];
+
+    store.await_reports(&nodes, until);
+    let asked = store.awaiting_reports(now);
+    store.note_reading(
+        LEASED_NODE,
+        Assignment {
+            provider: SUBSCRIPTION_PROVIDER.to_owned(),
+            account: work_name(),
+            keyless: false,
+        },
+        reading(CREATED_AT),
+    );
+    let one_reported = store.awaiting_reports(now);
+    let past_deadline = store.awaiting_reports(until);
+    store.stop_awaiting(IDLE_NODE);
+    let both_settled = store.awaiting_reports(now);
+
+    assert_eq!(
+        (asked, one_reported, past_deadline, both_settled),
+        (true, true, false, false)
+    );
+}
+
+/// A node's `202` says only that it started reading, so the list shows the
+/// refresh under way until the node reports what it read.
+#[test]
+fn a_refresh_shows_as_under_way_until_the_node_it_asked_reports() {
+    let logs = capture_logs();
+    let rig = reading_hub(ProviderQuota::answering(Ok(None)));
+    vault(&rig);
+    let probe = Probe::accepting();
+    let linked = Linked::around(rig, TestNode::probing(Arc::clone(&probe)));
+    manage(&linked.rig, &linked.node, &linked.open);
+    borrow_work(&linked.rig, &linked.id);
+
+    let refreshed = linked.rig.send(Method::POST, FLEET_REFRESH_PATH, None);
+    eventually(NEVER_ASKED_NODE, || {
+        audited(&logs).is_some_and(|line| line.contains(ACCEPTED_STATUS))
+    });
+    eventually(NEVER_READ_ITSELF, || {
+        hub_reading(&linked.rig, SUBSCRIPTION_PROVIDER)[STATE_FIELD] == UNSUPPORTED_STATE
+    });
+    let before = fleet(&linked.rig)[REFRESHING_FIELD].clone();
+    linked
+        .open
+        .link
+        .control()
+        .send(ControlMessage::QuotaReading {
+            provider: SUBSCRIPTION_PROVIDER.to_owned(),
+            account: WORK.to_owned(),
+            observed_at_ms: now_ms(),
+            windows: Vec::new(),
+        })
+        .unwrap();
+
+    assert_eq!(refreshed.status, StatusCode::ACCEPTED);
+    assert_eq!(before, true);
+    eventually(NEVER_READ, || fleet(&linked.rig)[REFRESHING_FIELD] == false);
+}
+
+/// The hub's audit of the last request that asked a node to read its
+/// quota.
+fn audited(logs: &LogCapture) -> Option<String> {
+    logs.text()
+        .lines()
+        .rfind(|line| line.contains(MANAGED_A_NODE) && line.contains(REFRESH_OPERATION))
+        .map(str::to_owned)
+}
+
+/// A node too slow to start reading is audited as a gateway timeout, for
+/// the user who asked, and no longer awaited.
+#[test]
+fn a_node_too_slow_to_start_reading_is_audited_as_a_timeout() {
+    let logs = capture_logs();
+    let source = ProviderQuota::answering(Ok(None));
+    let rig = Rig::around(TestServer::start_with_access(Access {
+        accounts: Some(source),
+        node_deadlines: Some(NodeDeadlines {
+            ask: Duration::ZERO,
+            report: REPORT_WITHIN,
+        }),
+        ..Access::default()
+    }));
+    vault(&rig);
+    let (probe, gate) = Probe::gated();
+    let linked = Linked::around(rig, TestNode::probing(Arc::clone(&probe)));
+    manage(&linked.rig, &linked.node, &linked.open);
+    borrow_work(&linked.rig, &linked.id);
+
+    refresh_and_wait(&linked.rig);
+    gate.add_permits(MANY_NODES);
+
+    let line = audited(&logs).expect(NEVER_ASKED_NODE);
+    assert!(line.contains(TIMEOUT_STATUS), "{line}");
+    assert!(line.contains(&linked.id), "{line}");
+    let device = linked.rig.hub.device_id(&linked.rig.token);
+    assert!(line.contains(&device), "{line}");
+}
+
+pub(super) fn add_provider(rig: &Rig, base_url: &str) -> Reply {
     rig.send(
         Method::POST,
         HUB_PROVIDERS_PATH,
@@ -1130,7 +1433,7 @@ fn a_hub_shows_which_custom_provider_a_node_refused() {
     println!("{OWN_CONFIG_DONE}");
 }
 
-fn keyless_default() -> Value {
+pub(super) fn keyless_default() -> Value {
     json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT, "keyless": true }])
 }
 
@@ -1157,7 +1460,7 @@ fn a_key_added_later_never_rides_on_a_keyless_assignment() {
     store(&linked.rig, DEFINED, KEYLESS_ACCOUNT, key(KEY));
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
 
-    let before_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None);
+    let before_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None, None);
     let listed = read(&linked.rig, &linked.id);
     let keyed = put(
         &linked.rig,
@@ -1165,7 +1468,7 @@ fn a_key_added_later_never_rides_on_a_keyless_assignment() {
         Some(&etag(&listed)),
         json!([{ "provider": DEFINED, "account": KEYLESS_ACCOUNT }]),
     );
-    let after_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None);
+    let after_assigned = lend(&links, &linked.id, DEFINED, KEYLESS_ACCOUNT, None, None);
 
     assert_eq!(
         before_assigned,
@@ -1320,6 +1623,7 @@ fn a_custom_provider_whose_definition_holds_a_secret_never_leaves_the_hub() {
         tenure: lending.tenure.clone(),
         accounts: lending.accounts,
         providers: lending.providers,
+        endpoints: lending.endpoints,
     }
     .encode()
     .unwrap();

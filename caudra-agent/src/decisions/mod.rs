@@ -6,12 +6,14 @@ pub(crate) mod dialect;
 #[cfg(test)]
 mod eval;
 pub(crate) mod learning_salience;
+mod lent;
 pub mod memory_dream;
 pub(crate) mod memory_nudge;
 pub mod memory_scope;
 mod note;
 pub(crate) mod output_pointers;
 mod permission;
+mod probe;
 pub(crate) mod question_tool_nudge;
 pub(crate) mod questions;
 mod rerank;
@@ -30,9 +32,10 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use caudra_config::decisions::{
-    DecisionEndpoint, DecisionFeature as FeatureSetting, DecisionFeatures, DecisionKeySource,
-    DecisionProtocol, DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
+    DecisionEndpoint, DecisionFeature as FeatureSetting, DecisionFeatures, DecisionProtocol,
+    DecisionThresholds, DecisionsConfig, DecisionsConfigError, FeatureMode,
 };
+use caudra_config::named_endpoint::KeySource;
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFileError};
 use caudra_decision::wire::{TEXT_ONLY, validate_images};
 use caudra_decision::{
@@ -55,6 +58,8 @@ use serde_json::{Map, Value, json};
 use thiserror::Error;
 use url::Host;
 
+use crate::named_endpoints::EndpointsError;
+
 pub use active::{
     RemovedDecisionEndpoint, SavedDecisionEndpoint, endpoint_api_key, remove_decision_endpoint,
     resolve_active_decisions, resolve_decision_endpoint, save_decision_endpoint,
@@ -63,6 +68,7 @@ pub use active::{
 use admission::{Admission, EngineLimits, Lane, Settled};
 pub use chip::{ChipWords, Tone};
 pub use content::{ContentVerdict, Flag, Screening, ScreeningVerdict, Unscreened, Withholding};
+use lent::LentEngine;
 pub use note::{
     DecisionNote, NoteAnchor, NoteDraft, NoteOutcome, NoteSink, PendingDecision, PendingNote,
     PendingPhase, counted, placement, score_line,
@@ -71,6 +77,7 @@ pub use permission::{
     PERMISSION_QUESTION_FILE, PermissionAction, PermissionDecision, PermissionFlag,
     PermissionPurpose,
 };
+pub use probe::{DecisionProbe, test_decision_endpoint};
 pub(crate) use rerank::join_answered;
 pub use rerank::{
     CANDIDATE_KEY, CANDIDATE_TEXT_OMITTED, MAX_CANDIDATE_INPUT_BYTES, MAX_RERANK_BATCH,
@@ -459,6 +466,8 @@ pub enum DecisionsError {
     UnknownEndpoint(String),
     #[error("decision receipt belongs to a different service")]
     ForeignReceipt,
+    #[error(transparent)]
+    Endpoints(#[from] EndpointsError),
 }
 
 /// What a call site knows about the decision it asks for. The session comes
@@ -519,7 +528,7 @@ struct Inner {
     config: DecisionsConfig,
     engine: Option<Arc<dyn DecisionEngine>>,
     /// Where the active endpoint's credential came from, if it has one.
-    key_source: Option<DecisionKeySource>,
+    key_source: Option<KeySource>,
     /// The session every row this service logs belongs to.
     session: Option<SessionId>,
     state_dir: StateDir,
@@ -554,6 +563,20 @@ impl<'a> DecisionInput<'a> {
     }
 }
 
+/// The client for `endpoint`'s protocol.
+fn http_client(
+    endpoint: &DecisionEndpoint,
+    api_key: Option<&str>,
+) -> Result<HttpDecisionClient, DecisionError> {
+    let url = endpoint.endpoint();
+    let proxy = caudra_config::proxy_route(&url);
+    match endpoint.protocol {
+        DecisionProtocol::TypeSafe => HttpDecisionClient::new(url.as_str(), api_key, &proxy),
+        DecisionProtocol::OpenAI => HttpDecisionClient::openai(url.as_str(), api_key, &proxy),
+        DecisionProtocol::Google => HttpDecisionClient::gemini(url.as_str(), api_key, &proxy),
+    }
+}
+
 impl Decisions {
     /// Builds a fresh engine and cache for `config.endpoint`, so a switch to
     /// another endpoint never answers from the previous one's cache. No
@@ -563,26 +586,21 @@ impl Decisions {
         let (engine, key_source) = match &config.endpoint {
             Some(endpoint) => {
                 let api_key = endpoint_api_key(endpoint, state_dir)?;
-                let key = api_key.as_ref().map(|key| key.value.as_str());
-                let url = endpoint.endpoint();
-                let proxy = caudra_config::proxy_route(&url);
-                let client = match endpoint.protocol {
-                    DecisionProtocol::TypeSafe => {
-                        HttpDecisionClient::new(url.as_str(), key, &proxy)
-                    }
-                    DecisionProtocol::OpenAI => {
-                        HttpDecisionClient::openai(url.as_str(), key, &proxy)
-                    }
-                    DecisionProtocol::Google => {
-                        HttpDecisionClient::gemini(url.as_str(), key, &proxy)
-                    }
-                }?
-                .with_images(endpoint.takes_images());
-                (
-                    Some(Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
-                        as Arc<dyn DecisionEngine>),
-                    api_key.map(|key| key.source),
-                )
+                let client = http_client(endpoint, api_key.as_ref().map(|key| key.value.as_str()))?
+                    .with_images(endpoint.takes_images());
+                let cached = Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
+                    as Arc<dyn DecisionEngine>;
+                let source = api_key.as_ref().map(|key| key.source);
+                let engine = if endpoint.lent {
+                    Arc::new(LentEngine::new(
+                        endpoint.clone(),
+                        api_key.map(|key| key.value),
+                        cached,
+                    )) as Arc<dyn DecisionEngine>
+                } else {
+                    cached
+                };
+                (Some(engine), source)
             }
             None => (None, None),
         };
@@ -629,7 +647,7 @@ impl Decisions {
         config: DecisionsConfig,
         state_dir: &StateDir,
         engine: Option<Arc<dyn DecisionEngine>>,
-        key_source: Option<DecisionKeySource>,
+        key_source: Option<KeySource>,
         session: Option<SessionId>,
         permission_questions: QuestionSet,
         limits: EngineLimits,
@@ -660,7 +678,7 @@ impl Decisions {
         self.0.config.endpoint.as_ref()
     }
 
-    pub fn key_source(&self) -> Option<DecisionKeySource> {
+    pub fn key_source(&self) -> Option<KeySource> {
         self.0.key_source
     }
 
@@ -1491,6 +1509,7 @@ mod tests {
     /// A caller's context field that must survive beside the most images.
     const CONTEXT_FIELD_BYTES: usize = 256;
     const BAD_REQUEST: u16 = 400;
+    const IMAGES_REFUSED_MESSAGE: &str = "image input is not supported";
     const IMAGES_REFUSED: &str = r#"{"error":{"message":"image input is not supported"}}"#;
     static CHOICE_SET: LazyLock<Option<QuestionSet>> = LazyLock::new(|| {
         Some(QuestionSet::new("routing", serde_json::from_value(json!({
@@ -2832,7 +2851,8 @@ mod tests {
                     outcome.unwrap().result,
                     Err(DecisionError::Http {
                         status: BAD_REQUEST,
-                        retry_after: None
+                        retry_after: None,
+                        detail: Some(IMAGES_REFUSED_MESSAGE.into()),
                     })
                 );
                 assert!(!body.contains(SECRET));
@@ -2918,7 +2938,7 @@ mod tests {
 
     #[test_case(Behavior::Error(DecisionError::Unreachable), |_| ENGINE_UNREACHABLE.into(); "unreachable")]
     #[test_case(Behavior::Pending, |latency_ms| format!("{ENGINE_TIMED_OUT} {latency_ms} ms"); "timeout")]
-    #[test_case(Behavior::Error(DecisionError::Http { status: HTTP_STATUS, retry_after: None }), |_| format!("{ENGINE_HTTP} {HTTP_STATUS}"); "http")]
+    #[test_case(Behavior::Error(DecisionError::Http { status: HTTP_STATUS, retry_after: None, detail: None }), |_| format!("{ENGINE_HTTP} {HTTP_STATUS}"); "http")]
     #[test_case(Behavior::Error(DecisionError::Invalid(INVALID_ANSWER)), |_| ENGINE_INVALID.into(); "invalid")]
     #[test_case(Behavior::Error(DecisionError::Refused), |_| ENGINE_REFUSED.into(); "refused")]
     fn a_fresh_failure_says_what_went_wrong(behavior: Behavior, expected: fn(u64) -> String) {
@@ -3361,11 +3381,11 @@ mod tests {
     #[test_case(vec![Err(DecisionError::Unreachable), Ok(1.0)], Some(ScreeningVerdict::Flagged), 2; "unreachable_then_flagged")]
     #[test_case(vec![Err(DecisionError::Unreachable)], Some(ScreeningVerdict::Unreachable), 2; "unreachable_twice")]
     #[test_case(vec![Err(DecisionError::Timeout)], Some(ScreeningVerdict::TimedOut), 2; "timed_out_twice")]
-    #[test_case(vec![Err(DecisionError::Http { status: SERVER_ERROR, retry_after: None })], Some(ScreeningVerdict::Failed), 1; "a_server_error_is_the_clients_to_retry")]
-    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO) }), Ok(0.0)], None, 2; "rate_limited_then_clean")]
-    #[test_case(vec![Err(DecisionError::Http { status: HTTP_STATUS, retry_after: Some(Duration::ZERO) }), Ok(1.0)], Some(ScreeningVerdict::Flagged), 2; "unavailable_then_flagged")]
-    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO) })], Some(ScreeningVerdict::Failed), MAX_THROTTLED_ATTEMPTS; "rate_limited_throughout")]
-    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(SCREENING_BUDGET) })], Some(ScreeningVerdict::Failed), 1; "a_wait_past_the_budget")]
+    #[test_case(vec![Err(DecisionError::Http { status: SERVER_ERROR, retry_after: None, detail: None })], Some(ScreeningVerdict::Failed), 1; "a_server_error_is_the_clients_to_retry")]
+    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO), detail: None }), Ok(0.0)], None, 2; "rate_limited_then_clean")]
+    #[test_case(vec![Err(DecisionError::Http { status: HTTP_STATUS, retry_after: Some(Duration::ZERO), detail: None }), Ok(1.0)], Some(ScreeningVerdict::Flagged), 2; "unavailable_then_flagged")]
+    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(Duration::ZERO), detail: None })], Some(ScreeningVerdict::Failed), MAX_THROTTLED_ATTEMPTS; "rate_limited_throughout")]
+    #[test_case(vec![Err(DecisionError::Http { status: RATE_LIMITED, retry_after: Some(SCREENING_BUDGET), detail: None })], Some(ScreeningVerdict::Failed), 1; "a_wait_past_the_budget")]
     #[test_case(vec![Err(DecisionError::Invalid(INVALID_ANSWER))], Some(ScreeningVerdict::Failed), 1; "invalid")]
     #[test_case(vec![Err(DecisionError::Refused)], Some(ScreeningVerdict::Failed), 1; "refused")]
     #[test_case(vec![Ok(1.0)], Some(ScreeningVerdict::Flagged), 1; "a_flag_is_never_retried")]

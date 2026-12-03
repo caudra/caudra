@@ -1,0 +1,225 @@
+import { afterEach, expect, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act, createRef } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { BulkApplyDialog, type SettingSeed } from "#web/bulk/apply-dialog"
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { CHANGED_ON_NODE, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPTED } from "@/bulk/apply"
+import { RECEIPT_KEY, type Receipt } from "@/bulk/outcomes"
+import { PAGE_SIZE } from "@/lib/pages"
+import { selectAll } from "@/nodes/fleet"
+import { nodeIdSchema, nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import { NODES_PATH, type LinkedNode } from "@/nodes/api"
+import type { Envelope, SettingField, Stored } from "@/settings/api"
+import { appRouter } from "#web/router"
+import { createAppStore, StoreContext } from "@/store"
+
+const GPU = nodeIdSchema.parse("g".repeat(43))
+const LAB = nodeIdSchema.parse("l".repeat(43))
+const NAS = nodeIdSchema.parse("n".repeat(43))
+const KEY = "ui.theme"
+const STALE_STATUS = 412
+const FAILED_STATUS = 500
+const linked = (id: NodeId, label: string, online: boolean): LinkedNode => ({
+  id, label, kind: "remote", online, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 },
+  scopes: [], created_at: null, last_seen: null, revoked_at: null,
+})
+const NODES = [linked(GPU, "gpu", true), linked(LAB, "lab", true), linked(NAS, "nas", false)]
+const FIELD: SettingField = {
+  key: KEY, name: "theme", label: "Theme", kind: "choice", default: "dark", default_text: "dark", min: null, max: null, choices: ["dark", "light", "solarized"],
+  env: null, env_overrides: false, description: "", secret: false, scope: "both", applies: "now",
+}
+const envelope = (stored: Stored | null): Envelope => ({ stored, effective: stored, source: stored === null ? "default" : "global", locked_by: null, revision: "1", applies: "now", env_invalid: false })
+const SEED: SettingSeed = { source: SELF_NODE, field: FIELD, envelope: envelope({ state: "value", value: "light" }), previous: null }
+const MANY = 500
+/** `count` online nodes named in order, so the targets list them as made. */
+const fleet = (count: number) => Array.from({ length: count }, (_, index) => linked(nodeIdSchema.parse(index.toString(36).padStart(43, "0")), `node ${String(index).padStart(3, "0")}`, true))
+
+interface Sent {
+  node: string
+  ifMatch: string | null
+  body: unknown
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+  sessionStorage.clear()
+})
+
+const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+
+/** The dialog over `nodes`, by default GPU (default), LAB (its own theme) and NAS (offline), all chosen, each online
+ * node's write answered by `write`, and the dialog shown while `open` says so. */
+async function mount(
+  write: (sent: Sent, count: number) => Response | Promise<Response>,
+  stored: Record<string, Stored | null> = { [GPU]: null, [LAB]: { state: "value", value: "solarized" } },
+  nodes: LinkedNode[] = NODES,
+) {
+  const sent: Sent[] = []
+  const revisions = new Map<string, number>()
+  const store = createAppStore({
+    fetch: async (requested, init) => {
+      const path = String(requested)
+      if (path === NODES_PATH) return Response.json(nodes)
+      const node = nodes.find((listed) => listed.online && path.startsWith(nodePrefix(listed.id)))?.id
+      if (node === undefined) return new Promise<Response>(() => undefined)
+      if (path.endsWith("/manage/capabilities")) return Response.json({ version: 1, operations: ["settings.read", "settings.write"] })
+      const revision = revisions.get(node) ?? 1
+      if ((init?.method ?? "GET") === "GET") return Response.json({ revision: String(revision), project: null, settings: { [KEY]: envelope(stored[node] ?? null) } })
+      const request = { node, ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown }
+      sent.push(request)
+      const answer = await write(request, sent.length)
+      if (answer.status === STALE_STATUS) revisions.set(node, revision + 1)
+      return answer
+    },
+    storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
+    openSocket: () => new Promise(() => {}),
+    route: { read: () => null, write: () => {} },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => {},
+  })
+  await store.getState().refreshNodes()
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/nodes"] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  const opener = createRef<HTMLElement>()
+  const preset = nodes.map((node) => node.id)
+  const show = (open: boolean) => act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}>
+        <TooltipProvider><BulkApplyDialog start={SEED} preset={preset} open={open} onOpenChange={() => {}} opener={opener} /></TooltipProvider>
+      </StoreContext.Provider>
+    </RouterContextProvider>,
+  ))
+  await show(true)
+  await settled()
+  return { sent, show }
+}
+
+const testId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+const result = (node: string) => document.querySelector<HTMLElement>(`[data-testid="bulk-apply-result"][data-node="${node}"]`)
+const saved = () => Response.json({ revision: "2", changed: [{ key: KEY, applies: "now" }] })
+
+async function click(element: HTMLElement | null) {
+  await act(async () => element!.click())
+  await settled()
+}
+
+test("a node with its own value is skipped unless replaced, an offline node is not attempted, and only the rest is written", async () => {
+  const { sent } = await mount(saved)
+  await click(testId("bulk-apply-review"))
+
+  expect(testId("bulk-apply-changes")!.textContent).toContain("gpu")
+  expect(testId("bulk-apply-different")!.textContent).toContain("lab")
+  expect(testId("bulk-apply-not-attempted")!.textContent).toContain(OFFLINE_NOT_ATTEMPTED)
+  await click(testId("bulk-apply-apply"))
+
+  expect(sent).toEqual([{ node: GPU, ifMatch: '"1"', body: { edits: [{ op: "set", key: KEY, value: "light" }] } }])
+  expect(result(GPU)!.dataset.outcome).toBe("saved")
+  expect(result(LAB)!.dataset.outcome).toBe("skipped")
+  expect(result(LAB)!.textContent).toContain(DIFFERENT_KEPT)
+  expect(result(NAS)!.dataset.outcome).toBe("not_attempted")
+  expect(testId("bulk-apply-summary")!.textContent).toBe("1 saved, 1 skipped, 1 not attempted")
+  const receipt = JSON.parse(sessionStorage.getItem(RECEIPT_KEY)!) as Receipt
+  expect(receipt.nodes.map((node) => node.outcome)).toEqual(["skipped", "not_attempted", "saved"])
+  expect(JSON.stringify(receipt)).not.toContain("light")
+})
+
+test("Replace different values writes to a node with its own value too", async () => {
+  const { sent } = await mount(saved)
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-replace"))
+  await click(testId("bulk-apply-apply"))
+
+  expect(sent.map((request) => request.node).sort()).toEqual([GPU, LAB].sort())
+})
+
+test("a node that changed under the write is read again, shown as changed, and written only after a new review", async () => {
+  const { sent } = await mount((_, count) => (count === 1 ? Response.json({ error: "stale", kind: "stale_revision" }, { status: STALE_STATUS }) : saved()))
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-apply"))
+
+  expect(result(GPU)!.dataset.outcome).toBe("changed")
+  expect(result(GPU)!.textContent).toContain(CHANGED_ON_NODE)
+  expect(sent).toHaveLength(1)
+  await click(testId("bulk-apply-review-changed"))
+  expect(testId("bulk-apply-changes")!.textContent).toContain("gpu")
+  await click(testId("bulk-apply-apply"))
+
+  expect(sent.map((request) => request.ifMatch)).toEqual(['"1"', '"2"'])
+  expect(result(GPU)!.dataset.outcome).toBe("saved")
+})
+
+const failed = () => Response.json({ error: "The node could not save the change", kind: "write_failed" }, { status: FAILED_STATUS })
+const stale = () => Response.json({ error: "stale", kind: "stale_revision" }, { status: STALE_STATUS })
+
+test("Retry failed writes only to a failed node, against the revision the review read", async () => {
+  const { sent } = await mount((_, count) => (count === 1 ? failed() : saved()))
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-apply"))
+  expect(result(GPU)!.dataset.outcome).toBe("failed")
+
+  await click(testId("bulk-apply-retry"))
+
+  expect(sent.map((request) => [request.node, request.ifMatch])).toEqual([[GPU, '"1"'], [GPU, '"1"']])
+  expect(result(GPU)!.dataset.outcome).toBe("saved")
+  expect(result(LAB)!.dataset.outcome).toBe("skipped")
+})
+
+test("a failed node changed on the node before the retry saves nothing and goes to a new review", async () => {
+  const edited = '"1"'
+  const { sent } = await mount((request, count) => (count === 1 ? failed() : request.ifMatch === edited ? stale() : saved()))
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-apply"))
+  await click(testId("bulk-apply-retry"))
+
+  expect(result(GPU)!.dataset.outcome).toBe("changed")
+  await click(testId("bulk-apply-review-changed"))
+  await click(testId("bulk-apply-apply"))
+
+  expect(sent.map((request) => request.ifMatch)).toEqual([edited, edited, '"2"'])
+  expect(result(GPU)!.dataset.outcome).toBe("saved")
+})
+
+test("closing mid-run sends nothing more, and the receipt tells a write never sent from one sent without an answer", async () => {
+  const nodes = fleet(6)
+  const answers: ((response: Response) => void)[] = []
+  const { sent, show } = await mount(() => new Promise<Response>((resolve) => answers.push(resolve)), {}, nodes)
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-apply"))
+  expect(sent).toHaveLength(4)
+
+  await show(false)
+  await settled()
+  const outcomes = () => (JSON.parse(sessionStorage.getItem(RECEIPT_KEY)!) as Receipt).nodes.map((node) => node.outcome).sort()
+  expect(outcomes()).toEqual(["not_sent", "not_sent", "sending", "sending", "sending", "sending"])
+
+  await act(async () => answers.shift()!(saved()))
+  await settled()
+  expect(outcomes()).toEqual(["not_sent", "not_sent", "saved", "sending", "sending", "sending"])
+  expect(sent).toHaveLength(4)
+})
+
+test("many nodes show a page at a time, and Select all chooses every node on every page", async () => {
+  await mount(saved, {}, fleet(MANY))
+  const rows = () => document.querySelectorAll('[data-testid="bulk-apply-row"]')
+  const all = document.querySelector<HTMLButtonElement>('[data-testid="bulk-apply-all"]')!
+
+  expect(rows()).toHaveLength(PAGE_SIZE)
+  expect(all.getAttribute("aria-checked")).toBe("true")
+  expect(document.querySelector(`label[for="${all.id}"]`)!.textContent).toBe(selectAll(MANY, false))
+  await click(all)
+  expect(all.getAttribute("aria-checked")).toBe("false")
+  await click(all)
+  await click(testId("pager-next"))
+
+  expect(rows()[0]!.textContent).toContain("node 050")
+  expect([...document.querySelectorAll<HTMLButtonElement>('[data-testid="bulk-apply-row"] button[role="checkbox"]')].every((box) => box.getAttribute("aria-checked") === "true")).toBe(true)
+})

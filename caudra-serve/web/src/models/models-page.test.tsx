@@ -1,0 +1,396 @@
+import { afterEach, expect, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { TooltipProvider } from "#web/components/ui/tooltip"
+import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
+import { nodeIdSchema } from "@/lib/node"
+import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
+import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, OFF, STALE_FORM, TURNED_OFF } from "@/models/form"
+import { MODELS_ASSIGNMENT_SAVED } from "@/headless/use-hub-accounts"
+import { KEY_ON_SAVE, LEND_THE_KEY, LENT_WITHOUT_KEY } from "#web/hub-accounts/node-models"
+import { hubModelsPath, type HubModelsReply, type ListedHubEndpoint } from "@/hub-accounts/api"
+import { endpointRefusedBecause } from "@/hub-accounts/text"
+import { appRouter } from "#web/router"
+import { capabilitiesPath } from "@/settings/api"
+import { createAppStore, StoreContext } from "@/store"
+
+const GPU = nodeIdSchema.parse("g".repeat(43))
+const REVISION = "rev-1"
+const CHANGED_REVISION = "rev-2"
+const STALE_STATUS = 412
+const KEY = "sk-canary-models-web-5531"
+const LATENCY_MS = 31
+const WIDTH = 1024
+const OPERATIONS = [MODELS_READ_OPERATION, MODELS_WRITE_OPERATION, MODELS_TEST_OPERATION]
+const preset = (name: string, extra: Partial<Preset> = {}): Preset => ({
+  name, label: name, protocol: "openai", base_url: `https://api.${name}.example/v1`, model: `${name}-embed`, key_url: `https://${name}.example/keys`, keyless: false, dimensions: true, ...extra,
+})
+const VOYAGE = preset("voyage", { label: "Voyage AI", dimensions: false })
+const LOCAL: Endpoint = {
+  name: "local", protocol: "openai", base_url: "http://127.0.0.1:11434/v1", model: "nomic-embed-text", dimensions: null, key: "stored", allow_http: false, preset: null, source: "own", problem: null,
+}
+const empty = (protocols: string[]): ClassReply => ({ active: null, applies: "new_session", protocols, endpoints: [], presets: [] })
+const REPLY: ModelsReply = {
+  revision: REVISION,
+  decisions: empty(["typesafe", "openai", "google"]),
+  embeddings: { active: "local", applies: "now", protocols: ["openai"], endpoints: [LOCAL], presets: [preset("openai", { label: "OpenAI" }), VOYAGE] },
+}
+
+const LENT = "hub-judge"
+const LEASE_ENDED = "The hub lends this endpoint, but its key lease ended. It is used again once the hub lends the key"
+const ENV_KEY_REASON = "Its key comes from an environment variable on the hub, which the hub never lends. Save the key on the hub's Models page to lend it"
+const lentEndpoint = (extra: Partial<ListedHubEndpoint>): ListedHubEndpoint => ({
+  class: "decisions", name: "judge", protocol: "openai", model: "gpt-judge", base_url: "https://judge.example/v1", keyed: true, lendable: true, assigned: false, ...extra,
+})
+const HUB_MODELS: HubModelsReply = {
+  revision: "7",
+  managed: true,
+  endpoints: [
+    lentEndpoint({}),
+    lentEndpoint({ class: "embeddings", name: "local-embed", keyed: false }),
+    lentEndpoint({ name: "env-judge", base_url: undefined, keyed: false, lendable: false, unlendable: "env_key", reason: ENV_KEY_REASON }),
+  ],
+  refused: [{ class: "decisions", name: "judge", code: "name_taken" }],
+}
+
+interface Sent {
+  path: string
+  method: string
+  ifMatch: string | null
+  body: unknown
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+  document.body.replaceChildren()
+})
+
+const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+
+/** Mounts the page for GPU, answering capabilities and the list from `operations` and the `current` reply, and anything else from `answer`. */
+async function mount(answer: (sent: Sent) => Response | undefined = () => undefined, operations = OPERATIONS, current = () => REPLY) {
+  const sent: Sent[] = []
+  const answers: string[] = []
+  const store = createAppStore({
+    fetch: async (requested, init) => {
+      const request = { path: String(requested), method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
+      sent.push(request)
+      if (request.path === capabilitiesPath(GPU)) return Response.json({ version: 1, operations })
+      if (request.path === modelsPath(GPU)) {
+        const reply = current()
+        answers.push(JSON.stringify(reply))
+        return Response.json(reply)
+      }
+      return answer(request) ?? new Promise<Response>(() => undefined)
+    },
+    storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
+    openSocket: () => new Promise(() => {}),
+    route: { read: () => null, write: () => {} },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => {},
+  })
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/nodes/${GPU}/models`] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  await act(async () => root.render(
+    <RouterContextProvider router={router}>
+      <StoreContext.Provider value={store}>
+        <TooltipProvider><ModelsPage node={GPU} /></TooltipProvider>
+      </StoreContext.Provider>
+    </RouterContextProvider>,
+  ))
+  await settled()
+  return { sent, answers, writes: () => sent.filter(({ method }) => method !== "GET") }
+}
+
+async function click(element: HTMLElement | null) {
+  await act(async () => element!.click())
+  await settled()
+}
+
+async function type(id: string, text: string) {
+  const field = testId(id) as HTMLInputElement
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, text)
+    field.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+async function openMenu(card: HTMLElement) {
+  await act(async () => void testId("model-menu", card)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+}
+
+/** Opens a card's menu and picks the action `id`. */
+async function menuAction(card: HTMLElement, id: string) {
+  await openMenu(card)
+  await click(testId(id))
+}
+
+const card = (name: string) => document.querySelector<HTMLElement>(`[data-endpoint="${name}"]`)!
+const within = (parent: HTMLElement, label: string) => [...parent.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === label) ?? null
+
+test("each class lists its endpoints with the one in use, and an empty class says what it lacks", async () => {
+  await mount()
+
+  expect(testId("models-empty-decisions")?.textContent).toBe(CLASS_EMPTY.decisions)
+  const local = card("local")
+  expect(testId("model-in-use", local)).not.toBeNull()
+  expect(testId("model-key-state", local)?.textContent).toContain(KEY_LABELS.stored)
+  expect(local.textContent).toContain("127.0.0.1:11434")
+  expect(local.textContent).toContain("nomic-embed-text")
+})
+
+test("a node that does not serve its models says so and reads nothing", async () => {
+  const { sent } = await mount(undefined, ["settings.read"])
+
+  expect(testId("models-unsupported")?.textContent).toBe(MODELS_UNSUPPORTED)
+  expect(sent.map(({ path }) => path)).toEqual([capabilitiesPath(GPU)])
+})
+
+test("a node that lets this page only read its models offers no change and no test", async () => {
+  await mount(undefined, [MODELS_READ_OPERATION])
+
+  const local = card("local")
+  expect(testId("models-add-embeddings")).toBeNull()
+  expect(testId("model-test-saved", local)).toBeNull()
+  expect(testId("model-menu", local)).toBeNull()
+  expect((testId("models-active-embeddings") as HTMLButtonElement).disabled).toBe(true)
+})
+
+test("a node that lets this page change but not test its models offers no test anywhere", async () => {
+  await mount(undefined, [MODELS_READ_OPERATION, MODELS_WRITE_OPERATION])
+
+  await openMenu(card("local"))
+  expect(testId("model-test-menu")).toBeNull()
+  await click(testId("model-edit"))
+
+  expect(testId("model-test")).toBeNull()
+  expect(testId("model-save")).not.toBeNull()
+})
+
+test("the decision models link to this node's Decisions settings", async () => {
+  await mount()
+
+  expect(testId("models-decision-settings")?.getAttribute("href")).toBe(`/nodes/${GPU}/settings/decisions`)
+})
+
+test("Stop using sends the read revision and says when the change applies", async () => {
+  const { writes } = await mount(({ path }) => (path === classPath(GPU, "embeddings") ? Response.json({ revision: "rev-2", active: null, applies: "now" }) : undefined))
+
+  await menuAction(card("local"), "model-stop")
+
+  expect(writes()).toEqual([{ path: classPath(GPU, "embeddings"), method: "PUT", ifMatch: `"${REVISION}"`, body: { active: null } }])
+  expect(testId("models-notice")?.textContent).toBe(TURNED_OFF)
+})
+
+test("a test of a saved endpoint shows its latency and vector width on the card", async () => {
+  await mount(({ path }) => (path === testPath(GPU, "embeddings", "local") ? Response.json({ outcome: "passed", latency_ms: LATENCY_MS, model: LOCAL.model, width: WIDTH, probability: null }) : undefined))
+
+  await click(testId("model-test-saved", card("local")))
+
+  const result = testId("model-test-result", card("local"))!
+  expect(result.dataset.outcome).toBe("passed")
+  expect(result.textContent).toBe(`${LOCAL.model} answered in ${LATENCY_MS} ms with ${WIDTH} dimensions`)
+})
+
+test("adding Voyage asks for no width, tests the draft with the typed key, then saves it against the revision", async () => {
+  const { writes } = await mount(({ path }) => {
+    if (path === testPath(GPU, "embeddings", "voyage")) return Response.json({ outcome: "failed", reason: "401 the key was refused" })
+    if (path === endpointPath(GPU, "embeddings", "voyage")) return Response.json({ revision: "rev-2", added: true, active: false, applies: "now" }, { status: 201 })
+    return undefined
+  })
+
+  await click(testId("models-add-embeddings"))
+  await click(testId("model-preset-voyage"))
+  expect(testId("model-dimensions")).toBeNull()
+  expect(testId("model-base-url")).toBeNull()
+  expect(testId("model-get-key")?.getAttribute("href")).toBe(VOYAGE.key_url)
+  await type("model-key", KEY)
+  await click(testId("model-test"))
+  expect(testId("model-test-result")?.textContent).toBe("401 the key was refused")
+  await click(testId("model-save"))
+
+  const draft = { protocol: "openai", base_url: VOYAGE.base_url, model: VOYAGE.model, api_key: KEY, preset: "voyage" }
+  expect(writes()).toEqual([
+    { path: testPath(GPU, "embeddings", "voyage"), method: "POST", ifMatch: null, body: draft },
+    { path: endpointPath(GPU, "embeddings", "voyage"), method: "PUT", ifMatch: `"${REVISION}"`, body: draft },
+  ])
+  expect(testId("model-dialog")).toBeNull()
+})
+
+test("a test of an edited address asks for the key and never sends the saved one there", async () => {
+  const { writes } = await mount()
+
+  await menuAction(card("local"), "model-edit")
+  await type("model-base-url", "https://elsewhere.example/v1")
+  await click(testId("model-test"))
+
+  expect(testId("model-test-result")?.textContent).toBe(KEY_FOR_NEW_ADDRESS)
+  expect(writes()).toEqual([])
+})
+
+/** Mounts the page so the first save of `local` finds the models already at `changed`, refused as stale. */
+async function mountChangedUnderTheForm(changed: ClassReply) {
+  let reply = REPLY
+  return mount(({ path, ifMatch }) => {
+    if (path !== endpointPath(GPU, "embeddings", "local")) return undefined
+    if (ifMatch === `"${REVISION}"`) {
+      reply = { ...REPLY, revision: CHANGED_REVISION, embeddings: changed }
+      return Response.json({ error: "stale" }, { status: STALE_STATUS })
+    }
+    return Response.json({ revision: "rev-3", added: false, active: true, applies: "now" })
+  }, OPERATIONS, () => reply)
+}
+
+test("a stale save saves nothing until Reload shows the endpoint as the node holds it, then saves against that", async () => {
+  const moved = { ...LOCAL, model: "mxbai-embed-large" }
+  const { writes } = await mountChangedUnderTheForm({ ...REPLY.embeddings, endpoints: [moved] })
+
+  await menuAction(card("local"), "model-edit")
+  await type("model-model", "typed-over")
+  await click(testId("model-save"))
+  expect(testId("model-stale")?.textContent).toBe(STALE_FORM)
+  expect((testId("model-save") as HTMLButtonElement).disabled).toBe(true)
+  await click(testId("model-reload"))
+  expect((testId("model-model") as HTMLInputElement).value).toBe(moved.model)
+  await click(testId("model-save"))
+
+  expect(writes().map(({ ifMatch }) => ifMatch)).toEqual([`"${REVISION}"`, `"${CHANGED_REVISION}"`])
+  expect(testId("model-dialog")).toBeNull()
+})
+
+test("Reload closes the form when the endpoint it edits is gone", async () => {
+  await mountChangedUnderTheForm({ ...REPLY.embeddings, active: null, endpoints: [] })
+
+  await menuAction(card("local"), "model-edit")
+  await click(testId("model-save"))
+  await click(testId("model-reload"))
+
+  expect(testId("model-dialog")).toBeNull()
+})
+
+test("a model the hub lends is marked as the hub's, offers no edit or remove, and its class says why it is off once the lease ends", async () => {
+  const lent: Endpoint = { ...LOCAL, name: LENT, base_url: "https://judge.example/v1", key: "lease_ended", source: "hub", problem: LEASE_ENDED }
+  const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["openai"]), active: LENT, active_source: "hub", lapsed: { name: LENT, reason: "lease_ended" }, endpoints: [lent] } }
+  await mount(undefined, OPERATIONS, () => reply)
+
+  const row = card(LENT)
+  expect(testId("model-from-hub", row)?.textContent).toBe(FROM_HUB)
+  expect(testId("model-key-state", row)?.textContent).toContain(KEY_LABELS.lease_ended)
+  expect(testId("models-lapsed-decisions")?.textContent).toBe(LAPSED_NOTICES.lease_ended(LENT))
+  expect(testId("model-in-use", row)).toBeNull()
+  expect(testId("model-chosen-off", row)?.textContent).toBe(CHOSEN_BUT_OFF)
+  await openMenu(row)
+  expect(testId("model-edit")).toBeNull()
+  expect(testId("model-remove")).toBeNull()
+  expect(testId("model-stop")).not.toBeNull()
+})
+
+test("using a model the hub lends chooses the hub's, never one of the node's by that name", async () => {
+  const lent: Endpoint = { ...LOCAL, name: LENT, key: "hub", source: "hub" }
+  const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["openai"]), endpoints: [lent] } }
+  const { writes } = await mount(({ path }) => (path === classPath(GPU, "decisions") ? Response.json({ revision: CHANGED_REVISION, active: LENT, active_source: "hub", applies: "now" }) : undefined), OPERATIONS, () => reply)
+
+  await menuAction(card(LENT), "model-use")
+
+  expect(writes()).toEqual([{ path: classPath(GPU, "decisions"), method: "PUT", ifMatch: `"${REVISION}"`, body: { active: LENT, source: "hub" } }])
+})
+
+test("a hub's model whose name the node took for one of its own turns the class off, and the node's own is not shown in use", async () => {
+  const reply: ModelsReply = { ...REPLY, embeddings: { ...REPLY.embeddings, active: LOCAL.name, active_source: "hub", lapsed: { name: LOCAL.name, reason: "name_taken" } } }
+  await mount(undefined, OPERATIONS, () => reply)
+
+  expect(testId("models-lapsed-embeddings")?.textContent).toBe(LAPSED_NOTICES.name_taken(LOCAL.name))
+  expect(testId("models-active-embeddings")?.textContent).toBe(OFF)
+  expect(testId("model-in-use", card(LOCAL.name))).toBeNull()
+})
+
+test("a chosen model neither the node nor its hub defines turns its class off and the picker says Off", async () => {
+  const reply: ModelsReply = { ...REPLY, embeddings: { ...REPLY.embeddings, active: LENT, lapsed: { name: LENT, reason: "missing" } } }
+  await mount(undefined, OPERATIONS, () => reply)
+
+  expect(testId("models-lapsed-embeddings")?.textContent).toBe(LAPSED_NOTICES.missing(LENT))
+  expect(testId("models-active-embeddings")?.textContent).toBe(OFF)
+})
+
+test("the hub's models card lends only what the hub may lend, says why it keeps one and why the node refused one, and saves against the revision", async () => {
+  const { writes } = await mount(({ path, method }) => {
+    if (path !== hubModelsPath(GPU)) return undefined
+    return Response.json(method === "PUT" ? { ...HUB_MODELS, revision: "8", endpoints: HUB_MODELS.endpoints.map((endpoint) => ({ ...endpoint, assigned: endpoint.lendable })) } : HUB_MODELS)
+  })
+
+  const row = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="node-hub-model"][data-endpoint="${endpoint}"]`)!
+  const box = (endpoint: string) => row(endpoint).querySelector<HTMLButtonElement>('[role="checkbox"]')!
+  expect(box("decisions/env-judge").disabled).toBe(true)
+  expect(testId("node-hub-model-unlendable", row("decisions/env-judge"))?.textContent).toBe(ENV_KEY_REASON)
+  expect(testId("node-hub-model-refused", row("decisions/judge"))?.textContent).toBe(endpointRefusedBecause("judge", "name_taken"))
+  await click(box("decisions/judge"))
+  await click(box("embeddings/local-embed"))
+  await click(testId("save-hub-models"))
+
+  expect(writes()).toEqual([{
+    path: hubModelsPath(GPU), method: "PUT", ifMatch: '"7"',
+    body: { assigned: [{ class: "decisions", name: "judge" }, { class: "embeddings", name: "local-embed", keyless: true }] },
+  }])
+  expect(testId("node-hub-models-saved")?.textContent).toBe(MODELS_ASSIGNMENT_SAVED)
+})
+
+test("a save on the hub's models card lists the model it lends on the page without a reload", async () => {
+  const offered: HubModelsReply = { ...HUB_MODELS, refused: [], endpoints: [lentEndpoint({ class: "embeddings", name: "local-embed", keyed: false })] }
+  const lentModel: Endpoint = { ...LOCAL, name: "local-embed", key: "none", source: "hub" }
+  let lending = false
+  await mount(({ path, method }) => {
+    if (path !== hubModelsPath(GPU)) return undefined
+    if (method !== "PUT") return Response.json(offered)
+    lending = true
+    return Response.json({ ...offered, revision: "8", endpoints: offered.endpoints.map((endpoint) => ({ ...endpoint, assigned: true })) })
+  }, OPERATIONS, () => (lending ? { ...REPLY, embeddings: { ...REPLY.embeddings, endpoints: [LOCAL, lentModel] } } : REPLY))
+  const box = document.querySelector<HTMLElement>('[data-testid="node-hub-model"][data-endpoint="embeddings/local-embed"]')!.querySelector<HTMLButtonElement>('[role="checkbox"]')!
+  expect(document.querySelector('[data-endpoint="local-embed"]')).toBeNull()
+
+  await click(box)
+  await click(testId("save-hub-models"))
+
+  expect(testId("model-from-hub", card("local-embed"))?.textContent).toBe(FROM_HUB)
+})
+
+test("Remove asks first, then removes against the revision", async () => {
+  const { writes } = await mount(({ path }) => (path === endpointPath(GPU, "embeddings", "local") ? Response.json({ revision: "rev-2", deactivated: true, applies: "now" }) : undefined))
+
+  await menuAction(card("local"), "model-remove")
+  expect(writes()).toEqual([])
+  await click(testId("model-remove-confirm"))
+
+  expect(writes()).toEqual([{ path: endpointPath(GPU, "embeddings", "local"), method: "DELETE", ifMatch: `"${REVISION}"`, body: null }])
+})
+
+test("an endpoint given without its key stays keyless when another box is saved, until the key is chosen", async () => {
+  const given: HubModelsReply = {
+    ...HUB_MODELS,
+    refused: [],
+    endpoints: [lentEndpoint({ assigned: true, assigned_keyless: true }), lentEndpoint({ class: "embeddings", name: "local-embed", keyed: false })],
+  }
+  const { writes } = await mount(({ path }) => (path === hubModelsPath(GPU) ? Response.json(given) : undefined))
+  const row = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="node-hub-model"][data-endpoint="${endpoint}"]`)!
+  const box = (endpoint: string) => row(endpoint).querySelector<HTMLButtonElement>('[role="checkbox"]')!
+
+  expect(testId("node-hub-model-keyless", row("decisions/judge"))?.textContent).toContain(LENT_WITHOUT_KEY)
+  await click(box("embeddings/local-embed"))
+  await click(testId("save-hub-models"))
+  await click(within(row("decisions/judge"), LEND_THE_KEY))
+  expect(testId("node-hub-model-key-chosen", row("decisions/judge"))?.textContent).toBe(KEY_ON_SAVE)
+  await click(testId("save-hub-models"))
+
+  expect(writes().map(({ body }) => body)).toEqual([
+    { assigned: [{ class: "decisions", name: "judge", keyless: true }, { class: "embeddings", name: "local-embed", keyless: true }] },
+    { assigned: [{ class: "decisions", name: "judge" }] },
+  ])
+})

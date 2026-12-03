@@ -49,7 +49,7 @@ use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
@@ -86,6 +86,7 @@ use crate::events::{
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
 use crate::manage::accounts::{self, Accounts};
+use crate::manage::mcp::McpSignIns;
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
 };
@@ -492,6 +493,8 @@ impl TestNode {
                 config_path: Some(state_dir.persistent_path().join(CONFIG_FILE)),
                 managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
                 limits: None,
+                model_tests: Arc::default(),
+                mcp_sign_ins: McpSignIns::default(),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
@@ -929,7 +932,8 @@ fn answer(request: &Value) -> Vec<Value> {
 
 /// A node that answers every request with no content, counts the requests
 /// for each path, and keeps the headers of the last one for
-/// [`PROBED_PATH`].
+/// [`PROBED_PATH`]. A gated one answers only as the test adds permits, and
+/// an accepting one answers `202 Accepted`.
 #[derive(Default)]
 struct Probe(Mutex<Probed>);
 
@@ -938,9 +942,24 @@ struct Probed {
     headers: Option<HeaderMap>,
     acting: Option<Acting>,
     asked: BTreeMap<String, usize>,
+    gate: Option<Arc<Semaphore>>,
+    accepting: bool,
 }
 
 impl Probe {
+    fn accepting() -> Arc<Self> {
+        let probe = Self::default();
+        probe.probed().accepting = true;
+        Arc::new(probe)
+    }
+
+    fn gated() -> (Arc<Self>, Arc<Semaphore>) {
+        let gate = Arc::new(Semaphore::new(0));
+        let probe = Self::default();
+        probe.probed().gate = Some(Arc::clone(&gate));
+        (Arc::new(probe), gate)
+    }
+
     fn heard(&self) -> HeaderMap {
         self.probed().headers.clone().unwrap_or_default()
     }
@@ -978,7 +997,19 @@ impl Node for Probe {
                 .and_then(Principal::acting);
         }
         *probed.asked.entry(path).or_default() += 1;
-        future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
+        let gate = probed.gate.clone();
+        let status = if probed.accepting {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::NO_CONTENT
+        };
+        async move {
+            if let Some(gate) = gate {
+                drop(gate.acquire().await);
+            }
+            status.into_response()
+        }
+        .boxed()
     }
 }
 
@@ -2408,6 +2439,8 @@ mod connect;
 mod directory;
 mod headless;
 mod hub_accounts;
+mod hub_assignments;
+mod hub_endpoints;
 mod limits;
 #[cfg(unix)]
 mod mail;

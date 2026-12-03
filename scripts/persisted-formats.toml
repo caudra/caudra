@@ -93,6 +93,14 @@ const = "HUB_PROVIDER_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "link-hub-endpoint"
+path = "caudra-link/src/control.rs"
+const = "HUB_ENDPOINT_VERSION"
+# v1 is the shape of a decision or embedding endpoint a hub lends a node in
+# its `hub_accounts` message. A node refuses a definition of another version.
+kind = "protocol"
+
+[[tracked]]
 name = "serve-manage-capabilities"
 path = "caudra-serve/src/manage/mod.rs"
 const = "CAPABILITIES_VERSION"

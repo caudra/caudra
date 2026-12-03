@@ -46,6 +46,7 @@ use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
 use crate::instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 use crate::manage::accounts::{self, Accounts};
+use crate::manage::mcp::McpSignIns;
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::projects::Changing;
 use crate::roots::Roots;
@@ -461,6 +462,8 @@ impl LinkedProcess {
             config_path: caudra_config::global_config_path(),
             managers: Some(store.managers()),
             limits,
+            model_tests: Arc::default(),
+            mcp_sign_ins: McpSignIns::default(),
         }));
         let sessions = Arc::new(HostedSessions::new(
             Arc::clone(&acp),

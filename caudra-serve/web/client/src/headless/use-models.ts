@@ -1,0 +1,145 @@
+import { useCallback, useEffect, useState } from "react"
+
+import type { NodeId } from "@/lib/node"
+import { MODEL_CLASSES, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, type Choice, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
+import { changedNotice, NOW_IN_USE, refusalOf, refusedPlainHttp, refusedStale, REMOVED, SAVED, TURNED_OFF, type TestState } from "@/models/form"
+import { useApp } from "@/store"
+
+/** A node's models as the page shows them: not read yet, not served by the node, unreadable, or read, with
+ * whether the node lets this page change and test them. */
+export type ModelsView =
+  | { state: "loading" }
+  | { state: "unsupported" }
+  | { state: "failed"; message: string }
+  | { state: "ready"; reply: ModelsReply; canWrite: boolean; canTest: boolean }
+
+/** How a save from the form ended: saved, or refused with why, whether the node wants consent to plain HTTP, and
+ * whether the models changed after the revision the form opened with. */
+export type SaveOutcome = { saved: true } | { saved: false; message: string; plainHttp: boolean; stale: boolean }
+
+export const testKey = (kind: ModelClass, name: string) => `${kind}/${name}`
+/** How often, and how many times, the page reads the list again while the node takes up what the hub lends. */
+export const LENT_POLL_MS = 500
+export const LENT_POLL_TRIES = 10
+
+/** Whether the hub's endpoints `reply` lists are exactly `lent`, each as `class/name`. */
+const lists = (reply: ModelsReply, lent: ReadonlySet<string>) => {
+  const listed = MODEL_CLASSES.flatMap((kind) => reply[kind].endpoints.filter((endpoint) => endpoint.source === "hub").map((endpoint) => testKey(kind, endpoint.name)))
+  return listed.length === lent.size && listed.every((key) => lent.has(key))
+}
+
+/** The decision and embedding models of `node`. Every write goes against the revision the page read, and the
+ * list is read again after it, so the page never shows what it guessed. */
+export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
+  const client = useApp((state) => state.modelsClient)
+  const capabilities = useApp((state) => state.settingsClient)
+  const [view, setView] = useState<ModelsView>({ state: "loading" })
+  const [notice, setNotice] = useState<string | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [tests, setTests] = useState<Record<string, TestState>>({})
+  const [generation, setGeneration] = useState(0)
+  const [awaited, setAwaited] = useState<{ lent: ReadonlySet<string>; tries: number } | null>(null)
+
+  useEffect(() => {
+    const cancel = new AbortController()
+    const read = async (): Promise<ModelsView> => {
+      const operations = await capabilities.operations(node, cancel.signal)
+      if (!operations.includes(MODELS_READ_OPERATION)) return { state: "unsupported" }
+      const reply = await client.read(node, cancel.signal)
+      return { state: "ready", reply, canWrite: operations.includes(MODELS_WRITE_OPERATION), canTest: operations.includes(MODELS_TEST_OPERATION) }
+    }
+    read().then(
+      (read) => { if (!cancel.signal.aborted) setView(read) },
+      (error: unknown) => { if (!cancel.signal.aborted) setView({ state: "failed", message: refusalOf(error) }) },
+    )
+    return () => cancel.abort()
+  }, [capabilities, client, node, generation])
+
+  const reread = useCallback(() => setGeneration((current) => current + 1), [])
+
+  useEffect(() => {
+    if (awaited === null || view.state !== "ready") return
+    if (lists(view.reply, awaited.lent) || awaited.tries >= LENT_POLL_TRIES) {
+      setAwaited(null)
+      return
+    }
+    const timer = setTimeout(() => {
+      setAwaited({ ...awaited, tries: awaited.tries + 1 })
+      reread()
+    }, pollMs)
+    return () => clearTimeout(timer)
+  }, [awaited, view, pollMs, reread])
+
+  /** Reads the list again until it holds just `lent`, the hub's endpoints as `class/name`, or a few reads pass. */
+  const awaitLent = useCallback((lent: ReadonlySet<string>) => {
+    setAwaited({ lent, tries: 0 })
+    reread()
+  }, [reread])
+  /** Drops a test result that no longer describes the endpoint. */
+  const forget = (kind: ModelClass, name: string) => setTests((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== testKey(kind, name))))
+  const revision = view.state === "ready" ? view.reply.revision : null
+
+  /** Runs one write against `at`, the read revision unless a form pinned another, says what `changed` once it
+   * lands, then reads the list again whatever it answered. */
+  const write = async (kind: ModelClass, changed: string, change: (revision: string) => Promise<string>, at = revision): Promise<unknown> => {
+    if (at === null) return null
+    setBusy(true)
+    setFailure(null)
+    setNotice(null)
+    try {
+      await change(at)
+      if (view.state === "ready") setNotice(changedNotice(changed, view.reply[kind].applies))
+      return null
+    } catch (error) {
+      return error
+    } finally {
+      setBusy(false)
+      reread()
+    }
+  }
+
+  const activate = async (kind: ModelClass, choice: Choice | null) => {
+    const error = await write(kind, choice === null ? TURNED_OFF : NOW_IN_USE, (at) => client.activate(node, at, kind, choice))
+    if (error !== null) setFailure(refusalOf(error))
+  }
+
+  const remove = async (kind: ModelClass, name: string) => {
+    const error = await write(kind, REMOVED, (at) => client.remove(node, at, kind, name))
+    if (error !== null) setFailure(refusalOf(error))
+    forget(kind, name)
+  }
+
+  /** Saves `draft` against `opened`, the revision its form opened with, so a retry never overwrites a change
+   * the form has not shown. */
+  const save = async (kind: ModelClass, name: string, draft: EndpointDraft, opened: string): Promise<SaveOutcome> => {
+    const error = await write(kind, SAVED, (at) => client.save(node, at, kind, name, draft), opened)
+    if (error === null) {
+      forget(kind, name)
+      return { saved: true }
+    }
+    return { saved: false, message: refusalOf(error), plainHttp: refusedPlainHttp(error), stale: refusedStale(error) }
+  }
+
+  /** Tests `name` as saved, or `draft` under that name, which the form shows without the page. */
+  const test = async (kind: ModelClass, name: string, draft?: EndpointDraft): Promise<TestState> => {
+    try {
+      return { state: "done", tested: await client.test(node, kind, name, draft) }
+    } catch (error) {
+      return { state: "refused", message: refusalOf(error) }
+    }
+  }
+
+  const testSaved = async (kind: ModelClass, name: string) => {
+    const key = testKey(kind, name)
+    setTests((current) => ({ ...current, [key]: { state: "testing" } }))
+    const tested = await test(kind, name)
+    setTests((current) => ({ ...current, [key]: tested }))
+  }
+
+  const canWrite = view.state === "ready" && view.canWrite
+  const canTest = view.state === "ready" && view.canTest
+  return { view, revision, canWrite, canTest, notice, failure, busy, tests, activate, remove, save, test, testSaved, reread, awaitLent }
+}
+
+export type NodeModels = ReturnType<typeof useNodeModels>

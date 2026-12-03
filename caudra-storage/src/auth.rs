@@ -1,17 +1,20 @@
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use crate::{StateDir, StorageError, atomic_write_permissions, exclusive_state_lock};
+use crate::{
+    StateDir, StorageError, atomic_write_permissions, exclusive_state_lock,
+    exclusive_state_lock_within,
+};
 
 pub(crate) const AUTH_DIR: &str = "auth";
 pub(crate) const AUTH_FILE_MODE: u32 = 0o600;
@@ -25,6 +28,7 @@ const REFRESH_FIELD: &str = "refresh";
 const REDACTED: &str = "<redacted>";
 const WORKCELL_AUTH_DIR: &str = "workcell";
 const DECISION_AUTH_DIR: &str = "decisions";
+const EMBEDDING_AUTH_DIR: &str = "embeddings";
 const IMAGE_AUTH_DIR: &str = "images";
 const WORKCELL_CREDENTIAL_VERSION: u32 = 1;
 const WORKCELL_CREDENTIAL_FILE_MAX_BYTES: usize = MAX_WORKCELL_BEARER_TOKEN_BYTES + 1024;
@@ -32,6 +36,8 @@ const WORKCELL_CREDENTIAL_FILE_MAX_BYTES: usize = MAX_WORKCELL_BEARER_TOKEN_BYTE
 pub const MAX_WORKCELL_CREDENTIAL_NAME_BYTES: usize = 64;
 pub const MAX_WORKCELL_BEARER_TOKEN_BYTES: usize = 16 * 1024;
 pub const MAX_NAME_BYTES: usize = 64;
+/// Long enough for another process to finish one MCP token renewal.
+pub const MCP_AUTH_LOCK_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
@@ -659,8 +665,33 @@ pub fn save_mcp_auth(
     save_auth(&auth_path(dir, &format!("mcp-{server_name}")), data)
 }
 
+/// Deletes `server_name`'s MCP tokens under its lock, so a renewal in flight
+/// finishes first and cannot store them again.
 pub fn delete_mcp_auth(dir: &StateDir, server_name: &str) -> Result<bool, StorageError> {
+    let _lock = hold_mcp_auth(dir, server_name)?;
     delete_auth(&auth_path(dir, &format!("mcp-{server_name}")))
+}
+
+/// [`lock_mcp_auth`] for up to [`MCP_AUTH_LOCK_WAIT`], or
+/// [`StorageError::McpAuthBusy`] while another holder still has it.
+pub fn hold_mcp_auth(dir: &StateDir, server_name: &str) -> Result<File, StorageError> {
+    lock_mcp_auth(dir, server_name, MCP_AUTH_LOCK_WAIT)?.ok_or(StorageError::McpAuthBusy)
+}
+
+/// Holds every change of `server_name`'s MCP tokens, in this process and any
+/// other on the same state directory, until dropped, so a rotating refresh
+/// token is spent once. Waits up to `wait`, then answers `None` while another
+/// holder still has it.
+pub fn lock_mcp_auth(
+    dir: &StateDir,
+    server_name: &str,
+    wait: Duration,
+) -> Result<Option<File>, StorageError> {
+    let path = dir
+        .persistent_path()
+        .join(AUTH_DIR)
+        .join(format!("mcp-{server_name}.lock"));
+    exclusive_state_lock_within(&path, AUTH_FILE_MODE, wait)
 }
 
 pub fn load_decision_credentials(
@@ -680,6 +711,25 @@ pub fn save_decision_credentials(
 
 pub fn delete_decision_credentials(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
     delete_named_credentials(dir, DECISION_AUTH_DIR, name)
+}
+
+pub fn load_embedding_credentials(
+    dir: &StateDir,
+    name: &str,
+) -> Result<Option<ProviderCredentials>, StorageError> {
+    load_named_credentials(dir, EMBEDDING_AUTH_DIR, name)
+}
+
+pub fn save_embedding_credentials(
+    dir: &StateDir,
+    name: &str,
+    api_key: &str,
+) -> Result<(), StorageError> {
+    save_named_credentials(dir, EMBEDDING_AUTH_DIR, name, api_key)
+}
+
+pub fn delete_embedding_credentials(dir: &StateDir, name: &str) -> Result<bool, StorageError> {
+    delete_named_credentials(dir, EMBEDDING_AUTH_DIR, name)
 }
 
 /// The key saved for an image backend, such as `bfl` or a custom
@@ -1072,5 +1122,33 @@ mod tests {
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         save_mcp_auth(&dir, "srv", &data).unwrap();
         assert!(load_mcp_auth(&dir, "srv", lookup_url).is_none());
+    }
+
+    /// Two holders on one state directory, as two processes would be: the
+    /// second gets nothing while the first holds the server's lock, and
+    /// another server's lock stays free.
+    #[test]
+    fn mcp_auth_lock_holders_exclude_each_other() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let held = lock_mcp_auth(&dir, "srv", Duration::ZERO).unwrap();
+        assert!(held.is_some());
+
+        assert!(
+            lock_mcp_auth(&dir, "srv", Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            lock_mcp_auth(&dir, "other", Duration::ZERO)
+                .unwrap()
+                .is_some()
+        );
+        drop(held);
+        assert!(
+            lock_mcp_auth(&dir, "srv", Duration::ZERO)
+                .unwrap()
+                .is_some()
+        );
     }
 }

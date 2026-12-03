@@ -5,6 +5,7 @@
 #[path = "sessions/account_switches.rs"]
 pub mod account_switches;
 pub mod accounts;
+pub mod active_endpoint;
 pub mod agents;
 pub mod anchored;
 pub mod auth;
@@ -29,6 +30,7 @@ pub mod decision_log;
 pub mod decisions;
 pub mod deferred;
 pub mod digest_trust;
+pub mod embeddings;
 #[path = "sessions/engine_decisions.rs"]
 pub mod engine_decisions;
 pub mod fault;
@@ -362,6 +364,10 @@ pub enum StorageError {
     EphemeralAlreadyActive,
     #[error("state database: {0}")]
     Database(Box<sessions::SessionError>),
+    #[error("another Caudra process is changing the accounts. Try again")]
+    AccountsBusy,
+    #[error("another Caudra process is still renewing this MCP server's sign-in. Try again")]
+    McpAuthBusy,
 }
 
 impl From<sessions::SessionError> for StorageError {

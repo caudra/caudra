@@ -28,7 +28,7 @@ Caudra renews the OAuth token of every signed-in subscription in the background 
 
 `caudra auth status` lists every provider with its selection and strategy, then each account with its kind, its email or plan, the quota left in each window, and whether it is blocked or signed out. `--refresh` asks each subscription for its quota first.
 
-Each credential is a file of its own under the state directory, `auth/accounts/<provider>/<name>.json`, readable only by you. A credential that an earlier version of Caudra saved becomes the provider's `default` account the first time this version starts. MCP, decision endpoint, [image backend](/docs/providers/#image-endpoints), and Workcell credentials stay where they are.
+Each credential is a file of its own under the state directory, `auth/accounts/<provider>/<name>.json`, readable only by you. A credential that an earlier version of Caudra saved becomes the provider's `default` account the first time this version starts. MCP, decision endpoint, [embedding endpoint](/docs/providers/#embedding-endpoints), [image backend](/docs/providers/#image-endpoints), and Workcell credentials stay where they are.
 
 ### Keys from the environment
 
@@ -192,6 +192,18 @@ When the pinned account is spent, or every account is spent on Auto, a card asks
 `Esc` puts the card away, and the request keeps waiting until the account refills.
 
 `/usage` lists every account of the provider with its quota, the current one first. Press `g` for lifetime spend, which has a **Per account** section.
+
+## In the web UI
+
+A machine's **Accounts** tab under **Nodes** in [`caudra serve`](/docs/serve/#nodes-in-the-web-ui) shows a card for each provider, on this server or on a node it [manages](/docs/serve/#manage-a-node). The card makes the same changes as `/accounts` in the TUI:
+
+- **Selection** chooses **Auto**, or **Pinned** and the account to pin. A pin can name an account that is signed in, or a hub's account while its hub lends it.
+- **How Auto chooses** sets the strategy. **Use the quota that resets soonest first** is `drain`, **Keep to my order** is `ordered`, and **Spread use evenly** is `paced`.
+- **When a conversation moves** sets `prefer_below` and `switch_below` in percent left, with the two handles of the slider or the two fields. Each quota bar marks both, and the marks move as you change them.
+- **Order** moves an account when you drag its handle. From the keyboard, focus the handle, press `Space`, move the account with the arrow keys, and press `Space` again. `Esc` puts it back. Accounts from a hub and keys with no `providers.toml` entry stay below the others, as the TUI lists them.
+- A switch on each saved API key sets its `fallback`.
+
+**Next new session** names the account Auto gives a new session now, and says when that account is out of quota and the session waits for its reset. It ignores limits that apply to one model only. With two or more providers, **Across providers** sets the [order across providers](#across-providers). A bar at the bottom of the page counts the unsaved changes and saves them together, and nothing can be edited while it saves. When the accounts changed elsewhere since the page read them, it saves nothing more, names the providers it already saved, and offers **Reload**. When the server runs with `--account` or `CAUDRA_ACCOUNT`, the card shows the account that process uses and the saved selection, which every other Caudra process on the node uses. The saved selection reaches the server once it runs without them. A new order across providers applies to new sessions, and a running session keeps the one it started with. Every other change applies at once.
 
 ## Configuration
 

@@ -138,7 +138,7 @@ pub fn validate_auth_server(meta: &AuthServerMetadata, server_url: &str) -> Resu
 
 /// RFC 8414 3.3: the issuer must be the identifier the metadata URL was built
 /// from. One trailing slash is tolerated, since servers disagree on it.
-pub(super) fn issuer_matches(expected: &str, found: &str) -> bool {
+fn issuer_matches(expected: &str, found: &str) -> bool {
     expected.strip_suffix('/').unwrap_or(expected) == found.strip_suffix('/').unwrap_or(found)
 }
 
@@ -276,7 +276,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
     server_addresses: Option<&[std::net::IpAddr]>,
 ) -> Result<T, OAuthError> {
     let client = super::build_http_client(url, server_url, server_addresses, super::HTTP_TIMEOUT)?;
-    let body = super::send(client.get(url).header("Accept", "application/json")).await?;
+    let body = super::send(client.get(url).header("Accept", "application/json"), &[]).await?;
     serde_json::from_str(&body).map_err(|e| OAuthError::InvalidResponse(e.to_string()))
 }
 

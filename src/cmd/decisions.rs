@@ -1,9 +1,11 @@
-use std::{env, fmt::Write as _, io, sync::Arc};
+use std::{env, io, sync::Arc};
 
-use caudra_agent::decisions::{resolve_active_decisions, stats_thresholds, use_decision_endpoint};
+use caudra_agent::decisions::{
+    endpoint_api_key, resolve_active_decisions, resolve_decision_endpoint, stats_thresholds,
+    test_decision_endpoint, use_decision_endpoint,
+};
 use caudra_agent::tools::ToolRegistry;
-use caudra_config::decisions::DecisionsConfig;
-use caudra_config::global_env_value;
+use caudra_config::decisions::{DecisionEndpoint, DecisionsConfig};
 use caudra_config::providers::ProvidersConfig;
 use caudra_storage::{
     StateDir,
@@ -13,31 +15,17 @@ use caudra_storage::{
 };
 use color_eyre::{
     Result,
-    eyre::{Context, bail},
+    eyre::{Context, bail, eyre},
 };
 use serde_json::{Value, json};
 
+use super::endpoints::{EndpointKey, INVALID_HOST, active_column, endpoint_choice, render_table};
 use crate::cli::{Cli, DecisionAction};
 
-pub(super) const DECISIONS_OFF: &str = "off";
 pub(super) const DECISION_LOGIN_HINT: &str = "run: caudra auth login --decision";
-const INVALID_HOST: &str = "(invalid)";
-const KEY_SAVED: &str = "saved";
-const KEY_ENV_PREFIX: &str = "env:";
-const KEY_NONE: &str = "none";
-const ACTIVE_COLUMN: &str = "active";
+const NONE_ACTIVE: &str =
+    "no decision endpoint is active; name one, or run: caudra decisions use NAME";
 const LIST_HEADINGS: [&str; 6] = ["NAME", "PROTOCOL", "MODEL", "HOST", "KEY", "ACTIVE"];
-const LIST_COLUMN_GAP: &str = "  ";
-
-/// Where an endpoint's key comes from, as `auth status` and `decisions list` show it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum DecisionKey {
-    /// The masked stored key.
-    Saved(String),
-    /// The environment variable that holds it.
-    Env(String),
-    Missing,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DecisionRow {
@@ -45,7 +33,7 @@ pub(super) struct DecisionRow {
     pub protocol: &'static str,
     pub model: String,
     pub host: String,
-    pub key: DecisionKey,
+    pub key: EndpointKey,
     pub active: bool,
 }
 
@@ -67,9 +55,8 @@ pub(super) fn run(action: DecisionAction, cli: &Cli) -> Result<()> {
         }
         DecisionAction::Use { name } => {
             let storage = StateDir::resolve().context("resolve state directory")?;
-            let name = name.trim().to_ascii_lowercase();
-            let name = (name != DECISIONS_OFF).then_some(name);
-            match use_decision_endpoint(&storage, name.as_deref(), ProvidersConfig::load)? {
+            let name = endpoint_choice(&name);
+            match use_decision_endpoint(&storage, name.as_deref())? {
                 Some(endpoint) => println!(
                     "Active decision endpoint: {} ({} · {}). New sessions screen with it.",
                     endpoint.name,
@@ -78,6 +65,28 @@ pub(super) fn run(action: DecisionAction, cli: &Cli) -> Result<()> {
                 ),
                 None => println!("Decisions off."),
             }
+        }
+        DecisionAction::Test { name } => {
+            let storage = read_only_storage()?;
+            let endpoint = tested_endpoint(&storage, name.as_deref())?;
+            println!(
+                "Testing decision endpoint {} ({} · {})...",
+                endpoint.name,
+                endpoint.protocol.as_str(),
+                endpoint.model
+            );
+            let api_key = endpoint_api_key(&endpoint, &storage)?;
+            let probe = smol::block_on(test_decision_endpoint(
+                &endpoint,
+                api_key.as_ref().map(|key| key.value.as_str()),
+            ))
+            .with_context(|| format!("decision endpoint '{}' failed its test", endpoint.name))?;
+            println!(
+                "OK: {} answered in {} ms and rated a true sentence {:.2} likely to be true.",
+                endpoint.model,
+                probe.latency.as_millis(),
+                probe.probability
+            );
         }
         DecisionAction::Stats { feature } => {
             let config = configuration(cli)?;
@@ -128,23 +137,24 @@ fn configuration(cli: &Cli) -> Result<DecisionsConfig> {
     Ok(super::load_config(&host, cli, &cwd, false)?.decisions)
 }
 
-/// The stored key wins over the endpoint's `api_key_env`, as at runtime.
+/// `name`'s endpoint, else the active one.
+fn tested_endpoint(storage: &StateDir, name: Option<&str>) -> Result<DecisionEndpoint> {
+    let name = match name {
+        Some(name) => name.trim().to_ascii_lowercase(),
+        None => read_active_decision_endpoint(storage).ok_or_else(|| eyre!(NONE_ACTIVE))?,
+    };
+    resolve_decision_endpoint(&ProvidersConfig::load(), &name)?
+        .ok_or_else(|| eyre!("no decision endpoint named '{name}'; {DECISION_LOGIN_HINT}"))
+}
+
 pub(super) fn decision_key(
     storage: &StateDir,
     name: &str,
     api_key_env: Option<&str>,
-) -> Result<DecisionKey> {
-    if let Some(credentials) = load_decision_credentials(storage, name)
-        .with_context(|| format!("load the key for decision endpoint '{name}'"))?
-    {
-        return Ok(DecisionKey::Saved(credentials.masked_api_key()));
-    }
-    Ok(match api_key_env {
-        Some(variable) if global_env_value(variable).ok().flatten().is_some() => {
-            DecisionKey::Env(variable.into())
-        }
-        _ => DecisionKey::Missing,
-    })
+) -> Result<EndpointKey> {
+    let stored = load_decision_credentials(storage, name)
+        .with_context(|| format!("load the key for decision endpoint '{name}'"))?;
+    Ok(EndpointKey::of(stored, api_key_env))
 }
 
 /// Every configured endpoint. One that does not resolve still lists, with
@@ -160,13 +170,7 @@ pub(super) fn decision_rows(
         .map(|(name, def)| {
             let host = def.resolve(name).ok().map_or_else(
                 || INVALID_HOST.to_owned(),
-                |endpoint| {
-                    let host = endpoint.base_url.host_str().unwrap_or(INVALID_HOST);
-                    match endpoint.base_url.port() {
-                        Some(port) => format!("{host}:{port}"),
-                        None => host.to_owned(),
-                    }
-                },
+                |endpoint| endpoint.base_url.authority().to_owned(),
             );
             Ok(DecisionRow {
                 name: name.clone(),
@@ -195,35 +199,12 @@ fn render_list(rows: &[DecisionRow]) -> String {
                 row.protocol.to_owned(),
                 row.model.clone(),
                 row.host.clone(),
-                match &row.key {
-                    DecisionKey::Saved(_) => KEY_SAVED.to_owned(),
-                    DecisionKey::Env(variable) => format!("{KEY_ENV_PREFIX}{variable}"),
-                    DecisionKey::Missing => KEY_NONE.to_owned(),
-                },
-                if row.active { ACTIVE_COLUMN } else { "" }.to_owned(),
+                row.key.column(),
+                active_column(row.active),
             ]
         })
         .collect();
-    let widths: [usize; 6] = std::array::from_fn(|column| {
-        cells
-            .iter()
-            .map(|row| row[column].len())
-            .chain([LIST_HEADINGS[column].len()])
-            .max()
-            .unwrap_or_default()
-    });
-    let mut output = String::new();
-    let headings = LIST_HEADINGS.map(str::to_owned);
-    for row in [&headings].into_iter().chain(&cells) {
-        let line = row
-            .iter()
-            .zip(widths)
-            .map(|(cell, width)| format!("{cell:<width$}"))
-            .collect::<Vec<_>>()
-            .join(LIST_COLUMN_GAP);
-        let _ = writeln!(output, "{}", line.trim_end());
-    }
-    output
+    render_table(LIST_HEADINGS, &cells)
 }
 
 fn status(decisions: &DecisionsConfig) -> Value {

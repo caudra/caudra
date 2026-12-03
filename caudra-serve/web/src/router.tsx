@@ -5,7 +5,7 @@ import { AppError } from "#web/components/app-error"
 import { FleetLayout } from "#web/fleet/layout"
 import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet/hub-pages"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
-import { NodeAccountsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
+import { NodeAccountsPage, NodeModelsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage } from "#web/fleet/node-pages"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
 import { randomId } from "@/lib/random-id"
@@ -34,6 +34,7 @@ const nodeIndexRoute = createRoute({
 })
 const nodeOverviewRoute = createRoute({ getParentRoute: () => nodeRoute, path: "overview", component: NodeOverviewPage })
 const nodeAccountsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "accounts", component: NodeAccountsPage })
+const nodeModelsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "models", component: NodeModelsPage })
 const nodeSettingsRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings", component: NodeSettingsPage })
 const nodeSettingsSectionRoute = createRoute({ getParentRoute: () => nodeRoute, path: "settings/$section", component: NodeSettingsPage })
 const hubAccountsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/accounts", component: HubAccountsPage })
@@ -45,7 +46,7 @@ const routeTree = rootRoute.addChildren([
   workspaceRoute.addChildren([homeRoute, sessionRoute, newSessionRoute]),
   fleetRoute.addChildren([
     nodesRoute,
-    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeAccountsRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
+    nodeRoute.addChildren([nodeIndexRoute, nodeOverviewRoute, nodeAccountsRoute, nodeModelsRoute, nodeSettingsRoute, nodeSettingsSectionRoute]),
     hubAccountsRoute,
     devicesRoute,
     integrationsRoute,

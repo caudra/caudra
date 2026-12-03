@@ -15,6 +15,7 @@ use thiserror::Error;
 use toml_edit::Item;
 
 use crate::atomic_file::Locking;
+use crate::decisions::{DecisionFeatures, DecisionThresholds, DecisionsConfig};
 use crate::global_file::GlobalFileError;
 use crate::interpolation::is_whole_reference;
 use crate::settings_file::{GlobalSettingsFile, KeyChange, ProjectSettings};
@@ -49,6 +50,7 @@ pub enum SectionId {
     Worktrees,
     Autopilot,
     Automations,
+    Decisions,
 }
 
 /// One page of settings and the tables it edits. The first table is the page's own; a later
@@ -257,6 +259,34 @@ const AUTOMATIONS: Section = Section {
         summary: "What automations may start and reach.",
     }],
 };
+/// Served to a node's settings page only: the terminal tunes decisions on its `/decisions` page.
+const DECISIONS: Section = Section {
+    id: SectionId::Decisions,
+    title: "Decisions",
+    tables: &[
+        SettingsTable {
+            path: &["decisions"],
+            fields: DecisionsConfig::FIELDS,
+            docs: "configuration#decisions",
+            title: "Decisions",
+            summary: "How long a decision may take, and whether decisions are logged.",
+        },
+        SettingsTable {
+            path: &["decisions", "features"],
+            fields: DecisionFeatures::FIELDS,
+            docs: "configuration#decisions-features",
+            title: "Features",
+            summary: "What each feature does with the decision model's answers.",
+        },
+        SettingsTable {
+            path: &["decisions", "thresholds"],
+            fields: DecisionThresholds::FIELDS,
+            docs: "configuration#decisions-thresholds",
+            title: "Thresholds",
+            summary: "The probability at which each feature acts.",
+        },
+    ],
+};
 
 impl SectionId {
     /// The sections the terminal's `/settings` shows, in its order.
@@ -286,12 +316,13 @@ impl SectionId {
             Self::Autopilot => &AUTOPILOT,
             Self::Automations => &AUTOMATIONS,
             Self::Websearch => &WEBSEARCH,
+            Self::Decisions => &DECISIONS,
         }
     }
 
     /// Every section a node serves, in the order a settings page lists them: [`Self::ALL`]
-    /// with web search after Web.
-    pub const SERVED: [Self; 11] = [
+    /// with web search after Web and decisions after Provider.
+    pub const SERVED: [Self; 12] = [
         Self::Web,
         Self::Websearch,
         Self::General,
@@ -299,6 +330,7 @@ impl SectionId {
         Self::Agent,
         Self::Skills,
         Self::Provider,
+        Self::Decisions,
         Self::Storage,
         Self::Worktrees,
         Self::Autopilot,
@@ -615,6 +647,10 @@ mod tests {
     const USER_AGENT: &str = "web.user_agent";
     const HEADER_BREAKING_AGENT: &str = "agent\r\nX-Injected: 1";
     const NOT_A_SETTING: &str = "ui.no_such_key";
+    const RELEVANCE_FLOOR: &str = "decisions.thresholds.relevance_floor";
+    const DECISION_TIMEOUT: &str = "decisions.timeout_ms";
+    const THRESHOLD: f64 = 0.7;
+    const ABOVE_ANY_PROBABILITY: f64 = 1.5;
     /// Every key that can hold a credential, by its path in the reference examples: a key,
     /// token or password, a URL that can carry one in its user information or query, headers,
     /// a command's arguments and environment, and a table that holds any of these.
@@ -1015,6 +1051,46 @@ api_key = "{CANARY}"
         let message = error.to_string();
         assert!(!message.contains(HEADER_BREAKING_AGENT), "{message}");
         assert!(!message.contains("X-Injected"), "{message}");
+    }
+
+    #[test]
+    fn a_threshold_is_a_probability_a_page_sets_and_resets() {
+        let key = SettingKey::find(RELEVANCE_FLOOR).unwrap();
+        assert_eq!(
+            (key.kind(), key.field.min, key.field.max),
+            (Some(FieldKind::Float), Some(0), Some(1))
+        );
+        let (_directory, path) = written("");
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        let edited = apply(
+            &file,
+            vec![set(RELEVANCE_FLOOR, SettingValue::Float(THRESHOLD))],
+            Locking::BestEffort,
+        )
+        .unwrap();
+        assert_eq!(
+            key.stored(&edited),
+            Some(Stored::Value {
+                value: SettingValue::Float(THRESHOLD)
+            })
+        );
+        let unset = SettingEdit::Unset {
+            key: RELEVANCE_FLOOR.into(),
+        };
+        let reset = apply(&edited, vec![unset], Locking::BestEffort).unwrap();
+        assert_eq!(key.stored(&reset), None);
+    }
+
+    #[test_case(set(RELEVANCE_FLOOR, SettingValue::Float(ABOVE_ANY_PROBABILITY)), ValueError::AboveMax(1); "a_threshold_above_one")]
+    #[test_case(set(DECISION_TIMEOUT, SettingValue::Integer(0)), ValueError::BelowMin(1); "a_zero_deadline")]
+    fn a_decision_value_out_of_range_is_refused(edit: SettingEdit, expected: ValueError) {
+        let (_directory, path) = written("");
+        let file = GlobalSettingsFile::load(&path).unwrap();
+        let error = apply(&file, vec![edit], Locking::BestEffort).unwrap_err();
+        assert!(
+            matches!(&error, SettingsError::Invalid { source, .. } if *source == expected),
+            "{error:?}"
+        );
     }
 
     #[test]

@@ -57,6 +57,8 @@ After the jobs, the **Decisions** row names the active decision endpoint, or `of
 
 Below it, **Images** names the image model you picked, or `default`. Select it, or run `/model images`, to pick the model behind `image_generate`. See [Image endpoints](#image-endpoints).
 
+Last, **Embeddings** names the active embedding endpoint, or `off`. Select it to switch endpoints, turn embeddings off, or add one through `/login`. See [Embedding endpoints](#embedding-endpoints).
+
 Bindings are saved globally in the `model.purposes` row of Caudra's SQLite state database and apply across sessions. Unbound jobs use these rules:
 
 | Job | Default when unbound |
@@ -271,6 +273,7 @@ Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this fil
     let decision_fields = keys_table(&document, &[example::providers::DECISION_ENDPOINT]);
     let decision_prices = decision_prices_table();
     let image_fields = keys_table(&document, &[example::providers::IMAGE_ENDPOINT]);
+    let embedding_fields = keys_table(&document, &[example::providers::EMBEDDING_ENDPOINT]);
     let image_backends = image_backends_table();
     let image_prices = image_prices_table();
     let provider_order_fields = keys_table(&document, &[example::providers::PROVIDER_ORDER]);
@@ -478,7 +481,7 @@ Requests to an endpoint that is not a numeric loopback address go through the [n
 
 A key saved by login, in `auth/decisions/<name>.json` under the state directory, wins. Otherwise Caudra reads the global environment variable that `api_key_env` names, never a value from a project `.env` file. A custom endpoint has no `api_key_env` until you add one, and an endpoint with no key sends none, which suits a local server. To take the base URL from the environment, write `base_url = "{{env:TYPESAFE_BASE_URL}}"`. The `TYPESAFE_BASE_URL` and `OPENAI_BASE_URL` variables do not change a decision endpoint on their own.
 
-Switch the active endpoint with the **Decisions** row of `/model`, `/decisions model`, `/decisions next` (`Ctrl+X d`), or `caudra decisions use <name|off>`. `caudra decisions list` shows every endpoint, its key source, and which one is active. The choice is saved globally. A switch in the TUI applies to every open session of that process at once, and other Caudra processes and headless runs read it when they start. An edit to the active endpoint's table applies when you select the endpoint again or restart. When the active endpoint's table is gone, decisions are off and Caudra logs a warning that names it. `caudra auth logout --decision <name>` deletes the saved key and the table, and turns decisions off when that endpoint was active.
+Switch the active endpoint with the **Decisions** row of `/model`, `/decisions model`, `/decisions next` (`Ctrl+X d`), or `caudra decisions use <name|off>`. `caudra decisions list` shows every endpoint, its key source, and which one is active, and `caudra decisions test [name]` asks the active or named endpoint one fixed question and reports the latency. The choice is saved globally. A switch in the TUI applies to every open session of that process at once, and other Caudra processes and headless runs read it when they start. An edit to the active endpoint's table applies when you select the endpoint again or restart. When the active endpoint's table is gone, decisions are off and Caudra logs a warning that names it. `caudra auth logout --decision <name>` deletes the saved key and the table, and turns decisions off when that endpoint was active. The web UI's [**Models** tab](/docs/serve/#node-models) adds, tests, switches, and removes decision endpoints on any machine the server manages.
 
 #### Decision prices
 
@@ -517,6 +520,58 @@ A key saved with `caudra auth login --image <name>` wins over `api_key_env`. An 
 The image card shows what each call cost: `$0.04` when the backend reported its charge, `≈$0.04` when Caudra priced it from the table below, `plan` when a subscription paid, and nothing for a model outside the table. Each call counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `image` purpose, and toward the session's spend and run budgets. A call that the backend accepted counts, priced from the table, even when you cancel it before the image arrives. Prices are in US dollars and come from the signed model list, so they can change without a new Caudra release. A per-megapixel price charges the first megapixel of each image at one rate and each further megapixel, rounded up, at another.
 
 {image_prices}
+### Embedding endpoints
+
+An embedding endpoint turns text into vectors. Each endpoint is an `[embeddings.<name>]` table in this file, and one is active at a time. Nothing in Caudra calls the active endpoint yet: only the tests below send to it.
+
+These tables came with version 2 of this file, which reserves the name `embeddings`. A file you write by hand with `[embeddings.*]` tables needs `version = 2` at the top, or Caudra reads it as version 1. A version 1 file with a custom provider named `embeddings` does not upgrade, and Caudra stops with an error until you rename that provider and the model specs that name it. Its saved keys stay under the old name, so log in to the renamed provider again.
+
+The quickest way to add one is `caudra auth login --embedding`, or the **Embedding models** section of `/login`. Both offer six presets and a custom endpoint, which asks for a name, the base URL, the model, and a key. The command line also asks for an optional vector width. Login writes the table and saves the key. A new endpoint becomes active when no other one is. The presets write these tables:
+
+```toml
+[embeddings.openai]
+protocol = "openai"
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-small"
+api_key_env = "OPENAI_API_KEY"
+
+[embeddings.gemini]
+protocol = "openai"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+model = "gemini-embedding-2"
+api_key_env = "GEMINI_API_KEY"
+
+[embeddings.mistral]
+protocol = "openai"
+base_url = "https://api.mistral.ai/v1"
+model = "mistral-embed"
+api_key_env = "MISTRAL_API_KEY"
+
+[embeddings.voyage]
+protocol = "openai"
+base_url = "https://api.voyageai.com/v1"
+model = "voyage-4"
+api_key_env = "VOYAGE_API_KEY"
+
+[embeddings.jina]
+protocol = "openai"
+base_url = "https://api.jina.ai/v1"
+model = "jina-embeddings-v5-text-small"
+api_key_env = "JINA_API_KEY"
+
+[embeddings.ollama]
+protocol = "openai"
+base_url = "http://127.0.0.1:11434/v1"
+model = "embeddinggemma"
+```
+
+{embedding_fields}
+`protocol = "openai"` appends `/embeddings` to a versioned base URL and sends the model, the text, and `dimensions` when you set it. Leave the appended path out of `base_url`, because a full endpoint is rejected. Set `dimensions` only for a model that can return a shorter vector, such as OpenAI's `text-embedding-3` models. Voyage AI reads its width from a field of its own, so an endpoint at its address refuses `dimensions` and gets the model's own width. Any server that speaks the OpenAI embeddings API works, such as Ollama, llama.cpp, or vLLM, with the model name it serves.
+
+Plain HTTP, the proxy, and keys follow the rules of [decision endpoints](#decision-endpoints). Plain HTTP to a host other than numeric loopback needs `allow_http = true`. A key saved by login, in `auth/embeddings/<name>.json` under the state directory, wins over the global variable that `api_key_env` names. An endpoint with no key sends none, which suits Ollama.
+
+Switch the active endpoint with the **Embeddings** row of `/model` or `caudra embeddings use <name|off>`. `caudra embeddings list` shows every endpoint with its model, vector width, host, and key source, and marks the active one. `caudra embeddings test [name]` embeds one word with the active or named endpoint and reports the vector width and latency. `caudra auth status` lists the endpoints too. `caudra auth logout --embedding <name>` deletes the saved key and the table, and leaves no endpoint active when that one was. The web UI's [**Models** tab](/docs/serve/#node-models) does the same for embedding endpoints.
+
 ### Plans
 
 {plans_body}"#

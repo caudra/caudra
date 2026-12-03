@@ -28,6 +28,7 @@ hmac = { workspace = true }
 wait-timeout = { workspace = true }
 fastrand = { workspace = true }
 caudra-config = { workspace = true }
+caudra-proxy = { workspace = true }
 inventory = { workspace = true }
 jiff = { workspace = true }
 getrandom = { workspace = true }

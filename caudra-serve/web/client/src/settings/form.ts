@@ -50,6 +50,8 @@ const SENTENCE_END = /\.\s+(?=[A-Z`])/g
 const EMPTY_LIST = "[]"
 export const ON = "On"
 export const OFF = "Off"
+export const USES_REFERENCE = "Uses a reference, so it can't be copied."
+const REFERENCE_MARKS = ["{env:", "{file:"]
 
 export function fieldLabel(field: SettingField): string {
   return field.label ?? field.name
@@ -107,6 +109,23 @@ export function storedText(stored: Stored): string {
       return stored.toml
   }
 }
+
+/** Whether `stored` names an `{env:…}` or `{file:…}` reference, whole or inside a string or a list item, which means
+ * something else on each node. */
+export function namesReference(stored: Stored): boolean {
+  if (stored.state === "reference") return true
+  if (stored.state !== "value") return false
+  const items = Array.isArray(stored.value) ? stored.value : [stored.value]
+  return items.some((item) => typeof item === "string" && REFERENCE_MARKS.some((mark) => item.includes(mark)))
+}
+
+/** Whether a key other than a secret stores a value naming a reference, which the page never copies. */
+export const usesReference = (field: SettingField, envelope: Envelope | undefined) =>
+  !field.secret && envelope?.stored !== null && envelope?.stored !== undefined && namesReference(envelope.stored)
+
+/** Whether a key may be copied to other nodes: never a secret, and only a plain value that names no reference, or none. */
+export const copyable = (field: SettingField, envelope: Envelope | undefined) =>
+  !field.secret && envelope !== undefined && (envelope.stored === null || envelope.stored.state === "value") && !usesReference(field, envelope)
 
 /** What the form holds for a key the user changed: a value as typed, or the key removed, so the default applies. */
 export type Input = boolean | string | string[]

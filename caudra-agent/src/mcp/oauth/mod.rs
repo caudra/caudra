@@ -1,26 +1,31 @@
 pub mod callback;
 pub mod discovery;
 pub mod manual;
+mod pending;
 pub mod pkce;
+mod redirect;
 pub mod registration;
+mod rejection;
 pub mod token;
 
+use std::fs::File;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_config::client;
 use caudra_storage::StateDir;
-use caudra_storage::auth::{McpAuthData, load_mcp_auth, save_mcp_auth};
+use caudra_storage::auth::{McpAuthData, hold_mcp_auth, load_mcp_auth, save_mcp_auth};
 use futures_lite::future;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use tracing::{debug, info, warn};
 use url::Url;
 
+pub use self::callback::paste_redirect_uri;
 use self::callback::{CallbackResult, CallbackServer};
-use self::discovery::{issuer_matches, parse_www_authenticate};
+pub use self::pending::{AuthTarget, FinishError, PendingAuth, begin};
+pub use self::redirect::RedirectError;
+use self::rejection::Rejection;
 use super::config::{OauthClientConfig, resolve_url_addresses, risky_ip};
 use super::error::McpError;
 use super::http::{ACCEPT_VALUE, CT_JSON};
@@ -33,7 +38,7 @@ const CLIENT_METADATA_URL: &str = "https://caudra.ai/oauth/client-metadata.json"
 const OAUTH_DOCS_URL: &str = "https://caudra.ai/docs/mcp/#oauth";
 const PKCE_METHOD: &str = "S256";
 const PROBE_REQUEST_ID: u64 = 0;
-const BEARER_PREFIX: &str = "Bearer ";
+pub(super) const BEARER_PREFIX: &str = "Bearer ";
 /// Why a server that still answers 401 to a fresh token is not asked to sign
 /// in again: the account signed in, and the server turned it away.
 pub const REFUSED_ACCESS: &str = "the account signed in, but the server refused it. On Home Assistant, /api/mcp may need an administrator account, and /api/mcp/assist does not";
@@ -42,14 +47,15 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// In-band refresh blocks requests waiting on the transport's auth lock, so it
 /// gets a much tighter budget than the interactive flow.
 const SILENT_REFRESH_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const RENEWAL_LOST: &str = "the token renewal stopped before it answered";
 const MAX_RESPONSE_BODY: usize = 1_048_576;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
     #[error("network error: {0}")]
     Network(String),
-    #[error("server rejected request: HTTP {status} {body}")]
-    ServerRejected { status: u16, body: String },
+    #[error("server rejected the request: HTTP {status}{rejection}")]
+    ServerRejected { status: u16, rejection: Rejection },
     #[error("invalid response: {0}")]
     InvalidResponse(String),
     #[error("{0}")]
@@ -82,50 +88,13 @@ pub async fn authenticate(
         return Ok(existing);
     }
 
-    match silent_refresh(storage, server_name, server_url, server_addresses).await {
+    match silent_refresh(storage, server_name, server_url, server_addresses, None).await {
         Ok(Some(data)) => return Ok(data),
         Ok(None) => {}
         Err(e) => {
             warn!(server = server_name, error = %e, "token refresh failed, starting full flow");
         }
     }
-
-    let probed = match www_authenticate {
-        Some(_) => None,
-        None => probe_challenge(server_url, server_addresses).await,
-    };
-    let www_auth = www_authenticate
-        .or(probed.as_deref())
-        .and_then(parse_www_authenticate);
-
-    let resource_meta =
-        discovery::discover_resource_metadata(server_url, www_auth.as_ref(), server_addresses)
-            .await
-            .map_err(wrap)?;
-
-    let auth_server_url = resource_meta
-        .authorization_servers
-        .first()
-        .cloned()
-        .unwrap_or_else(|| discovery::server_origin(server_url));
-
-    let auth_server =
-        discovery::discover_auth_server(&auth_server_url, server_url, server_addresses)
-            .await
-            .map_err(wrap)?;
-    require_pkce(&auth_server).map_err(wrap)?;
-    let issuer = auth_server
-        .issuer
-        .clone()
-        .unwrap_or_else(|| auth_server_url.clone());
-
-    build_http_client(
-        &auth_server.authorization_endpoint,
-        server_url,
-        server_addresses,
-        HTTP_TIMEOUT,
-    )
-    .map_err(wrap)?;
 
     let callback = CallbackServer::bind(
         static_client.as_ref().and_then(|c| c.callback_port),
@@ -139,46 +108,19 @@ pub async fn authenticate(
     .await
     .map_err(|e| wrap(OAuthError::Other(e)))?;
     let redirect_uri = callback.redirect_uri();
-
-    let stored = load_mcp_auth(storage, server_name, server_url);
-    let choice =
-        choose_client(static_client, stored, &redirect_uri, &issuer, &auth_server).map_err(wrap)?;
-    let reg = match choice {
-        ClientChoice::Known(reg) => reg,
-        ClientChoice::Register(endpoint) => {
-            let client = build_http_client(&endpoint, server_url, server_addresses, HTTP_TIMEOUT)
-                .map_err(wrap)?;
-            registration::register_client(&client, &endpoint, &redirect_uri)
-                .await
-                .map_err(wrap)?
-        }
+    let target = AuthTarget {
+        name: server_name.into(),
+        url: server_url.into(),
+        static_client,
+        addresses: server_addresses.map(ToOwned::to_owned),
     };
-    info!(server = server_name, %issuer, client_id = %reg.client_id, "using OAuth client");
+    let pending = begin(target, www_authenticate, redirect_uri, storage).await?;
+    let (auth_url, redirect_uri, state) = (
+        pending.authorize_url(),
+        pending.redirect_uri(),
+        pending.state(),
+    );
 
-    let pkce = pkce::generate().map_err(wrap)?;
-
-    let mut state_buf = [0u8; 16];
-    getrandom::fill(&mut state_buf)
-        .map_err(|e| wrap(OAuthError::Other(format!("CSPRNG unavailable: {e}"))))?;
-    let state = URL_SAFE_NO_PAD.encode(state_buf);
-
-    let scope = www_auth
-        .as_ref()
-        .and_then(|w| w.scope.clone())
-        .or_else(|| resource_meta.scopes_supported.as_ref().map(|s| s.join(" ")));
-
-    let auth_url = build_authorization_url(
-        &auth_server.authorization_endpoint,
-        &reg.client_id,
-        &redirect_uri,
-        &state,
-        &pkce.challenge,
-        scope.as_deref(),
-        server_url,
-    )
-    .map_err(wrap)?;
-
-    info!(server = server_name, endpoint = %auth_server.authorization_endpoint, "starting OAuth authorization");
     let result = match interaction {
         Interaction::Cli => {
             eprintln!("\nOpen this URL in your browser:\n\n  {auth_url}\n");
@@ -188,7 +130,7 @@ pub async fn authenticate(
                     server = server_name,
                     "no display detected, skipping browser open"
                 );
-            } else if let Err(e) = open::that(&auth_url) {
+            } else if let Err(e) = open::that(auth_url) {
                 warn!(server = server_name, error = %e, "failed to open browser");
             }
 
@@ -197,8 +139,8 @@ pub async fn authenticate(
             eprintln!("the full redirect URL ({redirect_uri}?...) here:");
 
             let callback_or_paste = future::race(
-                callback.wait_for_callback(&state),
-                manual::wait_for_paste(&state),
+                callback.wait_for_callback(redirect_uri, state),
+                manual::wait_for_paste(redirect_uri, state),
             );
 
             future::race(callback_or_paste, auth_timeout()).await
@@ -207,69 +149,54 @@ pub async fn authenticate(
             let cause = if is_headless() {
                 Some("no display to open a browser".to_string())
             } else {
-                open::that(&auth_url)
+                open::that(auth_url)
                     .err()
                     .map(|e| format!("failed to open browser: {e}"))
             };
             match cause {
                 Some(cause) => Err(format!("{cause}; run 'caudra mcp auth {server_name}'")),
-                None => future::race(callback.wait_for_callback(&state), auth_timeout()).await,
+                None => {
+                    future::race(
+                        callback.wait_for_callback(redirect_uri, state),
+                        auth_timeout(),
+                    )
+                    .await
+                }
             }
         }
     }
     .map_err(|e| wrap(OAuthError::Other(e)))?;
-    check_response_issuer(
-        &issuer,
-        auth_server.authorization_response_iss_parameter_supported,
-        result.issuer.as_deref(),
-    )
-    .map_err(wrap)?;
 
-    let token_client = build_http_client(
-        &auth_server.token_endpoint,
-        server_url,
-        server_addresses,
-        HTTP_TIMEOUT,
-    )
-    .map_err(wrap)?;
-    let tokens = token::exchange_code(
-        &token_client,
-        &auth_server.token_endpoint,
-        &result.code,
-        &redirect_uri,
-        &pkce.verifier,
-        &reg.client_id,
-        reg.client_secret.as_deref(),
-        server_url,
-    )
-    .await
-    .map_err(wrap)?;
-
-    let data = McpAuthData {
-        server_url: server_url.to_string(),
-        tokens: Some(tokens),
-        client_id: reg.client_id,
-        client_secret: reg.client_secret,
-        client_secret_expires_at: reg.client_secret_expires_at,
-        redirect_uri: Some(redirect_uri),
-        token_endpoint: Some(auth_server.token_endpoint.clone()),
-        issuer: Some(issuer),
-    };
-
-    save_mcp_auth(storage, server_name, &data)
-        .map_err(|e| wrap(OAuthError::Other(e.to_string())))?;
-    info!(server = server_name, "OAuth authentication complete");
-    Ok(data)
+    pending
+        .exchange(result, storage)
+        .await
+        .map_err(|error| match error {
+            FinishError::Failed(error) => error,
+            other => wrap(OAuthError::Other(other.to_string())),
+        })
 }
 
-/// Refresh stored tokens without any user interaction. `Ok(None)` means an
-/// interactive flow is required (no stored auth or no refresh token).
+/// Refreshes stored tokens without any user interaction, holding the
+/// server's token lock so no other process spends the same refresh token.
+/// Tokens another holder renewed meanwhile are taken as they are: tokens
+/// that have not expired, unless they are the `rejected` access token the
+/// server just turned away. `Ok(None)` means an interactive flow is required
+/// (no stored auth or no refresh token).
+///
+/// Once the refresh request goes out, a task of its own holds the lock
+/// until the answer is stored, so dropping this future never loses a
+/// rotated refresh token. The request's timeout bounds that task.
 pub async fn silent_refresh(
     storage: &StateDir,
     server_name: &str,
     server_url: &str,
     server_addresses: Option<&[IpAddr]>,
+    rejected: Option<&str>,
 ) -> Result<Option<McpAuthData>, OAuthError> {
+    if load_mcp_auth(storage, server_name, server_url).is_none_or(|data| data.tokens.is_none()) {
+        return Ok(None);
+    }
+    let lock = lock_tokens(storage, server_name).await?;
     let Some(existing) = load_mcp_auth(storage, server_name, server_url) else {
         return Ok(None);
     };
@@ -277,6 +204,10 @@ pub async fn silent_refresh(
     let Some(ref tokens) = existing.tokens else {
         return Ok(None);
     };
+
+    if !tokens.is_expired() && rejected != Some(tokens.access.as_str()) {
+        return Ok(Some(existing));
+    }
 
     if tokens.refresh.is_empty() {
         return Ok(None);
@@ -300,25 +231,104 @@ pub async fn silent_refresh(
         SILENT_REFRESH_HTTP_TIMEOUT,
     )?;
 
-    let new_tokens = token::refresh_token(
-        &client,
-        &token_endpoint,
-        &tokens.refresh,
-        &existing.client_id,
-        existing.client_secret.as_deref(),
-        server_url,
-    )
-    .await?;
-
-    let data = McpAuthData {
-        tokens: Some(new_tokens),
-        ..existing
+    let renewal = Renewal {
+        _lock: lock,
+        storage: storage.clone(),
+        server_name: server_name.to_owned(),
+        client,
+        token_endpoint,
+        refresh_token: tokens.refresh.clone(),
+        existing,
     };
+    let (answer, answered) = flume::bounded(1);
+    smol::spawn(async move {
+        let _ = answer.send(renewal.run().await);
+    })
+    .detach();
+    answered
+        .recv_async()
+        .await
+        .map_err(|_| OAuthError::Other(RENEWAL_LOST.into()))?
+}
 
-    save_mcp_auth(storage, server_name, &data).map_err(|e| OAuthError::Other(e.to_string()))?;
-    info!(server = server_name, "MCP OAuth tokens refreshed");
+/// A refresh under way, holding the server's token lock until its answer is
+/// stored or dropped.
+struct Renewal {
+    _lock: File,
+    storage: StateDir,
+    server_name: String,
+    client: Client,
+    token_endpoint: String,
+    refresh_token: String,
+    existing: McpAuthData,
+}
 
-    Ok(Some(data))
+impl Renewal {
+    /// Spends the refresh token and stores what it buys, unless the stored
+    /// sign-in was removed meanwhile, which signing out did.
+    async fn run(self) -> Result<Option<McpAuthData>, OAuthError> {
+        let server_url = &self.existing.server_url;
+        let new_tokens = token::refresh_token(
+            &self.client,
+            &self.token_endpoint,
+            &self.refresh_token,
+            &self.existing.client_id,
+            self.existing.client_secret.as_deref(),
+            server_url,
+        )
+        .await?;
+        if load_mcp_auth(&self.storage, &self.server_name, server_url).is_none() {
+            info!(server = %self.server_name, "MCP sign-in removed during a token refresh; dropping the new tokens");
+            return Ok(None);
+        }
+        let data = McpAuthData {
+            tokens: Some(new_tokens),
+            ..self.existing
+        };
+        save_mcp_auth(&self.storage, &self.server_name, &data)
+            .map_err(|e| OAuthError::Other(e.to_string()))?;
+        info!(server = %self.server_name, "MCP OAuth tokens refreshed");
+        Ok(Some(data))
+    }
+}
+
+/// Clears `server_name`'s stored tokens if they are still `rejected`, under
+/// its token lock, and keeps its client for the next sign-in. Tokens another
+/// holder stored meanwhile stay.
+pub async fn forget_refused_tokens(
+    storage: &StateDir,
+    server_name: &str,
+    server_url: &str,
+    rejected: &str,
+) -> Result<(), OAuthError> {
+    let _lock = lock_tokens(storage, server_name).await?;
+    let Some(data) = load_mcp_auth(storage, server_name, server_url) else {
+        return Ok(());
+    };
+    if data
+        .tokens
+        .as_ref()
+        .is_none_or(|tokens| tokens.access != rejected)
+    {
+        return Ok(());
+    }
+    save_mcp_auth(
+        storage,
+        server_name,
+        &McpAuthData {
+            tokens: None,
+            ..data
+        },
+    )
+    .map_err(|e| OAuthError::Other(e.to_string()))
+}
+
+/// Takes `server_name`'s token lock, waiting off the async runtime.
+async fn lock_tokens(storage: &StateDir, server_name: &str) -> Result<File, OAuthError> {
+    let (storage, server_name) = (storage.clone(), server_name.to_owned());
+    smol::unblock(move || hold_mcp_auth(&storage, &server_name))
+        .await
+        .map_err(|error| OAuthError::Other(error.to_string()))
 }
 
 async fn discover_auth_server_for(
@@ -337,43 +347,46 @@ async fn discover_auth_server_for(
 }
 
 enum ClientChoice {
-    Known(registration::ClientRegistration),
+    /// A client registered for the redirect URI every server's sign-in
+    /// shares: a configured one, or Caudra's metadata document.
+    Shared(registration::ClientRegistration),
+    /// The client this issuer gave us for this server's own redirect URI.
+    Stored(registration::ClientRegistration),
+    /// Register one for this server's own redirect URI at this endpoint.
     Register(String),
 }
 
 /// MCP client registration order: a configured client, then the client this
 /// issuer already gave us, then Caudra's Client ID Metadata Document, then
-/// dynamic registration. A stored client is bound to its issuer and redirect
-/// URI, since client IDs are unique per authorization server.
+/// dynamic registration. A stored client is bound to its issuer and to
+/// `server_redirect_uri`, since client IDs are unique per authorization
+/// server.
 fn choose_client(
     static_client: Option<OauthClientConfig>,
     stored: Option<McpAuthData>,
-    redirect_uri: &str,
+    server_redirect_uri: &str,
     issuer: &str,
     auth_server: &discovery::AuthServerMetadata,
 ) -> Result<ClientChoice, OAuthError> {
     if let Some(client) = static_client {
-        return Ok(ClientChoice::Known(registration::ClientRegistration {
+        return Ok(ClientChoice::Shared(registration::ClientRegistration {
             client_id: client.client_id,
             client_secret: client.client_secret,
             client_secret_expires_at: None,
         }));
     }
     if let Some(existing) = stored
-        && existing.redirect_uri.as_deref() == Some(redirect_uri)
-        && existing
-            .issuer
-            .as_deref()
-            .is_some_and(|stored_issuer| issuer_matches(issuer, stored_issuer))
+        && existing.redirect_uri.as_deref() == Some(server_redirect_uri)
+        && existing.issuer.as_deref() == Some(issuer)
     {
-        return Ok(ClientChoice::Known(registration::ClientRegistration {
+        return Ok(ClientChoice::Stored(registration::ClientRegistration {
             client_id: existing.client_id,
             client_secret: existing.client_secret,
             client_secret_expires_at: existing.client_secret_expires_at,
         }));
     }
     if auth_server.client_id_metadata_document_supported {
-        return Ok(ClientChoice::Known(registration::ClientRegistration {
+        return Ok(ClientChoice::Shared(registration::ClientRegistration {
             client_id: CLIENT_METADATA_URL.into(),
             client_secret: None,
             client_secret_expires_at: None,
@@ -404,16 +417,16 @@ fn require_pkce(auth_server: &discovery::AuthServerMetadata) -> Result<(), OAuth
     }
 }
 
-/// RFC 9207: a code must come from the issuer the flow started with. `iss` is
-/// mandatory only when the server advertises it.
+/// RFC 9207: a code must come from the issuer the flow started with, named
+/// exactly. `iss` is mandatory only when the server advertises it.
 fn check_response_issuer(
     expected: &str,
     advertised: bool,
     received: Option<&str>,
 ) -> Result<(), OAuthError> {
     match received {
-        Some(found) if !issuer_matches(expected, found) => Err(OAuthError::Other(format!(
-            "authorization response came from issuer {found}, expected {expected}"
+        Some(found) if found != expected => Err(OAuthError::Other(format!(
+            "the authorization response names another issuer than {expected}"
         ))),
         None if advertised => Err(OAuthError::Other(
             "authorization response lacks the iss parameter its server advertises".into(),
@@ -498,22 +511,27 @@ async fn probe(
 }
 
 /// Sends `request` and reads its answer, up to `MAX_RESPONSE_BODY`. An answer
-/// that is not a success is `ServerRejected`.
-async fn send(request: RequestBuilder) -> Result<String, OAuthError> {
-    let network = |error| OAuthError::Network(client::describe(error));
-    client::on_runtime(async move {
-        let response = request.send().await.map_err(network)?;
+/// that is not a success is `ServerRejected`, which keeps none of the body
+/// but a known error code and a description with `submitted` redacted.
+async fn send(request: RequestBuilder, submitted: &[&str]) -> Result<String, OAuthError> {
+    let (status, body) = client::on_runtime(async move {
+        let response = request.send().await.map_err(network_error)?;
         let status = response.status();
-        if !status.is_success() {
-            return Err(OAuthError::ServerRejected {
-                status: status.as_u16(),
-                body: read_bounded(response).await.unwrap_or_default(),
-            });
-        }
-        read_bounded(response).await.map_err(network)
+        Ok::<_, OAuthError>((status, read_bounded(response).await))
     })
     .await
-    .map_err(|error| OAuthError::Network(error.to_string()))?
+    .map_err(|error| OAuthError::Network(error.to_string()))??;
+    if !status.is_success() {
+        return Err(OAuthError::ServerRejected {
+            status: status.as_u16(),
+            rejection: Rejection::from_body(&body.unwrap_or_default(), submitted),
+        });
+    }
+    body.map_err(network_error)
+}
+
+fn network_error(error: reqwest::Error) -> OAuthError {
+    OAuthError::Network(client::describe(error))
 }
 
 async fn read_bounded(mut response: Response) -> Result<String, reqwest::Error> {
@@ -629,19 +647,27 @@ fn build_authorization_url(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
+    use std::sync::{Mutex, MutexGuard, Once, PoisonError};
     use std::thread;
     use std::time::Duration;
 
-    use caudra_storage::auth::McpAuthData;
+    use caudra_storage::StateDir;
+    use caudra_storage::auth::{
+        McpAuthData, OAuthTokens, delete_mcp_auth, hold_mcp_auth, load_mcp_auth, lock_mcp_auth,
+        save_mcp_auth,
+    };
+    use futures_lite::future;
     use test_case::test_case;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
     use url::Url;
 
     use super::discovery::AuthServerMetadata;
     use super::{
         CLIENT_METADATA_URL, ClientChoice, OAuthError, build_authorization_url, build_http_client,
-        check_response_issuer, choose_client, require_pkce, token_refused,
+        check_response_issuer, choose_client, require_pkce, silent_refresh, token_refused,
     };
     use crate::mcp::config::OauthClientConfig;
 
@@ -661,6 +687,47 @@ mod tests {
     const ACCEPTED_TOKEN: &str = "accepted";
     const UNAUTHORIZED_STATUS: &str = "401 Unauthorized";
     const OK_STATUS: &str = "200 OK";
+    const SERVER_NAME: &str = "srv";
+    const ROTATED_REFRESH: &str = "r2";
+    const ROTATED: &str = r#"{"access_token":"renewed","refresh_token":"r2","expires_in":3600}"#;
+    const LOOPBACK: [IpAddr; 1] = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+
+    static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    static CAPTURING: Mutex<()> = Mutex::new(());
+    static INSTALLED: Once = Once::new();
+
+    /// What the process logged, from any thread, while it lives. Captures
+    /// run one at a time.
+    pub(super) struct LogCapture {
+        _turn: MutexGuard<'static, ()>,
+        start: usize,
+    }
+
+    impl LogCapture {
+        pub(super) fn text(&self) -> String {
+            String::from_utf8_lossy(&logs()[self.start..]).into_owned()
+        }
+    }
+
+    pub(super) fn capture_logs() -> LogCapture {
+        INSTALLED.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(Level::TRACE)
+                    .with_ansi(false)
+                    .with_writer(|| LOGS.make_writer())
+                    .finish(),
+            );
+        });
+        LogCapture {
+            _turn: CAPTURING.lock().unwrap_or_else(PoisonError::into_inner),
+            start: logs().len(),
+        }
+    }
+
+    fn logs() -> MutexGuard<'static, Vec<u8>> {
+        LOGS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn auth_server(metadata_documents: bool, registration: bool) -> AuthServerMetadata {
         AuthServerMetadata {
@@ -699,7 +766,7 @@ mod tests {
 
     fn chosen(choice: ClientChoice) -> String {
         match choice {
-            ClientChoice::Known(reg) => reg.client_id,
+            ClientChoice::Shared(reg) | ClientChoice::Stored(reg) => reg.client_id,
             ClientChoice::Register(endpoint) => {
                 assert_eq!(endpoint, REGISTRATION_ENDPOINT);
                 REGISTER.into()
@@ -711,6 +778,7 @@ mod tests {
     #[test_case(false, Some(stored(REDIRECT_URI, Some(ISSUER))),       true,  true,  STORED_ID           ; "stored_client_of_same_issuer")]
     #[test_case(false, Some(stored(REDIRECT_URI, Some(OTHER_ISSUER))), false, true,  REGISTER            ; "stored_client_of_other_issuer_dropped")]
     #[test_case(false, Some(stored(REDIRECT_URI, None)),               true,  false, CLIENT_METADATA_URL ; "stored_client_without_issuer_dropped")]
+    #[test_case(false, Some(stored(REDIRECT_URI, Some("https://auth.example.com/"))), false, true, REGISTER ; "stored_client_of_slashed_issuer_dropped")]
     #[test_case(false, Some(stored("http://127.0.0.1:1/cb", Some(ISSUER))), false, true, REGISTER        ; "stored_client_of_other_redirect_dropped")]
     #[test_case(false, None,                                           true,  true,  CLIENT_METADATA_URL ; "metadata_document_before_registration")]
     #[test_case(false, None,                                           false, true,  REGISTER            ; "registration_without_metadata_document")]
@@ -758,7 +826,7 @@ mod tests {
     #[test_case(false, None,                         true  ; "not_advertised_absent")]
     #[test_case(true,  None,                         false ; "advertised_absent")]
     #[test_case(true,  Some(ISSUER),                 true  ; "advertised_matching")]
-    #[test_case(false, Some("https://auth.example.com/"), true ; "trailing_slash")]
+    #[test_case(false, Some("https://auth.example.com/"), false ; "trailing_slash_refused")]
     #[test_case(false, Some(OTHER_ISSUER),           false ; "mismatch_refused_even_unadvertised")]
     fn response_issuer(advertised: bool, received: Option<&str>, should_pass: bool) {
         assert_eq!(
@@ -888,5 +956,127 @@ mod tests {
             smol::block_on(token_refused(&url, token, Some(&addresses))),
             refused
         );
+    }
+
+    /// A token endpoint that reports each request as it arrives and answers
+    /// it with rotated tokens only once `release` sends.
+    fn gated_token_endpoint() -> (String, flume::Receiver<()>, flume::Sender<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (arrived_tx, arrived) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                arrived_tx.send(()).unwrap();
+                if released.recv().is_err() {
+                    return;
+                }
+                let _ = write!(
+                    &stream,
+                    "HTTP/1.1 {OK_STATUS}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ROTATED}",
+                    ROTATED.len()
+                );
+            }
+        });
+        (base, arrived, release)
+    }
+
+    /// Expired tokens whose refresh goes to `base`'s token endpoint.
+    fn signed_in(storage: &StateDir, base: &str) -> String {
+        let url = format!("{base}/mcp");
+        let data = McpAuthData {
+            server_url: url.clone(),
+            tokens: Some(OAuthTokens {
+                access: "old".into(),
+                refresh: "r1".into(),
+                expires: 0,
+                account_id: None,
+            }),
+            client_id: CLIENT_ID.into(),
+            client_secret: None,
+            client_secret_expires_at: None,
+            redirect_uri: None,
+            token_endpoint: Some(format!("{base}/token")),
+            issuer: None,
+        };
+        save_mcp_auth(storage, SERVER_NAME, &data).unwrap();
+        url
+    }
+
+    /// Signing out waits for a refresh already sent, so the refresh cannot
+    /// store its tokens again after the sign-out.
+    #[test]
+    fn signing_out_during_a_refresh_stays_signed_out() {
+        let (base, arrived, release) = gated_token_endpoint();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let url = signed_in(&storage, &base);
+        let refreshing = {
+            let (storage, url) = (storage.clone(), url.clone());
+            thread::spawn(move || {
+                smol::block_on(silent_refresh(
+                    &storage,
+                    SERVER_NAME,
+                    &url,
+                    Some(&LOOPBACK),
+                    None,
+                ))
+            })
+        };
+        arrived.recv().unwrap();
+        assert!(
+            lock_mcp_auth(&storage, SERVER_NAME, Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+
+        let signing_out = {
+            let storage = storage.clone();
+            thread::spawn(move || delete_mcp_auth(&storage, SERVER_NAME))
+        };
+        release.send(()).unwrap();
+
+        refreshing.join().unwrap().unwrap();
+        assert!(signing_out.join().unwrap().unwrap());
+        assert!(load_mcp_auth(&storage, SERVER_NAME, &url).is_none());
+    }
+
+    /// A caller that stops waiting once the refresh went out does not lose
+    /// the rotated refresh token the server answers with.
+    #[test]
+    fn a_refresh_outlives_its_dropped_caller() {
+        let (base, arrived, release) = gated_token_endpoint();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let url = signed_in(&storage, &base);
+
+        smol::block_on(future::or(
+            async {
+                let _ = silent_refresh(&storage, SERVER_NAME, &url, Some(&LOOPBACK), None).await;
+                panic!("the refresh answered while its request was held");
+            },
+            async { arrived.recv_async().await.unwrap() },
+        ));
+        release.send(()).unwrap();
+
+        let _stored = hold_mcp_auth(&storage, SERVER_NAME).unwrap();
+        let tokens = load_mcp_auth(&storage, SERVER_NAME, &url)
+            .unwrap()
+            .tokens
+            .unwrap();
+        assert_eq!(tokens.refresh, ROTATED_REFRESH);
     }
 }

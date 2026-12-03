@@ -5,6 +5,7 @@ use async_io::Timer;
 use async_trait::async_trait;
 use caudra_proxy::ProxyRoute;
 use caudra_proxy::client::{self, HttpClient, RequestTimeoutExt, Response};
+use caudra_proxy::detail::{error_body, error_detail};
 use futures_lite::{future, io::AsyncReadExt};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, Uri, header};
 use jiff::fmt::rfc2822::DateTimeParser;
@@ -30,6 +31,7 @@ const RETRY_AFTER_MS: &str = "retry-after-ms";
 const MILLIS_PER_SECOND: f64 = 1_000.0;
 static HTTP_DATE: DateTimeParser = DateTimeParser::new();
 const GOOGLE_API_KEY: HeaderName = HeaderName::from_static("x-goog-api-key");
+const BEARER: &str = "Bearer ";
 
 pub struct HttpDecisionClient {
     client: HttpClient,
@@ -56,7 +58,7 @@ impl Protocol {
             return Err(DecisionError::Rejected("credential must not be empty"));
         }
         let (name, value) = match self {
-            Self::TypeSafe | Self::OpenAi => (header::AUTHORIZATION, format!("Bearer {key}")),
+            Self::TypeSafe | Self::OpenAi => (header::AUTHORIZATION, format!("{BEARER}{key}")),
             Self::Gemini => (GOOGLE_API_KEY, key.to_owned()),
         };
         let mut value = HeaderValue::from_str(&value)
@@ -177,27 +179,25 @@ impl HttpDecisionClient {
             let status = response.status();
             if !status.is_success() {
                 let asked = server_delay(response.headers(), SystemTime::now());
-                let failure = DecisionError::Http {
+                let failure = |body: Option<Vec<u8>>| DecisionError::Http {
                     status: status.as_u16(),
                     retry_after: asked.flatten(),
+                    detail: body.and_then(|body| error_detail(&body, &self.secrets())),
                 };
                 if matches!(self.protocol, Protocol::Gemini) && status == StatusCode::BAD_REQUEST {
-                    let refused = read_body(response, deadline)
-                        .await
-                        .is_ok_and(|bytes| gemini::is_refusal(&bytes));
-                    return Err(if refused {
-                        DecisionError::Refused
-                    } else {
-                        failure
-                    });
+                    let body = failed_body(response, deadline).await;
+                    if body.as_deref().is_some_and(gemini::is_refusal) {
+                        return Err(DecisionError::Refused);
+                    }
+                    return Err(failure(body));
                 }
                 if retries == MAX_RETRIES || !is_retryable(status) {
-                    return Err(failure);
+                    return Err(failure(failed_body(response, deadline).await));
                 }
                 let retry_at = retry_delay(asked, retries, fastrand::f64())
                     .and_then(|delay| Instant::now().checked_add(delay))
                     .filter(|at| *at < deadline)
-                    .ok_or(failure)?;
+                    .ok_or_else(|| failure(None))?;
                 drop(response);
                 Timer::at(retry_at).await;
                 retries += 1;
@@ -221,6 +221,17 @@ impl HttpDecisionClient {
         }
     }
 
+    /// What a server's message never repeats: the credential header's value
+    /// and the key in it.
+    fn secrets(&self) -> Vec<&str> {
+        self.credential
+            .iter()
+            .filter_map(|(_, value)| value.to_str().ok())
+            .flat_map(|value| [Some(value), value.strip_prefix(BEARER)])
+            .flatten()
+            .collect()
+    }
+
     /// Only the model and usage of a reply, whatever its answers say.
     fn billed(&self, bytes: &[u8], request: &DecisionRequest) -> Option<Billed> {
         match self.protocol {
@@ -234,6 +245,15 @@ impl HttpDecisionClient {
             Protocol::Gemini => gemini::billed(bytes, &request.model),
         }
     }
+}
+
+/// A failed response's body for its message, none once `deadline` passes.
+async fn failed_body(response: Response, deadline: Instant) -> Option<Vec<u8>> {
+    future::or(error_body(response), async {
+        Timer::at(deadline).await;
+        None
+    })
+    .await
 }
 
 async fn read_body(response: Response, deadline: Instant) -> Result<Vec<u8>, DecisionError> {
@@ -405,8 +425,13 @@ mod tests {
     const GEMINI_DIRECT_REQUEST_TEST: &str =
         "client::tests::sends_gemini_key_header_and_positional_fixture";
     const STATUS_BAD_REQUEST: u16 = 400;
+    const SAFETY_MESSAGE: &str = "Request blocked due to safety violations.";
     const SAFETY_BLOCK: &str =
         r#"{"error":{"code":"safety","message":"Request blocked due to safety violations."}}"#;
+    const IMAGES_MESSAGE: &str = "images are not supported";
+    const UNREADABLE_BODY: &str = "not json";
+    const IGNORED_BODY: &str = "ignored";
+    const REDACTED: &str = "[redacted]";
 
     struct Server {
         endpoint: String,
@@ -605,8 +630,8 @@ mod tests {
     }
 
     #[test_case(SAFETY_BLOCK, DecisionError::Refused; "safety_block")]
-    #[test_case(r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#, DecisionError::Http { status: STATUS_BAD_REQUEST, retry_after: Some(Duration::ZERO) }; "invalid_argument")]
-    #[test_case("not json", DecisionError::Http { status: STATUS_BAD_REQUEST, retry_after: Some(Duration::ZERO) }; "unreadable")]
+    #[test_case(r#"{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"#, DecisionError::Http { status: STATUS_BAD_REQUEST, retry_after: Some(Duration::ZERO), detail: None }; "invalid_argument")]
+    #[test_case(UNREADABLE_BODY, DecisionError::Http { status: STATUS_BAD_REQUEST, retry_after: Some(Duration::ZERO), detail: Some(UNREADABLE_BODY.into()) }; "unreadable")]
     fn gemini_bad_request_is_a_refusal_only_when_blocked(body: &str, expected: DecisionError) {
         let (result, requests) =
             gemini_decide(vec![http_response(STATUS_BAD_REQUEST, body, RETRY_NOW)]);
@@ -627,6 +652,7 @@ mod tests {
             Err(DecisionError::Http {
                 status: STATUS_BAD_REQUEST,
                 retry_after: None,
+                detail: Some(SAFETY_MESSAGE.into()),
             })
         );
     }
@@ -681,6 +707,7 @@ mod tests {
             Err(DecisionError::Http {
                 status,
                 retry_after: Some(Duration::ZERO),
+                detail: Some(REDACTED.into()),
             })
         );
         assert_eq!(server.requests.lock().unwrap().len(), attempts);
@@ -837,7 +864,7 @@ mod tests {
     fn an_endpoint_refusing_images_answers_bad_request(openai: bool) {
         let server = server(vec![http_response(
             STATUS_BAD_REQUEST,
-            r#"{"error":{"message":"images are not supported"}}"#,
+            &json!({"error": {"message": IMAGES_MESSAGE}}).to_string(),
             "",
         )]);
         let (client, mut request) = if openai {
@@ -857,6 +884,7 @@ mod tests {
             Err(DecisionError::Http {
                 status: STATUS_BAD_REQUEST,
                 retry_after: None,
+                detail: Some(IMAGES_MESSAGE.into()),
             })
         );
     }
@@ -894,6 +922,7 @@ mod tests {
             Err(DecisionError::Http {
                 status,
                 retry_after: Some(Duration::ZERO),
+                detail: None,
             })
         );
         assert_eq!(attempts, 1);
@@ -901,13 +930,14 @@ mod tests {
 
     #[test]
     fn stops_after_two_retries() {
-        let unavailable = http_response(STATUS_UNAVAILABLE, "ignored", RETRY_NOW);
+        let unavailable = http_response(STATUS_UNAVAILABLE, IGNORED_BODY, RETRY_NOW);
         let (result, attempts) = decide_with(vec![unavailable; 3]);
         assert_eq!(
             result,
             Err(DecisionError::Http {
                 status: STATUS_UNAVAILABLE,
                 retry_after: Some(Duration::ZERO),
+                detail: Some(IGNORED_BODY.into()),
             })
         );
         assert_eq!(attempts, 3);
@@ -925,6 +955,7 @@ mod tests {
             Err(DecisionError::Http {
                 status: STATUS_UNAVAILABLE,
                 retry_after,
+                detail: None,
             })
         );
         assert_eq!(attempts, 1);
@@ -993,13 +1024,14 @@ mod tests {
             Err(DecisionError::Http {
                 status: STATUS_REDIRECT,
                 retry_after: None,
+                detail: None,
             })
         );
         assert!(target.accept().is_err());
     }
 
     #[test]
-    fn http_errors_do_not_expose_response_body() {
+    fn http_errors_never_repeat_the_key_a_body_echoes() {
         let server = server(vec![http_response(STATUS_UNAUTHORIZED, TEST_TOKEN, "")]);
         let error = future::block_on(
             client(&server.endpoint).decide(&request(), Instant::now() + TEST_TIMEOUT),
@@ -1011,6 +1043,7 @@ mod tests {
             DecisionError::Http {
                 status: STATUS_UNAUTHORIZED,
                 retry_after: None,
+                detail: Some(REDACTED.into()),
             }
         );
         assert!(!format!("{error:?} {error}").contains(TEST_TOKEN));
@@ -1147,6 +1180,7 @@ mod tests {
             Err(DecisionError::Http {
                 status: STATUS_UNAVAILABLE,
                 retry_after: Some(Duration::from_secs(1)),
+                detail: None,
             })
         );
         assert_eq!(server.requests.lock().unwrap().len(), 1);
