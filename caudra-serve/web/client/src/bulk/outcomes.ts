@@ -1,8 +1,8 @@
 import type { NodeId } from "@/lib/node"
 import type { Applies } from "@/settings/api"
 
-export type Outcome = "saved" | "unchanged" | "skipped" | "refused" | "changed" | "not_attempted" | "failed"
-export const OUTCOMES: readonly Outcome[] = ["saved", "unchanged", "skipped", "refused", "changed", "not_attempted", "failed"]
+export type Outcome = "saved" | "unchanged" | "skipped" | "refused" | "changed" | "not_attempted" | "offline" | "failed" | "not_sent" | "unknown"
+export const OUTCOMES: readonly Outcome[] = ["saved", "unchanged", "skipped", "refused", "changed", "not_attempted", "offline", "failed", "not_sent", "unknown"]
 export const OUTCOME_LABELS: Record<Outcome, string> = {
   saved: "Saved",
   unchanged: "Already set",
@@ -10,8 +10,13 @@ export const OUTCOME_LABELS: Record<Outcome, string> = {
   refused: "Refused",
   changed: "Changed on the node",
   not_attempted: "Not attempted",
+  offline: "Offline",
   failed: "Failed",
+  not_sent: "Not sent",
+  unknown: "Outcome unknown",
 }
+export const NOT_SENT_DETAIL = "Caudra stopped before sending the change, so the node saved nothing."
+export const UNKNOWN_DETAIL = "Caudra sent the change, but the page stopped before the node answered. Check the node to see whether it saved it."
 
 export interface NodeResult {
   node: NodeId
@@ -29,20 +34,20 @@ export function outcomeSummary(results: readonly Pick<NodeResult, "outcome">[]):
   }).join(", ")
 }
 
+/** Where a write stands before its node answers: waiting its turn, or sent. */
+export type Unanswered = "queued" | "sending"
+
 /** What a page keeps of a run so a reload mid-run still shows how far it got: names and outcomes, never a value. */
 export interface Receipt {
   title: string
   at: number
-  nodes: { label: string; outcome: Outcome | "pending" }[]
+  nodes: { label: string; outcome: Outcome | Unanswered }[]
 }
 
 export const RECEIPT_KEY = "caudra-bulk-apply"
-export const UNFINISHED = "unfinished"
 
-/** What a receipt says in one line, nodes it never heard back from named. */
-export function receiptText(receipt: Receipt): string {
-  const pending = receipt.nodes.filter((node) => node.outcome === "pending").map((node) => node.label)
-  const done = outcomeSummary(receipt.nodes.flatMap((node) => (node.outcome === "pending" ? [] : [{ outcome: node.outcome }])))
-  const unfinished = pending.length === 0 ? "" : `${done === "" ? "" : ", "}${pending.length} ${UNFINISHED} (${pending.join(", ")})`
-  return `${receipt.title}: ${done}${unfinished}.`
-}
+/** What a receipt's node came to once its page stopped: a write never sent saved nothing, and one sent may have. */
+export const settledOutcome = (outcome: Outcome | Unanswered): Outcome => (outcome === "queued" ? "not_sent" : outcome === "sending" ? "unknown" : outcome)
+
+/** What a receipt says in one line. */
+export const receiptText = (receipt: Receipt) => `${receipt.title}: ${outcomeSummary(receipt.nodes.map((node) => ({ outcome: settledOutcome(node.outcome) })))}.`

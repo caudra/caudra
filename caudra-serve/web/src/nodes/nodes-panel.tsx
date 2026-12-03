@@ -7,15 +7,17 @@ import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/d
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { Pager } from "#web/components/surfaces/pager"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import { formatTime } from "@/devices/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { pageOf, usePage } from "@/lib/pages"
 import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
 import { NodeLimits } from "#web/nodes/limits-panel"
-import { attention, management, MANAGEMENT_TEXT, matchingNodes, NEEDS_ATTENTION, quotaSummary, selectNode } from "@/nodes/fleet"
+import { attention, management, MANAGEMENT_TEXT, matchingNodes, NEEDS_ATTENTION, NODE_PAGES, quotaSummary, selectNode } from "@/nodes/fleet"
 import { routeDetail, routeLabel, TRANSPORTS, type Route } from "@/lib/route"
 import { hubName, listedNodes, localProcesses, OFFLINE, ONLINE, PAUSED, sessionCount, useApp } from "@/store"
 
@@ -358,8 +360,9 @@ export function NodesProblem() {
   )
 }
 
-/** The server's own card, then each paired node's, with its quotas from `accounts`. `onOpen` shows a machine's pages.
- * With `selection`, each machine that can be chosen has a box, and the list shows only those matching its search. */
+/** The server's own card, then each paired node's, a page at a time, with its quotas from `accounts`. `onOpen` shows a
+ * machine's pages. With `selection`, each machine that can be chosen has a box, and the list shows only those matching
+ * its search. */
 export function NodeList({ accounts, onOpen, selection }: { accounts?: NodeAccounts[] | null; onOpen: (node: NodeId) => void; selection?: NodeSelection }) {
   const listing = useApp((state) => state.nodeListing)
   const hub = useApp(hubName)
@@ -367,17 +370,19 @@ export function NodeList({ accounts, onOpen, selection }: { accounts?: NodeAccou
   const locals = listed.filter((node) => node.kind === "local")
   const nodes = listed.filter((node) => node.kind !== "local")
   const query = selection?.query ?? ""
-  const shown = matchingNodes(nodes, query)
-  const hubShown = matchingNodes([{ id: SELF_NODE, label: hub }], query).length > 0
+  const [page, setPage] = usePage(query)
+  const shown = pageOf(matchingNodes(nodes, query), page)
+  const hubShown = shown.page === 0 && matchingNodes([{ id: SELF_NODE, label: hub }], query).length > 0
   const accountsOf = (node: NodeId) => accounts?.find((row) => row.node === node)
   return (
     <div className="flex flex-col gap-3">
       <ul className="flex flex-col gap-2">
         {hubShown && <HubCard locals={locals} accounts={accountsOf(SELF_NODE)} onOpen={() => onOpen(SELF_NODE)} selection={selection} />}
-        {shown.map((node) => (
+        {shown.rows.map((node) => (
           <NodeCard key={node.id} node={node} accounts={accountsOf(node.id)} onOpen={() => onOpen(node.id)} selection={selection} />
         ))}
       </ul>
+      <Pager page={shown.page} pages={shown.pages} onPage={setPage} label={NODE_PAGES} />
       <NodesProblem />
       {listing?.kind === "listed" && nodes.length === 0 && <EmptyState icon={NetworkIcon}>{NO_NODES}</EmptyState>}
     </div>

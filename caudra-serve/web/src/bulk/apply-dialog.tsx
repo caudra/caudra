@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } fr
 import { SearchIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
+import { PagedList } from "#web/components/surfaces/pager"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
@@ -11,7 +12,7 @@ import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { DialogHelpTitle } from "#web/docs/help-button"
-import { BACK, CANCEL, DONE, REVIEW, SEARCH_NODES, SELECT_ALL, SELECT_MATCHING } from "#web/hub-accounts/manage-nodes"
+import { BACK, CANCEL, DONE, REVIEW, SEARCH_NODES } from "#web/hub-accounts/manage-nodes"
 import { writeReceipt } from "#web/bulk/receipt"
 import {
   settingOperation,
@@ -28,9 +29,9 @@ import {
 import { OUTCOME_LABELS, OUTCOMES, outcomeSummary, type NodeResult, type Outcome } from "@/bulk/outcomes"
 import { useBulkApply, useBulkSource, type BulkFlow, type BulkStep, type Progress } from "@/headless/use-bulk-apply"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { matchingNodes } from "@/nodes/fleet"
+import { matchingNodes, selectAll } from "@/nodes/fleet"
 import type { Envelope, SettingField, Stored } from "@/settings/api"
-import { APPLIES_LABELS, copyable, fieldLabel, lockedBy } from "@/settings/form"
+import { APPLIES_LABELS, copyable, fieldLabel, USES_REFERENCE, usesReference } from "@/settings/form"
 import { hubName, listedNodes, OFFLINE, ONLINE, useApp } from "@/store"
 
 export const APPLY_SETTING_TITLE = "Apply a setting to nodes"
@@ -38,7 +39,7 @@ export const APPLY_STRATEGY_TITLE = "Apply an account strategy to nodes"
 export const APPLY_DETAIL = "Caudra reads each node you choose, then saves the change there once. It skips offline nodes and queues nothing for them."
 export const RUN_DETAIL = "Caudra reads each node first, then saves the change there once. It skips offline nodes and queues nothing for them."
 export const settingDetail = (key: string, after: string) => `Sets ${key} to ${after} on each node you choose.`
-export const resetDetail = (key: string) => `Resets ${key} to its default on each node you choose.`
+export const resetDetail = (key: string) => `Removes ${key} from the caudra.toml of each node you choose, so its default applies there.`
 export const strategyDetail = (provider: string) => `Copies how Auto chooses among ${provider} accounts. Pins and account order stay as each node has them.`
 export const COPY_FROM = "Copy from"
 export const SEARCH_SETTINGS = "Search settings"
@@ -54,6 +55,9 @@ export const REVIEW_CHANGED = "Review changed nodes"
 export const ALL = "All"
 export const NO_TARGETS = "No other node is paired with this server yet."
 export const NO_MATCH = "No node matches."
+export const TARGET_PAGES = "Pages of nodes to choose"
+export const RESULT_PAGES = "Pages of results"
+export const groupPages = (title: string) => `Pages of ${title.toLowerCase()}`
 export const BEFORE = "Now"
 export const AFTER = "After"
 export const IN_FORCE = "In force"
@@ -68,7 +72,9 @@ export const writing = ({ done, total }: Progress) => `Saved ${done} of ${nodes(
 export const STEP_LABELS: Record<BulkStep, string> = { what: "Value", targets: "Nodes", review: "Review", results: "Results" }
 const SHEET = "sm:max-w-lg max-sm:h-[calc(100dvh-2rem)]"
 const TALL = "pointer-coarse:min-h-11"
-const OUTCOME_TONES: Record<Outcome, PillTone> = { saved: "ok", unchanged: "muted", skipped: "muted", refused: "error", changed: "warn", not_attempted: "muted", failed: "error" }
+const OUTCOME_TONES: Record<Outcome, PillTone> = {
+  saved: "ok", unchanged: "muted", skipped: "muted", refused: "error", changed: "warn", not_attempted: "muted", offline: "warn", failed: "error", not_sent: "warn", unknown: "warn",
+}
 
 function nodes(count: number) {
   return count === 1 ? "1 node" : `${count} nodes`
@@ -79,7 +85,8 @@ export interface SettingSeed {
   source: NodeId
   field: SettingField
   envelope: Envelope
-  previous: Stored | null
+  /** What `source` stored before its last change on the page, null when unset, undefined when the page never saw it. */
+  previous: Stored | null | undefined
 }
 
 export interface BulkApplyProps {
@@ -224,17 +231,25 @@ function SettingChoices({ source, view, pick }: { source: NodeId; view: Extract<
   const [query, setQuery] = useState("")
   const fields = view.schema.sections.flatMap((section) => section.tables.flatMap((table) => table.fields.map((field) => ({ section: section.title, field }))))
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
-  const shown = fields.filter(({ field }) => copyable(field, view.reply.settings[field.key]) && words.every((word) => `${fieldLabel(field)} ${field.key}`.toLowerCase().includes(word)))
+  const listed = fields.filter(({ field }) => {
+    const envelope = view.reply.settings[field.key]
+    return (copyable(field, envelope) || usesReference(field, envelope)) && words.every((word) => `${fieldLabel(field)} ${field.key}`.toLowerCase().includes(word))
+  })
   return (
     <>
       <SearchBox label={SEARCH_SETTINGS} value={query} onChange={setQuery} testId="bulk-apply-setting-search" />
       <ChoiceList
         label={SETTING}
-        choices={shown.map(({ section, field }) => ({ id: field.key, title: `${section}: ${fieldLabel(field)}`, detail: `${field.key} = ${valueText(view.reply.settings[field.key]?.stored ?? null, field.default_text)}` }))}
+        choices={listed.map(({ section, field }) => {
+          const envelope = view.reply.settings[field.key]
+          const refers = usesReference(field, envelope)
+          return { id: field.key, title: `${section}: ${fieldLabel(field)}`, detail: refers ? USES_REFERENCE : `${field.key} = ${valueText(envelope?.stored ?? null, field.default_text)}`, disabled: refers }
+        })}
         onPick={(key) => {
-          const field = fields.find(({ field: listed }) => listed.key === key)?.field
+          const field = fields.find(({ field: shown }) => shown.key === key)?.field
           const envelope = view.reply.settings[key]
-          if (field && envelope) pick(settingOperation(source, field, envelope, null))
+          const operation = field && envelope ? settingOperation(source, field, envelope, undefined) : null
+          if (operation) pick(operation)
         }}
       />
     </>
@@ -242,7 +257,7 @@ function SettingChoices({ source, view, pick }: { source: NodeId; view: Extract<
 }
 
 /** Radio choices of what to copy, and Next to take the chosen one. */
-function ChoiceList({ label, choices, onPick }: { label: string; choices: { id: string; title: string; detail: string }[]; onPick: (id: string) => void }) {
+function ChoiceList({ label, choices, onPick }: { label: string; choices: { id: string; title: string; detail: string; disabled?: boolean }[]; onPick: (id: string) => void }) {
   const [chosen, setChosen] = useState<string | null>(null)
   const name = useId()
   if (choices.length === 0) return <p className="text-muted-foreground">{NOTHING_TO_COPY}</p>
@@ -250,8 +265,8 @@ function ChoiceList({ label, choices, onPick }: { label: string; choices: { id: 
     <>
       <div role="radiogroup" aria-label={label} className="flex flex-col divide-y" data-testid="bulk-apply-choices">
         {choices.map((choice) => (
-          <label key={choice.id} className={`flex cursor-pointer items-start gap-2 py-2 text-sm ${TALL}`}>
-            <input type="radio" name={name} value={choice.id} checked={chosen === choice.id} onChange={() => setChosen(choice.id)} className="mt-0.5 size-4 accent-primary" />
+          <label key={choice.id} className={`flex cursor-pointer items-start gap-2 py-2 text-sm has-disabled:cursor-default has-disabled:opacity-60 ${TALL}`}>
+            <input type="radio" name={name} value={choice.id} checked={chosen === choice.id} disabled={choice.disabled} onChange={() => setChosen(choice.id)} className="mt-0.5 size-4 accent-primary" />
             <span className="flex min-w-0 flex-col">
               <span className="font-medium break-words">{choice.title}</span>
               <span className="text-xs break-words text-muted-foreground">{choice.detail}</span>
@@ -290,12 +305,16 @@ function Targets({ flow }: { flow: BulkFlow }) {
       {shown.length > 0 && (
         <div className="flex items-center gap-3 border-b pb-2">
           <Checkbox id={`${id}-all`} checked={all} onCheckedChange={() => flow.chooseAll(shown)} data-testid="bulk-apply-all" />
-          <Label htmlFor={`${id}-all`}>{flow.query.trim() === "" ? SELECT_ALL : SELECT_MATCHING}</Label>
+          <Label htmlFor={`${id}-all`}>{selectAll(shown.length, flow.query.trim() !== "")}</Label>
         </div>
       )}
       {shown.length === 0 && <p className="text-muted-foreground">{NO_MATCH}</p>}
-      <ul className="flex flex-col divide-y">
-        {shown.map((row) => (
+      <PagedList
+        items={shown}
+        label={TARGET_PAGES}
+        resetKey={flow.query}
+        className="flex flex-col divide-y"
+        render={(row) => (
           <li key={row.id} className="flex items-start gap-3 py-2.5" data-testid="bulk-apply-row" data-node={row.id}>
             <Checkbox id={`${id}-${row.id}`} checked={flow.chosen.has(row.id)} onCheckedChange={(checked) => flow.choose(row, checked === true)} aria-describedby={row.skip ? `${id}-${row.id}-detail` : undefined} className="mt-0.5 pointer-coarse:mt-0" />
             <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -306,8 +325,8 @@ function Targets({ flow }: { flow: BulkFlow }) {
               {row.skip && <p id={`${id}-${row.id}-detail`} className="text-xs text-muted-foreground">{row.skip}</p>}
             </div>
           </li>
-        ))}
-      </ul>
+        )}
+      />
     </>
   )
 }
@@ -327,9 +346,7 @@ function Review({ flow }: { flow: BulkFlow }) {
   return (
     <>
       {changes.length === 0 && <p className="text-muted-foreground">{NOTHING_TO_APPLY}</p>}
-      <Group title={WILL_CHANGE} count={changes.length} testId="bulk-apply-changes">
-        {changes.map(({ row, read: answer }) => <PlannedRow key={row.id} row={row} read={answer} />)}
-      </Group>
+      <Group title={WILL_CHANGE} items={changes} testId="bulk-apply-changes" render={plannedRow} />
       {different.length > 0 && (
         <section aria-labelledby={`${id}-own`} className="flex flex-col gap-1" data-testid="bulk-apply-different">
           <h4 id={`${id}-own`} className="font-medium">{OWN_VALUE} ({different.length})</h4>
@@ -337,34 +354,38 @@ function Review({ flow }: { flow: BulkFlow }) {
             <Checkbox id={`${id}-replace`} checked={flow.replace} onCheckedChange={(checked) => flow.setReplace(checked === true)} data-testid="bulk-apply-replace" />
             <Label htmlFor={`${id}-replace`}>{REPLACE_DIFFERENT}</Label>
           </div>
-          {!flow.replace && <ul className="flex flex-col divide-y">{different.map(({ row, read: answer }) => <PlannedRow key={row.id} row={row} read={answer} />)}</ul>}
+          {!flow.replace && <PagedList items={different} label={groupPages(OWN_VALUE)} render={plannedRow} className="flex flex-col divide-y" />}
         </section>
       )}
-      <Group title={ALREADY_SET} count={ready("unchanged").length} testId="bulk-apply-unchanged">
-        {ready("unchanged").map(({ row, read: answer }) => <PlannedRow key={row.id} row={row} read={answer} />)}
-      </Group>
-      <Group title={NOT_ATTEMPTED} count={skipped.length} testId="bulk-apply-not-attempted">
-        {skipped.map(({ row, reason }) => (
+      <Group title={ALREADY_SET} items={ready("unchanged")} testId="bulk-apply-unchanged" render={plannedRow} />
+      <Group
+        title={NOT_ATTEMPTED}
+        items={skipped}
+        testId="bulk-apply-not-attempted"
+        render={({ row, reason }) => (
           <li key={row.id} className="flex flex-col gap-0.5 py-2" data-testid="bulk-apply-planned" data-node={row.id}>
             <span className="font-medium break-words">{row.label}</span>
             <span className="text-xs text-muted-foreground">{reason}</span>
           </li>
-        ))}
-      </Group>
+        )}
+      />
     </>
   )
 }
 
-function Group({ title, count, testId, children }: { title: string; count: number; testId: string; children: ReactNode }) {
+/** A titled group of the review, a page at a time, absent while empty. */
+function Group<T>({ title, items, testId, render }: { title: string; items: readonly T[]; testId: string; render: (item: T) => ReactNode }) {
   const id = useId()
-  if (count === 0) return null
+  if (items.length === 0) return null
   return (
     <section aria-labelledby={id} className="flex flex-col gap-1" data-testid={testId}>
-      <h4 id={id} className="font-medium">{title} ({count})</h4>
-      <ul className="flex flex-col divide-y">{children}</ul>
+      <h4 id={id} className="font-medium">{title} ({items.length})</h4>
+      <PagedList items={items} label={groupPages(title)} render={render} className="flex flex-col divide-y" />
     </section>
   )
 }
+
+const plannedRow = ({ row, read }: { row: TargetRow; read: ReadyRead }) => <PlannedRow key={row.id} row={row} read={read} />
 
 /** One node's value now and after, what is in force where that differs, and when a change applies. */
 function PlannedRow({ row, read }: { row: TargetRow; read: Extract<NodeRead, { state: "ready" }> }) {
@@ -374,7 +395,6 @@ function PlannedRow({ row, read }: { row: TargetRow; read: Extract<NodeRead, { s
       <span className="flex flex-wrap items-center gap-2 font-medium break-words">
         {row.label}
         {view.applies !== null && view.applies !== "now" && <Badge variant="outline" className="text-muted-foreground">{APPLIES_LABELS[view.applies]}</Badge>}
-        {view.lockedBy && <Badge variant="outline">{lockedBy(view.lockedBy)}</Badge>}
       </span>
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 text-xs">
         <dt className="text-muted-foreground">{BEFORE}</dt>
@@ -413,9 +433,7 @@ function Results({ flow }: { flow: BulkFlow }) {
           ))}
         </div>
       )}
-      <ul className="flex flex-col divide-y">
-        {shown.map((result) => <ResultRow key={result.node} result={result} />)}
-      </ul>
+      <PagedList items={shown} label={RESULT_PAGES} resetKey={filter} render={(result) => <ResultRow key={result.node} result={result} />} className="flex flex-col divide-y" />
     </>
   )
 }

@@ -6,10 +6,13 @@ import { createRoot, type Root } from "react-dom/client"
 import { accountsPath, accountsRefreshPath, type Accounts } from "@/accounts/api"
 import { PROVIDER } from "@/accounts/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { NO_SUCH_NODE, NodeAccountsPage, NodeOverviewPage, NodePage } from "#web/fleet/node-pages"
-import { LOADING_ACCOUNTS, REVOKED_ACCOUNTS } from "@/nodes/fleet"
-import { nodeIdSchema } from "@/lib/node"
+import { NO_SUCH_NODE, NodeAccountsPage, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage, selectedCount } from "#web/fleet/node-pages"
+import { LOADING_ACCOUNTS, LOADING_SETTINGS, REVOKED_ACCOUNTS, selectAll } from "@/nodes/fleet"
+import { PAGE_SIZE } from "@/lib/pages"
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
+import { capabilitiesPath, schemaPath, settingsPath, type SettingField } from "@/settings/api"
+import { USES_REFERENCE } from "@/settings/form"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 
@@ -32,6 +35,23 @@ const NAS: LinkedNode = { ...NODE, id: nodeIdSchema.parse("n".repeat(43)), label
 const REVOKED: LinkedNode = { ...NODE, id: nodeIdSchema.parse("r".repeat(43)), label: "old", online: false, revoked_at: 1 }
 const SERVER_ERROR = 500
 const LISTING_FAILED = "listing failed"
+const MANY = 500
+const GREETING = "ui.greeting"
+const GREETING_FIELD: SettingField = {
+  key: GREETING, name: "greeting", label: "Greeting", kind: "text", default: null, default_text: null, min: null, max: null, choices: [], env: null,
+  env_overrides: false, description: "", secret: false, scope: "both", applies: "now",
+}
+/** The hub's settings: one text key whose value names a variable. */
+const SETTINGS: Record<string, unknown> = {
+  [capabilitiesPath(SELF_NODE)]: { version: 1, operations: ["settings.read", "settings.write"] },
+  [schemaPath(SELF_NODE)]: { version: 1, sections: [{ id: "ui", title: "Interface", tables: [{ path: ["ui"], docs: "", fields: [GREETING_FIELD] }] }] },
+  [settingsPath(SELF_NODE)]: {
+    revision: "1", project: null,
+    settings: { [GREETING]: { stored: { state: "value", value: "hi {env:USER}" }, effective: null, source: "global", locked_by: null, revision: "1", applies: "now", env_invalid: false } },
+  },
+}
+/** `count` paired nodes named in order. */
+const fleet = (count: number) => Array.from({ length: count }, (_, index): LinkedNode => ({ ...NODE, id: nodeIdSchema.parse(index.toString(36).padStart(43, "0")), label: `node ${String(index).padStart(3, "0")}` }))
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -53,12 +73,13 @@ const ACCOUNTS: Listed = () => ({ providers: [PROVIDER] })
 
 /** Renders `page` at `path` against a hub that lists `nodes`, or answers `nodes` when it is a status, noting each
  * account read and each request for new readings, which `refreshed` answers. */
-async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number = [NODE], listed = ACCOUNTS, refreshed: () => Promise<Response> = async () => new Response(null, { status: ACCEPTED })) {
+async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number = [NODE], listed = ACCOUNTS, refreshed: () => Promise<Response> = async () => new Response(null, { status: ACCEPTED }), answers: Record<string, unknown> = {}) {
   const asked: string[] = []
   const refreshes: string[] = []
   const store = createAppStore({
     fetch: async (requested) => {
       if (requested === NODES_PATH) return typeof nodes === "number" ? new Response(LISTING_FAILED, { status: nodes }) : Response.json(nodes)
+      if (String(requested) in answers) return Response.json(answers[String(requested)])
       if (String(requested).endsWith(REFRESH_SUFFIX)) {
         refreshes.push(String(requested))
         return refreshed()
@@ -203,4 +224,37 @@ test("a rename started on one node is dropped when the page shows another", asyn
   await act(async () => router.navigate({ to: "/nodes/$node/overview", params: { node: NAS.id } }))
 
   expect(document.querySelector('[data-testid="rename-node-form"]')).toBeNull()
+})
+
+const status = () => document.querySelector('[role="status"][data-testid="settings-status"]')?.textContent
+
+test("a deep link to a node's settings says they load while the page and the settings are on their way", async () => {
+  await mountAt(`/nodes/${GPU}/settings/ui`, <NodePage><NodeSettingsPage /></NodePage>)
+
+  expect(status()).toBe(LOADING_SETTINGS)
+})
+
+test("a key whose value names a reference says it can't be copied, and offers no copy", async () => {
+  await mountAt("/nodes/self/settings/ui", <NodePage><NodeSettingsPage /></NodePage>, [NODE], ACCOUNTS, undefined, SETTINGS)
+  const row = document.querySelector(`[data-testid="settings-field-${GREETING}"]`)!
+
+  expect(row.querySelector('[data-testid="settings-uncopyable"]')?.textContent).toBe(USES_REFERENCE)
+  expect(row.querySelector('[data-testid="settings-apply-others"]')).toBeNull()
+})
+
+test("many nodes show a page at a time, and Select all chooses every machine on every page", async () => {
+  await mountAt("/nodes", <NodesPage />, fleet(MANY))
+  const cards = () => [...document.querySelectorAll('[data-testid="node-card"]')]
+  const all = document.querySelector<HTMLButtonElement>('[data-testid="nodes-select-all"]')!
+
+  expect(cards()).toHaveLength(PAGE_SIZE)
+  expect(document.querySelector('[data-testid="hub-card"]')).not.toBeNull()
+  expect(document.querySelector(`label[for="${all.id}"]`)!.textContent).toBe(selectAll(MANY + 1, false))
+  await act(async () => all.click())
+  expect(document.querySelector('[data-testid="nodes-selection-bar"]')!.getAttribute("aria-label")).toBe(selectedCount(MANY + 1))
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="pager-next"]')!.click())
+
+  expect(cards()[0]!.textContent).toContain("node 050")
+  expect(document.querySelector('[data-testid="hub-card"]')).toBeNull()
+  expect(cards().every((card) => card.querySelector('[data-testid="node-select"]')!.getAttribute("aria-checked") === "true")).toBe(true)
 })

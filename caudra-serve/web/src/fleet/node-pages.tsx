@@ -20,7 +20,7 @@ import type { Accounts } from "@/accounts/api"
 import { APPLY_SETTING, APPLY_STRATEGY } from "@/bulk/words"
 import { useFleetAccounts } from "@/headless/use-accounts"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
-import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, type NodeSection } from "@/nodes/fleet"
+import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, selectAll, type NodeSection } from "@/nodes/fleet"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
@@ -30,8 +30,6 @@ export const NO_SUCH_NODE = "No node with this id is paired with this server."
 export const NODE_PICKER = "Node"
 export const ACCOUNTS_NOT_READ_AGAIN = "Caudra could not read the accounts again. The page shows them as last read and keeps your unsaved changes."
 export const SEARCH_MACHINES = "Search nodes"
-export const SELECT_ALL_NODES = "Select all"
-export const SELECT_MATCHING_NODES = "Select all matching"
 export const CLEAR_SELECTION = "Clear"
 export const selectedCount = (count: number) => `${count} selected`
 const SECTION_LINK =
@@ -103,7 +101,7 @@ export function NodesPage() {
   return (
     <>
       <PageHeader title="Nodes" topic="nodes" description={NODES_DETAIL} actions={<PairDialog />} />
-      <BulkReceipt seen={open} />
+      <BulkReceipt />
       {selecting && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <div className="relative min-w-48 flex-1">
@@ -113,7 +111,7 @@ export function NodesPage() {
           {matching.length > 0 && (
             <div className="flex items-center gap-2">
               <Checkbox id={`${id}-all`} checked={chosenMatching === 0 ? false : chosenMatching === matching.length ? true : "indeterminate"} onCheckedChange={chooseMatching} className="pointer-coarse:size-5" data-testid="nodes-select-all" />
-              <Label htmlFor={`${id}-all`}>{query.trim() === "" ? SELECT_ALL_NODES : SELECT_MATCHING_NODES}</Label>
+              <Label htmlFor={`${id}-all`}>{selectAll(matching.length, query.trim() !== "")}</Label>
             </div>
           )}
         </div>
@@ -249,7 +247,7 @@ export function NodeSettingsPage() {
   )
   if (id === null) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={<p role="status" className="text-muted-foreground" data-testid="settings-status">{LOADING_SETTINGS}</p>}>
       <SettingsPage key={id} node={id} section={section} instances={instances} />
     </Suspense>
   )

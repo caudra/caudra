@@ -5,15 +5,18 @@ import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
-import { WRITE_OPERATION, type Applies, type Envelope, type SettingEdit, type SettingField, type SettingsClient, type SettingValue, type Stored } from "@/settings/api"
-import { fieldLabel, SOURCE_LABELS, storedText } from "@/settings/form"
+import { WRITE_OPERATION, type Applies, type Envelope, type SettingEdit, type SettingField, type SettingsClient, type Stored } from "@/settings/api"
+import { copyable, fieldLabel, lockedBy, namesReference, SOURCE_LABELS, storedText } from "@/settings/form"
 import type { NodeResult, Outcome } from "@/bulk/outcomes"
 
+const NOT_FOUND_STATUS = 404
 const STALE_STATUS = 412
 const UNAVAILABLE_STATUS = 503
 const PARTLY_SAVED_KIND = "partly_saved"
 const NOT_MANAGING_KIND = "not_managing"
-/** How many times a node that answers 503 is asked in all, and how long the first wait before asking again is. */
+const BUSY_KIND = "accounts_busy"
+const ACCOUNTS_WRITE_OPERATION = "accounts.write"
+/** How many times a node whose accounts are busy is asked in all, and how long the first wait before asking again is. */
 export const ATTEMPTS = 4
 export const FIRST_BACKOFF_MS = 500
 /** What a node holds for a provider whose `[SLUG.switching]` table is missing, as `providers.toml` documents it. */
@@ -25,11 +28,14 @@ export const OFFLINE_NOT_ATTEMPTED = "Offline. Caudra skips it and queues nothin
 export const SETTINGS_TOO_OLD = "This node's Caudra cannot change its settings from here. Update Caudra on the node."
 export const KEY_UNKNOWN = "This node's Caudra does not know this setting."
 export const NO_LONGER_MANAGED = "This server no longer manages this node."
+export const NOT_PLAIN_ON_NODE = "It holds a reference or a value this page can't show, so Caudra leaves it."
 export const DIFFERENT_KEPT = "It has a value of its own, so it keeps it. Choose Replace different values to change it too."
 export const CHANGED_ON_NODE = "It changed on the node during the run, so Caudra saved nothing there. Review it again."
 export const WENT_OFFLINE = "The node went offline before the change reached it, so it saved nothing."
+export const REMOVES_SETTING = "Removes the setting from this node's caudra.toml"
 export const NOT_SET = "Not set"
 export const EVERY_WINDOW = "every window"
+export const lockedOut = (holder: string) => `${lockedBy(holder)}, so Caudra leaves it.`
 export const noProvider = (provider: string) => `This node has no ${provider} accounts.`
 export const readFailed = (message: string) => `Could not read it: ${message}`
 export const notSetText = (fallback: string | null) => (fallback === null ? NOT_SET : `${NOT_SET}, default ${fallback}`)
@@ -46,9 +52,10 @@ export interface StrategyValues {
 }
 
 /** One node-owned value copied from `source` to other nodes, and what `source` held before its last change on the
- * page, which tells a node still on the old value from one with a value of its own. */
+ * page, which tells a node still on the old value from one with a value of its own. A setting's `previous` is null
+ * when the key was not set, and undefined when the page never saw it change. */
 export type BulkOperation =
-  | { kind: "setting"; source: NodeId; key: string; label: string; edit: SettingEdit; previous: Stored | null; fallback: SettingValue | null; fallbackText: string | null }
+  | { kind: "setting"; source: NodeId; key: string; label: string; edit: SettingEdit; previous: Stored | null | undefined }
   | { kind: "strategy"; source: NodeId; provider: string; label: string; values: StrategyValues; previous: StrategyValues }
 
 /** What a node does with the operation: take it, have it already, or keep a value of its own. */
@@ -60,7 +67,6 @@ export interface NodeView {
   after: string
   /** The value in force where it is not the stored one, with where it comes from. */
   effective: string | null
-  lockedBy: string | null
   applies: Applies | null
 }
 
@@ -91,10 +97,12 @@ function skipReason(node: LinkedNode): string | null {
   return node.online ? null : OFFLINE_NOT_ATTEMPTED
 }
 
-/** Copies what `source` stores for `field`: its value, or a reset when it stores none. */
-export function settingOperation(source: NodeId, field: SettingField, envelope: Envelope, previous: Stored | null): BulkOperation {
+/** Copies what `source` stores for `field`: its value, or a reset when it stores none. Null when the key may not be
+ * copied: a secret, a value the page cannot show, or one naming a reference. */
+export function settingOperation(source: NodeId, field: SettingField, envelope: Envelope, previous: Stored | null | undefined): BulkOperation | null {
+  if (!copyable(field, envelope)) return null
   const edit: SettingEdit = envelope.stored?.state === "value" ? { op: "set", key: field.key, value: envelope.stored.value } : { op: "unset", key: field.key }
-  return { kind: "setting", source, key: field.key, label: fieldLabel(field), edit, previous, fallback: field.default, fallbackText: field.default === null ? null : field.default_text }
+  return { kind: "setting", source, key: field.key, label: fieldLabel(field), edit, previous }
 }
 
 export const strategyValues = (provider: ProviderAccounts): StrategyValues => ({
@@ -115,12 +123,14 @@ function sameStored(left: Stored | null, right: Stored | null): boolean {
   return left.state === "value" && right.state === "value" && sameValue(left.value, right.value)
 }
 
-/** How `stored` on a node meets `operation`: a key left unset counts as its default when matched against the old value. */
+/** How what a node stores for a key meets `operation`, comparing what the files hold, never the defaults: a node
+ * takes the change while it stores what the source stored before its last change. When the page never saw that
+ * change, only a node that stores nothing for the key takes it. */
 export function settingFit(operation: Extract<BulkOperation, { kind: "setting" }>, stored: Stored | null): Fit {
   const target: Stored | null = operation.edit.op === "set" ? { state: "value", value: operation.edit.value } : null
   if (sameStored(stored, target)) return "unchanged"
-  const shown = (value: Stored | null): Stored | null => value ?? (operation.fallback === null ? null : { state: "value", value: operation.fallback })
-  return sameStored(shown(stored), shown(operation.previous)) || sameStored(shown(stored), shown(target)) ? "change" : "different"
+  if (operation.previous === undefined) return stored === null ? "change" : "different"
+  return sameStored(stored, operation.previous) ? "change" : "different"
 }
 
 export function strategyFit(operation: Extract<BulkOperation, { kind: "strategy" }>, current: StrategyValues): Fit {
@@ -153,13 +163,19 @@ function kindOf(error: Refused): unknown {
   return typeof details === "object" && details !== null && "kind" in details ? details.kind : undefined
 }
 
-/** Runs `work`, asking again with a doubling wait while the node answers 503, at most [`ATTEMPTS`] times. */
+/** Whether the node answered that its accounts were busy, the one 503 worth asking again with the same revision. */
+const busy = (error: unknown) => error instanceof Refused && error.status === UNAVAILABLE_STATUS && kindOf(error) === BUSY_KIND
+
+/** Whether the hub answered that the node is not linked now, which it says with a 503 and no kind. */
+const offline = (error: unknown) => error instanceof Refused && error.status === UNAVAILABLE_STATUS && kindOf(error) === undefined
+
+/** Runs `work`, asking again with a doubling wait while the node's accounts are busy, at most [`ATTEMPTS`] times. */
 export async function retried<T>(work: () => Promise<T>, wait: (ms: number) => Promise<void>): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await work()
     } catch (error) {
-      if (!(error instanceof Refused) || error.status !== UNAVAILABLE_STATUS || attempt >= ATTEMPTS) throw error
+      if (!busy(error) || attempt >= ATTEMPTS) throw error
       await wait(FIRST_BACKOFF_MS * 2 ** (attempt - 1))
     }
   }
@@ -167,28 +183,53 @@ export async function retried<T>(work: () => Promise<T>, wait: (ms: number) => P
 
 /** Why a node could not be read, as a node left out of the write. */
 function unread(error: unknown): NodeRead {
-  if (error instanceof Refused && error.status === UNAVAILABLE_STATUS && kindOf(error) === undefined) return { state: "not_attempted", reason: OFFLINE_NOT_ATTEMPTED }
+  if (offline(error)) return { state: "not_attempted", reason: OFFLINE_NOT_ATTEMPTED }
   if (error instanceof Refused && kindOf(error) === NOT_MANAGING_KIND) return { state: "not_attempted", reason: NO_LONGER_MANAGED }
   return { state: "not_attempted", reason: readFailed(errorMessage(error)) }
 }
 
+/** What a node stores for a key, its default only when the node says it is in force there. */
+function storedOnNode(envelope: Envelope): string {
+  if (envelope.stored !== null) return storedText(envelope.stored)
+  return notSetText(envelope.source === "default" && envelope.effective !== null ? storedText(envelope.effective) : null)
+}
+
+/** Why a node keeps its key whatever the review chooses, null when the operation may write it. */
+function keptReason(envelope: Envelope): string | null {
+  if (envelope.locked_by !== null) return lockedOut(envelope.locked_by)
+  if (envelope.stored !== null && (envelope.stored.state !== "value" || namesReference(envelope.stored))) return NOT_PLAIN_ON_NODE
+  return null
+}
+
 export function bulkPort(operation: BulkOperation, { settings, accounts, writer }: BulkClients, wait: (ms: number) => Promise<void>): BulkPort {
+  /** The operations `node` answers, none for a node too old to list them. */
+  async function advertised(node: NodeId, signal?: AbortSignal): Promise<string[]> {
+    try {
+      return await settings.operations(node, signal)
+    } catch (error) {
+      if (error instanceof Refused && error.status === NOT_FOUND_STATUS) return []
+      throw error
+    }
+  }
   async function readOnce(node: NodeId, signal?: AbortSignal): Promise<NodeRead> {
     if (operation.kind === "setting") {
-      if (!(await settings.operations(node, signal)).includes(WRITE_OPERATION)) return { state: "not_attempted", reason: SETTINGS_TOO_OLD }
+      if (!(await advertised(node, signal)).includes(WRITE_OPERATION)) return { state: "not_attempted", reason: SETTINGS_TOO_OLD }
       const reply = await settings.read(node, undefined, signal)
       const envelope = reply.settings[operation.key]
       if (envelope === undefined) return { state: "not_attempted", reason: KEY_UNKNOWN }
+      const kept = keptReason(envelope)
+      if (kept !== null) return { state: "not_attempted", reason: kept }
       const effective = OVERRIDING.has(envelope.source) && envelope.effective !== null ? `${storedText(envelope.effective)} (${SOURCE_LABELS[envelope.source]})` : null
-      const after = operation.edit.op === "set" ? storedText({ state: "value", value: operation.edit.value }) : notSetText(operation.fallbackText)
+      const after = operation.edit.op === "set" ? storedText({ state: "value", value: operation.edit.value }) : REMOVES_SETTING
       return {
         state: "ready",
         revision: reply.revision,
         fit: settingFit(operation, envelope.stored),
-        view: { before: valueText(envelope.stored, operation.fallbackText), after, effective, lockedBy: envelope.locked_by, applies: envelope.applies },
+        view: { before: storedOnNode(envelope), after, effective, applies: envelope.applies },
         patch: null,
       }
     }
+    if (!(await advertised(node, signal)).includes(ACCOUNTS_WRITE_OPERATION)) return { state: "not_attempted", reason: READ_ONLY_ACCOUNTS }
     const listed = await accounts.list(node, signal)
     if (listed.revision === undefined) return { state: "not_attempted", reason: READ_ONLY_ACCOUNTS }
     const provider = listed.providers.find((shown) => shown.provider === operation.provider)
@@ -198,7 +239,7 @@ export function bulkPort(operation: BulkOperation, { settings, accounts, writer 
       state: "ready",
       revision: listed.revision,
       fit: strategyFit(operation, current),
-      view: { before: strategyText(current), after: strategyText(operation.values), effective: null, lockedBy: null, applies: null },
+      view: { before: strategyText(current), after: strategyText(operation.values), effective: null, applies: null },
       patch: strategyPatch(current, operation.values),
     }
   }
@@ -215,7 +256,8 @@ export function bulkPort(operation: BulkOperation, { settings, accounts, writer 
   }
 }
 
-/** Writes `read` to `node` and answers its result, with what the node holds now when the write met a change. */
+/** Writes `read` to `node` and answers its result, with what the node holds now when the write met a change. A
+ * write that failed keeps the revision the review read, so trying it again never writes over a change made since. */
 export async function applyTo(port: BulkPort, row: Pick<TargetRow, "id" | "label">, read: ReadyRead): Promise<{ result: NodeResult; fresh?: NodeRead }> {
   const result = (outcome: Outcome, reason: string | null, applies?: Applies): NodeResult => ({ node: row.id, label: row.label, outcome, reason, ...(applies && { applies }) })
   try {
@@ -224,11 +266,10 @@ export async function applyTo(port: BulkPort, row: Pick<TargetRow, "id" | "label
     if (!(error instanceof Refused)) return { result: result("failed", errorMessage(error)) }
     if (error.status === STALE_STATUS) return { result: result("changed", CHANGED_ON_NODE), fresh: await port.read(row.id) }
     if (kindOf(error) === PARTLY_SAVED_KIND) {
-      const fresh = await port.read(row.id)
-      const landed = fresh.state === "ready" && fresh.fit === "unchanged"
-      return { result: landed ? result("saved", null) : result("failed", error.message), fresh }
+      const now = await port.read(row.id)
+      return { result: now.state === "ready" && now.fit === "unchanged" ? result("saved", null) : result("failed", error.message) }
     }
-    if (error.status === UNAVAILABLE_STATUS) return { result: result("failed", kindOf(error) === undefined ? WENT_OFFLINE : error.message) }
+    if (offline(error)) return { result: result("offline", WENT_OFFLINE) }
     if (error.status >= 500) return { result: result("failed", error.message) }
     return { result: result("refused", error.message) }
   }

@@ -4,8 +4,9 @@ import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
 import { CHANGED_ON_NODE, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPTED } from "../client/src/bulk/apply"
+import { OUTCOME_LABELS } from "../client/src/bulk/outcomes"
 import { STRATEGY_LABELS } from "../client/src/accounts/pool"
-import { applyKeyLabel } from "../client/src/bulk/words"
+import { applyKeyLabel, SHOW_NODES } from "../client/src/bulk/words"
 import { selectNode } from "../client/src/nodes/fleet"
 
 const exec = promisify(execFile)
@@ -17,8 +18,10 @@ const LIGHT = "light"
 const STALE = 412
 const OPERATIONS = ["settings.read", "settings.write", "accounts.read", "accounts.write"]
 
-/** A paired node behind the hub, holding a theme and a strategy, and refusing its first `stale` writes as changed. */
+/** A paired node behind the hub, holding a theme and a strategy, refusing its first `stale` writes as changed, and
+ * never answering a write while `hold` is set. */
 interface FakeNode {
+  hold?: boolean
   id: string
   label: string
   online: boolean
@@ -82,6 +85,7 @@ async function fleet(page: Page, nodes: FakeNode[]) {
       if (request.method() === "GET") return route.fulfill({ json: accounts(node) })
       const body = request.postDataJSON()
       writes.push({ node: node.label, ifMatch: request.headers()["if-match"], body })
+      if (node.hold) return
       if (node.stale > 0 || request.headers()["if-match"] !== `"${node.revision}"`) {
         node.stale -= 1
         node.revision += 1
@@ -167,4 +171,25 @@ test("a provider's strategy goes to other nodes without their pins or order", as
 
   await expect(result(page, GPU)).toHaveAttribute("data-outcome", "saved")
   expect(writes).toEqual([{ node: GPU.label, ifMatch: '"1"', body: { strategy: "ordered" } }])
+})
+
+test("a reload mid-run keeps every node's outcome, and a write sent without an answer is unknown", async ({ page }) => {
+  const writes = await fleet(page, [{ ...GPU, hold: true }, { ...LAB }, { ...NAS }])
+  await signIn(page)
+  await page.goto("/nodes/self/settings/ui")
+  await page.getByRole("main").getByRole("button", { name: applyKeyLabel("Theme"), exact: true }).click()
+  const dialog = page.getByTestId("bulk-apply-dialog")
+  await dialog.getByTestId("bulk-apply-all").click()
+  await dialog.getByTestId("bulk-apply-review").click()
+  await dialog.getByTestId("bulk-apply-apply").click()
+  await expect.poll(() => writes.length).toBe(1)
+
+  await page.goto("/nodes")
+  const receipt = page.getByTestId("bulk-apply-receipt")
+  await expect(receipt).toContainText(`${THEME}: 1 skipped, 1 not attempted, 1 outcome unknown.`)
+  await receipt.getByRole("button", { name: SHOW_NODES }).click()
+
+  const outcomes = receipt.getByTestId("bulk-apply-receipt-node")
+  await expect(outcomes).toHaveText([`${LAB.label}${OUTCOME_LABELS.skipped}`, `${NAS.label}${OUTCOME_LABELS.not_attempted}`, `${GPU.label}${OUTCOME_LABELS.unknown}`])
+  await expect(receipt).not.toContainText(LIGHT)
 })

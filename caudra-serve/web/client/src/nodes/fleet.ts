@@ -24,7 +24,11 @@ export const ACCOUNTS_FAILED = "Reading its accounts failed"
 export const LOADING_ACCOUNTS = "Loading accounts…"
 export const REVOKED_ACCOUNTS = "You revoked this node, so this server no longer reads its accounts."
 export const ACCOUNTS_NOT_READ = "This server does not read this machine's accounts."
+export const LOADING_SETTINGS = "Loading settings…"
+export const NODE_PAGES = "Pages of nodes"
 export const selectNode = (label: string) => `Select ${label}`
+/** The box that chooses every node a search leaves, on every page, saying how many. */
+export const selectAll = (count: number, searching: boolean) => `Select all ${count}${searching ? " matching" : ""}`
 
 /** How far the hub manages `node`: null for a process of its own machine, which it always does. */
 export function management(node: Pick<LinkedNode, "kind" | "managed" | "no_manage">): Management | null {

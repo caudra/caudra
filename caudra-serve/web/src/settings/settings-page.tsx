@@ -22,6 +22,7 @@ import { DISCARD, RELOAD, SAVE, unsaved } from "#web/settings/save-words"
 import { useNodeSettings, type SettingsForm } from "@/headless/use-settings"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { NodeInstance } from "@/nodes/api"
+import { LOADING_SETTINGS } from "@/nodes/fleet"
 import type { Applies, Envelope, SettingField, SettingsSection, SettingsTable, Stored } from "@/settings/api"
 import {
   APPLIES_LABELS,
@@ -46,13 +47,14 @@ import {
   storedText,
   summaryOf,
   tableTitle,
+  USES_REFERENCE,
+  usesReference,
   type Draft,
   type Input as DraftInput,
 } from "@/settings/form"
 import { listedNodes, useApp } from "@/store"
 import { projectsOf } from "@/store/projects"
 
-export const LOADING_SETTINGS = "Loading settings…"
 export const SETTINGS_UNSUPPORTED = "This node's Caudra does not serve its settings to the hub. Update Caudra on the node to change them here."
 export const NO_SUCH_SECTION = "This node has no settings page with that name."
 export const RESET = "Reset to default"
@@ -86,7 +88,7 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
   const opener = useRef<HTMLElement | null>(null)
   const apply = others ? (field: SettingField, envelope: Envelope, button: HTMLElement) => {
     opener.current = button
-    setSeed({ source: node, field, envelope, previous: form.previous[field.key] ?? null })
+    setSeed({ source: node, field, envelope, previous: Object.hasOwn(form.previous, field.key) ? form.previous[field.key] : undefined })
     setApplying(true)
   } : undefined
   const first = view.state === "ready" ? view.schema.sections[0]?.id : undefined
@@ -259,6 +261,7 @@ function TableCard({ table, form, settings, project, apply }: Omit<SectionProps,
             problem={form.problems[field.key]}
             edit={(draft) => form.edit(field.key, draft)}
             apply={apply && form.drafts[field.key] === undefined && copyable(field, settings[field.key]) ? (button) => apply(field, settings[field.key]!, button) : undefined}
+            uncopyable={apply !== undefined && usesReference(field, settings[field.key])}
           />
         ))}
       </CardContent>
@@ -326,12 +329,14 @@ interface FieldRowProps {
   edit: (draft: Draft | null) => void
   /** Opens the dialog that copies this key to other nodes, undefined when it cannot be copied now. */
   apply?: (button: HTMLElement) => void
+  /** Whether the key could go to other nodes but for the reference its value names. */
+  uncopyable?: boolean
 }
 
 /** One key: its name, the file's spelling of it and its default, where its value in force comes from, when a change
  * applies, its control, and a reset to its default. A small control sits beside the name where the row is wide, and
  * a changed key is marked at its edge. */
-function FieldRow({ field, envelope, projectSets, projectChosen, draft, problem, edit, apply }: FieldRowProps) {
+function FieldRow({ field, envelope, projectSets, projectChosen, draft, problem, edit, apply, uncopyable }: FieldRowProps) {
   const id = useId()
   const labelId = `${id}-label`
   const override = overrideNote(field, envelope)
@@ -427,6 +432,7 @@ function FieldRow({ field, envelope, projectSets, projectChosen, draft, problem,
       )}
       {override && <p className={NOTE} data-testid="settings-override">{override}</p>}
       {ignored && <p className={NOTE} data-testid="settings-ignored">{ignored}</p>}
+      {uncopyable && <p className="text-xs text-muted-foreground" data-testid="settings-uncopyable">{USES_REFERENCE}</p>}
     </div>
   )
 }
