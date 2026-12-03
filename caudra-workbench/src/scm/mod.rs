@@ -17,12 +17,14 @@ pub mod diff;
 pub mod graph;
 pub mod hunk;
 pub mod media;
+pub(crate) mod reads;
 pub(crate) mod remote;
 pub(crate) mod syntax_diffs;
 pub mod tree;
 
 use std::collections::{HashMap, HashSet};
 use std::iter;
+use std::mem;
 use std::path::Path;
 
 use caudra_files::scm::graph::GraphRow;
@@ -37,6 +39,7 @@ use conflict::Resolver;
 use diff::DiffSides;
 use graph::{History, Range};
 use hunk::ChangeDiff;
+use reads::{ScmReads, SidesAnswer};
 use repo::{
     BlobSides, Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource,
     HunkEdit, HunkError, Ref, RefKind, Repo, Resolution, ResolveError, ScmError, Upstream,
@@ -255,6 +258,10 @@ pub struct Scm {
     error: Option<String>,
     warnings: Vec<String>,
     armed: Option<String>,
+    reads: ScmReads,
+    /// Whether the pane was opened since the last status landed, which lands
+    /// the cursor on the first row.
+    opening: bool,
 }
 
 impl Scm {
@@ -275,11 +282,8 @@ impl Scm {
         }
         if let Ok(repo) = Repo::discover(root) {
             self.repo = Some(repo);
+            self.opening = true;
             self.refresh();
-            // Opening the pane lands on something actionable rather than on a
-            // title, so the first key does what it looks like it will.
-            self.select_first_row();
-            self.follow_cursor();
         }
     }
 
@@ -388,23 +392,18 @@ impl Scm {
         self.reread(false);
     }
 
+    /// Asks for the worktree's status, which the lists keep showing until it
+    /// lands, and rereads the log at once when `graph` is set.
     fn reread(&mut self, graph: bool) {
-        // Read before the lists are replaced: the rows index into them, so a
-        // cursor read afterwards would name whatever slid into its slot.
-        let previous = self.anchor();
         let Some(repo) = &self.repo else {
             return;
         };
-        self.head = repo.head_label();
+        self.reads.ask_status(repo);
         self.error = None;
-        match repo.status() {
-            Ok(changes) => self.changes = changes,
-            Err(error) => {
-                self.changes.clear();
-                self.error = Some(error.to_string());
-            }
-        }
         if graph && !self.sections[Section::Graph.index()].collapsed {
+            // Read before the lists are replaced: the rows index into them, so a
+            // cursor read afterwards would name whatever slid into its slot.
+            let previous = self.anchor();
             // As many commits as were showing, so a refresh never takes back
             // the pages the reader scrolled into.
             match read_history(repo, &self.view.source, self.history.len().max(GRAPH_PAGE)) {
@@ -414,9 +413,48 @@ impl Scm {
                     self.error = Some(error.to_string());
                 }
             }
+            self.forget_unlisted();
+            self.rebuild(previous);
         }
-        self.forget_unlisted();
+        self.land_status();
+    }
+
+    /// Lists the status asked for last once it landed. Answers whether it
+    /// had. A status refused as busy leaves the lists as they were.
+    pub fn land_status(&mut self) -> bool {
+        let Some(answer) = self.reads.landed_status() else {
+            return false;
+        };
+        let previous = self.anchor();
+        match answer {
+            Ok(read) => {
+                self.head = read.head;
+                self.changes = read.changes;
+            }
+            Err(ScmError::Busy) => return false,
+            Err(error) => {
+                self.changes.clear();
+                self.error = Some(error.to_string());
+            }
+        }
         self.rebuild(previous);
+        if mem::take(&mut self.opening) {
+            // Opening the pane lands on something actionable rather than on a
+            // title, so the first key does what it looks like it will.
+            self.select_first_row();
+            self.follow_cursor();
+        }
+        true
+    }
+
+    /// Whether a read of the repository owes an answer.
+    pub fn is_reading(&self) -> bool {
+        self.reads.is_pending()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reads_mut(&mut self) -> &mut ScmReads {
+        &mut self.reads
     }
 
     /// A commit that has fallen out of the graph has no row to hang its files
@@ -1186,13 +1224,23 @@ impl Scm {
         self.armed = None;
     }
 
-    /// The selected change, and the two sides its diff compares.
-    pub fn selected_sides(&self) -> Result<Option<(Change, DiffSides)>, ScmError> {
-        let Some((repo, change)) = self.repo.as_ref().zip(self.selected_change()) else {
-            return Ok(None);
+    /// Asks for the bytes of both sides of the selected change, which
+    /// [`Self::landed_sides`] answers. Answers whether a change is selected.
+    pub fn ask_selected_sides(&mut self) -> bool {
+        let Some(change) = self.selected_change().cloned() else {
+            return false;
         };
-        let (old, new) = repo.sides(&change.relative, change.from.as_deref(), change.staged)?;
-        Ok(Some((change.clone(), DiffSides { old, new })))
+        let Some(repo) = &self.repo else {
+            return false;
+        };
+        self.reads.ask_sides(repo, change);
+        true
+    }
+
+    /// The sides asked for last, once they landed, with the change they
+    /// belong to.
+    pub fn landed_sides(&mut self) -> Option<SidesAnswer> {
+        self.reads.landed_sides()
     }
 
     /// The selected change when git left it conflicted, read as a merge.
@@ -1997,6 +2045,7 @@ mod tests {
         GitMark, History, HistoryCommit, HistorySource, MIN_ID_PREFIX, NO_MATCH, Row, SHALLOW, Scm,
         Section, Upstream,
     };
+    use crate::scm::reads::ScmReads;
 
     /// Oldest first. Two answer to [`FIX`], whatever the case.
     const SEARCHED: [&str; 3] = ["alpha fix", "beta", "gamma FIX"];
@@ -2031,6 +2080,7 @@ mod tests {
     const GRAPH_SHAPE: &str = "the graph does not have the shape its commits describe";
     const NOT_REVEALED: &str = "the cursor must land on the change for the path revealed";
     const CURSOR_MOVED: &str = "the cursor must stay where the reader left it";
+    const STALE_LISTED: &str = "the lists must show the newest status that landed";
     const ONE: &str = "one";
     const TWO: &str = "two";
     const NO_MESSAGE: &str = "the commit does not say what its message says";
@@ -2996,6 +3046,53 @@ mod tests {
 
         scm.refresh();
         assert_eq!(scm.log().len(), PAGED_COMMITS, "{WRONG_PAGES}");
+    }
+
+    /// The pane open on an empty repository whose reads the test runs by hand.
+    fn read_by_hand() -> (TempDir, Scm) {
+        let (dir, _) = committed([ONE.to_owned()]);
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        *scm.reads_mut() = ScmReads::manual();
+        (dir, scm)
+    }
+
+    fn listed(scm: &Scm) -> Vec<&str> {
+        scm.changes
+            .iter()
+            .map(|change| change.relative.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn the_lists_keep_the_last_status_until_the_next_one_lands() {
+        let (dir, mut scm) = read_by_hand();
+        fs::write(dir.path().join(ONE), ONE).expect("a file");
+
+        scm.refresh_worktree();
+        assert!(listed(&scm).is_empty(), "{STALE_LISTED}");
+        assert!(scm.is_reading());
+
+        scm.reads_mut().finish_next();
+        assert!(scm.land_status());
+        assert_eq!(listed(&scm), [ONE], "{STALE_LISTED}");
+        assert!(!scm.is_reading());
+    }
+
+    #[test]
+    fn a_status_asked_before_the_last_one_never_lands() {
+        let (dir, mut scm) = read_by_hand();
+        fs::write(dir.path().join(ONE), ONE).expect("a file");
+        scm.refresh_worktree();
+        fs::write(dir.path().join(TWO), TWO).expect("a file");
+        scm.refresh_worktree();
+
+        scm.reads_mut().finish_next();
+        assert!(!scm.land_status(), "{STALE_LISTED}");
+        assert!(listed(&scm).is_empty(), "{STALE_LISTED}");
+        scm.reads_mut().finish_next();
+        assert!(scm.land_status());
+        assert_eq!(listed(&scm), [ONE, TWO], "{STALE_LISTED}");
     }
 
     fn signature() -> SignatureRef<'static> {

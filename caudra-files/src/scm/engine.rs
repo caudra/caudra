@@ -322,7 +322,7 @@ pub struct CommitRead {
 }
 
 /// A worktree's status as [`Engine::status`] reads it.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusRead {
     /// At most [`MAX_STATUS_CHANGES`], staged first, each list by path.
     pub changes: Vec<Change>,

@@ -2260,6 +2260,7 @@ name = "caudra-workbench"
 version = "0.2.0-preview.17"
 dependencies = [
  "caudra-diff",
+ "caudra-engine",
  "caudra-files",
  "caudra-grab",
  "caudra-highlight",

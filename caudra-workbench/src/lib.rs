@@ -1196,6 +1196,12 @@ impl Workbench {
         self.syntax_diffs.is_pending()
     }
 
+    /// Whether a read of the local repository owes an answer. Apart from
+    /// [`Self::is_busy`] because nothing has to wait for it.
+    pub fn is_reading_git(&self) -> bool {
+        self.scm.is_reading()
+    }
+
     pub fn backend_busy(&self) -> bool {
         !self.remote_pending.is_empty()
             || !self.pending_save.is_empty()
@@ -1254,8 +1260,10 @@ impl Workbench {
         let scrolled = self.edge_scroll();
         let diffed = self.land_syntax_diffs();
         let synced = self.land_remote_op();
+        let read = self.land_scm_reads();
         (
             remote
+                || read
                 || remote_scm
                 || watched
                 || host_watched
@@ -1265,6 +1273,15 @@ impl Workbench {
                 || synced,
             self.flash.take(),
         )
+    }
+
+    /// Lists a status and opens a change's diff once their reads landed.
+    fn land_scm_reads(&mut self) -> bool {
+        let listed = self.scm.land_status();
+        if listed {
+            self.apply_marks();
+        }
+        self.land_change_diff() || listed
     }
 
     /// Reports a fetch, pull or push that finished, and reads what it moved.
@@ -4235,23 +4252,38 @@ impl Workbench {
                 return;
             }
         }
-        let (change, sides) = match self.scm.selected_sides() {
-            Ok(Some(selected)) => selected,
-            Ok(None) => return,
+        if self.scm.ask_selected_sides() {
+            self.land_change_diff();
+        }
+    }
+
+    /// Opens the diff of the change whose sides landed, if they did.
+    fn land_change_diff(&mut self) -> bool {
+        let Some((change, read)) = self.scm.landed_sides() else {
+            return false;
+        };
+        let bytes = match read {
+            Ok(bytes) => bytes,
             Err(error) => {
                 self.flash = Some(error.to_string());
-                return;
+                return true;
             }
         };
+        let sides = change_text(&change, &bytes);
         let side = match change.staged {
             true => STAGED,
             false => WORKING,
         };
         let title = self.change_title(&change, side);
         let diff = ChangeDiff::new(&change, title.clone(), &sides);
-        let media = self.media_job(&change.relative, |scm| {
-            scm.change_bytes(&change.relative, change.from.as_deref(), change.staged)
-        });
+        let media = self
+            .media_summary
+            .clone()
+            .filter(|summary| summary.summarizes(&change.relative))
+            .map(|summary| MediaJob {
+                summary,
+                sides: bytes,
+            });
         self.push_diff_tab(
             &change.path,
             &change.relative,
@@ -4264,6 +4296,7 @@ impl Workbench {
         // A diff names a real file, so the explorer has somewhere to go even
         // though the pane it was opened from is the one already in place.
         self.reveal_active();
+        true
     }
 
     /// What a tab over `change` is called: its name, and the `side` it is
@@ -5220,6 +5253,30 @@ fn diff_name(name: String, from: Option<&str>) -> String {
     }
 }
 
+/// The text of a change's two sides: a side read from git with any invalid
+/// UTF-8 replaced, and a file on disk that is not UTF-8 as empty, as a text
+/// editor would refuse it.
+fn change_text(change: &Change, (old, new): &BlobSides) -> DiffSides {
+    let lossy = |bytes: &Option<Vec<u8>>| {
+        bytes
+            .as_deref()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default()
+    };
+    let new = match change.staged {
+        true => lossy(new),
+        false => new
+            .as_deref()
+            .and_then(|bytes| str::from_utf8(bytes).ok())
+            .map(str::to_owned)
+            .unwrap_or_default(),
+    };
+    DiffSides {
+        old: lossy(old),
+        new,
+    }
+}
+
 /// What a workspace change is diffed as, and the two sides read to colour it.
 /// A conflicted path has no index entry of its own to read, so what is on disk
 /// is read against `HEAD`, our side of the merge.
@@ -5344,6 +5401,7 @@ mod tests {
     use crate::fs::tree::GitMark;
     use crate::menu::Item as MenuItem;
     use crate::scm::backend::{DiffResult, Snapshot};
+    use crate::scm::reads::ScmReads;
     use crate::scm::remote::STILL_RUNNING;
     use crate::scm::repo::{Commit, Repo};
     use crate::scroll::SCROLLBAR_THUMB;
@@ -5355,6 +5413,7 @@ mod tests {
         confirm_at, header_at, on_menu_mark, tab_at, toggle_at, visible_range,
     };
     use crate::{ResourceEntry, SearchMatch, SearchResult};
+    use crate::{STAGED, WORKING};
     use caudra_diff::FallbackReason;
     use caudra_files::scm::ops::{NOT_SHALLOW, Ran, Runner};
     use caudra_workspace::{
@@ -5418,6 +5477,10 @@ mod tests {
     const STATUS_RESERVED: &str = "the status row must always be carved";
     const SIDEBAR_CLAMPED: &str = "the sidebar must never squeeze the editor below its minimum";
     const NO_TAB: &str = "the file under the cursor must have opened as a tab";
+    const DIFF_LANDED_EARLY: &str = "a change's diff must wait for its sides to land";
+    const DIFF_NOT_LANDED: &str = "the diff of the change asked for last must open once it lands";
+    const STATUS_NOT_LANDED: &str = "the change sections must list a status once it lands";
+    const UNTRACKED: &str = "untracked.txt";
     const LEADER_TRAPPED: &str =
         "the workbench must hand Ctrl+X back, or every chord under it goes dead";
     const BLIND_CUT: &str = "cut with nothing selected must not eat the character at the cursor";
@@ -8501,6 +8564,70 @@ mod tests {
         workbench.scm.refresh();
         workbench.scm.select(Section::Unstaged, Some(0));
         (dir, workbench)
+    }
+
+    /// [`scoped_change`] with its reads of the repository run by hand.
+    fn read_by_hand() -> (TempDir, Workbench) {
+        let (dir, mut workbench) = scoped_change();
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        (dir, workbench)
+    }
+
+    fn diff_titles(workbench: &Workbench) -> Vec<&str> {
+        workbench
+            .editor
+            .tabs()
+            .iter()
+            .filter(|tab| tab.diff_rows().is_some())
+            .map(|tab| tab.title.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_change_diff_opens_once_its_sides_land() {
+        let (_dir, mut workbench) = read_by_hand();
+
+        workbench.open_diff();
+        assert!(diff_titles(&workbench).is_empty(), "{DIFF_LANDED_EARLY}");
+        assert!(workbench.is_reading_git());
+
+        workbench.scm.reads_mut().finish_next();
+        assert!(workbench.tick().0);
+        let [title] = diff_titles(&workbench)[..] else {
+            panic!("{DIFF_NOT_LANDED}");
+        };
+        assert!(title.contains(WORKING), "{DIFF_NOT_LANDED}");
+        assert!(!workbench.is_reading_git());
+    }
+
+    #[test]
+    fn a_status_read_by_hand_lists_once_a_tick_lands_it() {
+        let (dir, mut workbench) = read_by_hand();
+        fs::write(dir.path().join(UNTRACKED), UNTRACKED).expect("a file");
+        workbench.scm.refresh_worktree();
+        let path = dir.path().join(UNTRACKED);
+        let untracked = |workbench: &Workbench| workbench.scm.marks()(&path).is_some();
+        assert!(!untracked(&workbench), "{STATUS_NOT_LANDED}");
+
+        workbench.scm.reads_mut().finish_next();
+        assert!(workbench.tick().0);
+        assert!(untracked(&workbench), "{STATUS_NOT_LANDED}");
+    }
+
+    #[test]
+    fn only_the_change_diff_asked_for_last_opens() {
+        let (_dir, mut workbench) = read_by_hand();
+        workbench.open_diff();
+        workbench.scm.select(Section::Staged, Some(0));
+        workbench.open_diff();
+
+        workbench.scm.reads_mut().finish_next();
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+        let [title] = diff_titles(&workbench)[..] else {
+            panic!("{DIFF_NOT_LANDED}");
+        };
+        assert!(title.contains(STAGED), "{DIFF_NOT_LANDED}");
     }
 
     fn shows_scope(workbench: &Workbench) -> bool {

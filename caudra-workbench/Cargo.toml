@@ -27,6 +27,7 @@ unicode-width = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+caudra-engine = { workspace = true }
 test-case = { workspace = true }
 
 [lints]

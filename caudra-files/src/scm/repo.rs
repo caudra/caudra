@@ -481,6 +481,7 @@ struct Topology {
     remote_only: HashSet<ObjectId>,
 }
 
+#[derive(Clone)]
 pub struct Repo {
     git_dir: PathBuf,
     workdir: PathBuf,

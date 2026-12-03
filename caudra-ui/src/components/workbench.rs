@@ -140,7 +140,10 @@ impl Overlay for Workbench {
 
     fn cadence(&self) -> Cadence {
         Cadence::when(
-            self.is_busy() || self.is_diffing() || inline_image::is_pending(),
+            self.is_busy()
+                || self.is_diffing()
+                || self.is_reading_git()
+                || inline_image::is_pending(),
             Cadence::PENDING,
         )
     }
