@@ -201,6 +201,21 @@ impl<'a> Diff<'a> {
         index.get(id).map(|record| display(record, index))
     }
 
+    /// The id `value` names when `path` is a reference field, with the label `revision` gives
+    /// that record when it holds one.
+    pub fn reference<'v>(
+        &self,
+        revision: Revision,
+        path: &[&str],
+        value: &'v Value,
+    ) -> Option<(&'v str, Option<String>)> {
+        let is_reference = matches!(path, [field] if REFERENCE_FIELDS.contains(field));
+        match value {
+            Value::String(id) if is_reference => Some((id, self.label(revision, id))),
+            _ => None,
+        }
+    }
+
     /// One line per change, in the diff's order. Labels are JSON strings and values canonical
     /// JSON, so a document string can never break a line or pose as syntax:
     ///
@@ -287,10 +302,8 @@ impl<'a> Diff<'a> {
             return ABSENT.to_owned();
         };
         let mut text = value.to_json();
-        let is_reference = matches!(path, [field] if REFERENCE_FIELDS.contains(field));
-        if let (true, Value::String(id)) = (is_reference, value)
-            && let Some(label) = self.label(revision, id)
-            && label != *id
+        if let Some((id, Some(label))) = self.reference(revision, path, value)
+            && label != id
         {
             let _ = write!(text, " ({})", quoted(&label));
         }
@@ -489,6 +502,8 @@ fn render_path(path: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     const BASE: &str = concat!(
@@ -517,6 +532,25 @@ mod tests {
 
     fn parse(text: &str) -> Document {
         Document::parse(text.as_bytes()).unwrap().document
+    }
+
+    #[test_case(Revision::Old, "from", "o_1", Some(("o_1", Some("serde"))) ; "an_endpoint_the_old_side_holds")]
+    #[test_case(Revision::New, "from", "o_1", Some(("o_1", None)) ; "an_endpoint_the_new_side_removed")]
+    #[test_case(Revision::New, "types", "t:x/Org", Some(("t:x/Org", Some("Organisation"))) ; "a_type_by_its_new_label")]
+    #[test_case(Revision::New, "label", "o_1", None ; "a_field_that_names_no_record")]
+    fn a_reference_is_labelled_by_its_side(
+        revision: Revision,
+        field: &str,
+        id: &str,
+        expected: Option<(&str, Option<&str>)>,
+    ) {
+        let (old, new) = (parse(BASE), parse(NEW));
+        let value = Value::String(id.to_owned());
+        let found = Diff::new(&old, &new).reference(revision, &[field], &value);
+        assert_eq!(
+            found.as_ref().map(|(id, label)| (*id, label.as_deref())),
+            expected
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! The text a summary tells: a heading that counts the changes, then one line per change, the
 //! text from the file quoted and escaped, bounded in lines and bytes.
 
-use caudra_graph::{Diff, FieldChange, Op, RecordChange, Value as GraphValue, Version};
+use caudra_graph::{Diff, FieldChange, Op, RecordChange, Revision, Value as GraphValue, Version};
 use serde::{Deserialize, Serialize};
 
 use super::drawing::{ChangeKind, Detail, DrawingChanges};
@@ -36,6 +36,8 @@ const EMPTY: &str = "(empty)";
 const ARROW: &str = "→";
 const INDENT: &str = "  ";
 const ID_MARK: char = '#';
+const FROM: &str = "from";
+const TO: &str = "to";
 
 /// How a sheet fared from one version of a workbook to the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,8 +382,8 @@ pub(super) fn graph(diff: &Diff) -> (String, GraphCounts) {
     let changes = diff
         .manifest()
         .iter()
-        .map(|change| format!("{MANIFEST} {}", field_text(change)))
-        .chain(records.iter().map(record_line));
+        .map(|change| format!("{MANIFEST} {}", field_text(diff, change)))
+        .chain(records.iter().map(|change| record_line(diff, change)));
     for line in changes {
         if !lines.push(&line, Line::Change) {
             break;
@@ -390,9 +392,9 @@ pub(super) fn graph(diff: &Diff) -> (String, GraphCounts) {
     (lines.finish(counts.manifest + records.len(), 0), counts)
 }
 
-/// `added object #o_serde "serde"`, or for a changed record its label then its first field
-/// changes, each from the side it describes.
-fn record_line(change: &RecordChange) -> String {
+/// `added object #o_serde "serde"`, an added or removed link with its endpoints, or for a
+/// changed record its label then its first field changes, each from the side it describes.
+fn record_line(diff: &Diff, change: &RecordChange) -> String {
     let op = match change.op() {
         Op::Changed => "changed",
         Op::Added => "added",
@@ -421,6 +423,23 @@ fn record_line(change: &RecordChange) -> String {
         line.push_str(&format!(" (used by {count})"));
     }
     let (Some(old), Some(new)) = (&change.old, &change.new) else {
+        let endpoints = change.old.as_ref().or(change.new.as_ref());
+        if let Some(endpoints) = endpoints.and_then(|version| version.endpoints.as_ref()) {
+            let named = [(FROM, &endpoints.from), (TO, &endpoints.to)]
+                .into_iter()
+                .filter_map(|(field, endpoint)| {
+                    let endpoint = endpoint.as_ref()?;
+                    Some(format!(
+                        "{field} {}",
+                        referenced(endpoint.id, endpoint.label)
+                    ))
+                })
+                .collect::<Vec<_>>();
+            if !named.is_empty() {
+                line.push_str(": ");
+                line.push_str(&named.join("; "));
+            }
+        }
         return line;
     };
     let kind = (old.record.kind() != new.record.kind()).then(|| {
@@ -433,7 +452,7 @@ fn record_line(change: &RecordChange) -> String {
     let total = usize::from(kind.is_some()) + change.fields.len();
     let mut details: Vec<String> = kind
         .into_iter()
-        .chain(change.fields.iter().map(field_text))
+        .chain(change.fields.iter().map(|field| field_text(diff, field)))
         .take(MAX_NAMED_GRAPH_FIELDS)
         .collect();
     if total > details.len() {
@@ -444,19 +463,43 @@ fn record_line(change: &RecordChange) -> String {
     line
 }
 
-fn field_text(change: &FieldChange) -> String {
-    let path = shown(&change.path().join(PATH_SEPARATOR));
+/// A field's change. A value that names a record shows as `#id "label"`, labelled by the side
+/// the value comes from.
+fn field_text(diff: &Diff, change: &FieldChange) -> String {
+    let keys = change.path();
+    let path = shown(&keys.join(PATH_SEPARATOR));
+    let value = |revision, field: Option<&GraphValue>| match field
+        .and_then(|field| diff.reference(revision, keys, field))
+    {
+        Some((id, label)) => referenced(id, label.as_deref()),
+        None => graph_value(field),
+    };
     match change {
-        FieldChange::Value { old, new, .. } => {
-            format!("{path} {} {ARROW} {}", graph_value(*old), graph_value(*new))
-        }
+        FieldChange::Value { old, new, .. } => format!(
+            "{path} {} {ARROW} {}",
+            value(Revision::Old, *old),
+            value(Revision::New, *new)
+        ),
         FieldChange::SetAdded { member, .. } => {
-            format!("{path} {SET_ADDED} {}", graph_value(Some(member)))
+            format!("{path} {SET_ADDED} {}", value(Revision::New, Some(member)))
         }
         FieldChange::SetRemoved { member, .. } => {
-            format!("{path} {SET_REMOVED} {}", graph_value(Some(member)))
+            format!(
+                "{path} {SET_REMOVED} {}",
+                value(Revision::Old, Some(member))
+            )
         }
     }
+}
+
+/// `#id "label"`, or `#id` when its side holds no such record or calls it by its id.
+fn referenced(id: &str, label: Option<&str>) -> String {
+    let mut text = format!("{ID_MARK}{}", shown(id));
+    if let Some(label) = label.filter(|label| *label != id) {
+        text.push(' ');
+        text.push_str(&quoted(label));
+    }
+    text
 }
 
 /// A field's value: a string as [`value`] shows it, anything else as its JSON, [`shown`].
