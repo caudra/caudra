@@ -9,7 +9,7 @@ use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{self, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
@@ -19,8 +19,10 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
-    self, AgentRequest, DownloadedFile, NO_DOWNLOAD, PageHtml, SCHEME_REFUSED,
+    self, AgentRequest, DownloadedFile, NO_DOWNLOAD, NO_MATCH, ONE_CONDITION, PageHtml,
+    SCHEME_REFUSED, Until, Waited,
 };
+use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::cookies::{self, Cookies};
 use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
 use caudra_browser::dom::{self, ResourceError};
@@ -30,17 +32,19 @@ use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held,
 use caudra_browser::marks::PNG;
 use caudra_browser::names::TAB_ID_SHAPE;
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
-use caudra_browser::perform::{OCCLUDED, Outcome, Settle};
+use caudra_browser::perform::{
+    AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED, Outcome, Settle,
+};
 use caudra_browser::policy::{Paused, RequestPolicy, Verdict};
 use caudra_browser::prerender::{MAX_PRERENDER, NetworkRules};
 use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
 use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files, Naming};
-use caudra_browser::viewer::{self, Outgoing, ProjectView};
+use caudra_browser::viewer::{self, Outgoing, PAGE_CHANGED, ProjectView};
 use caudra_browser::wire::{
     ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
     DownloadState, FrameHeader, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, RegionHeader,
-    ServerMessage, ShotArea, TabSummary, TouchEvent, ViewerKind, decode_frame,
+    ServerMessage, ShotArea, TabApproval, TabSummary, TouchEvent, ViewerKind, decode_frame,
 };
 use caudra_browser::{
     Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor, TabNames,
@@ -51,6 +55,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -128,6 +133,9 @@ const OTHER_SESSION: &str = "s2";
 const HAND_BACK_NOTE: &str = "signed in";
 const SECOND_TITLE: &str = "Second";
 const HANDOFF_REASON: &str = "solve the captcha";
+const APPROVAL_REASON: &str = "Press Go for the user";
+const REJECT_NOTE: &str = "not yet";
+const GO: &str = "Go";
 const SHORT_SLICE: Duration = Duration::from_millis(50);
 const UNKNOWN_TAB: &str = "tab_unknown";
 const NEVER_SHOWN: &str = "never shown";
@@ -187,6 +195,45 @@ const ALERT_TEXT: &str = "loading";
 /// How soon a viewer opening a page that alerts while loading shows the tab and its dialog: well
 /// before a call the dialog holds would time out.
 const DIALOG_WITHIN: Duration = Duration::from_secs(10);
+/// A page on no local host, which stops the tab recording node stacks.
+const ELSEWHERE: &str = "data:text/html,<title>Elsewhere</title>";
+const LEAVING: &str = "/leaving";
+/// Asks before it unloads once its draft holds text.
+const LEAVING_PAGE: &str = r#"<!doctype html><title>Leaving</title><input aria-label="Draft">
+<script>addEventListener('beforeunload', event => { if (document.querySelector('input').value) event.preventDefault() })</script>"#;
+const DRAFT: &str = "Draft";
+const BEFORE_UNLOAD: &str = "beforeunload";
+const RELOADING: &str = "/reloading";
+/// Reloads into the same page once another tab of its origin writes to local storage, titled
+/// [`RELOADED_TITLE`] from then on.
+const RELOADING_PAGE: &str = r#"<!doctype html><title>Lab</title>
+<button style="position:fixed;inset:0;width:100%;height:100%" onclick="document.title='clicked'">Go</button>
+<script>addEventListener('storage', () => location.reload()); if (sessionStorage.loaded) document.title = 'Reloaded'; sessionStorage.loaded = 1</script>"#;
+const RELOADED_TITLE: &str = "Reloaded";
+const RELOAD_OTHERS: &str = "localStorage.setItem('reload', '1'); 1";
+const CROWDED: &str = "/crowded";
+/// More buttons than an observation lists, between a Send at the top and another at the end of a
+/// page far taller than the viewport.
+const CROWDED_PAGE: &str = r#"<!doctype html><title>Crowded</title><style>button { display: block; height: 40px }</style>
+<button>Send</button><script>for (let i = 0; i < 300; i++) document.body.append(Object.assign(document.createElement('button'), { textContent: `Item ${i}` }));
+document.body.append(Object.assign(document.createElement('button'), { textContent: 'Send' }))</script>"#;
+const SEND: &str = "Send";
+const STACKED: &str = "/stacked";
+/// More buttons than an observation lists, stacked bottom up from the last, so the ones a scroll
+/// brings into view are not the next in the document.
+const STACKED_PAGE: &str = r#"<!doctype html><title>Stacked</title><style>body { height: 13000px } button { position: absolute; height: 40px }</style>
+<body><script>for (let i = 0; i <= 300; i++) document.body.append(Object.assign(document.createElement('button'), { textContent: `Item ${i}`, style: `top: ${(300 - i) * 40}px` }))</script>"#;
+const WRAPPED: &str = "/wrapped";
+/// A password field inside a text-role wrapper, which is what the label names.
+const WRAPPED_PAGE: &str = r#"<!doctype html><title>Wrapped</title><div role="textbox" aria-label="Passcode"><input type="password"></div>"#;
+const PASSCODE: &str = "Passcode";
+const PASSCODE_VALUE: &str = "hunter2";
+const HIDDEN_FIELD: &str = "/hidden-field";
+/// A text-role wrapper whose only field is hidden, beside a field that takes typing.
+const HIDDEN_FIELD_PAGE: &str = r#"<!doctype html><title>Hidden</title><div role="textbox" aria-label="Note" style="height:20px"><input type="hidden" id="note"></div><input aria-label="Other" id="other">"#;
+/// How soon the user's answer to a dialog closes it while the agent's action under way holds the
+/// tab: well before the 10.5 s their other input waits for that action.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
 const VIEWER_ENDED: &str = "the DOM viewer ended";
 const NO_MESSAGE: &str = "the DOM viewer sent no such message in time";
 const DOM_VIEWER_STUCK: &str = "the DOM viewer stopped answering";
@@ -328,11 +375,35 @@ const MODAL: &str = "/modal";
 const MODAL_PAGE: &str = r#"<!doctype html><title>Modal</title>
 <button onclick="confirmation.showModal()">Open</button>
 <dialog id="confirmation"><p>Are you sure?</p><button onclick="confirmation.close(); document.title='confirmed'">Confirm</button></dialog>"#;
+const EDITOR: &str = "/editor";
+/// A rich text editor inside a wrapper that has the textbox role, one the agent types lines into,
+/// and a field with text.
+const EDITOR_PAGE: &str = r#"<!doctype html><title>Editor</title>
+<div role="textbox" aria-label="Headline"><div id="headline" contenteditable="true"><p>Old headline</p></div></div>
+<div id="post" contenteditable="true" aria-label="Post"><p>Old post</p></div>
+<input id="field" aria-label="Name" value="Grace">"#;
+const NEW_HEADLINE: &str = "New headline";
+const POST_LINES: [&str; 2] = ["First line", "Second line"];
+const LINES_OF_POST: &str = "post.innerText.split('\\n').filter(line => line.trim())";
 const ARTICLE: &str = "/article";
 /// An article only the page's script writes.
 const ARTICLE_PAGE: &str = r#"<!doctype html><title>Article</title><nav><a href="/">Home</a></nav><main id="main"></main>
 <script>main.innerHTML = '<article><h1>Rendered story</h1><p>The script wrote this story.</p></article>'</script>"#;
 const ARTICLE_HEADING: &str = "<h1>Rendered story</h1>";
+const LATE: &str = "/late";
+/// A page whose script shows its text a while after it loaded.
+const LATE_PAGE: &str = r#"<!doctype html><title>Late</title><script>addEventListener('load', () => setTimeout(() => document.body.append('Rendered late'), 300))</script>"#;
+const LATE_TEXT: &str = "Rendered late";
+/// How long a wait for what never shows waits.
+const BRIEF_WAIT_MS: u64 = 200;
+const INVALID_SELECTOR: &str = "main[";
+const SYNTAX_ERROR: &str = "SyntaxError";
+const NEVER_SHOWN_SELECTOR: &str = "#never-shown";
+const MAIN: &str = "main";
+const BUSY: &str = "/busy";
+const BUSY_MS: u64 = 5000;
+/// Keeps its renderer busy for [`BUSY_MS`] just after it loads, so it answers nothing meanwhile.
+const BUSY_PAGE: &str = "<!doctype html><title>Busy</title><script>addEventListener('load', () => setTimeout(() => { const end = Date.now() + 5000; while (Date.now() < end); }, 100))</script>";
 const FILTER_LIST_PATH: &str = "/filters.txt";
 /// Blocks the ad page's script and pixel and hides its ad box, on any site.
 const FILTER_LIST: &str = "! Title: Lab filters\n/ads/banner.js\n/ads/pixel.svg\n##.ad-box\n";
@@ -547,12 +618,21 @@ fn page(request: &str) -> (&'static str, &'static str) {
         DOM_STYLES_PATH => (CSS, DOM_STYLES),
         DOT => (SVG, DOT_SVG),
         ALERT => (HTML, ALERT_PAGE),
+        LEAVING => (HTML, LEAVING_PAGE),
+        RELOADING => (HTML, RELOADING_PAGE),
+        WRAPPED => (HTML, WRAPPED_PAGE),
+        BUSY => (HTML, BUSY_PAGE),
+        HIDDEN_FIELD => (HTML, HIDDEN_FIELD_PAGE),
+        CROWDED => (HTML, CROWDED_PAGE),
+        STACKED => (HTML, STACKED_PAGE),
         SELECT => (HTML, SELECT_PAGE),
         ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
         FORM => (HTML, FORM_PAGE),
         COMBO => (HTML, COMBO_PAGE),
         MODAL => (HTML, MODAL_PAGE),
+        EDITOR => (HTML, EDITOR_PAGE),
         ARTICLE => (HTML, ARTICLE_PAGE),
+        LATE => (HTML, LATE_PAGE),
         FILTER_LIST_PATH => (CSS, FILTER_LIST),
         ADS => (HTML, ADS_PAGE),
         BANNER_PATH => (JAVASCRIPT, BANNER_SCRIPT),
@@ -617,6 +697,7 @@ async fn open(lab: &Lab, path: &str) -> String {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -632,6 +713,7 @@ async fn open_incognito(lab: &Lab, path: &str) -> String {
             profile: None,
             incognito: true,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -679,6 +761,34 @@ async fn act(
             element: element.map(|element| element.id.clone()),
             guard: element.map(|element| element.guard.clone()),
             value: value.map(str::to_owned),
+            label: None,
+            role: None,
+            approve: None,
+        },
+    )
+    .await?;
+    Ok(serde_json::from_value(done).unwrap())
+}
+
+/// Runs `op` on the element labelled `label`, of role `role` when given.
+async fn act_on(
+    lab: &Lab,
+    op: Op,
+    label: &str,
+    role: Option<&str>,
+    value: Option<&str>,
+) -> Result<Outcome, BrowserError> {
+    let done = run(
+        lab,
+        AgentRequest::Perform {
+            tab: None,
+            op,
+            element: None,
+            guard: None,
+            value: value.map(str::to_owned),
+            label: Some(label.to_owned()),
+            role: role.map(str::to_owned),
+            approve: None,
         },
     )
     .await?;
@@ -695,6 +805,7 @@ async fn the_agent_reads_and_drives_a_page() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -777,6 +888,7 @@ async fn the_agent_reads_and_drives_a_page() {
         AgentRequest::Navigate {
             tab: None,
             url: format!("{}{SECOND}", lab.site),
+            wait_for: None,
         },
     )
     .await
@@ -790,6 +902,7 @@ async fn the_agent_reads_and_drives_a_page() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await;
@@ -998,6 +1111,73 @@ async fn typing_in_a_combobox_waits_for_its_suggestions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn perform_finds_an_element_by_its_label_and_lists_what_the_op_changed() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, COMBO).await;
+
+    let typed = act_on(&lab, Op::Type, "city", None, Some("P"))
+        .await
+        .unwrap();
+    let ambiguous = act_on(&lab, Op::Click, "p", Some("option"), None)
+        .await
+        .unwrap_err();
+    act_on(&lab, Op::Click, "Porto", Some("option"), None)
+        .await
+        .unwrap();
+
+    let changed: Vec<_> = typed
+        .changes
+        .iter()
+        .map(|change| {
+            (
+                change.change,
+                change.label.as_str(),
+                change.value.as_deref(),
+            )
+        })
+        .collect();
+    assert!(
+        changed.contains(&(ChangeKind::Changed, "City", Some("P"))),
+        "{changed:?}"
+    );
+    for city in ["Paris", "Porto", "Prague"] {
+        assert!(
+            changed.contains(&(ChangeKind::Added, city, None)),
+            "{changed:?}"
+        );
+    }
+    assert!(
+        ambiguous.to_string().contains(AMBIGUOUS_LABEL),
+        "{ambiguous}"
+    );
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, PICKED);
+}
+
+/// The second Send is past the elements an observation lists, yet a label still names neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_label_two_elements_share_is_ambiguous_past_the_listed_elements() {
+    let Some(lab) = lab() else { return };
+    open(&lab, CROWDED).await;
+
+    let refused = act_on(&lab, Op::Click, SEND, None, None).await.unwrap_err();
+
+    assert!(refused.to_string().contains(AMBIGUOUS_LABEL), "{refused}");
+}
+
+/// Scrolling a page with more elements than an observation lists brings other elements into the
+/// listing, though the page holds the same ones throughout.
+#[tokio::test(flavor = "multi_thread")]
+async fn scrolling_past_the_listed_elements_changes_none() {
+    let Some(lab) = lab() else { return };
+    open(&lab, STACKED).await;
+
+    let scrolled = act(&lab, Op::ScrollDown, None, None).await.unwrap();
+
+    assert!(scrolled.scrolled.is_some());
+    assert_eq!(scrolled.changes.len(), 0, "{:?}", scrolled.changes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_modal_leaves_out_the_page_behind_it() {
     let Some(lab) = lab() else { return };
     open(&lab, MODAL).await;
@@ -1019,6 +1199,56 @@ async fn a_modal_leaves_out_the_page_behind_it() {
         ["Confirm"]
     );
     assert!(after.text.contains("Are you sure?"), "{}", after.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_replaces_a_rich_editors_text_and_a_shortcut_selects_a_fields() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, EDITOR).await;
+    let headline = element(&observe(&lab, false, &[]).await, "Headline");
+
+    act(&lab, Op::Type, Some(&headline), Some(NEW_HEADLINE))
+        .await
+        .unwrap();
+    let post = element(&observe(&lab, false, &[]).await, "Post");
+    act(&lab, Op::Type, Some(&post), Some(&POST_LINES.join("\n")))
+        .await
+        .unwrap();
+    let name = element(&observe(&lab, false, &[]).await, "Name");
+    act(&lab, Op::Press, Some(&name), Some("ControlOrMeta+A"))
+        .await
+        .unwrap();
+    act(&lab, Op::Press, Some(&name), Some("Backspace"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        evaluate(&lab, &tab, "headline.innerText.trim()").await,
+        NEW_HEADLINE
+    );
+    assert_eq!(evaluate(&lab, &tab, LINES_OF_POST).await, json!(POST_LINES));
+    assert_eq!(evaluate(&lab, &tab, "field.value").await, "");
+}
+
+/// Typing into a wrapper whose only field is hidden is refused, and nothing reaches the field that
+/// had the focus.
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_into_a_wrapper_of_a_hidden_field_types_nowhere() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HIDDEN_FIELD).await;
+    let observed = observe(&lab, false, &[]).await;
+    let other = element(&observed, "Other");
+    act(&lab, Op::Type, Some(&other), Some(TYPED))
+        .await
+        .unwrap();
+
+    let note = element(&observed, "Note");
+    let refused = act(&lab, Op::Type, Some(&note), Some(DRAFT))
+        .await
+        .unwrap_err();
+
+    assert!(refused.to_string().contains(NOT_EDITABLE), "{refused}");
+    assert_eq!(evaluate(&lab, &tab, "other.value").await, TYPED);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1054,8 +1284,18 @@ async fn the_html_is_what_the_pages_scripts_left() {
     let Some(lab) = lab() else { return };
     let tab = open(&lab, ARTICLE).await;
 
-    let html: PageHtml =
-        serde_json::from_value(run(&lab, AgentRequest::Html { tab: None }).await.unwrap()).unwrap();
+    let html: PageHtml = serde_json::from_value(
+        run(
+            &lab,
+            AgentRequest::Html {
+                tab: None,
+                selector: None,
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
 
     assert_eq!(
         (html.tab.as_str(), html.title.as_str()),
@@ -1064,6 +1304,144 @@ async fn the_html_is_what_the_pages_scripts_left() {
     assert_eq!(html.url, format!("{}{ARTICLE}", lab.site));
     assert!(html.html.contains(ARTICLE_HEADING), "{}", html.html);
     assert!(!html.truncated && html.untrusted);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_takes_the_html_of_the_element_a_selector_matches() {
+    let Some(lab) = lab() else { return };
+    open(&lab, ARTICLE).await;
+    let html_of = |selector: &str| {
+        let request = AgentRequest::Html {
+            tab: None,
+            selector: Some(selector.to_owned()),
+        };
+        run(&lab, request)
+    };
+
+    let main: PageHtml = serde_json::from_value(html_of("main").await.unwrap()).unwrap();
+    let missing = html_of("#missing").await.unwrap_err();
+
+    assert!(main.html.starts_with("<main"), "{}", main.html);
+    assert!(main.html.contains(ARTICLE_HEADING), "{}", main.html);
+    assert!(!main.html.contains("<nav>"), "{}", main.html);
+    assert!(missing.to_string().contains(NO_MATCH), "{missing}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn navigate_waits_for_what_the_page_renders_and_a_missed_wait_says_so() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, ARTICLE).await;
+
+    let navigated = run(
+        &lab,
+        AgentRequest::Navigate {
+            tab: Some(tab),
+            url: format!("{}{LATE}", lab.site),
+            wait_for: Some(Until {
+                text: Some(LATE_TEXT.to_owned()),
+                ..Until::default()
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let missed = run(
+        &lab,
+        AgentRequest::WaitFor {
+            tab: None,
+            text: Some(ARTICLE_HEADING.to_owned()),
+            selector: None,
+            url: None,
+            timeout_ms: Some(BRIEF_WAIT_MS),
+        },
+    )
+    .await
+    .unwrap();
+
+    let waited: Waited = serde_json::from_value(navigated["waited"].clone()).unwrap();
+    assert!(waited.met, "{navigated}");
+    assert_eq!(missed["met"], false, "{missed}");
+    assert!(
+        missed["waited_ms"].as_u64() >= Some(BRIEF_WAIT_MS),
+        "{missed}"
+    );
+}
+
+fn waiting_for(selector: Option<&str>, url: Option<&str>) -> AgentRequest {
+    AgentRequest::WaitFor {
+        tab: None,
+        text: None,
+        selector: selector.map(str::to_owned),
+        url: url.map(str::to_owned),
+        timeout_ms: Some(2 * DEADLINE.as_millis() as u64),
+    }
+}
+
+/// A selector the page cannot parse and a wait for two things end the wait at once with why,
+/// rather than as a wait whose time ran out.
+#[test_case(Some(INVALID_SELECTOR), None, SYNTAX_ERROR ; "a_selector_that_is_not_one")]
+#[test_case(Some(MAIN), Some(LAB), ONE_CONDITION ; "two_conditions")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_that_cannot_be_met_is_refused(
+    selector: Option<&str>,
+    url: Option<&str>,
+    why: &str,
+) {
+    let Some(lab) = lab() else { return };
+    open(&lab, LAB).await;
+
+    let refused = time::timeout(DEADLINE, run(&lab, waiting_for(selector, url)))
+        .await
+        .unwrap()
+        .unwrap_err();
+
+    assert!(refused.to_string().contains(why), "{refused}");
+}
+
+/// A page too busy to answer still ends a brief wait on time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_ends_on_time_while_the_page_does_not_answer() {
+    let Some(lab) = lab() else { return };
+    open(&lab, BUSY).await;
+    let brief = AgentRequest::WaitFor {
+        tab: None,
+        text: Some(NEVER_SHOWN.to_owned()),
+        selector: None,
+        url: None,
+        timeout_ms: Some(BRIEF_WAIT_MS),
+    };
+
+    let missed = run(&lab, brief).await.unwrap();
+
+    assert_eq!(missed["met"], false, "{missed}");
+    assert!(missed["waited_ms"].as_u64() < Some(BUSY_MS), "{missed}");
+}
+
+/// A dialog that opens while the agent waits ends the wait with the dialog, well before the wait's
+/// own time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialog_ends_a_wait_with_the_dialog() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let supervisor = Arc::clone(&lab.supervisor);
+    let waiting = tokio::spawn(async move {
+        agent::run(
+            &supervisor,
+            PROJECT,
+            Some(SESSION),
+            waiting_for(Some(NEVER_SHOWN_SELECTOR), None),
+        )
+        .await
+    });
+    let alerted = AgentRequest::Evaluate {
+        tab: Some(tab),
+        expression: format!("alert('{DIALOG_TEXT}')"),
+    };
+    run(&lab, alerted).await.unwrap();
+
+    let paused = answer(waiting).await.unwrap();
+
+    assert_eq!(paused["dialog"]["message"], DIALOG_TEXT, "{paused}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1193,6 +1571,7 @@ fn opening(lab: &Lab) -> AgentRequest {
         profile: None,
         incognito: false,
         name: None,
+        wait_for: None,
     }
 }
 
@@ -1523,6 +1902,275 @@ async fn the_agent_hands_a_tab_over_for_a_reason_the_alert_carries() {
     );
 }
 
+/// The request that asks the user to approve a click on the button labelled `label` of `tab`.
+fn approving(tab: &str, label: &str) -> AgentRequest {
+    AgentRequest::Perform {
+        tab: Some(tab.to_owned()),
+        op: Op::Click,
+        element: None,
+        guard: None,
+        value: None,
+        label: Some(label.to_owned()),
+        role: None,
+        approve: Some(APPROVAL_REASON.to_owned()),
+    }
+}
+
+/// [`SESSION`]'s call asking the user to approve a click on Go in `tab`, on a task of its own
+/// as it waits for the answer, and the approval once the tab shows it.
+async fn asking(lab: &Lab, tab: &str) -> (JoinHandle<Result<Value, BrowserError>>, TabApproval) {
+    let supervisor = Arc::clone(&lab.supervisor);
+    let request = approving(tab, GO);
+    let call =
+        tokio::spawn(async move { agent::run(&supervisor, PROJECT, Some(SESSION), request).await });
+    let browser = lab.supervisor.current().unwrap();
+    let approval = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.id == tab)
+            .and_then(|summary| summary.approval)
+    })
+    .await;
+    (call, approval)
+}
+
+async fn answer(call: JoinHandle<Result<Value, BrowserError>>) -> Result<Value, BrowserError> {
+    time::timeout(DEADLINE, call).await.unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_waits_for_the_users_approval_and_runs_once_they_give_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+
+    let (call, approval) = asking(&lab, &tab).await;
+    let blocked = run(&lab, evaluating(&tab)).await;
+    let second = run(&lab, approving(&tab, GO)).await;
+    let slice = browser
+        .await_hand_back(&tab, &approval.id, Some(SESSION), SHORT_SLICE)
+        .await
+        .unwrap();
+    let alerts = browser.waiting();
+    let title_before = browser
+        .summaries(PROJECT)
+        .into_iter()
+        .find(|summary| summary.id == tab)
+        .unwrap()
+        .title;
+    browser.approve(&tab, &approval.id).unwrap();
+    let ran = answer(call).await.unwrap();
+
+    let open = Err(BrowserError::Refused(format!(
+        "{APPROVAL_OPEN} {}",
+        approval.id
+    )));
+    assert_eq!((blocked, second), (open.clone(), open));
+    assert_eq!(slice, HandBack::waiting(&tab));
+    assert!(
+        alerts
+            .iter()
+            .any(|waiting| waiting.run == approval.id && waiting.reason == APPROVAL_REASON),
+        "{alerts:?}"
+    );
+    assert_eq!(
+        (
+            approval.label.as_deref(),
+            approval.session.as_str(),
+            approval.rect.is_some()
+        ),
+        (Some(GO), SESSION, true)
+    );
+    assert_eq!(title_before, LAB_TITLE);
+    assert_eq!(
+        (ran["approved"].clone(), ran["op"].clone()),
+        (json!(true), json!("click"))
+    );
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, CLICKED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_op_never_runs_and_the_agent_hears_the_note() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+
+    browser
+        .reject(&tab, &approval.id, Some(format!(" {REJECT_NOTE} ")))
+        .unwrap();
+
+    assert_eq!(
+        answer(call).await,
+        Ok(json!({ "tab": tab, "approved": false, "note": REJECT_NOTE }))
+    );
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_the_page_no_longer_matches_is_refused_when_approved() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let missing = run(&lab, approving(&tab, NEVER_SHOWN)).await;
+    let (call, approval) = asking(&lab, &tab).await;
+
+    browser
+        .navigate(&tab, &format!("{}{SECOND}", lab.site))
+        .await
+        .unwrap();
+    browser.approve(&tab, &approval.id).unwrap();
+    let refusal = answer(call).await.unwrap_err().to_string();
+
+    assert!(missing.is_err_and(|error| error.to_string().contains(NO_SUCH_LABEL)));
+    assert!(
+        refusal.starts_with(APPROVED_NOT_RUN) && refusal.contains(STALE_ELEMENT),
+        "{refusal}"
+    );
+}
+
+#[test_case(true ; "by_the_approval_bar")]
+#[test_case(false ; "by_input")]
+#[tokio::test(flavor = "multi_thread")]
+async fn taking_the_tab_over_ends_the_approval_as_a_hold(by_the_bar: bool) {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+
+    match by_the_bar {
+        true => browser.take_over_approval(&tab, &approval.id).unwrap(),
+        false => browser.claim_for_user(&tab).await.unwrap(),
+    }
+    let answered = answer(call).await;
+    let late = browser.approve(&tab, &approval.id);
+
+    let held = browser.awaited_by(PROJECT, Some(SESSION)).unwrap();
+    assert_eq!(held.hold, approval.id);
+    assert_eq!(answered, Err(BrowserError::UserHolds(held)));
+    assert!(late.is_err());
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
+    browser.hand_back(&tab, None).unwrap();
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_the_tab_ends_its_approval() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, _approval) = asking(&lab, &tab).await;
+
+    browser.close_tab(&tab).await.unwrap();
+
+    assert_eq!(
+        answer(call).await,
+        Err(BrowserError::Refused(APPROVAL_ENDED.to_owned()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_goes_withdraws_its_approval() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+
+    call.abort();
+    eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .any(|summary| summary.id == tab && summary.approval.is_none())
+            .then_some(())
+    })
+    .await;
+
+    assert!(browser.approve(&tab, &approval.id).is_err());
+    assert_eq!(evaluate(&lab, &tab, "1").await, json!(1));
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
+}
+
+/// The user approves while the agent's action under way holds the tab, and the call that asked
+/// goes before the op could run: the op never runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_op_whose_call_went_never_runs() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LAB).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+    let fence = browser.fence(&tab).unwrap();
+    let acting = fence.lock().await;
+
+    browser.approve(&tab, &approval.id).unwrap();
+    call.abort();
+    let _ = call.await;
+    drop(acting);
+
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, LAB_TITLE);
+}
+
+/// The page reloads into one that looks the same while the user is asked, and element ids start
+/// again in the new document: the op the user approves for the old one never runs in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_never_runs_in_the_document_that_replaced_its_own() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, RELOADING).await;
+    let other = open(&lab, RELOADING).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (call, approval) = asking(&lab, &tab).await;
+
+    assert_eq!(evaluate(&lab, &other, RELOAD_OTHERS).await, json!(1));
+    eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .any(|summary| summary.id == tab && summary.title == RELOADED_TITLE)
+            .then_some(())
+    })
+    .await;
+    browser.approve(&tab, &approval.id).unwrap();
+
+    assert!(answer(call).await.is_err());
+    assert_eq!(evaluate(&lab, &tab, "document.title").await, RELOADED_TITLE);
+}
+
+/// The label names a wrapper around a password field: the field counts as sensitive, so the
+/// approval never shows what the op would type.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_to_type_into_a_wrapped_password_field_hides_the_text() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, WRAPPED).await;
+    let browser = lab.supervisor.current().unwrap();
+    let supervisor = Arc::clone(&lab.supervisor);
+    let request = AgentRequest::Perform {
+        tab: Some(tab.clone()),
+        op: Op::Type,
+        element: None,
+        guard: None,
+        value: Some(PASSCODE_VALUE.to_owned()),
+        label: Some(PASSCODE.to_owned()),
+        role: None,
+        approve: Some(APPROVAL_REASON.to_owned()),
+    };
+    let call =
+        tokio::spawn(async move { agent::run(&supervisor, PROJECT, Some(SESSION), request).await });
+
+    let approval = eventually(|| async {
+        browser
+            .summaries(PROJECT)
+            .into_iter()
+            .find(|summary| summary.id == tab)
+            .and_then(|summary| summary.approval)
+    })
+    .await;
+    call.abort();
+
+    assert_eq!(approval.label.as_deref(), Some(PASSCODE));
+    assert_eq!(approval.value, None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_users_input_waits_for_the_agents_action_under_way() {
     let Some(lab) = lab() else { return };
@@ -1616,6 +2264,119 @@ async fn input_during_the_agents_action_reaches_the_page_only_after_it() {
     );
     eventually(|| async { (page(KEYS_TYPED).await.ok()?["result"]["value"] == 1).then_some(()) })
         .await;
+}
+
+/// A page asking before it unloads holds the agent's navigation in a dialog: the call answers with
+/// it at once, and the user's answer reaches the page while an agent action holds the tab. Their
+/// input held back before the answer never reaches the page it leads to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_asking_before_it_unloads_pauses_the_navigation_for_an_answer() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAVING).await;
+    let draft = element(&observe(&lab, false, &[]).await, DRAFT);
+    act(&lab, Op::Click, Some(&draft), None).await.unwrap();
+    act(&lab, Op::Type, Some(&draft), Some(TYPED))
+        .await
+        .unwrap();
+    let navigate = AgentRequest::Navigate {
+        tab: None,
+        url: format!("{}{SECOND}", lab.site),
+        wait_for: None,
+    };
+
+    let paused = time::timeout(DIALOG_WITHIN, run(&lab, navigate))
+        .await
+        .expect("the navigation waited for the dialog")
+        .unwrap();
+
+    assert_eq!(paused["dialog"]["kind"], BEFORE_UNLOAD);
+    let browser = lab.supervisor.current().unwrap();
+    let fence = browser.fence(&tab).unwrap();
+    let _acting = fence.lock().await;
+    let (mut outgoing, to_viewer) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
+    for message in [
+        ClientMessage::Attach {
+            id: Some(tab.clone()),
+        },
+        ClientMessage::Key(key_a()),
+        ClientMessage::Dialog {
+            id: paused["dialog"]["id"].as_u64().unwrap(),
+            accept: true,
+            text: String::new(),
+        },
+    ] {
+        to_viewer.send(message).await.unwrap();
+    }
+    next_text(
+        &mut outgoing,
+        |message| matches!(message, ServerMessage::Error { message } if message == PAGE_CHANGED),
+    )
+    .await;
+    time::timeout(
+        ANSWERED_WITHIN,
+        eventually(|| async {
+            browser
+                .summaries(PROJECT)
+                .into_iter()
+                .find(|summary| {
+                    summary.id == tab && summary.title == SECOND_TITLE && summary.dialog.is_none()
+                })
+                .map(drop)
+        }),
+    )
+    .await
+    .expect("the answer waited for the agent's action");
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
+}
+
+/// Leaving a local page for one elsewhere stops recording node stacks first, which the page's
+/// open dialog would hold until it closed: the navigation answers with the dialog at once instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn navigating_away_from_a_local_page_with_a_dialog_open_answers_with_the_dialog() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, ALERT).await;
+    let navigate = AgentRequest::Navigate {
+        tab: Some(tab),
+        url: ELSEWHERE.to_owned(),
+        wait_for: None,
+    };
+
+    let paused = time::timeout(DIALOG_WITHIN, run(&lab, navigate))
+        .await
+        .expect("the navigation waited for the dialog")
+        .unwrap();
+
+    assert_eq!(paused["dialog"]["message"], ALERT_TEXT);
+}
+
+/// An answer to a dialog that closed already neither takes the tab from the agent nor answers
+/// another dialog.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_a_dialog_that_closed_leaves_the_tab_to_the_agent() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, LEAVING).await;
+    let browser = lab.supervisor.current().unwrap();
+    let (mut outgoing, to_viewer) = spawn_viewer(&lab, ViewerKind::Screencast, lab.view());
+    for message in [
+        ClientMessage::Attach {
+            id: Some(tab.clone()),
+        },
+        ClientMessage::Dialog {
+            id: u64::MAX,
+            accept: true,
+            text: String::new(),
+        },
+        ClientMessage::Ping { t: 1.0 },
+    ] {
+        to_viewer.send(message).await.unwrap();
+    }
+
+    next_text(&mut outgoing, |message| {
+        matches!(message, ServerMessage::Pong { .. })
+    })
+    .await;
+
+    assert_eq!(browser.owner(&tab), Some(Owner::Agent));
 }
 
 /// Where a step of a gesture points: the left edge of a character of `#first`, or the bottom edge
@@ -1894,6 +2655,7 @@ async fn tabs_go_by_the_agents_name_their_sites_or_three_words() {
         profile: None,
         incognito: false,
         name: name.map(str::to_owned),
+        wait_for: None,
     };
     let tab_of =
         |reply: Result<Value, BrowserError>| reply.unwrap()["tab"].as_str().unwrap().to_owned();
@@ -2177,6 +2939,7 @@ async fn two_profiles_keep_their_cookies_apart() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -2279,7 +3042,13 @@ async fn a_profile_another_process_runs_starts_only_once_it_stops() {
     let started = rival.browser().await.map(drop);
     rival.stop().await;
 
-    assert_eq!(refused, Err(BrowserError::ProfileBusy(PROFILE.to_owned())));
+    assert_eq!(
+        refused,
+        Err(BrowserError::ProfileBusy {
+            profile: PROFILE.to_owned(),
+            holder: Some(process::id()),
+        })
+    );
     assert_eq!(started, Ok(()));
 }
 
@@ -2397,6 +3166,7 @@ async fn a_slow_favicon_never_brings_back_an_old_title() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -2431,6 +3201,7 @@ async fn a_frame_title_never_renames_its_tab() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -2512,6 +3283,7 @@ async fn a_capture_a_navigation_overtakes_holds_up_neither_viewer_nor_agent() {
             AgentRequest::Navigate {
                 tab: Some(tab.clone()),
                 url: format!("{}{LAB}", lab.site),
+                wait_for: None,
             }
         ),
     );
@@ -3063,10 +3835,12 @@ async fn a_viewer_shows_a_dialog_a_loading_page_opens(kind: ViewerKind) {
         shown.is_ok(),
         "viewport shown: {viewport}, dialog: {dialog:?}"
     );
-    assert_eq!(dialog.unwrap().message, ALERT_TEXT);
+    let dialog = dialog.unwrap();
+    assert_eq!(dialog.message, ALERT_TEXT);
 
     to_viewer
         .send(ClientMessage::Dialog {
+            id: dialog.id,
             accept: true,
             text: String::new(),
         })
@@ -3267,6 +4041,7 @@ async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
             profile: None,
             incognito: false,
             name: None,
+            wait_for: None,
         },
     )
     .await
@@ -3781,6 +4556,7 @@ async fn a_prerender_sends_none_of_the_profiles_cookies() {
                 profile: None,
                 incognito: false,
                 name: None,
+                wait_for: None,
             },
         )
     };

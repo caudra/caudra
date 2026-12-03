@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
@@ -22,7 +22,7 @@ use crate::origin;
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::screenshot;
 use crate::supervisor::{Hold, Supervisor};
-use crate::tabs::{Browser, Naming, ViewerSession};
+use crate::tabs::{Browser, Naming, Taken, ViewerSession};
 use crate::wire::{
     ClientMessage, DomInputError, DomInputKind, FRAME_FORMAT_VERSION, FrameHeader, KeyEvent,
     KeyInput, MouseEvent, Owner, STREAM_PROTOCOL_VERSION, ServerMessage, ViewerKind, encode_frame,
@@ -64,6 +64,7 @@ pub(crate) const TOUCH_EVENT: &str = "Input.dispatchTouchEvent";
 pub(crate) const IME_EVENT: &str = "Input.imeSetComposition";
 pub(crate) const INSERT_TEXT: &str = "Input.insertText";
 const NOT_FOR_SCREENCAST: &str = "the screencast viewer takes no DOM view messages";
+pub const PAGE_CHANGED: &str = "The page changed before your input reached it. Try again";
 pub const SWITCHED_PROFILE: &str =
     "The project switched to another browser profile. Reconnect to open tabs there";
 
@@ -108,19 +109,22 @@ pub type Holding = dyn Fn(&str) -> Option<Arc<Browser>> + Send + Sync;
 /// over finishes, so none of it reaches the page before that.
 #[derive(Default)]
 pub(crate) struct InputGate {
-    /// The fence of the tab taken over, and how long the input waits for it.
-    fence: Option<(Arc<AsyncMutex<()>>, time::Instant)>,
+    /// The tab taken over, and how long the input waits for its fence.
+    fence: Option<(Taken, time::Instant)>,
     queued: Vec<ClientMessage>,
 }
+
+/// What an [`InputGate`] held back once the agent's action finished: the tab, and the input.
+type Opened = (Taken, Vec<ClientMessage>);
 
 impl InputGate {
     /// `message` when the viewer may handle it now, else `None` with it queued: input behind
     /// input held back already, or input that takes the tab over while the agent acts on it.
-    /// `take_over` makes the shown tab the user's and answers with its fence.
+    /// `take_over` makes the shown tab the user's.
     pub(crate) fn admit(
         &mut self,
         message: ClientMessage,
-        take_over: impl FnOnce() -> Option<Arc<AsyncMutex<()>>>,
+        take_over: impl FnOnce() -> Option<Taken>,
     ) -> Option<ClientMessage> {
         if !ordered(&message) {
             return Some(message);
@@ -130,8 +134,8 @@ impl InputGate {
                 return Some(message);
             }
             match take_over() {
-                Some(fence) if fence.try_lock().is_err() => {
-                    self.fence = Some((fence, time::Instant::now() + FENCE_WAIT));
+                Some(taken) if taken.fence.try_lock().is_err() => {
+                    self.fence = Some((taken, time::Instant::now() + FENCE_WAIT));
                 }
                 _ => return Some(message),
             }
@@ -140,40 +144,76 @@ impl InputGate {
         None
     }
 
+    /// The input held back so far, which never reaches the page: the user answered a dialog
+    /// after it, which may have moved the page on.
+    pub(crate) fn discard(&mut self) -> Vec<ClientMessage> {
+        std::mem::take(&mut self.queued)
+    }
+
     /// The input held back once the agent's action finished, or `Err` with it when that took
     /// longer than [`FENCE_WAIT`]. Pending while nothing is held back.
-    pub(crate) async fn opened(&mut self) -> Result<Vec<ClientMessage>, Vec<ClientMessage>> {
-        let Some((fence, deadline)) = &self.fence else {
+    pub(crate) async fn opened(&mut self) -> Result<Opened, Vec<ClientMessage>> {
+        let Some((taken, deadline)) = &self.fence else {
             return future::pending().await;
         };
-        let opened = time::timeout_at(*deadline, fence.lock()).await.is_ok();
-        self.fence = None;
+        let opened = time::timeout_at(*deadline, taken.fence.lock())
+            .await
+            .is_ok();
         let queued = std::mem::take(&mut self.queued);
-        match opened {
-            true => Ok(queued),
-            false => Err(queued),
+        match (self.fence.take(), opened) {
+            (Some((taken, _)), true) => Ok((taken, queued)),
+            _ => Err(queued),
         }
     }
 }
 
-/// Tells a viewer's user that their input `dropped` never reached the page.
-pub(crate) fn dropped(out: &mpsc::UnboundedSender<Outgoing>, dropped: Vec<ClientMessage>) {
+/// The input `opened` let through that may reach the page: none when the agent's action took too
+/// long or the tab moved to another document meanwhile, which the user hears of.
+pub(crate) fn released(
+    browser: &Browser,
+    out: &mpsc::UnboundedSender<Outgoing>,
+    opened: Result<Opened, Vec<ClientMessage>>,
+) -> Vec<ClientMessage> {
+    match opened {
+        Ok((taken, queued)) if browser.shows(&taken) => queued,
+        Ok((_, queued)) => {
+            dropped(out, queued, PAGE_CHANGED);
+            Vec::new()
+        }
+        Err(queued) => {
+            dropped(out, queued, ACTION_STILL_RUNNING);
+            Vec::new()
+        }
+    }
+}
+
+/// Tells a viewer's user that their input `dropped` never reached the page, and `why`.
+pub(crate) fn dropped(
+    out: &mpsc::UnboundedSender<Outgoing>,
+    dropped: Vec<ClientMessage>,
+    why: &str,
+) {
+    if dropped.is_empty() {
+        return;
+    }
     for message in dropped {
         if let ClientMessage::DomInput { seq, .. } = message {
             let error = Some(DomInputError::Blocked);
             send(out, &ServerMessage::DomInputResult { seq, error });
         }
     }
-    let message = ACTION_STILL_RUNNING.to_owned();
+    let message = why.to_owned();
     send(out, &ServerMessage::Error { message });
 }
 
 /// Whether `message` reaches the page or changes the tab the viewer shows, so it keeps its place
-/// behind input held back.
+/// behind input held back. A dialog answer goes at once: the page takes no input while the
+/// dialog is open, and the agent's action under way may be the one waiting for the answer.
 fn ordered(message: &ClientMessage) -> bool {
     !matches!(
         message,
-        ClientMessage::Ack { .. }
+        ClientMessage::Dialog { .. }
+            | ClientMessage::Ack { .. }
             | ClientMessage::Resize { .. }
             | ClientMessage::Ping { .. }
             | ClientMessage::CloseTab { .. }
@@ -181,6 +221,9 @@ fn ordered(message: &ClientMessage) -> bool {
             | ClientMessage::TakeControl
             | ClientMessage::HandBack { .. }
             | ClientMessage::StopWaiting
+            | ClientMessage::Approve { .. }
+            | ClientMessage::Reject { .. }
+            | ClientMessage::TakeOverApproval { .. }
             | ClientMessage::Steer { .. }
             | ClientMessage::Pause
             | ClientMessage::Resume
@@ -192,8 +235,7 @@ fn ordered(message: &ClientMessage) -> bool {
 }
 
 /// Whether `message` takes a tab the agent controls over: a click, a key, a touch, text, a
-/// dialog or picker answer, or the toolbar. A pointer passing over the page or scrolling it
-/// does not.
+/// picker answer, or the toolbar. A pointer passing over the page or scrolling it does not.
 fn takes_over(message: &ClientMessage) -> bool {
     match message {
         ClientMessage::Mouse { event, .. } => *event != MouseEvent::Moved,
@@ -210,7 +252,6 @@ fn takes_over(message: &ClientMessage) -> bool {
         | ClientMessage::Stop
         | ClientMessage::Grab { .. }
         | ClientMessage::Pick { .. }
-        | ClientMessage::Dialog { .. }
         | ClientMessage::Files { .. } => true,
         _ => false,
     }
@@ -442,15 +483,10 @@ pub async fn run(
                 None => break,
             },
             opened = viewer.gate.opened() => {
-                match opened {
-                    Ok(queued) => {
-                        for message in queued {
-                            if !viewer.moved {
-                                viewer.take(message).await;
-                            }
-                        }
+                for message in released(&viewer.browser, &viewer.out, opened) {
+                    if !viewer.moved {
+                        viewer.take(message).await;
                     }
-                    Err(queued) => dropped(&viewer.out, queued),
                 }
                 if viewer.moved {
                     break;
@@ -575,7 +611,7 @@ pub(crate) fn shown_tab(
 /// Handles what every viewer kind of `view`'s project does alike: a message about `session`'s
 /// tab rather than how the viewer shows it. Any other message comes back.
 pub(crate) async fn control(
-    browser: &Browser,
+    browser: &Arc<Browser>,
     view: &ProjectView,
     session: Option<&ViewerSession>,
     out: &mpsc::UnboundedSender<Outgoing>,
@@ -601,6 +637,21 @@ pub(crate) async fn control(
         ClientMessage::StopWaiting => {
             if let Some(session) = session {
                 browser.stop_waiting(session.tab())?;
+            }
+        }
+        ClientMessage::Approve { approval } => {
+            if let Some(session) = session {
+                browser.approve(session.tab(), &approval)?;
+            }
+        }
+        ClientMessage::Reject { approval, note } => {
+            if let Some(session) = session {
+                browser.reject(session.tab(), &approval, note)?;
+            }
+        }
+        ClientMessage::TakeOverApproval { approval } => {
+            if let Some(session) = session {
+                browser.take_over_approval(session.tab(), &approval)?;
             }
         }
         ClientMessage::Steer { text } => steer(browser, session, |codrive| codrive.steer(&text))?,
@@ -634,9 +685,12 @@ pub(crate) async fn control(
                 browser.page_call(&tab, method).await?;
             }
         }
-        ClientMessage::Dialog { accept, text } => {
-            if let Some(tab) = claimed().await {
-                browser.answer_dialog(&tab, accept, &text).await?;
+        // The agent's action under way waits for the dialog, so the answer never waits for it.
+        ClientMessage::Dialog { id, accept, text } => {
+            if let Some(session) = session {
+                browser
+                    .answer_user_dialog(session.tab(), id, accept, &text)
+                    .await?;
             }
         }
         ClientMessage::Files { files } => {
@@ -1022,6 +1076,9 @@ impl Viewer {
 
     /// Handles `message` now, unless the input gate holds it back.
     async fn take(&mut self, message: ClientMessage) {
+        if matches!(message, ClientMessage::Dialog { .. }) {
+            dropped(&self.out, self.gate.discard(), PAGE_CHANGED);
+        }
         let (browser, session) = (&self.browser, &self.session);
         let take_over = || browser.take_over(session.as_ref()?.tab());
         if let Some(message) = self.gate.admit(message, take_over) {
@@ -1211,7 +1268,7 @@ mod tests {
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::time;
 
-    use super::{FENCE_WAIT, InputGate, LADDER, concerns, takes_over};
+    use super::{FENCE_WAIT, InputGate, LADDER, Taken, concerns, takes_over};
     use crate::codrive::StepStatus;
     use crate::wire::{
         ClientMessage, DomInputKind, DomTarget, Download, DownloadState, MouseButton, MouseEvent,
@@ -1259,8 +1316,24 @@ mod tests {
 
     const PING: ClientMessage = ClientMessage::Ping { t: 1.0 };
 
-    fn untouched() -> Option<Arc<AsyncMutex<()>>> {
+    fn untouched() -> Option<Taken> {
         panic!("only input that takes the tab over takes it")
+    }
+
+    fn taken(fence: &Arc<AsyncMutex<()>>) -> Option<Taken> {
+        Some(Taken {
+            fence: Arc::clone(fence),
+            tab: SHOWN.to_owned(),
+            document: String::new(),
+        })
+    }
+
+    fn answer() -> ClientMessage {
+        ClientMessage::Dialog {
+            id: 1,
+            accept: true,
+            text: String::new(),
+        }
     }
 
     #[test_case(mouse(MouseEvent::Pressed), true ; "a_click")]
@@ -1278,11 +1351,11 @@ mod tests {
         let acting = Arc::clone(&fence).lock_owned().await;
         let mut gate = InputGate::default();
 
-        let click = gate.admit(mouse(MouseEvent::Pressed), || Some(Arc::clone(&fence)));
+        let click = gate.admit(mouse(MouseEvent::Pressed), || taken(&fence));
         let scroll = gate.admit(wheel(), untouched);
         let ping = gate.admit(PING, untouched);
         drop(acting);
-        let opened = gate.opened().await;
+        let opened = gate.opened().await.map(|(_, queued)| queued);
 
         assert_eq!((click, scroll, ping), (None, None, Some(PING)));
         assert_eq!(opened, Ok(vec![mouse(MouseEvent::Pressed), wheel()]));
@@ -1295,12 +1368,40 @@ mod tests {
         let mut gate = InputGate::default();
         let started = time::Instant::now();
 
-        gate.admit(mouse(MouseEvent::Pressed), || Some(Arc::clone(&fence)));
-        let opened = gate.opened().await;
+        gate.admit(mouse(MouseEvent::Pressed), || taken(&fence));
+        let opened = gate.opened().await.map(|(_, queued)| queued);
 
         assert_eq!(opened, Err(vec![mouse(MouseEvent::Pressed)]));
         assert!(started.elapsed() >= FENCE_WAIT);
         assert_eq!(gate.admit(wheel(), untouched), Some(wheel()));
+    }
+
+    #[tokio::test]
+    async fn a_dialog_answer_goes_ahead_of_input_the_agents_action_holds_back() {
+        let fence = Arc::new(AsyncMutex::new(()));
+        let _acting = fence.lock().await;
+        let mut gate = InputGate::default();
+
+        let click = gate.admit(mouse(MouseEvent::Pressed), || taken(&fence));
+        let answered = gate.admit(answer(), untouched);
+
+        assert_eq!((click, answered), (None, Some(answer())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn input_held_back_before_a_dialog_answer_never_reaches_the_page() {
+        let fence = Arc::new(AsyncMutex::new(()));
+        let acting = Arc::clone(&fence).lock_owned().await;
+        let mut gate = InputGate::default();
+
+        gate.admit(mouse(MouseEvent::Pressed), || taken(&fence));
+        let discarded = gate.discard();
+        gate.admit(wheel(), untouched);
+        drop(acting);
+        let opened = gate.opened().await.map(|(_, queued)| queued);
+
+        assert_eq!(discarded, vec![mouse(MouseEvent::Pressed)]);
+        assert_eq!(opened, Ok(vec![wheel()]));
     }
 
     #[test]
@@ -1308,7 +1409,7 @@ mod tests {
         let fence = Arc::new(AsyncMutex::new(()));
         let mut gate = InputGate::default();
 
-        let click = gate.admit(mouse(MouseEvent::Pressed), || Some(Arc::clone(&fence)));
+        let click = gate.admit(mouse(MouseEvent::Pressed), || taken(&fence));
 
         assert_eq!(click, Some(mouse(MouseEvent::Pressed)));
     }

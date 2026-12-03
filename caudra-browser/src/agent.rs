@@ -2,6 +2,7 @@
 //! gets back. Anything the page wrote comes back marked `untrusted`.
 
 use std::fmt;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::time;
 use url::Url;
 
+use crate::approval::{self, APPROVAL_NEEDS_SESSION, Approval};
 use crate::codrive::{CoDrive, RunEvent};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
 use crate::names;
@@ -20,7 +22,7 @@ use crate::prerender::{self, NetworkRules};
 use crate::render::{self, Frame};
 use crate::supervisor::Supervisor;
 use crate::tabs::{Browser, CAPTURE_DEADLINE, Naming, Settled, normalize_url};
-use crate::wire::{Download, Owner, TabSummary};
+use crate::wire::{Dialog, Download, Owner, TabSummary};
 use crate::{BrowserError, CdpError, Flavor};
 
 pub const DIALOG_OPEN: &str =
@@ -28,9 +30,11 @@ pub const DIALOG_OPEN: &str =
 pub const SCHEME_REFUSED: &str = "the agent may open http, https, data: and about:blank URLs only";
 pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or did not answer; wait for it with browser.wait_for() and try again";
 pub const NO_DOWNLOAD: &str = "no finished download of this project has that guid";
+pub const NO_MATCH: &str = "no element of the page matches the selector";
+pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 10;
+pub const AGENT_PROTOCOL_VERSION: u32 = 11;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -45,8 +49,10 @@ const WAIT_POLL: Duration = Duration::from_millis(100);
 const RETRY_CAPTURE_DEADLINE: Duration = Duration::from_secs(15);
 const LOADED: &str = "document.readyState === 'complete'";
 const HELD_BY_USER: &str = "held_by_user";
-/// What `status` leaves out of a tab the user holds: what its page says and where it is.
-const HELD_HIDES: &[&str] = &["url", "title", "favicon", "dialog", "hold"];
+pub const AWAITING_APPROVAL: &str = "awaiting_approval";
+/// What `status` leaves out of a tab the user holds or is asked to approve an op on: what its
+/// page says, where it is, and what the op would do.
+const HELD_HIDES: &[&str] = &["url", "title", "favicon", "dialog", "hold", "approval"];
 
 /// A page's HTML after its scripts ran, for the agent to extract what it says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +76,54 @@ pub struct DownloadedFile {
     pub untrusted: bool,
 }
 
+/// What a wait waits for: text the page shows, an element a CSS selector matches, or a URL that
+/// holds `url`; with none of them, the page loaded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Until {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The most it waits, [`DEFAULT_WAIT`] by default and [`MAX_WAIT`] at most.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl Until {
+    /// The expression that is true in the page once the wait is over, refused when the wait
+    /// names more than one thing to wait for.
+    fn condition(&self) -> Result<String, BrowserError> {
+        Ok(match (&self.text, &self.selector, &self.url) {
+            (Some(text), None, None) => format!(
+                "!!document.body && document.body.innerText.includes({})",
+                json!(text)
+            ),
+            (None, Some(selector), None) => {
+                format!("!!document.querySelector({})", json!(selector))
+            }
+            (None, None, Some(url)) => format!("location.href.includes({})", json!(url)),
+            (None, None, None) => LOADED.to_owned(),
+            _ => return Err(BrowserError::Refused(ONE_CONDITION.to_owned())),
+        })
+    }
+
+    fn within(&self) -> Duration {
+        self.timeout_ms
+            .map_or(DEFAULT_WAIT, Duration::from_millis)
+            .min(MAX_WAIT)
+    }
+}
+
+/// How a wait ended: whether the page met what it waited for, and after how long.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waited {
+    pub met: bool,
+    pub waited_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentRequest {
@@ -86,11 +140,17 @@ pub enum AgentRequest {
         /// What the tab's id spells after `tab_`, else what its page is called.
         #[serde(default)]
         name: Option<String>,
+        /// What the page shows once it loaded, waited for before the answer.
+        #[serde(default)]
+        wait_for: Option<Until>,
     },
     Navigate {
         #[serde(default)]
         tab: Option<String>,
         url: String,
+        /// What the page shows once it loaded, waited for before the answer.
+        #[serde(default)]
+        wait_for: Option<Until>,
     },
     /// What the agent may act on and the text in view, with [`observe::Observation`]'s shape.
     Observe {
@@ -125,6 +185,17 @@ pub enum AgentRequest {
         guard: Option<String>,
         #[serde(default)]
         value: Option<String>,
+        /// The element's label, in place of `element` and `guard`, found by an observation
+        /// inside the call.
+        #[serde(default)]
+        label: Option<String>,
+        /// The role of the element `label` names.
+        #[serde(default)]
+        role: Option<String>,
+        /// Why the user approves the op before it runs, which asks them to. The call waits up
+        /// to [`AWAIT_SLICE`] for the answer, then answers `waiting` with the approval to await.
+        #[serde(default)]
+        approve: Option<String>,
     },
     /// Tells the tab's viewers of the run that drives it, answered with the tab. A start claims
     /// the tab for the agent.
@@ -137,6 +208,9 @@ pub enum AgentRequest {
     Html {
         #[serde(default)]
         tab: Option<String>,
+        /// A CSS selector: the HTML of the first element it matches alone.
+        #[serde(default)]
+        selector: Option<String>,
     },
     /// The file a finished download of the project wrote, answered with [`DownloadedFile`]'s
     /// shape.
@@ -332,7 +406,7 @@ impl AgentRequest {
         match self {
             Self::Navigate { tab, .. }
             | Self::Observe { tab, .. }
-            | Self::Html { tab }
+            | Self::Html { tab, .. }
             | Self::Screenshot { tab }
             | Self::Perform { tab, .. }
             | Self::Drive { tab, .. }
@@ -401,29 +475,33 @@ pub async fn run(
             url,
             incognito,
             name,
+            wait_for,
             ..
         } => {
+            let url = reachable(&url)?;
+            wait_for.as_ref().map(Until::condition).transpose()?;
             let naming = Naming::Agent(name.as_deref());
             let tab = browser
-                .open(&reachable(&url)?, Owner::Agent, project, incognito, naming)
+                .open_blank(&url, Owner::Agent, project, incognito, naming)
                 .await?;
             let takeovers = browser.claim_for_agent(&tab, session)?;
-            Admitted {
+            let admitted = Admitted {
                 browser: &browser,
                 session,
                 tab,
                 takeovers,
+            };
+            match url == BLANK {
+                true => admitted.arrived(wait_for).await,
+                false => admitted.navigated(&url, wait_for).await,
             }
-            .loaded()
-            .await
         }
-        AgentRequest::Navigate { tab, url } => {
+        AgentRequest::Navigate { tab, url, wait_for } => {
             let url = reachable(&url)?;
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
-            admitted
-                .acting(browser.navigate(&admitted.tab, &url))
-                .await?;
-            admitted.loaded().await
+            wait_for.as_ref().map(Until::condition).transpose()?;
+            agents(&browser, project, session, tab.as_deref())?
+                .navigated(&url, wait_for)
+                .await
         }
         AgentRequest::Observe {
             tab,
@@ -437,9 +515,9 @@ pub async fn run(
             observation.run = browser.run_control(&admitted.tab, run.as_deref());
             Ok(json!(observation))
         }
-        AgentRequest::Html { tab } => {
+        AgentRequest::Html { tab, selector } => {
             let admitted = readable(&browser, project, session, tab.as_deref())?;
-            admitted.kept(html(&browser, &admitted.tab).await)
+            admitted.kept(html(&browser, &admitted.tab, selector.as_deref()).await)
         }
         AgentRequest::Download { guid } => {
             downloaded(browser.agent_download(&guid, project), &guid)
@@ -456,6 +534,9 @@ pub async fn run(
             element,
             guard,
             value,
+            label,
+            role,
+            approve,
         } => {
             let admitted = agents(&browser, project, session, tab.as_deref())?;
             let tab = &admitted.tab;
@@ -464,7 +545,12 @@ pub async fn run(
                 element,
                 guard,
                 value,
+                label,
+                role,
             };
+            if let Some(reason) = approve {
+                return admitted.approved(action, &reason).await;
+            }
             admitted
                 .acting(async {
                     browser.admit_action(tab)?;
@@ -520,27 +606,27 @@ pub async fn run(
             timeout_ms,
         } => {
             let admitted = readable(&browser, project, session, tab.as_deref())?;
-            let condition = match (text, selector, url) {
-                (Some(text), _, _) => format!(
-                    "!!document.body && document.body.innerText.includes({})",
-                    json!(text)
-                ),
-                (_, Some(selector), _) => format!("!!document.querySelector({})", json!(selector)),
-                (_, _, Some(url)) => format!("location.href.includes({})", json!(url)),
-                _ => LOADED.to_owned(),
+            let until = Until {
+                text,
+                selector,
+                url,
+                timeout_ms,
             };
-            let within = timeout_ms
-                .map_or(DEFAULT_WAIT, Duration::from_millis)
-                .min(MAX_WAIT);
-            let waited = admitted.wait_until(&condition, within).await?;
-            Ok(json!({ "tab": admitted.tab, "waited_ms": waited.as_millis() as u64 }))
+            match browser
+                .settle(&admitted.tab, admitted.wait_until(&until))
+                .await?
+            {
+                Settled::Dialog(dialog) => admitted.kept(Ok(paused(&admitted.tab, &dialog))),
+                Settled::Done(waited) => Ok(
+                    json!({ "tab": admitted.tab, "met": waited.met, "waited_ms": waited.waited_ms }),
+                ),
+            }
         }
         AgentRequest::Dialog { tab, accept, text } => {
             let admitted = agents(&browser, project, session, tab.as_deref())?;
             let text = text.as_deref().unwrap_or_default();
-            admitted
-                .acting(browser.answer_dialog(&admitted.tab, accept, text))
-                .await?;
+            admitted.kept(Ok(()))?;
+            browser.answer_dialog(&admitted.tab, accept, text).await?;
             Ok(json!({ "tab": admitted.tab, "ok": true }))
         }
         AgentRequest::Render { page, frame } => render::screenshot(&browser, &page, frame).await,
@@ -597,18 +683,24 @@ pub fn opens_without_a_tab(request: &AgentRequest) -> bool {
 }
 
 /// Project `project`'s tabs as `status` lists them to the agent: one the user controls shows as
-/// `held_by_user`, without its title, URL, icon, dialog or hold.
+/// `held_by_user`, and one with an op waiting for their approval as `awaiting_approval`, without
+/// its title, URL, icon, dialog, hold or approval.
 pub fn listed(tabs: &[TabSummary]) -> Vec<Value> {
     tabs.iter()
         .map(|summary| {
             let mut listed = json!(summary);
-            if summary.owner == Owner::User
+            let marker = match (summary.owner, &summary.approval) {
+                (Owner::User, _) => Some(HELD_BY_USER),
+                (_, Some(_)) => Some(AWAITING_APPROVAL),
+                _ => None,
+            };
+            if let Some(marker) = marker
                 && let Some(fields) = listed.as_object_mut()
             {
                 for hidden in HELD_HIDES {
                     fields.remove(*hidden);
                 }
-                fields.insert(HELD_BY_USER.to_owned(), json!(true));
+                fields.insert(marker.to_owned(), json!(true));
             }
             listed
         })
@@ -642,10 +734,44 @@ impl Admitted<'_> {
         work.await
     }
 
+    /// What `action` did once the user approved it for `reason`, which the call waits up to
+    /// [`AWAIT_SLICE`] for: else `waiting`, with the approval to await. The page is checked as
+    /// for any op first, so the user never answers one it would refuse.
+    async fn approved(&self, action: Action, reason: &str) -> Result<Value, BrowserError> {
+        let waiter = self
+            .session
+            .ok_or_else(|| BrowserError::Refused(APPROVAL_NEEDS_SESSION.to_owned()))?;
+        let id = self
+            .acting(async {
+                self.browser.admit_action(&self.tab)?;
+                let (action, element) = perform::prepare(self.browser, &self.tab, action).await?;
+                self.kept(Ok(()))?;
+                let approval = Approval::new(waiter, reason, action, element, self.takeovers);
+                self.browser.ask_approval(&self.tab, approval)
+            })
+            .await?;
+        let withdraw = Withdraw {
+            browser: self.browser,
+            tab: &self.tab,
+            approval: &id,
+            waiter,
+        };
+        let answer = self
+            .browser
+            .await_hand_back(&self.tab, &id, self.session, AWAIT_SLICE)
+            .await;
+        mem::forget(withdraw);
+        approval::answered(&self.tab, &id, answer?)
+    }
+
     /// Where the tab ended up once its page loaded, or as far as it got within
-    /// [`DEFAULT_WAIT`].
+    /// [`DEFAULT_WAIT`], or the dialog the page opened meanwhile.
     async fn loaded(&self) -> Result<Value, BrowserError> {
-        let complete = self.wait_until(LOADED, DEFAULT_WAIT).await.is_ok();
+        let waited = async { Ok::<_, BrowserError>(self.wait_until(&Until::default()).await) };
+        let complete = match self.browser.settle(&self.tab, waited).await? {
+            Settled::Dialog(dialog) => return self.kept(Ok(paused(&self.tab, &dialog))),
+            Settled::Done(waited) => waited.is_ok_and(|waited| waited.met),
+        };
         let target = self.browser.target_of(&self.tab)?;
         let info = self
             .browser
@@ -658,38 +784,82 @@ impl Admitted<'_> {
         )
     }
 
-    /// How long the tab took to meet `condition`, polled until `within` passed or the user took
-    /// the tab over.
-    async fn wait_until(
-        &self,
-        condition: &str,
-        within: Duration,
-    ) -> Result<Duration, BrowserError> {
+    /// Where the tab ended up once it loaded `url`, as [`Self::arrived`] says, or the dialog that
+    /// held the navigation.
+    async fn navigated(&self, url: &str, until: Option<Until>) -> Result<Value, BrowserError> {
+        match self.acting(self.browser.navigate(&self.tab, url)).await? {
+            Some(dialog) => Ok(paused(&self.tab, &dialog)),
+            None => self.arrived(until).await,
+        }
+    }
+
+    /// Where the tab ended up, as [`Self::loaded`] says, and then how the wait for `until` ended,
+    /// or the dialog the page opened meanwhile.
+    async fn arrived(&self, until: Option<Until>) -> Result<Value, BrowserError> {
+        let mut arrived = self.loaded().await?;
+        let Some(until) = until.filter(|_| arrived["dialog"].is_null()) else {
+            return Ok(arrived);
+        };
+        match self
+            .browser
+            .settle(&self.tab, self.wait_until(&until))
+            .await?
+        {
+            Settled::Dialog(dialog) => self.kept(Ok(paused(&self.tab, &dialog))),
+            Settled::Done(waited) => {
+                arrived["waited"] = json!(waited);
+                Ok(arrived)
+            }
+        }
+    }
+
+    /// How the wait for `until` ended, polled until the page met it, its time passed, or the
+    /// user took the tab over. A page that throws on the condition, as on a selector that is not
+    /// one, ends it with the error; a page that does not answer, as while it navigates, is asked
+    /// again until the time passes.
+    async fn wait_until(&self, until: &Until) -> Result<Waited, BrowserError> {
+        let (condition, within) = (until.condition()?, until.within());
         let started = Instant::now();
         let session = self.browser.session_of(&self.tab)?;
         let mut poll = time::interval(WAIT_POLL);
         loop {
             poll.tick().await;
-            let reply = self
-                .browser
-                .cdp
-                .call(
-                    "Runtime.evaluate",
-                    json!({ "expression": condition, "returnByValue": true }),
-                    Some(&session),
-                )
-                .await;
+            let asked = self.browser.cdp.call(
+                "Runtime.evaluate",
+                json!({ "expression": &condition, "returnByValue": true }),
+                Some(&session),
+            );
+            let reply = time::timeout(within.saturating_sub(started.elapsed()), asked).await;
             self.kept(Ok(()))?;
-            if reply.is_ok_and(|reply| reply["result"]["value"] == json!(true)) {
-                return Ok(started.elapsed());
-            }
-            if started.elapsed() >= within {
-                return Err(BrowserError::Refused(format!(
-                    "timed out after {} ms waiting for {condition}",
-                    within.as_millis()
-                )));
+            let met = match reply {
+                Ok(Ok(reply)) => {
+                    page_exception(&reply)?;
+                    reply["result"]["value"] == json!(true)
+                }
+                Ok(Err(_)) | Err(_) => false,
+            };
+            if met || started.elapsed() >= within {
+                return Ok(Waited {
+                    met,
+                    waited_ms: started.elapsed().as_millis() as u64,
+                });
             }
         }
+    }
+}
+
+/// Withdraws approval `approval` of `tab` when the call that asked for it goes before it ends.
+struct Withdraw<'a> {
+    browser: &'a Browser,
+    tab: &'a str,
+    approval: &'a str,
+    waiter: &'a str,
+}
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        self.browser
+            .forget_wait(self.tab, self.approval, Some(self.waiter));
     }
 }
 
@@ -758,9 +928,7 @@ async fn evaluate(browser: &Browser, tab: &str, expression: &str) -> Result<Valu
         Some(&session),
     );
     match browser.settle(tab, call).await? {
-        Settled::Dialog(dialog) => {
-            Ok(json!({ "tab": tab, "dialog": dialog, "hint": DIALOG_OPEN, "untrusted": true }))
-        }
+        Settled::Dialog(dialog) => Ok(paused(tab, &dialog)),
         Settled::Done(reply) => {
             page_exception(&reply)?;
             Ok(json!({ "tab": tab, "value": reply["result"]["value"], "untrusted": true }))
@@ -768,22 +936,45 @@ async fn evaluate(browser: &Browser, tab: &str, expression: &str) -> Result<Valu
     }
 }
 
-/// Tab `tab`'s HTML as its scripts left it, up to [`MAX_HTML_BYTES`].
-async fn html(browser: &Browser, tab: &str) -> Result<Value, BrowserError> {
+/// The answer to a call that `dialog` stopped on `tab`, which the agent answers with
+/// `browser.dialog` or hands to the user.
+fn paused(tab: &str, dialog: &Dialog) -> Value {
+    json!({ "tab": tab, "dialog": dialog, "hint": DIALOG_OPEN, "untrusted": true })
+}
+
+/// Tab `tab`'s HTML as its scripts left it, or that of the first element `selector` matches, up
+/// to [`MAX_HTML_BYTES`].
+async fn html(browser: &Browser, tab: &str, selector: Option<&str>) -> Result<Value, BrowserError> {
     let session = browser.session_of(tab)?;
     let markup = async {
         let document = browser
             .cdp
             .call("DOM.getDocument", json!({ "depth": 0 }), Some(&session))
             .await?;
-        browser
+        let mut node = document["root"]["nodeId"].clone();
+        if let Some(selector) = selector {
+            let found = browser
+                .cdp
+                .call(
+                    "DOM.querySelector",
+                    json!({ "nodeId": node, "selector": selector }),
+                    Some(&session),
+                )
+                .await
+                .map_err(|error| BrowserError::Refused(format!("{selector:?}: {error}")))?;
+            node = found["nodeId"].clone();
+            if node == json!(0) {
+                return Err(BrowserError::Refused(format!("{NO_MATCH} {selector:?}")));
+            }
+        }
+        Ok(browser
             .cdp
             .call(
                 "DOM.getOuterHTML",
-                json!({ "nodeId": document["root"]["nodeId"] }),
+                json!({ "nodeId": node }),
                 Some(&session),
             )
-            .await
+            .await?)
     };
     let markup = browser
         .unless_dialog(tab, markup)
@@ -838,14 +1029,18 @@ mod tests {
     use super::*;
 
     #[test_case(json!({"action": "status"}), AgentRequest::Status ; "status")]
-    #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()) } ; "perform")]
-    #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None } ; "perform_on_the_page")]
+    #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()), label: None, role: None, approve: None } ; "perform")]
+    #[test_case(json!({"action": "perform", "op": "click", "label": "Save", "role": "button"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Save".to_owned()), role: Some("button".to_owned()), approve: None } ; "perform_by_label")]
+    #[test_case(json!({"action": "perform", "op": "click", "label": "Send", "approve": "Send the reply"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Send".to_owned()), role: None, approve: Some("Send the reply".to_owned()) } ; "perform_once_approved")]
+    #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None, label: None, role: None, approve: None } ; "perform_on_the_page")]
     #[test_case(json!({"action": "drive", "tab": "T", "event": {"kind": "end", "run": "brn_sign-up", "waiting": "solve the check"}}), AgentRequest::Drive { tab: Some("T".to_owned()), event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: Some("solve the check".to_owned()) } } ; "drive_ends_waiting")]
     #[test_case(json!({"action": "observe", "marks": true, "crops": ["e1"]}), AgentRequest::Observe { tab: None, marks: true, crops: vec!["e1".to_owned()], run: None } ; "observe")]
     #[test_case(json!({"action": "wait_for", "text": "Done"}), AgentRequest::WaitFor { tab: None, text: Some("Done".to_owned()), selector: None, url: None, timeout_ms: None } ; "wait_for")]
-    #[test_case(json!({"action": "open", "url": "a"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: None } ; "open_in_the_projects_profile")]
-    #[test_case(json!({"action": "open", "url": "a", "profile": "work", "incognito": true}), AgentRequest::Open { url: "a".to_owned(), profile: Some("work".to_owned()), incognito: true, name: None } ; "open_incognito_in_a_named_profile")]
-    #[test_case(json!({"action": "open", "url": "a", "name": "docs login"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: Some("docs login".to_owned()) } ; "open_named")]
+    #[test_case(json!({"action": "open", "url": "a"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: None, wait_for: None } ; "open_in_the_projects_profile")]
+    #[test_case(json!({"action": "open", "url": "a", "profile": "work", "incognito": true}), AgentRequest::Open { url: "a".to_owned(), profile: Some("work".to_owned()), incognito: true, name: None, wait_for: None } ; "open_incognito_in_a_named_profile")]
+    #[test_case(json!({"action": "open", "url": "a", "name": "docs login"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: Some("docs login".to_owned()), wait_for: None } ; "open_named")]
+    #[test_case(json!({"action": "navigate", "url": "a", "wait_for": {"text": "Feed", "timeout_ms": 5000}}), AgentRequest::Navigate { tab: None, url: "a".to_owned(), wait_for: Some(Until { text: Some("Feed".to_owned()), timeout_ms: Some(5000), ..Until::default() }) } ; "navigate_waiting_for_text")]
+    #[test_case(json!({"action": "html", "selector": "main"}), AgentRequest::Html { tab: None, selector: Some("main".to_owned()) } ; "html_of_an_element")]
     fn requests_parse_as_the_module_sends_them(value: Value, expected: AgentRequest) {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
@@ -855,25 +1050,36 @@ mod tests {
 
     #[test_case(AgentRequest::Status, true ; "status_reads")]
     #[test_case(AgentRequest::Observe { tab: None, marks: true, crops: Vec::new(), run: None }, true ; "observe_reads")]
-    #[test_case(AgentRequest::Html { tab: None }, true ; "html_reads")]
-    #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None }, false ; "perform_changes")]
+    #[test_case(AgentRequest::Html { tab: None, selector: None }, true ; "html_reads")]
+    #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None, label: None, role: None, approve: None }, false ; "perform_changes")]
     #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, false ; "evaluate_changes")]
     #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: None } }, false ; "drive_changes")]
-    #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true, name: None }, false ; "open_changes")]
+    #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true, name: None, wait_for: None }, false ; "open_changes")]
     fn read_only_requests_are_the_reads(request: AgentRequest, read_only: bool) {
         assert_eq!(request.is_read_only(), read_only);
     }
 
-    #[test_case(Owner::User, true ; "the_users_tab_is_hidden")]
-    #[test_case(Owner::Agent, false ; "the_agents_tab_shows")]
-    #[test_case(Owner::Unclaimed, false ; "a_free_tab_shows")]
-    fn status_hides_what_every_tab_the_user_controls_shows(owner: Owner, hidden: bool) {
+    #[test_case(Owner::User, false, Some(HELD_BY_USER) ; "the_users_tab_is_hidden")]
+    #[test_case(Owner::Agent, true, Some(AWAITING_APPROVAL) ; "a_tab_awaiting_approval_is_hidden")]
+    #[test_case(Owner::Agent, false, None ; "the_agents_tab_shows")]
+    #[test_case(Owner::Unclaimed, false, None ; "a_free_tab_shows")]
+    fn status_hides_tabs_the_user_controls_or_is_asked_about(
+        owner: Owner,
+        asking: bool,
+        marker: Option<&str>,
+    ) {
+        let approval = asking.then(|| {
+            json!({ "id": "apr_send-1", "session": "s1", "title": null, "reason": "Send",
+                "op": "type", "label": "Message", "role": "textbox", "value": "secret plan",
+                "clipped": false, "rect": null, "since": 0 })
+        });
         let summary: TabSummary = serde_json::from_value(json!({
             "id": "T", "url": "https://bank.example/", "title": "Bank", "loading": false,
             "favicon": "data:,", "owner": owner, "incognito": false, "active": true,
             "canBack": false, "canForward": false, "dialog": null, "fileChooser": null,
             "driving": null, "blocked": 0,
             "hold": { "session": "s1", "title": null, "reason": null, "since": 0 },
+            "approval": approval,
         }))
         .unwrap();
 
@@ -883,8 +1089,10 @@ mod tests {
             .iter()
             .filter(|field| listed.get(**field).is_some())
             .collect();
-        assert_eq!(shown.is_empty(), hidden, "{listed}");
-        assert_eq!(listed.get(HELD_BY_USER).is_some(), hidden);
+        assert_eq!(shown.is_empty(), marker.is_some(), "{listed}");
+        for flag in [HELD_BY_USER, AWAITING_APPROVAL] {
+            assert_eq!(listed.get(flag).is_some(), marker == Some(flag), "{listed}");
+        }
     }
 
     #[test_case("localhost:5173", Some("http://localhost:5173") ; "dev_server")]

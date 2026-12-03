@@ -6,6 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use url::Url;
 
 use crate::tabs::now_millis;
@@ -153,13 +154,18 @@ pub enum HandBackState {
     HandedBack,
     Stopped,
     Closed,
+    /// The user approved the op an approval asked for, which then ran or was refused.
+    Approved,
+    Rejected,
 }
 
-/// What an `await_hand_back` call answers. `title` is page text, so the answer is untrusted.
+/// What an `await_hand_back` call answers, for a hold or an approval. `title` and `outcome` are
+/// page text, so the answer is untrusted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandBack {
     pub tab: String,
-    /// The hold a `waiting` answer to a handoff started, which the waiter awaits.
+    /// The hold a `waiting` answer to a handoff started, or that the user's takeover of a tab
+    /// started in place of an approval, which the waiter awaits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<String>,
     pub state: HandBackState,
@@ -176,6 +182,12 @@ pub struct HandBack {
     /// The run to resume once the tab is back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// What the approved op did, as `perform` answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Value>,
+    /// Why the approved op did not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
     pub untrusted: bool,
 }
 
@@ -190,6 +202,8 @@ impl HandBack {
             origin: None,
             title: None,
             run: None,
+            outcome: None,
+            refusal: None,
             untrusted: true,
         }
     }

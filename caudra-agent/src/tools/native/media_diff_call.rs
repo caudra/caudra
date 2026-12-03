@@ -8,7 +8,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use caudra_files::scm::repo::{Repo, RevisionReader, ScmError};
+use caudra_files::scm::engine::{self as git_engine, Checked, Engine};
+use caudra_files::scm::repo::ScmError;
 use caudra_storage::StateDir;
 use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::media::{MediaHash, MediaStore};
@@ -91,12 +92,13 @@ impl Against {
 }
 
 /// What a call reads, settled once before it asks: the file, the other when it compares two, and
-/// where the repository holding the file reads its objects from when it compares with a revision.
+/// the repository holding the file, with where it reads its objects from, when it compares with
+/// a revision.
 #[derive(Clone, Debug)]
 struct Files {
     path: PathBuf,
     other: Option<PathBuf>,
-    objects: Vec<PathBuf>,
+    repository: Option<Checked>,
 }
 
 pub(crate) struct DiffCall {
@@ -124,17 +126,18 @@ impl DiffCall {
         if let Some(files) = self.files.get() {
             return Ok(files);
         }
-        let (kind, raw, against, cwd) = (
+        let (kind, raw, against, cwd, cancel) = (
             self.kind,
             self.raw_path.clone(),
             self.against.clone(),
             ctx.permissions.project_cwd(),
+            ctx.cancel.clone(),
         );
         let files = smol::unblock(move || {
             let path = locate(kind, &raw, &cwd)?;
-            let objects = match &against {
-                Against::Revision(_) => history(&path)?.object_sources().to_vec(),
-                Against::File(_) | Against::Version(_) => Vec::new(),
+            let repository = match &against {
+                Against::Revision(_) => Some(repository_of(&path, &|| cancel.is_cancelled())?),
+                Against::File(_) | Against::Version(_) => None,
             };
             Ok::<_, ToolError>(Files {
                 other: match &against {
@@ -142,7 +145,7 @@ impl DiffCall {
                     Against::Revision(_) | Against::Version(_) => None,
                 },
                 path,
-                objects,
+                repository,
             })
         })
         .await?;
@@ -173,7 +176,11 @@ impl DiffCall {
 
     /// Each file and folder the call reads, as permission checks see it.
     fn read_resources(&self) -> Vec<(PermissionResourceKind, PathBuf)> {
-        let objects = self.files.get().map_or(&[][..], |files| &files.objects);
+        let objects = self
+            .files
+            .get()
+            .and_then(|files| files.repository.as_ref())
+            .map_or(&[][..], Checked::object_sources);
         self.read_paths()
             .into_iter()
             .map(|path| (PermissionResourceKind::File, path))
@@ -214,54 +221,52 @@ fn read(kind: MediaKind, path: &Path) -> Result<Vec<u8>, ToolError> {
     }
 }
 
+/// `error` as the call's failure: a stopped read as cancelled, one past its time limit as timed
+/// out.
 fn scm_error(error: ScmError) -> ToolError {
-    let failure = match error {
+    let failure = match &error {
         ScmError::UnknownCommit(_) | ScmError::NotARepository(_) => ToolFailure::InvalidInput,
+        ScmError::Cancelled => ToolFailure::Cancelled,
+        ScmError::TimeLimit(_) => ToolFailure::Timeout,
+        ScmError::Read(why) if why == git_engine::REPOSITORY_CHANGED => {
+            return ToolError::new(ToolFailure::Other, REPOSITORY_CHANGED);
+        }
         _ => ToolFailure::Other,
     };
     ToolError::new(failure, error.to_string())
 }
 
-/// The repository holding the file at `path`, opened once to read it at revisions.
-pub(crate) fn history(path: &Path) -> Result<RevisionReader, ToolError> {
-    Repo::discover(path.parent().unwrap_or(path))
-        .and_then(|repo| repo.revision_reader())
+/// The repository holding `path` and where it reads its objects from, as the git engine finds
+/// them for a read of `path` at a revision. The search ends once `stop` answers true.
+pub(crate) fn repository_of(path: &Path, stop: &dyn Fn() -> bool) -> Result<Checked, ToolError> {
+    Engine::current()
+        .locate(path.parent().unwrap_or(path), stop)
         .map_err(scm_error)
 }
 
-/// The repository holding `path`, while it reads its objects only from the `approved` places,
-/// and the file's name in it. The reader keeps the stores it was checked with, so a later change
-/// to the repository's alternates or `.git` cannot send a read elsewhere.
-fn checked_history(
+/// The bytes of `path`, which [`locate`] keeps UTF-8 so its name in git is exact, in the commit
+/// `revision` names, `None` when that commit has no such file. The git engine reads them from
+/// the `repository` approved as holding `path`, only while it still reads its objects from the
+/// places approved, and ends once `stop` answers true.
+pub(crate) fn at_revision(
     path: &Path,
-    approved: &[PathBuf],
-) -> Result<(RevisionReader, String), ToolError> {
-    let history = history(path)?;
-    if history.object_sources() != approved {
-        return Err(ToolError::new(ToolFailure::Other, REPOSITORY_CHANGED));
-    }
+    revision: &str,
+    repository: Option<&Checked>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Vec<u8>>, ToolError> {
     let not_inside = || scm_error(ScmError::NotARepository(path.to_path_buf()));
-    let workdir = fs::canonicalize(history.workdir().ok_or_else(not_inside)?)
-        .map_err(|error| ToolError::new(ToolFailure::Other, error.to_string()))?;
-    let relative = path.strip_prefix(&workdir).map_err(|_| not_inside())?;
-    let relative = relative
+    let repository = repository.ok_or_else(not_inside)?;
+    let workdir = repository.workdir().ok_or_else(not_inside)?;
+    let relative = path
+        .strip_prefix(workdir)
+        .map_err(|_| not_inside())?
         .components()
         .map(|part| part.as_os_str().to_str().ok_or_else(not_inside))
         .collect::<Result<Vec<_>, _>>()?
         .join("/");
-    Ok((history, relative))
-}
-
-/// The bytes of `path`, which [`locate`] keeps UTF-8 so its name in git is exact, in the commit
-/// `revision` names, read from the repository holding it only while that repository still reads
-/// its objects from the `approved` places, `None` when that commit has no such file.
-pub(crate) fn at_revision(
-    path: &Path,
-    revision: &str,
-    approved: &[PathBuf],
-) -> Result<Option<Vec<u8>>, ToolError> {
-    let (history, relative) = checked_history(path, approved)?;
-    history.bytes(revision, &relative).map_err(scm_error)
+    Engine::current()
+        .revision_bytes(repository, revision, &relative, stop)
+        .map_err(scm_error)
 }
 
 /// The stored `version` of a file of `kind`, which `session` must already show: knowing a hash
@@ -378,6 +383,7 @@ impl ToolInvocation for DiffCall {
                 &ctx.permissions.project_cwd(),
             );
             let hosted = ctx.hosted.clone();
+            let cancel = ctx.cancel.clone();
             let compared = smol::unblock(move || {
                 let new = read(self.kind, &files.path)?;
                 let old = match &self.against {
@@ -387,7 +393,9 @@ impl ToolInvocation for DiffCall {
                         .map(|other| read(self.kind, other))
                         .transpose()?,
                     Against::Revision(revision) => {
-                        at_revision(&files.path, revision, &files.objects)?
+                        at_revision(&files.path, revision, files.repository.as_ref(), &|| {
+                            cancel.is_cancelled()
+                        })?
                     }
                     Against::Version(version) => {
                         Some(kept(self.kind, state.as_ref(), session, version)?)
@@ -463,6 +471,7 @@ mod tests {
 
     impl Project {
         fn new() -> Self {
+            crate::engine::run_in_process();
             let dir = TempDir::new().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let mut ctx = stub_ctx_in(&root, Vec::new());
@@ -729,13 +738,12 @@ mod tests {
         assert_eq!(refused, REPOSITORY_CHANGED);
     }
 
-    /// Between the check of where the repository reads its objects from and the read, its
+    /// Between the approval of where the repository reads its objects from and the read, its
     /// alternates move to a store nobody approved, or its linked worktree's `commondir` names
-    /// another repository. The read still comes from what was checked: the moved store is gone,
-    /// and the other repository's history is never read.
+    /// another repository. The read is refused, and the other repository's history never read.
     #[test_case(Retarget::Alternates ; "alternates")]
     #[test_case(Retarget::CommonDir ; "common_dir")]
-    fn a_repository_changed_after_the_check_is_read_as_it_was_checked(retarget: Retarget) {
+    fn a_repository_changed_after_approval_is_refused(retarget: Retarget) {
         const LINKED: &str = "linked";
         const SIDE: &str = "side";
         let project = Project::new();
@@ -762,9 +770,10 @@ mod tests {
                 project.root().join(LINKED).join(FLOW)
             }
         };
-        let approved = history(&path).unwrap().object_sources().to_vec();
+        let input = json!({"action": ACTION, PATH_FIELD: path});
+        let call = DrawingTool.parse(&input).unwrap();
+        smol::block_on(call.preflight(&project.ctx)).unwrap();
 
-        let (checked, relative) = checked_history(&path, &approved).unwrap();
         match retarget {
             Retarget::Alternates => {
                 let stolen = elsewhere.path().join("stolen");
@@ -781,12 +790,11 @@ mod tests {
             )
             .unwrap(),
         }
-        let read = checked.bytes(DEFAULT_AGAINST, &relative);
+        let refused = smol::block_on(call.execute(&project.ctx))
+            .output
+            .unwrap_err();
 
-        match retarget {
-            Retarget::Alternates => assert!(read.is_err(), "{read:?}"),
-            Retarget::CommonDir => assert_eq!(read.unwrap(), Some(drawing(0))),
-        }
+        assert_eq!(refused, REPOSITORY_CHANGED);
     }
 
     #[derive(Debug)]

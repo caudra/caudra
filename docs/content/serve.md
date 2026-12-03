@@ -941,7 +941,7 @@ A file inside a listed [project or worktree](#projects-and-worktrees) opens in t
 
 ## Built-in browser (experimental)
 
-The server runs Chromium for its projects, shared by you and the agent. One browser runs per [profile](#browser-profiles), and each project uses one profile. The `browser` module of the `code` tool opens tabs, lists a page's controls, clicks and types, reads a page as Markdown, runs JavaScript, saves screenshots, and can hand a goal to the [decision engine](#browser-runs), which drives the page step by step while you watch. Like the server, it needs `[experimental] serve = true`. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, and otherwise the module says to start `caudra serve`.
+The server runs Chromium for its projects, shared by you and the agent. One browser runs per [profile](#browser-profiles), and each project uses one profile. The `browser` module of the `code` tool opens tabs, lists a page's controls, clicks and types, reads a page as Markdown, runs JavaScript, saves screenshots, and can hand a goal to the [decision engine](#browser-runs), which drives the page step by step while you watch. Like the server, it needs `[experimental] serve = true`. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, even when the TUI is linked to a hub, and otherwise the module says to start `caudra serve`.
 
 Each page of the project's browser has a [center tab](#center-tabs). A page that no layout shows gets a tab while the project, one of its worktrees, or **All projects** is picked. **New browser tab** in the **New tab** menu opens a page in the browser of the session's project, and first adds the session's directory as a project when it is not one. With no session open and no project picked, **New browser tab in…** lists every machine's projects to open it in.
 
@@ -1014,9 +1014,11 @@ The agent opens a tab in a named profile with `browser.open(url, { profile: "wor
 
 `browser.observe()` lists the elements of a page that the agent can act on, through open shadow roots and same-origin frames. Each element has an `id` such as `e12` and a `guard`, with its role, label, value, state, position, and the ops it takes. `observe` also returns the text in view, within a budget, and says what it left out. Password and one-time code fields carry no value. With `marks: true`, it saves a screenshot with a numbered box on each element in view, and `crops` saves images of chosen elements.
 
-`browser.perform(op, { element, guard })` runs one op as your input would: `click`, `type`, `select`, `press`, `scroll_up`, `scroll_down`, or `wait`. It refuses when the element changed or left the page since the observation, and a click refuses when another element covers its target and names that element. After the op, it waits for the page to settle and reports any navigation, dialog, new tab, or download.
+`browser.perform(op, { element, guard })` runs one op as your input would: `click`, `type`, `select`, `press`, `scroll_up`, `scroll_down`, or `wait`. It refuses when the element changed or left the page since the observation, or the page reloaded, and a click refuses when another element covers its target and names that element. `{ label, role }` in place of `element` and `guard` names the element by its label: an exact match first, then a label that starts with it. When no element or several match, the op does not run and the answer lists the candidates. Elements that the observation leaves out count too, and on a page too large to scan whole, a label is refused. `type` replaces what the field holds, rich text editors included. `press` takes a key or a combination such as `Control+A` or `ControlOrMeta+A`, where `ControlOrMeta` is Command on macOS. After the op, it waits for the page to settle and reports any navigation, dialog, new tab, or download, and lists up to 20 elements the op changed, added, or removed.
 
-`browser.read()` returns what a page says as Markdown or text. It runs the same extraction as `webfetch` on the HTML that the page's scripts left, so it works on pages that render in the browser and on pages behind a login. `low_signal: true` means it found little readable text, and `observe` suits such a page better. `browser.read({ download })` returns the text of a finished PDF download, within the PDF limits of `webfetch`.
+`browser.navigate` and `browser.open` take `wait_for: { text, selector, url, timeout_ms }` and wait after the load until the page shows it. `waited.met` says whether it did. `browser.wait_for` answers `met: false` when its time runs out. A wait takes one of `text`, `selector`, and `url`, a selector the page cannot parse fails the call, and a dialog ends the wait with the dialog. When the page asks before it unloads, or opens another dialog, `navigate` returns the dialog at once. The agent then answers it or leaves it to you.
+
+`browser.read()` returns what a page says as Markdown or text. It runs the same extraction as `webfetch` on the HTML that the page's scripts left, so it works on pages that render in the browser and on pages behind a login. `selector` reads only the first element that matches. `low_signal: true` means it found little readable text, and `observe` suits such a page better. `browser.read({ download })` returns the text of a finished PDF download, within the PDF limits of `webfetch`.
 
 ### Browser runs
 
@@ -1061,7 +1063,7 @@ A paused run waits up to 30 seconds per call for you to resume it. It then retur
 
 ### Take over and hand back
 
-Your first click, tap, key, paste, or toolbar navigation on a tab that the agent uses makes the tab yours, and that input still reaches the page. Scrolling does not, and the agent's page stays where it is. When the agent is in the middle of an action, your input waits until the action finishes. After about 10 seconds the panel says **The agent's action is still running. Try again in a moment.** and drops that input, and the tab stays yours. **Take over** in the browser menu takes the tab without sending input. Nothing hands the tab back by itself, however long you leave it.
+Your first click, tap, key, paste, or toolbar navigation on a tab that the agent uses makes the tab yours, and that input still reaches the page. Scrolling does not, and the agent's page stays where it is. When the agent is in the middle of an action, your input waits until the action finishes. After about 10 seconds the panel says **The agent's action is still running. Try again in a moment.** and drops that input, and the tab stays yours. Input that is still waiting when you answer a page dialog, or when the page moves to another document, is dropped too, and the panel says **The page changed before your input reached it. Try again**. **Take over** in the browser menu takes the tab without sending input. Nothing hands the tab back by itself, however long you leave it.
 
 The session that last used the tab then waits for it. Its next call on the tab fails and tells it to end its turn, and Caudra wakes the session when you are done. While it waits, the session cannot open another tab for the same work. Other sessions are told to use another tab, and a caller outside any session to ask you for it. A subagent's wait wakes the main agent.
 
@@ -1073,6 +1075,16 @@ While a session waits, a banner above the page says **You're driving. The agent 
 - **Stop the agent here** keeps the tab yours and tells the session to stop using it.
 
 When the tab closes or the browser stops, the session hears that the tab closed. When you cancel the wait in the session, or the session closes while it waits, the session tells the server. The tab stays yours, the banner names no waiting session, the session may open tabs again, and **Hand back** only frees the tab. The server keeps who waits for a tab in memory, so a server restart ends every wait. A session in a terminal that cannot reach the server for about 30 seconds stops waiting and hears why.
+
+### Approve an action
+
+When you ask the agent to check with you before a step such as sending, buying, posting, or deleting, it can ask you to approve that action in the page. A banner above the page names the session and its reason, and shows the action, such as **Click "Send"**. Long text ends in **…** where the banner cuts it short. It never shows what the agent types into a password field, or a key that types a character there. An outline marks the element where it was when the agent asked. The agent cannot read or act on the tab until you answer:
+
+- **Approve** runs the action as the agent's. When the element changed or left the page since the agent asked, or the page reloaded, the action does not run, and the agent hears why.
+- **Reject** tells the agent no. Type up to 500 characters in the note field first to say why.
+- **I'll do it** makes the tab yours, and the agent waits for you to [hand it back](#take-over-and-hand-back).
+
+Your first click or key on the page also makes the tab yours and ends the approval without running the action. When you answer after the agent's call has ended, your answer starts a new turn in the session. Closing the tab, cancelling the call or the wait in the session, or closing the session ends the approval, and an action you approved that has not started never runs. Other sessions' `browser.status()` lists the tab as `awaiting_approval`, without its page or the action. With [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**.
 
 ### Filter lists
 

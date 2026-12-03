@@ -13,6 +13,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use caudra_files::scm::engine::Checked;
 use caudra_graph::{Instant, SIZE_CAP_BYTES, validate};
 use caudra_storage::StateDir;
 use caudra_storage::media::{MediaHash, StoredMedia};
@@ -35,7 +36,7 @@ use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
 };
-use crate::tools::native::media_diff_call::{at_revision, history};
+use crate::tools::native::media_diff_call::{at_revision, repository_of};
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PermissionScopes, PlanModeAccess, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure,
@@ -178,8 +179,9 @@ struct Target {
     shown: String,
     /// The other file a diff compares with.
     other: Option<PathBuf>,
-    /// Where the repository holding the file reads its objects from, for a diff with a revision.
-    objects: Vec<PathBuf>,
+    /// The repository holding the file and where it reads its objects from, for a diff with a
+    /// revision.
+    repository: Option<Checked>,
 }
 
 pub struct GraphTool;
@@ -328,6 +330,7 @@ impl GraphCall {
         let cwd = ctx.permissions.project_cwd();
         let state = state_dir(ctx);
         let (raw, action, against) = (self.raw_path.clone(), self.action, self.against.clone());
+        let cancel = ctx.cancel.clone();
         let target = smol::unblock(move || {
             let (path, shown) = locate(&raw, &cwd, state.as_ref())?;
             match (action, path.exists()) {
@@ -341,20 +344,20 @@ impl GraphCall {
                 }
                 (_, true) => {}
             }
-            let (other, objects) = match (action, &against) {
+            let (other, repository) = match (action, &against) {
                 (GraphAction::Diff, Against::File(named)) => {
-                    (Some(locate(named, &cwd, state.as_ref())?.0), Vec::new())
+                    (Some(locate(named, &cwd, state.as_ref())?.0), None)
                 }
                 (GraphAction::Diff, Against::Revision(_)) => {
-                    (None, history(&path)?.object_sources().to_vec())
+                    (None, Some(repository_of(&path, &|| cancel.is_cancelled())?))
                 }
-                _ => (None, Vec::new()),
+                _ => (None, None),
             };
             Ok::<_, ToolError>(Target {
                 path,
                 shown,
                 other,
-                objects,
+                repository,
             })
         })
         .await?;
@@ -372,7 +375,9 @@ impl GraphCall {
             .map(|path| (PermissionResourceKind::File, path.clone()))
             .chain(
                 target
-                    .objects
+                    .repository
+                    .as_ref()
+                    .map_or(&[][..], Checked::object_sources)
                     .iter()
                     .map(|folder| (PermissionResourceKind::Directory, folder.clone())),
             )
@@ -627,6 +632,7 @@ impl GraphCall {
             Against::File(_) | Against::Revision(_) => None,
         };
         let (against, target_for_read) = (self.against.clone(), target.clone());
+        let cancel = ctx.cancel.clone();
         let (old, new) = smol::unblock(move || {
             let new = read_graph(&target_for_read.path)?;
             let old = match &against {
@@ -636,9 +642,12 @@ impl GraphCall {
                     .as_deref()
                     .map(read_graph)
                     .transpose()?,
-                Against::Revision(revision) => {
-                    at_revision(&target_for_read.path, revision, &target_for_read.objects)?
-                }
+                Against::Revision(revision) => at_revision(
+                    &target_for_read.path,
+                    revision,
+                    target_for_read.repository.as_ref(),
+                    &|| cancel.is_cancelled(),
+                )?,
             };
             Ok::<_, ToolError>((old, new))
         })
@@ -1026,6 +1035,8 @@ fn graph_error(error: GraphError) -> ToolError {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use caudra_config::{Effect, Feature, FeatureFlags, PermissionRule, ToolKey};
     use caudra_storage::tool_outputs::ToolOutputStore;
     use tempfile::TempDir;
@@ -1053,6 +1064,9 @@ mod tests {
     const CODE_CALL_ID: &str = "code-call";
     const SNIPPET_SECS: u64 = 60;
     const SERDE: &str = "o_serde";
+    const GIT_NAME: &str = "Caudra Test";
+    const GIT_EMAIL: &str = "test@caudra.invalid";
+    const NO_GIT_CONFIG: &str = "no-global-config";
     /// Creates a graph from a preset, patches it with typed ops, reads it now and before the
     /// patch was recorded, and diffs it against the version `create` returned.
     const FLOW: &str = r#"const g = await graph.create("deps.cgraph", { preset: "software" });
@@ -1292,6 +1306,47 @@ return {
 
         let diffed = card(&done);
         assert_fenced(&diffed.text, &[BREAKOUT_INSTRUCTION]);
+        assert_eq!(
+            diffed.changes.as_ref().map(|changes| changes.added),
+            Some(1)
+        );
+        assert!(diffed.before_media.is_some());
+    }
+
+    #[test]
+    fn a_diff_against_a_revision_reads_the_committed_graph_through_the_git_engine() {
+        crate::engine::run_in_process();
+        let project = Project::new();
+        let created = answer(&project.dispatched(json!({"action": "create", "path": DEPS})));
+        for args in [
+            &["init", "-q"][..],
+            &["add", DEPS],
+            &["commit", "-q", "-m", "first"],
+        ] {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&project.root)
+                .env("GIT_CONFIG_GLOBAL", project.root.join(NO_GIT_CONFIG))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", GIT_NAME)
+                .env("GIT_AUTHOR_EMAIL", GIT_EMAIL)
+                .env("GIT_COMMITTER_NAME", GIT_NAME)
+                .env("GIT_COMMITTER_EMAIL", GIT_EMAIL)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let ops = json!([{"op": "upsert", "id": SERDE, "fields": {"label": "serde"}}]);
+        project.dispatched(json!({"action": "patch", "graph": created, "ops": ops}));
+
+        let call = GraphTool
+            .parse(&json!({"action": "diff", "graph": DEPS}))
+            .unwrap();
+        let output = smol::block_on(call.execute(&project.ctx)).output.unwrap();
+
+        let ToolOutput::Graph(diffed) = output else {
+            panic!("a graph card, got {output:?}");
+        };
         assert_eq!(
             diffed.changes.as_ref().map(|changes| changes.added),
             Some(1)

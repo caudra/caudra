@@ -9,25 +9,49 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::fs::File;
 #[cfg(target_os = "linux")]
+use std::iter;
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use caudra_agent::tools::ToolContext;
+use caudra_agent::tools::native::drawing::DrawingTool;
+#[cfg(target_os = "linux")]
+use caudra_agent::tools::registry::ToolFailure;
+use caudra_agent::tools::registry::{Tool, ToolInvocation};
+use caudra_agent::tools::test_support::stub_ctx;
+use caudra_agent::{AgentMode, CancelToken};
+use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use caudra_files::scm::engine::{
     Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, REPOSITORY_CHANGED,
+    WALK_LIMITS, start_from,
 };
-use caudra_files::scm::repo::{Repo, ScmError};
+use caudra_files::scm::repo::{HISTORY_PAGE_LIMIT, Repo, ScmError};
+use gix::ObjectId;
+use gix::object::Kind;
+use gix::objs::Write as _;
+use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
 use workcell_git::MAX_DELTA_CHAIN;
+#[cfg(unix)]
+use workcell_git::OpenError;
 use workcell_git::testing::{Link, write_pack};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
 const MEBIBYTE: u64 = 1024 * 1024;
 const TIP: &[u8] = b"tip";
+#[cfg(target_os = "linux")]
+const LINK: &[u8] = b"link";
+/// Doublings that swell [`LINK`] to 32 MiB, which takes a few milliseconds to copy.
+#[cfg(target_os = "linux")]
+const SWOLLEN_DOUBLINGS: usize = 23;
 const OBJECTS: &str = "objects";
 /// The file, in the object directory, that names the other object directories a repository
 /// borrows from.
@@ -80,6 +104,15 @@ const STANDARD_STREAMS: [&str; 3] = ["0", "1", "2"];
 const PEAK_FIELD: &str = "VmHWM:";
 #[cfg(target_os = "linux")]
 const KIBIBYTE: u64 = 1024;
+const GRAPH: &str = "people.cgraph";
+const TEXT: &str = "notes.txt";
+const DRAWING: &str = "flow.excalidraw";
+const DRAWN: &str = r#"{"type":"excalidraw","elements":[]}"#;
+const DIFF: &str = "diff";
+const HEAD: &str = "HEAD";
+const FILE_MODE: &str = "100644";
+const SIGNATURES: &str =
+    "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
 
 fn engine(limits: Limits) -> Engine {
     Engine::Binary(PathBuf::from(BINARY), limits)
@@ -127,6 +160,58 @@ impl Packed {
     fn alternates(&self) -> PathBuf {
         self.objects.join(ALTERNATES)
     }
+}
+
+/// A repository whose `HEAD` holds [`DRAWING`] as a blob that a delta rebuilds over a zero base
+/// of `base_size` bytes, with a drawing in its worktree, for the agent's `drawing` tool to diff
+/// against `HEAD` through the binary's engine.
+struct Drawn {
+    dir: TempDir,
+}
+
+impl Drawn {
+    fn new(base_size: u64, chain: &[Link]) -> Self {
+        start_from(PathBuf::from(BINARY), SMALL);
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let blob = write_pack(&repo.git_dir().join(OBJECTS), base_size, chain);
+        let mut tree = format!("{FILE_MODE} {DRAWING}\0").into_bytes();
+        tree.extend(blob.as_bytes());
+        let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+        let commit = format!("tree {tree}\n{SIGNATURES}\n\ndrawn\n");
+        let commit = repo
+            .objects
+            .write_buf(Kind::Commit, commit.as_bytes())
+            .unwrap();
+        fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+        fs::write(dir.path().join(DRAWING), DRAWN).unwrap();
+        Self { dir }
+    }
+
+    fn call(&self) -> Box<dyn ToolInvocation> {
+        let path = self.dir.path().join(DRAWING);
+        DrawingTool
+            .parse(&json!({"action": DIFF, "path": path}))
+            .unwrap()
+    }
+}
+
+/// A chain the engine takes a while to rebuild: [`LINK`] doubled to [`SWOLLEN_DOUBLINGS`] times
+/// its size and back, over and over, up to [`MAX_DELTA_CHAIN`] links, ending in [`TIP`].
+#[cfg(target_os = "linux")]
+fn slow_chain() -> Vec<Link> {
+    let swell =
+        iter::once(Link::Insert(LINK)).chain(iter::repeat_n(Link::Double, SWOLLEN_DOUBLINGS));
+    let mut chain: Vec<_> = swell.cycle().take(MAX_DELTA_CHAIN as usize - 1).collect();
+    chain.push(Link::Insert(TIP));
+    chain
+}
+
+/// A session's context for a tool call that `cancel` stops.
+fn context(cancel: CancelToken) -> ToolContext {
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.cancel = cancel;
+    ctx
 }
 
 fn never() -> bool {
@@ -198,6 +283,108 @@ fn a_blob_past_the_longest_delta_chain_is_refused_before_it_is_rebuilt() {
     ));
 }
 
+/// A repository whose `HEAD` holds `bytes` as the file `name`, and that commit's id.
+fn committed(name: &str, bytes: &[u8]) -> (TempDir, ObjectId) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let blob = repo.objects.write_buf(Kind::Blob, bytes).unwrap();
+    let mut tree = format!("{FILE_MODE} {name}\0").into_bytes();
+    tree.extend(blob.as_bytes());
+    let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+    let commit = format!("tree {tree}\n{SIGNATURES}\n\ncommitted\n");
+    let commit = repo
+        .objects
+        .write_buf(Kind::Commit, commit.as_bytes())
+        .unwrap();
+    fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+    (dir, commit)
+}
+
+/// A file at a revision reads through the binary's engine, held to an interactive read's limits,
+/// up to the limit of its kind: a `.cgraph` graph's, which is past any other file's.
+#[test_case(GRAPH, MAX_GRAPH_BYTES => true ; "a_graph_at_its_limit")]
+#[test_case(GRAPH, MAX_GRAPH_BYTES + 1 => false ; "a_graph_past_its_limit")]
+#[test_case(TEXT, MAX_FILE_BYTES => true ; "a_file_at_its_limit")]
+#[test_case(TEXT, MAX_FILE_BYTES + 1 => false ; "a_file_past_its_limit")]
+fn a_file_at_a_revision_reads_up_to_the_limit_of_its_kind(name: &str, size: u64) -> bool {
+    let (dir, _) = committed(name, &vec![b'a'; size as usize]);
+    let engine = engine(INTERACTIVE_LIMITS);
+    let repository = engine.locate(dir.path(), &never).unwrap();
+    match engine.revision_bytes(&repository, HEAD, name, &never) {
+        Ok(bytes) => bytes.map(|bytes| bytes.len() as u64) == Some(size),
+        Err(ScmError::TooLarge) => false,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+#[test]
+fn a_files_history_is_walked_in_the_binarys_engine() {
+    let (dir, commit) = committed(GRAPH, TIP);
+    let engine = engine(WALK_LIMITS);
+    let repository = engine.locate(dir.path(), &never).unwrap();
+    let log = engine
+        .file_log(&repository, GRAPH, 0, HISTORY_PAGE_LIMIT, &never)
+        .unwrap();
+    let ids: Vec<String> = log
+        .revisions
+        .into_iter()
+        .map(|revision| revision.commit.id)
+        .collect();
+    assert_eq!(ids, [commit.to_string()]);
+    assert_eq!(log.next, None);
+}
+
+/// The agent's diff of a drawing against a revision whose blob rebuilds past the memory cap is
+/// refused with that cap, and the asking process, which never held the base, starts the next
+/// engine.
+#[test]
+fn a_drawing_diff_against_a_revision_rebuilt_past_the_memory_cap_is_refused() {
+    let drawn = Drawn::new(HUGE_BASE, &[Link::Insert(TIP)]);
+    #[cfg(target_os = "linux")]
+    let peak = peak_memory();
+    let refused = smol::block_on(drawn.call().execute(&context(CancelToken::none())));
+    assert_eq!(
+        refused.output.unwrap_err(),
+        ScmError::MemoryLimit(SMALL_MEBIBYTES).to_string()
+    );
+    #[cfg(target_os = "linux")]
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+    Engine::current().noop().unwrap();
+}
+
+/// A diff cancelled while the engine reads the drawing's revision, before or after the call's
+/// object stores were approved, ends that engine at once and waits for it. The revision takes
+/// the engine a while to rebuild through a long chain of deltas.
+#[cfg(target_os = "linux")]
+#[test_case(false ; "before_its_object_stores_were_approved")]
+#[test_case(true ; "once_its_object_stores_were_approved")]
+fn a_cancelled_drawing_diff_ends_its_engine_at_once(approved_first: bool) {
+    let drawn = Drawn::new(SMALL_BASE, &slow_chain());
+    let (trigger, cancel) = CancelToken::new();
+    let ctx = context(cancel);
+    let call = drawn.call();
+    if approved_first {
+        smol::block_on(call.preflight(&ctx)).unwrap();
+    }
+    let ended = AtomicBool::new(false);
+    let (refused, cancelled) = thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while children() == 0 && !ended.load(Ordering::Relaxed) {
+                thread::yield_now();
+            }
+            trigger.cancel();
+            Instant::now()
+        });
+        let refused = smol::block_on(call.execute(&ctx));
+        ended.store(true, Ordering::Relaxed);
+        (refused, watcher.join().unwrap())
+    });
+    assert_eq!(refused.failure, Some(ToolFailure::Cancelled));
+    assert_eq!(refused.output.unwrap_err(), ScmError::Cancelled.to_string());
+    assert!(cancelled.elapsed() < PROMPTLY, "{:?}", cancelled.elapsed());
+    assert_eq!(children(), 0);
+}
+
 /// A repository that borrows objects from another store since its stores were approved is
 /// refused, though the store it borrows from now holds no object of its own.
 #[test]
@@ -215,32 +402,29 @@ fn an_object_store_added_after_approval_is_refused() {
     ));
 }
 
-/// An alternates file that is a FIFO no one writes stalls the engine that reads it until its time
-/// limit, never the process that asked, which reads none of the repository's files itself.
+/// An alternates file that is a FIFO no one writes is refused before the engine opens the
+/// repository, so neither the engine nor the process that asked waits on it.
 #[cfg(unix)]
 #[test]
-fn alternates_that_never_end_stall_only_the_engine() {
+fn alternates_that_are_a_fifo_are_refused_at_once() {
     let packed = Packed::new(SMALL_BASE, &[Link::Insert(TIP)]);
     let made = Command::new(MKFIFO)
         .arg(packed.alternates())
         .status()
         .unwrap();
     assert!(made.success(), "{made}");
+    let expected = OpenError::NotRegularFile(packed.alternates()).to_string();
     let engine = engine(SHORT);
     let started = Instant::now();
     let sources = engine.object_sources(&packed.repo, &never);
     let read = packed.read(&engine);
     for refused in [sources.map(drop), read.map(drop)] {
         assert!(
-            matches!(refused, Err(ScmError::TimeLimit(seconds)) if seconds == SHORT.time.as_secs()),
+            matches!(&refused, Err(ScmError::Read(why)) if *why == expected),
             "{refused:?}"
         );
     }
-    assert!(
-        started.elapsed() < 2 * (SHORT.time + TIME_LIMIT_GRACE),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(started.elapsed() < SHORT.time, "{:?}", started.elapsed());
 }
 
 /// An alternates file past the memory cap ends the engine that reads it, never swelling the

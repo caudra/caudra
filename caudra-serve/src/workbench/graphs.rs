@@ -20,6 +20,7 @@ use caudra_agent::code::graph::protocol::{
 };
 use caudra_agent::code::graph::{Graph, GraphError, Graphs, Stop};
 use caudra_files::fs::confined::{self, Root};
+use caudra_files::scm::engine::Engine;
 use caudra_files::scm::repo::FileRevision;
 use http::StatusCode;
 use serde::de::DeserializeOwned;
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::files::hash;
-use super::git::repository;
+use super::git::checked_repository;
 use super::{Access, ApiError, run};
 use crate::node::NodeState;
 use crate::projects::Projects;
@@ -291,6 +292,7 @@ pub(super) async fn revisions(
 ) -> Result<Json<RevisionsReply>, ApiError> {
     enabled(&state.projects)?;
     let path = query.path.clone();
+    let (_gone, stop) = stop_when_gone();
     let (working, log) = run(state, id, Access::Read, move |root, _| {
         require_graph(&path)?;
         let working = root.resolve(&path)?;
@@ -298,7 +300,8 @@ pub(super) async fn revisions(
             .is_ok_and(|metadata| metadata.is_file())
             .then_some(working);
         let limit = query.limit.min(MAX_REVISIONS);
-        let log = repository(root)?.file_log(&path, query.offset, limit)?;
+        let repository = checked_repository(root, &*stop)?;
+        let log = Engine::current().file_log(&repository, &path, query.offset, limit, &*stop)?;
         Ok((working, log))
     })
     .await?;
@@ -323,8 +326,9 @@ pub(super) async fn revisions(
 /// The graph `target` names, opened by the engine registry the agent shares.
 async fn open(state: Arc<NodeState>, id: String, target: Target) -> Result<Graph, ApiError> {
     enabled(&state.projects)?;
+    let (_gone, stop) = stop_when_gone();
     let path = run(state, id, Access::Read, move |root, projects| {
-        located(root, projects, &target)
+        located(root, projects, &target, &*stop)
     })
     .await?;
     Graphs::shared().open(path).await.map_err(refused)
@@ -351,8 +355,13 @@ fn require_graph(path: &str) -> Result<(), ApiError> {
 }
 
 /// The file the engine opens for `target`: the worktree's own, confined to it, or the kept copy
-/// of the version a commit holds. Blocks.
-fn located(root: &Root, projects: &Projects, target: &Target) -> Result<PathBuf, ApiError> {
+/// of the version a commit holds, which the git engine reads until `stop` answers true. Blocks.
+fn located(
+    root: &Root,
+    projects: &Projects,
+    target: &Target,
+    stop: &dyn Fn() -> bool,
+) -> Result<PathBuf, ApiError> {
     require_graph(&target.path)?;
     let Some(revision) = &target.revision else {
         let path = root.resolve(&target.path)?;
@@ -362,9 +371,9 @@ fn located(root: &Root, projects: &Projects, target: &Target) -> Result<PathBuf,
             Err(error) => Err(confined::Error::Io(error).into()),
         };
     };
-    let bytes = repository(root)?
-        .revision_reader()?
-        .bytes(revision, &target.path)?
+    let repository = checked_repository(root, stop)?;
+    let bytes = Engine::current()
+        .revision_bytes(&repository, revision, &target.path, stop)?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_AT_REVISION))?;
     let kept = projects
         .storage()

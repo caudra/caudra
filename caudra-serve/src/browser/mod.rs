@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Request, State};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -31,6 +32,7 @@ use caudra_browser::wire::{
     BrowserStatus, DevtoolsTicketReply, DevtoolsTicketRequest, InstallProgress, InstallRequest,
     ViewerKind,
 };
+use caudra_storage::StateDir;
 use http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY,
     CONTENT_TYPE,
@@ -41,6 +43,7 @@ use tokio::runtime::Handle;
 use tokio::task;
 
 use crate::auth::{Principal, request_host};
+use crate::instance::{served_elsewhere, serves_here};
 use crate::lifetime::Lifetime;
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
@@ -58,7 +61,7 @@ pub use reach::over_socket_reach;
 use service::ServingError;
 pub(crate) use service::{BrowserState, Browsers};
 
-use reach::{AGENT_CALL_TIMEOUT, InProcess};
+use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket};
 
 const INSTALL_PATH: &str = "/browser/install";
 const PORTS_PATH: &str = "/browser/ports";
@@ -85,11 +88,13 @@ const CONSENT_REQUIRED: &str = "Downloading a browser needs the user's consent";
 const ALREADY_INSTALLING: &str = "A browser download is already under way";
 const DEVICE_ONLY: &str =
     "Only a signed-in browser may download a browser, with the user's consent";
-const NOT_RUNNING: &str = "This project's browser is not running";
+pub(crate) const NOT_RUNNING: &str = "This project's browser is not running";
 const NO_SUCH_TAB: &str = "No such tab in this project's browser";
 pub(crate) const DEVTOOLS_OUTSIDE_ROOTS: &str = "DevTools can open any file on this machine, so it does not open for a hub held to the roots of the link limits";
 const NO_SUCH_DOWNLOAD: &str = "No finished download by that id";
 const NOT_A_PROJECT: &str = "the session's directory is in no project";
+pub(crate) const SERVED_ELSEWHERE: &str =
+    "This machine's browser runs in `caudra serve`. Link that server to the hub to use it.";
 /// The largest agent call is `render.screenshot` of a page at the `render.html` limit. JSON
 /// escapes a control character to six bytes; the rest of the call fits in the headroom.
 const AGENT_BODY_LIMIT: usize = 6 * MAX_HTML_BYTES + AGENT_CALL_HEADROOM;
@@ -156,6 +161,38 @@ pub(crate) fn command_line_routes() -> Router<Arc<NodeState>> {
         AGENT_PATH,
         post(agent).layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT)),
     )
+}
+
+/// Refuses every browser route but the status while another process serves this node's state
+/// directory as `caudra serve`, which alone runs that state directory's browsers, and stops this
+/// process's own. The status then says this process runs none, so a hub's lists let go of them.
+pub(crate) async fn unless_served_elsewhere(
+    State(state): State<Arc<NodeState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if serves_here() {
+        return next.run(request).await;
+    }
+    let state_dir = state.state_dir.clone();
+    if !spawn_blocking(move || served_elsewhere(&state_dir))
+        .await
+        .unwrap_or_default()
+    {
+        return next.run(request).await;
+    }
+    state
+        .projects
+        .browsers()
+        .yield_to_server(&Handle::current());
+    let status = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|matched| matched.as_str() == STATUS_PATH);
+    if status {
+        return next.run(request).await;
+    }
+    ApiError::new(StatusCode::CONFLICT, SERVED_ELSEWHERE).into_response()
 }
 
 /// The viewer socket: a page this server served offers a ticket for it.
@@ -375,4 +412,14 @@ async fn answer(browsers: Arc<Browsers>, call: AgentCall) -> AgentReply {
 /// Makes this server's browsers the ones the sessions this process hosts reach.
 pub(crate) fn serve_sessions(browsers: Arc<Browsers>, runtime: Handle) {
     browser::install(Arc::new(InProcess { browsers, runtime }));
+}
+
+/// Makes the browsers of the `caudra serve` of `state_dir` the ones the sessions a linked
+/// process hosts reach while one runs, and `browsers` while none does.
+pub(crate) fn serve_linked_sessions(browsers: Arc<Browsers>, runtime: Handle, state_dir: StateDir) {
+    let places = browsers.own_places();
+    browser::install(Arc::new(Linked {
+        here: InProcess { browsers, runtime },
+        served: OverSocket { state_dir, places },
+    }));
 }

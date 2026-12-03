@@ -3,27 +3,26 @@
 
 use std::collections::HashMap;
 
-use gix::ObjectId;
 use gix::revision::walk::Sorting;
 use gix::traverse::commit::simple::CommitTimeOrder;
-use serde::Serialize;
+use gix::{ObjectId, Repository};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Commit, HISTORY_WALK_LIMIT, Repo, ScmError, blob_limit, blob_within, commit_of, entry_id,
-    read_error,
+    Commit, HISTORY_WALK_LIMIT, ScmError, blob_limit, blob_within, commit_of, entry_id, read_error,
 };
 use crate::fs::digest::hex;
 
 /// A commit that wrote the file, and the SHA-256 of what it wrote, `None` when the file is past
 /// the size limit a revision read takes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileRevision {
     pub commit: Commit,
     pub sha256: Option<String>,
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileLog {
     pub revisions: Vec<FileRevision>,
     /// Where the next page starts, `None` once the walk, which stops at [`HISTORY_WALK_LIMIT`]
@@ -31,79 +30,76 @@ pub struct FileLog {
     pub next: Option<usize>,
 }
 
-impl Repo {
-    /// One page of the commits `HEAD` reaches, newest first, that left `relative` with other
-    /// bytes than their first parent did. A commit that deleted it is left out: it has no version
-    /// to read.
-    pub fn file_log(
-        &self,
-        relative: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<FileLog, ScmError> {
-        let repo = self.open()?;
-        let Ok(head) = repo.head_id() else {
-            return Ok(FileLog::default());
+/// One page of the commits `HEAD` reaches in `repo`, newest first, that left `relative` with
+/// other bytes than their first parent did. A commit that deleted it is left out: it has no
+/// version to read. The git engine runs it, as [`crate::scm::engine::Engine::file_log`].
+pub(in crate::scm) fn file_log_in(
+    repo: &Repository,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<FileLog, ScmError> {
+    let Ok(head) = repo.head_id() else {
+        return Ok(FileLog::default());
+    };
+    let walk = head
+        .ancestors()
+        .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst))
+        .all()
+        .map_err(read_error)?;
+    let mut hashes: HashMap<ObjectId, Option<String>> = HashMap::new();
+    let mut log = FileLog::default();
+    let mut skipped = 0;
+    for info in walk.take(HISTORY_WALK_LIMIT) {
+        let info = info.map_err(read_error)?;
+        let commit = repo.find_commit(info.id).map_err(read_error)?;
+        let Some(blob) = entry_id(&mut commit.tree().map_err(read_error)?, relative)? else {
+            continue;
         };
-        let walk = head
-            .ancestors()
-            .sorting(Sorting::ByCommitTime(CommitTimeOrder::NewestFirst))
-            .all()
-            .map_err(read_error)?;
-        let mut hashes: HashMap<ObjectId, Option<String>> = HashMap::new();
-        let mut log = FileLog::default();
-        let mut skipped = 0;
-        for info in walk.take(HISTORY_WALK_LIMIT) {
-            let info = info.map_err(read_error)?;
-            let commit = repo.find_commit(info.id).map_err(read_error)?;
-            let Some(blob) = entry_id(&mut commit.tree().map_err(read_error)?, relative)? else {
-                continue;
-            };
-            let parent = match commit
-                .parent_ids()
-                .next()
-                .filter(|parent| repo.has_object(parent))
-            {
-                Some(parent) => entry_id(
-                    &mut repo
-                        .find_commit(parent)
-                        .map_err(read_error)?
-                        .tree()
-                        .map_err(read_error)?,
-                    relative,
-                )?,
-                None => None,
-            };
-            if parent == Some(blob) {
-                continue;
-            }
-            if skipped < offset {
-                skipped += 1;
-                continue;
-            }
-            if log.revisions.len() == limit {
-                log.next = Some(offset + limit);
-                break;
-            }
-            let sha256 = match hashes.get(&blob) {
-                Some(hash) => hash.clone(),
-                None => {
-                    let hash = match blob_within(&repo, blob, blob_limit(relative)) {
-                        Ok(bytes) => Some(hex(&Sha256::digest(bytes))),
-                        Err(ScmError::TooLarge) => None,
-                        Err(error) => return Err(error),
-                    };
-                    hashes.insert(blob, hash.clone());
-                    hash
-                }
-            };
-            log.revisions.push(FileRevision {
-                commit: commit_of(&repo, info.id)?,
-                sha256,
-            });
+        let parent = match commit
+            .parent_ids()
+            .next()
+            .filter(|parent| repo.has_object(parent))
+        {
+            Some(parent) => entry_id(
+                &mut repo
+                    .find_commit(parent)
+                    .map_err(read_error)?
+                    .tree()
+                    .map_err(read_error)?,
+                relative,
+            )?,
+            None => None,
+        };
+        if parent == Some(blob) {
+            continue;
         }
-        Ok(log)
+        if skipped < offset {
+            skipped += 1;
+            continue;
+        }
+        if log.revisions.len() == limit {
+            log.next = Some(offset + limit);
+            break;
+        }
+        let sha256 = match hashes.get(&blob) {
+            Some(hash) => hash.clone(),
+            None => {
+                let hash = match blob_within(repo, blob, blob_limit(relative)) {
+                    Ok(bytes) => Some(hex(&Sha256::digest(bytes))),
+                    Err(ScmError::TooLarge) => None,
+                    Err(error) => return Err(error),
+                };
+                hashes.insert(blob, hash.clone());
+                hash
+            }
+        };
+        log.revisions.push(FileRevision {
+            commit: commit_of(repo, info.id)?,
+            sha256,
+        });
     }
+    Ok(log)
 }
 
 #[cfg(test)]
@@ -117,6 +113,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::scm::engine::Engine;
 
     const FILE: &str = "graphs/team.cgraph";
     const OTHER: &str = "notes.txt";
@@ -164,6 +161,15 @@ mod tests {
         git(dir, &["rev-parse", "HEAD"], date)
     }
 
+    /// The page of [`FILE`]'s history from `offset`, as the git engine walks it.
+    fn log_of(dir: &Path, offset: usize, limit: usize) -> FileLog {
+        let engine = Engine::current();
+        let repository = engine.locate(dir, &|| false).unwrap();
+        engine
+            .file_log(&repository, FILE, offset, limit, &|| false)
+            .unwrap()
+    }
+
     fn sha256(bytes: &[u8]) -> Option<String> {
         Some(hex(&Sha256::digest(bytes)))
     }
@@ -186,10 +192,7 @@ mod tests {
     fn only_commits_that_wrote_new_bytes_are_listed_newest_first() {
         let (tmp, expected) = history();
 
-        let log = Repo::discover(tmp.path())
-            .unwrap()
-            .file_log(FILE, 0, 10)
-            .unwrap();
+        let log = log_of(tmp.path(), 0, 10);
 
         let ids: Vec<&str> = log.revisions.iter().map(|r| r.commit.id.as_str()).collect();
         assert_eq!(ids, expected);
@@ -208,10 +211,7 @@ mod tests {
     ) {
         let (tmp, expected) = history();
 
-        let log = Repo::discover(tmp.path())
-            .unwrap()
-            .file_log(FILE, offset, limit)
-            .unwrap();
+        let log = log_of(tmp.path(), offset, limit);
 
         let ids: Vec<String> = log.revisions.into_iter().map(|r| r.commit.id).collect();
         assert_eq!(ids, expected[shown]);

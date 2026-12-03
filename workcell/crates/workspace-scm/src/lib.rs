@@ -1892,9 +1892,9 @@ fn mutation_entries(
 
 fn verify_repository(resource: &WorkspaceRepositoryResource) -> Result<gix::Repository, ScmError> {
     verify_repository_with(resource, || {
-        gix::open_opts(
+        workcell_git::open_opts(
             resource.worktree(),
-            workcell_git::bounded(gix::open::Options::isolated().strict_config(true)),
+            gix::open::Options::isolated().strict_config(true),
         )
         .map_err(|_| ScmError::RepositoryUnavailable)
     })

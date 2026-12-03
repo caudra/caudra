@@ -4,6 +4,7 @@
 //! what their pages load, and the unpacked extensions a profile runs.
 
 pub mod agent;
+pub mod approval;
 mod cdp;
 pub mod codrive;
 pub mod cookies;
@@ -74,11 +75,20 @@ pub enum BrowserError {
     Navigated,
     #[error("{0}")]
     Refused(String),
-    #[error("another Caudra process uses browser profile {0}; try again once its browser stops")]
-    ProfileBusy(String),
+    #[error("browser profile {profile} is in use by another Caudra process{}; try again once its browser stops", holder_note(*.holder))]
+    ProfileBusy {
+        profile: String,
+        holder: Option<u32>,
+    },
     #[error("browser profile {0} was deleted")]
     ProfileGone(String),
     /// An exception the page threw, in its own words: untrusted.
     #[error("the page threw: {0}")]
     Page(String),
+}
+
+fn holder_note(holder: Option<u32>) -> String {
+    holder
+        .map(|pid| format!(" (last recorded PID {pid})"))
+        .unwrap_or_default()
 }

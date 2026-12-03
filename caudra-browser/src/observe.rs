@@ -159,6 +159,29 @@ pub struct Observation {
     pub untrusted: bool,
 }
 
+/// What an observation keeps past its bound on elements, and what it tells of an earlier
+/// observation of the same document.
+#[derive(Default)]
+pub(crate) struct Lens<'a> {
+    /// Keeps every element whose label starts with this, ignoring case, so a match by label sees
+    /// them all.
+    pub label: Option<&'a str>,
+    /// An earlier observation's [`Membership::scan`] and elements.
+    pub since: Option<(u64, &'a [Element])>,
+}
+
+/// How an observation's elements stand against an earlier one's, which its bound on elements
+/// alone does not tell.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct Membership {
+    /// Numbers the observation among its document's.
+    pub scan: u64,
+    /// The earlier observation's elements still on the page that this one left out.
+    pub unlisted: Vec<String>,
+    /// This observation's elements the page already had at the earlier one.
+    pub seen: Vec<String>,
+}
+
 /// What the agent script's `observe` answers.
 #[derive(Deserialize)]
 struct Scan {
@@ -170,6 +193,8 @@ struct Scan {
     text: String,
     left_out: LeftOut,
     challenge: Option<Challenge>,
+    #[serde(flatten)]
+    membership: Membership,
 }
 
 /// Calls `method` of the agent script in tab `tab`'s main frame with `args`, awaiting a promise.
@@ -208,11 +233,13 @@ pub(crate) async fn call(
     Ok(reply["result"]["value"].clone())
 }
 
-/// The guard of `element` on the page at `url`: it changes with the element's role, label,
-/// value or surrounding text, and when the page moves to another URL.
-pub(crate) fn guard(url: &str, element: &Element) -> String {
+/// The guard of `element` in document `doc` at `url`: it changes with the element's role,
+/// label, value or surrounding text, and when the page moves to another URL or document, where
+/// element ids start again.
+pub(crate) fn guard(doc: &str, url: &str, element: &Element) -> String {
     let mut hasher = DefaultHasher::new();
     (
+        doc,
         url,
         &element.id,
         &element.role,
@@ -239,19 +266,52 @@ pub(crate) async fn observe(
     marks: bool,
     crops: &[String],
 ) -> Result<Observation, BrowserError> {
+    observing(browser, tab, marks, crops, &Lens::default())
+        .await
+        .map(|(observation, _)| observation)
+}
+
+/// Observes tab `tab` through `lens`.
+pub(crate) async fn observe_through(
+    browser: &Browser,
+    tab: &str,
+    lens: &Lens<'_>,
+) -> Result<(Observation, Membership), BrowserError> {
+    observing(browser, tab, false, &[], lens).await
+}
+
+async fn observing(
+    browser: &Browser,
+    tab: &str,
+    marks: bool,
+    crops: &[String],
+    lens: &Lens<'_>,
+) -> Result<(Observation, Membership), BrowserError> {
     if crops.len() > MAX_CROPS {
         return Err(BrowserError::Refused(format!(
             "{TOO_MANY_CROPS}: at most {MAX_CROPS}"
         )));
     }
-    let config =
-        json!({ "maxText": MAX_TEXT_CHARS, "maxNodes": MAX_NODES, "maxElements": MAX_ELEMENTS });
+    let (since, known) = lens.since.map_or((None, Vec::new()), |(scan, elements)| {
+        (
+            Some(scan),
+            elements.iter().map(|element| &element.id).collect(),
+        )
+    });
+    let config = json!({
+        "maxText": MAX_TEXT_CHARS,
+        "maxNodes": MAX_NODES,
+        "maxElements": MAX_ELEMENTS,
+        "label": lens.label,
+        "since": since,
+        "known": known,
+    });
     let scan = match browser
         .unless_dialog(tab, call(browser, tab, "observe", json!([config])))
         .await
     {
         Some(scan) => scan?,
-        None => return paused(browser, tab),
+        None => return Ok((paused(browser, tab)?, Membership::default())),
     };
     let Scan {
         doc,
@@ -262,9 +322,10 @@ pub(crate) async fn observe(
         text,
         left_out,
         challenge,
+        membership,
     } = serde_json::from_value(scan).map_err(|error| BrowserError::Page(error.to_string()))?;
     for element in &mut elements {
-        element.guard = guard(&url, element);
+        element.guard = guard(&doc, &url, element);
     }
     let mut observation = Observation {
         tab: tab.to_owned(),
@@ -327,7 +388,7 @@ pub(crate) async fn observe(
         observation.marks = None;
         observation.crops.clear();
     }
-    Ok(observation)
+    Ok((observation, membership))
 }
 
 /// Whether tab `tab` still shows the page `key` names, so the captures before show that page.
@@ -373,6 +434,8 @@ mod tests {
     use super::*;
 
     const URL: &str = "https://shop.test/cart";
+    const DOC: &str = "0011223344556677";
+    const RELOADED_DOC: &str = "8899aabbccddeeff";
 
     fn element() -> Element {
         Element {
@@ -402,12 +465,12 @@ mod tests {
         moved.bbox = [10, 400, 80, 24];
         moved.in_viewport = false;
 
-        assert_eq!(guard(URL, &element()), guard(URL, &moved));
+        assert_eq!(guard(DOC, URL, &element()), guard(DOC, URL, &moved));
     }
 
     #[test]
     fn the_guard_breaks_when_the_element_now_stands_for_something_else() {
-        let original = guard(URL, &element());
+        let original = guard(DOC, URL, &element());
         let relabelled = Element {
             nearby: "Red mug Remove".to_owned(),
             ..element()
@@ -417,8 +480,12 @@ mod tests {
             ..element()
         };
 
-        assert_ne!(guard(URL, &relabelled), original);
-        assert_ne!(guard(URL, &retyped), original);
-        assert_ne!(guard("https://shop.test/checkout", &element()), original);
+        assert_ne!(guard(DOC, URL, &relabelled), original);
+        assert_ne!(guard(DOC, URL, &retyped), original);
+        assert_ne!(
+            guard(DOC, "https://shop.test/checkout", &element()),
+            original
+        );
+        assert_ne!(guard(RELOADED_DOC, URL, &element()), original);
     }
 }

@@ -6,6 +6,9 @@
   const ids = new WeakMap();
   const elements = new Map();
   let next = 0;
+  // Numbers each observation, and remembers the first in which each element was a candidate.
+  let scans = 0;
+  const firstSeen = new WeakMap();
   // Notes the page changing outside the field being typed into from before the typing, so
   // suggestions that appear before `settle` starts still count.
   let typing = null;
@@ -15,6 +18,8 @@
   const DATES = new Set(['date', 'time', 'datetime-local', 'month', 'week']);
   const ROLES = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'textbox', 'searchbox', 'combobox', 'listbox', 'option', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'slider', 'spinbutton', 'treeitem']);
   const TYPE = ['click', 'type', 'press'];
+  const TEXT_ROLES = new Set(['textbox', 'searchbox', 'combobox']);
+  const FIELDS = 'input, textarea, [contenteditable]';
   const ROLE_OPS = { slider: ['click', 'press'], listbox: ['select'] };
   // A modal dialog makes the rest of the page inert, so only what it holds counts.
   const MODALS = 'dialog:modal, [aria-modal="true"]';
@@ -86,8 +91,21 @@
 
   function editable(element) {
     if (element.localName === 'textarea') return !element.readOnly && !element.disabled;
-    if (element.localName === 'input') return !VALUELESS.has(element.type) && element.type !== 'range' && !element.readOnly && !element.disabled;
+    if (element.localName === 'input') return !VALUELESS.has(element.type) && element.type !== 'range' && element.type !== 'hidden' && !element.readOnly && !element.disabled;
     return element.isContentEditable;
+  }
+
+  // The field typing into `element` edits: the element, the editing host it sits in, or the one
+  // field a text-role wrapper holds.
+  function fieldOf(element) {
+    if (element.isContentEditable) {
+      let host = element;
+      while (host.parentElement?.isContentEditable) host = host.parentElement;
+      return host;
+    }
+    if (editable(element) || !TEXT_ROLES.has(element.getAttribute('role'))) return element;
+    const fields = Array.from(element.querySelectorAll(FIELDS)).filter((field) => editable(field) && !field.parentElement?.isContentEditable);
+    return fields.length === 1 ? fields[0] : element;
   }
 
   function secret(element) {
@@ -144,7 +162,7 @@
     const disabled = element.disabled === true || element.getAttribute('aria-disabled') === 'true';
     let ops = [];
     if (interactive && !disabled) {
-      ops = element.localName === 'select' ? ['select'] : editable(element) ? TYPE : ROLE_OPS[role] ?? ['click'];
+      ops = element.localName === 'select' ? ['select'] : editable(fieldOf(element)) ? TYPE : ROLE_OPS[role] ?? ['click'];
     }
     if (scroll) {
       if (element.scrollTop > 0) ops = [...ops, 'scroll_up'];
@@ -159,7 +177,8 @@
     const role = roleOf(element) ?? 'generic';
     const interactive = actionable(element, role, style, parentCursor);
     const { ops, disabled } = opsOf(element, role, interactive, scrollable(element, style));
-    const hidden = secret(element);
+    const field = fieldOf(element);
+    const hidden = secret(field);
     const x = rect.left + dx;
     const y = rect.top + dy;
     const row = {
@@ -176,7 +195,7 @@
       in_viewport: x + rect.width > 0 && y + rect.height > 0 && x < viewport.width && y < viewport.height,
       nearby: squash((element.parentElement ?? element.getRootNode().host)?.textContent, MAX_NEARBY),
     };
-    if (hidden) row.filled = element.value.length > 0;
+    if (hidden) row.filled = field.value.length > 0;
     if (element.localName === 'select') {
       row.options = Array.from(element.options).slice(0, MAX_OPTIONS).map((option) => ({ value: option.value, label: squash(option.label, MAX_LABEL), selected: option.selected }));
       if (element.options.length > MAX_OPTIONS) row.options_total = element.options.length;
@@ -202,7 +221,12 @@
     }
   }
 
+  // What the page lets the agent act on and reads in view, within `config`'s bounds. Every element
+  // whose label starts with `config.label` is kept past the bound on elements. Against an earlier
+  // observation, scan `config.since` that listed `config.known`, it names the known elements still
+  // on the page that it leaves out, and the ones it lists that the page already had then.
   function observe(config) {
+    const scan = ++scans;
     const viewport = { width: innerWidth, height: innerHeight };
     const candidates = [];
     const frames = [];
@@ -257,6 +281,7 @@
       const role = roleOf(element) ?? 'generic';
       if ((actionable(element, role, style, parentCursor) || scrollable(element, style)) && shown(element, rect)) {
         candidates.push({ element, rect, dx, dy, style, parentCursor });
+        if (!firstSeen.has(element)) firstSeen.set(element, scan);
       }
       if (element.localName === 'iframe' || element.localName === 'frame') {
         let inner = null;
@@ -280,9 +305,17 @@
       if (kept.size >= config.maxElements) break;
       kept.add(candidate);
     }
-    const rows = candidates
-      .filter((candidate) => kept.has(candidate))
-      .map(({ element, rect, dx, dy, style, parentCursor }) => ({ id: idOf(element), ...entry(element, rect, dx, dy, style, parentCursor, viewport) }));
+    const wanted = config.label?.trim().toLowerCase();
+    if (wanted) for (const candidate of candidates) if (labelOf(candidate.element).toLowerCase().startsWith(wanted)) kept.add(candidate);
+    const listed = candidates.filter((candidate) => kept.has(candidate));
+    const rows = listed.map(({ element, rect, dx, dy, style, parentCursor }) => ({ id: idOf(element), ...entry(element, rect, dx, dy, style, parentCursor, viewport) }));
+    const present = new Set(candidates.map((candidate) => candidate.element));
+    const listedNow = new Set(listed.map((candidate) => candidate.element));
+    const unlisted = (config.known ?? []).filter((id) => {
+      const element = find(id);
+      return element && present.has(element) && !listedNow.has(element);
+    });
+    const seen = config.since == null ? [] : listed.filter((candidate) => firstSeen.get(candidate.element) <= config.since).map((candidate) => idOf(candidate.element));
     const root = document.documentElement;
     return {
       doc,
@@ -293,6 +326,9 @@
       text: text.join(''),
       left_out: { elements: candidates.length - kept.size, text_chars: textLeftOut, frames: [...new Set(frames)], scan_cut: scanCut, behind_modal: !!modal },
       challenge: challenge(),
+      scan,
+      unlisted,
+      seen,
     };
   }
 
@@ -373,30 +409,38 @@
     const row = entry(element, rect, dx, dy, styleOf(element), parent ? styleOf(parent).cursor : 'auto', viewport);
     const center = [rect.left + dx + rect.width / 2, rect.top + dy + rect.height / 2];
     const hit = hitAt(center[0], center[1]);
+    const field = fieldOf(element);
     return {
       id,
       ...row,
+      doc,
       url: location.href,
       center,
       covered: hit && !reaches(element, hit) ? describe(hit) : null,
-      editable: editable(element),
+      editable: editable(field),
+      rich: field.isContentEditable,
       date: element.localName === 'input' && DATES.has(element.type),
       suggests: row.role === 'combobox' || element.hasAttribute('aria-autocomplete') || !!element.list,
     };
   }
 
-  // Focuses element `id` and selects what it holds, so typed text replaces it. With `watch`, the
-  // next `settle` counts changes outside it from now on.
+  const focused = (element) => element.getRootNode().activeElement === element;
+
+  // Focuses the field element `id` edits and selects all it holds, so typed text replaces it,
+  // false when the field did not take the focus. With `watch`, the next `settle` counts changes
+  // outside them from now on.
   function focusForTyping(id, watch) {
     const element = find(id);
     if (!element) return false;
-    element.focus();
-    if (element.localName === 'input' || element.localName === 'textarea') {
-      element.select();
-    } else if (element.isContentEditable) {
-      const range = element.ownerDocument.createRange();
-      range.selectNodeContents(element);
-      const selection = element.ownerDocument.getSelection();
+    const field = fieldOf(element);
+    field.focus();
+    if (!focused(field)) return false;
+    if (field.localName === 'input' || field.localName === 'textarea') {
+      field.select();
+    } else if (field.isContentEditable) {
+      const range = field.ownerDocument.createRange();
+      range.selectNodeContents(field);
+      const selection = field.ownerDocument.getSelection();
       selection.removeAllRanges();
       selection.addRange(range);
     }
@@ -404,8 +448,9 @@
     typing = null;
     if (watch) {
       const watched = { changed: false };
+      const typed = field.contains(element) ? field : element;
       watched.observer = new MutationObserver((records) => {
-        if (records.some((record) => !element.contains(record.target))) {
+        if (records.some((record) => !typed.contains(record.target))) {
           watched.changed = true;
           watched.observer.disconnect();
         }
@@ -418,8 +463,10 @@
 
   function focus(id) {
     const element = find(id);
-    element?.focus();
-    return !!element;
+    if (!element) return false;
+    const field = fieldOf(element);
+    field.focus();
+    return focused(field);
   }
 
   // Sets an input Chromium types into only key by key, such as a date, as a user's choice does.

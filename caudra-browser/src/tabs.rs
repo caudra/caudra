@@ -19,6 +19,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use tokio::time;
 
 use crate::BrowserError;
+use crate::approval::{APPROVAL_ASKED, Approval, Decision, MAX_ENDED_APPROVALS, NOT_ASKING};
 use crate::cdp::{BROWSER_SESSION, Cdp, CdpError, Event};
 use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
@@ -116,6 +117,15 @@ enum ContextUse {
 static ACTIVATIONS: AtomicU64 = AtomicU64::new(0);
 /// Numbers holds across every browser, so no two holds of this process share an id.
 static HOLDS: AtomicU64 = AtomicU64::new(0);
+/// Numbers dialogs across every browser, so an answer names the one it meant.
+static DIALOGS: AtomicU64 = AtomicU64::new(0);
+
+/// A tab the user took over: the fence of the agent's action on it, and the document it showed.
+pub struct Taken {
+    pub fence: Arc<AsyncMutex<()>>,
+    pub(crate) tab: String,
+    pub(crate) document: String,
+}
 
 /// Who a tab [`Browser::open`] is creating belongs to, until the registry adopts it.
 struct Claim {
@@ -196,6 +206,9 @@ pub(crate) struct Tab {
     /// The user's holds of the tab, newest last: the one its waiter waits for, and the ended ones
     /// whose waiters have not heard how yet.
     holds: Vec<Hold>,
+    /// The agent's approvals of ops on the tab, newest last: the open one, and the ended ones
+    /// whose waiters have not heard how yet.
+    approvals: Vec<Approval>,
     /// The user's takeovers of the tab, so an agent's call that one overtook drops its answer.
     takeovers: u64,
     /// Held by the agent's action under way, so the user's input taking the tab over reaches the
@@ -254,6 +267,7 @@ impl Tab {
             intercepting: false,
             last_agent_session: None,
             holds: Vec::new(),
+            approvals: Vec::new(),
             takeovers: 0,
             fence: Arc::default(),
         }
@@ -308,16 +322,37 @@ impl Tab {
 
     /// Hands the tab to the user. A tab the agent controlled starts a hold its last agent session
     /// waits on; one held already keeps its hold.
+    /// An open approval ends as the takeover's: its op never runs, and its waiter waits for the
+    /// hold instead, which goes by the approval's id.
     fn take(&mut self, reason: Option<String>) {
+        let mut started = false;
+        let open = self
+            .open_approval()
+            .map(|open| (open.id.clone(), open.waiter.clone()));
+        let waiter = open
+            .as_ref()
+            .map(|(_, waiter)| waiter.clone())
+            .or_else(|| self.last_agent_session.clone());
         if self.owner == Owner::Agent
-            && let Some(waiter) = self.last_agent_session.clone()
+            && let Some(waiter) = waiter
         {
-            let id = format!("{HOLD_PREFIX}{}", HOLDS.fetch_add(1, Ordering::Relaxed) + 1);
+            let id = open.map_or_else(
+                || format!("{HOLD_PREFIX}{}", HOLDS.fetch_add(1, Ordering::Relaxed) + 1),
+                |(id, _)| id,
+            );
             let run = self.codrive.run_id().map(str::to_owned);
             let before = PageMark::of(&self.url, &self.title);
             self.holds.push(Hold::new(id, waiter, run, reason, before));
             while self.holds.len() > MAX_ENDED_HOLDS + 1 {
                 self.holds.remove(0);
+            }
+            started = true;
+        }
+        if let Some(open) = self.approvals.last_mut().filter(|open| open.open()) {
+            if started {
+                open.decision = Some(Decision::TakenOver);
+            } else {
+                self.approvals.pop();
             }
         }
         if self.owner != Owner::User {
@@ -326,14 +361,120 @@ impl Tab {
         self.owner = Owner::User;
     }
 
-    /// Forgets `session`'s hold `hold`, which it no longer waits for: whether the hold was
-    /// still pending, which the tab list shows.
+    /// Forgets `session`'s hold or approval `hold`, which it no longer waits for: whether it was
+    /// still pending, which the tab list shows. A forgotten approval's op never runs.
     fn forget_wait(&mut self, hold: &str, session: Option<&str>) -> bool {
-        let pending = self.pending_hold().is_some_and(|kept| kept.id == hold);
-        let before = self.holds.len();
+        let waits = |waiter: &str| session == Some(waiter);
+        let pending = self.pending_hold().is_some_and(|kept| kept.id == hold)
+            || self.open_approval().is_some_and(|open| open.id == hold);
+        let before = self.holds.len() + self.approvals.len();
         self.holds
-            .retain(|kept| kept.id != hold || session != Some(kept.waiter.as_str()));
-        pending && self.holds.len() < before
+            .retain(|kept| kept.id != hold || !waits(&kept.waiter));
+        self.approvals
+            .retain(|kept| kept.id != hold || !waits(&kept.waiter));
+        pending && self.holds.len() + self.approvals.len() < before
+    }
+
+    /// The approval the agent may not use the tab until the user answers.
+    fn open_approval(&self) -> Option<&Approval> {
+        self.approvals.last().filter(|approval| approval.open())
+    }
+
+    /// Refused while an approval is open, which keeps the agent off the tab.
+    fn usable(&self) -> Result<(), BrowserError> {
+        self.open_approval()
+            .map_or(Ok(()), |open| Err(open.refusal()))
+    }
+
+    /// Approval `id`, while the user has not answered it.
+    pub(crate) fn asking_approval(&mut self, id: &str) -> Option<&mut Approval> {
+        self.approvals
+            .last_mut()
+            .filter(|approval| approval.id == id && approval.asking())
+    }
+
+    /// The agent's `approval` of an op on the tab, which it controls: refused while the user
+    /// controls the tab or another approval is open.
+    pub(crate) fn ask(&mut self, approval: Approval) -> Result<(), BrowserError> {
+        if self.owner == Owner::User {
+            return Err(self.held_refusal(Some(&approval.waiter)));
+        }
+        if let Some(open) = self.open_approval() {
+            return Err(BrowserError::Refused(format!(
+                "{APPROVAL_ASKED} {}",
+                open.id
+            )));
+        }
+        self.approvals.push(approval);
+        while self.approvals.len() > MAX_ENDED_APPROVALS + 1 {
+            self.approvals.remove(0);
+        }
+        Ok(())
+    }
+
+    /// The user takes the tab over in place of answering approval `id`, for its reason.
+    pub(crate) fn take_for_approval(&mut self, id: &str) -> Result<(), BrowserError> {
+        let reason = self
+            .asking_approval(id)
+            .map(|approval| approval.reason.clone())
+            .ok_or_else(|| BrowserError::Refused(NOT_ASKING.to_owned()))?;
+        self.take(Some(reason));
+        Ok(())
+    }
+
+    /// Records what approval `id`'s op did, unless the user took the tab over while it ran or
+    /// its waiter stopped waiting: whether it did.
+    pub(crate) fn ran(&mut self, id: &str, ran: Decision) -> bool {
+        match self
+            .approvals
+            .iter_mut()
+            .find(|approval| approval.id == id && approval.decision == Some(Decision::Running))
+        {
+            Some(approval) => {
+                approval.decision = Some(ran);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// How hold `hold` of the tab that `session` waits for ended, once it did: told once, as the
+    /// hold goes with it. One the tab no longer keeps answers that the tab closed.
+    fn hold_answer(
+        &mut self,
+        hold: &str,
+        session: Option<&str>,
+    ) -> Result<Option<HandBack>, BrowserError> {
+        let Some(index) = self.holds.iter().position(|kept| kept.id == hold) else {
+            return Ok(Some(HandBack::closed(&self.id)));
+        };
+        if session != Some(self.holds[index].waiter.as_str()) {
+            return Err(refused(NOT_WAITER));
+        }
+        let answer = self.holds[index].answer(&self.id);
+        if answer.is_some() {
+            self.holds.remove(index);
+        }
+        Ok(answer)
+    }
+
+    /// [`Self::hold_answer`] of approval `id`.
+    fn approval_answer(
+        &mut self,
+        id: &str,
+        session: Option<&str>,
+    ) -> Result<Option<HandBack>, BrowserError> {
+        let Some(index) = self.approvals.iter().position(|kept| kept.id == id) else {
+            return Ok(Some(HandBack::closed(&self.id)));
+        };
+        if session != Some(self.approvals[index].waiter.as_str()) {
+            return Err(refused(NOT_WAITER));
+        }
+        let answer = self.approvals[index].answer(&self.id);
+        if answer.is_some() {
+            self.approvals.remove(index);
+        }
+        Ok(answer)
     }
 
     fn resolve_hold(&mut self, resolution: Resolution) -> bool {
@@ -354,6 +495,7 @@ impl Tab {
         goal: &str,
         session: Option<&str>,
     ) -> Result<(), BrowserError> {
+        self.usable()?;
         if self.owner == Owner::User {
             return Err(self.held_refusal(session));
         }
@@ -384,6 +526,11 @@ impl Tab {
             driving: self.codrive.view(),
             blocked: self.blocked,
             hold: self.pending_hold().map(Hold::summary),
+            approval: self
+                .approvals
+                .last()
+                .filter(|approval| approval.asking())
+                .map(Approval::summary),
         }
     }
 }
@@ -870,18 +1017,55 @@ impl Browser {
         locked(&self.registry).tab(id).map(|tab| tab.owner)
     }
 
-    /// Makes `id` the user's, from the agent too, whose session then waits for it, and returns
-    /// its fence: `None` when the tab is gone.
-    pub fn take_over(&self, id: &str) -> Option<Arc<AsyncMutex<()>>> {
-        let (fence, taken) = self.with_tab(id, |tab| {
-            let taken = tab.owner != Owner::User;
-            tab.take(None);
-            (Arc::clone(&tab.fence), taken)
-        })?;
-        if taken {
+    /// Makes `id` the user's, from the agent too, whose session then waits for it in place of any
+    /// approval it waited for: `None` when the tab is gone.
+    pub fn take_over(&self, id: &str) -> Option<Taken> {
+        self.take_over_when(id, |_| true)
+    }
+
+    /// [`Self::take_over`] of `id` while `takes` its state: `None` when it does not.
+    fn take_over_when(&self, id: &str, takes: impl FnOnce(&Tab) -> bool) -> Option<Taken> {
+        let (taken, changed) = self
+            .with_tab(id, |tab| {
+                if !takes(tab) {
+                    return None;
+                }
+                let changed = tab.owner != Owner::User;
+                tab.take(None);
+                let taken = Taken {
+                    fence: Arc::clone(&tab.fence),
+                    tab: tab.id.clone(),
+                    document: tab.loader.clone(),
+                };
+                Some((taken, changed))
+            })
+            .flatten()?;
+        if changed {
+            self.holds_changed(true);
             self.publish_tabs();
         }
-        Some(fence)
+        Some(taken)
+    }
+
+    /// Whether the tab `taken` names still shows the document it showed when the user took it.
+    pub fn shows(&self, taken: &Taken) -> bool {
+        self.with_tab(&taken.tab, |tab| tab.loader == taken.document)
+            .unwrap_or(false)
+    }
+
+    /// The user answers `id`'s dialog `dialog`, taking the tab over, unless that dialog closed.
+    pub async fn answer_user_dialog(
+        &self,
+        id: &str,
+        dialog: u64,
+        accept: bool,
+        text: &str,
+    ) -> Result<(), BrowserError> {
+        let open = |tab: &Tab| tab.dialog.as_ref().is_some_and(|open| open.id == dialog);
+        match self.take_over_when(id, open) {
+            Some(_) => self.answer_dialog(id, accept, text).await,
+            None => Ok(()),
+        }
     }
 
     /// The user hands `id` back with `note` for the session waiting for it, whose agent controls
@@ -954,6 +1138,7 @@ impl Browser {
             {
                 return Ok(ended);
             }
+            tab.usable()?;
             if tab.owner == Owner::User {
                 return Err(tab.held_refusal(session));
             }
@@ -970,10 +1155,10 @@ impl Browser {
     /// waiting for it, and the input goes once the agent's action under way finished. Refused
     /// when that took longer than [`FENCE_WAIT`].
     pub async fn claim_for_user(&self, id: &str) -> Result<(), BrowserError> {
-        let fence = self
+        let taken = self
             .take_over(id)
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
-        time::timeout(FENCE_WAIT, fence.lock())
+        time::timeout(FENCE_WAIT, taken.fence.lock())
             .await
             .map(drop)
             .map_err(|_| refused(ACTION_STILL_RUNNING))
@@ -985,32 +1170,53 @@ impl Browser {
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))
     }
 
-    /// Wakes the sessions awaiting a hand-back when a hold ended.
-    fn holds_changed(&self, changed: bool) {
+    /// Wakes the sessions awaiting a hand-back when a hold or an approval ended.
+    pub(crate) fn holds_changed(&self, changed: bool) {
         if changed {
             self.holds.send_modify(|generation| *generation += 1);
         }
     }
 
-    /// [`Tab::readable`] of `id`.
+    /// [`Tab::readable`] of `id`, refused while an approval of it is open.
     pub(crate) fn readable(&self, id: &str, session: Option<&str>) -> Result<u64, BrowserError> {
-        locked(&self.registry)
+        let registry = locked(&self.registry);
+        let tab = registry
             .tab(id)
-            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?
-            .readable(session)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        tab.usable()?;
+        tab.readable(session)
     }
 
-    /// [`Tab::kept`] of `id`.
+    /// [`Tab::kept`] of `id`, refused too once an approval of it opened.
     pub(crate) fn kept(
         &self,
         id: &str,
         session: Option<&str>,
         takeovers: u64,
     ) -> Result<(), BrowserError> {
-        locked(&self.registry)
+        let registry = locked(&self.registry);
+        let tab = registry
             .tab(id)
-            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?
-            .kept(session, takeovers)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        tab.usable()?;
+        tab.kept(session, takeovers)
+    }
+
+    /// Whether approval `approval` of `id` may run its op now: the user approved it, its waiter
+    /// still waits for it, and the user did not take the tab over since the agent asked.
+    pub(crate) fn approved_runs(&self, id: &str, approval: &Approval) -> Result<(), BrowserError> {
+        let registry = locked(&self.registry);
+        let tab = registry
+            .tab(id)
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        if !tab
+            .approvals
+            .iter()
+            .any(|kept| kept.id == approval.id && kept.decision == Some(Decision::Running))
+        {
+            return Err(refused(NOT_ASKING));
+        }
+        tab.kept(Some(&approval.waiter), approval.takeovers)
     }
 
     /// A hold of a tab of project `project` that `session` waits for.
@@ -1020,10 +1226,10 @@ impl Browser {
             .find_map(|tab| tab.held_for(session))
     }
 
-    /// How the user's hold `hold` of `id` that `session` waits for ended, waiting `within` at
-    /// most for it to end. The answer that tells how is the session's to hear once: the hold goes
-    /// with it. A tab that went, a browser that stopped, or a hold the tab no longer keeps
-    /// answers that the tab closed.
+    /// How the user's hold `hold` of `id` that `session` waits for ended, or how they answered
+    /// the approval `hold` names, waiting `within` at most for it to end. The answer that tells
+    /// how is the session's to hear once: the hold goes with it. A tab that went, a browser that
+    /// stopped, or a hold the tab no longer keeps answers that the tab closed.
     pub async fn await_hand_back(
         &self,
         id: &str,
@@ -1042,17 +1248,10 @@ impl Browser {
                 let Some(tab) = registry.tab_mut(id) else {
                     return Ok(HandBack::closed(id));
                 };
-                let Some(index) = tab.holds.iter().position(|kept| kept.id == hold) else {
-                    return Ok(HandBack::closed(id));
-                };
-                if session != Some(tab.holds[index].waiter.as_str()) {
-                    return Err(refused(NOT_WAITER));
-                }
-                let answer = tab.holds[index].answer(id);
-                if answer.is_some() {
-                    tab.holds.remove(index);
-                }
-                answer
+                match tab.approvals.iter().any(|kept| kept.id == hold) {
+                    true => tab.approval_answer(hold, session),
+                    false => tab.hold_answer(hold, session),
+                }?
             };
             if let Some(answer) = answer {
                 return Ok(answer);
@@ -1143,21 +1342,26 @@ impl Browser {
             .map_err(|refusal| BrowserError::Refused(refusal.to_owned()))
     }
 
-    /// The tabs that wait for the user: the ones the agent handed over for a reason, and the
-    /// ones runs that stopped for the user left.
+    /// The tabs that wait for the user: the ones the agent handed over for a reason, the ones
+    /// with an op the agent asked them to approve, and the ones runs that stopped for the user
+    /// left.
     pub fn waiting(&self) -> Vec<Waiting> {
         locked(&self.registry)
             .tabs
             .iter()
-            .filter_map(|tab| match tab.pending_hold() {
-                Some(hold) => hold.reason.as_ref().map(|reason| Waiting {
-                    project: tab.project.clone(),
-                    tab: tab.id.clone(),
-                    run: hold.run.clone().unwrap_or_default(),
-                    session: Some(hold.waiter.clone()),
-                    reason: reason.clone(),
-                }),
-                None => tab.codrive.waiting(&tab.project, &tab.id),
+            .filter_map(|tab| {
+                let asking = tab.approvals.last().filter(|approval| approval.asking());
+                match (tab.pending_hold(), asking) {
+                    (Some(hold), _) => hold.reason.as_ref().map(|reason| Waiting {
+                        project: tab.project.clone(),
+                        tab: tab.id.clone(),
+                        run: hold.run.clone().unwrap_or_default(),
+                        session: Some(hold.waiter.clone()),
+                        reason: reason.clone(),
+                    }),
+                    (None, Some(approval)) => Some(approval.waiting(&tab.project, &tab.id)),
+                    (None, None) => tab.codrive.waiting(&tab.project, &tab.id),
+                }
             })
             .collect()
     }
@@ -1174,6 +1378,7 @@ impl Browser {
             let tab = registry
                 .tab_mut(id)
                 .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+            tab.usable()?;
             if tab.owner == Owner::User {
                 return Err(tab.held_refusal(session));
             }
@@ -1783,6 +1988,7 @@ impl Browser {
                 }
                 "Page.javascriptDialogOpening" => {
                     tab.dialog = Some(Dialog {
+                        id: DIALOGS.fetch_add(1, Ordering::Relaxed) + 1,
                         kind: params["type"].as_str().unwrap_or_default().to_owned(),
                         message: params["message"].as_str().unwrap_or_default().to_owned(),
                         default_prompt: params["defaultPrompt"]
@@ -2089,6 +2295,24 @@ impl Browser {
         incognito: bool,
         naming: Naming<'_>,
     ) -> Result<String, BrowserError> {
+        let id = self
+            .open_blank(url, owner, project, incognito, naming)
+            .await?;
+        if url != BLANK {
+            self.navigate(&id, url).await?;
+        }
+        Ok(id)
+    }
+
+    /// [`Self::open`] short of loading `url`, which only names the tab: the blank tab's name.
+    pub(crate) async fn open_blank(
+        self: &Arc<Self>,
+        url: &str,
+        owner: Owner,
+        project: &str,
+        incognito: bool,
+        naming: Naming<'_>,
+    ) -> Result<String, BrowserError> {
         let name = match naming {
             Naming::Words => self.names.reserve([]),
             Naming::Agent(name) => {
@@ -2109,9 +2333,6 @@ impl Browser {
         locked(&self.registry).activate(project, &id);
         self.publish_tabs();
         self.sync_window(&id).await;
-        if url != BLANK {
-            self.navigate(&id, url).await?;
-        }
         Ok(id)
     }
 
@@ -2190,55 +2411,74 @@ impl Browser {
         Ok(target_id(&created?).to_owned())
     }
 
-    pub async fn navigate(&self, id: &str, url: &str) -> Result<(), BrowserError> {
+    /// Loads `url` in tab `id`. A page that asks before it unloads holds the navigation in a
+    /// dialog, which comes back instead of waiting for an answer, as does one open already.
+    pub async fn navigate(&self, id: &str, url: &str) -> Result<Option<Dialog>, BrowserError> {
         let session = self.session_of(id)?;
         let url = normalize_url(url);
-        if let Some(on) = self
-            .with_tab(id, |tab| tab.sources.stacks_at(&url))
-            .flatten()
-        {
-            self.record_stacks(id, on).await;
-        }
-        let reply = self
-            .cdp
-            .call("Page.navigate", json!({ "url": url }), Some(&session))
-            .await?;
+        let call = async {
+            if let Some(on) = self
+                .with_tab(id, |tab| tab.sources.stacks_at(&url))
+                .flatten()
+            {
+                self.record_stacks(id, on).await;
+            }
+            self.cdp
+                .call("Page.navigate", json!({ "url": url }), Some(&session))
+                .await
+        };
+        let reply = match self.settle(id, call).await? {
+            Settled::Dialog(dialog) => return Ok(Some(dialog)),
+            Settled::Done(reply) => reply,
+        };
         match reply["errorText"].as_str() {
             Some(error) if !error.is_empty() => Err(BrowserError::Refused(format!(
                 "could not open {url}: {error}"
             ))),
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 
-    pub async fn history_step(&self, id: &str, forward: bool) -> Result<(), BrowserError> {
+    /// Goes one step back or forward in tab `id`'s history, or answers with the dialog that holds
+    /// it, as [`Browser::navigate`] does.
+    pub async fn history_step(
+        &self,
+        id: &str,
+        forward: bool,
+    ) -> Result<Option<Dialog>, BrowserError> {
         let session = self.session_of(id)?;
-        let history = self
-            .cdp
-            .call("Page.getNavigationHistory", json!({}), Some(&session))
-            .await?;
-        let current = history["currentIndex"].as_u64().unwrap_or_default();
-        let target = match forward {
-            true => current.checked_add(1),
-            false => current.checked_sub(1),
+        let step = async {
+            let history = self
+                .cdp
+                .call("Page.getNavigationHistory", json!({}), Some(&session))
+                .await?;
+            let current = history["currentIndex"].as_u64().unwrap_or_default();
+            let target = match forward {
+                true => current.checked_add(1),
+                false => current.checked_sub(1),
+            };
+            let Some(entry) = target.and_then(|index| history["entries"].get(index as usize))
+            else {
+                return Ok(());
+            };
+            self.cdp
+                .call(
+                    "Page.navigateToHistoryEntry",
+                    json!({ "entryId": entry["id"] }),
+                    Some(&session),
+                )
+                .await
+                .map(drop)
         };
-        let Some(entry) = target.and_then(|index| history["entries"].get(index as usize)) else {
-            return Ok(());
-        };
-        self.cdp
-            .call(
-                "Page.navigateToHistoryEntry",
-                json!({ "entryId": entry["id"] }),
-                Some(&session),
-            )
-            .await?;
-        Ok(())
+        Ok(self.settle(id, step).await?.dialog())
     }
 
-    pub async fn page_call(&self, id: &str, method: &str) -> Result<(), BrowserError> {
+    /// Calls `method` on tab `id`'s page, or answers with the dialog that holds it, as
+    /// [`Browser::navigate`] does.
+    pub async fn page_call(&self, id: &str, method: &str) -> Result<Option<Dialog>, BrowserError> {
         let session = self.session_of(id)?;
-        self.cdp.call(method, json!({}), Some(&session)).await?;
-        Ok(())
+        let call = self.cdp.call(method, json!({}), Some(&session));
+        Ok(self.settle(id, call).await?.dialog())
     }
 
     pub async fn close_tab(&self, id: &str) -> Result<(), BrowserError> {
@@ -2375,15 +2615,20 @@ impl Browser {
     }
 
     /// Races `call` against a JavaScript dialog opening on `id`: input that opens `alert()` blocks
-    /// until the dialog closes, so waiting for its reply alone would hang.
-    pub(crate) async fn settle<T>(
+    /// until the dialog closes, so waiting for its reply alone would hang. Nothing of `call` runs
+    /// when a dialog is open already, as Chromium would hold it until the dialog closed.
+    pub(crate) async fn settle<T, E>(
         &self,
         id: &str,
-        call: impl Future<Output = Result<T, CdpError>>,
-    ) -> Result<Settled<T>, BrowserError> {
+        call: impl Future<Output = Result<T, E>>,
+    ) -> Result<Settled<T>, BrowserError>
+    where
+        BrowserError: From<E>,
+    {
         tokio::select! {
-            reply = call => Ok(Settled::Done(reply?)),
+            biased;
             dialog = self.dialog_opens(id) => Ok(Settled::Dialog(dialog)),
+            reply = call => Ok(Settled::Done(reply?)),
         }
     }
 
@@ -2573,6 +2818,15 @@ pub(crate) enum Settled<T> {
     Dialog(Dialog),
 }
 
+impl<T> Settled<T> {
+    fn dialog(self) -> Option<Dialog> {
+        match self {
+            Self::Done(_) => None,
+            Self::Dialog(dialog) => Some(dialog),
+        }
+    }
+}
+
 /// A viewer's own flattened CDP session on one tab. Dropping it detaches the session and stops
 /// counting the viewer as watching.
 pub struct ViewerSession {
@@ -2755,11 +3009,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ContextUse, MAX_ENDED_HOLDS, Owner, Registry, Reopen, Tab, TabContext, normalize_url,
-        upload_name,
+        APPROVAL_ASKED, Approval, ContextUse, MAX_ENDED_HOLDS, Owner, Registry, Reopen, Tab,
+        TabContext, normalize_url, upload_name,
     };
     use crate::BrowserError;
     use crate::hold::{Held, PageMark, Resolution, USED_MEANWHILE};
+    use crate::observe::Op;
+    use crate::perform::Action;
 
     const PROJECT: &str = "p1";
     const TAB: &str = "t1";
@@ -3098,6 +3354,72 @@ mod tests {
             driving.pending_hold().map(|hold| hold.waiter.as_str()),
             Some(WAITER)
         );
+    }
+
+    fn approval() -> Approval {
+        let action = Action {
+            op: Op::Press,
+            element: None,
+            guard: None,
+            value: None,
+            label: None,
+            role: None,
+        };
+        Approval::new(WAITER, REASON, action, None, 0)
+    }
+
+    #[test]
+    fn a_tab_asks_for_one_approval_at_a_time_and_keeps_the_agent_off_meanwhile() {
+        let mut asking = driven(Owner::Agent);
+        asking.ask(approval()).unwrap();
+
+        let second = asking.ask(approval());
+
+        assert!(
+            matches!(&second, Err(BrowserError::Refused(refusal)) if refusal.starts_with(APPROVAL_ASKED)),
+            "{second:?}"
+        );
+        assert!(asking.usable().is_err());
+        assert!(
+            asking
+                .start_run(OTHER_RUN.to_owned(), REASON, Some(WAITER))
+                .is_err()
+        );
+    }
+
+    #[test_case(Some(WAITER), true ; "the_waiter_withdraws_it")]
+    #[test_case(Some(OTHER_SESSION), false ; "another_session_cannot")]
+    fn a_withdrawn_approval_frees_the_tab(session: Option<&str>, freed: bool) {
+        let mut asking = driven(Owner::Agent);
+        let asked = approval();
+        let id = asked.id.clone();
+        asking.ask(asked).unwrap();
+
+        asking.forget_wait(&id, session);
+
+        assert_eq!(asking.usable().is_ok(), freed);
+    }
+
+    /// Another session that drove the tab last leaves the hold to the approval's waiter, and the
+    /// hold goes by the approval's id, so a wait for either is the same wait.
+    #[test]
+    fn taking_over_an_approval_holds_the_tab_for_its_waiter_under_its_id() {
+        let mut asking = driven(Owner::Agent);
+        let asked = approval();
+        let id = asked.id.clone();
+        asking.ask(asked).unwrap();
+        asking.last_agent_session = Some(OTHER_SESSION.to_owned());
+
+        asking.take(None);
+
+        let told = asking.approval_answer(&id, Some(WAITER)).unwrap().unwrap();
+        assert_eq!(told.hold.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            asking.held_for(Some(WAITER)).map(|held| held.hold),
+            Some(id.clone())
+        );
+        assert!(asking.approvals.iter().all(|kept| kept.id != id));
+        assert_eq!(asking.hold_answer(&id, Some(WAITER)), Ok(None));
     }
 
     #[test_case("localhost:5173", "http://localhost:5173" ; "host_and_port")]
