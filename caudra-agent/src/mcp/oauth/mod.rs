@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use caudra_config::client;
 use caudra_storage::StateDir;
-use caudra_storage::auth::{McpAuthData, load_mcp_auth, lock_mcp_auth, save_mcp_auth};
+use caudra_storage::auth::{McpAuthData, hold_mcp_auth, load_mcp_auth, save_mcp_auth};
 use futures_lite::future;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -47,9 +47,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// In-band refresh blocks requests waiting on the transport's auth lock, so it
 /// gets a much tighter budget than the interactive flow.
 const SILENT_REFRESH_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Long enough for another process to finish one refresh under the lock.
-const TOKEN_LOCK_WAIT: Duration = Duration::from_secs(15);
-const TOKENS_BUSY: &str = "another Caudra process is still renewing this server's sign-in";
+const RENEWAL_LOST: &str = "the token renewal stopped before it answered";
 const MAX_RESPONSE_BODY: usize = 1_048_576;
 
 #[derive(Debug, thiserror::Error)]
@@ -184,6 +182,10 @@ pub async fn authenticate(
 /// that have not expired, unless they are the `rejected` access token the
 /// server just turned away. `Ok(None)` means an interactive flow is required
 /// (no stored auth or no refresh token).
+///
+/// Once the refresh request goes out, a task of its own holds the lock
+/// until the answer is stored, so dropping this future never loses a
+/// rotated refresh token. The request's timeout bounds that task.
 pub async fn silent_refresh(
     storage: &StateDir,
     server_name: &str,
@@ -194,7 +196,7 @@ pub async fn silent_refresh(
     if load_mcp_auth(storage, server_name, server_url).is_none_or(|data| data.tokens.is_none()) {
         return Ok(None);
     }
-    let _lock = lock_tokens(storage, server_name).await?;
+    let lock = lock_tokens(storage, server_name).await?;
     let Some(existing) = load_mcp_auth(storage, server_name, server_url) else {
         return Ok(None);
     };
@@ -229,34 +231,104 @@ pub async fn silent_refresh(
         SILENT_REFRESH_HTTP_TIMEOUT,
     )?;
 
-    let new_tokens = token::refresh_token(
-        &client,
-        &token_endpoint,
-        &tokens.refresh,
-        &existing.client_id,
-        existing.client_secret.as_deref(),
-        server_url,
-    )
-    .await?;
-
-    let data = McpAuthData {
-        tokens: Some(new_tokens),
-        ..existing
+    let renewal = Renewal {
+        _lock: lock,
+        storage: storage.clone(),
+        server_name: server_name.to_owned(),
+        client,
+        token_endpoint,
+        refresh_token: tokens.refresh.clone(),
+        existing,
     };
+    let (answer, answered) = flume::bounded(1);
+    smol::spawn(async move {
+        let _ = answer.send(renewal.run().await);
+    })
+    .detach();
+    answered
+        .recv_async()
+        .await
+        .map_err(|_| OAuthError::Other(RENEWAL_LOST.into()))?
+}
 
-    save_mcp_auth(storage, server_name, &data).map_err(|e| OAuthError::Other(e.to_string()))?;
-    info!(server = server_name, "MCP OAuth tokens refreshed");
+/// A refresh under way, holding the server's token lock until its answer is
+/// stored or dropped.
+struct Renewal {
+    _lock: File,
+    storage: StateDir,
+    server_name: String,
+    client: Client,
+    token_endpoint: String,
+    refresh_token: String,
+    existing: McpAuthData,
+}
 
-    Ok(Some(data))
+impl Renewal {
+    /// Spends the refresh token and stores what it buys, unless the stored
+    /// sign-in was removed meanwhile, which signing out did.
+    async fn run(self) -> Result<Option<McpAuthData>, OAuthError> {
+        let server_url = &self.existing.server_url;
+        let new_tokens = token::refresh_token(
+            &self.client,
+            &self.token_endpoint,
+            &self.refresh_token,
+            &self.existing.client_id,
+            self.existing.client_secret.as_deref(),
+            server_url,
+        )
+        .await?;
+        if load_mcp_auth(&self.storage, &self.server_name, server_url).is_none() {
+            info!(server = %self.server_name, "MCP sign-in removed during a token refresh; dropping the new tokens");
+            return Ok(None);
+        }
+        let data = McpAuthData {
+            tokens: Some(new_tokens),
+            ..self.existing
+        };
+        save_mcp_auth(&self.storage, &self.server_name, &data)
+            .map_err(|e| OAuthError::Other(e.to_string()))?;
+        info!(server = %self.server_name, "MCP OAuth tokens refreshed");
+        Ok(Some(data))
+    }
+}
+
+/// Clears `server_name`'s stored tokens if they are still `rejected`, under
+/// its token lock, and keeps its client for the next sign-in. Tokens another
+/// holder stored meanwhile stay.
+pub async fn forget_refused_tokens(
+    storage: &StateDir,
+    server_name: &str,
+    server_url: &str,
+    rejected: &str,
+) -> Result<(), OAuthError> {
+    let _lock = lock_tokens(storage, server_name).await?;
+    let Some(data) = load_mcp_auth(storage, server_name, server_url) else {
+        return Ok(());
+    };
+    if data
+        .tokens
+        .as_ref()
+        .is_none_or(|tokens| tokens.access != rejected)
+    {
+        return Ok(());
+    }
+    save_mcp_auth(
+        storage,
+        server_name,
+        &McpAuthData {
+            tokens: None,
+            ..data
+        },
+    )
+    .map_err(|e| OAuthError::Other(e.to_string()))
 }
 
 /// Takes `server_name`'s token lock, waiting off the async runtime.
 async fn lock_tokens(storage: &StateDir, server_name: &str) -> Result<File, OAuthError> {
     let (storage, server_name) = (storage.clone(), server_name.to_owned());
-    smol::unblock(move || lock_mcp_auth(&storage, &server_name, TOKEN_LOCK_WAIT))
+    smol::unblock(move || hold_mcp_auth(&storage, &server_name))
         .await
-        .map_err(|error| OAuthError::Other(error.to_string()))?
-        .ok_or_else(|| OAuthError::Other(TOKENS_BUSY.into()))
+        .map_err(|error| OAuthError::Other(error.to_string()))
 }
 
 async fn discover_auth_server_for(
@@ -575,13 +647,18 @@ fn build_authorization_url(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
     use std::sync::{Mutex, MutexGuard, Once, PoisonError};
     use std::thread;
     use std::time::Duration;
 
-    use caudra_storage::auth::McpAuthData;
+    use caudra_storage::StateDir;
+    use caudra_storage::auth::{
+        McpAuthData, OAuthTokens, delete_mcp_auth, hold_mcp_auth, load_mcp_auth, lock_mcp_auth,
+        save_mcp_auth,
+    };
+    use futures_lite::future;
     use test_case::test_case;
     use tracing::Level;
     use tracing_subscriber::fmt::MakeWriter;
@@ -590,7 +667,7 @@ mod tests {
     use super::discovery::AuthServerMetadata;
     use super::{
         CLIENT_METADATA_URL, ClientChoice, OAuthError, build_authorization_url, build_http_client,
-        check_response_issuer, choose_client, require_pkce, token_refused,
+        check_response_issuer, choose_client, require_pkce, silent_refresh, token_refused,
     };
     use crate::mcp::config::OauthClientConfig;
 
@@ -610,6 +687,10 @@ mod tests {
     const ACCEPTED_TOKEN: &str = "accepted";
     const UNAUTHORIZED_STATUS: &str = "401 Unauthorized";
     const OK_STATUS: &str = "200 OK";
+    const SERVER_NAME: &str = "srv";
+    const ROTATED_REFRESH: &str = "r2";
+    const ROTATED: &str = r#"{"access_token":"renewed","refresh_token":"r2","expires_in":3600}"#;
+    const LOOPBACK: [IpAddr; 1] = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
 
     static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     static CAPTURING: Mutex<()> = Mutex::new(());
@@ -875,5 +956,127 @@ mod tests {
             smol::block_on(token_refused(&url, token, Some(&addresses))),
             refused
         );
+    }
+
+    /// A token endpoint that reports each request as it arrives and answers
+    /// it with rotated tokens only once `release` sends.
+    fn gated_token_endpoint() -> (String, flume::Receiver<()>, flume::Sender<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (arrived_tx, arrived) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                arrived_tx.send(()).unwrap();
+                if released.recv().is_err() {
+                    return;
+                }
+                let _ = write!(
+                    &stream,
+                    "HTTP/1.1 {OK_STATUS}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ROTATED}",
+                    ROTATED.len()
+                );
+            }
+        });
+        (base, arrived, release)
+    }
+
+    /// Expired tokens whose refresh goes to `base`'s token endpoint.
+    fn signed_in(storage: &StateDir, base: &str) -> String {
+        let url = format!("{base}/mcp");
+        let data = McpAuthData {
+            server_url: url.clone(),
+            tokens: Some(OAuthTokens {
+                access: "old".into(),
+                refresh: "r1".into(),
+                expires: 0,
+                account_id: None,
+            }),
+            client_id: CLIENT_ID.into(),
+            client_secret: None,
+            client_secret_expires_at: None,
+            redirect_uri: None,
+            token_endpoint: Some(format!("{base}/token")),
+            issuer: None,
+        };
+        save_mcp_auth(storage, SERVER_NAME, &data).unwrap();
+        url
+    }
+
+    /// Signing out waits for a refresh already sent, so the refresh cannot
+    /// store its tokens again after the sign-out.
+    #[test]
+    fn signing_out_during_a_refresh_stays_signed_out() {
+        let (base, arrived, release) = gated_token_endpoint();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let url = signed_in(&storage, &base);
+        let refreshing = {
+            let (storage, url) = (storage.clone(), url.clone());
+            thread::spawn(move || {
+                smol::block_on(silent_refresh(
+                    &storage,
+                    SERVER_NAME,
+                    &url,
+                    Some(&LOOPBACK),
+                    None,
+                ))
+            })
+        };
+        arrived.recv().unwrap();
+        assert!(
+            lock_mcp_auth(&storage, SERVER_NAME, Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+
+        let signing_out = {
+            let storage = storage.clone();
+            thread::spawn(move || delete_mcp_auth(&storage, SERVER_NAME))
+        };
+        release.send(()).unwrap();
+
+        refreshing.join().unwrap().unwrap();
+        assert!(signing_out.join().unwrap().unwrap());
+        assert!(load_mcp_auth(&storage, SERVER_NAME, &url).is_none());
+    }
+
+    /// A caller that stops waiting once the refresh went out does not lose
+    /// the rotated refresh token the server answers with.
+    #[test]
+    fn a_refresh_outlives_its_dropped_caller() {
+        let (base, arrived, release) = gated_token_endpoint();
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let url = signed_in(&storage, &base);
+
+        smol::block_on(future::or(
+            async {
+                let _ = silent_refresh(&storage, SERVER_NAME, &url, Some(&LOOPBACK), None).await;
+                panic!("the refresh answered while its request was held");
+            },
+            async { arrived.recv_async().await.unwrap() },
+        ));
+        release.send(()).unwrap();
+
+        let _stored = hold_mcp_auth(&storage, SERVER_NAME).unwrap();
+        let tokens = load_mcp_auth(&storage, SERVER_NAME, &url)
+            .unwrap()
+            .tokens
+            .unwrap();
+        assert_eq!(tokens.refresh, ROTATED_REFRESH);
     }
 }

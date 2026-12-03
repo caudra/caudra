@@ -36,6 +36,8 @@ const WORKCELL_CREDENTIAL_FILE_MAX_BYTES: usize = MAX_WORKCELL_BEARER_TOKEN_BYTE
 pub const MAX_WORKCELL_CREDENTIAL_NAME_BYTES: usize = 64;
 pub const MAX_WORKCELL_BEARER_TOKEN_BYTES: usize = 16 * 1024;
 pub const MAX_NAME_BYTES: usize = 64;
+/// Long enough for another process to finish one MCP token renewal.
+pub const MCP_AUTH_LOCK_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
@@ -663,8 +665,17 @@ pub fn save_mcp_auth(
     save_auth(&auth_path(dir, &format!("mcp-{server_name}")), data)
 }
 
+/// Deletes `server_name`'s MCP tokens under its lock, so a renewal in flight
+/// finishes first and cannot store them again.
 pub fn delete_mcp_auth(dir: &StateDir, server_name: &str) -> Result<bool, StorageError> {
+    let _lock = hold_mcp_auth(dir, server_name)?;
     delete_auth(&auth_path(dir, &format!("mcp-{server_name}")))
+}
+
+/// [`lock_mcp_auth`] for up to [`MCP_AUTH_LOCK_WAIT`], or
+/// [`StorageError::McpAuthBusy`] while another holder still has it.
+pub fn hold_mcp_auth(dir: &StateDir, server_name: &str) -> Result<File, StorageError> {
+    lock_mcp_auth(dir, server_name, MCP_AUTH_LOCK_WAIT)?.ok_or(StorageError::McpAuthBusy)
 }
 
 /// Holds every change of `server_name`'s MCP tokens, in this process and any

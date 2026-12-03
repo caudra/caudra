@@ -366,6 +366,8 @@ pub enum StorageError {
     Database(Box<sessions::SessionError>),
     #[error("another Caudra process is changing the accounts. Try again")]
     AccountsBusy,
+    #[error("another Caudra process is still renewing this MCP server's sign-in. Try again")]
+    McpAuthBusy,
 }
 
 impl From<sessions::SessionError> for StorageError {

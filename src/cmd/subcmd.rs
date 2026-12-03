@@ -48,7 +48,7 @@ use caudra_storage::accounts::{AccountName, StoredSecret, list_accounts};
 use caudra_storage::auth::{
     MAX_WORKCELL_BEARER_TOKEN_BYTES, McpAuthData, WorkcellCredential, WorkcellCredentialName,
     delete_workcell_credential, list_workcell_credentials, load_decision_credentials,
-    load_mcp_auth, save_mcp_auth, save_workcell_credential, validate_name,
+    load_mcp_auth, save_workcell_credential, validate_name,
 };
 use caudra_storage::decisions::read_active_decision_endpoint;
 use caudra_storage::model::persist_model_for_every_mode;
@@ -1433,14 +1433,9 @@ pub fn mcp_auth(server: &str, storage: &StateDir, global_only: bool) -> Result<(
                 bail!("MCP server '{server}': {}", mcp_oauth::REFUSED_ACCESS);
             }
             eprintln!("MCP server '{server}' refused the stored sign-in; signing in again");
-            save_mcp_auth(
-                storage,
-                server,
-                &McpAuthData {
-                    tokens: None,
-                    ..data
-                },
-            )?;
+            if let Some(tokens) = &data.tokens {
+                mcp_oauth::forget_refused_tokens(storage, server, &url, &tokens.access).await?;
+            }
             if refused(&authenticate().await?).await {
                 bail!("MCP server '{server}': {}", mcp_oauth::REFUSED_ACCESS);
             }
