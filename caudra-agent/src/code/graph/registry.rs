@@ -42,7 +42,7 @@ use super::protocol::Probe;
 use super::protocol::{Answer, Identity, Patch, Patched, Read, Request, Window};
 use super::{GraphError, parse, patch, sha256};
 use crate::engine::session::{Launch, Session, SessionLimits};
-use crate::engine::{self, MEBIBYTE, frame};
+use crate::engine::{MEBIBYTE, frame};
 
 /// The memory every resident engine may take together, counted by their caps. A graph at the
 /// 20 MB size cap takes about 800 MiB, so two of the largest fit, or many small ones.
@@ -118,11 +118,11 @@ impl Default for Options {
     }
 }
 
-/// This binary's engine, or this process where [`engine::in_process`] says so, as this crate's
-/// own tests do.
+/// This binary's engine, or this process where [`crate::engine::in_process`] says so, as this
+/// crate's own tests do.
 fn default_launch() -> Launch {
     #[cfg(debug_assertions)]
-    if engine::in_process() {
+    if crate::engine::in_process() {
         return Launch::InProcess;
     }
     Launch::Own

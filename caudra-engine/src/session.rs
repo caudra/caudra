@@ -27,6 +27,7 @@ use std::env;
 #[cfg(unix)]
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
+use std::marker::PhantomData;
 #[cfg(unix)]
 use std::os::fd::AsFd;
 use std::panic::{self, AssertUnwindSafe};
@@ -371,10 +372,11 @@ pub struct Session<E: SessionEngine> {
     generation: u64,
 }
 
+/// A loaded engine. A release build has no in-process engine, so the marker keeps `E` named.
 enum Running<E: SessionEngine> {
     #[cfg(debug_assertions)]
     Here(E::State),
-    Process(Process),
+    Process(Process, PhantomData<fn() -> E>),
 }
 
 /// The parent's ends of a running engine's process.
@@ -483,7 +485,7 @@ impl<E: SessionEngine> Session<E> {
             Some(Running::Here(state)) => {
                 caught(&E::SPEC, || E::handle(state, request, parts, time))
             }
-            Some(Running::Process(process)) => {
+            Some(Running::Process(process, _)) => {
                 match process.exchange::<E, E::Answer>(Body::Request(request), parts, time, stop) {
                     Ok(exchanged) => (
                         exchanged.outcome.map(|answer| (answer, exchanged.parts)),
@@ -503,7 +505,7 @@ impl<E: SessionEngine> Session<E> {
     fn spent(&self) -> bool {
         matches!(
             &self.running,
-            Some(Running::Process(Process { cpu: Some(cpu), .. })) if *cpu >= self.limits.lifetime_cpu
+            Some(Running::Process(Process { cpu: Some(cpu), .. }, _)) if *cpu >= self.limits.lifetime_cpu
         )
     }
 
@@ -554,7 +556,7 @@ impl<E: SessionEngine> Session<E> {
                 ..
             }) => Err(error),
             Ok(Exchanged { ended: true, .. }) => Err(failed(UNANSWERED).into()),
-            Ok(_) => Ok(Running::Process(process)),
+            Ok(_) => Ok(Running::Process(process, PhantomData)),
             Err(error) => Err(error.into()),
         }
     }
