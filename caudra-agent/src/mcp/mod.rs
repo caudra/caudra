@@ -16,6 +16,7 @@
 //! snapshot, so the "only `run` publishes" invariant is enforced by the type system. Inside
 //! the crate, a native session copy publishes the snapshots its host sent.
 
+pub mod auth_source;
 pub mod call;
 pub mod code;
 pub mod config;
@@ -53,6 +54,7 @@ use serde_json::{Value, json};
 use smol::Timer;
 use tracing::{debug, info, warn};
 
+use self::auth_source::AuthSource;
 use self::call::{CallScope, Elicitor};
 use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 #[cfg(debug_assertions)]
@@ -1971,7 +1973,9 @@ async fn start_server(config: &ServerConfig, trusted: bool) -> Result<StartResul
             headers,
             resolved,
             config.timeout,
-            caudra_storage::StateDir::resolve().ok(),
+            caudra_storage::StateDir::resolve()
+                .ok()
+                .map(AuthSource::Stored),
         )?),
     };
     let discovery = era::connect(transport.as_ref(), config.timeout).await?;

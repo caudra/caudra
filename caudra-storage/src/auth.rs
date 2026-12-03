@@ -1,17 +1,20 @@
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use crate::{StateDir, StorageError, atomic_write_permissions, exclusive_state_lock};
+use crate::{
+    StateDir, StorageError, atomic_write_permissions, exclusive_state_lock,
+    exclusive_state_lock_within,
+};
 
 pub(crate) const AUTH_DIR: &str = "auth";
 pub(crate) const AUTH_FILE_MODE: u32 = 0o600;
@@ -664,6 +667,22 @@ pub fn delete_mcp_auth(dir: &StateDir, server_name: &str) -> Result<bool, Storag
     delete_auth(&auth_path(dir, &format!("mcp-{server_name}")))
 }
 
+/// Holds every change of `server_name`'s MCP tokens, in this process and any
+/// other on the same state directory, until dropped, so a rotating refresh
+/// token is spent once. Waits up to `wait`, then answers `None` while another
+/// holder still has it.
+pub fn lock_mcp_auth(
+    dir: &StateDir,
+    server_name: &str,
+    wait: Duration,
+) -> Result<Option<File>, StorageError> {
+    let path = dir
+        .persistent_path()
+        .join(AUTH_DIR)
+        .join(format!("mcp-{server_name}.lock"));
+    exclusive_state_lock_within(&path, AUTH_FILE_MODE, wait)
+}
+
 pub fn load_decision_credentials(
     dir: &StateDir,
     name: &str,
@@ -1092,5 +1111,33 @@ mod tests {
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         save_mcp_auth(&dir, "srv", &data).unwrap();
         assert!(load_mcp_auth(&dir, "srv", lookup_url).is_none());
+    }
+
+    /// Two holders on one state directory, as two processes would be: the
+    /// second gets nothing while the first holds the server's lock, and
+    /// another server's lock stays free.
+    #[test]
+    fn mcp_auth_lock_holders_exclude_each_other() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let held = lock_mcp_auth(&dir, "srv", Duration::ZERO).unwrap();
+        assert!(held.is_some());
+
+        assert!(
+            lock_mcp_auth(&dir, "srv", Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            lock_mcp_auth(&dir, "other", Duration::ZERO)
+                .unwrap()
+                .is_some()
+        );
+        drop(held);
+        assert!(
+            lock_mcp_auth(&dir, "srv", Duration::ZERO)
+                .unwrap()
+                .is_some()
+        );
     }
 }

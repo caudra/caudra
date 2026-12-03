@@ -2,29 +2,41 @@ use caudra_config::mcp::{DEFAULT_CALLBACK_HOSTNAME, DEFAULT_CALLBACK_PATH};
 use futures_lite::AsyncWriteExt;
 use smol::net::TcpListener;
 
+use super::redirect::{RedirectError, read_redirect};
+use crate::mcp::config::OauthClientConfig;
+
 const PREFERRED_PORT: u16 = 19876;
-const ISSUER_PARAM: &str = "iss";
 const MAX_HEADER_SIZE: usize = 8192;
 const SUCCESS_HTML: &str =
     "<html><body><h1>Authentication successful</h1><p>You can close this tab.</p></body></html>";
 const ERROR_HTML: &str =
     "<html><body><h1>Authentication failed</h1><p>Please try again.</p></body></html>";
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct CallbackResult {
     pub code: String,
     /// RFC 9207 `iss`, naming the authorization server that sent the code.
     pub issuer: Option<String>,
 }
 
-impl CallbackResult {
-    pub(crate) fn from_params(code: String, params: &[(String, String)]) -> Self {
-        let issuer = params
-            .iter()
-            .find(|(k, _)| k == ISSUER_PARAM)
-            .map(|(_, v)| v.clone());
-        Self { code, issuer }
-    }
+/// The redirect URI a sign-in finished by pasting uses: the one a listener
+/// on the preferred or configured port would advertise, with no listener.
+pub fn paste_redirect_uri(client: Option<&OauthClientConfig>) -> String {
+    redirect_uri(
+        client
+            .and_then(|c| c.callback_hostname.as_deref())
+            .unwrap_or(DEFAULT_CALLBACK_HOSTNAME),
+        client
+            .and_then(|c| c.callback_port)
+            .unwrap_or(PREFERRED_PORT),
+        client
+            .and_then(|c| c.callback_path.as_deref())
+            .unwrap_or(DEFAULT_CALLBACK_PATH),
+    )
+}
+
+fn redirect_uri(hostname: &str, port: u16, path: &str) -> String {
+    format!("http://{hostname}:{port}{path}")
 }
 
 pub struct CallbackServer {
@@ -65,10 +77,15 @@ impl CallbackServer {
     }
 
     pub fn redirect_uri(&self) -> String {
-        format!("http://{}:{}{}", self.hostname, self.port, self.path)
+        redirect_uri(&self.hostname, self.port, &self.path)
     }
 
-    pub async fn wait_for_callback(self, expected_state: &str) -> Result<CallbackResult, String> {
+    /// Answers requests until one is the redirect of the sign-in `state`
+    /// names, read like a pasted one. Only an error of that sign-in ends the
+    /// wait without a code.
+    pub async fn wait_for_callback(self, state: &str) -> Result<CallbackResult, String> {
+        let expected = self.redirect_uri();
+        let origin = redirect_uri(&self.hostname, self.port, "");
         loop {
             let (mut stream, _) = self
                 .listener
@@ -92,87 +109,34 @@ impl CallbackServer {
             }
             let request = String::from_utf8_lossy(&buf);
 
-            let path = match request.lines().next() {
-                Some(line) => line.split_whitespace().nth(1).unwrap_or(""),
-                None => continue,
-            };
-
-            if !path.starts_with(self.path.as_str()) {
-                let _ = respond(&mut stream, 404, "Not Found").await;
-                continue;
-            }
-
-            let query = path.split('?').nth(1).unwrap_or("");
-            let params = parse_query(query);
-
-            // RFC 6749 4.1.2.1: error redirects carry `state` too. Gating
-            // everything on it keeps any local webpage from aborting a
-            // pending flow through the predictable loopback port.
-            let state = params.iter().find(|(k, _)| k == "state");
-            if state.map(|(_, v)| v.as_str()) != Some(expected_state) {
-                let _ = respond(&mut stream, 403, "State mismatch").await;
-                continue;
-            }
-
-            if let Some(error) = params.iter().find(|(k, _)| k == "error") {
-                let desc = params
-                    .iter()
-                    .find(|(k, _)| k == "error_description")
-                    .map(|(_, v)| v.as_str())
-                    .unwrap_or(&error.1);
-                let _ = respond(&mut stream, 400, ERROR_HTML).await;
-                return Err(format!("OAuth error: {desc}"));
-            }
-
-            let Some(code) = params
-                .iter()
-                .find(|(k, _)| k == "code")
-                .map(|(_, v)| v.clone())
+            let Some(target) = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
             else {
-                let _ = respond(&mut stream, 400, "Missing code").await;
                 continue;
             };
 
-            let _ = respond(&mut stream, 200, SUCCESS_HTML).await;
-            return Ok(CallbackResult::from_params(code, &params));
-        }
-    }
-}
-
-pub(crate) fn parse_query(query: &str) -> Vec<(String, String)> {
-    query
-        .split('&')
-        .filter(|p| !p.is_empty())
-        .filter_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            Some((url_decode(k), url_decode(v)))
-        })
-        .collect()
-}
-
-fn url_decode(s: &str) -> String {
-    let mut bytes = Vec::with_capacity(s.len());
-    let mut iter = s.bytes();
-    while let Some(b) = iter.next() {
-        match b {
-            b'+' => bytes.push(b' '),
-            b'%' => {
-                let h = iter.next().unwrap_or(b'0');
-                let l = iter.next().unwrap_or(b'0');
-                bytes.push((hex_val(h) << 4) | hex_val(l));
+            match read_redirect(&format!("{origin}{target}"), &expected, state) {
+                Ok(result) => {
+                    let _ = respond(&mut stream, 200, SUCCESS_HTML).await;
+                    return Ok(result);
+                }
+                Err(RedirectError::Denied(reason)) => {
+                    let _ = respond(&mut stream, 400, ERROR_HTML).await;
+                    return Err(format!("OAuth error: {reason}"));
+                }
+                Err(RedirectError::Elsewhere { .. }) => {
+                    let _ = respond(&mut stream, 404, "Not Found").await;
+                }
+                Err(RedirectError::StateMismatch) => {
+                    let _ = respond(&mut stream, 403, "State mismatch").await;
+                }
+                Err(error) => {
+                    let _ = respond(&mut stream, 400, &error.to_string()).await;
+                }
             }
-            _ => bytes.push(b),
         }
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-fn hex_val(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
     }
 }
 
@@ -199,19 +163,24 @@ async fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use test_case::test_case;
 
-    #[test_case("code=abc&state=xyz", &[("code", "abc"), ("state", "xyz")] ; "basic_params")]
-    #[test_case("msg=hello%20world&foo=bar%2Bbaz", &[("msg", "hello world"), ("foo", "bar+baz")] ; "percent_encoded")]
-    #[test_case("name=%C3%A9", &[("name", "\u{e9}")] ; "multibyte_utf8")]
-    #[test_case("", &[] ; "empty_string")]
-    fn parse_query_params(input: &str, expected: &[(&str, &str)]) {
-        let params = parse_query(input);
-        assert_eq!(params.len(), expected.len());
-        for (got, want) in params.iter().zip(expected) {
-            assert_eq!(got.0, want.0);
-            assert_eq!(got.1, want.1);
-        }
+    #[test]
+    fn paste_redirect_uri_follows_the_client_config() {
+        assert_eq!(
+            paste_redirect_uri(None),
+            format!("http://127.0.0.1:{PREFERRED_PORT}{DEFAULT_CALLBACK_PATH}")
+        );
+        let client = OauthClientConfig {
+            client_id: "client".into(),
+            client_secret: None,
+            callback_port: Some(8080),
+            callback_path: Some("/callback".into()),
+            callback_hostname: Some("localhost".into()),
+        };
+        assert_eq!(
+            paste_redirect_uri(Some(&client)),
+            "http://localhost:8080/callback"
+        );
     }
 
     #[test]

@@ -10,7 +10,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use caudra_config::ProxyRoute;
 use caudra_config::client::{self, Body, HttpClient, Response as HttpResponse, TransportError};
-use caudra_storage::StateDir;
 use caudra_storage::auth::load_mcp_auth;
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, future};
@@ -24,6 +23,7 @@ use smol::Timer;
 use tracing::{debug, info, warn};
 use url::Url;
 
+use super::auth_source::{AccessToken, AuthSource};
 use super::call::{CallScope, CancelOnDrop, lock, with_progress_token};
 use super::config::HTTP_TRANSPORT;
 use super::error::McpError;
@@ -73,6 +73,8 @@ const SSE_RETRY: &str = "retry";
 const SSE_COMMENT: char = ':';
 const NOTIFICATION_REJECTED: &str = "notification rejected";
 const LISTEN_REFUSED: &str = "server refused the GET stream";
+const LENT_WITH_AUTHORIZATION: &str =
+    "a server that uses a lent token cannot also set an Authorization header";
 
 pub struct HttpTransport {
     shared: Arc<Shared>,
@@ -88,7 +90,7 @@ struct Shared {
     headers: HashMap<String, String>,
     resolved: Vec<IpAddr>,
     auth: Mutex<Option<String>>,
-    storage: Option<StateDir>,
+    source: Option<AuthSource>,
     negotiated: Mutex<Negotiated>,
     /// Held while a lost session is replaced, so concurrent calls that all
     /// saw it go make one new session between them.
@@ -125,6 +127,19 @@ impl ParamHeader {
     }
 }
 
+/// What renewing the bearer token after a 401 came to.
+enum Renewal {
+    Renewed(String),
+    /// Nothing new to try, so the 401 stands.
+    Unchanged,
+    /// The lender would not renew it: the server stays refused.
+    Refused,
+}
+
+fn bearer(access: &str) -> String {
+    format!("{}{access}", oauth::BEARER_PREFIX)
+}
+
 /// The server picks both during initialize and the spec wants them echoed as
 /// headers on every later request, so one lock keeps them in sync.
 #[derive(Clone, Default)]
@@ -140,12 +155,30 @@ impl HttpTransport {
         headers: &HashMap<String, String>,
         resolved: &[IpAddr],
         timeout: Duration,
-        storage: Option<StateDir>,
+        source: Option<AuthSource>,
     ) -> Result<Self, McpError> {
         let start_failed = |reason: String| McpError::StartFailed {
             server: name.into(),
             reason,
         };
+        let mut headers = headers.clone();
+        let configured = headers
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(AUTHORIZATION.as_str()))
+            .cloned()
+            .and_then(|k| headers.remove(&k));
+        let auth = match &source {
+            Some(AuthSource::Lent(_)) if configured.is_some() => {
+                return Err(start_failed(LENT_WITH_AUTHORIZATION.into()));
+            }
+            Some(AuthSource::Lent(lender)) => lender.current().map(|token| bearer(token.secret())),
+            Some(AuthSource::Stored(storage)) => configured.or_else(|| {
+                let tokens = load_mcp_auth(storage, name, url)?.tokens?;
+                Some(bearer(&tokens.access))
+            }),
+            None => configured,
+        };
+
         let parsed = Url::parse(url);
         let route = parsed
             .as_ref()
@@ -167,17 +200,6 @@ impl HttpTransport {
         };
         let client = HttpClient::build(builder).map_err(|error| start_failed(error.to_string()))?;
 
-        let mut headers = headers.clone();
-        let auth = headers
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(AUTHORIZATION.as_str()))
-            .cloned()
-            .and_then(|k| headers.remove(&k))
-            .or_else(|| {
-                let tokens = load_mcp_auth(storage.as_ref()?, name, url)?.tokens?;
-                Some(format!("Bearer {}", tokens.access))
-            });
-
         let name: Arc<str> = Arc::from(name);
         Ok(Self {
             shared: Arc::new(Shared {
@@ -188,7 +210,7 @@ impl HttpTransport {
                 headers,
                 resolved: resolved.to_vec(),
                 auth: Mutex::new(auth),
-                storage,
+                source,
                 negotiated: Mutex::new(Negotiated::default()),
                 reinitializing: Mutex::new(()),
                 next_id: AtomicU64::new(1),
@@ -209,6 +231,12 @@ impl Shared {
         McpError::InvalidResponse {
             server: self.server(),
             reason: reason.to_string(),
+        }
+    }
+
+    fn refused(&self) -> McpError {
+        McpError::Refused {
+            server: self.server(),
         }
     }
 
@@ -402,14 +430,16 @@ impl Shared {
 
             if status == StatusCode::UNAUTHORIZED {
                 if refreshed {
-                    return Err(McpError::Refused {
-                        server: self.server(),
-                    });
+                    return Err(self.refused());
                 }
-                if let Some(new_auth) = self.refreshed_auth(auth.as_deref()).await {
-                    auth = Some(new_auth);
-                    refreshed = true;
-                    continue;
+                match self.renewed_auth(auth.as_deref()).await {
+                    Renewal::Renewed(new_auth) => {
+                        auth = Some(new_auth);
+                        refreshed = true;
+                        continue;
+                    }
+                    Renewal::Refused => return Err(self.refused()),
+                    Renewal::Unchanged => {}
                 }
             }
 
@@ -633,34 +663,59 @@ impl Shared {
             .await
     }
 
-    /// Single-flight token refresh after a 401. Holds the `auth` lock across the
-    /// refresh so concurrent callers park instead of racing the (rotating)
-    /// refresh token. If the stored value no longer matches the one the failed
-    /// request used, another caller already refreshed: reuse it.
-    async fn refreshed_auth(&self, used: Option<&str>) -> Option<String> {
-        let storage = self.storage.as_ref()?;
+    /// Single-flight token renewal after a 401. Holds the `auth` lock across
+    /// the renewal so concurrent callers park instead of racing the (rotating)
+    /// refresh token. If the held value no longer matches the one the failed
+    /// request used, another caller already renewed it: reuse it.
+    async fn renewed_auth(&self, used: Option<&str>) -> Renewal {
+        let Some(source) = &self.source else {
+            return Renewal::Unchanged;
+        };
         let mut guard = self.auth.lock().await;
 
         if guard.as_deref() != used {
-            return guard.clone();
+            return guard.clone().map_or(Renewal::Unchanged, Renewal::Renewed);
         }
 
-        match oauth::silent_refresh(storage, &self.name, &self.url, Some(&self.resolved)).await {
-            Ok(Some(data)) => {
-                let header = format!("Bearer {}", data.tokens?.access);
-                *guard = Some(header.clone());
-
-                info!(server = %self.name, "MCP OAuth token refreshed after 401");
-
-                Some(header)
+        let rejected =
+            used.map(|header| header.strip_prefix(oauth::BEARER_PREFIX).unwrap_or(header));
+        let access = match source {
+            AuthSource::Stored(storage) => match oauth::silent_refresh(
+                storage,
+                &self.name,
+                &self.url,
+                Some(&self.resolved),
+                rejected,
+            )
+            .await
+            {
+                Ok(data) => data
+                    .and_then(|data| data.tokens)
+                    .map(|tokens| tokens.access),
+                Err(e) => {
+                    warn!(server = %self.name, error = %e, "MCP OAuth token refresh failed");
+                    None
+                }
+            },
+            AuthSource::Lent(lender) => {
+                let lender = Arc::clone(lender);
+                let rejected = rejected.map(|token| AccessToken::new(token.to_owned()));
+                match smol::unblock(move || lender.renew(rejected.as_ref())).await {
+                    Ok(token) => Some(token.secret().to_owned()),
+                    Err(refusal) => {
+                        warn!(server = %self.name, %refusal, "lent MCP token was not renewed");
+                        return Renewal::Refused;
+                    }
+                }
             }
-            Ok(None) => None,
-            Err(e) => {
-                warn!(server = %self.name, error = %e, "MCP OAuth token refresh failed");
-
-                None
-            }
-        }
+        };
+        let Some(access) = access else {
+            return Renewal::Unchanged;
+        };
+        let header = bearer(&access);
+        *guard = Some(header.clone());
+        info!(server = %self.name, "MCP OAuth token renewed after 401");
+        Renewal::Renewed(header)
     }
 
     /// Keeps the GET stream open for as long as the transport lives,
@@ -677,6 +732,10 @@ impl Shared {
                 },
                 Ok(None) => {
                     debug!(server = %self.name, "MCP server offers no GET stream");
+                    return;
+                }
+                Err(McpError::Refused { .. }) => {
+                    debug!(server = %self.name, "MCP GET stream refused");
                     return;
                 }
                 Err(error) => {
@@ -712,8 +771,10 @@ impl Shared {
             StatusCode::METHOD_NOT_ALLOWED => Ok(None),
             status if status.is_success() => Ok(Some(response.into_body())),
             status => {
-                if status == StatusCode::UNAUTHORIZED {
-                    self.refreshed_auth(auth.as_deref()).await;
+                if status == StatusCode::UNAUTHORIZED
+                    && let Renewal::Refused = self.renewed_auth(auth.as_deref()).await
+                {
+                    return Err(self.refused());
                 }
                 Err(McpError::HttpError {
                     server: self.server(),
@@ -1001,6 +1062,7 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
 
+    use caudra_storage::StateDir;
     use caudra_storage::auth::{McpAuthData, OAuthTokens, save_mcp_auth};
     use std::io::{BufRead, BufReader as StdBufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -1009,6 +1071,7 @@ mod tests {
     use std::thread;
 
     use crate::mcp::McpToolMeta;
+    use crate::mcp::auth_source::{LentRefusal, TokenLender};
     use crate::mcp::era::{self, ProtocolEra};
     use crate::mcp::inbound::{ListKind, NOTIFICATIONS_KEY};
     use crate::mcp::protocol::{
@@ -1045,6 +1108,12 @@ mod tests {
     const NEGOTIATED_VERSION: &str = "2025-03-26";
     const OLD_BEARER: &str = "Bearer old-token";
     const NEW_BEARER: &str = "Bearer new-token";
+    const ROTATED_TOKENS: &str =
+        r#"{"access_token":"new-token","refresh_token":"r2","expires_in":3600}"#;
+    const INVALID_GRANT: &str = r#"{"error":"invalid_grant"}"#;
+    const LENT_TOKEN: &str = "lent-token";
+    const RENEWED_TOKEN: &str = "renewed-token";
+    const LENDER_REFUSED: &str = "the hub ended the lease";
     const SESSION: &str = "s1";
     const RENEWED_SESSION: &str = "s2";
     const EVENT_ID: &str = "42";
@@ -1215,7 +1284,15 @@ mod tests {
         headers: HashMap<String, String>,
         storage: Option<StateDir>,
     ) -> HttpTransport {
-        HttpTransport::new("srv", url, &headers, &[], CLIENT_WAIT, storage).unwrap()
+        HttpTransport::new(
+            "srv",
+            url,
+            &headers,
+            &[],
+            CLIENT_WAIT,
+            storage.map(AuthSource::Stored),
+        )
+        .unwrap()
     }
 
     fn send(transport: &HttpTransport, method: &str) -> Result<Value, McpError> {
@@ -1522,6 +1599,134 @@ mod tests {
         let transport = transport_with(&url, HashMap::new(), Some(storage));
         let result = send(&transport, TOOLS_LIST_METHOD).unwrap();
         assert_eq!(result, json!({"ok": true}));
+    }
+
+    /// Two transports on one state directory, as a TUI and a server would
+    /// be, both turned away with the old token: the token lock lets one spend
+    /// the rotating refresh token, and the other takes what it stored.
+    #[test]
+    fn two_holders_spend_a_rotating_refresh_token_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&refreshes);
+        let base = spawn_server(move |base| {
+            move |req: &Req| {
+                if req.path == "/token" {
+                    return match counted.fetch_add(1, Ordering::SeqCst) {
+                        0 => (200, ROTATED_TOKENS.into()),
+                        _ => (400, INVALID_GRANT.into()),
+                    };
+                }
+                if let Some(resp) = oauth_routes(&base, req) {
+                    return resp;
+                }
+                match req.auth.as_deref() {
+                    Some(NEW_BEARER) => (200, rpc_ok(req.id())),
+                    _ => (401, String::new()),
+                }
+            }
+        });
+        let url = format!("{base}/mcp");
+        save_mcp_auth(&storage, "srv", &stored_auth(&url, "old-token", "r1")).unwrap();
+
+        let holders: Vec<_> = (0..2)
+            .map(|_| {
+                let transport = transport_with(&url, HashMap::new(), Some(storage.clone()));
+                thread::spawn(move || send(&transport, TOOLS_LIST_METHOD))
+            })
+            .collect();
+        for holder in holders {
+            assert_eq!(holder.join().unwrap().unwrap(), json!({"ok": true}));
+        }
+
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        let saved = load_mcp_auth(&storage, "srv", &url).unwrap();
+        assert_eq!(saved.tokens.unwrap().refresh, "r2");
+    }
+
+    struct FakeLender {
+        renewed: Option<&'static str>,
+        rejected: SyncMutex<Vec<Option<String>>>,
+    }
+
+    impl TokenLender for FakeLender {
+        fn current(&self) -> Option<AccessToken> {
+            Some(AccessToken::new(LENT_TOKEN.into()))
+        }
+
+        fn renew(&self, rejected: Option<&AccessToken>) -> Result<AccessToken, LentRefusal> {
+            lock(&self.rejected).push(rejected.map(|token| token.secret().to_owned()));
+            self.renewed
+                .map(|token| AccessToken::new(token.into()))
+                .ok_or_else(|| LentRefusal(LENDER_REFUSED.into()))
+        }
+    }
+
+    fn lent_transport(
+        url: &str,
+        headers: HashMap<String, String>,
+        renewed: Option<&'static str>,
+    ) -> (Result<HttpTransport, McpError>, Arc<FakeLender>) {
+        let lender = Arc::new(FakeLender {
+            renewed,
+            rejected: SyncMutex::default(),
+        });
+        let source = AuthSource::Lent(Arc::clone(&lender) as Arc<dyn TokenLender>);
+        let transport = HttpTransport::new("srv", url, &headers, &[], CLIENT_WAIT, Some(source));
+        (transport, lender)
+    }
+
+    /// A lent token is renewed once per request: a renewed token the server
+    /// still turns away, or a lender that will not renew, leaves the server
+    /// refused rather than asked again.
+    #[test_case(Some(RENEWED_TOKEN), true,  true,  2 ; "renewed_token_accepted")]
+    #[test_case(Some(RENEWED_TOKEN), false, false, 2 ; "renewed_token_turned_away")]
+    #[test_case(None,                true,  false, 1 ; "lender_refuses")]
+    fn a_lent_token_is_renewed_once_on_401(
+        renewed: Option<&'static str>,
+        server_takes_renewed: bool,
+        succeeds: bool,
+        requests: usize,
+    ) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let base = spawn_server(move |_| {
+            move |req: &Req| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let renewed = format!("Bearer {RENEWED_TOKEN}");
+                match req.auth.as_deref() {
+                    Some(auth) if server_takes_renewed && auth == renewed => {
+                        (200, rpc_ok(req.id()))
+                    }
+                    _ => (401, String::new()),
+                }
+            }
+        });
+        let (transport, lender) = lent_transport(&format!("{base}/mcp"), HashMap::new(), renewed);
+
+        let result = send(&transport.unwrap(), TOOLS_LIST_METHOD);
+
+        match result {
+            Ok(value) => assert!(succeeds, "{value}"),
+            Err(error) => {
+                assert!(!succeeds);
+                assert!(matches!(error, McpError::Refused { .. }), "{error:?}");
+            }
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), requests);
+        assert_eq!(*lock(&lender.rejected), [Some(LENT_TOKEN.to_owned())]);
+    }
+
+    #[test]
+    fn a_lent_server_takes_no_configured_authorization() {
+        let headers = HashMap::from([("authorization".to_string(), OLD_BEARER.to_string())]);
+        let (transport, _) = lent_transport(UNREACHABLE, headers, None);
+
+        let Err(McpError::StartFailed { reason, .. }) = transport else {
+            panic!("a lent server with its own Authorization header started");
+        };
+        assert_eq!(reason, LENT_WITH_AUTHORIZATION);
     }
 
     /// The call's stream carries a `ping` that reuses the call's own id, and
