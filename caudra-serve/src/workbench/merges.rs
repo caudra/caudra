@@ -225,6 +225,9 @@ mod tests {
     const WORKTREE: &str = "/worktree";
     /// Long past any merge a test works out, which never actually waits it.
     const PATIENT: Duration = Duration::from_secs(600);
+    /// How long a merge started afresh may take to begin while the stopped one still runs, well
+    /// inside the test runner's own time limit.
+    const FRESH_START: Duration = Duration::from_secs(60);
     const FAILURE: &str = "the merge could not be read";
     const RECOMPUTED: &str = "a remembered merge must not be worked out again";
     const NOT_SHARED: &str = "a request for a merge being worked out must wait on that one";
@@ -313,9 +316,14 @@ mod tests {
         ended.recv().unwrap();
         let mut stopped_outcome = merges.slots().pending[&key()].outcome.clone();
         let (release_fresh, fresh) = blocked(&runs, Mergeability::Clean);
+        let (began, began_fresh) = mpsc::channel();
+        let fresh: Work = Box::new(move |stop| {
+            began.send(()).unwrap();
+            fresh(stop)
+        });
         let asked_again =
             runtime.block_on(Arc::clone(&merges).mergeability(key(), Duration::ZERO, fresh));
-        let started_afresh = runs.load(Ordering::SeqCst);
+        let started_afresh = began_fresh.recv_timeout(FRESH_START).is_ok();
         release_stopped.send(()).unwrap();
         runtime
             .block_on(stopped_outcome.wait_for(Option::is_some))
@@ -330,7 +338,7 @@ mod tests {
 
         assert!(left.is_err(), "{LEFT}");
         assert!(asked_again.unwrap().is_none(), "{NOT_CHECKING}");
-        assert_eq!(started_afresh, 2, "{JOINED_STOPPED}");
+        assert!(started_afresh, "{JOINED_STOPPED}");
         assert!(fresh_kept, "{FRESH_DROPPED}");
         assert_eq!(
             settled.unwrap().as_deref(),
