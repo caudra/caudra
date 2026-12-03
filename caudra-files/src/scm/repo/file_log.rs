@@ -10,7 +10,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Commit, HISTORY_WALK_LIMIT, Repo, ScmError, bounded_blob, commit_of, entry_id, read_error,
+    Commit, HISTORY_WALK_LIMIT, Repo, ScmError, blob_limit, blob_within, commit_of, entry_id,
+    read_error,
 };
 use crate::fs::digest::hex;
 
@@ -87,7 +88,7 @@ impl Repo {
             let sha256 = match hashes.get(&blob) {
                 Some(hash) => hash.clone(),
                 None => {
-                    let hash = match bounded_blob(&repo, blob) {
+                    let hash = match blob_within(&repo, blob, blob_limit(relative)) {
                         Ok(bytes) => Some(hex(&Sha256::digest(bytes))),
                         Err(ScmError::TooLarge) => None,
                         Err(error) => return Err(error),

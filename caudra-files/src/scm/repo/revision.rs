@@ -10,7 +10,7 @@ use gix::refs::{FullName, Reference, Target};
 use gix::{ObjectId, Repository};
 
 use super::{
-    MAX_REVISION_BYTES, MAX_TAG_LINKS, OPTION_PREFIX, Repo, ScmError, checked_header,
+    MAX_REVISION_BYTES, MAX_TAG_LINKS, OPTION_PREFIX, Repo, ScmError, blob_limit, checked_header,
     nested_repository, read_error,
 };
 use crate::fs::confined::MAX_FILE_BYTES;
@@ -179,13 +179,18 @@ impl Objects for Repository {
     }
 }
 
-/// The body of `id` once its header says it is of `kind` and within the size limit.
-fn checked_body(objects: &impl Objects, id: ObjectId, kind: Kind) -> Result<Vec<u8>, ScmError> {
+/// The body of `id` once its header says it is of `kind` and at most `limit` bytes.
+fn checked_body(
+    objects: &impl Objects,
+    id: ObjectId,
+    kind: Kind,
+    limit: u64,
+) -> Result<Vec<u8>, ScmError> {
     let (found, size) = objects.header(id)?;
     if found != kind {
         return Err(ScmError::Read(format!("{id} is a {found}, not a {kind}")));
     }
-    if size > MAX_FILE_BYTES {
+    if size > limit {
         return Err(ScmError::TooLarge);
     }
     objects.body(id)
@@ -227,8 +232,8 @@ fn commit_tree(
 }
 
 /// The bytes of the file or link at `relative` under `tree`, `None` when nothing, a folder or a
-/// submodule stands there. Each tree on the way is refused unread when its header is over the size
-/// limit.
+/// submodule stands there. Each tree on the way, and the file past its [`blob_limit`], is refused
+/// unread when its header is over the size limit.
 fn file_in(
     objects: &impl Objects,
     hash: HashKind,
@@ -237,7 +242,7 @@ fn file_in(
 ) -> Result<Option<Vec<u8>>, ScmError> {
     let mut parts = relative.split('/').peekable();
     while let Some(part) = parts.next() {
-        let body = checked_body(objects, tree, Kind::Tree)?;
+        let body = checked_body(objects, tree, Kind::Tree, MAX_FILE_BYTES)?;
         let entry = TreeRefIter::from_bytes(&body, hash)
             .map(|entry| entry.map_err(read_error))
             .find(|entry| {
@@ -252,7 +257,8 @@ fn file_in(
         match parts.peek() {
             Some(_) if entry.mode.is_tree() => tree = entry.oid.to_owned(),
             None if entry.mode.is_blob_or_symlink() => {
-                return checked_body(objects, entry.oid.to_owned(), Kind::Blob).map(Some);
+                let limit = blob_limit(relative);
+                return checked_body(objects, entry.oid.to_owned(), Kind::Blob, limit).map(Some);
             }
             _ => return Ok(None),
         }
@@ -277,8 +283,10 @@ mod tests {
     use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
     use super::*;
+    use crate::fs::confined::MAX_GRAPH_BYTES;
 
     const FILE: &str = "tracked.txt";
+    const GRAPH: &str = "people.CGRAPH";
     const CONTENT: &[u8] = b"one\n";
     const MAIN: &str = "main";
     const LIGHT_TAG: &str = "v1";
@@ -468,6 +476,23 @@ mod tests {
 
         assert!(matches!(read, Err(ScmError::TooLarge)), "{read:?}");
         assert!(counting.bodies.borrow().is_empty());
+    }
+
+    #[test_case(GRAPH, MAX_GRAPH_BYTES => true ; "a_graph_at_its_limit")]
+    #[test_case(GRAPH, MAX_GRAPH_BYTES + 1 => false ; "a_graph_past_its_limit")]
+    #[test_case(FILE, MAX_FILE_BYTES => true ; "a_file_at_its_limit")]
+    #[test_case(FILE, MAX_FILE_BYTES + 1 => false ; "a_file_past_its_limit")]
+    fn a_file_reads_up_to_the_limit_of_its_kind(relative: &str, size: u64) -> bool {
+        let (tmp, reader) = repository();
+        fs::write(tmp.path().join(relative), vec![b'a'; size as usize]).unwrap();
+        git(tmp.path(), &["add", relative]);
+        git(tmp.path(), &["commit", "-q", "-m", "large"]);
+
+        match reader.bytes(HEAD, relative) {
+            Ok(bytes) => bytes.map(|bytes| bytes.len() as u64) == Some(size),
+            Err(ScmError::TooLarge) => false,
+            Err(error) => panic!("{error:?}"),
+        }
     }
 
     /// A small file whose blob rebuilds from a delta over a base past the git object limit, or

@@ -50,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
-use crate::fs::confined::MAX_FILE_BYTES;
+use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use crate::fs::tree::GitMark;
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
 use crate::scm::remote::{NamedWebRemote, WebRemote};
@@ -83,6 +83,7 @@ pub const NOT_UTF8_SOURCE: &str = "is not a UTF-8 path, so a permission check ca
 pub const SEPARATE_REPOSITORY: &str =
     "is a separate git repository. Open it on its own to see or commit its changes";
 const LOG_LIMIT: usize = 200;
+const GRAPH_EXTENSION: &str = "cgraph";
 pub(crate) const ID_LENGTH: usize = 7;
 /// How many commits one history walk reads before it stops. The view pages
 /// through what the walk found, so this bounds the work behind every page.
@@ -2327,8 +2328,29 @@ fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u
 }
 
 pub(super) fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
+    blob_within(repo, id, MAX_FILE_BYTES)
+}
+
+/// The most bytes a version of the file at `relative` may hold to be read from git:
+/// [`MAX_GRAPH_BYTES`] for a `.cgraph` graph, else [`MAX_FILE_BYTES`].
+pub(super) fn blob_limit(relative: &str) -> u64 {
+    let graph = Path::new(relative)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(GRAPH_EXTENSION));
+    if graph {
+        MAX_GRAPH_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
+
+pub(super) fn blob_within(
+    repo: &Repository,
+    id: ObjectId,
+    limit: u64,
+) -> Result<Vec<u8>, ScmError> {
     let header = checked_header(repo, id)?;
-    if header.size() > MAX_FILE_BYTES {
+    if header.size() > limit {
         return Err(ScmError::TooLarge);
     }
     let blob = repo.find_blob(id).map_err(read_error)?;

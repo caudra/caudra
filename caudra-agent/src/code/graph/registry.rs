@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use caudra_files::fs::confined::MAX_GRAPH_BYTES;
 use caudra_graph::{Instant as Moment, SIZE_CAP_BYTES, check_limits};
 use tracing::{info, warn};
 
@@ -50,6 +51,10 @@ pub const LIFETIME_CPU: Duration = Duration::from_secs(10 * 60);
 /// How often a waiting call checks whether it was cancelled.
 const WAIT_STEP: Duration = Duration::from_millis(50);
 const GRAPH_FILE: &str = "the graph file";
+const _: () = assert!(
+    MAX_GRAPH_BYTES == SIZE_CAP_BYTES as u64,
+    "a graph read from a commit must be held to the cap the engine opens"
+);
 
 static SHARED: LazyLock<Arc<Graphs>> = LazyLock::new(|| Arc::new(Graphs::new(Options::default())));
 
