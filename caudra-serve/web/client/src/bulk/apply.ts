@@ -94,7 +94,7 @@ function skipReason(node: LinkedNode): string | null {
 /** Copies what `source` stores for `field`: its value, or a reset when it stores none. */
 export function settingOperation(source: NodeId, field: SettingField, envelope: Envelope, previous: Stored | null): BulkOperation {
   const edit: SettingEdit = envelope.stored?.state === "value" ? { op: "set", key: field.key, value: envelope.stored.value } : { op: "unset", key: field.key }
-  return { kind: "setting", source, key: field.key, label: fieldLabel(field), edit, previous, fallback: field.default, fallbackText: field.default_text }
+  return { kind: "setting", source, key: field.key, label: fieldLabel(field), edit, previous, fallback: field.default, fallbackText: field.default === null ? null : field.default_text }
 }
 
 export const strategyValues = (provider: ProviderAccounts): StrategyValues => ({

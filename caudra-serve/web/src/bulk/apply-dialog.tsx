@@ -36,6 +36,7 @@ import { hubName, listedNodes, OFFLINE, ONLINE, useApp } from "@/store"
 export const APPLY_SETTING_TITLE = "Apply a setting to nodes"
 export const APPLY_STRATEGY_TITLE = "Apply an account strategy to nodes"
 export const APPLY_DETAIL = "Caudra reads each node you choose, then saves the change there once. It skips offline nodes and queues nothing for them."
+export const RUN_DETAIL = "Caudra reads each node first, then saves the change there once. It skips offline nodes and queues nothing for them."
 export const settingDetail = (key: string, after: string) => `Sets ${key} to ${after} on each node you choose.`
 export const resetDetail = (key: string) => `Resets ${key} to its default on each node you choose.`
 export const strategyDetail = (provider: string) => `Copies how Auto chooses among ${provider} accounts. Pins and account order stay as each node has them.`
@@ -135,9 +136,9 @@ export function BulkApplyDialog({ start, preset, open, onOpenChange, opener }: B
 }
 
 function operationDetail(operation: BulkOperation): string {
-  if (operation.kind === "strategy") return `${strategyDetail(operation.label)} ${APPLY_DETAIL}`
+  if (operation.kind === "strategy") return `${strategyDetail(operation.label)} ${RUN_DETAIL}`
   const detail = operation.edit.op === "set" ? settingDetail(operation.key, valueText({ state: "value", value: operation.edit.value }, null)) : resetDetail(operation.key)
-  return `${detail} ${APPLY_DETAIL}`
+  return `${detail} ${RUN_DETAIL}`
 }
 
 function Footer({ flow }: { flow: BulkFlow }) {
@@ -345,7 +346,7 @@ function Review({ flow }: { flow: BulkFlow }) {
       <Group title={NOT_ATTEMPTED} count={skipped.length} testId="bulk-apply-not-attempted">
         {skipped.map(({ row, reason }) => (
           <li key={row.id} className="flex flex-col gap-0.5 py-2" data-testid="bulk-apply-planned" data-node={row.id}>
-            <span className="flex flex-wrap items-center gap-2 font-medium break-words">{row.label}<Reach online={row.online} /></span>
+            <span className="font-medium break-words">{row.label}</span>
             <span className="text-xs text-muted-foreground">{reason}</span>
           </li>
         ))}
