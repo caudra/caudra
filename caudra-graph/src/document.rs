@@ -6,6 +6,7 @@ use std::str;
 use crate::error::{DuplicateId, LimitError, LineError, ParseError, Reason, Warning};
 use crate::json;
 use crate::record::{Kind, Record, normalise_top_level, record_order};
+use crate::temporal::{TimelineCache, TimelineIndex};
 use crate::value::{Fields, Value};
 
 pub const FORMAT_VERSION: i64 = 0;
@@ -79,6 +80,7 @@ impl Manifest {
 pub struct Document {
     manifest: Manifest,
     records: Vec<Record>,
+    timeline: TimelineCache,
 }
 
 /// A document and what the reader noticed without refusing it.
@@ -95,7 +97,11 @@ impl Document {
             return Err(DuplicateId(duplicate.id().to_owned()));
         }
         records.sort_by(record_order);
-        Ok(Self { manifest, records })
+        Ok(Self {
+            manifest,
+            records,
+            timeline: TimelineCache::default(),
+        })
     }
 
     /// This document's manifest with no records.
@@ -103,6 +109,7 @@ impl Document {
         Self {
             manifest: self.manifest.clone(),
             records: Vec::new(),
+            timeline: TimelineCache::default(),
         }
     }
 
@@ -170,7 +177,11 @@ impl Document {
         let mut records: Vec<Record> = records.into_iter().map(|(_, record)| record).collect();
         records.sort_by(record_order);
         Ok(Parsed {
-            document: Self { manifest, records },
+            document: Self {
+                manifest,
+                records,
+                timeline: TimelineCache::default(),
+            },
             warnings,
         })
     }
@@ -182,6 +193,11 @@ impl Document {
     /// Records in file order: by kind, then by id in byte order.
     pub fn records(&self) -> &[Record] {
         &self.records
+    }
+
+    /// The indexes [`crate::Timeline`] reads, built on first use and kept with this document.
+    pub(crate) fn timeline_index(&self) -> &TimelineIndex {
+        self.timeline.get(self)
     }
 
     /// The records of one kind, in id order.

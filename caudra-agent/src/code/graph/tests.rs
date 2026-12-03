@@ -56,6 +56,10 @@ pub(super) const GRAPH: &str = r#"{"cgraph":0,"id":"people"}
 {"kind":"note","id":"n_late","author":"user","body":"Ada was promoted.","targets":["o_ada"],"recorded_at":"2025-06-01T00:00:00Z","recorded_by":"user"}
 "#;
 
+const PROMOTION_CLAIM: &str = "c_chief";
+/// A claim that supersedes Ada's latest role.
+const PROMOTION: &str = r#"{"kind":"claim","id":"c_chief","subject":"o_ada","predicate":"p:local/role","value":"chief","source":"s_late","selector":{"exact":"Ada runs Acme"},"supersedes":["c_late"],"recorded_at":"2025-09-01T00:00:00Z","recorded_by":"user"}"#;
+
 pub(super) fn identity(bytes: &[u8]) -> Identity {
     Identity {
         sha256: sha256(bytes),
@@ -181,6 +185,35 @@ fn evidence_recorded_after_known_at_stays_hidden(
         .map(|(kind, id)| (*kind, Json::from(*id).to_string()))
         .collect();
     assert_eq!(backing(view, id), expected);
+}
+
+/// The claims behind each of Ada's facts, as `state` answers them.
+fn ada_backing(state: &mut Loaded) -> Vec<Vec<String>> {
+    let read = Read::Facts {
+        id: ADA.to_owned(),
+        view: View::default(),
+    };
+    let Answer::Facts(page) = ask(state, read).unwrap() else {
+        panic!("not facts");
+    };
+    page.items
+        .into_iter()
+        .flat_map(|fact| fact.values)
+        .map(|backed| backed.claims)
+        .collect()
+}
+
+#[test]
+fn a_patch_moves_the_engines_timeline_to_the_patched_document() {
+    let mut state = load(GRAPH);
+    assert_eq!(ada_backing(&mut state), [[LATE_CLAIM]]);
+    let patched = format!("{GRAPH}{PROMOTION}\n").into_bytes();
+    let request = Request::ApplyPatch {
+        base: sha256(GRAPH.as_bytes()),
+        next: sha256(&patched),
+    };
+    GraphEngine::handle(&mut state, request, vec![patched], LIMITS.time).unwrap();
+    assert_eq!(ada_backing(&mut state), [[PROMOTION_CLAIM]]);
 }
 
 #[test]

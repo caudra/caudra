@@ -9,7 +9,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::mem;
+use std::sync::OnceLock;
 
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -153,20 +153,24 @@ pub struct Fact<'a> {
     pub values: Vec<Backed<'a>>,
 }
 
-/// Indexes over one document for answering views.
-pub struct Timeline<'a> {
-    document: &'a Document,
-    records: HashMap<&'a str, &'a Record>,
-    receipts: HashMap<&'a str, Instant>,
-    reviews: HashMap<&'a str, Vec<&'a Record>>,
-    superseders: HashMap<&'a str, Vec<&'a Record>>,
-    contradictors: HashMap<&'a str, Vec<&'a Record>>,
-    claims_by_subject: HashMap<&'a str, Vec<&'a Record>>,
-    merged_from: HashMap<&'a str, Vec<&'a str>>,
+/// A document's indexes for answering views, built on its first [`Timeline`] and kept with it.
+/// Records are named by their position in the document.
+pub(crate) struct TimelineIndex {
+    positions: HashMap<Box<str>, usize>,
+    /// When each record became known, by position.
+    receipts: Vec<Option<Instant>>,
+    reviews: Referrers,
+    superseders: Referrers,
+    contradictors: Referrers,
+    claims_by_subject: Referrers,
+    merged_from: Referrers,
 }
 
-impl<'a> Timeline<'a> {
-    pub fn new(document: &'a Document) -> Self {
+/// The records that name an id, by that id.
+type Referrers = HashMap<Box<str>, Vec<usize>>;
+
+impl TimelineIndex {
+    fn new(document: &Document) -> Self {
         let records = document.records();
         let mut batches: HashMap<&str, Instant> = HashMap::new();
         for record in records {
@@ -177,17 +181,20 @@ impl<'a> Timeline<'a> {
                     .or_insert(at);
             }
         }
-        let receipts = records
+        let receipts: Vec<Option<Instant>> = records
             .iter()
-            .filter_map(|record| {
+            .map(|record| {
                 let batch = record.str_field(field::BATCH);
                 let at = batch.and_then(|batch| batches.get(batch).copied());
-                at.or_else(|| stamp(record)).map(|at| (record.id(), at))
+                at.or_else(|| stamp(record))
             })
             .collect();
-        let mut timeline = Self {
-            document,
-            records: records.iter().map(|record| (record.id(), record)).collect(),
+        let mut index = Self {
+            positions: records
+                .iter()
+                .enumerate()
+                .map(|(at, record)| (record.id().into(), at))
+                .collect(),
             receipts,
             reviews: HashMap::new(),
             superseders: HashMap::new(),
@@ -195,45 +202,87 @@ impl<'a> Timeline<'a> {
             claims_by_subject: HashMap::new(),
             merged_from: HashMap::new(),
         };
-        for review in document.records_of(&Kind::Review) {
-            if let Some(target) = review.str_field(field::TARGET) {
-                timeline.reviews.entry(target).or_default().push(review);
+        let refer = |referrers: &mut Referrers, id: &str, at: usize| match referrers.get_mut(id) {
+            Some(named) => named.push(at),
+            None => {
+                referrers.insert(id.into(), vec![at]);
+            }
+        };
+        for (at, record) in records.iter().enumerate() {
+            match record.kind() {
+                Kind::Review => {
+                    if let Some(target) = record.str_field(field::TARGET) {
+                        refer(&mut index.reviews, target, at);
+                    }
+                }
+                Kind::Claim => {
+                    for old in record.strings(field::SUPERSEDES) {
+                        refer(&mut index.superseders, old, at);
+                    }
+                    for disputed in record.strings(field::CONTRADICTS) {
+                        refer(&mut index.contradictors, disputed, at);
+                    }
+                    if let Some(subject) = record.str_field(field::SUBJECT) {
+                        refer(&mut index.claims_by_subject, subject, at);
+                    }
+                }
+                Kind::Object => {
+                    if let Some(target) = record.str_field(field::MERGED_INTO) {
+                        refer(&mut index.merged_from, target, at);
+                    }
+                }
+                _ => {}
             }
         }
-        for claim in document.records_of(&Kind::Claim) {
-            for old in claim.strings(field::SUPERSEDES) {
-                timeline.superseders.entry(old).or_default().push(claim);
-            }
-            for disputed in claim.strings(field::CONTRADICTS) {
-                timeline
-                    .contradictors
-                    .entry(disputed)
-                    .or_default()
-                    .push(claim);
-            }
-            if let Some(subject) = claim.str_field(field::SUBJECT) {
-                timeline
-                    .claims_by_subject
-                    .entry(subject)
-                    .or_default()
-                    .push(claim);
-            }
+        let receipts = &index.receipts;
+        for targeting in index.reviews.values_mut() {
+            targeting.sort_by_key(|&at| (receipts[at], records[at].id()));
         }
-        for object in document.records_of(&Kind::Object) {
-            if let Some(target) = object.str_field(field::MERGED_INTO) {
-                timeline
-                    .merged_from
-                    .entry(target)
-                    .or_default()
-                    .push(object.id());
-            }
+        index
+    }
+}
+
+/// Where a document keeps its [`TimelineIndex`]. A copy starts empty, and it never counts in
+/// comparing documents.
+#[derive(Default)]
+pub(crate) struct TimelineCache(OnceLock<TimelineIndex>);
+
+impl TimelineCache {
+    pub(crate) fn get(&self, document: &Document) -> &TimelineIndex {
+        self.0.get_or_init(|| TimelineIndex::new(document))
+    }
+}
+
+impl Clone for TimelineCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for TimelineCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for TimelineCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("TimelineCache")
+    }
+}
+
+/// A view-answering reader over one document and the indexes it keeps.
+pub struct Timeline<'a> {
+    document: &'a Document,
+    index: &'a TimelineIndex,
+}
+
+impl<'a> Timeline<'a> {
+    pub fn new(document: &'a Document) -> Self {
+        Self {
+            document,
+            index: document.timeline_index(),
         }
-        let mut reviews = mem::take(&mut timeline.reviews);
-        for targeting in reviews.values_mut() {
-            targeting.sort_by_key(|review| timeline.order(review));
-        }
-        timeline.reviews = reviews;
-        timeline
     }
 
     pub fn document(&self) -> &'a Document {
@@ -241,12 +290,14 @@ impl<'a> Timeline<'a> {
     }
 
     pub fn record(&self, id: &str) -> Option<&'a Record> {
-        self.records.get(id).copied()
+        let at = *self.index.positions.get(id)?;
+        Some(&self.document.records()[at])
     }
 
     /// When a record became known: its batch's last `recorded_at`, else its own.
     pub fn receipt(&self, id: &str) -> Option<Instant> {
-        self.receipts.get(id).copied()
+        let at = *self.index.positions.get(id)?;
+        self.index.receipts[at]
     }
 
     /// Receipt order, `(recorded_at, id)`, with unstamped records first.
@@ -255,7 +306,7 @@ impl<'a> Timeline<'a> {
     }
 
     pub fn is_known(&self, id: &str, view: &View) -> bool {
-        self.records.contains_key(id) && self.known(id, view)
+        self.index.positions.contains_key(id) && self.known(id, view)
     }
 
     pub fn status(&self, id: &str, view: &View) -> Option<Status> {
@@ -263,10 +314,7 @@ impl<'a> Timeline<'a> {
             .record(id)
             .filter(|record| self.known(record.id(), view))?;
         let reviewed = self
-            .reviews
-            .get(id)
-            .into_iter()
-            .flatten()
+            .referring(&self.index.reviews, id)
             .rev()
             .filter(|review| self.known(review.id(), view))
             .find_map(|review| review.str_field(field::STATUS).and_then(Status::from_name));
@@ -314,25 +362,27 @@ impl<'a> Timeline<'a> {
 
     /// The claims the view knows that name `id` in their `supersedes`, in receipt order.
     pub fn superseded_by(&self, id: &str, view: &View) -> Vec<&'a str> {
-        self.known_referrers(&self.superseders, id, view)
+        self.known_referrers(&self.index.superseders, id, view)
     }
 
     /// The claims the view knows that name `id` in their `contradicts`, in receipt order.
     pub fn contradicted_by(&self, id: &str, view: &View) -> Vec<&'a str> {
-        self.known_referrers(&self.contradictors, id, view)
+        self.known_referrers(&self.index.contradictors, id, view)
     }
 
-    fn known_referrers(
+    fn referring(
         &self,
-        index: &HashMap<&'a str, Vec<&'a Record>>,
+        referrers: &'a Referrers,
         id: &str,
-        view: &View,
-    ) -> Vec<&'a str> {
-        let mut referrers: Vec<&'a Record> = index
-            .get(id)
-            .into_iter()
-            .flatten()
-            .copied()
+    ) -> impl DoubleEndedIterator<Item = &'a Record> + use<'a> {
+        let records = self.document.records();
+        let named = referrers.get(id).map_or(&[][..], Vec::as_slice);
+        named.iter().map(move |&at| &records[at])
+    }
+
+    fn known_referrers(&self, referrers: &'a Referrers, id: &str, view: &View) -> Vec<&'a str> {
+        let mut referrers: Vec<&'a Record> = self
+            .referring(referrers, id)
             .filter(|referrer| self.known(referrer.id(), view))
             .collect();
         referrers.sort_by_key(|referrer| self.order(referrer));
@@ -407,13 +457,13 @@ impl<'a> Timeline<'a> {
         let mut next = 0;
         while let Some(&subject) = subjects.get(next) {
             next += 1;
-            let merged = self.merged_from.get(subject).into_iter().flatten();
-            subjects.extend(merged.filter(|merged| seen.insert(merged)));
+            let merged = self.referring(&self.index.merged_from, subject);
+            subjects.extend(merged.map(Record::id).filter(|merged| seen.insert(merged)));
         }
         let mut spoken = HashSet::new();
         let mut active = Vec::new();
         for subject in subjects {
-            for &claim in self.claims_by_subject.get(subject).into_iter().flatten() {
+            for claim in self.referring(&self.index.claims_by_subject, subject) {
                 if !self.known(claim.id(), view) {
                     continue;
                 }
@@ -464,8 +514,7 @@ impl<'a> Timeline<'a> {
     }
 
     fn is_superseded(&self, id: &str, view: &View) -> bool {
-        let superseders = self.superseders.get(id).into_iter().flatten();
-        superseders
+        self.referring(&self.index.superseders, id)
             .filter(|newer| self.known(newer.id(), view))
             .any(|newer| match self.status(newer.id(), view) {
                 Some(Status::Rejected) => false,
@@ -505,6 +554,8 @@ fn asserted(claim: &Record) -> Option<Asserted<'_>> {
 
 #[cfg(test)]
 mod tests {
+    use std::ptr;
+
     use test_case::test_case;
 
     use super::*;
@@ -540,6 +591,15 @@ mod tests {
         format!(
             r#"{{"kind":"claim","id":"{id}","predicate":"p:x/size","recorded_at":"{recorded_at}","recorded_by":"user","subject":"o_1","value":1{extra}}}"#
         )
+    }
+
+    #[test]
+    fn a_document_builds_its_timeline_once_and_a_copy_builds_its_own() {
+        let document = document(&[&claim("c_1", FIRST, "")]);
+        let built = Timeline::new(&document).index;
+        assert!(ptr::eq(built, Timeline::new(&document).index));
+        let copy = document.clone();
+        assert!(!ptr::eq(built, Timeline::new(&copy).index));
     }
 
     fn review(id: &str, recorded_at: &str, target: &str, status: &str) -> String {
