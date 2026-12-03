@@ -280,7 +280,10 @@ data is the data segment that `RLIMIT_DATA` caps, read as `VmPeak - VmSize + VmD
 
 Before v1 ships:
 
-- `propose`, `resolve` and the review queue.
+- Embeddings in `resolve`. It ranks by label text and context words only, and names an id only
+  when one key equals the label, so embeddings would change the ranking and never the abstention.
+- Paging and batch decisions in the web review pane. It shows the first 100 entries and records
+  one decision per click.
 - Re-test GQL plus the typed layer against GQL alone on held-out schemas, with a weaker model and
   repeated runs.
 - Measure the engine's memory and load time on macOS.
