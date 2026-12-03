@@ -42,6 +42,7 @@ use crate::autopilot::{
     AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
 };
 use crate::code::drawing::DrawingOutput;
+use crate::code::graph::GraphOutput;
 use crate::code::hosted::Observed;
 use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
 use crate::code::office::DocsOutput;
@@ -2411,6 +2412,8 @@ pub enum ToolOutput {
     /// What a `drawing` call did to a drawing; [`crate::code::drawing::output`] describes the
     /// shape.
     Drawing(DrawingOutput),
+    /// What a `graph` call did to a graph; [`crate::code::graph::output`] describes the shape.
+    Graph(GraphOutput),
     /// What a `typst` call compiled, checked or previewed; [`crate::code::typst::output`]
     /// describes the shape.
     Typst(TypstOutput),
@@ -2692,6 +2695,7 @@ impl ToolOutput {
             }
             Self::Environment { headline, .. } => Some(headline.clone().into()),
             Self::Drawing(output) => output.annotation().map(Into::into),
+            Self::Graph(output) => output.annotation().map(Into::into),
             Self::Typst(output) => Some(output.annotation().into()),
             Self::Pdf(output) => Some(output.annotation().into()),
             Self::Docs(output) => Some(output.annotation().into()),
@@ -2871,6 +2875,7 @@ impl ToolOutput {
             Self::Peers(output) => output.model_text(),
             Self::Mcp(output) => output.model_text(),
             Self::Code(output) => output.model_text(),
+            Self::Graph(output) => output.text.clone(),
             Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => {
                 let mut out = t.text.clone();
                 if let Some(blocks) = &t.instructions {
@@ -3056,6 +3061,7 @@ impl ToolOutput {
             }
             Self::Sheet(output) => output.text.clone(),
             Self::Drawing(output) => output.text.clone(),
+            Self::Graph(output) => output.display_text(&named(&output.path, root)),
             Self::Typst(output) => output.text.clone(),
             Self::Pdf(output) => output.text.clone(),
             Self::Docs(output) => output.text.clone(),

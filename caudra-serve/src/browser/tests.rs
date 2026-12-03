@@ -35,8 +35,8 @@ use caudra_browser::render::{Frame, Theme};
 use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
 use caudra_browser::supervisor::RETIRED;
 use caudra_browser::wire::{
-    AssignProfile, BrowserStatus, ClientMessage, ConsoleEntry, CookieFormat, CookieImport,
-    CookieReport, CreateProfile, DevtoolsTicketReply, DevtoolsTicketRequest, Dialog,
+    AssignProfile, BlockedRequest, BrowserStatus, ClientMessage, ConsoleEntry, CookieFormat,
+    CookieImport, CookieReport, CreateProfile, DevtoolsTicketReply, DevtoolsTicketRequest, Dialog,
     DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest, DomInputError, DomInputKind,
     DomTarget, DomTouchPoint, DomainCookies, Download, DownloadState, FRAME_FORMAT_VERSION,
     FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton,
@@ -2648,6 +2648,14 @@ fn server_messages() -> Vec<ServerMessage> {
                 ts: 1_730_000_000_000.0,
             },
         },
+        ServerMessage::BlockedRequests {
+            tab: tab(),
+            requests: vec![BlockedRequest {
+                url: "https://ads.example/banner.js".to_owned(),
+                resource: "Script".to_owned(),
+                reason: "easylist: ||ads.example^".to_owned(),
+            }],
+        },
         ServerMessage::Picker {
             tab: tab(),
             picker: Picker {
@@ -2959,6 +2967,7 @@ fn client_messages() -> Vec<ClientMessage> {
             }],
         },
         ClientMessage::TakeControl,
+        ClientMessage::BlockedRequests,
         ClientMessage::HandBack {
             note: Some("logged in, the cart is ready".to_owned()),
         },

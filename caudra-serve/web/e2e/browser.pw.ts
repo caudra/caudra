@@ -340,13 +340,14 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     await expect(agentTab(page)).toHaveAttribute("aria-selected", "true")
     const owner = page.getByTestId("browser-owner")
     await expect(owner).toHaveText("Agent")
-    await expect(owner).toHaveAttribute("title", "Agent is using this tab")
+    await expect(owner).toHaveAttribute("title", "The agent is using this tab. Click to take over.")
     await expect(address).toBeEnabled()
-    await page.getByRole("button", { name: "Take over", exact: true }).click()
+    await owner.click()
     await expect(address).toBeEnabled()
     await expect(owner).toHaveText("You")
-    await expect(owner).toHaveAttribute("title", "You control this tab")
-    await (await openBrowserMenu(page)).getByRole("menuitem", { name: "Hand back to agent" }).click()
+    await expect(owner).toHaveAttribute("title", "You control this tab. Click to let the agent use it.")
+    await owner.click()
+    await expect(owner).toHaveText("Free")
     await agent(runtime, {
       action: "evaluate",
       tab: opened.tab,
@@ -441,6 +442,11 @@ test("input on an agent tab takes it over, and the user hands it back with a not
       await page.getByRole("textbox", { name: "Type into browser page" }).focus()
       await page.keyboard.type("a")
     }
+    const asking = page.getByTestId("browser-take-over")
+    await expect(asking).toBeVisible()
+    await expect(owner).toHaveText("Agent")
+    await asking.getByRole("button", { name: "Take over", exact: true }).click()
+    await expect(asking).toBeHidden()
     const banner = page.getByTestId("browser-hold")
     await expect(owner).toHaveText("You")
     await expect(banner.getByRole("status")).toHaveText(`You're driving. ${THE_AGENT} is waiting for this tab.`)

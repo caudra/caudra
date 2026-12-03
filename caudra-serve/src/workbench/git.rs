@@ -465,6 +465,19 @@ pub(super) fn checked(root: &Root) -> Result<Checked, ApiError> {
     Ok(Checked::worktree(&repository(root)?)?)
 }
 
+/// The repository rooted at `root` and where it reads its objects from, found by the git engine
+/// so this process opens none of its files. The search ends once `stop` answers true.
+pub(super) fn checked_repository(
+    root: &Root,
+    stop: &dyn Fn() -> bool,
+) -> Result<Checked, ApiError> {
+    let repository = Engine::current().locate(root.path(), stop)?;
+    if repository.workdir() != Some(root.path()) {
+        return Err(ApiError::bad(NOT_ROOT));
+    }
+    Ok(repository)
+}
+
 pub(super) async fn status(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,

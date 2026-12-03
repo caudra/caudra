@@ -8084,6 +8084,7 @@ mod tests {
     #[test_case("which automations are armed", Ok("automation"); "plural_namespace")]
     #[test_case("list my commissions", Ok("messaging"); "plural_member_word")]
     #[test_case("search old conversations", Ok("history"); "plural_of_a_singular_cue")]
+    #[test_case("map our dependencies in a knowledge graph", Ok("graph"); "graph_cue")]
     fn code_suggestion_shortlist(task: &str, expected: Result<&str, Skip>) {
         let candidates = module_shortlist(
             task,

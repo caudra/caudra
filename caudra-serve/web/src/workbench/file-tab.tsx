@@ -17,6 +17,7 @@ import { CHANGED_ON_DISK, dirty, snapshot } from "@/workbench/model"
 import { useOpenInTab } from "./open"
 import { useFileChanges } from "./use-file-changes"
 import { isTypst, typstProblems } from "@/workbench/typst"
+import { graphPath, isGraphFile } from "@/graph/link"
 import { TypstPreviewPane, typstReveal, useTypstPreview } from "./typst-preview"
 
 const CodeEditor = lazy(() => import("./code-editor"))
@@ -24,6 +25,7 @@ const DiffView = lazy(() => import("./diff-view"))
 const Preview = lazy(() => import("#web/media/preview"))
 const SheetViewer = lazy(() => import("#web/media/sheet-viewer"))
 const DrawingViewer = lazy(() => import("#web/media/drawing-viewer"))
+const GraphView = lazy(() => import("#web/graph/graph-view"))
 const BinaryFile = lazy(() => import("./binary-file"))
 const ImageNotes = lazy(() => import("./image-notes"))
 const PdfNotes = lazy(() => import("./pdf-notes"))
@@ -51,6 +53,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const keep = useApp(state => state.keepCenterTab)
   const setShownLanguage = useApp(state => state.setShownLanguage)
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
+  const setSourceOpen = useApp(state => state.setSourceOpen)
   const find = useApp(state => state.find[id])
   const media = documentMedia(path, document, client)
   const sheet = media?.kind === "sheet" && document?.snapshot?.kind === "binary" ? fileSheet(media, worktree.root, document.snapshot.hash) : null
@@ -106,6 +109,9 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const preview = useTypstPreview({ client, workbench }, path, saved, previewShown && shown)
   const draft = document !== null && !dirty(document) ? document.draft : null
   const typstMarks = useMemo(() => previewShown && draft !== null ? { source: TYPST_SOURCE, items: typstProblems(preview.diagnostics, path, draft) } : undefined, [previewShown, draft, preview.diagnostics, path])
+  if (isGraphFile(path) && !sourceOpen) return <Suspense fallback={<p className="wb-empty">Loading graph…</p>}>
+    <GraphView tab={id} path={graphPath(worktree.root, path)} client={client} version={document?.snapshot?.kind === "text" ? document.snapshot.hash : undefined} focused={focused} openSource={() => setSourceOpen(id, true)} />
+  </Suspense>
   const editing = document?.snapshot?.kind === "text" && <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} problems={typstMarks} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>
   return <>
     {document?.issue && <div role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">

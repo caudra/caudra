@@ -32,10 +32,11 @@ pub use caudra_engine::Limits;
 
 use super::repo::{
     BlobSides, Commit, CommitFiles, CompareRequest, Compared, ConflictKind, ConflictLabels,
-    ConflictSides, ConflictStages, Mergeability, Ref, Repo, Resolved, RevisionReader, ScmError,
-    SideAt, Template, TemplatePaths, bounded_blob, object_sources_of, read_error,
+    ConflictSides, ConflictStages, FileLog, Mergeability, Ref, Repo, Resolved, RevisionReader,
+    ScmError, SideAt, Template, TemplatePaths, bounded_blob, file_log_in, object_sources_of,
+    read_error,
 };
-use crate::fs::confined::MAX_FILE_BYTES;
+use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 
 /// The hidden subcommand that runs the engine.
 pub const ENGINE_COMMAND: &str = "__git-engine";
@@ -62,9 +63,13 @@ const MAGIC: [u8; 4] = [MAGIC_START, b'G', b'I', b'T'];
 const MAX_HEAD_BYTES: usize = 16 * 1024 * 1024;
 /// The most files one frame carries: a conflicted path's three sides, and their merge.
 const MAX_FILES: u8 = 4;
-/// The most bytes of files one frame carries: three sides, and their merge, which holds no more
-/// than all three.
-const MAX_FILES_BYTES: usize = 2 * 3 * MAX_FILE_BYTES as usize;
+/// The most bytes of files one frame carries: three sides and their merge, which holds no more
+/// than all three, or one `.cgraph` graph, whichever is larger.
+const MAX_FILES_BYTES: usize = if MAX_GRAPH_BYTES > 2 * 3 * MAX_FILE_BYTES {
+    MAX_GRAPH_BYTES as usize
+} else {
+    2 * 3 * MAX_FILE_BYTES as usize
+};
 /// The most regions a conflicted path's merge answers with. Each takes under a hundred bytes of
 /// the head, and the page that shows them holds every one.
 pub const MAX_MERGE_REGIONS: usize = 50_000;
@@ -526,6 +531,14 @@ enum Job {
         repository: Checked,
         preview: MergePreview,
     },
+    /// Lists the page from `offset` of at most `limit` commits `HEAD` reaches that wrote the file
+    /// at `relative` new bytes.
+    FileLog {
+        repository: Checked,
+        relative: String,
+        offset: usize,
+        limit: usize,
+    },
     /// Computes as a job of the class given until a limit ends it.
     #[cfg(debug_assertions)]
     Spin(Class),
@@ -562,6 +575,7 @@ enum Answer {
     /// Gives each stage's text present, in the order [`Conflict::texts`] tells.
     Conflict(Option<Conflict>),
     Mergeability(Mergeability),
+    FileLog(FileLog),
     #[cfg(debug_assertions)]
     Names(Vec<String>),
     #[cfg(debug_assertions)]
@@ -584,6 +598,7 @@ impl Job {
             | Self::Templates { .. }
             | Self::Conflict { .. } => Class::Interactive,
             Self::Mergeability { .. } | Self::MergePreview { .. } => Class::Merge,
+            Self::FileLog { .. } => Class::Walk,
             #[cfg(debug_assertions)]
             Self::Spin(class) => *class,
             #[cfg(debug_assertions)]
@@ -673,8 +688,8 @@ impl Engine {
     /// The bytes of the file at `relative` in the commit `revision` names exactly in
     /// `repository`, which [`Self::locate`] found when the caller approved its object stores,
     /// `None` when that commit has no such file. Read only while the repository's worktree and
-    /// object stores are still those, and refused past [`MAX_FILE_BYTES`] or once `stop` answers
-    /// true.
+    /// object stores are still those, and refused past [`MAX_GRAPH_BYTES`] for a `.cgraph` graph
+    /// and [`MAX_FILE_BYTES`] for any other file, or once `stop` answers true.
     pub fn revision_bytes(
         &self,
         repository: &Checked,
@@ -873,6 +888,31 @@ impl Engine {
         };
         match self.run(job, stop)? {
             (Answer::Conflict(Some(conflict)), files) => conflict.read(files),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// One page, from `offset` and at most `limit` long, of the commits `HEAD` reaches in
+    /// `repository` that wrote the file at `relative` new bytes, newest first, each with the
+    /// SHA-256 of what it wrote. Walked only while the repository's git directory and worktree
+    /// are those checked, and its object stores those approved where they were, and refused once
+    /// `stop` answers true.
+    pub fn file_log(
+        &self,
+        repository: &Checked,
+        relative: &str,
+        offset: usize,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FileLog, ScmError> {
+        let job = Job::FileLog {
+            repository: repository.clone(),
+            relative: relative.to_owned(),
+            offset,
+            limit,
+        };
+        match self.run(job, stop)? {
+            (Answer::FileLog(log), files) if files.is_empty() => Ok(log),
             _ => Err(mismatched()),
         }
     }
@@ -1100,6 +1140,15 @@ fn answer(job: Job) -> Response {
             )?;
             let (conflict, files) = Conflict::of(sides)?;
             Ok((Answer::Conflict(Some(conflict)), files))
+        }
+        Job::FileLog {
+            repository,
+            relative,
+            offset,
+            limit,
+        } => {
+            let log = file_log_in(&repository.open()?, &relative, offset, limit)?;
+            Ok((Answer::FileLog(log), Vec::new()))
         }
         #[cfg(debug_assertions)]
         Job::Spin(_) => loop {

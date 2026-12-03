@@ -11,6 +11,7 @@ pub mod declarations;
 pub mod drawing;
 pub mod editors;
 pub mod gateway;
+pub mod graph;
 pub mod history;
 pub mod hosted;
 pub mod js;
@@ -56,6 +57,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &tool_module::RENDER_DOC,
     &tool_module::SHEET_DOC,
     &tool_module::DRAWING_DOC,
+    &tool_module::GRAPH_DOC,
     &tool_module::TYPST_DOC,
     &tool_module::PDF_DOC,
     &tool_module::DOCS_DOC,
@@ -77,6 +79,9 @@ pub struct CodeSession {
     calls: Arc<Mutex<Vec<String>>>,
     /// The workbook and drawing versions this agent's `sheet` and `drawing` calls last saw.
     seen: SeenFiles,
+    /// The SHA-256 of every graph file version this agent's `graph` calls returned, which a
+    /// graph diff may compare with.
+    graph_versions: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CodeSession {
@@ -98,6 +103,7 @@ impl CodeSession {
             references: Arc::default(),
             calls: Arc::new(Mutex::new(calls)),
             seen: SeenFiles::default(),
+            graph_versions: Arc::default(),
         }
     }
 
@@ -130,6 +136,20 @@ impl CodeSession {
 
     pub fn drawings(&self) -> &SeenVersions {
         &self.seen.drawings
+    }
+
+    pub fn keep_graph_version(&self, sha256: &str) {
+        self.graph_versions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(sha256.to_owned());
+    }
+
+    pub fn has_graph_version(&self, sha256: &str) -> bool {
+        self.graph_versions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(sha256)
     }
 
     pub fn has_read(&self, call: &str) -> bool {

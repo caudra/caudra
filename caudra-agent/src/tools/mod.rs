@@ -419,6 +419,7 @@ pub const WEBSEARCH_TOOL_NAME: &str = "websearch";
 const EXPERIMENTAL_TOOLS: &[(Feature, &[&str])] = &[
     (Feature::AgentMessaging, native::peers::TOOL_NAMES),
     (Feature::Automations, &[AUTOMATION_TOOL_NAME]),
+    (Feature::Graphs, &[native::graph::NAME]),
 ];
 
 /// Containers own nested tool calls: their result is the list of children

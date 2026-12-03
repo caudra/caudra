@@ -2400,6 +2400,7 @@ await Promise.all([
                 xlsx_named(FENCED_NAME, &[]),
                 vec![FENCED_NAME, BREAKOUT_INSTRUCTION],
             ),
+            MediaKind::Graph => unreachable!("the graph tool's own tests fence its diffs"),
         };
         fs::write(project.path(path), new).unwrap();
         fs::write(project.path(other), old).unwrap();

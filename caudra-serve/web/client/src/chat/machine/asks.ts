@@ -1,22 +1,14 @@
 import type { AskAnswer } from "@/acp/connection"
-import { answeredText, QUESTION_DEFERRED_REPLY, questionReply } from "@/acp/controls"
+import { answeredText } from "@/acp/controls"
 import { answerSummary } from "@/chat/answered"
 import { askDraftKey, freshAskDraft } from "@/chat/question"
-import type { Ask, RequestId } from "@/chat/types"
+import type { RequestId } from "@/chat/types"
 import { SELF_NODE } from "@/lib/node"
 import type { Msg } from "@/chat/machine/messages"
-import type { PendingAsk } from "@/chat/machine/model"
-import { deliverFrom, deliverSession, emit, live, openAsks, putDraft, without, type Ctx } from "@/chat/machine/ctx"
+import { deliverFrom, deliverSession, emit, live, putDraft, without, type Ctx } from "@/chat/machine/ctx"
+import { cancelAnswer, settleDraft } from "@/chat/machine/handover"
 import { childOf, deliverOwn } from "@/chat/machine/inbound"
 import { stopRun } from "@/chat/machine/prompts"
-
-export function cancelAnswer(ask: Ask): AskAnswer {
-  return ask.kind === "permission"
-    ? { outcome: { outcome: "cancelled" } }
-    : ask.kind === "question"
-      ? questionReply(null)
-      : { action: "cancel" }
-}
 
 /** The id the page knows a question by. A linked instance's questions take
  * ids of their own, so two instances asking under the same id answer apart. */
@@ -26,16 +18,6 @@ export function scopedRequestId(key: string, requestId: RequestId): RequestId {
 
 function askKey(requestId: RequestId): string {
   return String(requestId)
-}
-
-/** A form put off comes back under a new request with the same draft, so
- * only another answer, or its withdrawal, ends the draft; and only once no
- * other open ask shares it. */
-function settleDraft(ctx: Ctx, open: PendingAsk, answer: AskAnswer | null) {
-  if (answer !== null && "reply" in answer && answer.reply === QUESTION_DEFERRED_REPLY) return
-  const key = askDraftKey(open.ask)
-  const shared = openAsks(ctx.m, open.sessionId).some((other) => askDraftKey(other) === key)
-  if (!shared && ctx.m.askDrafts[open.sessionId]?.[key] !== undefined) putDraft(ctx, open.sessionId, key, null)
 }
 
 /** Answers a question waiting on the person, as cancelled when `answer` is
@@ -52,31 +34,6 @@ export function settle(ctx: Ctx, requestId: RequestId, answer: AskAnswer | null)
   emit(ctx, { type: "AnswerAsk", requestId: open.ask.requestId, answer: answer ?? cancelAnswer(open.ask) })
   const settled = { type: "ask-settled", requestId: open.ask.requestId, ...(answer === null ? {} : { answer: answerSummary(open.ask, answer) }) } as const
   for (const sessionId in ctx.m.sessions) deliverSession(ctx, sessionId, settled)
-}
-
-/** Cancels the question `requestId` toward its socket, which another took
- * the place of and which takes the answer nowhere, and keeps it shown, so the
- * session's view stays as it was until the load over the new socket shows
- * the questions still open. */
-export function handOver(ctx: Ctx, requestId: string) {
-  const open = ctx.m.pendingAsks[requestId]
-  if (open === undefined || open.handedOver) return
-  ctx.m.pendingAsks = { ...ctx.m.pendingAsks, [requestId]: { ...open, handedOver: true } }
-  emit(ctx, { type: "AnswerAsk", requestId: open.ask.requestId, answer: cancelAnswer(open.ask) })
-}
-
-/** Lets go of the questions of `sessionId` handed over to another socket,
- * telling every session they were settled when `seen`, or unseen once a load
- * reset the session's view. */
-export function letGoHandedOver(ctx: Ctx, sessionId: string, seen: boolean) {
-  for (const [key, open] of Object.entries(ctx.m.pendingAsks)) {
-    if (!open.handedOver || open.sessionId !== sessionId) continue
-    ctx.m.pendingAsks = without(ctx.m.pendingAsks, key)
-    settleDraft(ctx, open, null)
-    if (!seen) continue
-    const settled = { type: "ask-settled", requestId: open.ask.requestId } as const
-    for (const shown in ctx.m.sessions) deliverSession(ctx, shown, settled)
-  }
 }
 
 /** A question asked again after it was settled, as a change to it that
