@@ -5,7 +5,7 @@ use std::sync::Mutex as SyncMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use async_lock::Mutex;
+use async_lock::{Mutex, OnceCell};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use caudra_config::ProxyRoute;
@@ -90,6 +90,8 @@ struct Shared {
     headers: HashMap<String, String>,
     resolved: Vec<IpAddr>,
     auth: Mutex<Option<String>>,
+    /// Set once a lender was asked for its first token.
+    lent_primed: OnceCell<()>,
     source: Option<AuthSource>,
     negotiated: Mutex<Negotiated>,
     /// Held while a lost session is replaced, so concurrent calls that all
@@ -171,7 +173,7 @@ impl HttpTransport {
             Some(AuthSource::Lent(_)) if configured.is_some() => {
                 return Err(start_failed(LENT_WITH_AUTHORIZATION.into()));
             }
-            Some(AuthSource::Lent(lender)) => lender.current().map(|token| bearer(token.secret())),
+            Some(AuthSource::Lent(_)) => None,
             Some(AuthSource::Stored(storage)) => configured.or_else(|| {
                 let tokens = load_mcp_auth(storage, name, url)?.tokens?;
                 Some(bearer(&tokens.access))
@@ -210,6 +212,7 @@ impl HttpTransport {
                 headers,
                 resolved: resolved.to_vec(),
                 auth: Mutex::new(auth),
+                lent_primed: OnceCell::new(),
                 source,
                 negotiated: Mutex::new(Negotiated::default()),
                 reinitializing: Mutex::new(()),
@@ -234,7 +237,9 @@ impl Shared {
         }
     }
 
+    /// Refuses the server for good, which its status reports.
     fn refused(&self) -> McpError {
+        self.inbound.refuse();
         McpError::Refused {
             server: self.server(),
         }
@@ -408,40 +413,17 @@ impl Shared {
         mirrored: &[(HeaderName, HeaderValue)],
         route: &Route,
     ) -> Result<Value, McpError> {
-        let mut auth = self.auth.lock().await.clone();
-        let mut refreshed = false;
+        let mut renewed = false;
         let mut reinitialized = false;
 
         loop {
             let negotiated = self.negotiated.lock().await.clone();
-            let request = self.build_request(
-                Method::POST,
-                body.clone(),
-                &negotiated,
-                auth.as_deref(),
-                mirrored,
-            )?;
             let response = self
-                .client
-                .send(request)
-                .await
-                .map_err(|e| self.write_failed(e))?;
+                .send_authorized(&mut renewed, |auth| {
+                    self.build_request(Method::POST, body.clone(), &negotiated, auth, mirrored)
+                })
+                .await?;
             let status = response.status();
-
-            if status == StatusCode::UNAUTHORIZED {
-                if refreshed {
-                    return Err(self.refused());
-                }
-                match self.renewed_auth(auth.as_deref()).await {
-                    Renewal::Renewed(new_auth) => {
-                        auth = Some(new_auth);
-                        refreshed = true;
-                        continue;
-                    }
-                    Renewal::Refused => return Err(self.refused()),
-                    Renewal::Unchanged => {}
-                }
-            }
 
             if status == StatusCode::NOT_FOUND
                 && method != INITIALIZE_METHOD
@@ -613,14 +595,12 @@ impl Shared {
     /// the server's own request, which the server acknowledges with 202.
     async fn post(&self, body: Vec<u8>) -> Result<(), McpError> {
         let negotiated = self.negotiated.lock().await.clone();
-        let auth = self.auth.lock().await.clone();
-        let request = self.build_request(Method::POST, body, &negotiated, auth.as_deref(), &[])?;
         let sent = async {
-            self.client
-                .send(request)
-                .await
-                .map(|response| response.status())
-                .map_err(|e| self.write_failed(e))
+            self.send_authorized(&mut false, |auth| {
+                self.build_request(Method::POST, body.clone(), &negotiated, auth, &[])
+            })
+            .await
+            .map(|response| response.status())
         };
         let status = future::or(sent, async {
             Timer::after(self.timeout).await;
@@ -661,6 +641,55 @@ impl Shared {
         .await?;
         self.post(self.encode(&JsonRpcNotification::new(INITIALIZED_NOTIFICATION, None))?)
             .await
+    }
+
+    /// The bearer header to send. A lender is asked for its first token off
+    /// the async runtime, before the first request.
+    async fn current_auth(&self) -> Option<String> {
+        self.lent_primed
+            .get_or_init(|| async {
+                if let Some(AuthSource::Lent(lender)) = &self.source {
+                    let lender = Arc::clone(lender);
+                    if let Some(token) = smol::unblock(move || lender.current()).await {
+                        *self.auth.lock().await = Some(bearer(token.secret()));
+                    }
+                }
+            })
+            .await;
+        self.auth.lock().await.clone()
+    }
+
+    /// Sends what `build` makes with the bearer token. A 401 renews the
+    /// token once for all the sends that share `renewed`: a second 401, or
+    /// a renewal the source refuses, refuses the server for good. A 401
+    /// with nothing to renew is the answer.
+    async fn send_authorized(
+        &self,
+        renewed: &mut bool,
+        build: impl Fn(Option<&str>) -> Result<Request<Vec<u8>>, McpError>,
+    ) -> Result<HttpResponse, McpError> {
+        let mut auth = self.current_auth().await;
+        loop {
+            let response = self
+                .client
+                .send(build(auth.as_deref())?)
+                .await
+                .map_err(|e| self.write_failed(e))?;
+            if response.status() != StatusCode::UNAUTHORIZED {
+                return Ok(response);
+            }
+            if *renewed {
+                return Err(self.refused());
+            }
+            match self.renewed_auth(auth.as_deref()).await {
+                Renewal::Renewed(header) => {
+                    auth = Some(header);
+                    *renewed = true;
+                }
+                Renewal::Refused => return Err(self.refused()),
+                Renewal::Unchanged => return Ok(response),
+            }
+        }
     }
 
     /// Single-flight token renewal after a 401. Holds the `auth` lock across
@@ -753,35 +782,27 @@ impl Shared {
 
     async fn open_stream(&self, last_event_id: Option<&str>) -> Result<Option<Body>, McpError> {
         let negotiated = self.negotiated.lock().await.clone();
-        let auth = self.auth.lock().await.clone();
-        let mut request =
-            self.build_request(Method::GET, Vec::new(), &negotiated, auth.as_deref(), &[])?;
-        let headers = request.headers_mut();
-        headers.remove(CONTENT_TYPE);
-        headers.insert(ACCEPT, HeaderValue::from_static(CT_SSE));
-        if let Some(id) = last_event_id.and_then(|id| HeaderValue::from_str(id).ok()) {
-            headers.insert(LAST_EVENT_ID_HEADER, id);
-        }
         let response = self
-            .client
-            .send(request)
-            .await
-            .map_err(|e| self.write_failed(e))?;
+            .send_authorized(&mut false, |auth| {
+                let mut request =
+                    self.build_request(Method::GET, Vec::new(), &negotiated, auth, &[])?;
+                let headers = request.headers_mut();
+                headers.remove(CONTENT_TYPE);
+                headers.insert(ACCEPT, HeaderValue::from_static(CT_SSE));
+                if let Some(id) = last_event_id.and_then(|id| HeaderValue::from_str(id).ok()) {
+                    headers.insert(LAST_EVENT_ID_HEADER, id);
+                }
+                Ok(request)
+            })
+            .await?;
         match response.status() {
             StatusCode::METHOD_NOT_ALLOWED => Ok(None),
             status if status.is_success() => Ok(Some(response.into_body())),
-            status => {
-                if status == StatusCode::UNAUTHORIZED
-                    && let Renewal::Refused = self.renewed_auth(auth.as_deref()).await
-                {
-                    return Err(self.refused());
-                }
-                Err(McpError::HttpError {
-                    server: self.server(),
-                    status: status.as_u16(),
-                    reason: LISTEN_REFUSED.into(),
-                })
-            }
+            status => Err(McpError::HttpError {
+                server: self.server(),
+                status: status.as_u16(),
+                reason: LISTEN_REFUSED.into(),
+            }),
         }
     }
 
@@ -1727,6 +1748,50 @@ mod tests {
             panic!("a lent server with its own Authorization header started");
         };
         assert_eq!(reason, LENT_WITH_AUTHORIZATION);
+    }
+
+    enum LentSend {
+        Notification,
+        Stream,
+    }
+
+    /// A notification and the GET stream renew a lent token once, as a
+    /// request does, and a renewed token still turned away refuses the
+    /// server, which the manager hears.
+    #[test_case(LentSend::Notification ; "notification")]
+    #[test_case(LentSend::Stream ; "get_stream")]
+    fn every_send_renews_a_lent_token_once(sent: LentSend) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let base = spawn_server(move |_| {
+            move |_req: &Req| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                (401, String::new())
+            }
+        });
+        let (transport, lender) =
+            lent_transport(&format!("{base}/mcp"), HashMap::new(), Some(RENEWED_TOKEN));
+        let transport = transport.unwrap();
+        let refusals = transport.shared.inbound.refusals();
+
+        let result = smol::block_on(async {
+            match sent {
+                LentSend::Notification => {
+                    transport
+                        .send_notification(INITIALIZED_NOTIFICATION, None)
+                        .await
+                }
+                LentSend::Stream => transport.shared.open_stream(None).await.map(drop),
+            }
+        });
+
+        assert!(
+            matches!(result, Err(McpError::Refused { .. })),
+            "{result:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(*lock(&lender.rejected), [Some(LENT_TOKEN.to_owned())]);
+        assert!(refusals.try_recv().is_ok());
     }
 
     /// The call's stream carries a `ping` that reuses the call's own id, and

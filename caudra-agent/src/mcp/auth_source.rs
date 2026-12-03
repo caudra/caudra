@@ -30,9 +30,10 @@ pub struct LentRefusal(pub String);
 
 /// Tokens someone else signs in for and renews, such as a hub lending its
 /// sign-in to a node. The transport keeps the token it got until the server
-/// answers 401, then asks for one renewal per request.
+/// answers 401, then asks for one renewal per message or GET stream.
 pub trait TokenLender: Send + Sync {
-    /// The token to start with, answered from memory.
+    /// The token to start with, asked for before the first request. It may
+    /// block, so the transport calls it off the async runtime.
     fn current(&self) -> Option<AccessToken>;
 
     /// A token in place of `rejected`, the one the server just answered 401

@@ -310,25 +310,48 @@ impl ServerEntry {
     }
 
     /// Lists the running server again, after [`LIST_CHANGE_DEBOUNCE`], each
-    /// time it says its tools, prompts or resources changed.
-    fn watch_lists(&mut self, relisted: &flume::Sender<Relisted>) {
+    /// time it says its tools, prompts or resources changed, until it refuses
+    /// the sign-in for good.
+    fn watch_lists(
+        &mut self,
+        relisted: &flume::Sender<Relisted>,
+        refused: &flume::Sender<Refusal>,
+    ) {
         if self.list_watch.is_some() {
             return;
         }
         let Some(connection) = self.transport.clone() else {
             return;
         };
-        let Some(changes) = connection.inbound().map(|inbound| inbound.list_changes()) else {
+        let Some((changes, refusals)) = connection
+            .inbound()
+            .map(|inbound| (inbound.list_changes(), inbound.refusals()))
+        else {
             return;
         };
         let server = self.name.clone();
         let relisted = relisted.clone();
+        let refused = refused.clone();
         let offers_resources = self
             .discovery
             .as_ref()
             .is_some_and(|discovery| discovery.capabilities.resources.is_some());
         self.list_watch = Some(smol::spawn(async move {
-            while let Ok(first) = changes.recv_async().await {
+            loop {
+                let first = futures_lite::future::or(
+                    async { changes.recv_async().await.map(Some) },
+                    async { refusals.recv_async().await.map(|()| None) },
+                )
+                .await;
+                let first = match first {
+                    Ok(Some(first)) => first,
+                    Ok(None) => {
+                        let refusal = Refusal { server, connection };
+                        let _ = refused.send_async(refusal).await;
+                        return;
+                    }
+                    Err(_) => return,
+                };
                 Timer::after(LIST_CHANGE_DEBOUNCE).await;
                 let changed: HashSet<ListKind> = changes.drain().chain([first]).collect();
                 let tools = if changed.contains(&ListKind::Tools) {
@@ -381,17 +404,32 @@ struct Relisted {
     resources: Option<Result<ResourceLists, McpError>>,
 }
 
+/// A running server that refused the sign-in for good.
+struct Refusal {
+    server: String,
+    connection: Arc<dyn McpTransport>,
+}
+
+/// The entry `server` names while `connection` is still its connection.
+fn entry_on<'a>(
+    inner: &'a mut McpManagerInner,
+    server: &str,
+    connection: &Arc<dyn McpTransport>,
+) -> Option<&'a mut ServerEntry> {
+    inner.entries.iter_mut().find(|entry| {
+        entry.name == server
+            && entry
+                .transport
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, connection))
+    })
+}
+
 /// Lands a relisting on the connection it was fetched over, and nowhere
 /// else. A list that failed keeps the one before it. Whether anything
 /// landed, and so needs publishing.
 fn apply_relisted(inner: &mut McpManagerInner, relisted: Relisted) -> bool {
-    let Some(entry) = inner.entries.iter_mut().find(|entry| {
-        entry.name == relisted.server
-            && entry
-                .transport
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &relisted.connection))
-    }) else {
+    let Some(entry) = entry_on(inner, &relisted.server, &relisted.connection) else {
         return false;
     };
     let mut landed = false;
@@ -1406,6 +1444,7 @@ fn start_with_config_and_state(
 enum Step {
     Connected(Connect),
     Relisted(Relisted),
+    Refused(Refusal),
     Command(McpCommand),
     /// Every handle is gone.
     Closed,
@@ -1432,6 +1471,7 @@ async fn run(
 ) {
     let (connected_tx, connected_rx) = flume::unbounded();
     let (relisted_tx, relisted_rx) = flume::unbounded();
+    let (refused_tx, refused_rx) = flume::unbounded();
     let mut connects = spawn_connects(&inner, STARTUP_EPOCH, &connected_tx);
     let mut ready = Some(ready_tx);
 
@@ -1439,7 +1479,7 @@ async fn run(
     loop {
         release_ready(&inner, &mut ready);
         for entry in &mut inner.entries {
-            entry.watch_lists(&relisted_tx);
+            entry.watch_lists(&relisted_tx, &refused_tx);
         }
         let step = futures_lite::future::or(
             async {
@@ -1457,12 +1497,21 @@ async fn run(
                         Err(_) => futures_lite::future::pending().await,
                     }
                 },
-                async {
-                    match cmd_rx.recv_async().await {
-                        Ok(cmd) => Step::Command(cmd),
-                        Err(_) => Step::Closed,
-                    }
-                },
+                futures_lite::future::or(
+                    async {
+                        match refused_rx.recv_async().await {
+                            Ok(refusal) => Step::Refused(refusal),
+                            // `run` keeps a sender for new watches, so this never closes.
+                            Err(_) => futures_lite::future::pending().await,
+                        }
+                    },
+                    async {
+                        match cmd_rx.recv_async().await {
+                            Ok(cmd) => Step::Command(cmd),
+                            Err(_) => Step::Closed,
+                        }
+                    },
+                ),
             ),
         )
         .await;
@@ -1482,6 +1531,11 @@ async fn run(
             }
             Step::Relisted(relisted) => {
                 if !apply_relisted(&mut inner, relisted) {
+                    continue;
+                }
+            }
+            Step::Refused(refusal) => {
+                if !apply_refusal(&mut inner, refusal).await {
                     continue;
                 }
             }
@@ -1923,6 +1977,18 @@ fn stored_project_trust(
             false
         }
     }
+}
+
+/// Drops the connection a server refused for good and reports the refusal,
+/// unless the connection was already replaced. Whether anything changed.
+async fn apply_refusal(inner: &mut McpManagerInner, refusal: Refusal) -> bool {
+    let Some(entry) = entry_on(inner, &refusal.server, &refusal.connection) else {
+        return false;
+    };
+    warn!(server = %entry.name, "MCP server refused its sign-in");
+    entry.clear_connection().await;
+    entry.status = McpServerStatus::Refused;
+    true
 }
 
 fn status_from_err(e: &McpError) -> McpServerStatus {
@@ -3978,7 +4044,7 @@ mod tests {
             let (mut inner, handle) =
                 setup(vec![fake_entry(RELOAD_SERVER, Arc::clone(&transport) as _)]);
             let (relisted_tx, relisted_rx) = flume::unbounded();
-            inner.entries[0].watch_lists(&relisted_tx);
+            inner.entries[0].watch_lists(&relisted_tx, &flume::unbounded().0);
 
             *transport.tools.lock().unwrap() = vec![FAKE_TOOL, ADDED_TOOL];
             for _ in 0..LIST_CHANGE_BURST {
@@ -4011,6 +4077,26 @@ mod tests {
         };
         assert!(!apply_relisted(&mut inner, stale));
         assert_eq!(inner.entries[0].tools.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_sign_in_takes_the_server_down_to_refused() {
+        smol::block_on(async {
+            let transport = ListingTransport::new(&[FAKE_TOOL]);
+            let (mut inner, handle) =
+                setup(vec![fake_entry(RELOAD_SERVER, Arc::clone(&transport) as _)]);
+            let (refused_tx, refused_rx) = flume::unbounded();
+            inner.entries[0].watch_lists(&flume::unbounded().0, &refused_tx);
+
+            transport.inbound.refuse();
+            let refusal = refused_rx.recv_async().await.unwrap();
+            assert!(apply_refusal(&mut inner, refusal).await);
+            publish(&inner, &handle.index, &handle.snapshot);
+
+            assert_eq!(inner.entries[0].status, McpServerStatus::Refused);
+            assert!(inner.entries[0].transport.is_none());
+            assert!(!handle.has_tool(&qualified(FAKE_TOOL)));
+        });
     }
 
     #[test_case(json!({"$ref": "https://example.com/schema.json"}), false ; "remote_ref_excluded")]
