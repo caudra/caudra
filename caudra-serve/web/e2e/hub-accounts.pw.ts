@@ -145,3 +145,64 @@ test("a node's Accounts page chooses the hub accounts it may borrow, against the
   expect(puts).toEqual([{ ifMatch: `"${REVISION}"`, body: { assigned: [{ provider: "anthropic", account: "work" }] } }])
   await expect(form.locator('[data-account="anthropic/work"]')).toBeChecked()
 })
+
+const NAS = "n".repeat(43)
+const LAB = "l".repeat(43)
+const linkedNode = (id: string, label: string, online: boolean) => ({
+  id, label, kind: "remote", online, managed: true, no_manage: false, incompatible: false, instances: [], sessions: { total: 0, offline: 0 }, scopes: [],
+  created_at: null, last_seen: null, revoked_at: null,
+})
+const WORK = { provider: "openai", account: "key" }
+
+test("Manage nodes gives one account to two nodes in one save, then takes it off one", async ({ page }) => {
+  const posts: { ifMatch: string | undefined; body: unknown }[] = []
+  const holders = new Set<string>()
+  let revision = REVISION
+  const holding = (node: string, label: string, managed = true) => ({ node, label, managed, accounts: holders.has(node) ? [WORK] : [], endpoints: [] })
+  const listing = () => ({ revision: String(revision), nodes: [holding(GPU, "gpu"), holding(NAS, "nas"), holding(LAB, "lab", false)] })
+  await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: [linkedNode(GPU, "gpu", true), linkedNode(NAS, "nas", false), linkedNode(LAB, "lab", true)] }))
+  await page.route((url) => url.pathname === "/api/hub-accounts", (route) => route.fulfill({
+    json: { accounts: [{ ...WORK, kind: "api_key", leasable: true, nodes: [...holders], readings: [], ...THRESHOLDS }], refreshing: false },
+  }))
+  await page.route((url) => url.pathname === "/api/hub-assignments", (route) => {
+    const request = route.request()
+    if (request.method() !== "POST") return route.fulfill({ json: listing(), headers: { ETag: `"${revision}"` } })
+    const body = request.postDataJSON() as { changes: { resource: unknown; add: { node: string }[]; remove: { node: string }[] }[] }
+    posts.push({ ifMatch: request.headers()["if-match"], body })
+    const results = body.changes.flatMap(({ resource, add, remove }) => [
+      ...add.map(({ node }) => (holders.add(node), { resource, node, outcome: "assigned" })),
+      ...remove.map(({ node }) => (holders.delete(node), { resource, node, outcome: "removed" })),
+    ])
+    revision += 1
+    return route.fulfill({ json: { ...listing(), results }, headers: { ETag: `"${revision}"` } })
+  })
+  await signIn(page)
+  const main = await openServerPage(page, "nodes")
+  await page.getByTestId("fleet-page-accounts").click()
+  const card = main.getByTestId("hub-account")
+  const resource = { kind: "account", ...WORK, keyless: false }
+
+  await card.getByTestId("manage-nodes").click()
+  const dialog = page.getByTestId("manage-nodes-dialog")
+  await expect(dialog.locator('[data-node="' + LAB + '"]').getByRole("checkbox")).toBeDisabled()
+  await dialog.getByRole("checkbox", { name: "gpu" }).check()
+  await dialog.getByRole("checkbox", { name: "nas" }).check()
+  await dialog.getByTestId("manage-nodes-review").click()
+  await expect(dialog.getByTestId("manage-nodes-adds")).toContainText("nas")
+  await dialog.getByTestId("manage-nodes-save").click()
+  await expect(dialog.getByTestId("manage-nodes-summary")).toHaveText("2 assigned")
+  await dialog.getByTestId("manage-nodes-done").click()
+  await expect(card).toContainText("Lent to gpu, nas")
+  await expect(card.getByTestId("manage-nodes")).toBeFocused()
+
+  await card.getByTestId("manage-nodes").click()
+  await dialog.getByRole("checkbox", { name: "nas" }).uncheck()
+  await dialog.getByTestId("manage-nodes-review").click()
+  await dialog.getByTestId("manage-nodes-save").click()
+  await expect(dialog.getByTestId("manage-nodes-summary")).toHaveText("1 removed")
+
+  expect(posts).toEqual([
+    { ifMatch: `"${REVISION}"`, body: { changes: [{ resource, add: [{ node: GPU }, { node: NAS }], remove: [] }] } },
+    { ifMatch: `"${REVISION + 1}"`, body: { changes: [{ resource, add: [], remove: [{ node: NAS }] }] } },
+  ])
+})

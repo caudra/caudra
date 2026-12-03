@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { BinaryIcon, KeyRoundIcon, LoaderCircleIcon, MonitorIcon, RefreshCwIcon, ScaleIcon, ServerIcon, type LucideIcon } from "lucide-react"
 import { cn } from "cn"
@@ -11,6 +11,7 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
 import { HubLoginDialog } from "#web/hub-accounts/login-dialog"
+import type { ManagedResource } from "#web/hub-accounts/manage-nodes"
 import { AddProviderDialog } from "#web/hub-accounts/provider-dialog"
 import type { Thresholds } from "@/accounts/usage"
 import { useFleetHubAccounts, useFleetHubModels } from "@/headless/use-hub-accounts"
@@ -22,15 +23,17 @@ import { KEY_LABELS } from "@/models/form"
 import { listedNodes, useApp } from "@/store"
 
 export const HUB_ACCOUNTS_DETAIL =
-  "Provider accounts this server stores. Choose which ones a node may borrow on that node's Accounts page. This server and each node read the quota on their own, and the readings are never added up."
+  "Provider accounts this server stores. Choose which nodes may borrow one with Manage nodes, or on a node's Accounts page. This server and each node read the quota on their own, and the readings are never added up."
 export const NO_HUB_ACCOUNTS = "This server has no provider accounts yet. Sign in to one to lend it to your nodes."
 export const LOADING_HUB_ACCOUNTS = "Loading accounts…"
 export const HUB_MODELS = "Decision and embedding models"
-export const HUB_MODELS_DETAIL = "Models this server defines, which it can lend with their keys to a node it manages. Choose which ones a node may use on that node's Models tab. Add or change them on"
+export const HUB_MODELS_DETAIL = "Models this server defines, which it can lend with their keys to a node it manages. Choose which nodes may use one with Manage nodes, or on a node's Models tab. Add or change them on"
 export const OWN_MODELS = "this server's Models tab"
 export const NO_HUB_MODELS = "This server has no decision or embedding models yet. Add one on its Models tab to lend it."
 const LOADING_HUB_MODELS = "Loading models…"
 const REFRESH = "Refresh"
+export const MANAGE_NODES = "Manage nodes…"
+const ManageNodesDialog = lazy(() => import("#web/hub-accounts/manage-nodes").then((module) => ({ default: module.ManageNodesDialog })))
 const ENDPOINT_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
 
 /** A node's label, or the start of its id once it is no longer paired. Lists the nodes as the page opens. */
@@ -41,6 +44,23 @@ function useNodeLabel() {
     void refresh()
   }, [refresh])
   return (node: string) => listed.find((shown) => shown.id === node)?.label ?? node.slice(0, 8)
+}
+
+/** Opens the Manage nodes dialog, loaded the first time it opens and kept so closing it returns focus here. */
+function ManageNodes(managed: ManagedResource) {
+  const [open, setOpen] = useState(false)
+  const [loaded, setLoaded] = useState(false)
+  const opener = useRef<HTMLButtonElement>(null)
+  return (
+    <>
+      <Button ref={opener} size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => { setLoaded(true); setOpen(true) }} data-testid="manage-nodes">{MANAGE_NODES}</Button>
+      {loaded && (
+        <Suspense fallback={null}>
+          <ManageNodesDialog {...managed} open={open} onOpenChange={setOpen} opener={opener} />
+        </Suspense>
+      )}
+    </>
+  )
 }
 
 /** Who read a quota, and when, over what they read. */
@@ -89,7 +109,7 @@ function HubOwnReading({ reading, account, thresholds }: { reading: HubReading; 
   )
 }
 
-function FleetAccountCard({ account, label }: { account: FleetHubAccount; label: (node: string) => string }) {
+function FleetAccountCard({ account, label, onChanged }: { account: FleetHubAccount; label: (node: string) => string; onChanged: () => void }) {
   const lent = account.leasable ? lentTo(account.nodes.map(label)) : unlendableDetail(account.unlendable)
   const pills = (
     <>
@@ -105,8 +125,17 @@ function FleetAccountCard({ account, label }: { account: FleetHubAccount; label:
       {account.leasable && isCopilot(account.provider) && <span className="basis-full" data-testid="hub-account-revoke-note">{COPILOT_REVOKE_NOTE}</span>}
     </>
   )
+  const manage = (account.leasable || account.nodes.length > 0) && (
+    <ManageNodes
+      resource={{ kind: "account", provider: account.provider, account: account.account, keyless: account.kind === "keyless" }}
+      name={`${providerName(account.provider)} · ${account.account}`}
+      lendable={account.leasable}
+      sharingWarning={account.sharing_warning}
+      onChanged={onChanged}
+    />
+  )
   return (
-    <ListCard icon={KeyRoundIcon} title={account.account} pills={pills} meta={meta} data-testid="hub-account">
+    <ListCard icon={KeyRoundIcon} title={account.account} pills={pills} meta={meta} aside={manage} data-testid="hub-account">
       {(account.hub_reading || nodeReadings) && (
         <div className="mt-3 flex flex-col gap-3">
           {account.hub_reading && <HubOwnReading reading={account.hub_reading} account={account.account} thresholds={account} />}
@@ -118,7 +147,7 @@ function FleetAccountCard({ account, label }: { account: FleetHubAccount; label:
   )
 }
 
-function FleetEndpointCard({ endpoint, label }: { endpoint: FleetHubEndpoint; label: (node: string) => string }) {
+function FleetEndpointCard({ endpoint, label, onChanged }: { endpoint: FleetHubEndpoint; label: (node: string) => string; onChanged: () => void }) {
   const pills = (
     <>
       <StatusPill size="sm" label={ENDPOINT_CLASS_LABELS[endpoint.class]} />
@@ -133,12 +162,15 @@ function FleetEndpointCard({ endpoint, label }: { endpoint: FleetHubEndpoint; la
       {endpoint.base_url && <span className="break-all" data-testid="hub-model-base-url">· {sendsTo(endpoint.base_url)}</span>}
     </>
   )
-  return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={pills} meta={meta} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`} />
+  const manage = (endpoint.lendable || endpoint.nodes.length > 0) && (
+    <ManageNodes resource={{ kind: "endpoint", class: endpoint.class, name: endpoint.name, keyless: !endpoint.keyed }} name={endpoint.name} lendable={endpoint.lendable} onChanged={onChanged} />
+  )
+  return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={pills} meta={meta} aside={manage} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`} />
 }
 
 /** The decision and embedding models this server defines, which nodes it lends each to, and why it keeps any to itself. */
 function FleetModels({ label }: { label: (node: string) => string }) {
-  const { endpoints, failure } = useFleetHubModels()
+  const { endpoints, failure, reload } = useFleetHubModels()
   return (
     <section aria-label={HUB_MODELS} className="flex flex-col gap-2" data-testid="hub-models">
       <h2 className="font-medium">{HUB_MODELS}</h2>
@@ -152,7 +184,7 @@ function FleetModels({ label }: { label: (node: string) => string }) {
       {endpoints?.length === 0 && <EmptyState icon={ScaleIcon}>{NO_HUB_MODELS}</EmptyState>}
       {endpoints && endpoints.length > 0 && (
         <ul className="flex flex-col gap-2">
-          {endpoints.map((endpoint) => <FleetEndpointCard key={`${endpoint.class}/${endpoint.name}`} endpoint={endpoint} label={label} />)}
+          {endpoints.map((endpoint) => <FleetEndpointCard key={`${endpoint.class}/${endpoint.name}`} endpoint={endpoint} label={label} onChanged={reload} />)}
         </ul>
       )}
     </section>
@@ -189,7 +221,7 @@ export function HubAccountsPage() {
         <section key={provider} aria-label={providerName(provider)} className="flex flex-col gap-2">
           <h2 className="font-medium">{providerName(provider)}</h2>
           <ul className="flex flex-col gap-2">
-            {accounts?.filter((account) => account.provider === provider).map((account) => <FleetAccountCard key={account.account} account={account} label={label} />)}
+            {accounts?.filter((account) => account.provider === provider).map((account) => <FleetAccountCard key={`${account.kind}:${account.account}`} account={account} label={label} onChanged={reload} />)}
           </ul>
         </section>
       ))}

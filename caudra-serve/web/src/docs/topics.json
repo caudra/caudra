@@ -19,6 +19,7 @@
   "account-across": "accounts#across-providers",
   "hub-accounts": "serve#hub-accounts",
   "hub-models": "serve#hub-models",
+  "hub-assignments": "serve#managing-nodes-in-bulk",
   "node-settings": "serve#node-settings",
   "node-models": "serve#node-models",
   "decision-endpoints": "providers#decision-endpoints",

@@ -71,20 +71,23 @@ export function useFleetHubAccounts(pollMs = READING_POLL_MS) {
   return { accounts: reply?.accounts ?? null, failure, refreshFailure, reload, refresh, busy: asking || polling }
 }
 
-/** Every decision and embedding endpoint the hub defines, whether it may leave the hub, and the nodes it is lent to. */
+/** Every decision and embedding endpoint the hub defines, whether it may leave the hub, and the nodes it is lent to.
+ * `reload` reads the list again. */
 export function useFleetHubModels() {
   const client = useApp((state) => state.hubAccountsClient)
   const [endpoints, setEndpoints] = useState<FleetHubEndpoint[] | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
+  const [generation, setGeneration] = useState(0)
   useEffect(() => {
     const cancel = new AbortController()
     client.fleetModels(cancel.signal).then(
-      (read) => { if (!cancel.signal.aborted) setEndpoints(read) },
+      (read) => { if (!cancel.signal.aborted) { setEndpoints(read); setFailure(null) } },
       (error: unknown) => { if (!cancel.signal.aborted) setFailure(messageOf(error)) },
     )
     return () => cancel.abort()
-  }, [client])
-  return { endpoints, failure }
+  }, [client, generation])
+  const reload = useCallback(() => setGeneration((current) => current + 1), [])
+  return { endpoints, failure, reload }
 }
 
 /** `unpaired` when the hub has no pairing with the node, which then can borrow none of its accounts. */

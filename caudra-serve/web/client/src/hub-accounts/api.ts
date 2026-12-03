@@ -13,6 +13,7 @@ export const FLEET_REFRESH_PATH = "/api/hub-accounts/refresh"
 export const HUB_PROVIDERS_PATH = "/api/hub-accounts/providers"
 
 export const FLEET_HUB_MODELS_PATH = "/api/hub-models"
+export const HUB_ASSIGNMENTS_PATH = "/api/hub-assignments"
 
 export const hubAccountsPath = (node: NodeId) => `/api/nodes/${node}/hub-accounts`
 export const hubModelsPath = (node: NodeId) => `/api/nodes/${node}/hub-models`
@@ -92,6 +93,8 @@ const fleetAccountSchema = z.object({
   hub_reading: hubReadingSchema.optional(),
   ...thresholds,
   base_url: z.string().optional(),
+  /** The provider's notice, shown before this consumer subscription is lent to more than one node. */
+  sharing_warning: z.string().optional(),
 })
 
 export const fleetReplySchema = z.object({
@@ -127,6 +130,42 @@ export const hubModelsReplySchema = z.object({
   /** `assigned_keyless`: the node was given it without its key, which a save sends back unchanged until the key is chosen too. */
   endpoints: z.array(hubEndpointSchema.extend({ assigned: z.boolean(), assigned_keyless: z.boolean().optional() })),
   refused: z.array(refusedEndpointSchema).optional(),
+})
+
+const accountResourceSchema = z.object({ provider: z.string(), account: z.string(), keyless: z.boolean().optional() })
+const endpointResourceSchema = z.object({ class: z.enum(MODEL_CLASSES), name: z.string(), keyless: z.boolean().optional() })
+
+/** One of the hub's accounts or model endpoints, as a bulk change names it. `keyless` is explicit, so adding a
+ * resource never turns a node's keyless assignment into a keyed one. */
+const resourceSchema = z.discriminatedUnion("kind", [
+  accountResourceSchema.extend({ kind: z.literal("account") }),
+  endpointResourceSchema.extend({ kind: z.literal("endpoint") }),
+])
+
+/** One paired node, whether this hub manages it, and what it holds. */
+const holdingSchema = z.object({
+  node: z.string(),
+  label: z.string(),
+  managed: z.boolean(),
+  accounts: z.array(accountResourceSchema),
+  endpoints: z.array(endpointResourceSchema),
+  refused: z.array(refusedSchema).optional(),
+  refused_endpoints: z.array(refusedEndpointSchema).optional(),
+})
+
+/** What a bulk change did for one node. `code` says why it was refused, and `reason` the code under it. */
+const outcomeSchema = z.object({
+  resource: resourceSchema,
+  node: z.string(),
+  outcome: z.enum(["assigned", "already_assigned", "removed", "not_assigned", "refused"]),
+  code: z.string().optional(),
+  reason: z.string().optional(),
+})
+
+export const assignmentsReplySchema = z.object({
+  revision: z.string(),
+  nodes: z.array(holdingSchema),
+  results: z.array(outcomeSchema).optional(),
 })
 
 const challengeSchema = z.discriminatedUnion("kind", [
@@ -192,6 +231,19 @@ export interface EndpointAssignment {
   name: string
   keyless?: true
 }
+export type HubResource = z.infer<typeof resourceSchema>
+export type NodeHolding = z.infer<typeof holdingSchema>
+export type NodeOutcome = z.infer<typeof outcomeSchema>
+export type AssignmentsReply = z.infer<typeof assignmentsReplySchema>
+/** Which nodes a bulk change reaches: one node by id. */
+export interface HubTarget {
+  node: string
+}
+export interface AssignmentChange {
+  resource: HubResource
+  add: HubTarget[]
+  remove: HubTarget[]
+}
 /** A custom provider to add to the hub. With no `models`, nodes ask the endpoint. `keyed` when a key follows. */
 export interface NewProvider {
   name: string
@@ -220,6 +272,10 @@ export interface HubAccountsClient {
   readModels: (node: NodeId, signal?: AbortSignal) => Promise<HubModelsReply>
   /** Replaces the endpoints `node` may use, while the hub's list is still at `revision`. */
   writeModels: (node: NodeId, revision: string, assigned: EndpointAssignment[]) => Promise<HubModelsReply>
+  /** Every paired node and what it holds of the hub's. */
+  assignments: (signal?: AbortSignal) => Promise<AssignmentsReply>
+  /** Applies `changes` in one save while the hub's assignments are still at `revision`, or nothing at all. */
+  changeAssignments: (revision: string, changes: AssignmentChange[]) => Promise<AssignmentsReply>
 }
 
 export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccountsClient {
@@ -235,6 +291,9 @@ export function hubAccountsClient(fetch: Fetch, storage: TokenStorage): HubAccou
     fleetModels: async (signal) => fleetModelsReplySchema.parse(await (await send(FLEET_HUB_MODELS_PATH, { signal })).json()).endpoints,
     readModels: async (node, signal) => hubModelsReplySchema.parse(await (await send(hubModelsPath(node), { signal })).json()),
     writeModels: async (node, revision, assigned) => hubModelsReplySchema.parse(await replace(hubModelsPath(node), revision, assigned)),
+    assignments: async (signal) => assignmentsReplySchema.parse(await (await send(HUB_ASSIGNMENTS_PATH, { signal })).json()),
+    changeAssignments: async (revision, changes) =>
+      assignmentsReplySchema.parse(await (await send(HUB_ASSIGNMENTS_PATH, { method: "POST", headers: { "Content-Type": JSON_TYPE, "If-Match": `"${revision}"` }, body: JSON.stringify({ changes }) })).json()),
     choices: async (signal) => loginChoicesSchema.parse(await (await send(LOGIN_CHOICES_PATH, { signal })).json()).providers,
     begin: async (provider, method, noticeAccepted, host) => loginSchema.parse(await (await post(LOGINS_PATH, { provider, method, notice_accepted: noticeAccepted, ...(host === undefined ? {} : { host }) })).json()),
     login: async (id) => loginSchema.parse(await (await send(loginPath(id))).json()),
