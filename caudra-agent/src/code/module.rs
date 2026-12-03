@@ -517,6 +517,8 @@ mod tests {
         "drawing.add",
         "drawing.update",
         "drawing.delete",
+        "graph.create",
+        "graph.patch",
         "typst.compile",
         "typst.new",
         "pdf.images",
