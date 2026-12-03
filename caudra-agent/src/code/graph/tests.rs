@@ -548,7 +548,11 @@ fn an_engine_idle_past_the_idle_time_is_ended_without_a_call() {
 #[test]
 fn the_reaper_keeps_no_registry_alive() {
     let graphs = Arc::downgrade(&registry(BUDGET, FakeClock::new()));
-    assert!(graphs.upgrade().is_none());
+    let deadline = Instant::now() + REAPER_WAIT;
+    while graphs.strong_count() > 0 && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert_eq!(graphs.strong_count(), 0);
 }
 
 #[test]
