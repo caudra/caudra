@@ -271,8 +271,7 @@ impl PendingAuth {
 mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver};
     use std::thread;
 
     use caudra_storage::StateDir;
@@ -283,20 +282,46 @@ mod tests {
     use super::{AuthTarget, FinishError, PendingAuth, begin};
     use crate::mcp::config::OauthClientConfig;
     use crate::mcp::error::McpError;
+    use crate::mcp::oauth::tests::capture_logs;
     use crate::mcp::oauth::{RedirectError, paste_redirect_uri};
 
     const SERVER: &str = "srv";
     const CLIENT_ID: &str = "static-client";
+    const CODE: &str = "the-code";
     const ACCESS: &str = "minted-access";
     const OTHER_ISSUER: &str = "https://evil.example.com";
+    const TOKEN_PATH: &str = "/token";
+    const OK: &str = "200 OK";
+    const BAD_REQUEST: &str = "400 Bad Request";
+    const BODY_CANARY: &str = "body-canary-9d41";
+    const REQUEST_BODY: &str = "{request}";
+
+    /// What the fake authorization server answers its token endpoint with.
+    /// `REQUEST_BODY` in `body` repeats the request it answers.
+    struct TokenAnswer {
+        status: &'static str,
+        body: String,
+    }
+
+    fn minted() -> TokenAnswer {
+        TokenAnswer {
+            status: OK,
+            body: format!(r#"{{"access_token":"{ACCESS}","refresh_token":"r1","expires_in":60}}"#),
+        }
+    }
+
+    /// A request the fake server received: its path and body.
+    struct Seen {
+        path: String,
+        body: String,
+    }
 
     /// An MCP origin that is its own authorization server, answering
-    /// discovery and the token endpoint, and counting code exchanges.
-    fn spawn_auth_server(issuer_advertised: bool) -> (String, Arc<AtomicUsize>) {
+    /// discovery and the token endpoint, and reporting every request.
+    fn spawn_auth_server(issuer_advertised: bool, token: TokenAnswer) -> (String, Receiver<Seen>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let exchanges = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&exchanges);
+        let (seen_tx, seen) = mpsc::channel();
         let origin = base.clone();
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -324,23 +349,27 @@ mod tests {
                 }
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
-                let answer = if path.contains("oauth-protected-resource") {
-                    format!(r#"{{"authorization_servers":["{origin}"],"resource":"{origin}/mcp"}}"#)
-                } else if path.contains("oauth-authorization-server") {
-                    format!(
-                        r#"{{"issuer":"{origin}","authorization_endpoint":"{origin}/authorize","token_endpoint":"{origin}/token","code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":{issuer_advertised}}}"#
+                let body = String::from_utf8(body).unwrap();
+                let (status, answer) = if path.contains("oauth-protected-resource") {
+                    (
+                        OK,
+                        format!(
+                            r#"{{"authorization_servers":["{origin}"],"resource":"{origin}/mcp"}}"#
+                        ),
                     )
-                } else if path == "/token" {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    format!(r#"{{"access_token":"{ACCESS}","refresh_token":"r1","expires_in":60}}"#)
+                } else if path.contains("oauth-authorization-server") {
+                    (
+                        OK,
+                        format!(
+                            r#"{{"issuer":"{origin}","authorization_endpoint":"{origin}/authorize","token_endpoint":"{origin}{TOKEN_PATH}","code_challenge_methods_supported":["S256"],"authorization_response_iss_parameter_supported":{issuer_advertised}}}"#
+                        ),
+                    )
+                } else if path == TOKEN_PATH {
+                    (token.status, token.body.replace(REQUEST_BODY, &body))
                 } else {
-                    String::new()
+                    ("404 Not Found", String::new())
                 };
-                let status = if answer.is_empty() {
-                    "404 Not Found"
-                } else {
-                    "200 OK"
-                };
+                let _ = seen_tx.send(Seen { path, body });
                 let _ = write!(
                     &stream,
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
@@ -348,7 +377,14 @@ mod tests {
                 );
             }
         });
-        (base, exchanges)
+        (base, seen)
+    }
+
+    fn token_requests(seen: &Receiver<Seen>) -> Vec<String> {
+        seen.try_iter()
+            .filter(|seen| seen.path == TOKEN_PATH)
+            .map(|seen| seen.body)
+            .collect()
     }
 
     fn client() -> OauthClientConfig {
@@ -389,14 +425,14 @@ mod tests {
 
     fn redirect(pending: &PendingAuth, state: &str, extra: &str) -> String {
         format!(
-            "{}?code=the-code&state={state}{extra}",
+            "{}?code={CODE}&state={state}{extra}",
             pending.redirect_uri()
         )
     }
 
     #[test]
     fn a_pasted_redirect_finishes_the_sign_in_once() {
-        let (base, exchanges) = spawn_auth_server(false);
+        let (base, seen) = spawn_auth_server(false, minted());
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let pending = begun(&base, &storage);
@@ -413,7 +449,7 @@ mod tests {
             stray,
             Err(FinishError::Redirect(RedirectError::StateMismatch))
         ));
-        assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+        assert!(token_requests(&seen).is_empty());
 
         let data =
             smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage)).unwrap();
@@ -424,7 +460,7 @@ mod tests {
 
         let again = smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage));
         assert!(matches!(again, Err(FinishError::Spent)));
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+        assert_eq!(token_requests(&seen).len(), 1);
     }
 
     /// RFC 9207: a code from another issuer, or none named where the server
@@ -432,7 +468,7 @@ mod tests {
     #[test_case(false, &format!("&iss={}", urlencoding(OTHER_ISSUER)) ; "other_issuer")]
     #[test_case(true,  ""                                              ; "advertised_but_absent")]
     fn a_code_from_the_wrong_issuer_is_not_exchanged(issuer_advertised: bool, extra: &str) {
-        let (base, exchanges) = spawn_auth_server(issuer_advertised);
+        let (base, seen) = spawn_auth_server(issuer_advertised, minted());
         let tmp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(tmp.path().to_path_buf());
         let pending = begun(&base, &storage);
@@ -440,15 +476,48 @@ mod tests {
 
         let result = smol::block_on(pending.finish(&redirect(&pending, &state, extra), &storage));
 
-        assert!(
-            matches!(
-                result,
-                Err(FinishError::Failed(McpError::OAuthFailed { .. }))
-            ),
-            "{result:?}"
-        );
-        assert_eq!(exchanges.load(Ordering::SeqCst), 0);
+        let Err(FinishError::Failed(error @ McpError::OAuthFailed { .. })) = result else {
+            panic!("expected a failed sign-in, got {result:?}");
+        };
+        assert!(!error.to_string().contains(OTHER_ISSUER), "{error}");
+        assert!(token_requests(&seen).is_empty());
         assert!(load_mcp_auth(&storage, SERVER, &format!("{base}/mcp")).is_none());
+    }
+
+    /// A token endpoint that repeats what it was sent, and more, leaves no
+    /// trace of it in the error or the logs: only the status, the RFC 6749
+    /// code, and its description with the submitted values redacted.
+    #[test]
+    fn a_refused_exchange_repeats_no_secret() {
+        let (base, seen) = spawn_auth_server(
+            false,
+            TokenAnswer {
+                status: BAD_REQUEST,
+                body: format!(
+                    r#"{{"error":"invalid_grant","error_description":"got {REQUEST_BODY}","debug":"{BODY_CANARY}"}}"#
+                ),
+            },
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let logs = capture_logs();
+        let pending = begun(&base, &storage);
+        let state = state_of(&pending);
+
+        let result = smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage));
+
+        let Err(FinishError::Failed(error)) = result else {
+            panic!("expected a failed exchange, got {result:?}");
+        };
+        let [request] = token_requests(&seen).try_into().unwrap();
+        assert!(request.contains(&pending.verifier), "{request}");
+        let shown = error.to_string();
+        assert!(shown.contains("HTTP 400: invalid_grant (got "), "{shown}");
+        let logged = logs.text();
+        for secret in [CODE, pending.verifier.as_str(), BODY_CANARY] {
+            assert!(!shown.contains(secret), "{shown}");
+            assert!(!logged.contains(secret), "{logged}");
+        }
     }
 
     fn urlencoding(value: &str) -> String {

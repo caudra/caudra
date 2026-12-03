@@ -122,9 +122,9 @@ impl CallbackServer {
                     let _ = respond(&mut stream, 200, SUCCESS_HTML).await;
                     return Ok(result);
                 }
-                Err(RedirectError::Denied(reason)) => {
+                Err(denied @ RedirectError::Denied(_)) => {
                     let _ = respond(&mut stream, 400, ERROR_HTML).await;
-                    return Err(format!("OAuth error: {reason}"));
+                    return Err(denied.to_string());
                 }
                 Err(RedirectError::Elsewhere { .. }) => {
                     let _ = respond(&mut stream, 404, "Not Found").await;

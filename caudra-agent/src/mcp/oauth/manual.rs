@@ -24,7 +24,7 @@ pub(crate) async fn wait_for_paste(
         }
         match read_redirect(&line, redirect_uri, state) {
             Ok(result) => return Ok(result),
-            Err(RedirectError::Denied(reason)) => return Err(format!("OAuth error: {reason}")),
+            Err(denied @ RedirectError::Denied(_)) => return Err(denied.to_string()),
             Err(error) => eprintln!("{error}\n{PASTE_HINT}"),
         }
     }

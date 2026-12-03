@@ -276,7 +276,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
     server_addresses: Option<&[std::net::IpAddr]>,
 ) -> Result<T, OAuthError> {
     let client = super::build_http_client(url, server_url, server_addresses, super::HTTP_TIMEOUT)?;
-    let body = super::send(client.get(url).header("Accept", "application/json")).await?;
+    let body = super::send(client.get(url).header("Accept", "application/json"), &[]).await?;
     serde_json::from_str(&body).map_err(|e| OAuthError::InvalidResponse(e.to_string()))
 }
 

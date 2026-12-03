@@ -5,6 +5,7 @@ mod pending;
 pub mod pkce;
 mod redirect;
 pub mod registration;
+mod rejection;
 pub mod token;
 
 use std::fs::File;
@@ -25,6 +26,7 @@ use self::callback::{CallbackResult, CallbackServer};
 use self::discovery::issuer_matches;
 pub use self::pending::{AuthTarget, FinishError, PendingAuth, begin};
 pub use self::redirect::RedirectError;
+use self::rejection::Rejection;
 use super::config::{OauthClientConfig, resolve_url_addresses, risky_ip};
 use super::error::McpError;
 use super::http::{ACCEPT_VALUE, CT_JSON};
@@ -55,8 +57,8 @@ const MAX_RESPONSE_BODY: usize = 1_048_576;
 pub enum OAuthError {
     #[error("network error: {0}")]
     Network(String),
-    #[error("server rejected request: HTTP {status} {body}")]
-    ServerRejected { status: u16, body: String },
+    #[error("server rejected the request: HTTP {status}{rejection}")]
+    ServerRejected { status: u16, rejection: Rejection },
     #[error("invalid response: {0}")]
     InvalidResponse(String),
     #[error("{0}")]
@@ -344,7 +346,7 @@ fn check_response_issuer(
 ) -> Result<(), OAuthError> {
     match received {
         Some(found) if !issuer_matches(expected, found) => Err(OAuthError::Other(format!(
-            "authorization response came from issuer {found}, expected {expected}"
+            "the authorization response names another issuer than {expected}"
         ))),
         None if advertised => Err(OAuthError::Other(
             "authorization response lacks the iss parameter its server advertises".into(),
@@ -429,22 +431,27 @@ async fn probe(
 }
 
 /// Sends `request` and reads its answer, up to `MAX_RESPONSE_BODY`. An answer
-/// that is not a success is `ServerRejected`.
-async fn send(request: RequestBuilder) -> Result<String, OAuthError> {
-    let network = |error| OAuthError::Network(client::describe(error));
-    client::on_runtime(async move {
-        let response = request.send().await.map_err(network)?;
+/// that is not a success is `ServerRejected`, which keeps none of the body
+/// but a known error code and a description with `submitted` redacted.
+async fn send(request: RequestBuilder, submitted: &[&str]) -> Result<String, OAuthError> {
+    let (status, body) = client::on_runtime(async move {
+        let response = request.send().await.map_err(network_error)?;
         let status = response.status();
-        if !status.is_success() {
-            return Err(OAuthError::ServerRejected {
-                status: status.as_u16(),
-                body: read_bounded(response).await.unwrap_or_default(),
-            });
-        }
-        read_bounded(response).await.map_err(network)
+        Ok::<_, OAuthError>((status, read_bounded(response).await))
     })
     .await
-    .map_err(|error| OAuthError::Network(error.to_string()))?
+    .map_err(|error| OAuthError::Network(error.to_string()))??;
+    if !status.is_success() {
+        return Err(OAuthError::ServerRejected {
+            status: status.as_u16(),
+            rejection: Rejection::from_body(&body.unwrap_or_default(), submitted),
+        });
+    }
+    body.map_err(network_error)
+}
+
+fn network_error(error: reqwest::Error) -> OAuthError {
+    OAuthError::Network(client::describe(error))
 }
 
 async fn read_bounded(mut response: Response) -> Result<String, reqwest::Error> {
@@ -562,11 +569,14 @@ fn build_authorization_url(
 mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
+    use std::sync::{Mutex, MutexGuard, Once, PoisonError};
     use std::thread;
     use std::time::Duration;
 
     use caudra_storage::auth::McpAuthData;
     use test_case::test_case;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
     use url::Url;
 
     use super::discovery::AuthServerMetadata;
@@ -592,6 +602,43 @@ mod tests {
     const ACCEPTED_TOKEN: &str = "accepted";
     const UNAUTHORIZED_STATUS: &str = "401 Unauthorized";
     const OK_STATUS: &str = "200 OK";
+
+    static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    static CAPTURING: Mutex<()> = Mutex::new(());
+    static INSTALLED: Once = Once::new();
+
+    /// What the process logged, from any thread, while it lives. Captures
+    /// run one at a time.
+    pub(super) struct LogCapture {
+        _turn: MutexGuard<'static, ()>,
+        start: usize,
+    }
+
+    impl LogCapture {
+        pub(super) fn text(&self) -> String {
+            String::from_utf8_lossy(&logs()[self.start..]).into_owned()
+        }
+    }
+
+    pub(super) fn capture_logs() -> LogCapture {
+        INSTALLED.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(Level::TRACE)
+                    .with_ansi(false)
+                    .with_writer(|| LOGS.make_writer())
+                    .finish(),
+            );
+        });
+        LogCapture {
+            _turn: CAPTURING.lock().unwrap_or_else(PoisonError::into_inner),
+            start: logs().len(),
+        }
+    }
+
+    fn logs() -> MutexGuard<'static, Vec<u8>> {
+        LOGS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     fn auth_server(metadata_documents: bool, registration: bool) -> AuthServerMetadata {
         AuthServerMetadata {

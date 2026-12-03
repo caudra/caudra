@@ -44,7 +44,14 @@ pub fn error_detail(body: &[u8], secrets: &[&str]) -> Option<String> {
         Ok(value) => json_message(&value)?,
         Err(_) => text.to_owned(),
     };
-    let message = redacted(&one_line(&redacted(&message, secrets)), secrets);
+    safe_detail(&message, secrets)
+}
+
+/// `text` as an error may repeat it: on one line, every one of `secrets`
+/// redacted, and only then cut to [`DETAIL_CAP`]. `None` when nothing is
+/// left.
+pub fn safe_detail(text: &str, secrets: &[&str]) -> Option<String> {
+    let message = redacted(&one_line(&redacted(text, secrets)), secrets);
     (!message.is_empty()).then(|| truncated(&message))
 }
 

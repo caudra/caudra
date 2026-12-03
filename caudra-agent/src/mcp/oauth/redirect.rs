@@ -1,14 +1,13 @@
 use url::Url;
 
 use super::callback::CallbackResult;
+use super::rejection::Rejection;
 
 const CODE_PARAM: &str = "code";
 const STATE_PARAM: &str = "state";
 const ISSUER_PARAM: &str = "iss";
 const ERROR_PARAM: &str = "error";
 const ERROR_DESCRIPTION_PARAM: &str = "error_description";
-/// Keeps a server's own words short enough for one line of a status.
-const MAX_DENIAL_CHARS: usize = 200;
 
 /// Why a redirect URL does not finish a sign-in. No message repeats the
 /// URL's code or state.
@@ -24,8 +23,8 @@ pub enum RedirectError {
     StateMismatch,
     #[error("the URL has no authorization code")]
     NoCode,
-    #[error("the authorization server refused the sign-in: {0}")]
-    Denied(String),
+    #[error("the authorization server refused the sign-in{0}")]
+    Denied(Rejection),
 }
 
 /// Reads the URL the authorization server sent the browser to. It must go to
@@ -46,13 +45,15 @@ pub fn read_redirect(
     if single(&params, STATE_PARAM)? != Some(state) {
         return Err(RedirectError::StateMismatch);
     }
+    let code = single(&params, CODE_PARAM)?;
     if let Some(error) = single(&params, ERROR_PARAM)? {
-        return Err(RedirectError::Denied(denial(
-            error,
+        return Err(RedirectError::Denied(Rejection::new(
+            Some(error),
             single(&params, ERROR_DESCRIPTION_PARAM)?,
+            &[state, code.unwrap_or_default()],
         )));
     }
-    let code = single(&params, CODE_PARAM)?
+    let code = code
         .filter(|code| !code.is_empty())
         .ok_or(RedirectError::NoCode)?;
     Ok(CallbackResult {
@@ -87,26 +88,11 @@ fn single<'a>(
     }
 }
 
-/// The error code and description, kept to the characters RFC 6749 allows
-/// them and cut short.
-fn denial(error: &str, description: Option<&str>) -> String {
-    let clean = |text: &str| -> String {
-        text.chars()
-            .filter(|c| matches!(c, ' '..='~') && !matches!(c, '"' | '\\'))
-            .take(MAX_DENIAL_CHARS)
-            .collect()
-    };
-    match description.map(clean).filter(|text| !text.is_empty()) {
-        Some(description) => format!("{} ({description})", clean(error)),
-        None => clean(error),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
 
-    use super::{MAX_DENIAL_CHARS, RedirectError, read_redirect};
+    use super::{RedirectError, read_redirect};
 
     const REDIRECT_URI: &str = "http://127.0.0.1:19876/mcp/oauth/callback";
     const STATE: &str = "expected-state";
@@ -150,26 +136,18 @@ mod tests {
         }
     }
 
-    #[test_case("error=access_denied", "access_denied" ; "code_only")]
-    #[test_case("error=access_denied&error_description=User%20said%20no", "access_denied (User said no)" ; "with_description")]
-    #[test_case("error=access_denied&error_description=%22quoted%22%0A", "access_denied (quoted)" ; "disallowed_characters_dropped")]
+    #[test_case("error=access_denied", ": access_denied" ; "code_only")]
+    #[test_case("error=access_denied&error_description=User%20said%20no", ": access_denied (User said no)" ; "with_description")]
+    #[test_case("error=access_denied&error_description=line%0Abreak", ": access_denied (line break)" ; "control_characters_dropped")]
+    #[test_case("error=access_denied&error_description=code%20secret-code%20state%20expected-state", ": access_denied (code [redacted] state [redacted])" ; "submitted_values_redacted")]
+    #[test_case("error=secret-code-like-canary", "" ; "unknown_code_not_repeated")]
     fn surfaces_the_servers_error(query: &str, expected: &str) {
         let pasted = format!("{REDIRECT_URI}?{query}&state={STATE}&code={CODE}");
+        let error = read_redirect(&pasted, REDIRECT_URI, STATE).unwrap_err();
+        assert!(matches!(error, RedirectError::Denied(_)), "{error:?}");
         assert_eq!(
-            read_redirect(&pasted, REDIRECT_URI, STATE),
-            Err(RedirectError::Denied(expected.into()))
+            error.to_string(),
+            format!("the authorization server refused the sign-in{expected}")
         );
-    }
-
-    #[test]
-    fn a_long_description_is_cut_short() {
-        let pasted = format!(
-            "{REDIRECT_URI}?state={STATE}&error=e&error_description={}",
-            "x".repeat(MAX_DENIAL_CHARS * 2)
-        );
-        let Err(RedirectError::Denied(reason)) = read_redirect(&pasted, REDIRECT_URI, STATE) else {
-            panic!("expected a denial");
-        };
-        assert!(reason.len() < MAX_DENIAL_CHARS + 10);
     }
 }
