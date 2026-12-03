@@ -808,6 +808,21 @@ These commands open a compare tab:
 
 Any two files or folders compare as in VS Code. **Select for compare**, in the menu of a file or folder in **Files**, picks it, and **Compare with selected** on another of the same kind compares the two, with the selected one as the old side. Two files open in a diff tab, and two folders open in a compare tab that compares them directly. With two rows selected in **Files**, **Compare selected** does the same, and the row selected first is the old side. **Compare with revision…** asks for a revision and compares the file or folder there with the working tree. The menu of the empty space in **Files** picks the whole worktree. File, diff, and merge editor tabs have the same three commands. Changed files in the graph, a commit tab, and a compare tab, commits in the graph, and branches and tags have **Select for Compare** and **Compare with Selected**. The command palette has **Compare active file with selected** and **Compare active file with revision…**. The selection lasts until you pick another or reload the page, and it compares only within one worktree.
 
+#### Graph documents (experimental)
+
+With `graphs = true` under [`[experimental]`](/docs/configuration/#experimental-features), a `.cgraph` file opens in a graph tab, from **Files** or from the file link on a [`graph` call's card](/docs/code/#graphs). **Open as text** shows the file's lines instead. Every view reads through the same graph engine the agent uses, so the page never loads the whole file. The tab opens graphs in a worktree only, so a graph in the project's private folder has none.
+
+The tab opens on search, the schema, and a table of records. Search matches labels, aliases, and identifiers. Enter selects a match and Shift+Enter adds it to the selection. The schema lists types and link types with their counts, and the table filters by type, status, source, and valid time. The panes beside the table are:
+
+- **Focus** lists the links around the selected object, grouped by link type, beside a picture of them. **Expand** adds a node's own links, and **Lay out again** redraws the picture.
+- **Paths** finds the paths between two objects, up to 4 hops, grouped by length.
+- **Changes** compares two versions of the file record by record, field by field. It compares the working tree with the last commit unless you pick others.
+- **Review** lists the proposed records that wait for review, with who proposed them, their quotes, objects of the same name, and a decision model's suggestion. **Accept**, **Reject**, **Dispute**, and **Reopen** write a review by `user` into the working tree's file. The pane shows the first 100 entries.
+
+**Evidence** shows the selected record's facts, claims with their sources and quotes, and notes. **View** sets the time the graph is read at: **Valid at** for when facts held, **Known as of** for what the file recorded by then, **Jump to batch** for the moment of one write, and **Include proposed**. On a phone, these controls fold behind one button that names the view. **Revision** reads the file as a commit left it. The address keeps the pane, the selection, the view, and the revision, so a reload shows the same thing.
+
+**Add to chat** adds the selection to the message box. The dialog shows the text the model reads, which names the file, its version, the view, and the selected records, and marks the file's text as data.
+
 ### Workbench API (experimental)
 
 Authenticated clients can browse and edit a checkout through `/api/n/self/worktrees/<id>/`. The main checkout uses its listed worktree ID too, and a project outside Git uses its project ID, where the `git/` routes answer `422 Unprocessable Entity`. The browser's Files and Changes panels use these endpoints.
@@ -836,6 +851,8 @@ Project-wide replacement is available through the API only. Both replacement end
 Apply changes every match in each selected file, including matches omitted from a truncated preview. It does not accept individual match selections. Files absent from the request stay unchanged. Each file is replaced atomically, but the request is not a transaction across files. A stale file does not prevent other files from changing. Retry only after reading the per-file results, and reload a file whose write could not be confirmed.
 
 Replacement uses search's ignore rules, confinement, and 2 MiB input file limit. Output must fit the 8 MiB write limit. Preview omits files it cannot read as UTF-8 text. Apply reports `skipped` with `binary`, `too_large`, `vanished`, `ignored`, `excluded`, `no_matches`, or `unavailable`. Invalid queries, globs, hashes, or duplicate targets return `400`. Unconfined target paths return `403` before any file is written. Missing worktrees return `404`, and admission uses the `409` waiting rules above. A valid apply request returns `200` even when some files are stale or skipped.
+
+Graph tabs read through `graph/`. `GET graph/revisions?path=` lists the commits that changed a `.cgraph` file, 50 at a time and at most 100 with `limit`, plus the SHA-256 of the working tree's file and the `offset` of the `next` page. `POST graph/outline`, `rows`, `search`, `focus`, `routes`, `records`, `facts`, `evidence`, `batches`, `attachment`, and `queue` take the file's `path` and an optional `revision`, then the read's own fields, such as a `view` of `valid_at`, `known_at`, and `include_proposed`. `POST graph/diff` takes `path` with an `old` and a `new` revision, the working tree when left out. `POST graph/review` takes `path`, the `base` SHA-256 the reviewer saw, and `decisions`, and records them as `user`. While `graphs` is off, these answer `409` with the reason `graphs_disabled`. A path that does not end in `.cgraph` gets `415`, a revision without the file `404`, and a review against a file that changed since `base` gets `409`. A graph past the engine's size, time, or memory limits gets `413`, and a busy engine `503`.
 
 ## Events
 
