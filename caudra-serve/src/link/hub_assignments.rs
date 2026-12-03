@@ -36,11 +36,16 @@ pub(crate) const HUB_ASSIGNMENTS_PATH: &str = "/api/hub-assignments";
 /// says with the node's own code.
 pub(crate) const NODE_REFUSED_KIND: &str = "node_refused";
 const MAX_CHANGES: usize = 64;
-const MAX_TARGETS: usize = 4096;
+pub(crate) const MAX_TARGETS: usize = 4096;
+/// The longest node id, provider, or model endpoint name a change names.
+pub(crate) const MAX_NAME_BYTES: usize = 128;
 const REVISION_REQUIRED: &str = "Send the ETag the assignments were read with in If-Match";
 const STALE: &str =
     "The hub's assignments changed since they were read, so nothing was saved. Read them again";
-const INVALID_BODY: &str = "Send {\"changes\": [{\"resource\": {\"kind\": \"account\", ...}, \"add\": [{\"node\": ...}], \"remove\": [...]}]}, each resource once, no node both added and removed, at most 64 changes";
+const INVALID_BODY: &str = "Send {\"changes\": [{\"resource\": {\"kind\": \"account\", ...}, \"add\": [{\"node\": ...}], \"remove\": [...]}]}, each resource once, each node once per change, at most 64 changes";
+pub(crate) const TOO_MANY_TARGETS: &str = "One save names at most 4,096 nodes across its changes";
+pub(crate) const TOO_LONG: &str =
+    "A node id, provider, or model endpoint name in a change is at most 128 bytes";
 const INVALID_BODY_KIND: &str = "invalid_body";
 
 /// One of the hub's resources a node may be given: an account, or a
@@ -55,15 +60,33 @@ pub(crate) enum Resource {
 }
 
 impl Resource {
-    /// Whether `held` holds it already: an account as named, an endpoint
-    /// with or without its key.
-    fn held_by(&self, held: &Held) -> bool {
+    /// Whether `held` holds it without its key, `None` when it does not
+    /// hold it: an account as named, an endpoint with or without its key.
+    fn held_by(&self, held: &Held) -> Option<bool> {
         match self {
-            Self::Account(account) => held.accounts.contains(account),
+            Self::Account(account) => held.accounts.contains(account).then_some(account.keyless),
             Self::Endpoint(endpoint) => held
                 .endpoints
                 .iter()
-                .any(|given| same_endpoint(given, endpoint)),
+                .find(|given| same_endpoint(given, endpoint))
+                .map(|given| given.keyless),
+        }
+    }
+
+    /// Whether it names the same resource as `other`: an endpoint whether
+    /// or not with its key.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Account(account), Self::Account(other)) => account == other,
+            (Self::Endpoint(endpoint), Self::Endpoint(other)) => same_endpoint(endpoint, other),
+            _ => false,
+        }
+    }
+
+    fn name_too_long(&self) -> bool {
+        match self {
+            Self::Account(account) => account.provider.len() > MAX_NAME_BYTES,
+            Self::Endpoint(endpoint) => endpoint.name.len() > MAX_NAME_BYTES,
         }
     }
 
@@ -74,16 +97,17 @@ impl Resource {
         }
     }
 
-    /// Takes it off `held`, answering whether `held` held it.
-    fn take(&self, held: &mut Held) -> bool {
-        let before = (held.accounts.len(), held.endpoints.len());
+    /// Takes it off `held`, answering whether `held` held it without its
+    /// key, `None` when it did not hold it.
+    fn take(&self, held: &mut Held) -> Option<bool> {
+        let keyless = self.held_by(held)?;
         match self {
             Self::Account(account) => held.accounts.retain(|given| given != account),
             Self::Endpoint(endpoint) => held
                 .endpoints
                 .retain(|given| !same_endpoint(given, endpoint)),
         }
-        before != (held.accounts.len(), held.endpoints.len())
+        Some(keyless)
     }
 
     /// The code a node last refused it with.
@@ -130,23 +154,45 @@ struct ChangeRequest {
     changes: Vec<Change>,
 }
 
+impl Change {
+    fn targets(&self) -> impl Iterator<Item = &Target> {
+        self.add.iter().chain(&self.remove)
+    }
+}
+
 impl ChangeRequest {
-    fn valid(&self) -> bool {
+    /// Why the hub does not apply it, `None` when it does: past a bound,
+    /// or a resource named twice, or a node named twice in one change.
+    fn problem(&self) -> Option<&'static str> {
         let targets: usize = self
             .changes
             .iter()
-            .map(|change| change.add.len() + change.remove.len())
+            .map(|change| change.targets().count())
             .sum();
-        let resources: BTreeSet<&Resource> =
-            self.changes.iter().map(|change| &change.resource).collect();
-        !self.changes.is_empty()
-            && self.changes.len() <= MAX_CHANGES
-            && targets <= MAX_TARGETS
-            && resources.len() == self.changes.len()
-            && self.changes.iter().all(|change| {
-                let added: BTreeSet<&Target> = change.add.iter().collect();
-                change.remove.iter().all(|target| !added.contains(target))
-            })
+        if targets > MAX_TARGETS {
+            return Some(TOO_MANY_TARGETS);
+        }
+        if self.changes.iter().any(|change| {
+            change.resource.name_too_long()
+                || change
+                    .targets()
+                    .any(|Target::Node(node)| node.len() > MAX_NAME_BYTES)
+        }) {
+            return Some(TOO_LONG);
+        }
+        let unique = self.changes.iter().enumerate().all(|(index, change)| {
+            let mut named = BTreeSet::new();
+            self.changes[..index]
+                .iter()
+                .all(|earlier| !earlier.resource.same(&change.resource))
+                && change.targets().all(|target| named.insert(target))
+        });
+        (self.changes.is_empty() || self.changes.len() > MAX_CHANGES || !unique)
+            .then_some(INVALID_BODY)
+    }
+
+    fn adds(&self) -> bool {
+        self.changes.iter().any(|change| !change.add.is_empty())
     }
 }
 
@@ -168,6 +214,12 @@ pub(crate) struct NodeOutcome {
     pub resource: Resource,
     pub node: String,
     pub outcome: Outcome,
+    /// Whether the node holds it, or held it, without its key, which may
+    /// differ from what was asked: a node keeps a model endpoint as it was
+    /// given until it is taken off. Absent where it neither holds nor held
+    /// it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyless: Option<bool>,
     /// Why it was refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -261,15 +313,21 @@ async fn change(
         Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
     };
     let request = match serde_json::from_slice::<ChangeRequest>(&body) {
-        Ok(request) if request.valid() => request,
-        _ => return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND),
+        Ok(request) => match request.problem() {
+            None => request,
+            Some(problem) => return refused(StatusCode::BAD_REQUEST, problem, INVALID_BODY_KIND),
+        },
+        Err(_) => return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND),
     };
     answer(
         blocking(move || {
             let tenures = tenures(&links)?;
-            let exports = Exports::read()?;
-            let endpoints = EndpointExports::read(&links.store)?;
-            let known = known(&links, &request.changes, &exports, &endpoints)?;
+            let (exports, endpoints) = if request.adds() {
+                (Exports::read()?, EndpointExports::read(&links.store)?)
+            } else {
+                (Exports::default(), EndpointExports::default())
+            };
+            let known = known(&links, &request, &exports, &endpoints)?;
             let mut results = Vec::new();
             links
                 .hub_accounts
@@ -325,15 +383,21 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
     })
 }
 
-/// What `changes` are checked against: the paired nodes, why the hub
-/// keeps any resource added, and what each node named refused.
+/// What `request` is checked against: the paired nodes, why the hub
+/// keeps any resource added, and what each node named refused. The hub
+/// reads what it offers only for a request that adds.
 fn known<'a>(
     links: &LinkHub,
-    changes: &[Change],
+    request: &ChangeRequest,
     exports: &'a Exports,
     endpoints: &'a EndpointExports,
 ) -> Result<Known<'a>, Failure> {
-    let stored = vault(&links.store)?;
+    let changes = &request.changes;
+    let stored = if request.adds() {
+        vault(&links.store)?
+    } else {
+        Vec::new()
+    };
     let unoffered = changes
         .iter()
         .filter(|change| !change.add.is_empty())
@@ -402,15 +466,16 @@ fn apply(changes: &[Change], held: &mut BTreeMap<String, Held>, known: &Known) -
             } else {
                 remove(&change.resource, target, held, known)
             };
-            let (outcome, refusal) = match done {
-                Ok(outcome) => (outcome, None),
-                Err(refusal) => (Outcome::Refused, Some(refusal)),
+            let (outcome, keyless, refusal) = match done {
+                Ok((outcome, keyless)) => (outcome, keyless, None),
+                Err(refusal) => (Outcome::Refused, None, Some(refusal)),
             };
             let Target::Node(node) = target;
             results.push(NodeOutcome {
                 resource: change.resource.clone(),
                 node: node.clone(),
                 outcome,
+                keyless,
                 code: refusal.as_ref().map(|refusal| refusal.code.to_owned()),
                 reason: refusal.and_then(|refusal| refusal.reason),
             });
@@ -419,18 +484,22 @@ fn apply(changes: &[Change], held: &mut BTreeMap<String, Held>, known: &Known) -
     results
 }
 
+/// What a change did for one node, and whether the node holds the
+/// resource, or held it, without its key.
+type Done = Result<(Outcome, Option<bool>), Refusal>;
+
 fn add(
     resource: &Resource,
     Target::Node(node): &Target,
     held: &mut BTreeMap<String, Held>,
     known: &Known,
-) -> Result<Outcome, Refusal> {
+) -> Done {
     if !known.paired.contains(node) {
         return Err(Refusal::of(NO_NODE_KIND));
     }
     let holding = held.get_mut(node).ok_or(Refusal::of(NOT_MANAGING_KIND))?;
-    if resource.held_by(holding) {
-        return Ok(Outcome::AlreadyAssigned);
+    if let Some(keyless) = resource.held_by(holding) {
+        return Ok((Outcome::AlreadyAssigned, Some(keyless)));
     }
     if let Some(refusal) = known.unoffered.get(resource) {
         return Err(refusal.clone());
@@ -454,7 +523,7 @@ fn add(
         resource.take(holding);
         return Err(Refusal::of(TOO_MANY_KIND));
     }
-    Ok(Outcome::Assigned)
+    Ok((Outcome::Assigned, resource.held_by(holding)))
 }
 
 fn remove(
@@ -462,18 +531,19 @@ fn remove(
     Target::Node(node): &Target,
     held: &mut BTreeMap<String, Held>,
     known: &Known,
-) -> Result<Outcome, Refusal> {
+) -> Done {
     if !known.paired.contains(node) {
         return Err(Refusal::of(NO_NODE_KIND));
     }
-    let removed = held
-        .get_mut(node)
-        .is_some_and(|holding| resource.take(holding));
-    Ok(if removed {
-        Outcome::Removed
-    } else {
-        Outcome::NotAssigned
-    })
+    Ok(
+        match held
+            .get_mut(node)
+            .and_then(|holding| resource.take(holding))
+        {
+            Some(keyless) => (Outcome::Removed, Some(keyless)),
+            None => (Outcome::NotAssigned, None),
+        },
+    )
 }
 
 fn audit(principal: &Principal, results: &[NodeOutcome]) {
@@ -490,7 +560,7 @@ fn audit(principal: &Principal, results: &[NodeOutcome]) {
                 node = %result.node,
                 provider = %account.provider,
                 account = %account.account,
-                keyless = account.keyless,
+                keyless = result.keyless,
                 change,
                 "changed which hub accounts a node may use"
             ),
@@ -499,7 +569,7 @@ fn audit(principal: &Principal, results: &[NodeOutcome]) {
                 node = %result.node,
                 class = endpoint.class.as_str(),
                 endpoint = %endpoint.name,
-                keyless = endpoint.keyless,
+                keyless = result.keyless,
                 change,
                 "changed which hub model endpoints a node may use"
             ),

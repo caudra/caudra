@@ -3,15 +3,17 @@
 //! what a removal takes with it.
 
 use std::env;
+use std::fs;
 use std::slice;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
 use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
-use caudra_config::providers::ProvidersFile;
+use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::control::{LeaseOutcome, REFUSED_TAKEN};
 use caudra_providers::accounts::hub::HubCredentials;
 use caudra_storage::auth::save_embedding_credentials;
+use caudra_storage::paths::config_dir_path;
 use http::header::IF_MATCH;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -25,6 +27,7 @@ use super::hub_accounts::{
 use super::{KIND_FIELD, Rig, TestNode, eventually, now_ms};
 use crate::link::LinkHub;
 use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, Pause, lend, tenures};
+use crate::link::hub_assignments::{MAX_NAME_BYTES, MAX_TARGETS, TOO_LONG, TOO_MANY_TARGETS};
 use crate::test_logs::capture_logs;
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
 
@@ -58,6 +61,11 @@ const EMBEDDING_URL: &str = "https://bulk-embed.example.com/v1";
 const EMBEDDING_MODEL: &str = "bulk-1";
 const EMBEDDING_KEY: &str = "sk-canary-bulk-embedding-key";
 const EMBEDDINGS: &str = "embeddings";
+const ERROR_FIELD: &str = "error";
+const KEYLESS_FIELD: &str = "keyless";
+const KEYLESS_AUDITED: &str = "keyless=true";
+const REMOVAL_TEST: &str = "link::tests::hub_assignments::a_removal_reads_nothing_the_hub_offers";
+const UNREADABLE_PROVIDERS: &str = "[providers.broken\n";
 
 fn assignments(rig: &Rig) -> Reply {
     let reply = rig.send(Method::GET, PATH, None);
@@ -357,6 +365,9 @@ fn each_node_gets_its_own_outcome() {
 #[test_case(json!([]) ; "no_change")]
 #[test_case(json!([{ "resource": { "kind": "account", "provider": WORK, "account": WORK }, "add": [{ "node": NOBODY }], "remove": [{ "node": NOBODY }] }]) ; "a_node_added_and_removed")]
 #[test_case(json!([{ "resource": { "kind": "account", "provider": WORK, "account": WORK } }, { "resource": { "kind": "account", "provider": WORK, "account": WORK } }]) ; "a_resource_twice")]
+#[test_case(json!([{ "resource": embedding(true), "add": [{ "node": NOBODY }] }, { "resource": embedding(false), "remove": [{ "node": WORK }] }]) ; "an_endpoint_with_and_without_its_key")]
+#[test_case(json!([{ "resource": embedding(false), "add": [{ "node": NOBODY }, { "node": NOBODY }] }]) ; "a_node_added_twice")]
+#[test_case(json!([{ "resource": embedding(false), "remove": [{ "node": NOBODY }, { "node": NOBODY }] }]) ; "a_node_removed_twice")]
 #[test_case(json!([{ "resource": { "kind": "account", "provider": WORK, "account": WORK }, "add": [{ "label": WORK }] }]) ; "a_target_this_hub_does_not_know")]
 fn a_change_the_hub_cannot_read_is_refused(changes: Value) {
     let rig = Rig::start();
@@ -365,6 +376,54 @@ fn a_change_the_hub_cannot_read_is_refused(changes: Value) {
 
     assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
     assert_eq!(body(&refused)[KIND_FIELD], INVALID_BODY);
+}
+
+/// A change past a bound is refused whole, and the answer names the bound.
+#[test_case(json!([{ "resource": account(&"p".repeat(MAX_NAME_BYTES + 1), WORK), "add": nodes(&[NOBODY]) }]), TOO_LONG ; "a_long_provider")]
+#[test_case(json!([{ "resource": { "kind": "endpoint", "class": EMBEDDINGS, "name": "e".repeat(MAX_NAME_BYTES + 1) }, "remove": nodes(&[NOBODY]) }]), TOO_LONG ; "a_long_endpoint_name")]
+#[test_case(json!([{ "resource": account(KEY_PROVIDER, SPARE), "remove": nodes(&[&"n".repeat(MAX_NAME_BYTES + 1)]) }]), TOO_LONG ; "a_long_node_id")]
+#[test_case(json!([{ "resource": account(KEY_PROVIDER, SPARE), "remove": (0..=MAX_TARGETS).map(|index| json!({ "node": index.to_string() })).collect::<Value>() }]), TOO_MANY_TARGETS ; "too_many_nodes")]
+fn a_change_past_a_bound_names_it(changes: Value, error: &str) {
+    let rig = Rig::start();
+
+    let refused = change(&rig, Some(&etag(&assignments(&rig))), changes);
+
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(body(&refused)[KIND_FIELD], INVALID_BODY);
+    assert_eq!(body(&refused)[ERROR_FIELD], error);
+}
+
+/// A change that only takes resources off reads nothing the hub offers, so
+/// a `providers.toml` the hub cannot read stops additions alone.
+#[test]
+fn a_removal_reads_nothing_the_hub_offers() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(REMOVAL_TEST, &[]);
+        return;
+    }
+    let linked = managed(TestNode::local(Arc::default()));
+    vault(&linked.rig);
+    give_work(&linked.rig, &linked.id);
+    let config = config_dir_path().unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join(PROVIDERS_FILE), UNREADABLE_PROVIDERS).unwrap();
+
+    let taken = take_work(&linked.rig, &linked.id);
+    let given = change(
+        &linked.rig,
+        Some(&etag(&taken)),
+        json!([{ "resource": account(SUBSCRIPTION_PROVIDER, WORK), "add": nodes(&[&linked.id]) }]),
+    );
+
+    assert_eq!(outcomes(&taken), [outcome(&linked.id, REMOVED, None)]);
+    assert_eq!(holding(&taken, &linked.id)["accounts"], json!([]));
+    assert_eq!(
+        given.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        given.body
+    );
+    println!("{OWN_CONFIG_DONE}");
 }
 
 /// Taking an account off one node withdraws its lease and forgets its
@@ -459,7 +518,8 @@ fn a_keyless_assignment_stays_keyless_and_a_known_refusal_is_answered() {
 }
 
 /// An endpoint given without its key stays so once the hub saves a key
-/// for it, whichever way a later change names it, until it is taken off.
+/// for it, whichever way a later change names it, until it is taken off,
+/// and each answer and audit line says it is held without its key.
 #[test]
 fn an_endpoint_lent_without_its_key_stays_keyless() {
     if env::var_os(OWN_CONFIG_ENV).is_none() {
@@ -505,12 +565,17 @@ fn an_endpoint_lent_without_its_key_stays_keyless() {
     );
     assert_eq!(outcomes(&taken), [outcome(&linked.id, REMOVED, None)]);
     assert_eq!(holding(&taken, &linked.id)["endpoints"], json!([]));
+    for answered in [&given, &keyed, &taken] {
+        assert_eq!(body(answered)[RESULTS_FIELD][0][KEYLESS_FIELD], true);
+    }
     let text = logs.text();
-    assert_eq!(
-        text.lines()
-            .filter(|line| line.contains(ENDPOINT_LINE))
-            .count(),
-        2,
+    let audited: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(ENDPOINT_LINE))
+        .collect();
+    assert_eq!(audited.len(), 2, "{text}");
+    assert!(
+        audited.iter().all(|line| line.contains(KEYLESS_AUDITED)),
         "{text}"
     );
     for secret in [EMBEDDING_KEY, EMBEDDING_URL] {

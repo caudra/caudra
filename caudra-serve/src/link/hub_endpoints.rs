@@ -87,6 +87,7 @@ struct Exported {
 /// What the hub may lend of each of its own decision and embedding
 /// endpoints, read from `providers.toml` as written, so no reference is
 /// ever expanded.
+#[derive(Default)]
 pub(super) struct EndpointExports(BTreeMap<(ModelClass, String), Exported>);
 
 impl EndpointExports {

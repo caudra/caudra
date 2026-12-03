@@ -162,6 +162,7 @@ fn save_new(slug: &str, definition: &ProviderDef) -> Result<(), NotAdded> {
 /// What the hub may tell a node of each of its own custom providers, read
 /// from `providers.toml` as written, so no reference is ever expanded: the
 /// definition, or the code that says why none may leave the hub.
+#[derive(Default)]
 pub(super) struct Exports(BTreeMap<String, Result<HubProvider, &'static str>>);
 
 impl Exports {
