@@ -24,7 +24,7 @@ import {
   without,
   type Ctx,
 } from "@/chat/machine/ctx"
-import { letGoHandedOver } from "@/chat/machine/asks"
+import { letGoHandedOver } from "@/chat/machine/handover"
 import { kick, NOT_CONNECTED, reconnectNode } from "@/chat/machine/links"
 import { dropOutbox } from "@/chat/machine/outbox"
 import { routable } from "@/chat/machine/sockets"

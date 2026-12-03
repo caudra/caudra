@@ -801,15 +801,16 @@ impl DomViewer {
         self.attached.as_ref()?.copy.as_ref()?.recorder.caller()
     }
 
-    /// Whether `input` may reach the tab: a pointer passing over it or scrolling it claims
-    /// nothing, and anything else makes the tab the user's.
+    /// Whether `input` may reach the tab: none while the agent controls it, and otherwise a
+    /// pointer passing over it or scrolling it claims nothing, and anything else makes the tab
+    /// the user's.
     async fn may_input(&self, input: &DomInputKind) -> bool {
         let session = self.attached.as_ref().map(|attached| &attached.session);
         match viewer::passes_over(input) {
             true => self
                 .tab()
                 .is_some_and(|tab| self.browser.owner(tab) != Some(Owner::Agent)),
-            false => viewer::claim(&self.browser, session).await.is_some(),
+            false => viewer::claim_input(&self.browser, session).await.is_some(),
         }
     }
 

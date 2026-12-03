@@ -1326,7 +1326,7 @@ impl Projects {
         self.browsers = Arc::new(
             Browsers::new(&self.storage)
                 .configured(config.executable, cache, config.allow_unsandboxed)
-                .filtering(config.filter_lists)
+                .filtering(config.filter_lists.unwrap_or_default())
                 .extending(config.extensions)
                 .identifying(config.user_agent.unwrap_or_default())
                 .telling(self.changes.clone()),

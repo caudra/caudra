@@ -19,6 +19,7 @@ pub const EASYLIST: &str = "easylist";
 pub const EASYPRIVACY: &str = "easyprivacy";
 const EASYLIST_URL: &str = "https://easylist.to/easylist/easylist.txt";
 const EASYPRIVACY_URL: &str = "https://easylist.to/easylist/easyprivacy.txt";
+const DEFAULT_FILTER_LISTS: [FilterList; 2] = [FilterList::EasyList, FilterList::EasyPrivacy];
 const HTTP: &str = "http";
 const HTTPS: &str = "https";
 pub const FILTER_LIST_INVALID: &str =
@@ -130,14 +131,15 @@ pub struct BrowserConfig {
         choices = ["auto", "decisions", "agent"]
     )]
     pub driver: Option<BrowserDriver>,
+    #[serde(default)]
     #[config(
-        default = Vec::new(),
+        default = Some(DEFAULT_FILTER_LISTS.to_vec()),
         ty = "string[]",
-        default_doc = "[]",
+        default_doc = "[\"easylist\", \"easyprivacy\"]",
         secret,
-        desc = "Filter lists that block ads and trackers in each project's own browser profile and in each new named profile. Each entry is `easylist`, `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the absolute path of one on this machine. Downloaded lists refresh every 24 hours. Filters never block the page a tab navigates to, only what the page loads. A named profile keeps the lists it was made with until `caudra browser profile filters` changes them"
+        desc = "Filter lists that block ads and trackers in each project's own browser profile and in each new named profile. Each entry is `easylist`, `easyprivacy`, the http(s) URL of a list in Adblock Plus syntax, or the absolute path of one on this machine. `[]` blocks nothing. Downloaded lists refresh every 24 hours. Filters never block the page a tab navigates to, only what the page loads. A named profile keeps the lists it was made with until `caudra browser profile filters` changes them"
     )]
-    pub filter_lists: Vec<FilterList>,
+    pub filter_lists: Option<Vec<FilterList>>,
     #[config(
         default = Vec::new(),
         ty = "string[]",
@@ -158,6 +160,8 @@ pub struct BrowserConfig {
 impl BrowserConfig {
     pub(crate) fn from_file(mut file: Self) -> Self {
         file.driver.get_or_insert_default();
+        file.filter_lists
+            .get_or_insert_with(|| DEFAULT_FILTER_LISTS.to_vec());
         file.user_agent.get_or_insert_default();
         file
     }
@@ -168,9 +172,7 @@ impl BrowserConfig {
         }
         self.allow_unsandboxed |= overlay.allow_unsandboxed;
         self.driver = overlay.driver.or(self.driver);
-        if !overlay.filter_lists.is_empty() {
-            self.filter_lists = overlay.filter_lists;
-        }
+        self.filter_lists = overlay.filter_lists.or(self.filter_lists.take());
         if !overlay.extensions.is_empty() {
             self.extensions = overlay.extensions;
         }
@@ -231,11 +233,35 @@ mod tests {
 
         assert_eq!(
             config.filter_lists,
-            [
+            Some(vec![
                 FilterList::EasyPrivacy,
                 FilterList::Url(Url::parse(LIST_URL).unwrap())
-            ]
+            ])
         );
+    }
+
+    #[test_case("", Some(vec![FilterList::EasyList, FilterList::EasyPrivacy]) ; "unnamed_blocks_ads_and_trackers")]
+    #[test_case("filter_lists = []", Some(Vec::new()) ; "empty_blocks_nothing")]
+    fn a_file_without_filter_lists_gets_easylist_and_easyprivacy(
+        table: &str,
+        expected: Option<Vec<FilterList>>,
+    ) {
+        let config = BrowserConfig::from_file(toml::from_str(table).unwrap());
+
+        assert_eq!(config.filter_lists, expected);
+    }
+
+    #[test_case("filter_lists = []", Some(Vec::new()) ; "named_empty_wins")]
+    #[test_case("", Some(vec![FilterList::EasyPrivacy]) ; "unnamed_keeps_the_earlier")]
+    fn a_later_layer_sets_the_filter_lists_only_when_it_names_them(
+        overlay: &str,
+        expected: Option<Vec<FilterList>>,
+    ) {
+        let mut config: BrowserConfig = toml::from_str("filter_lists = [\"easyprivacy\"]").unwrap();
+
+        config.merge(toml::from_str(overlay).unwrap());
+
+        assert_eq!(config.filter_lists, expected);
     }
 
     #[test_case("driver = \"auto\"", Some(BrowserDriver::Auto) ; "named_default_wins")]

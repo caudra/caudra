@@ -35,8 +35,8 @@ use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
 use crate::profile::ProfileLock;
 use crate::wire::{
-    ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry, Owner, Picker,
-    ServerMessage, TabSummary, UploadFile,
+    BlockedRequest, ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry,
+    Owner, Picker, ServerMessage, TabSummary, UploadFile,
 };
 
 /// Console entries and requests kept per tab.
@@ -58,6 +58,9 @@ const CAPTURE: &str = "Page.captureScreenshot";
 /// How long the tab list waits after a blocked request before it tells of the new count, so a
 /// page that loads many blocked requests tells once.
 const BLOCKED_TELL_AFTER: Duration = Duration::from_millis(250);
+/// How many blocked requests a tab keeps to show, the latest.
+const MAX_BLOCKED_KEPT: usize = 100;
+const MAX_BLOCKED_URL_CHARS: usize = 2048;
 const HTTP_OK: u16 = 200;
 /// How long a capture may take. Chromium never answers one that a main-frame navigation overtakes,
 /// and a navigation that started just before it can hide that from the tab's events.
@@ -91,6 +94,7 @@ const ALLOW_AND_NAME: &str = "allowAndName";
 /// Ended holds a tab keeps until their waiters hear how they ended.
 const MAX_ENDED_HOLDS: usize = 4;
 const HOLD_PREFIX: &str = "hld_";
+const AGENT_CONTROLS: &str = "the agent controls this tab; take it over first";
 const PICK_SCRIPT: &str = "function(index) { const select = document.activeElement; if (!(select instanceof HTMLSelectElement)) return false; select.selectedIndex = index; select.dispatchEvent(new Event('input', { bubbles: true })); select.dispatchEvent(new Event('change', { bubbles: true })); return true; }";
 
 /// The browser context a tab's cookies and storage live in.
@@ -198,6 +202,8 @@ pub(crate) struct Tab {
     pub(crate) codrive: CoDrive,
     /// Requests its policies blocked since the main frame last navigated.
     blocked: u64,
+    /// The latest [`MAX_BLOCKED_KEPT`] of them, oldest first.
+    blocked_requests: VecDeque<BlockedRequest>,
     /// Whether its requests pause for its policies.
     intercepting: bool,
     /// The session whose agent last claimed or drove the tab, which waits for it once the user
@@ -264,6 +270,7 @@ impl Tab {
             frames: HashSet::new(),
             codrive: CoDrive::default(),
             blocked: 0,
+            blocked_requests: VecDeque::new(),
             intercepting: false,
             last_agent_session: None,
             holds: Vec::new(),
@@ -1036,6 +1043,12 @@ impl Browser {
         locked(&self.registry).tab(id).map(|tab| tab.owner)
     }
 
+    /// The latest requests `id`'s policies blocked since its page loaded, oldest first.
+    pub fn blocked_requests(&self, id: &str) -> Vec<BlockedRequest> {
+        self.with_tab(id, |tab| tab.blocked_requests.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Makes `id` the user's, from the agent too, whose session then waits for it in place of any
     /// approval it waited for: `None` when the tab is gone.
     pub fn take_over(&self, id: &str) -> Option<Taken> {
@@ -1177,6 +1190,25 @@ impl Browser {
         let taken = self
             .take_over(id)
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        Self::after_action(taken).await
+    }
+
+    /// Lets input the user gave `id`'s page reach it, which makes a tab no one controls the
+    /// user's but never takes one from the agent: only an explicit take-over does that.
+    pub(crate) async fn claim_for_input(&self, id: &str) -> Result<(), BrowserError> {
+        let taken = self
+            .take_over_for_input(id)
+            .ok_or_else(|| refused(AGENT_CONTROLS))?;
+        Self::after_action(taken).await
+    }
+
+    /// [`Self::take_over`] for input the user gave `id`'s page: `None` when the agent controls
+    /// the tab, or it is gone.
+    pub(crate) fn take_over_for_input(&self, id: &str) -> Option<Taken> {
+        self.take_over_when(id, |tab| tab.owner != Owner::Agent)
+    }
+
+    async fn after_action(taken: Taken) -> Result<(), BrowserError> {
         time::timeout(FENCE_WAIT, taken.fence.lock())
             .await
             .map(drop)
@@ -1919,6 +1951,7 @@ impl Browser {
                     }
                     tabs_changed = tab.blocked > 0;
                     tab.blocked = 0;
+                    tab.blocked_requests.clear();
                 }
                 "Runtime.consoleAPICalled" => {
                     let text: Vec<String> = params["args"]
@@ -2096,7 +2129,7 @@ impl Browser {
     /// its session, and its requests with it.
     fn on_paused(self: &Arc<Self>, id: &str, params: &Value) {
         let mut registry = locked(&self.registry);
-        let blocked = {
+        let blocked: Option<BlockedRequest> = {
             let Some(tab) = registry.tab(id) else {
                 return;
             };
@@ -2112,7 +2145,7 @@ impl Browser {
                 Verdict::Allow => {
                     self.cdp
                         .notify("Fetch.continueRequest", request_id, Some(&tab.session));
-                    false
+                    None
                 }
                 Verdict::Block(reason) => {
                     tracing::debug!(tab = id, url = request.url, %reason, "blocked a request");
@@ -2120,12 +2153,22 @@ impl Browser {
                     failed["errorReason"] = json!(BLOCKED_BY_CLIENT);
                     self.cdp
                         .notify("Fetch.failRequest", failed, Some(&tab.session));
-                    true
+                    Some(BlockedRequest {
+                        url: request.url.chars().take(MAX_BLOCKED_URL_CHARS).collect(),
+                        resource: request.resource.to_owned(),
+                        reason: reason.into_owned(),
+                    })
                 }
             }
         };
-        if blocked && let Some(tab) = registry.tab_mut(id) {
+        if let Some(request) = blocked
+            && let Some(tab) = registry.tab_mut(id)
+        {
             tab.blocked += 1;
+            if tab.blocked_requests.len() == MAX_BLOCKED_KEPT {
+                tab.blocked_requests.pop_front();
+            }
+            tab.blocked_requests.push_back(request);
             drop(registry);
             self.tell_blocked_soon();
         }
