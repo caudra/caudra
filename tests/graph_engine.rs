@@ -5,13 +5,16 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use caudra_agent::code::graph::engine::memory_for;
-use caudra_agent::code::graph::protocol::{Answer, Find, Probe, Read, Window};
+use caudra_agent::code::graph::engine::{LIMITS, memory_for};
+use caudra_agent::code::graph::protocol::{
+    Answer, Find, Patch, PatchOp, Probe, Read, Stats, Window,
+};
 use caudra_agent::code::graph::{BUDGET, Graph, GraphError, Graphs, Options, Stop};
+use caudra_agent::engine::MEBIBYTE;
 use caudra_agent::engine::session::Launch;
-use serde_json::Map;
+use serde_json::{Map, json};
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
@@ -26,6 +29,22 @@ const SHORT_SECONDS: u64 = 1;
 const RUNAWAY: &str = "MATCH (a:Object), (b:Object), (c:Object), (d:Object) RETURN count(*)";
 const FIRST_FILE: &str = "first.cgraph";
 const SECOND_FILE: &str = "second.cgraph";
+/// A real research graph whose schema and sources the measured graphs grow from.
+const SEED: &str = include_str!("../caudra-graph/tests/fixtures/research-eu-ai-act.cgraph");
+const MEASURED_MEGABYTES: [usize; 4] = [1, 5, 10, 20];
+const MEGABYTE: usize = 1_000_000;
+const MEASURED_FILE: &str = "measured.cgraph";
+/// How many generated provisions are part of each one, which keeps `part_of` shallow.
+const FANOUT: usize = 8;
+const ROOT: &str = "o_cpt_I";
+const LABEL: &str = "label";
+const PATCHED_LABEL: &str = "CHAPTER I General provisions";
+const WRITER: &str = "import:measure";
+const RECORDED_AT: &str = "2026-12-02T10:24:34.476227Z";
+const PEAK_RESIDENT: &str = "VmHWM:";
+const DATA: &str = "VmData:";
+const PEAK_VIRTUAL: &str = "VmPeak:";
+const VIRTUAL: &str = "VmSize:";
 
 /// A graph of `objects` objects, each linked to the next, its first line naming it `name`.
 fn graph_text(name: &str, objects: usize) -> String {
@@ -177,4 +196,125 @@ fn a_small_budget_evicts_the_least_recently_used_engine() {
     assert_ne!(pid(&first), first_pid);
     assert!(!graphs.is_loaded(&second_path));
     assert_ne!(pid(&second), second_pid);
+}
+
+/// One generated provision as an object, its `part_of` link with evidence, and a dated claim.
+fn provision(index: usize) -> String {
+    let id = format!("o_g{index}");
+    let parent = match index {
+        0 => ROOT.to_owned(),
+        _ => format!("o_g{}", (index - 1) / FANOUT),
+    };
+    let exact =
+        format!("Article {index} Obligations of providers and deployers of high-risk AI systems");
+    [
+        json!({"kind": "object", "id": id, "label": exact, "recorded_at": RECORDED_AT, "recorded_by": WRITER, "types": ["t:local/Provision"]}),
+        json!({"kind": "link", "id": format!("l_g{index}"), "evidence": [{"selector": {"anchor": id, "exact": exact}, "source": "s_oj"}], "from": id, "recorded_at": RECORDED_AT, "recorded_by": WRITER, "status": "accepted", "to": parent, "type": "lt:research/part_of"}),
+        json!({"kind": "claim", "id": format!("c_g{index}"), "confidence": {"assessor": WRITER, "basis": "source", "level": "supported"}, "predicate": "p:local/date", "recorded_at": RECORDED_AT, "recorded_by": WRITER, "selector": {"anchor": id, "exact": "It shall apply from 2 August 2026."}, "source": "s_oj", "subject": id, "valid_from": "2024-08-01", "value": {"@type": "date", "@value": "2026-08-02"}}),
+    ]
+    .iter()
+    .map(|record| format!("{record}\n"))
+    .collect()
+}
+
+/// The seed graph grown with generated provisions to at most `bytes` bytes.
+fn graph_of_size(bytes: usize) -> String {
+    let mut text = SEED.to_owned();
+    for index in 0.. {
+        let next = provision(index);
+        if text.len() + next.len() > bytes {
+            break;
+        }
+        text.push_str(&next);
+    }
+    text
+}
+
+/// A field of `/proc/<pid>/status`, in MiB.
+fn status_mebibytes(status: &str, field: &str) -> u64 {
+    let kibibytes = status
+        .lines()
+        .find_map(|line| line.strip_prefix(field))
+        .and_then(|value| {
+            value
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap();
+    kibibytes * 1024 / MEBIBYTE
+}
+
+/// The engine's peak resident memory and peak data segment so far, in MiB. Linux keeps no peak of
+/// the data segment, which `RLIMIT_DATA` caps, so it is the peak address space less what is not
+/// data now.
+fn peaks(pid: u32) -> (u64, u64) {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let field = |name| status_mebibytes(&status, name);
+    (
+        field(PEAK_RESIDENT),
+        field(PEAK_VIRTUAL) - field(VIRTUAL) + field(DATA),
+    )
+}
+
+fn stats(graph: &Graph) -> Stats {
+    match read(graph, Read::Stats) {
+        Ok(Answer::Stats(stats)) => stats,
+        answered => panic!("no stats: {answered:?}"),
+    }
+}
+
+/// Loads and patches graphs of each measured size in the real engine and prints its peak resident
+/// memory, data segment and times, the numbers behind `MEMORY_FLOOR`, `MEMORY_PER_BYTE` and
+/// `BUDGET` (`adr/graph-documents.md` §10). Run it with
+/// `cargo nextest run -p caudra --test graph_engine --run-ignored only --no-capture`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_the_engine_on_large_graphs() {
+    println!(
+        "| MB | objects | links | claims | cap MiB | load ms | peak RSS MiB | peak data MiB | patch ms | peak RSS with patch MiB | peak data with patch MiB |"
+    );
+    for megabytes in MEASURED_MEGABYTES {
+        let directory = TempDir::new().unwrap();
+        let text = graph_of_size(megabytes * MEGABYTE);
+        let path = written(&directory, MEASURED_FILE, &text);
+        let graphs = Graphs::new(Options {
+            launch: Launch::Binary(PathBuf::from(BINARY)),
+            request: LIMITS.time,
+            ..Options::default()
+        });
+        let started = Instant::now();
+        let graph = open(&graphs, &path);
+        let engine = pid(&graph);
+        let loaded = started.elapsed();
+        let (loaded_resident, loaded_data) = peaks(engine);
+        let counts = stats(&graph);
+        let patch = Patch {
+            base: graph.sha256().to_owned(),
+            ops: vec![PatchOp::Upsert {
+                kind: None,
+                id: Some(ROOT.to_owned()),
+                fields: Map::from_iter([(LABEL.to_owned(), json!(PATCHED_LABEL))]),
+            }],
+            writer: WRITER.to_owned(),
+        };
+        let started = Instant::now();
+        smol::block_on(graph.patch(patch, never())).unwrap();
+        let patched = started.elapsed();
+        assert_eq!(pid(&graph), engine);
+        let (patched_resident, patched_data) = peaks(engine);
+        println!(
+            "| {:.1} | {} | {} | {} | {} | {} | {loaded_resident} | {loaded_data} | {} | {patched_resident} | {patched_data} |",
+            text.len() as f64 / MEGABYTE as f64,
+            counts.objects,
+            counts.links,
+            counts.claims,
+            memory_for(text.len() as u64) / MEBIBYTE,
+            loaded.as_millis(),
+            patched.as_millis(),
+        );
+    }
 }

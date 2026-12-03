@@ -45,14 +45,14 @@ use crate::engine::session::{Launch, Session, SessionLimits};
 use crate::engine::{self, MEBIBYTE, frame};
 
 /// The memory every resident engine may take together, counted by their caps. A graph at the
-/// 20 MB size cap takes about 736 MiB, so two of the largest fit, or many small ones.
+/// 20 MB size cap takes about 800 MiB, so two of the largest fit, or many small ones.
 pub const BUDGET: u64 = 2048 * MEBIBYTE;
 /// How long an engine stays loaded without a call.
 pub const IDLE_TIME: Duration = Duration::from_secs(10 * 60);
 /// How long a call waits for its graph's engine, or for room for it, before it is refused.
 pub const ADMISSION_TIME: Duration = Duration::from_secs(30);
-/// How long a load may take. A trial measured a 15 MB graph ready in 0.4 s from spawn
-/// (`adr/graph-documents.md` §7).
+/// How long a load may take. An optimized build had a 20 MB graph ready in 1.6 s from spawn on
+/// Linux (`adr/graph-documents.md` §10).
 pub const LOAD_TIME: Duration = Duration::from_secs(60);
 /// The CPU time an engine may spend, its load included, before the next call starts another.
 pub const LIFETIME_CPU: Duration = Duration::from_secs(10 * 60);

@@ -179,11 +179,9 @@ errors.
 - Queries have two deadline layers, Grafeo's cooperative timeout and then a kill. Grafeo's timeout
   covers only its executor, and it has no cancellation API, so the kill is needed.
 - The memory cap is `RLIMIT_DATA` on Linux and a mimalloc arena on macOS, sized from the file:
-  256 MiB plus 24 times the file size, capped at 1 GiB. The trial measured the engine's resident
-  memory at about 11 times the file size, mostly the parsed document. The factor doubles that
-  because a patch holds the old and new documents at once.
-- Loading measured 77, 382 and 4,378 ms until ready for 2.5, 14.9 and 150 MB files, without
-  mimalloc. Linux and macOS need measuring on the real engine before the caps are final.
+  192 MiB plus 32 times the file size, capped at 1 GiB. That is about 1.5 times the data segment
+  measured on Linux during a patch, which holds the old and new documents at once (§10). A 20 MB
+  graph gets about 800 MiB.
 - The registry keeps one engine per canonical path and reloads it when the file changes. Engines
   share a 2 GiB budget with at most 8 resident. Engines idle over 10 minutes go first, then the
   least recently used idle ones, and an engine with a call in flight is never evicted. A reaper
@@ -257,6 +255,27 @@ errors.
 | Web UX | A scripted walkthrough reached each answer in 2 to 5 clicks. Cytoscape drew focus views 2 to 8 times faster than Sigma on a CPU renderer. Human time to answer is unmeasured |
 | RDF | All 7 inputs round-tripped byte-identically, but only through embedded JSON literals |
 
+Engine memory and load time on Linux x86-64, measured by `measure_the_engine_on_large_graphs` in
+`tests/graph_engine.rs`. The graphs grow the EU AI Act fixture with provisions, each an object, a
+`part_of` link with evidence, and a dated claim. The build is `release-fast` with debug assertions.
+Load is spawn until the engine answers. Patch is one upsert, written and handed to the engine. Peak
+data is the data segment that `RLIMIT_DATA` caps, read as `VmPeak - VmSize + VmData`. Peak RSS is
+`VmHWM`.
+
+| File | Objects, links, claims | Load | Peak RSS, data after load | Patch | Peak RSS, data with patch | Cap |
+|---|---|---|---|---|---|---|
+| 1.0 MB | 1,117, 1,136, 921 | 84 ms | 57, 118 MiB | 343 ms | 66, 126 MiB | 222 MiB |
+| 5.0 MB | 5,288, 5,307, 5,092 | 350 ms | 109, 183 MiB | 1.3 s | 150, 230 MiB | 344 MiB |
+| 10.0 MB | 10,497, 10,516, 10,301 | 780 ms | 172, 242 MiB | 2.3 s | 255, 302 MiB | 497 MiB |
+| 20.0 MB | 20,817, 20,836, 20,621 | 1.6 s | 286, 353 MiB | 5.5 s | 454, 530 MiB | 802 MiB |
+
+- Peak data with a patch fits about 105 MiB plus 22 bytes per byte of file. The cap is 192 MiB plus
+  32 bytes per byte, 1.5 to 1.8 times each measured peak.
+- Two engines at the 20 MB size cap take 1.6 GiB of the 2 GiB budget.
+- A debug build peaked at the same data segment and passed under the same caps, but took 4 to
+  9 s to load 20 MB and 21 to 24 s to patch it.
+- macOS is unmeasured. Its cap is a mimalloc arena rather than `RLIMIT_DATA`.
+
 ## 11. Open work
 
 Before v1 ships:
@@ -264,7 +283,7 @@ Before v1 ships:
 - `propose`, `resolve` and the review queue.
 - Re-test GQL plus the typed layer against GQL alone on held-out schemas, with a weaker model and
   repeated runs.
-- Measure the engine's memory and load time on Linux and macOS.
+- Measure the engine's memory and load time on macOS.
 - Keyboard and screen-reader completion of the web tasks, and a phone-width layout.
 
 After v1 ships:
