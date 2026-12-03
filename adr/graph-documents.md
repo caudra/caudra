@@ -186,7 +186,8 @@ errors.
   mimalloc. Linux and macOS need measuring on the real engine before the caps are final.
 - The registry keeps one engine per canonical path and reloads it when the file changes. Engines
   share a 2 GiB budget with at most 8 resident. Engines idle over 10 minutes go first, then the
-  least recently used idle ones, and an engine with a call in flight is never evicted.
+  least recently used idle ones, and an engine with a call in flight is never evicted. A reaper
+  task ends engines as they pass the idle time, without waiting for the next call.
 - BM25 search builds eagerly, in a second Grafeo database so search text never appears in GQL.
   Vector search builds lazily in a one-shot child, and answers "index building" until ready.
 
@@ -256,8 +257,7 @@ Before v1 ships:
 - Re-test GQL plus the typed layer against GQL alone on held-out schemas, with a weaker model and
   repeated runs.
 - Measure the engine's memory and load time on Linux and macOS.
-- A timer for idle eviction, a file lock on patch, and a cheaper timeline than one rebuild per
-  read.
+- A file lock on patch, and a cheaper timeline than one rebuild per read.
 - Keyboard and screen-reader completion of the web tasks, and a phone-width layout.
 - `code` tool fixes: empty collections never undefined, typed empty-array hints, `mcp.graph.x`
   corrected to `graph.x`, and a call-budget error that suggests batching.

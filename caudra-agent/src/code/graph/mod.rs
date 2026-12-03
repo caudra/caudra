@@ -24,7 +24,7 @@ use thiserror::Error;
 pub use output::{GraphAction, GraphOutput, GraphSize};
 pub use registry::{
     ADMISSION_TIME, BUDGET, Clock, Graph, Graphs, IDLE_TIME, LIFETIME_CPU, LOAD_TIME, Options,
-    Stop, SystemClock,
+    Sleep, Stop, SystemClock,
 };
 
 use crate::permissions::hex_encode;

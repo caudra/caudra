@@ -51,12 +51,12 @@ fn written(directory: &TempDir, name: &str, text: &str) -> PathBuf {
 }
 
 fn registry(budget: u64) -> Arc<Graphs> {
-    Arc::new(Graphs::new(Options {
+    Graphs::new(Options {
         launch: Launch::Binary(PathBuf::from(BINARY)),
         budget,
         request: REQUEST,
         ..Options::default()
-    }))
+    })
 }
 
 fn never() -> Stop {

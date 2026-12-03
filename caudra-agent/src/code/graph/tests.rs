@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use event_listener::Event;
 use serde_json::{Map, Value as Json, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -29,6 +30,9 @@ const GRAPH_FILE: &str = "people.cgraph";
 const OTHER_FILE: &str = "other.cgraph";
 const PADDING_BYTES: usize = 4 * 1024;
 const PADDED_OBJECTS: usize = 150;
+const TICK: Duration = Duration::from_secs(1);
+/// How long a test waits for the reaper to act on a clock it moved.
+const REAPER_WAIT: Duration = Duration::from_secs(30);
 /// People, two `Person` types, and what was known about Ada before and after June 2025.
 pub(super) const GRAPH: &str = r#"{"cgraph":0,"id":"people"}
 {"kind":"type","id":"t:local/Person","label":"Person","recorded_at":"2025-01-01T00:00:00Z","recorded_by":"user"}
@@ -239,27 +243,50 @@ fn memory_grows_with_the_file_up_to_the_engines_cap() {
 }
 
 /// A clock that moves only when a test moves it.
-struct FakeClock(Mutex<Instant>);
+struct FakeClock {
+    now: Mutex<Instant>,
+    moved: Event,
+}
 
 impl FakeClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: Mutex::new(Instant::now()),
+            moved: Event::new(),
+        })
+    }
+
     fn advance(&self, by: Duration) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) += by;
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) += by;
+        self.moved.notify(usize::MAX);
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> Instant {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Sleep<'_> {
+        Box::pin(async move {
+            loop {
+                let moved = self.moved.listen();
+                if self.now() >= deadline {
+                    return;
+                }
+                moved.await;
+            }
+        })
     }
 }
 
 fn registry(budget: u64, clock: Arc<FakeClock>) -> Arc<Graphs> {
-    Arc::new(Graphs::new(Options {
+    Graphs::new(Options {
         launch: Launch::InProcess,
         budget,
         clock,
         ..Options::default()
-    }))
+    })
 }
 
 fn graph_file(directory: &TempDir, name: &str, text: &str) -> PathBuf {
@@ -323,7 +350,7 @@ fn survey(graph: &Graph) -> Vec<Answer> {
 fn a_patched_engine_answers_as_one_loaded_from_the_written_file() {
     let directory = TempDir::new().unwrap();
     let path = graph_file(&directory, GRAPH_FILE, GRAPH);
-    let clock = Arc::new(FakeClock(Mutex::new(Instant::now())));
+    let clock = FakeClock::new();
     let graphs = registry(BUDGET, clock.clone());
     let graph = smol::block_on(graphs.open(&path)).unwrap();
     let base = stats(&graph).unwrap().sha256;
@@ -353,7 +380,7 @@ fn a_patched_engine_answers_as_one_loaded_from_the_written_file() {
 fn a_patch_from_an_old_base_is_refused_with_the_current_one() {
     let directory = TempDir::new().unwrap();
     let path = graph_file(&directory, GRAPH_FILE, GRAPH);
-    let graphs = registry(BUDGET, Arc::new(FakeClock(Mutex::new(Instant::now()))));
+    let graphs = registry(BUDGET, FakeClock::new());
     let graph = smol::block_on(graphs.open(&path)).unwrap();
     let base = graph.sha256().to_owned();
     let first = patch(
@@ -385,7 +412,7 @@ fn a_patch_that_breaks_a_rule_is_refused_and_writes_nothing(
 ) {
     let directory = TempDir::new().unwrap();
     let path = graph_file(&directory, GRAPH_FILE, GRAPH);
-    let graphs = registry(BUDGET, Arc::new(FakeClock(Mutex::new(Instant::now()))));
+    let graphs = registry(BUDGET, FakeClock::new());
     let graph = smol::block_on(graphs.open(&path)).unwrap();
     assert_eq!(patch(&graph, graph.sha256(), ops), Err(refused));
     assert_eq!(fs::read_to_string(&path).unwrap(), GRAPH);
@@ -395,7 +422,7 @@ fn a_patch_that_breaks_a_rule_is_refused_and_writes_nothing(
 fn a_patch_leaving_a_dangling_link_is_refused_as_invalid() {
     let directory = TempDir::new().unwrap();
     let path = graph_file(&directory, GRAPH_FILE, GRAPH);
-    let graphs = registry(BUDGET, Arc::new(FakeClock(Mutex::new(Instant::now()))));
+    let graphs = registry(BUDGET, FakeClock::new());
     let graph = smol::block_on(graphs.open(&path)).unwrap();
     let ops = vec![PatchOp::Remove {
         id: ACME.to_owned(),
@@ -410,7 +437,7 @@ fn a_patch_leaving_a_dangling_link_is_refused_as_invalid() {
 fn a_file_changed_on_disk_is_loaded_again_once_opened_again() {
     let directory = TempDir::new().unwrap();
     let path = graph_file(&directory, GRAPH_FILE, GRAPH);
-    let graphs = registry(BUDGET, Arc::new(FakeClock(Mutex::new(Instant::now()))));
+    let graphs = registry(BUDGET, FakeClock::new());
     let graph = smol::block_on(graphs.open(&path)).unwrap();
     let before = stats(&graph).unwrap();
     let changed = GRAPH.replace("\"Bob\"", "\"Robert\"");
@@ -423,20 +450,25 @@ fn a_file_changed_on_disk_is_loaded_again_once_opened_again() {
 }
 
 #[test]
-fn an_engine_idle_past_the_idle_time_is_ended() {
+fn an_engine_idle_past_the_idle_time_is_ended_without_a_call() {
     let directory = TempDir::new().unwrap();
     let path = graph_file(&directory, GRAPH_FILE, GRAPH);
-    let clock = Arc::new(FakeClock(Mutex::new(Instant::now())));
+    let clock = FakeClock::new();
     let graphs = registry(BUDGET, clock.clone());
     let graph = smol::block_on(graphs.open(&path)).unwrap();
     stats(&graph).unwrap();
-    graphs.sweep();
-    assert!(graphs.is_loaded(&path));
-    clock.advance(IDLE_TIME);
-    graphs.sweep();
-    assert!(!graphs.is_loaded(&path));
+    clock.advance(IDLE_TIME - TICK);
+    assert!(!graphs.ended_within(&path, Duration::ZERO));
+    clock.advance(TICK);
+    assert!(graphs.ended_within(&path, REAPER_WAIT));
     stats(&graph).unwrap();
     assert!(graphs.is_loaded(&path));
+}
+
+#[test]
+fn the_reaper_keeps_no_registry_alive() {
+    let graphs = Arc::downgrade(&registry(BUDGET, FakeClock::new()));
+    assert!(graphs.upgrade().is_none());
 }
 
 #[test]
@@ -444,12 +476,12 @@ fn the_least_recently_used_engine_makes_room_for_another() {
     let directory = TempDir::new().unwrap();
     let first = graph_file(&directory, GRAPH_FILE, GRAPH);
     let second = graph_file(&directory, OTHER_FILE, GRAPH);
-    let clock = Arc::new(FakeClock(Mutex::new(Instant::now())));
+    let clock = FakeClock::new();
     let graphs = registry(memory_for(GRAPH.len() as u64), clock.clone());
     let one = smol::block_on(graphs.open(&first)).unwrap();
     let other = smol::block_on(graphs.open(&second)).unwrap();
     stats(&one).unwrap();
-    clock.advance(Duration::from_secs(1));
+    clock.advance(TICK);
     stats(&other).unwrap();
     assert!(!graphs.is_loaded(&first));
     assert!(graphs.is_loaded(&second));

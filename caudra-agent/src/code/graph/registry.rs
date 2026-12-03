@@ -8,7 +8,8 @@
 //! least recently used idle ones, and a call that still finds no room waits, within the
 //! admission time and until cancelled, for a call in flight to end, else is refused as
 //! [`GraphError::Busy`]. An engine with a call in flight is never evicted, and a graph has one
-//! call in flight at a time, so concurrent calls on one graph share one load.
+//! call in flight at a time, so concurrent calls on one graph share one load. A reaper task ends
+//! idle engines without waiting for a call, and stops once its registry is dropped.
 //!
 //! No lock is held across I/O: a call takes its graph's session out of the registry, runs it,
 //! and gives it back.
@@ -16,16 +17,21 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::mem;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use caudra_files::fs::confined::MAX_GRAPH_BYTES;
 use caudra_graph::{Instant as Moment, SIZE_CAP_BYTES, check_limits};
+use futures_lite::FutureExt;
+use smol::Timer;
+use smol::channel::{self, Receiver, Sender};
 use tracing::{info, warn};
 
 use super::engine::{GraphEngine, LIMITS, MAX_ENGINES, memory_for};
@@ -56,14 +62,18 @@ const _: () = assert!(
     "a graph read from a commit must be held to the cap the engine opens"
 );
 
-static SHARED: LazyLock<Arc<Graphs>> = LazyLock::new(|| Arc::new(Graphs::new(Options::default())));
+static SHARED: LazyLock<Arc<Graphs>> = LazyLock::new(|| Graphs::new(Options::default()));
 
 /// Answers true once the caller no longer wants the answer.
 pub type Stop = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// The time eviction reads, which tests set themselves.
+pub type Sleep<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// The time eviction reads and the reaper waits on, which tests set themselves.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
+    /// Resolves once this clock reaches `deadline`.
+    fn sleep_until(&self, deadline: Instant) -> Sleep<'_>;
 }
 
 pub struct SystemClock;
@@ -71,6 +81,12 @@ pub struct SystemClock;
 impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant::now()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Sleep<'_> {
+        Box::pin(async move {
+            Timer::at(deadline).await;
+        })
     }
 }
 
@@ -113,8 +129,10 @@ fn default_launch() -> Launch {
 pub struct Graphs {
     options: Options,
     residents: Mutex<Residents>,
-    /// Signalled whenever a call gives a session back.
+    /// Signalled whenever a call gives a session back or the reaper sweeps.
     returned: Condvar,
+    /// Wakes the reaper to look again; dropping it ends the reaper.
+    wake: Sender<()>,
 }
 
 #[derive(Default)]
@@ -177,12 +195,17 @@ impl Graphs {
         Arc::clone(&SHARED)
     }
 
-    pub fn new(options: Options) -> Self {
-        Self {
+    pub fn new(options: Options) -> Arc<Self> {
+        let (wake, wakes) = channel::bounded(1);
+        let clock = Arc::clone(&options.clock);
+        let graphs = Arc::new(Self {
             options,
             residents: Mutex::new(Residents::default()),
             returned: Condvar::new(),
-        }
+            wake,
+        });
+        smol::spawn(reap(Arc::downgrade(&graphs), clock, wakes)).detach();
+        graphs
     }
 
     /// The graph file at `path`, reloaded when its bytes changed since it was last opened.
@@ -192,10 +215,35 @@ impl Graphs {
         smol::unblock(move || graphs.open_now(&path)).await
     }
 
-    /// Ends every engine idle past the idle time.
-    pub fn sweep(&self) {
+    /// Ends every engine idle past the idle time, and answers when the next loaded one will be.
+    fn sweep(&self) -> Option<Instant> {
         let now = self.options.clock.now();
-        self.lock().sweep(now, self.options.idle);
+        let next = self.lock().sweep(now, self.options.idle);
+        self.returned.notify_all();
+        next
+    }
+
+    /// Whether the engine for the graph at `path` ended within `time`.
+    #[cfg(test)]
+    pub(super) fn ended_within(&self, path: &Path, time: Duration) -> bool {
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let deadline = Instant::now() + time;
+        let mut residents = self.lock();
+        loop {
+            let loaded = residents
+                .graphs
+                .get(&path)
+                .is_some_and(|resident| resident.reserved > 0);
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !loaded || left.is_zero() {
+                return !loaded;
+            }
+            residents = self
+                .returned
+                .wait_timeout(residents, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
     }
 
     /// Whether an engine for the graph at `path` is loaded and idle.
@@ -371,6 +419,7 @@ impl Graphs {
         }
         drop(residents);
         self.returned.notify_all();
+        let _ = self.wake.try_send(());
     }
 
     /// Writes `patch` to the file, then moves the engine to it when one is loaded: an engine
@@ -536,21 +585,24 @@ impl Residents {
         }
     }
 
-    fn sweep(&mut self, now: Instant, idle: Duration) {
+    /// Ends every engine idle since `now - idle`, and answers when the next loaded one will be.
+    fn sweep(&mut self, now: Instant, idle: Duration) -> Option<Instant> {
+        let idles = |resident: &Resident| {
+            (resident.session.is_some() && resident.reserved > 0)
+                .then_some(resident.used)
+                .and_then(|used| used.checked_add(idle))
+        };
         let idled: Vec<PathBuf> = self
             .graphs
             .iter()
-            .filter(|(_, resident)| {
-                resident.session.is_some()
-                    && resident.reserved > 0
-                    && now.saturating_duration_since(resident.used) >= idle
-            })
+            .filter(|(_, resident)| idles(resident).is_some_and(|at| at <= now))
             .map(|(path, _)| path.clone())
             .collect();
         for path in idled {
             info!(path = %path.display(), "an idle graph engine is ended");
             self.evict(&path);
         }
+        self.graphs.values().filter_map(idles).min()
     }
 
     fn release(&mut self, reserved: u64) {
@@ -621,6 +673,20 @@ impl Graph {
                 .call(&graph, Request::Probe(probe), Vec::new(), time, &|| false)
         })
         .await
+    }
+}
+
+/// Ends engines as they idle out, waking when the next one will or when a call gives a session
+/// back, until the registry is dropped.
+async fn reap(graphs: Weak<Graphs>, clock: Arc<dyn Clock>, wakes: Receiver<()>) {
+    while let Some(next) = graphs.upgrade().map(|graphs| graphs.sweep()) {
+        let woken = async {
+            let _ = wakes.recv().await;
+        };
+        match next {
+            Some(deadline) => clock.sleep_until(deadline).or(woken).await,
+            None => woken.await,
+        }
     }
 }
 
