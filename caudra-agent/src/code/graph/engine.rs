@@ -35,7 +35,9 @@ use super::protocol::{
     MAX_LIMIT, Neighbors, Page, Paths, QueryResult, Read, Request, Schema, SchemaEntry, Stats,
     Step, View, Way, Window,
 };
-use super::{GraphError, attachment, browse, parse, record_json, sha256, value_json, value_of};
+use super::{
+    GraphError, attachment, browse, parse, record_json, resolution, sha256, value_json, value_of,
+};
 use crate::engine::frame::{self, Layout, MAGIC_START};
 use crate::engine::session::{self, Answered, SessionEngine};
 use crate::engine::{EngineError, Limits, MEBIBYTE, Slots, Spec};
@@ -102,8 +104,8 @@ const CONTRADICTS: &str = "contradicts";
 const TARGETS: &str = "targets";
 pub(super) const TYPE: &str = "type";
 pub(super) const TYPES: &str = "types";
-const FROM: &str = "from";
-const TO: &str = "to";
+pub(super) const FROM: &str = "from";
+pub(super) const TO: &str = "to";
 
 static SLOTS: Slots = Slots::new(MAX_ENGINES);
 
@@ -264,6 +266,7 @@ fn answer(state: &Loaded, read: Read, query_time: Duration) -> Result<Answer, Gr
         Read::Routes(request) => browse::routes(state, &request),
         Read::Batches(window) => browse::batches(state, &window),
         Read::Attachment(request) => attachment::attachment(state, &request),
+        Read::Resolve(request) => resolution::resolve_label(state, &request),
     }
 }
 

@@ -13,6 +13,7 @@ pub mod output;
 mod patch;
 pub mod protocol;
 mod registry;
+mod resolution;
 
 use caudra_graph::presets::{Preset, presets};
 use caudra_graph::{Document, Fields, Literal, Manifest, Record, Tag, Value};

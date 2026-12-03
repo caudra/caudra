@@ -127,6 +127,83 @@ pub enum Read {
     /// Every batch, by when it became known.
     Batches(Window),
     Attachment(Attach),
+    Resolve(Resolve),
+}
+
+/// The objects the view shows that `label` may name, best first. `type` keeps only objects of
+/// that type or its subtypes, and words of `context` that name an object's neighbours rank it
+/// higher.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Resolve {
+    pub label: String,
+    #[serde(rename = "type")]
+    pub type_name: Option<String>,
+    pub context: Option<String>,
+    pub view: View,
+}
+
+/// The objects a label may name. `id` is the one object whose label, alias or identifier equals
+/// the label, as written or normalised, when no other object's does; otherwise it is none and
+/// `abstained` says why. Word similarity only ranks candidates, never names one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Resolution {
+    pub id: Option<String>,
+    pub abstained: Option<Abstained>,
+    pub candidates: Vec<Candidate>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Abstained {
+    /// No object's label, alias, identifier or words match.
+    NoMatch,
+    /// Objects share words with the label, but none has it as a label, alias or identifier.
+    OnlySimilar,
+    /// Several objects have the label as a label, alias or identifier.
+    Ambiguous,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub node: Node,
+    pub score: f64,
+    /// What matched, strongest first.
+    pub evidence: Vec<Clue>,
+}
+
+/// One thing that matched: which text of the object, how, the text itself, and what it scored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Clue {
+    pub field: ClueField,
+    pub basis: Basis,
+    pub text: String,
+    pub score: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClueField {
+    Label,
+    Alias,
+    Identifier,
+    /// The label of an object linked to the candidate, which the context names.
+    Neighbor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    /// The text equals the label.
+    Exact,
+    /// The text equals the label once both are lowercased with punctuation and spacing folded.
+    Normalized,
+    /// The text shares words with the label, ranked by BM25.
+    Words,
+    /// The context names the text.
+    Context,
 }
 
 /// One page of objects or links the view shows, filtered, ordered, and counted by facet.
@@ -348,6 +425,7 @@ pub enum Answer {
     Batches(Page<Batch>),
     Attachment(Attachment),
     Changes(Changes),
+    Resolved(Resolution),
     #[cfg(debug_assertions)]
     Pid(u32),
 }
