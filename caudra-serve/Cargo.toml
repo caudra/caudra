@@ -67,7 +67,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "signal"] }
 tokio-tungstenite = { workspace = true }
 tokio-rustls = { workspace = true }
-tokio-util = { workspace = true, features = ["compat"] }
+tokio-util = { workspace = true, features = ["compat", "rt"] }
 tower-http = { workspace = true, features = ["compression-gzip"] }
 tracing = { workspace = true }
 url = { workspace = true }

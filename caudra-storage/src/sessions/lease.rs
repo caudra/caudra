@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -303,6 +303,17 @@ pub(crate) fn held_server(state_dir: &StateDir) -> Option<HeldServer> {
     matches!(try_exclusive_existing_state_lock(&path), Ok(None)).then(|| HeldServer {
         pid: read_owner_pid(&path),
     })
+}
+
+/// Whether a `caudra serve` holds the [`ServeLock`] of `state_dir` now. The probe takes the
+/// lock shared, so probes never contend with each other, and it never creates the lock file.
+pub fn serve_lock_held(state_dir: &StateDir) -> Result<bool, StorageError> {
+    let path = state_dir.persistent_path().join(SERVE_LOCK_FILE);
+    match try_shared_existing_state_lock(&path) {
+        Ok(probe) => Ok(probe.is_none()),
+        Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// The sessions open right now on the persistent database, to name what
@@ -699,6 +710,21 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         (temp, state_dir)
+    }
+
+    #[test]
+    fn the_serve_lock_probe_sees_only_a_held_lock_and_leaves_no_file() {
+        let (_temp, state_dir) = state_dir();
+        let lock_file = state_dir.persistent_path().join(SERVE_LOCK_FILE);
+
+        let before = serve_lock_held(&state_dir).unwrap();
+        let created = lock_file.exists();
+        let server = try_serve_lock(&state_dir).unwrap().unwrap();
+        let while_held = serve_lock_held(&state_dir).unwrap();
+        drop(server);
+        let after = serve_lock_held(&state_dir).unwrap();
+
+        assert_eq!((before, created, while_held, after), (false, false, true, false));
     }
 
     #[test]

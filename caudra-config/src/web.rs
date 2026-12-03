@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Host;
 
@@ -28,7 +28,8 @@ const NOT_HOST: &str = "is not a valid host name or IP address";
 const NOT_NETWORK: &str =
     "is not loopback, private, cgnat, tailscale, or a CIDR such as \"10.20.0.0/16\"";
 const EMPTY_USER_AGENT: &str = "is empty; write auto or the User-Agent to send";
-const NOT_HEADER_TEXT: &str = "may hold only printable ASCII characters, spaces, and tabs";
+pub(crate) const NOT_HEADER_TEXT: &str =
+    "may hold only printable ASCII characters, spaces, and tabs";
 
 /// The `[web]` table as written. Global-only, so a repository cannot open
 /// private networks to the model.
@@ -68,14 +69,41 @@ pub struct WebConfig {
     pub render_fallback: bool,
 }
 
-/// The `User-Agent` `webfetch` sends.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// A `user_agent` setting, of `[web]` or `[browser]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum WebUserAgent {
-    /// A desktop browser's, then Caudra's own once when a bot challenge refuses it.
+    /// Up to the sender: `webfetch` sends a desktop browser's, then Caudra's own once when a bot
+    /// challenge refuses it, and the built-in browser its own without the `Headless` in it.
     #[default]
     Auto,
     /// Sent as written.
     Custom(String),
+}
+
+/// A `user_agent` that is neither `auto` nor text a header can carry.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("\"{entry}\" {reason}")]
+pub struct UserAgentError {
+    entry: String,
+    reason: &'static str,
+}
+
+impl TryFrom<String> for WebUserAgent {
+    type Error = UserAgentError;
+
+    fn try_from(entry: String) -> Result<Self, Self::Error> {
+        parse_user_agent(entry.trim()).map_err(|reason| UserAgentError { entry, reason })
+    }
+}
+
+impl From<WebUserAgent> for String {
+    fn from(user_agent: WebUserAgent) -> Self {
+        match user_agent {
+            WebUserAgent::Auto => AUTO_USER_AGENT.to_owned(),
+            WebUserAgent::Custom(custom) => custom,
+        }
+    }
 }
 
 /// One exact `HOST:PORT`.
@@ -165,14 +193,13 @@ impl WebConfig {
             )?,
             user_agent: file
                 .user_agent
-                .map(|entry| {
-                    parse_user_agent(entry.trim()).map_err(|reason| WebConfigError {
-                        key: USER_AGENT_FIELD,
-                        entry,
-                        reason,
-                    })
-                })
-                .transpose()?
+                .map(WebUserAgent::try_from)
+                .transpose()
+                .map_err(|UserAgentError { entry, reason }| WebConfigError {
+                    key: USER_AGENT_FIELD,
+                    entry,
+                    reason,
+                })?
                 .unwrap_or_default(),
             render_fallback: file.render_fallback.unwrap_or_default(),
         })

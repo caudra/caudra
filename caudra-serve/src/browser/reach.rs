@@ -1,5 +1,6 @@
 //! How a session reaches a browser: in process when this server hosts it, and over the socket
-//! of the server its state directory's record names when a terminal does.
+//! of the server its state directory's record names when a terminal does. A linked process
+//! decides per call, so a server running for its state directory always runs the browser.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,27 +13,32 @@ use caudra_browser::discover::{self, Places};
 use caudra_storage::StateDir;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{Browsers, answer};
 use crate::client::Client;
-use crate::instance::{read_record, record_path};
+use crate::instance::{read_record, record_path, served_elsewhere};
 
 /// Longer than the longest call: a `wait_for` of a minute on a page still loading.
 pub(super) const AGENT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const STOPPING: &str = "The server is stopping";
 pub(super) const NOT_SERVING: &str = "browser is unavailable: no `caudra serve` is running for this state directory. Start it with `caudra serve`, which runs the browser.";
-const UNREACHABLE: &str = "could not reach `caudra serve`";
+pub(super) const UNREACHABLE: &str = "could not reach `caudra serve`";
 const CALL_LOST: &str = "the browser call ended without an answer";
 
 /// The sessions this server hosts reach its browsers in process, on the server's runtime.
+#[derive(Clone)]
 pub(super) struct InProcess {
     pub browsers: Arc<Browsers>,
     pub runtime: Handle,
 }
 
 impl BrowserReach for InProcess {
+    /// The answer to `call`, whose work stops when the caller drops it, as dropping the call does
+    /// over the socket: an approval it asked for is withdrawn then.
     fn call(&self, call: AgentCall) -> Answer {
-        let answering = self.runtime.spawn(answer(Arc::clone(&self.browsers), call));
+        let answering =
+            AbortOnDropHandle::new(self.runtime.spawn(answer(Arc::clone(&self.browsers), call)));
         Box::pin(async move {
             answering
                 .await
@@ -53,11 +59,14 @@ pub(super) struct OverSocket {
 }
 
 impl BrowserReach for OverSocket {
+    /// The answer to `call`, whose request the thread making it drops once the caller dropped
+    /// the answer, which ends the server's work on it.
     fn call(&self, call: AgentCall) -> Answer {
         let state_dir = self.state_dir.clone();
-        let (answered, answer) = oneshot::channel();
+        let (mut answered, answer) = oneshot::channel();
         thread::spawn(move || {
-            let _ = answered.send(over_socket(&state_dir, &call));
+            let reply = over_socket(&state_dir, &call, answered.closed());
+            let _ = answered.send(reply);
         });
         Box::pin(async move {
             answer
@@ -77,14 +86,76 @@ impl BrowserReach for OverSocket {
     }
 }
 
-fn over_socket(state_dir: &StateDir, call: &AgentCall) -> AgentReply {
+/// A linked process's sessions reach the browsers of the `caudra serve` of its state directory
+/// while another process serves it, and this process's own otherwise. Each call decides anew,
+/// and stops this process's browsers once another process serves, so that server can take their
+/// profiles.
+pub(super) struct Linked {
+    pub here: InProcess,
+    pub served: OverSocket,
+}
+
+impl Linked {
+    /// Whether another process serves `state_dir`, stopping this process's browsers when one does.
+    fn yields(here: &InProcess, state_dir: &StateDir) -> bool {
+        let elsewhere = served_elsewhere(state_dir);
+        if elsewhere {
+            here.browsers.yield_to_server(&here.runtime);
+        }
+        elsewhere
+    }
+}
+
+enum Routed {
+    Answered(AgentReply),
+    Here(AgentCall),
+}
+
+impl BrowserReach for Linked {
+    fn call(&self, call: AgentCall) -> Answer {
+        let state_dir = self.served.state_dir.clone();
+        let here = self.here.clone();
+        let deciding = self.here.clone();
+        let (mut routed, route) = oneshot::channel();
+        thread::spawn(move || {
+            let decided = if Self::yields(&deciding, &state_dir) {
+                Routed::Answered(over_socket(&state_dir, &call, routed.closed()))
+            } else {
+                Routed::Here(call)
+            };
+            let _ = routed.send(decided);
+        });
+        Box::pin(async move {
+            match route.await {
+                Ok(Routed::Answered(reply)) => reply,
+                Ok(Routed::Here(call)) => here.call(call).await,
+                Err(_) => AgentReply::Error(CALL_LOST.to_owned()),
+            }
+        })
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        if Self::yields(&self.here, &self.served.state_dir) {
+            self.served.unavailable()
+        } else {
+            self.here.unavailable()
+        }
+    }
+}
+
+/// The server's answer to `call`, unless `cancelled` resolves first.
+fn over_socket(
+    state_dir: &StateDir,
+    call: &AgentCall,
+    cancelled: impl Future<Output = ()>,
+) -> AgentReply {
     let record = match read_record(&record_path(state_dir)) {
         Ok(Some(record)) => record,
         Ok(None) => return AgentReply::Error(NOT_SERVING.to_owned()),
         Err(error) => return AgentReply::Error(format!("{UNREACHABLE}: {error}")),
     };
     Client::new()
-        .and_then(|client| client.browser(&record, call, AGENT_CALL_TIMEOUT))
+        .and_then(|client| client.browser(&record, call, AGENT_CALL_TIMEOUT, cancelled))
         .unwrap_or_else(|error| AgentReply::Error(format!("{UNREACHABLE}: {error}")))
 }
 

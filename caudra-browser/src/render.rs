@@ -220,6 +220,7 @@ impl<'a> Throwaway<'a> {
             .to_owned();
         cdp.subscribe_with(&session, events);
         throwaway.session = Some(session);
+        browser.identify(throwaway.session()).await?;
         Ok((throwaway, target))
     }
 

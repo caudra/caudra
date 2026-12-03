@@ -239,7 +239,7 @@ pub(crate) fn download_flavor(name: &str) -> Option<Flavor> {
 }
 
 /// `chrome-156.0.8078.80` sorts by its numbers, so 156.0.10 comes after 156.0.9.
-fn version_key(name: &str) -> Vec<u64> {
+pub(crate) fn version_key(name: &str) -> Vec<u64> {
     name.split(|c: char| !c.is_ascii_digit())
         .filter_map(|part| part.parse().ok())
         .collect()

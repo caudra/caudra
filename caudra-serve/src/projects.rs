@@ -1314,6 +1314,7 @@ impl Projects {
                 .configured(config.executable, cache, config.allow_unsandboxed)
                 .filtering(config.filter_lists)
                 .extending(config.extensions)
+                .identifying(config.user_agent.unwrap_or_default())
                 .telling(self.changes.clone()),
         );
         self

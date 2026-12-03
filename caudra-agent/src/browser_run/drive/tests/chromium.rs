@@ -12,7 +12,7 @@ use caudra_browser::agent;
 use caudra_browser::discover::{Places, discover};
 use caudra_browser::tabs::Files;
 use caudra_browser::{Launch, Profile, Sandbox, Supervisor, TabNames};
-use caudra_config::proxy_route;
+use caudra_config::{WebUserAgent, proxy_route};
 use caudra_decision::HttpDecisionClient;
 use tempfile::TempDir;
 use tokio::runtime::{Handle, Runtime};
@@ -97,6 +97,7 @@ fn supervisor(state: &Path) -> Option<Arc<Supervisor>> {
         log: state.join("browser.log"),
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
         names: TabNames::default(),
+        user_agent: WebUserAgent::Auto,
     }))
 }
 

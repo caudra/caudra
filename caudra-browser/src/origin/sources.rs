@@ -225,6 +225,20 @@ fn cost(map: &Option<Arc<SourceMap>>) -> usize {
     map.as_deref().map_or(0, SourceMap::cost)
 }
 
+/// Lets tab `id` capture its sources again when the capture under way stopped short, failed or
+/// dropped, such as for a dialog the page opened.
+struct Unmark<'a> {
+    browser: &'a Browser,
+    id: &'a str,
+}
+
+impl Drop for Unmark<'_> {
+    fn drop(&mut self) {
+        self.browser
+            .with_tab(self.id, |tab| tab.sources.capturing = false);
+    }
+}
+
 impl Browser {
     /// Records, or stops recording, where script creates each node of tab `id`, and starts
     /// tracking its scripts and stylesheets when it records.
@@ -256,9 +270,10 @@ impl Browser {
         if !claimed {
             return Ok(());
         }
+        let unmark = Unmark { browser: self, id };
         let started = self.start_capture(id, session).await;
-        if started.is_err() {
-            self.with_tab(id, |tab| tab.sources.capturing = false);
+        if started.is_ok() {
+            mem::forget(unmark);
         }
         started
     }

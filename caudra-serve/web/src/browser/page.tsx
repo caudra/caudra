@@ -45,6 +45,7 @@ import { groupPorts, PortSections, useBrowserProject } from "./ports"
 import { ProfilePicker } from "./profile-picker"
 import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { BrowserStatus, Flavor, InstallProgress, ListeningPort, ShotArea, Tab } from "@/browser/schema"
+import { ApprovalBar, ApprovalTarget } from "./approval"
 import { HoldBar } from "./hold"
 import { RunBar, RunStepOverlay } from "./run"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
@@ -397,6 +398,9 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       </div>
       {driving && <RunBar driving={driving} send={send} unavailable={offline} />}
       {current?.hold && <HoldBar key={current.id} hold={current.hold} send={send} unavailable={offline} />}
+      {current?.approval && (
+        <ApprovalBar key={current.approval.id} approval={current.approval} send={send} unavailable={offline} />
+      )}
       {fallback && (
         <Notice tone="info" role="status">
           {fallbackText[fallback]} Showing the screencast until you choose DOM view in
@@ -430,6 +434,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
               </div>
             )}
             {current && live && driving && <RunStepOverlay feed={feed} tab={current.id} run={driving.run} />}
+            {live && current?.approval?.rect && <ApprovalTarget feed={feed} rect={current.approval.rect} />}
             {picking && (
               <p className="browser-stage-hint" role="status">
                 {grabbing ? GRABBING : SELECTING}
@@ -676,7 +681,7 @@ function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
     <Dialog
       open
       onOpenChange={(open) => {
-        if (!open && !controlled) send({ type: "dialog", accept: false })
+        if (!open && !controlled) send({ type: "dialog", id: dialog.id, accept: false })
       }}
     >
       <DialogContent showCloseButton={false}>
@@ -717,14 +722,14 @@ function PageDialog({ tab, send }: { tab: Tab; send: BrowserSession["send"] }) {
               {dialog.kind !== "alert" && (
                 <button
                   className="browser-button border"
-                  onClick={() => send({ type: "dialog", accept: false })}
+                  onClick={() => send({ type: "dialog", id: dialog.id, accept: false })}
                 >
                   Cancel
                 </button>
               )}
               <button
                 className="browser-button border"
-                onClick={() => send({ type: "dialog", accept: true, text })}
+                onClick={() => send({ type: "dialog", id: dialog.id, accept: true, text })}
               >
                 {dialog.kind === "beforeunload" ? "Leave page" : "OK"}
               </button>

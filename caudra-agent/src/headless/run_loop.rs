@@ -4099,6 +4099,10 @@ mod tests {
 
     const BLANK_PROMPT: &str = "   ";
 
+    const WAKE_TAB: &str = "tab_github-pulls";
+    const WAKE_NOTE: &str = "Logged in, carry on";
+    const WAKE_OUTCOME: &str = "Reply sent";
+
     const REMINDER_AS_PROMPT: &str = "a restarted task's first request must hold its history, then its resume reminder as the one new observation, then the standing reminders; its chat must announce no prompt and tell the reminder once, as an injected message it names";
 
     const PROMPT_IMAGE: &str = "aGVsbG8=";
@@ -5687,14 +5691,42 @@ mod tests {
         });
     }
 
-    /// The user handing back a tab the agent handed them wakes the idle session once, with their
-    /// note.
-    #[test]
-    fn a_hand_back_wakes_the_idle_session_once_with_the_users_note() {
+    fn handed_over() -> AgentReply {
+        let handed_over = HandBack {
+            hold: Some("hld_1".to_owned()),
+            ..HandBack::waiting(WAKE_TAB)
+        };
+        AgentReply::Ok(serde_json::to_value(handed_over).unwrap())
+    }
+
+    fn approval_waits() -> AgentReply {
+        AgentReply::Ok(
+            serde_json::json!({"tab": WAKE_TAB, "approval": "apr_send-reply-1", "status": "waiting"}),
+        )
+    }
+
+    /// The user answering a tab the agent waits for, after the call that asked ended, wakes the
+    /// idle session once with what they did: a hand-back with their note, or an approved op with
+    /// its outcome.
+    #[test_case(
+        serde_json::json!({"action": "handoff", "reason": "log in"}),
+        handed_over(),
+        HandBack { state: HandBackState::HandedBack, note: Some(WAKE_NOTE.to_owned()), ..HandBack::waiting(WAKE_TAB) },
+        WAKE_NOTE ; "hand_back"
+    )]
+    #[test_case(
+        serde_json::json!({"action": "perform", "op": "click", "element": "e1", "guard": "g", "approve": "send the reply"}),
+        approval_waits(),
+        HandBack { state: HandBackState::Approved, outcome: Some(serde_json::json!({"said": WAKE_OUTCOME})), ..HandBack::waiting(WAKE_TAB) },
+        WAKE_OUTCOME ; "approved_op"
+    )]
+    fn the_users_answer_wakes_the_idle_session_once(
+        call: Value,
+        asked: AgentReply,
+        back: HandBack,
+        said: &str,
+    ) {
         const CALL: &str = "handoff-call";
-        const TAB: &str = "tab_github-pulls";
-        const HOLD: &str = "hld_1";
-        const NOTE: &str = "Logged in, carry on";
         smol::block_on(async {
             let session = TestSession::new(false);
             let handle = session.spawn_session(None, true).await;
@@ -5702,21 +5734,10 @@ mod tests {
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
             let first = handle.run_rx.recv_async().await.unwrap();
-            let handed_over = HandBack {
-                hold: Some(HOLD.to_owned()),
-                ..HandBack::waiting(TAB)
-            };
-            let (fake, _turn) = installed(
-                None,
-                AgentReply::Ok(serde_json::to_value(handed_over).unwrap()),
-            );
+            let (fake, _turn) = installed(None, asked);
             let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(CALL));
             ctx.background = Some(tasks.clone());
-            let handoff = BrowserTool
-                .parse(&serde_json::json!({"action": "handoff", "reason": "log in"}))
-                .unwrap()
-                .execute(&ctx)
-                .await;
+            let handoff = BrowserTool.parse(&call).unwrap().execute(&ctx).await;
             assert!(!handoff.is_error, "{:?}", handoff.output);
             tasks
                 .settle_launches(&[Message {
@@ -5733,11 +5754,6 @@ mod tests {
                 .unwrap();
             fake.awaited.recv_async().await.unwrap();
 
-            let back = HandBack {
-                state: HandBackState::HandedBack,
-                note: Some(NOTE.to_owned()),
-                ..HandBack::waiting(TAB)
-            };
             fake.hand_back
                 .send(AgentReply::Ok(serde_json::to_value(back).unwrap()))
                 .unwrap();
@@ -5748,7 +5764,7 @@ mod tests {
             assert!(woken.automatic);
             assert!(woken.run_id > first.run_id);
             assert_eq!(woken.task_event_ids, [origin.event_id.as_str()]);
-            assert!(text.contains(NOTE), "{text}");
+            assert!(text.contains(said), "{text}");
             shutdown_interactive(handle).await;
             assert_eq!(session.provider.user_prompts(), vec![PROMPT, PROMPT]);
             let database = SessionDatabase::open(&session.state_dir).unwrap();

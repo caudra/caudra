@@ -1,7 +1,8 @@
 //! The built-in browser of `caudra serve`. `[browser] executable` names the Chrome or Chromium it
 //! runs instead of the one discovery finds, `allow_unsandboxed` lets it run where Chromium's
 //! sandbox cannot, `driver` picks who drives `browser.run`, `filter_lists` are the lists a new
-//! profile blocks requests with, and `extensions` the unpacked extensions it loads.
+//! profile blocks requests with, `extensions` the unpacked extensions it loads, and `user_agent`
+//! what it tells sites it is.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use caudra_config_macro::ConfigSection;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{ConfigError, ConfigField, ConfigValue, FieldScope};
+use crate::{ConfigError, ConfigField, ConfigValue, FieldScope, WebUserAgent};
 
 pub const BROWSER_TABLE: &str = "browser";
 pub const EASYLIST: &str = "easylist";
@@ -144,11 +145,20 @@ pub struct BrowserConfig {
         desc = "Unpacked Manifest V3 extensions that each project's own browser profile and each new named profile load. Each entry is the absolute path of a directory that holds `manifest.json`. An extension can read and change every page its profile opens, but not incognito tabs. Extensions need a full build, not `chrome-headless-shell`, and on Windows Chromium or Chrome for Testing. A named profile keeps the extensions it was made with until `caudra browser profile extensions` changes them"
     )]
     pub extensions: Vec<PathBuf>,
+    #[serde(default)]
+    #[config(
+        default = Some(WebUserAgent::Auto),
+        ty = "string",
+        default_doc = "auto",
+        desc = "The `User-Agent` the built-in browser sends and shows to pages, in every tab and in the pages `webfetch` loads in it. `auto` sends the browser's own with `HeadlessChrome` changed to `Chrome`, and client hints that match. Caudra sends any other value as written, without client hints. `[web] user_agent` sets what `webfetch` sends by itself"
+    )]
+    pub user_agent: Option<WebUserAgent>,
 }
 
 impl BrowserConfig {
     pub(crate) fn from_file(mut file: Self) -> Self {
         file.driver.get_or_insert_default();
+        file.user_agent.get_or_insert_default();
         file
     }
 
@@ -164,6 +174,7 @@ impl BrowserConfig {
         if !overlay.extensions.is_empty() {
             self.extensions = overlay.extensions;
         }
+        self.user_agent = overlay.user_agent.or(self.user_agent.take());
     }
 }
 
@@ -175,8 +186,11 @@ mod tests {
     use url::Url;
 
     use super::{BrowserConfig, BrowserDriver, FILTER_LIST_INVALID, FilterList, FilterListError};
+    use crate::WebUserAgent;
+    use crate::web::NOT_HEADER_TEXT;
 
     const LIST_URL: &str = "https://lists.example/ads.txt";
+    const CUSTOM_AGENT: &str = "Agent/1.0 (+x)";
     #[cfg(unix)]
     const LIST_FILE: &str = "/etc/caudra/ads.txt";
     #[cfg(windows)]
@@ -235,6 +249,36 @@ mod tests {
         config.merge(toml::from_str(overlay).unwrap());
 
         assert_eq!(config.driver, expected);
+    }
+
+    #[test_case("user_agent = \"auto\"", Some(WebUserAgent::Auto) ; "auto")]
+    #[test_case("user_agent = \" Agent/1.0 (+x) \"", Some(WebUserAgent::Custom(CUSTOM_AGENT.to_owned())) ; "custom_trimmed")]
+    #[test_case("", None ; "unnamed")]
+    fn a_config_reads_its_user_agent(table: &str, expected: Option<WebUserAgent>) {
+        let config: BrowserConfig = toml::from_str(table).unwrap();
+
+        assert_eq!(config.user_agent, expected);
+    }
+
+    #[test]
+    fn a_user_agent_no_header_can_carry_is_refused() {
+        let refused = toml::from_str::<BrowserConfig>("user_agent = \"Agent\\n/1.0\"").unwrap_err();
+
+        assert!(refused.message().contains(NOT_HEADER_TEXT), "{refused}");
+    }
+
+    #[test_case("user_agent = \"auto\"", Some(WebUserAgent::Auto) ; "named_wins")]
+    #[test_case("", Some(WebUserAgent::Custom(CUSTOM_AGENT.to_owned())) ; "unnamed_keeps_the_earlier")]
+    fn a_later_layer_sets_the_user_agent_only_when_it_names_one(
+        overlay: &str,
+        expected: Option<WebUserAgent>,
+    ) {
+        let mut config: BrowserConfig =
+            toml::from_str(&format!("user_agent = \"{CUSTOM_AGENT}\"")).unwrap();
+
+        config.merge(toml::from_str(overlay).unwrap());
+
+        assert_eq!(config.user_agent, expected);
     }
 
     #[test]
