@@ -89,6 +89,7 @@ pub const HISTORY_WALK_LIMIT: usize = 10_000;
 pub const HISTORY_PAGE_LIMIT: usize = 500;
 /// What a detached `HEAD` is called among the refs of its commit.
 const DETACHED_HEAD: &str = "HEAD";
+const HEAD: &str = "HEAD";
 /// How many paths of one commit are listed and line-counted. A merge or a
 /// formatting sweep can touch tens of thousands, and counting their lines is
 /// the slow part of reading a commit.
@@ -919,10 +920,7 @@ impl Repo {
     /// page or cannot be read.
     pub fn web_remote(&self) -> Result<Option<WebRemote>, ScmError> {
         let repo = self.open()?;
-        let tracked = repo
-            .head_name()
-            .ok()
-            .flatten()
+        let tracked = head_branch(&repo)
             .and_then(|branch| repo.branch_remote(branch.shorten(), Direction::Fetch));
         let remote = tracked.or_else(|| {
             let name = repo.remote_default_name(Direction::Fetch)?;
@@ -944,10 +942,7 @@ impl Repo {
     /// reads, then the rest by name.
     pub fn web_remotes(&self) -> Result<Vec<NamedWebRemote>, ScmError> {
         let repo = self.open()?;
-        let tracked = repo
-            .head_name()
-            .ok()
-            .flatten()
+        let tracked = head_branch(&repo)
             .and_then(|branch| repo.branch_remote_name(branch.shorten(), Direction::Fetch))
             .map(|name| name.as_symbol().map(str::to_owned));
         let first = tracked.unwrap_or_else(|| {
@@ -1842,6 +1837,17 @@ pub fn lane_name<'a>(refs: &'a [Ref], remotes: &[String]) -> Option<&'a str> {
 fn is_commit(repo: &Repository, id: ObjectId) -> bool {
     repo.find_header(id)
         .is_ok_and(|header| header.kind() == Kind::Commit)
+}
+
+/// The branch `HEAD` names, read from `HEAD` alone, which opening the
+/// repository checked. `head_name` also reads the branch's own ref, unchecked,
+/// to tell whether it is born.
+fn head_branch(repo: &Repository) -> Option<FullName> {
+    repo.find_reference(HEAD)
+        .ok()?
+        .target()
+        .try_name()
+        .map(ToOwned::to_owned)
 }
 
 /// The short name of the branch `branch` tracks and the commit it points at,
@@ -4362,6 +4368,50 @@ mod tests {
                 (MIRROR, format!("{MIRROR_PAGE}{SUBJECT}")),
                 (FORK, format!("{FORK_PAGE}{SUBJECT}")),
             ],
+            "{WRONG_REMOTE}"
+        );
+    }
+
+    /// A loose ref far past any a branch holds, which reading would take whole.
+    const OVERSIZED_REF_BYTES: u64 = 256 * 1024 * 1024;
+
+    #[cfg(unix)]
+    fn fifo(path: &Path) {
+        mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR).unwrap();
+    }
+
+    fn oversized(path: &Path) {
+        fs::File::create(path)
+            .unwrap()
+            .set_len(OVERSIZED_REF_BYTES)
+            .unwrap();
+    }
+
+    #[cfg_attr(unix, test_case(fifo ; "a_fifo"))]
+    #[test_case(oversized ; "oversized")]
+    fn the_tracked_remote_is_found_without_reading_the_branch_ref(plant: fn(&Path)) {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        for remote in [ORIGIN, MIRROR] {
+            git(&dir, &["remote", "add", remote, &remote_url(remote)]);
+        }
+        git(&dir, &["config", &format!("branch.{MAIN}.remote"), MIRROR]);
+        let heads = dir.join(".git/refs/heads");
+        fs::create_dir_all(&heads).unwrap();
+        plant(&heads.join(MAIN));
+        let repo = Repo::discover(&dir).unwrap();
+
+        let web = repo.web_remote().unwrap();
+        let remotes = repo.web_remotes().unwrap();
+
+        assert_eq!(
+            web.map(|web| web.commit_url(SUBJECT)),
+            Some(format!("{MIRROR_PAGE}{SUBJECT}")),
+            "{WRONG_REMOTE}"
+        );
+        assert_eq!(
+            remotes.first().map(|remote| remote.name.as_str()),
+            Some(MIRROR),
             "{WRONG_REMOTE}"
         );
     }
