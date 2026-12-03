@@ -67,6 +67,18 @@ export function planOf(rows: readonly NodeRow[], edits: ReadonlyMap<string, bool
   return { add: rows.filter((row) => wanted(row) && !row.holds), remove: rows.filter((row) => !wanted(row) && row.holds) }
 }
 
+/** The edits that make `plan`: each node it gives the resource to or takes it off, and no other. */
+const editsOf = (plan: Plan): ReadonlyMap<string, boolean> =>
+  new Map([...plan.add.map((row) => [row.id, true] as const), ...plan.remove.map((row) => [row.id, false] as const)])
+
+/** `edits` with `row` set to `on`, kept only while that differs from what the node holds. */
+function edited(edits: ReadonlyMap<string, boolean>, row: NodeRow, on: boolean): Map<string, boolean> {
+  const next = new Map(edits)
+  if (on === row.holds) next.delete(row.id)
+  else next.set(row.id, on)
+  return next
+}
+
 /** The labels of the nodes whose hold on `resource` differs between two reads. */
 export function movedBetween(before: AssignmentsReply, after: AssignmentsReply, resource: HubResource): string[] {
   const held = (reply: AssignmentsReply) => new Map(reply.nodes.map((holding) => [holding.node, heldBy(holding, resource) !== undefined]))
@@ -75,9 +87,9 @@ export function movedBetween(before: AssignmentsReply, after: AssignmentsReply, 
 }
 
 /** Which nodes may use `resource`, changed for many nodes in one save while `open`. Edits are kept as what the user
- * changed, never as a whole list, so a save after a conflict changes only what the user chose against what the hub
- * holds now. A conflict reads the list again, names the nodes that moved, and goes back to review. `onChanged` hears
- * each save that changed something. */
+ * changed, never as a whole list, so a save after a conflict sends only the nodes the refused save would have changed,
+ * against what the hub holds now. A conflict reads the list again, names the nodes that moved, and goes back to
+ * review. `onChanged` hears each save that changed something. */
 export function useManageNodes(resource: HubResource, open: boolean, onChanged?: () => void) {
   const client = useApp((state) => state.hubAccountsClient)
   const listed = useApp(listedNodes)
@@ -116,20 +128,19 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const chosen = (row: NodeRow) => edits.get(row.id) ?? row.holds
   const label = (node: string) => reply?.nodes.find((holding) => holding.node === node)?.label ?? node.slice(0, SHORT_ID)
 
-  const choose = (row: NodeRow, on: boolean) => setEdits(new Map(edits).set(row.id, on))
+  const choose = (row: NodeRow, on: boolean) => setEdits(edited(edits, row, on))
 
   /** Chooses every changeable row matching the search, or none of them once all are chosen. */
   const chooseMatching = (lendable: boolean) => {
     const shown = matching(rows, query).filter((row) => changeable(row, lendable))
     const on = !shown.every(chosen)
-    const next = new Map(edits)
-    for (const row of shown) next.set(row.id, on)
-    setEdits(next)
+    setEdits(shown.reduce((next, row) => edited(next, row, on), new Map(edits)))
   }
 
   const submit = async (wanted: ReadonlyMap<string, boolean>) => {
     if (reply === null) return
     const planned = planOf(rows, wanted)
+    const delta = editsOf(planned)
     const change: AssignmentChange = { resource, add: planned.add.map((row) => ({ node: row.id })), remove: planned.remove.map((row) => ({ node: row.id })) }
     setSaving(true)
     setSaveFailure(null)
@@ -137,7 +148,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
       const answer = await client.changeAssignments(reply.revision, [change])
       setReply(answer)
       setResults(answer.results ?? [])
-      setSubmitted(wanted)
+      setSubmitted(delta)
       setEdits(new Map())
       setMoved(null)
       setStep("results")
@@ -148,7 +159,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
           const fresh = await client.assignments()
           setMoved(movedBetween(reply, fresh, resource))
           setReply(fresh)
-          setEdits(wanted)
+          setEdits(delta)
           setStep("review")
         } catch (reread) {
           setSaveFailure(messageOf(reread))

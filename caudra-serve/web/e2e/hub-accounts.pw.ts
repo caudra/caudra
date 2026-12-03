@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-accounts"
-import { LENT_TO_NONE, NEVER_LENT, sendsTo } from "../client/src/hub-accounts/text"
+import { LENT_TO_NONE, NEVER_LENT, NO_READING, sendsTo } from "../client/src/hub-accounts/text"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
@@ -153,16 +153,18 @@ const linkedNode = (id: string, label: string, online: boolean) => ({
   created_at: null, last_seen: null, revoked_at: null,
 })
 const WORK = { provider: "openai", account: "key" }
+const COPILOT = { provider: "copilot", account: "work" }
 
-test("Manage nodes gives one account to two nodes in one save, then takes it off one", async ({ page }) => {
+/** Serves the hub's accounts page with one account, `listed` beside who holds it, and answers each Manage nodes save
+ * as the hub would, keeping what each save sent. */
+async function serveAssignments(page: Page, account: { provider: string; account: string }, listed: Record<string, unknown>, holders: Set<string>) {
   const posts: { ifMatch: string | undefined; body: unknown }[] = []
-  const holders = new Set<string>()
   let revision = REVISION
-  const holding = (node: string, label: string, managed = true) => ({ node, label, managed, accounts: holders.has(node) ? [WORK] : [], endpoints: [] })
+  const holding = (node: string, label: string, managed = true) => ({ node, label, managed, accounts: holders.has(node) ? [account] : [], endpoints: [] })
   const listing = () => ({ revision: String(revision), nodes: [holding(GPU, "gpu"), holding(NAS, "nas"), holding(LAB, "lab", false)] })
   await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: [linkedNode(GPU, "gpu", true), linkedNode(NAS, "nas", false), linkedNode(LAB, "lab", true)] }))
   await page.route((url) => url.pathname === "/api/hub-accounts", (route) => route.fulfill({
-    json: { accounts: [{ ...WORK, kind: "api_key", leasable: true, nodes: [...holders], readings: [], ...THRESHOLDS }], refreshing: false },
+    json: { accounts: [{ ...account, ...listed, nodes: [...holders], readings: [], ...THRESHOLDS }], refreshing: false },
   }))
   await page.route((url) => url.pathname === "/api/hub-assignments", (route) => {
     const request = route.request()
@@ -176,6 +178,12 @@ test("Manage nodes gives one account to two nodes in one save, then takes it off
     revision += 1
     return route.fulfill({ json: { ...listing(), results }, headers: { ETag: `"${revision}"` } })
   })
+  return posts
+}
+
+test("Manage nodes gives one account to two nodes in one save, then takes it off one", async ({ page }) => {
+  const holders = new Set<string>()
+  const posts = await serveAssignments(page, WORK, { kind: "api_key", leasable: true }, holders)
   await signIn(page)
   const main = await openServerPage(page, "nodes")
   await page.getByTestId("fleet-page-accounts").click()
@@ -205,4 +213,25 @@ test("Manage nodes gives one account to two nodes in one save, then takes it off
     { ifMatch: `"${REVISION}"`, body: { changes: [{ resource, add: [{ node: GPU }, { node: NAS }], remove: [] }] } },
     { ifMatch: `"${REVISION + 1}"`, body: { changes: [{ resource, add: [], remove: [{ node: NAS }] }] } },
   ])
+})
+
+test("taking the last node off an account this server cannot lend keeps the results open and returns focus", async ({ page }) => {
+  await serveAssignments(page, COPILOT, { kind: "subscription", leasable: false, unlendable: "token_origin" }, new Set([GPU]))
+  await signIn(page)
+  const main = await openServerPage(page, "nodes")
+  await page.getByTestId("fleet-page-accounts").click()
+  const card = main.getByTestId("hub-account")
+
+  await expect(card).toContainText(NO_READING)
+  await card.getByTestId("manage-nodes").click()
+  const dialog = page.getByTestId("manage-nodes-dialog")
+  await expect(dialog.getByRole("checkbox", { name: "nas" })).toBeDisabled()
+  await dialog.getByRole("checkbox", { name: "gpu" }).uncheck()
+  await dialog.getByTestId("manage-nodes-review").click()
+  await dialog.getByTestId("manage-nodes-save").click()
+
+  await expect(card).not.toContainText(NO_READING)
+  await expect(dialog.getByTestId("manage-nodes-summary")).toHaveText("1 removed")
+  await dialog.getByTestId("manage-nodes-done").click()
+  await expect(card.getByTestId("manage-nodes")).toBeFocused()
 })

@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type RefObject } from "react"
+import { Link } from "@tanstack/react-router"
 import { SearchIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
@@ -26,6 +27,9 @@ export const NOT_MANAGED = "This server does not manage this node."
 export const NOT_LENDABLE = "This server cannot lend it."
 export const HAS_IT = "Has it now."
 export const HAS_IT_KEYLESS = "Has it now, without its key."
+export const ASSIGNED_KEYLESS = "Assigned without its key."
+export const LEND_KEY_ON_MODELS = "Lend the key from the node's Models tab"
+export const HAS_IT_KEYED = "Has it with a key this server no longer stores."
 export const WHEN_ONLINE = "Offline now. It gets it when it reconnects."
 export const REVIEW = "Review"
 export const BACK = "Back"
@@ -55,11 +59,21 @@ export function resultSummary(results: readonly NodeOutcome[]): string {
   return [...counts].map(([label, count]) => `${count} ${label.toLowerCase()}`).join(", ")
 }
 
+/** Whether `result` left the node holding a model without the key the change asked to lend with it. */
+const keptKeyless = (result: NodeOutcome) =>
+  (result.outcome === "assigned" || result.outcome === "already_assigned") && result.keyless === true && result.resource.keyless !== true
+
+/** What a node holds of `resource`, said apart from what this server offers now when the two differ by the key. */
+function heldDetail(row: NodeRow, resource: HubResource): string {
+  if (row.keyless === (resource.keyless === true)) return row.keyless ? HAS_IT_KEYLESS : HAS_IT
+  return row.keyless ? `${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.` : HAS_IT_KEYED
+}
+
 /** Why a row reads as it does, or how a change reaches it. */
 function rowDetail(row: NodeRow, resource: HubResource, lendable: boolean, chosen: boolean): string | null {
   if (!row.managed && !row.holds) return NOT_MANAGED
   if (row.refused !== undefined) return nodeRefused(resource, row.refused)
-  if (row.holds) return row.keyless ? HAS_IT_KEYLESS : HAS_IT
+  if (row.holds) return heldDetail(row, resource)
   if (!lendable) return NOT_LENDABLE
   return chosen && !row.online ? WHEN_ONLINE : null
 }
@@ -213,11 +227,11 @@ function Review({ plan, moved, warning }: { plan: Plan; moved: string[] | null; 
   )
 }
 
-/** What the hub did for each node, refused ones first on request. */
+/** What the hub did for each node, the refused ones alone on request while any were refused. */
 function Results({ results, label }: { results: readonly NodeOutcome[]; label: (node: string) => string }) {
   const [refusedOnly, setRefusedOnly] = useState(false)
   const refused = results.filter((result) => result.outcome === "refused")
-  const shown = refusedOnly ? refused : results
+  const shown = refusedOnly && refused.length > 0 ? refused : results
   return (
     <>
       <p role="status" data-testid="manage-nodes-summary">{resultSummary(results)}</p>
@@ -236,6 +250,13 @@ function Results({ results, label }: { results: readonly NodeOutcome[]; label: (
                 <StatusPill size="sm" tone={result.outcome === "refused" ? "error" : "ok"} label={OUTCOME_LABELS[result.outcome]} />
               </div>
               {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
+              {keptKeyless(result) && (
+                <p className="text-xs text-muted-foreground" data-testid="manage-nodes-kept-keyless">
+                  {`${ASSIGNED_KEYLESS} `}
+                  <Link to="/nodes/$node/models" params={{ node: result.node }} className="text-primary underline-offset-2 hover:underline">{LEND_KEY_ON_MODELS}</Link>
+                  .
+                </p>
+              )}
             </li>
           )
         })}

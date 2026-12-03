@@ -158,6 +158,8 @@ const outcomeSchema = z.object({
   resource: resourceSchema,
   node: z.string(),
   outcome: z.enum(["assigned", "already_assigned", "removed", "not_assigned", "refused"]),
+  /** Whether the node holds it, or held it, without its key, which can differ from what was asked. */
+  keyless: z.boolean().optional(),
   code: z.string().optional(),
   reason: z.string().optional(),
 })

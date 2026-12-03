@@ -5,9 +5,9 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
-import { addsTo, MOVED, movedNodes, NOT_MANAGED, removesFrom, WHEN_ONLINE } from "#web/hub-accounts/manage-nodes"
+import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_MANAGED, removesFrom, WHEN_ONLINE } from "#web/hub-accounts/manage-nodes"
 import { planOf, rowsOf } from "@/headless/use-hub-assignments"
-import { FLEET_HUB_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubAccount, type HubResource } from "@/hub-accounts/api"
+import { FLEET_HUB_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubAccount, type FleetHubEndpoint, type HubResource } from "@/hub-accounts/api"
 import { nodeRefused } from "@/hub-accounts/text"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
@@ -27,6 +27,10 @@ const RESOURCE: HubResource = { kind: "account", ...WORK, keyless: false }
 const FLEET: FleetHubAccount[] = [{ ...WORK, kind: "subscription", leasable: true, nodes: [GPU], readings: [], switch_below: 5, prefer_below: 20, sharing_warning: "Sharing a subscription may break its terms." }]
 const holding = (node: string, label: string, held: boolean, managed = true) => ({ node, label, managed, accounts: held ? [WORK] : [], endpoints: [] })
 const ASSIGNMENTS: AssignmentsReply = { revision: "3", nodes: [holding(GPU, "gpu", true), holding(NAS, "nas", false), holding(LAB, "lab", false, false)] }
+const VECTORS = { class: "embeddings", name: "vectors" } as const
+const MODEL: FleetHubEndpoint = { ...VECTORS, protocol: "openai", model: "nomic", keyed: true, lendable: true, nodes: [GPU] }
+const MODEL_RESOURCE: HubResource = { kind: "endpoint", ...VECTORS, keyless: false }
+const KEYLESS_HOLDER: AssignmentsReply = { revision: "3", nodes: [{ node: GPU, label: "gpu", managed: true, accounts: [], endpoints: [{ ...VECTORS, keyless: true }] }, holding(NAS, "nas", false)] }
 const STALE_STATUS = 412
 
 interface Sent {
@@ -45,15 +49,16 @@ afterEach(() => {
 
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 
-/** The hub's accounts page with `answer` behind the assignments path, and every change sent to it. */
-async function mount(answer: (sent: Sent) => Response) {
+/** The hub's accounts page with `answer` behind the assignments path, and every change sent to it, with the Manage
+ * nodes dialog of its first account open, or of its first model when it has `models`. */
+async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = []) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
       const path = String(requested)
       if (path === NODES_PATH) return Response.json(NODES)
       if (path === FLEET_HUB_ACCOUNTS_PATH) return Response.json({ accounts: FLEET, refreshing: false })
-      if (path === FLEET_HUB_MODELS_PATH) return Response.json({ endpoints: [] })
+      if (path === FLEET_HUB_MODELS_PATH) return Response.json({ endpoints: models })
       if (path !== HUB_ASSIGNMENTS_PATH) return new Promise<Response>(() => undefined)
       const request = { method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
       if (request.method !== "GET") sent.push(request)
@@ -78,7 +83,8 @@ async function mount(answer: (sent: Sent) => Response) {
     </RouterContextProvider>,
   ))
   await settled()
-  await click(testId("manage-nodes"))
+  const card = models.length > 0 ? testId("hub-model") : testId("hub-account")
+  await click(card.querySelector<HTMLElement>('[data-testid="manage-nodes"]')!)
   return sent
 }
 
@@ -151,6 +157,63 @@ test("a conflict reads the list again, names the nodes that moved, and saves not
   expect(sent).toHaveLength(1)
   await click(testId("manage-nodes-save"))
   expect(sent.map((request) => request.ifMatch)).toEqual(['"3"', '"5"'])
+})
+
+test("a conflict after select all sends only what the save would have changed, never a holder taken off meanwhile", async () => {
+  const taken: AssignmentsReply = { revision: "5", nodes: [holding(GPU, "gpu", false), holding(NAS, "nas", false), holding(LAB, "lab", false, false)] }
+  let posts = 0
+  const sent = await mount(({ method }) => {
+    if (method === "GET") return Response.json(posts === 0 ? ASSIGNMENTS : taken)
+    posts += 1
+    return posts === 1 ? Response.json({ error: "stale", kind: "stale_revision" }, { status: STALE_STATUS }) : Response.json({ ...taken, revision: "6", results: [] })
+  })
+  await click(testId("manage-nodes-all"))
+  await click(testId("manage-nodes-review"))
+  await click(testId("manage-nodes-save"))
+
+  expect(testId("manage-nodes-adds").textContent).toBe(`${addsTo(1)}nas${WHEN_ONLINE}`)
+  await click(testId("manage-nodes-save"))
+
+  const added = { changes: [{ resource: RESOURCE, add: [{ node: NAS }], remove: [] }] }
+  expect(sent.map((request) => request.body)).toEqual([added, added])
+})
+
+test("a retry that succeeds shows every result, though only refused ones were shown", async () => {
+  let posts = 0
+  await mount(({ method }) => {
+    if (method === "GET") return Response.json(ASSIGNMENTS)
+    posts += 1
+    const results = posts === 1
+      ? [{ resource: RESOURCE, node: NAS, outcome: "refused", code: "too_many_accounts" }, { resource: RESOURCE, node: GPU, outcome: "removed" }]
+      : [{ resource: RESOURCE, node: NAS, outcome: "assigned" }]
+    return Response.json({ ...ASSIGNMENTS, revision: String(3 + posts), results })
+  })
+  await click(box(NAS))
+  await click(box(GPU))
+  await click(testId("manage-nodes-review"))
+  await click(testId("manage-nodes-save"))
+  await click(testId("manage-nodes-refused-only"))
+
+  await click(testId("manage-nodes-retry"))
+
+  const shown = [...document.querySelectorAll('[data-testid="manage-nodes-result"]')]
+  expect(shown.map((result) => [result.getAttribute("data-node"), result.getAttribute("data-outcome")])).toEqual([[NAS, "assigned"]])
+  expect(document.querySelector('[data-testid="manage-nodes-refused-only"]')).toBeNull()
+})
+
+test("a node that holds a model without its key is said to, and pointed to its Models tab to lend the key", async () => {
+  await mount(({ method }) => method === "GET"
+    ? Response.json(KEYLESS_HOLDER)
+    : Response.json({ ...KEYLESS_HOLDER, revision: "4", results: [{ resource: MODEL_RESOURCE, node: NAS, outcome: "already_assigned", keyless: true }] }), [MODEL])
+
+  expect(row(GPU).textContent).toContain(`${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.`)
+  await click(box(NAS))
+  await click(testId("manage-nodes-review"))
+  await click(testId("manage-nodes-save"))
+
+  const kept = testId("manage-nodes-kept-keyless")
+  expect(kept.textContent).toBe(`${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.`)
+  expect(kept.querySelector("a")?.getAttribute("href")).toBe(`/nodes/${NAS}/models`)
 })
 
 test("select all chooses only the nodes matching the search that may change", async () => {

@@ -46,14 +46,15 @@ function useNodeLabel() {
   return (node: string) => listed.find((shown) => shown.id === node)?.label ?? node.slice(0, 8)
 }
 
-/** Opens the Manage nodes dialog, loaded the first time it opens and kept so closing it returns focus here. */
-function ManageNodes(managed: ManagedResource) {
+/** Opens the Manage nodes dialog, loaded the first time it opens and kept so closing it returns focus here. `onOpened`
+ * hears it open, so a card keeps it after a save takes the last node off a resource this server cannot lend. */
+function ManageNodes({ onOpened, ...managed }: ManagedResource & { onOpened: () => void }) {
   const [open, setOpen] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const opener = useRef<HTMLButtonElement>(null)
   return (
     <>
-      <Button ref={opener} size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => { setLoaded(true); setOpen(true) }} data-testid="manage-nodes">{MANAGE_NODES}</Button>
+      <Button ref={opener} size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => { setLoaded(true); setOpen(true); onOpened() }} data-testid="manage-nodes">{MANAGE_NODES}</Button>
       {loaded && (
         <Suspense fallback={null}>
           <ManageNodesDialog {...managed} open={open} onOpenChange={setOpen} opener={opener} />
@@ -125,13 +126,15 @@ function FleetAccountCard({ account, label, onChanged }: { account: FleetHubAcco
       {account.leasable && isCopilot(account.provider) && <span className="basis-full" data-testid="hub-account-revoke-note">{COPILOT_REVOKE_NOTE}</span>}
     </>
   )
-  const manage = (account.leasable || account.nodes.length > 0) && (
+  const [managed, setManaged] = useState(false)
+  const manage = (account.leasable || account.nodes.length > 0 || managed) && (
     <ManageNodes
       resource={{ kind: "account", provider: account.provider, account: account.account, keyless: account.kind === "keyless" }}
       name={`${providerName(account.provider)} · ${account.account}`}
       lendable={account.leasable}
       sharingWarning={account.sharing_warning}
       onChanged={onChanged}
+      onOpened={() => setManaged(true)}
     />
   )
   return (
@@ -162,8 +165,9 @@ function FleetEndpointCard({ endpoint, label, onChanged }: { endpoint: FleetHubE
       {endpoint.base_url && <span className="break-all" data-testid="hub-model-base-url">· {sendsTo(endpoint.base_url)}</span>}
     </>
   )
-  const manage = (endpoint.lendable || endpoint.nodes.length > 0) && (
-    <ManageNodes resource={{ kind: "endpoint", class: endpoint.class, name: endpoint.name, keyless: !endpoint.keyed }} name={endpoint.name} lendable={endpoint.lendable} onChanged={onChanged} />
+  const [managed, setManaged] = useState(false)
+  const manage = (endpoint.lendable || endpoint.nodes.length > 0 || managed) && (
+    <ManageNodes resource={{ kind: "endpoint", class: endpoint.class, name: endpoint.name, keyless: !endpoint.keyed }} name={endpoint.name} lendable={endpoint.lendable} onChanged={onChanged} onOpened={() => setManaged(true)} />
   )
   return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={pills} meta={meta} aside={manage} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`} />
 }
