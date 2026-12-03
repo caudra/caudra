@@ -12,7 +12,7 @@ use std::fs::File;
 use std::iter;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 #[cfg(target_os = "linux")]
@@ -112,6 +112,14 @@ const TAGGER: &str = "tagger A <a@caudra.invalid> 0 +0000";
 const SHALLOW: &str = "shallow";
 const DOT_GIT: &str = ".git";
 const SEPARATE_GIT_DIR: &str = "separate.git";
+const MAIN: &str = "main";
+const LINKED: &str = "linked";
+const BORROWER: &str = "borrower";
+const SUBMODULE: &str = "module";
+const WORKTREES: &str = "worktrees";
+const MODULES: &str = "modules";
+const COMMON_DIR: &str = "commondir";
+const GIT_DIR: &str = "gitdir";
 const FILE_MODE: &str = "100644";
 const MERGED: &str = "merged.txt";
 const PARENT_TEXT: &str = "a\nb\n";
@@ -361,7 +369,13 @@ fn a_workbench_read_rebuilt_past_the_memory_cap_is_refused(
 /// A repository whose `HEAD` is a commit of an empty tree, and that commit's id.
 fn committed() -> (TempDir, gix::Repository, String) {
     let dir = tempfile::tempdir().unwrap();
-    let repo = gix::init(dir.path()).unwrap();
+    let (repo, commit) = committed_at(dir.path());
+    (dir, repo, commit)
+}
+
+/// [`committed`] at `path`.
+fn committed_at(path: &Path) -> (gix::Repository, String) {
+    let repo = gix::init(path).unwrap();
     let tree = repo.objects.write_buf(Kind::Tree, b"").unwrap();
     let commit = format!("tree {tree}\n{SIGNATURES}\n\ncommitted\n");
     let commit = repo
@@ -369,7 +383,73 @@ fn committed() -> (TempDir, gix::Repository, String) {
         .write_buf(Kind::Commit, commit.as_bytes())
         .unwrap();
     fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
-    (dir, repo, commit.to_string())
+    (repo, commit.to_string())
+}
+
+/// A checkout in `root` and the commit at its `HEAD`.
+type Checkout = (PathBuf, String);
+
+/// A worktree linked to a [`committed`] repository, as `git worktree add --detach` makes one.
+fn linked_worktree(root: &Path) -> Checkout {
+    let (repo, commit) = committed_at(&root.join(MAIN));
+    let private = repo.git_dir().join(WORKTREES).join(LINKED);
+    let worktree = root.join(LINKED);
+    fs::create_dir_all(&private).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(private.join(HEAD), format!("{commit}\n")).unwrap();
+    fs::write(private.join(COMMON_DIR), "../..\n").unwrap();
+    let dot_git = worktree.join(DOT_GIT);
+    fs::write(private.join(GIT_DIR), format!("{}\n", dot_git.display())).unwrap();
+    fs::write(&dot_git, format!("gitdir: {}\n", private.display())).unwrap();
+    (worktree, commit)
+}
+
+/// A [`committed`] repository checked out as a submodule of another, its git directory kept in
+/// the other's, as `git submodule add` leaves it.
+fn submodule(root: &Path) -> Checkout {
+    gix::init(root).unwrap();
+    let worktree = root.join(SUBMODULE);
+    let (_, commit) = committed_at(&worktree);
+    let modules = root.join(DOT_GIT).join(MODULES);
+    fs::create_dir_all(&modules).unwrap();
+    fs::rename(worktree.join(DOT_GIT), modules.join(SUBMODULE)).unwrap();
+    fs::write(
+        worktree.join(DOT_GIT),
+        format!("gitdir: ../.git/{MODULES}/{SUBMODULE}\n"),
+    )
+    .unwrap();
+    (worktree, commit)
+}
+
+/// A repository whose `HEAD` is a commit it holds only through its alternates, which name the
+/// objects of a [`committed`] one.
+fn borrowing(root: &Path) -> Checkout {
+    let (lender, commit) = committed_at(&root.join(MAIN));
+    let worktree = root.join(BORROWER);
+    let repo = gix::init(&worktree).unwrap();
+    let alternates = repo.git_dir().join(OBJECTS).join(ALTERNATES);
+    fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+    let lent = lender.git_dir().join(OBJECTS);
+    fs::write(alternates, format!("{}\n", lent.display())).unwrap();
+    fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+    (worktree, commit)
+}
+
+/// A checkout laid out as git lays out each of these reads its commits through its engine,
+/// whether its repository was approved by the asking process or located by the engine.
+#[test_case(linked_worktree ; "linked_worktree")]
+#[test_case(submodule ; "submodule")]
+#[test_case(borrowing ; "repository_borrowing_objects")]
+fn a_checkout_reads_its_commits_through_its_engine(checkout: fn(&Path) -> Checkout) {
+    let dir = tempfile::tempdir().unwrap();
+    let (worktree, commit) = checkout(dir.path());
+    let engine = engine(INTERACTIVE_LIMITS);
+    let approved = Checked::worktree(&Repo::discover(&worktree).unwrap()).unwrap();
+    let located = engine.locate(&worktree, &never).unwrap();
+    for checked in [approved, located] {
+        let read = engine.commit(&checked, &commit, &never).unwrap();
+        assert_eq!(read.commit.id, commit);
+    }
 }
 
 /// A commit's page reads the annotated tags naming the commit, and whether it sits at a shallow
@@ -444,6 +524,28 @@ fn a_conflicts_merge_is_worked_out_in_its_engine() {
         (json!(merge.regions), merge.auto_result.as_str()),
         (regions, PARENT_TEXT)
     );
+}
+
+/// A path a merge stopped on reads each of its three stages, and how they merge, through its
+/// engine, which sends each as a file of its own.
+#[test]
+fn a_conflicts_three_stages_are_read_in_its_engine() {
+    let (dir, _) = diverged(PARENT_TEXT, OURS_TEXT, THEIRS_TEXT);
+    let repo = Repo::discover(dir.path()).unwrap();
+    repo.record_conflict(
+        MERGED,
+        [Some(PARENT_TEXT), Some(OURS_TEXT), Some(THEIRS_TEXT)],
+    )
+    .unwrap();
+    let checked = Checked::worktree(&repo).unwrap();
+    let read = engine(INTERACTIVE_LIMITS)
+        .conflict_sides(&checked, MERGED, &never)
+        .unwrap()
+        .expect("a conflict");
+    let sides = [read.sides.base, read.sides.current, read.sides.incoming];
+    let texts = [PARENT_TEXT, OURS_TEXT, THEIRS_TEXT].map(|text| Some(text.to_owned()));
+    let merge = read.merge.expect("a merge");
+    assert_eq!((sides, merge.auto_result.as_str()), (texts, PARENT_TEXT));
 }
 
 /// A merge whose sides differ in more places than a merge answers with is refused in its engine.

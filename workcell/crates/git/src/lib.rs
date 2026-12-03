@@ -866,6 +866,8 @@ mod guard_tests {
     #[test_case(Opener::Open(WORKTREE_GIT_DIR) ; "linked_worktree_git_dir")]
     #[test_case(Opener::Open("r/m") ; "submodule")]
     #[test_case(Opener::Discover("r/m") ; "submodule_found")]
+    #[test_case(Opener::Open("s") ; "bare_repository_borrowing_objects")]
+    #[test_case(Opener::Discover("t/objects") ; "bare_repository_found_upward")]
     fn regular_repositories_open(opener: Opener) {
         let dir = layout();
 
