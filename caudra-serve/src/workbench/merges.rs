@@ -127,7 +127,9 @@ impl Merges {
     /// what tells it to stop. `None` when it outlasts `wait`, and the work
     /// then finishes into the cache, or when [`RUNNING_MERGES`] are already
     /// being worked out. A failure is never remembered, and neither is work
-    /// stopped once every request for it left before it answered.
+    /// stopped once every request for it left before it answered. Work that
+    /// finished before it was told to stop is remembered even when its last
+    /// request left since: the merge of two commits never changes.
     pub(super) async fn mergeability(
         self: Arc<Self>,
         key: MergeKey,
