@@ -122,7 +122,7 @@ export default function GraphView({ tab, path, client, version, focused, openSou
           <PathsPane graph={graph} target={target} view={view} scope={scope} outline={schema} state={state} update={update} search={search} choose={ids => update({ selected: ids.slice(0, MAX_SELECTED) })} />
         </TabsContent>
         <TabsContent value="changes" className="flex min-h-0 flex-col">
-          <ChangesPane graph={graph} path={path} scope={file} revisions={revisions.kind === "ready" ? revisions.data : null} newer={state.revision} older={state.base} setOlder={base => update({ base })} />
+          <ChangesPane graph={graph} path={path} scope={file} outline={schema} revisions={revisions.kind === "ready" ? revisions.data : null} newer={state.revision} older={state.base} setOlder={base => update({ base })} />
         </TabsContent>
       </Tabs>
       <aside aria-label={EVIDENCE} className="shrink-0 border-t @3xl:w-80 @3xl:overflow-y-auto @3xl:border-t-0 @3xl:border-l">

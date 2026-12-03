@@ -19,6 +19,11 @@ export function typeName(outline: Outline | null, id: string): string {
   return entry?.label ?? id
 }
 
+/** The label `outline` gives prop `id`, else the id: a prop the schema never declared has none. */
+export function propName(outline: Outline | null, id: string): string {
+  return outline?.props.find(prop => prop.id === id)?.label ?? id
+}
+
 /** How a group of links reads from its anchor: the link type's label going out, and its inverse
  * label coming in, or the label marked as reversed when the type declares none. */
 export function wayName(outline: Outline | null, linkType: string, way: Way): string {

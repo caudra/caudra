@@ -43,7 +43,10 @@ const outlineEntry = z.strictObject({
   id: z.string(), label: z.string().nullable(), declared: z.boolean(), count: natural,
   extends: z.array(z.string()), inverse_label: z.string().nullable(),
 })
-export const outlineSchema = z.strictObject({ objects: natural, links: natural, types: z.array(outlineEntry), link_types: z.array(outlineEntry) })
+const outlineProp = z.strictObject({ id: z.string(), label: z.string().nullable(), datatype: z.string().nullable(), declared: z.boolean(), count: natural })
+export const outlineSchema = z.strictObject({
+  objects: natural, links: natural, types: z.array(outlineEntry), link_types: z.array(outlineEntry), props: z.array(outlineProp),
+})
 const factSchema = z.strictObject({
   predicate: z.string(),
   values: z.array(z.strictObject({ value: z.unknown(), object: z.string().nullable(), claims: z.array(z.string()) })),

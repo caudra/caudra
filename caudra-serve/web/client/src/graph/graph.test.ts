@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { promptBlocks, sentHeading } from "@/composer/draft"
 import { graphAttachment, selectionUri } from "./chat"
 import { claimValue, quoteOf, validInterval, webAddress } from "./evidence"
-import { focusCanvas, moreId, wayName } from "./focus"
+import { focusCanvas, moreId, propName, wayName } from "./focus"
 import { EMPTY_GRAPH_STATE, graphPath, isGraphFile, linkOf, parseGraphLink, viewOf } from "./link"
 import { byLength, routeIds } from "./paths"
 import { attachmentSchema, focusSchema, outlineSchema, routesSchema, type Focus } from "./schema"
@@ -17,6 +17,7 @@ const ADA = "o_ada"
 const ACME = "o_acme"
 const LINK = "l_ada_acme"
 const WORKS_AT = "lt:local/works_at"
+const ROLE = "p:local/role"
 
 test.each<[unknown, string | null]>([
   ["https://example.com/a?b=1", "https://example.com/a?b=1"],
@@ -94,6 +95,12 @@ test("a group crossed against its links reads the inverse label, or the label ma
   expect(wayName(OUTLINE, WORKS_AT, "out")).toBe("works at")
   expect(wayName(OUTLINE, WORKS_AT, "in")).toBe("← works at")
   expect(wayName(inverse, WORKS_AT, "in")).toBe("employs")
+})
+
+test("a prop reads by the label the schema gives it, and by its id when the schema has none", () => {
+  expect(propName(OUTLINE, ROLE)).toBe("role")
+  expect(propName(OUTLINE, "p:local/site")).toBe("p:local/site")
+  expect(propName(null, ROLE)).toBe(ROLE)
 })
 
 test("paths group by length and name every object and link they cross", () => {

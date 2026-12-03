@@ -16,14 +16,15 @@ use caudra_graph_index::{
 };
 
 use super::engine::{
-    CLAIMS, IDS, LABEL, Loaded, SOURCE, SUBJECT, TYPE, TYPES, WHOLE, entry_source, fact,
-    index_direction, index_error, link_visible, moment, object_visible, page, reach, resolve,
-    resolve_all, resolved, status_name, step, subtypes, within_count,
+    CLAIMS, IDS, LABEL, Loaded, PREDICATE, PROPS, SOURCE, SUBJECT, TYPE, TYPES, WHOLE,
+    entry_source, fact, index_direction, index_error, link_visible, moment, object_visible, page,
+    reach, resolve, resolve_all, resolved, status_name, step, subtypes, within_count,
 };
 use super::protocol::{
     Answer, Batch, Changes, Degree, Facet, Facets, FieldDiff, FieldOp, Focus, Group, Hit, Length,
     MAX_FACETS, MAX_GROUP_CAP, MAX_ROOTS, Matched, Member, Named, Node, Op, Outline, OutlineEntry,
-    Paths, RecordDiff, Route, Routes, Row, RowKind, Rows, Search, Sort, Version, View, Way, Window,
+    OutlineProp, Paths, RecordDiff, Route, Routes, Row, RowKind, Rows, Search, Sort, Version, View,
+    Way, Window,
 };
 use super::{GraphError, parse, record_json, sha256, value_json};
 use crate::media_diff::capped;
@@ -32,6 +33,7 @@ const ALIASES: &str = "aliases";
 const IDENTIFIERS: &str = "identifiers";
 const EXTENDS: &str = "extends";
 const INVERSE_LABEL: &str = "inverse_label";
+const DATATYPE: &str = "datatype";
 const BATCH: &str = "batch";
 const RECORDED_AT: &str = "recorded_at";
 const RECORDED_BY: &str = "recorded_by";
@@ -53,6 +55,7 @@ pub(super) fn outline(state: &Loaded, view: &View) -> Result<Answer, GraphError>
     let document = &state.document;
     let timeline = Timeline::new(document);
     let mut types: HashMap<&str, usize> = HashMap::new();
+    let mut props: HashMap<&str, usize> = HashMap::new();
     let mut objects = 0;
     for object in document.records_of(&Kind::Object) {
         if object_visible(&timeline, object, &view) {
@@ -60,6 +63,7 @@ pub(super) fn outline(state: &Loaded, view: &View) -> Result<Answer, GraphError>
             for id in object.strings(TYPES) {
                 *types.entry(id).or_default() += 1;
             }
+            count_props(&mut props, object);
         }
     }
     let mut link_types: HashMap<&str, usize> = HashMap::new();
@@ -70,9 +74,17 @@ pub(super) fn outline(state: &Loaded, view: &View) -> Result<Answer, GraphError>
             if let Some(id) = link.str_field(TYPE) {
                 *link_types.entry(id).or_default() += 1;
             }
+            count_props(&mut props, link);
         }
     }
-    let entries = |kind: Kind, counts: &HashMap<&str, usize>| {
+    for claim in document.records_of(&Kind::Claim) {
+        if matches!(timeline.claim_state(claim.id(), &view), ClaimState::Active)
+            && let Some(id) = claim.str_field(PREDICATE)
+        {
+            *props.entry(id).or_default() += 1;
+        }
+    }
+    let schema = |kind: Kind, counts: &HashMap<_, usize>| {
         let declared: BTreeMap<&str, &Record> = document
             .records_of(&kind)
             .iter()
@@ -82,13 +94,21 @@ pub(super) fn outline(state: &Loaded, view: &View) -> Result<Answer, GraphError>
         let ids: BTreeSet<&str> = declared.keys().chain(counts.keys()).copied().collect();
         ids.into_iter()
             .map(|id| {
-                let record = declared.get(id);
+                let record = declared.get(id).copied();
+                (id, record, counts.get(id).copied().unwrap_or_default())
+            })
+            .collect::<Vec<_>>()
+    };
+    let entries = |kind: Kind, counts: &HashMap<_, usize>| {
+        schema(kind, counts)
+            .into_iter()
+            .map(|(id, record, count)| {
                 let field = |name| record.and_then(|record| record.str_field(name));
                 OutlineEntry {
                     id: id.to_owned(),
                     label: field(LABEL).map(capped),
                     declared: record.is_some(),
-                    count: counts.get(id).copied().unwrap_or_default(),
+                    count,
                     extends: record
                         .map(|record| record.strings(EXTENDS).map(str::to_owned).collect())
                         .unwrap_or_default(),
@@ -97,12 +117,35 @@ pub(super) fn outline(state: &Loaded, view: &View) -> Result<Answer, GraphError>
             })
             .collect()
     };
+    let props = schema(Kind::Prop, &props)
+        .into_iter()
+        .map(|(id, record, count)| {
+            let field = |name| record.and_then(|record| record.str_field(name));
+            OutlineProp {
+                id: id.to_owned(),
+                label: field(LABEL).map(capped),
+                datatype: field(DATATYPE).map(str::to_owned),
+                declared: record.is_some(),
+                count,
+            }
+        })
+        .collect();
     Ok(Answer::Outline(Outline {
         objects,
         links,
         types: entries(Kind::Type, &types),
         link_types: entries(Kind::LinkType, &link_types),
+        props,
     }))
+}
+
+/// Counts each prop `record` holds in `counts`.
+fn count_props<'a>(counts: &mut HashMap<&'a str, usize>, record: &'a Record) {
+    if let Some(Value::Object(held)) = record.field(PROPS) {
+        for id in held.keys() {
+            *counts.entry(id.as_str()).or_default() += 1;
+        }
+    }
 }
 
 /// One record a page of rows may hold, with the values each filter reads.
@@ -807,6 +850,7 @@ mod tests {
     const LATE_SOURCE: &str = "s_late";
     const WORKS_AT: &str = "lt:local/works_at";
     const ROLE: &str = "p:local/role";
+    const SITE: &str = "p:local/site";
     const ACTIVE: &str = "active";
     const SUPERSEDED: &str = "superseded";
     const REJECTED: &str = "rejected";
@@ -1017,6 +1061,34 @@ mod tests {
         assert_eq!(count(&outline.types, "t:other/Person"), Some(0));
         assert_eq!(count(&outline.link_types, WORKS_AT), Some(links));
         assert_eq!(outline.links, links);
+    }
+
+    #[test_case(View::default(), Some(1) ; "latest")]
+    #[test_case(early(), None ; "early")]
+    fn the_outline_names_each_prop_and_counts_its_uses_at_the_view(
+        view: View,
+        sites: Option<usize>,
+    ) {
+        let text = with(&[
+            r#"{"kind":"object","id":"o_dee","label":"Dee","types":["t:local/Person"],"props":{"p:local/site":"Berlin"},"recorded_at":"2025-06-01T00:00:00Z","recorded_by":"user"}"#.to_owned(),
+        ]);
+        let Answer::Outline(outline) = ask(&mut load(&text), Read::Outline(view)).unwrap() else {
+            panic!("not an outline");
+        };
+        let prop = |id: &str| outline.props.iter().find(|prop| prop.id == id);
+        let role = prop(ROLE).unwrap();
+        assert_eq!(
+            (
+                role.label.as_deref(),
+                role.datatype.as_deref(),
+                role.declared,
+                role.count
+            ),
+            (Some("role"), Some("string"), true, 1)
+        );
+        let site = prop(SITE);
+        assert_eq!(site.map(|site| site.count), sites);
+        assert!(site.is_none_or(|site| !site.declared && site.label.is_none()));
     }
 
     #[test_case(View::default(), 3 ; "latest")]

@@ -147,6 +147,8 @@ test("Enter on a hit selects it, focuses it and shows its evidence", async () =>
   expect(evidence).toContain("Ada is an engineer")
   expect(evidence).toContain("Checked with Ada.")
   expect(evidence).toContain("Team page")
+  expect([...host.querySelectorAll("[data-testid=graph-evidence] dt")].map(term => term.textContent)).toContain("role")
+  expect(evidence).not.toContain("p:local/role")
   expect(linkState()).toMatchObject({ tab: TAB, pane: "focus", selected: [ADA], focus: ADA })
 })
 

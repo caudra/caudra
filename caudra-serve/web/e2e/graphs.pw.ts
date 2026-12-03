@@ -23,6 +23,8 @@ const ADA_LINE = 'object "o_ada" "Ada" types "t:local/Person"'
 const NOTE = "Checked with Ada."
 const SOURCE_TITLE = "Team page"
 const SOURCE_URL = "https://example.com/team"
+/** The label the fixture's schema gives `p:local/role`, and Ada's value of it. */
+const ROLE_FACT = { label: "role", id: "p:local/role", value: "engineer" }
 /** More Tab presses than any control in the tab is away from the one before it. */
 const MOST_TABS = 25
 
@@ -134,5 +136,18 @@ test("the changes pane lists what the working tree changed since the last commit
   await expect(change).toContainText("Bo → Bob")
   await expect(change.getByRole("definition")).toHaveText("Bo → Bob")
   await shoot(page, info, SHOTS, "changes")
+  expect(errors).toEqual([])
+})
+
+test("facts name a prop by the label the schema gives it", async ({ page }, info) => {
+  const { errors } = await graphFlow(page, info, "graph-props")
+  await page.goto(`${new URL(page.url()).pathname}?file=${GRAPH_FILE}`)
+  const view = page.getByTestId("graph-view").filter({ visible: true })
+  const ada = view.getByRole("listbox", { name: ROWS_LABEL, exact: true }).getByRole("option", { name: /Ada/ })
+  await expect(ada).toContainText(`${ROLE_FACT.label}: ${ROLE_FACT.value}`)
+  await ada.click()
+  const evidence = view.getByRole("complementary", { name: EVIDENCE, exact: true })
+  await expect(evidence.getByRole("term").filter({ hasText: ROLE_FACT.label })).toHaveText(ROLE_FACT.label)
+  await expect(evidence).not.toContainText(ROLE_FACT.id)
   expect(errors).toEqual([])
 })

@@ -368,6 +368,18 @@ pub struct Outline {
     pub links: usize,
     pub types: Vec<OutlineEntry>,
     pub link_types: Vec<OutlineEntry>,
+    pub props: Vec<OutlineProp>,
+}
+
+/// A prop, declared or only used, with the objects and links the view shows that hold it plus the
+/// claims active at the view that assert it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutlineProp {
+    pub id: String,
+    pub label: Option<String>,
+    pub datatype: Option<String>,
+    pub declared: bool,
+    pub count: usize,
 }
 
 /// A type or link type, declared or only used, with the objects or links of exactly it the view

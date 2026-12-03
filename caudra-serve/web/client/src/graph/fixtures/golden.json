@@ -65,6 +65,15 @@
         "extends": [],
         "inverse_label": null
       }
+    ],
+    "props": [
+      {
+        "id": "p:local/role",
+        "label": "role",
+        "datatype": "string",
+        "declared": true,
+        "count": 1
+      }
     ]
   },
   "rows": {

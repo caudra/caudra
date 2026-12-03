@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 
 
 import { Button } from "#web/components/ui/button"
 import { plainText } from "@/graph/evidence"
-import { nodeName, typeName } from "@/graph/focus"
+import { nodeName, propName, typeName } from "@/graph/focus"
 import type { GraphClient } from "@/graph/client"
 import type { GraphTarget, Outline, Rows, View } from "@/graph/schema"
 import {
@@ -144,7 +144,7 @@ function RowCells({ row, outline }: { row: RowItem; outline: Outline | null }) {
   const record = row.record
   const types = record.kind === "link" ? [] : Array.isArray(record.types) ? record.types.filter(type => typeof type === "string") : []
   const ends = row.ends.map(nodeName).join(" → ")
-  const facts = row.facts.map(fact => `${typeName(outline, fact.predicate)}: ${fact.values.map(value => plainText(value.value)).join(", ")}`).join("; ")
+  const facts = row.facts.map(fact => `${propName(outline, fact.predicate)}: ${fact.values.map(value => plainText(value.value)).join(", ")}`).join("; ")
   return <>
     <span className="truncate font-medium">{rowLabel(row, outline)}</span>
     <span className="truncate text-xs text-muted-foreground @3xl:text-sm">{record.kind === "link" ? ends : types.map(type => typeName(outline, type)).join(", ")}</span>
