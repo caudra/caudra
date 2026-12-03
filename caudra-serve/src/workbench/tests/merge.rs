@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::Path;
 
+use caudra_diff::merge3;
 use caudra_files::fs::confined::MAX_FILE_BYTES;
+use caudra_files::scm::engine::ConflictRead;
 use caudra_files::scm::ops::INVALID_ID;
 use caudra_files::scm::repo::{
     ConflictKind, ConflictLabels, ConflictSides, ConflictStages, MergeConflict, MergeConflictKind,
@@ -192,17 +194,20 @@ fn write_and_check_merge_contract_fixture(_: ()) {
         from: from.map(str::to_owned),
         kind,
     };
-    let sides = ConflictReply::new(ConflictSides {
-        kind: ConflictKind::Text,
-        base: Some(ORIGINAL.to_owned()),
-        current: Some(TWO_LINES.to_owned()),
-        incoming: Some(CHANGED.to_owned()),
-        stages: ConflictStages::default(),
-        labels: ConflictLabels {
-            current: Some(MAIN.to_owned()),
-            incoming: Some(FEATURE.to_owned()),
-            base: Some("a".repeat(SHORT_ID)),
+    let sides = ConflictReply::new(ConflictRead {
+        sides: ConflictSides {
+            kind: ConflictKind::Text,
+            base: Some(ORIGINAL.to_owned()),
+            current: Some(TWO_LINES.to_owned()),
+            incoming: Some(CHANGED.to_owned()),
+            stages: ConflictStages::default(),
+            labels: ConflictLabels {
+                current: Some(MAIN.to_owned()),
+                incoming: Some(FEATURE.to_owned()),
+                base: Some("a".repeat(SHORT_ID)),
+            },
         },
+        merge: Some(merge3(ORIGINAL, TWO_LINES, CHANGED)),
     });
     let preview = ConflictReply {
         result: sides.auto_result.clone(),

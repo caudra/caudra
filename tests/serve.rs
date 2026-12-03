@@ -945,6 +945,11 @@ mod git_engine {
     const PEAK_FIELD: &str = "VmHWM:";
     const KIBIBYTE: u64 = 1024;
     const CONFLICTS: &str = "conflicts";
+    /// Lines of each side of a merge whose preview would have the server hold a slice of each
+    /// line of all three, far more than [`SERVER_GROWTH`].
+    const MANY_LINES: usize = 4 * MEBIBYTE as usize;
+    const OUR_LINE: &str = "ours\n";
+    const THEIR_LINE: &str = "theirs\n";
     const NO_MERGE_READ: &str = "the merge never waited on the index";
     /// Where Linux tells what a thread waits in, and what it tells for a FIFO's open.
     const WAIT_CHANNEL: &str = "wchan";
@@ -1120,6 +1125,42 @@ mod git_engine {
         assert!(grown < SERVER_GROWTH, "{grown}");
     }
 
+    /// A merge's preview of a file whose sides run to millions of lines works their merge out in
+    /// its engine, so the server never holds a slice of each line.
+    #[test]
+    fn a_merge_previews_lines_never_swell_the_server() {
+        let home = Home::new();
+        let lines = "\n".repeat(MANY_LINES);
+        let (root, [ours, theirs]) = diverged_repository_of(
+            &home,
+            [
+                &lines,
+                &format!("{OUR_LINE}{lines}"),
+                &format!("{THEIR_LINE}{lines}"),
+            ],
+        );
+        let (server, browser) = home.started(home.serve(), None);
+        let worktree = browser.worktree(&root);
+        let pid = server.child.id();
+        let before = peak_memory(pid);
+        let preview = browser.json(
+            Method::GET,
+            &format!(
+                "{WORKTREES_API}/{worktree}/git/compare/conflict?base={ours}&head={theirs}&path={TRACKED}"
+            ),
+            None,
+        );
+        let kinds: Vec<_> = preview["regions"]
+            .as_array()
+            .expect("regions")
+            .iter()
+            .map(|region| region["kind"].clone())
+            .collect();
+        assert_eq!(kinds, [json!("conflict"), json!("unchanged")]);
+        let grown = peak_memory(pid).saturating_sub(before);
+        assert!(grown < SERVER_GROWTH, "{grown}");
+    }
+
     /// The most memory the process `pid` has held at once.
     fn peak_memory(pid: u32) -> u64 {
         let status = fs::read_to_string(format!("/proc/{pid}/status")).expect("a status");
@@ -1136,6 +1177,15 @@ mod git_engine {
     /// A repository in `home` whose two commits each change [`TRACKED`] from their parent's
     /// differently, and the ids of both.
     fn diverged_repository(home: &Home) -> (PathBuf, [String; 2]) {
+        diverged_repository_of(home, ["parent\n", "ours\n", "theirs\n"])
+    }
+
+    /// A repository in `home` of three commits of [`TRACKED`]: one holding the first of `texts`,
+    /// and two on top of it holding the others, and the ids of those two.
+    fn diverged_repository_of(
+        home: &Home,
+        [parent, ours, theirs]: [&str; 3],
+    ) -> (PathBuf, [String; 2]) {
         let (root, repo) = repository(home);
         let commit = |text: &str, parents: &[String]| {
             let blob = repo
@@ -1146,15 +1196,15 @@ mod git_engine {
             tree.extend(blob.as_bytes());
             let tree = repo.objects.write_buf(Kind::Tree, &tree).expect("a tree");
             let parents: String = parents.iter().map(|id| format!("parent {id}\n")).collect();
-            let commit = format!("tree {tree}\n{parents}{SIGNATURES}\n\n{text}");
+            let commit = format!("tree {tree}\n{parents}{SIGNATURES}\n\ndiverged\n");
             repo.objects
                 .write_buf(Kind::Commit, commit.as_bytes())
                 .expect("a commit")
                 .to_string()
         };
-        let parent = commit("parent\n", &[]);
-        let ours = commit("ours\n", std::slice::from_ref(&parent));
-        let theirs = commit("theirs\n", &[parent]);
+        let parent = commit(parent, &[]);
+        let ours = commit(ours, std::slice::from_ref(&parent));
+        let theirs = commit(theirs, &[parent]);
         fs::write(repo.git_dir().join(HEAD), format!("{ours}\n")).expect("a HEAD");
         (root, [ours, theirs])
     }

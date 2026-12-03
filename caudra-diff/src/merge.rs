@@ -10,14 +10,14 @@
 
 use std::ops::Range;
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 
 /// What git's merge aligns lines with, so a merge agrees with its about which
 /// changes collide.
 const ALGORITHM: Algorithm = Algorithm::Myers;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegionKind {
     Unchanged,
@@ -53,17 +53,17 @@ impl RegionKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeRegion {
     pub kind: RegionKind,
-    #[serde(serialize_with = "pair")]
+    #[serde(with = "pair")]
     pub base: Range<usize>,
-    #[serde(serialize_with = "pair")]
+    #[serde(with = "pair")]
     pub ours: Range<usize>,
-    #[serde(serialize_with = "pair")]
+    #[serde(with = "pair")]
     pub theirs: Range<usize>,
     /// Where the region sits in [`Merge::auto_result`].
-    #[serde(serialize_with = "pair")]
+    #[serde(with = "pair")]
     pub result: Range<usize>,
 }
 
@@ -79,7 +79,7 @@ impl MergeRegion {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Merge {
     /// In base order, together covering every line of each input.
     pub regions: Vec<MergeRegion>,
@@ -271,8 +271,25 @@ fn compose(
         .collect()
 }
 
-fn pair<S: Serializer>(range: &Range<usize>, serializer: S) -> Result<S::Ok, S::Error> {
-    [range.start, range.end].serialize(serializer)
+/// A range as the pair of its start and end.
+mod pair {
+    use std::ops::Range;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        range: &Range<usize>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        [range.start, range.end].serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Range<usize>, D::Error> {
+        let [start, end] = <[usize; 2]>::deserialize(deserializer)?;
+        Ok(start..end)
+    }
 }
 
 #[cfg(test)]

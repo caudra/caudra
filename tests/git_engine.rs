@@ -28,8 +28,8 @@ use caudra_agent::tools::registry::{Tool, ToolInvocation};
 use caudra_agent::tools::test_support::stub_ctx;
 use caudra_agent::{AgentMode, CancelToken};
 use caudra_files::scm::engine::{
-    Checked, Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, MergePreview,
-    REPOSITORY_CHANGED, SidesOf, start_from,
+    Checked, Class, ConflictRead, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES,
+    MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED, SidesOf, start_from,
 };
 use caudra_files::scm::repo::{ConflictLabels, Ref, RefKind, Repo, ScmError};
 use gix::object::Kind;
@@ -113,6 +113,12 @@ const SHALLOW: &str = "shallow";
 const DOT_GIT: &str = ".git";
 const SEPARATE_GIT_DIR: &str = "separate.git";
 const FILE_MODE: &str = "100644";
+const MERGED: &str = "merged.txt";
+const PARENT_TEXT: &str = "a\nb\n";
+const OURS_TEXT: &str = "x\nb\n";
+const THEIRS_TEXT: &str = "y\nb\n";
+const OUR_LINE: &str = "o\n";
+const THEIR_LINE: &str = "t\n";
 const SIGNATURES: &str =
     "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
 
@@ -384,6 +390,76 @@ fn a_commits_refs_and_edge_are_read_in_its_engine() {
         name: TAG.to_owned(),
     };
     assert_eq!((read.refs, read.boundary), (vec![tagged], true));
+}
+
+/// A repository of three commits of [`MERGED`]: one holding `parent`, and two on top of it
+/// holding `ours` and `theirs`, and the ids of those two.
+fn diverged(parent: &str, ours: &str, theirs: &str) -> (TempDir, [String; 2]) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let commit = |text: &str, parents: &[String]| {
+        let blob = repo.objects.write_buf(Kind::Blob, text.as_bytes()).unwrap();
+        let mut tree = format!("{FILE_MODE} {MERGED}\0").into_bytes();
+        tree.extend(blob.as_bytes());
+        let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+        let parents: String = parents.iter().map(|id| format!("parent {id}\n")).collect();
+        let commit = format!("tree {tree}\n{parents}{SIGNATURES}\n\ndiverged\n");
+        repo.objects
+            .write_buf(Kind::Commit, commit.as_bytes())
+            .unwrap()
+            .to_string()
+    };
+    let parent = commit(parent, &[]);
+    let ours = commit(ours, std::slice::from_ref(&parent));
+    let theirs = commit(theirs, &[parent]);
+    fs::write(repo.git_dir().join(HEAD), format!("{ours}\n")).unwrap();
+    (dir, [ours, theirs])
+}
+
+/// [`MERGED`] as merging the second of `heads` into the first in the repository at `dir` leaves
+/// it, read in its engine.
+fn previewed(dir: &TempDir, [base, head]: [String; 2]) -> Result<ConflictRead, ScmError> {
+    let preview = MergePreview {
+        base,
+        head,
+        path: MERGED.to_owned(),
+        from: None,
+        labels: ConflictLabels::default(),
+    };
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    engine(MERGE_LIMITS).merge_preview(&checked, preview, &never)
+}
+
+/// A conflicted file's sides are merged as text in their engine, which answers with the regions
+/// and the result of that merge.
+#[test]
+fn a_conflicts_merge_is_worked_out_in_its_engine() {
+    let (dir, heads) = diverged(PARENT_TEXT, OURS_TEXT, THEIRS_TEXT);
+    let merge = previewed(&dir, heads).unwrap().merge.expect("a merge");
+    let regions = json!([
+        { "kind": "conflict", "base": [0, 1], "ours": [0, 1], "theirs": [0, 1], "result": [0, 1] },
+        { "kind": "unchanged", "base": [1, 2], "ours": [1, 2], "theirs": [1, 2], "result": [1, 2] },
+    ]);
+    assert_eq!(
+        (json!(merge.regions), merge.auto_result.as_str()),
+        (regions, PARENT_TEXT)
+    );
+}
+
+/// A merge whose sides differ in more places than a merge answers with is refused in its engine.
+#[test]
+fn a_merge_past_the_most_regions_it_answers_with_is_refused() {
+    let lines: Vec<String> = (0..MAX_MERGE_REGIONS / 2 + 1)
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let parent = lines.concat();
+    let ours: String = lines.iter().flat_map(|line| [line, OUR_LINE]).collect();
+    let (dir, heads) = diverged(&parent, &ours, &format!("{THEIR_LINE}{parent}"));
+    let refused = previewed(&dir, heads);
+    assert!(
+        matches!(refused, Err(ScmError::TooManyMergeRegions)),
+        "{refused:?}"
+    );
 }
 
 /// A checkout whose git directory lives elsewhere, named by its `.git` file with no

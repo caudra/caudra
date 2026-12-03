@@ -195,8 +195,8 @@ pub(super) async fn conflict_preview(
                 base: None,
             },
         };
-        let sides = Engine::current().merge_preview(&checked(root)?, preview, stop)?;
-        let reply = ConflictReply::new(sides);
+        let reply =
+            ConflictReply::new(Engine::current().merge_preview(&checked(root)?, preview, stop)?);
         Ok(Json(ConflictReply {
             result: reply.auto_result.clone(),
             ..reply

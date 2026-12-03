@@ -20,6 +20,7 @@ use std::process::{Command, ExitCode};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use caudra_diff::{Merge, MergeRegion, merge3};
 use caudra_engine::frame::{Layout, MAGIC_START};
 use caudra_engine::{
     self as engine, EngineError, EngineProcess, MEBIBYTE, Slot, Slots, Spec, process,
@@ -59,8 +60,14 @@ const STACK_BYTES: usize = 16 * 1024 * 1024;
 const MAGIC: [u8; 4] = [MAGIC_START, b'G', b'I', b'T'];
 /// The largest JSON head a frame carries: a status of 10,000 entries, or a page of commits.
 const MAX_HEAD_BYTES: usize = 16 * 1024 * 1024;
-/// The most files one frame carries: a conflicted path's three sides.
-const MAX_FILES: u8 = 3;
+/// The most files one frame carries: a conflicted path's three sides, and their merge.
+const MAX_FILES: u8 = 4;
+/// The most bytes of files one frame carries: three sides, and their merge, which holds no more
+/// than all three.
+const MAX_FILES_BYTES: usize = 2 * 3 * MAX_FILE_BYTES as usize;
+/// The most regions a conflicted path's merge answers with. Each takes under a hundred bytes of
+/// the head, and the page that shows them holds every one.
+pub const MAX_MERGE_REGIONS: usize = 50_000;
 /// Where the engine runs, so no relative path it meets resolves against the asking process's
 /// folder.
 const WORKING_DIRECTORY: &str = "/";
@@ -270,7 +277,15 @@ pub struct Sides {
     pub diff_unset: bool,
 }
 
-/// [`ConflictSides`] without the text of its stages, which travel as files.
+/// A conflicted path as [`Engine::conflict_sides`] and [`Engine::merge_preview`] read it.
+#[derive(Debug)]
+pub struct ConflictRead {
+    pub sides: ConflictSides,
+    /// How the sides merge as text, `None` unless they do.
+    pub merge: Option<Merge>,
+}
+
+/// [`ConflictRead`] without the text of its stages and of their merge, which travel as files.
 #[derive(Debug, Serialize, Deserialize)]
 struct Conflict {
     kind: ConflictKind,
@@ -278,38 +293,70 @@ struct Conflict {
     labels: ConflictLabels,
     /// Which of base, current and incoming have text, in that order.
     texts: [bool; 3],
+    /// The regions of the merge, whose text travels after the stages'.
+    regions: Option<Vec<MergeRegion>>,
 }
 
 impl Conflict {
-    /// `sides` as the engine answers them: this, and the text of each stage that has one.
-    fn of(sides: ConflictSides) -> (Self, Vec<Vec<u8>>) {
-        let (texts, files) = files(
+    /// `sides` as the engine answers them, merged as text where they merge: this, the text of
+    /// each stage that has one, and the merge's.
+    fn of(sides: ConflictSides) -> Result<(Self, Vec<Vec<u8>>), ScmError> {
+        let merge = merged(&sides)?;
+        let (texts, mut files) = files(
             [sides.base, sides.current, sides.incoming].map(|text| text.map(String::into_bytes)),
         );
+        let regions = merge.map(|merge| {
+            files.push(merge.auto_result.into_bytes());
+            merge.regions
+        });
         let conflict = Self {
             kind: sides.kind,
             stages: sides.stages,
             labels: sides.labels,
             texts,
+            regions,
         };
-        (conflict, files)
+        Ok((conflict, files))
     }
 
-    /// The sides again, with the text of each stage from `files`.
-    fn sides(self, files: Vec<Vec<u8>>) -> Result<ConflictSides, ScmError> {
+    /// The path again, with the text of each stage and of the merge from `files`.
+    fn read(self, mut files: Vec<Vec<u8>>) -> Result<ConflictRead, ScmError> {
         let text = |file: Option<Vec<u8>>| {
             file.map(|bytes| String::from_utf8(bytes).map_err(|_| mismatched()))
                 .transpose()
         };
+        let merge = match self.regions {
+            Some(regions) => Some(Merge {
+                regions,
+                auto_result: text(files.pop())?.ok_or_else(mismatched)?,
+            }),
+            None => None,
+        };
         let [base, current, incoming] = placed(self.texts, files)?;
-        Ok(ConflictSides {
+        let sides = ConflictSides {
             kind: self.kind,
             base: text(base)?,
             current: text(current)?,
             incoming: text(incoming)?,
             stages: self.stages,
             labels: self.labels,
-        })
+        };
+        Ok(ConflictRead { sides, merge })
+    }
+}
+
+/// How `sides` merge as text, `None` unless both sides are text, refused past
+/// [`MAX_MERGE_REGIONS`].
+fn merged(sides: &ConflictSides) -> Result<Option<Merge>, ScmError> {
+    let (true, Some(current), Some(incoming)) =
+        (sides.kind.is_text(), &sides.current, &sides.incoming)
+    else {
+        return Ok(None);
+    };
+    let merge = merge3(sides.base.as_deref().unwrap_or_default(), current, incoming);
+    match merge.regions.len() > MAX_MERGE_REGIONS {
+        true => Err(ScmError::TooManyMergeRegions),
+        false => Ok(Some(merge)),
     }
 }
 
@@ -354,7 +401,7 @@ impl EngineProcess for Git {
         frame: Layout {
             magic: MAGIC,
             max_head_bytes: MAX_HEAD_BYTES,
-            max_frame_bytes: MAX_HEAD_BYTES + MAX_FILES as usize * MAX_FILE_BYTES as usize,
+            max_frame_bytes: MAX_HEAD_BYTES + MAX_FILES_BYTES,
             max_parts: MAX_FILES,
         },
         panicked: PANICKED,
@@ -773,21 +820,21 @@ impl Engine {
         }
     }
 
-    /// What each stage of the conflicted path at `path` in `repository` holds, `None` when the
-    /// path is not conflicted.
+    /// What each stage of the conflicted path at `path` in `repository` holds, and how they
+    /// merge as text, `None` when the path is not conflicted.
     pub fn conflict_sides(
         &self,
         repository: &Checked,
         path: &str,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Option<ConflictSides>, ScmError> {
+    ) -> Result<Option<ConflictRead>, ScmError> {
         let job = Job::Conflict {
             repository: repository.clone(),
             path: path.to_owned(),
         };
         match self.run(job, stop)? {
             (Answer::Conflict(None), files) if files.is_empty() => Ok(None),
-            (Answer::Conflict(Some(conflict)), files) => conflict.sides(files).map(Some),
+            (Answer::Conflict(Some(conflict)), files) => conflict.read(files).map(Some),
             _ => Err(mismatched()),
         }
     }
@@ -813,19 +860,19 @@ impl Engine {
     }
 
     /// What merging `preview`'s `head` into its `base` in `repository` makes of one file, as
-    /// [`Repo::merge_preview`] reads it, under a merge's limits.
+    /// [`Repo::merge_preview`] reads it, and how its sides merge as text, under a merge's limits.
     pub fn merge_preview(
         &self,
         repository: &Checked,
         preview: MergePreview,
         stop: &dyn Fn() -> bool,
-    ) -> Result<ConflictSides, ScmError> {
+    ) -> Result<ConflictRead, ScmError> {
         let job = Job::MergePreview {
             repository: repository.clone(),
             preview,
         };
         match self.run(job, stop)? {
-            (Answer::Conflict(Some(conflict)), files) => conflict.sides(files),
+            (Answer::Conflict(Some(conflict)), files) => conflict.read(files),
             _ => Err(mismatched()),
         }
     }
@@ -1025,12 +1072,13 @@ fn answer(job: Job) -> Response {
             let templates = repository.repo()?.change_request_templates(&base, &paths)?;
             Ok((Answer::Templates(templates), Vec::new()))
         }
-        Job::Conflict { repository, path } => {
-            match repository.repo()?.conflict_sides(&path)?.map(Conflict::of) {
-                Some((conflict, files)) => Ok((Answer::Conflict(Some(conflict)), files)),
-                None => Ok((Answer::Conflict(None), Vec::new())),
+        Job::Conflict { repository, path } => match repository.repo()?.conflict_sides(&path)? {
+            Some(sides) => {
+                let (conflict, files) = Conflict::of(sides)?;
+                Ok((Answer::Conflict(Some(conflict)), files))
             }
-        }
+            None => Ok((Answer::Conflict(None), Vec::new())),
+        },
         Job::Mergeability {
             repository,
             base,
@@ -1050,7 +1098,7 @@ fn answer(job: Job) -> Response {
                 preview.from.as_deref(),
                 preview.labels,
             )?;
-            let (conflict, files) = Conflict::of(sides);
+            let (conflict, files) = Conflict::of(sides)?;
             Ok((Answer::Conflict(Some(conflict)), files))
         }
         #[cfg(debug_assertions)]

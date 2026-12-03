@@ -186,6 +186,7 @@ impl From<ScmError> for ApiError {
             ScmError::TooLarge
             | ScmError::ObjectTooLarge
             | ScmError::TooLargeToCompare
+            | ScmError::TooManyMergeRegions
             | ScmError::MemoryLimit(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) | ScmError::NoSuchPath(_) => {
                 StatusCode::NOT_FOUND

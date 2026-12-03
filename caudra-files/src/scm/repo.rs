@@ -173,6 +173,8 @@ pub enum ScmError {
     TooLargeToCompare,
     #[error("{0} {NOT_UTF8_SOURCE}")]
     NotUtf8(String),
+    #[error("This file's sides differ in too many places to merge line by line")]
+    TooManyMergeRegions,
     #[error("Reading the repository took longer than the {0}-second limit")]
     TimeLimit(u64),
     #[error("Reading the repository needed more than {0} MiB of memory")]
