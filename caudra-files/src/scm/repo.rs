@@ -71,8 +71,8 @@ pub use conflict::{
     Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
     ResolveError, STALE_CONFLICT, WorkingResult,
 };
-pub use file_log::{FileLog, FileRevision};
 pub(in crate::scm) use file_log::file_log_in;
+pub use file_log::{FileLog, FileRevision};
 pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
@@ -143,7 +143,7 @@ const MAX_REVISION_BYTES: usize = 256;
 const MAX_TAG_LINKS: usize = 4;
 const MIB: usize = 1024 * 1024;
 
-#[derive(Debug, thiserror::Error, Serialize, Deserialize)]
+#[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
 pub enum ScmError {
     #[error("{0} is not inside a git repository")]
     NotARepository(PathBuf),
@@ -220,7 +220,7 @@ impl Operation {
 /// One path the repository has something to say about. A path modified both in
 /// the index and in the worktree produces two of these, which is what lets the
 /// view list it under both headings the way `git status` describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Change {
     pub relative: String,
     /// Where a rename moved the file from, which is the path its old side is
@@ -543,12 +543,23 @@ impl Repo {
     }
 
     pub fn status(&self) -> Result<Vec<Change>, ScmError> {
+        self.status_on(None)
+    }
+
+    /// [`Self::status`] checking tracked files for modification on at most `threads` threads,
+    /// or on as many as gix picks for this system.
+    pub(super) fn status_on(&self, threads: Option<usize>) -> Result<Vec<Change>, ScmError> {
         let repo = self.open()?;
         let platform = repo
             .status(gix::progress::Discard)
             .map_err(read_error)?
             .untracked_files(untracked_files(&repo))
             .index_worktree_rewrites(Rewrites::default())
+            .index_worktree_options_mut(|options| {
+                if threads.is_some() {
+                    options.thread_limit = threads;
+                }
+            })
             .tree_index_track_renames(TrackRenames::Given(Rewrites::default()));
 
         let mut changes = Vec::new();

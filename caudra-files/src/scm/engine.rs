@@ -8,6 +8,8 @@
 //! asking process checked, or whose object stores differ from those it approved, where it
 //! approved them.
 
+mod flights;
+
 #[cfg(debug_assertions)]
 use std::env;
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -16,6 +18,7 @@ use std::fs;
 use std::hint;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Arc;
 #[cfg(debug_assertions)]
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -30,13 +33,15 @@ use serde::{Deserialize, Serialize};
 
 pub use caudra_engine::Limits;
 
+use super::remote::WebRemote;
 use super::repo::{
-    BlobSides, Commit, CommitFiles, CompareRequest, Compared, ConflictKind, ConflictLabels,
-    ConflictSides, ConflictStages, FileLog, Mergeability, Ref, Repo, Resolved, RevisionReader,
-    ScmError, SideAt, Template, TemplatePaths, bounded_blob, file_log_in, object_sources_of,
-    read_error,
+    BlobSides, Change, Commit, CommitFiles, CompareRequest, Compared, ConflictKind, ConflictLabels,
+    ConflictSides, ConflictStages, FileLog, Mergeability, Operation, Ref, Repo, Resolved,
+    RevisionReader, ScmError, SideAt, Template, TemplatePaths, bounded_blob, file_log_in,
+    object_sources_of, read_error,
 };
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
+use flights::Flights;
 
 /// The hidden subcommand that runs the engine.
 pub const ENGINE_COMMAND: &str = "__git-engine";
@@ -56,6 +61,23 @@ pub const MERGE_LIMITS: Limits = Limits {
 };
 /// How long an interactive job waits for a place before it is refused as busy.
 const INTERACTIVE_WAIT: Duration = Duration::from_secs(10);
+/// How long a status waits for a place before it is refused as busy: a watcher asks again on
+/// the next change, so a poll skips its round rather than queue behind walks and merges.
+const STATUS_WAIT: Duration = Duration::from_secs(2);
+/// The threads a status checks tracked files for modification on. Their stacks count toward
+/// the memory cap.
+const STATUS_THREADS: usize = 2;
+/// The most changes a status lists.
+pub const MAX_STATUS_CHANGES: usize = 10_000;
+/// The most bytes of the head a status's changes may take, as JSON at its longest, leaving room
+/// for the rest of the answer.
+const MAX_STATUS_BYTES: usize = MAX_HEAD_BYTES - MEBIBYTE as usize;
+/// What a change takes of the head besides the text of its paths, field names included.
+const CHANGE_FRAMING_BYTES: usize = 128;
+/// What a quote or a backslash takes in a JSON string.
+const JSON_ESCAPED_BYTES: usize = 2;
+/// What a control character takes in a JSON string at most: `\u00XX`.
+const JSON_CONTROL_BYTES: usize = 6;
 /// The stack a job runs on. It counts toward the memory cap.
 const STACK_BYTES: usize = 16 * 1024 * 1024;
 const MAGIC: [u8; 4] = [MAGIC_START, b'G', b'I', b'T'];
@@ -104,6 +126,7 @@ pub const REPOSITORY_CHANGED: &str =
 const OWN_DESCRIPTORS: &str = "/proc/self/fd";
 
 static SLOTS: Slots = Slots::reserving(MAX_ENGINES, RESERVED_FOR_INTERACTIVE);
+static FLIGHTS: Flights<StatusRead> = Flights::new();
 #[cfg(debug_assertions)]
 static STARTED_FROM: OnceLock<(PathBuf, Limits)> = OnceLock::new();
 
@@ -115,11 +138,25 @@ pub fn start_from(binary: PathBuf, limits: Limits) {
     STARTED_FROM.get_or_init(|| (binary, limits));
 }
 
+/// How many statuses took their place in this process. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn statuses_begun() -> usize {
+    flights::begun()
+}
+
+/// How many requests wait for a status of `repository`. Debug builds only.
+#[cfg(debug_assertions)]
+pub fn statuses_waiting(repository: &Checked) -> Result<usize, ScmError> {
+    Ok(FLIGHTS.waiting(&canonical(&repository.git_dir)?))
+}
+
 /// What a job costs at most, which sets its limits and the places it may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Class {
-    /// A read a person waits on: a status, a file's sides, a commit's files.
+    /// A read a person waits on: a file's sides, a commit's files.
     Interactive,
+    /// A worktree's status, which a watcher asks for again on every change.
+    Status,
     /// A walk through history: a graph, an overview, a comparison of branches.
     Walk,
     /// A merge computed to tell whether it conflicts, or to preview it.
@@ -129,17 +166,20 @@ pub enum Class {
 impl Class {
     pub const fn limits(self) -> Limits {
         match self {
-            Self::Interactive => INTERACTIVE_LIMITS,
+            Self::Interactive | Self::Status => INTERACTIVE_LIMITS,
             Self::Walk => WALK_LIMITS,
             Self::Merge => MERGE_LIMITS,
         }
     }
 
     /// A place for a job of this class held to `limits`: any place for an interactive job within
-    /// [`INTERACTIVE_WAIT`], else one past those reserved within the job's time limit.
+    /// [`INTERACTIVE_WAIT`], one past those reserved within [`STATUS_WAIT`] for a status, so
+    /// statuses never keep a person's reads waiting, else one past those reserved within the
+    /// job's time limit.
     fn place(self, limits: &Limits, stop: &dyn Fn() -> bool) -> Result<Slot<'static>, EngineError> {
         match self {
             Self::Interactive => SLOTS.take(INTERACTIVE_WAIT, stop),
+            Self::Status => SLOTS.take_unreserved(STATUS_WAIT, stop),
             Self::Walk | Self::Merge => SLOTS.take_unreserved(limits.time, stop),
         }
     }
@@ -249,6 +289,14 @@ pub enum SidesOf {
     },
     /// One side of a comparison each.
     Compare { old: SideAt, new: SideAt },
+    /// The change at `relative` as a status lists it: `HEAD` at `from`, or at `relative` without
+    /// it, and the index, once `staged`, else the index, or `HEAD` while the path is conflicted,
+    /// and the worktree's file.
+    Change {
+        relative: String,
+        from: Option<String>,
+        staged: bool,
+    },
 }
 
 /// One file of merging the commit `head` into the commit `base`: read at `path`, or at `from` on
@@ -271,6 +319,79 @@ pub struct CommitRead {
     pub refs: Vec<Ref>,
     /// Whether the commit sits at a shallow clone's edge.
     pub boundary: bool,
+}
+
+/// A worktree's status as [`Engine::status`] reads it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StatusRead {
+    /// At most [`MAX_STATUS_CHANGES`], staged first, each list by path.
+    pub changes: Vec<Change>,
+    /// Whether the status listed more changes than `changes` holds.
+    pub truncated: bool,
+    /// The branch `HEAD` names, or the commit it holds when detached.
+    pub head: Option<String>,
+    /// The page of the upstream's remote, else of the default remote.
+    pub remote: Option<WebRemote>,
+    /// The operation git stopped partway through.
+    pub operation: Option<Operation>,
+}
+
+impl StatusRead {
+    /// The status of `repo`, its changes cut to [`MAX_STATUS_CHANGES`] and to what fits the
+    /// answer's head.
+    fn of(repo: &Repo) -> Result<Self, ScmError> {
+        let mut changes = repo.status_on(Some(STATUS_THREADS))?;
+        Ok(Self {
+            truncated: cut(&mut changes, MAX_STATUS_BYTES),
+            changes,
+            head: repo.head_label(),
+            remote: repo.web_remote()?,
+            operation: repo.operation()?,
+        })
+    }
+}
+
+/// Cuts `changes` to [`MAX_STATUS_CHANGES`] and to those whose JSON fits `bytes`. Answers
+/// whether it cut any.
+fn cut(changes: &mut Vec<Change>, bytes: usize) -> bool {
+    let listed = changes.len();
+    let mut taken = 0;
+    let fitting = changes
+        .iter()
+        .take(MAX_STATUS_CHANGES)
+        .take_while(|change| {
+            taken += change_bytes(change);
+            taken <= bytes
+        })
+        .count();
+    changes.truncate(fitting);
+    fitting < listed
+}
+
+/// The most bytes `change` takes as JSON.
+fn change_bytes(change: &Change) -> usize {
+    [
+        Some(change.relative.as_str()),
+        change.from.as_deref(),
+        Some(change.path.to_string_lossy().as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(json_text_bytes)
+    .sum::<usize>()
+        + CHANGE_FRAMING_BYTES
+}
+
+/// The most bytes `text` takes as a JSON string's contents: a quote or a backslash escaped by
+/// another backslash, and a control character as `\u00XX`.
+fn json_text_bytes(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' => JSON_ESCAPED_BYTES,
+            0..0x20 => JSON_CONTROL_BYTES,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// A path's two sides as [`Engine::sides`] read them, `None` for a side without the file.
@@ -531,6 +652,9 @@ enum Job {
         repository: Checked,
         preview: MergePreview,
     },
+    /// Reads the worktree's status, the branch `HEAD` names, the remote's page and the operation
+    /// git stopped partway through.
+    Status { repository: Checked },
     /// Lists the page from `offset` of at most `limit` commits `HEAD` reaches that wrote the file
     /// at `relative` new bytes.
     FileLog {
@@ -575,6 +699,7 @@ enum Answer {
     /// Gives each stage's text present, in the order [`Conflict::texts`] tells.
     Conflict(Option<Conflict>),
     Mergeability(Mergeability),
+    Status(StatusRead),
     FileLog(FileLog),
     #[cfg(debug_assertions)]
     Names(Vec<String>),
@@ -597,6 +722,7 @@ impl Job {
             | Self::Resolve { .. }
             | Self::Templates { .. }
             | Self::Conflict { .. } => Class::Interactive,
+            Self::Status { .. } => Class::Status,
             Self::Mergeability { .. } | Self::MergePreview { .. } => Class::Merge,
             Self::FileLog { .. } => Class::Walk,
             #[cfg(debug_assertions)]
@@ -892,6 +1018,32 @@ impl Engine {
         }
     }
 
+    /// The status of the worktree `repository`, the branch `HEAD` names, the remote's page and
+    /// the operation git stopped partway through. Every request for the same git directory made
+    /// before a read takes its place shares that read, and every one made after shares the one
+    /// next read, so a flood of requests runs at most two. A request ends once `stop` answers
+    /// true, and the read once every request for it ended.
+    pub fn status(
+        &self,
+        repository: &Checked,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Arc<StatusRead>, ScmError> {
+        let engine = self.clone();
+        let asked = repository.clone();
+        FLIGHTS.ask(
+            canonical(&repository.git_dir)?,
+            stop,
+            move |stop, begun| match engine.run_begun(
+                Job::Status { repository: asked },
+                stop,
+                begun,
+            )? {
+                (Answer::Status(read), files) if files.is_empty() => Ok(read),
+                _ => Err(mismatched()),
+            },
+        )
+    }
+
     /// One page, from `offset` and at most `limit` long, of the commits `HEAD` reaches in
     /// `repository` that wrote the file at `relative` new bytes, newest first, each with the
     /// SHA-256 of what it wrote. Walked only while the repository's git directory and worktree
@@ -962,11 +1114,19 @@ impl Engine {
     /// Runs `job` once a place for its class is free, ending a child process that runs it once
     /// `stop` answers true.
     fn run(&self, job: Job, stop: &dyn Fn() -> bool) -> Response {
+        self.run_begun(job, stop, &|| ())
+    }
+
+    /// [`Self::run`], calling `begun` once the job took its place, just before it starts.
+    fn run_begun(&self, job: Job, stop: &dyn Fn() -> bool, begun: &dyn Fn()) -> Response {
         let class = job.class();
         let (command, limits) = match self {
             Self::Own => (lifted(process::own_command::<Git>()?), class.limits()),
             #[cfg(debug_assertions)]
-            Self::InProcess => return answer(job),
+            Self::InProcess => {
+                begun();
+                return answer(job);
+            }
             #[cfg(debug_assertions)]
             Self::Binary(binary, limits) => (
                 unbounded(process::engine_command::<Git>(binary)),
@@ -979,6 +1139,7 @@ impl Engine {
             ),
         };
         let _slot = class.place(&limits, stop)?;
+        begun();
         process::held_with::<Git>(at_root(command), &limits, job, &[], stop)
     }
 }
@@ -1141,6 +1302,10 @@ fn answer(job: Job) -> Response {
             let (conflict, files) = Conflict::of(sides)?;
             Ok((Answer::Conflict(Some(conflict)), files))
         }
+        Job::Status { repository } => Ok((
+            Answer::Status(StatusRead::of(&repository.repo()?)?),
+            Vec::new(),
+        )),
         Job::FileLog {
             repository,
             relative,
@@ -1190,6 +1355,11 @@ fn read_sides(repo: &Repo, sides: &SidesOf) -> Result<BlobSides, ScmError> {
             from,
         } => repo.range_sides(base, head, path, from.as_deref()),
         SidesOf::Compare { old, new } => repo.compare_bytes(old, new),
+        SidesOf::Change {
+            relative,
+            from,
+            staged,
+        } => repo.side_bytes(relative, from.as_deref(), *staged),
     }
 }
 
@@ -1214,14 +1384,34 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
+    use test_case::test_case;
     use workcell_git::testing::{Link, write_pack};
 
     use super::*;
+    use crate::fs::tree::GitMark;
 
     const TIP: &[u8] = b"tip";
     const SMALL_BASE: u64 = 1024;
     const OBJECTS: &str = "objects";
     const ALTERNATES: &str = "objects/info/alternates";
+    const PLAIN: &str = "src/lib.rs";
+    const QUOTE: &str = "\"";
+    const BACKSLASH: &str = "\\";
+    const CONTROL: &str = "\u{1}";
+    const WIDE: &str = "ünïcödé/文字.txt";
+    /// Enough escaped characters that counting one short would pass the framing's slack.
+    const ESCAPES: usize = 256;
+
+    fn change(relative: &str, from: Option<&str>) -> Change {
+        Change {
+            relative: relative.to_owned(),
+            from: from.map(str::to_owned),
+            path: Path::new("/work").join(relative),
+            staged: true,
+            mark: GitMark::Renamed,
+            repository: false,
+        }
+    }
 
     fn repository() -> (TempDir, Repo, ObjectId) {
         let dir = tempfile::tempdir().unwrap();
@@ -1261,5 +1451,35 @@ mod tests {
             checked.open(),
             Err(ScmError::Read(why)) if why == REPOSITORY_CHANGED
         ));
+    }
+
+    #[test_case(PLAIN, None ; "a_plain_path")]
+    #[test_case(&QUOTE.repeat(ESCAPES), None ; "a_path_of_quotes")]
+    #[test_case(&BACKSLASH.repeat(ESCAPES), None ; "a_path_of_backslashes")]
+    #[test_case(&CONTROL.repeat(ESCAPES), None ; "a_path_of_control_characters")]
+    #[test_case(WIDE, None ; "a_path_of_wide_characters")]
+    #[test_case(PLAIN, Some(&QUOTE.repeat(ESCAPES)) ; "a_rename_from_an_escaped_path")]
+    fn a_change_never_takes_more_json_than_counted(relative: &str, from: Option<&str>) {
+        let change = change(relative, from);
+        let json = serde_json::to_vec(&change).unwrap();
+        assert!(json.len() <= change_bytes(&change), "{}", json.len());
+    }
+
+    #[test]
+    fn changes_past_the_bytes_given_are_cut() {
+        let mut changes = vec![change(PLAIN, None); 3];
+        let two = 2 * change_bytes(&changes[0]);
+        assert!(cut(&mut changes, two));
+        assert_eq!(changes.len(), 2);
+        assert!(!cut(&mut changes, two));
+        assert_eq!(changes.len(), 2);
+    }
+
+    #[test]
+    fn changes_past_the_most_listed_are_cut() {
+        let mut changes = vec![change(PLAIN, None); MAX_STATUS_CHANGES + 1];
+        assert!(cut(&mut changes, usize::MAX));
+        assert_eq!(changes.len(), MAX_STATUS_CHANGES);
+        assert!(!cut(&mut changes, usize::MAX));
     }
 }

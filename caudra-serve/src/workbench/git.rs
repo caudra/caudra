@@ -53,7 +53,6 @@ use crate::lifetime::Lifetime;
 use crate::media;
 use crate::node::NodeState;
 
-const MAX_STATUS: usize = 10_000;
 const MAX_PATHS: usize = 1000;
 const GRAPH_PAGE: usize = 100;
 pub(super) const MAX_GRAPH_PAGE: usize = 200;
@@ -482,24 +481,24 @@ pub(super) async fn status(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<StatusReply>, ApiError> {
-    run(state, id, Access::Read, |root, _| status_of(root).map(Json)).await
+    run_while_asked(state, id, |root, stop| status_of(root, stop).map(Json)).await
 }
 
-/// What `git status` says of the worktree at `root`, as the workbench lists it.
-pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
-    let repo = repository(root)?;
-    let changes = repo.status()?;
+/// What `git status` says of the worktree at `root`, as the workbench lists it, read by the git
+/// engine until `stop` answers true.
+pub(super) fn status_of(root: &Root, stop: &dyn Fn() -> bool) -> Result<StatusReply, ApiError> {
+    let read = Engine::current().status(&checked(root)?, stop)?;
     let mut reply = StatusReply {
-        branch: repo.head_label(),
-        remote: repo.web_remote()?.map(RemoteRef::from),
+        branch: read.head.clone(),
+        remote: read.remote.clone().map(RemoteRef::from),
         conflicts: Vec::new(),
         staged: Vec::new(),
         unstaged: Vec::new(),
         untracked: Vec::new(),
-        truncated: changes.len() > MAX_STATUS,
-        operation: repo.operation()?,
+        truncated: read.truncated,
+        operation: read.operation,
     };
-    for change in changes.into_iter().take(MAX_STATUS) {
+    for change in &read.changes {
         if confined::validate(&change.relative).is_err()
             || change
                 .from
@@ -509,8 +508,8 @@ pub(super) fn status_of(root: &Root) -> Result<StatusReply, ApiError> {
             continue;
         }
         let entry = StatusEntry {
-            path: change.relative,
-            from: change.from,
+            path: change.relative.clone(),
+            from: change.from.clone(),
             status: change.mark.letter().to_owned(),
             repository: change.repository,
         };

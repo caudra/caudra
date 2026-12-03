@@ -14,9 +14,9 @@ use std::iter;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,13 +28,16 @@ use caudra_agent::tools::registry::{Tool, ToolInvocation};
 use caudra_agent::tools::test_support::stub_ctx;
 use caudra_agent::{AgentMode, CancelToken};
 use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
+use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::engine::{
     Checked, Class, ConflictRead, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES,
     MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED, SidesOf, WALK_LIMITS,
-    start_from,
+    start_from, statuses_begun, statuses_waiting,
 };
 use caudra_files::scm::repo::{ConflictLabels, HISTORY_PAGE_LIMIT, Ref, RefKind, Repo, ScmError};
 use gix::ObjectId;
+use gix::fs::SharedPermissions;
+use gix::index::entry::{Flags, Mode};
 use gix::object::Kind;
 use gix::objs::Write as _;
 use serde_json::json;
@@ -81,6 +84,12 @@ const TIME_LIMIT_GRACE: Duration = Duration::from_secs(1);
 const PROMPTLY: Duration = Duration::from_secs(5);
 /// Jobs started at once: twice the engines that may run.
 const FLOOD: usize = 2 * MAX_ENGINES;
+/// Requests for a status made at once.
+const STATUS_FLOOD: usize = 20;
+/// The places a status or a walk may take: every one but the one kept for reads a person waits
+/// on.
+#[cfg(target_os = "linux")]
+const UNRESERVED_PLACES: usize = MAX_ENGINES - 1;
 /// How much more of its memory the asking process may hold at its peak once the engine is
 /// refused: far less than [`HUGE_BASE`].
 #[cfg(target_os = "linux")]
@@ -109,6 +118,10 @@ const GRAPH: &str = "people.cgraph";
 const TEXT: &str = "notes.txt";
 const DRAWING: &str = "flow.excalidraw";
 const DRAWN: &str = r#"{"type":"excalidraw","elements":[]}"#;
+/// Where a status finds [`DRAWING`] staged as moved to, holding [`MOVED_TEXT`], near enough in
+/// size to [`TIP`] that rename detection compares the two.
+const MOVED: &str = "moved.excalidraw";
+const MOVED_TEXT: &[u8] = b"tips";
 const DIFF: &str = "diff";
 const HEAD: &str = "HEAD";
 const TAG: &str = "v1";
@@ -401,10 +414,43 @@ fn merge_preview(engine: &Engine, repository: &Checked) -> Result<(), ScmError> 
     engine.merge_preview(repository, preview, &never).map(drop)
 }
 
+/// The sides of [`DRAWING`] staged as deleted, as a terminal workbench's diff of that change
+/// reads them.
+fn staged_change_sides(engine: &Engine, repository: &Checked) -> Result<(), ScmError> {
+    let sides = SidesOf::Change {
+        relative: DRAWING.to_owned(),
+        from: None,
+        staged: true,
+    };
+    engine.sides(repository, sides, None, &never).map(drop)
+}
+
+/// The worktree's status once [`MOVED`] alone is staged, whose rename detection reads the
+/// [`DRAWING`] `HEAD` holds to tell whether it moved there, as a workbench's status reads it.
+fn moved_status(engine: &Engine, repository: &Checked) -> Result<(), ScmError> {
+    let repo = gix::open(repository.workdir().unwrap()).unwrap();
+    let moved = repo.objects.write_buf(Kind::Blob, MOVED_TEXT).unwrap();
+    let state = gix::index::State::new(repo.object_hash());
+    let mut index = gix::index::File::from_state(state, repo.index_path());
+    index.dangerously_push_entry(
+        Default::default(),
+        moved,
+        Flags::empty(),
+        Mode::FILE,
+        MOVED.into(),
+    );
+    index
+        .write(Default::default(), SharedPermissions::Umask)
+        .unwrap();
+    engine.status(repository, &never).map(drop)
+}
+
 /// A workbench's read of a file whose revision rebuilds past the memory cap is refused with that
 /// cap, and the asking process, which never held the base, starts the next engine.
 #[test_case(commit_sides ; "a_commits_sides")]
 #[test_case(merge_preview ; "a_merge_preview")]
+#[test_case(staged_change_sides ; "a_staged_changes_sides")]
+#[test_case(moved_status ; "a_status_detecting_a_move")]
 fn a_workbench_read_rebuilt_past_the_memory_cap_is_refused(
     read: fn(&Engine, &Checked) -> Result<(), ScmError>,
 ) {
@@ -420,6 +466,125 @@ fn a_workbench_read_rebuilt_past_the_memory_cap_is_refused(
     #[cfg(target_os = "linux")]
     assert!(peak_memory() < peak + PARENT_GROWTH);
     engine.noop().unwrap();
+}
+
+/// A worktree of a [`committed`] repository holding the untracked file [`TEXT`], approved as a
+/// workbench approves it.
+fn untracked() -> (TempDir, Checked) {
+    let (dir, _, _) = committed();
+    fs::write(dir.path().join(TEXT), TIP).unwrap();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    (dir, checked)
+}
+
+/// Walks that hold every place past the one kept for reads a person waits on, until `end` is
+/// set, waited for until they took them.
+#[cfg(target_os = "linux")]
+fn held_places<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    engine: &'scope Engine,
+    end: &'scope AtomicBool,
+) -> Vec<thread::ScopedJoinHandle<'scope, Result<(), ScmError>>> {
+    let walks = (0..UNRESERVED_PLACES)
+        .map(|_| scope.spawn(|| engine.spin(Class::Walk, &|| end.load(Ordering::Relaxed))))
+        .collect();
+    while children() < UNRESERVED_PLACES {
+        thread::yield_now();
+    }
+    walks
+}
+
+/// A worktree's status reads through the binary's engine.
+#[test]
+fn a_status_reads_through_the_binarys_engine() {
+    let (dir, checked) = untracked();
+    let read = engine(INTERACTIVE_LIMITS).status(&checked, &never).unwrap();
+    let listed: Vec<_> = read
+        .changes
+        .iter()
+        .map(|change| (change.relative.as_str(), change.mark, change.staged))
+        .collect();
+    assert_eq!(listed, [(TEXT, GitMark::Untracked, false)]);
+    assert_eq!(read.changes[0].path, dir.path().join(TEXT));
+    assert!(!read.truncated);
+    assert_eq!(read.operation, None);
+}
+
+/// Requests for one worktree's status made while every place a status may take is held all
+/// wait for the one read that runs once a place frees.
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_statuses_of_one_worktree_share_one_read() {
+    let (_dir, checked) = untracked();
+    let engine = engine(INTERACTIVE_LIMITS);
+    let end = AtomicBool::new(false);
+    let (begun_while_held, reads) = thread::scope(|scope| {
+        let walks = held_places(scope, &engine, &end);
+        let statuses: Vec<_> = (0..STATUS_FLOOD)
+            .map(|_| scope.spawn(|| engine.status(&checked, &never)))
+            .collect();
+        while statuses_waiting(&checked).unwrap() < STATUS_FLOOD {
+            thread::yield_now();
+        }
+        let begun_while_held = statuses_begun();
+        end.store(true, Ordering::Relaxed);
+        for walk in walks {
+            walk.join().unwrap().unwrap_err();
+        }
+        let reads: Vec<_> = statuses
+            .into_iter()
+            .map(|status| status.join().unwrap().unwrap())
+            .collect();
+        (begun_while_held, reads)
+    });
+    assert_eq!(begun_while_held, 0);
+    assert_eq!(statuses_begun(), 1);
+    assert!(reads.iter().all(|read| Arc::ptr_eq(read, &reads[0])));
+    assert_eq!(statuses_waiting(&checked).unwrap(), 0);
+}
+
+/// Statuses of many worktrees made while walks hold every place a status may take leave the
+/// place kept for reads a person waits on to a diff, and give up as busy rather than wait on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_status_flood_never_keeps_a_diff_waiting() {
+    let worktrees: Vec<_> = (0..STATUS_FLOOD).map(|_| untracked()).collect();
+    let (diffed, _) = committed_file(TEXT, TIP);
+    let diffed = Checked::worktree(&Repo::discover(diffed.path()).unwrap()).unwrap();
+    let engine = engine(INTERACTIVE_LIMITS);
+    let end = AtomicBool::new(false);
+    let (diff, begun_by_diff, statuses) = thread::scope(|scope| {
+        let walks = held_places(scope, &engine, &end);
+        let statuses: Vec<_> = worktrees
+            .iter()
+            .map(|(_, checked)| scope.spawn(|| engine.status(checked, &never)))
+            .collect();
+        let waiting = || -> usize {
+            worktrees
+                .iter()
+                .map(|(_, checked)| statuses_waiting(checked).unwrap())
+                .sum()
+        };
+        while waiting() < STATUS_FLOOD {
+            thread::yield_now();
+        }
+        let diff = engine.revision_bytes(&diffed, HEAD, TEXT, &never);
+        let begun_by_diff = statuses_begun();
+        let statuses: Vec<_> = statuses
+            .into_iter()
+            .map(|status| status.join().unwrap())
+            .collect();
+        end.store(true, Ordering::Relaxed);
+        for walk in walks {
+            walk.join().unwrap().unwrap_err();
+        }
+        (diff, begun_by_diff, statuses)
+    });
+    assert_eq!(diff.unwrap().as_deref(), Some(TIP));
+    assert_eq!(begun_by_diff, 0);
+    for status in statuses {
+        assert!(matches!(status, Err(ScmError::Busy)), "{status:?}");
+    }
 }
 
 /// A repository whose `HEAD` is a commit of an empty tree, and that commit's id.

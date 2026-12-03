@@ -1513,6 +1513,7 @@ dependencies = [
  "nucleo",
  "rustix",
  "serde",
+ "serde_json",
  "sha2 0.11.1",
  "smol",
  "tempfile",

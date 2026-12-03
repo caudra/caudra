@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::{
 
 use super::git::{self, StatusReply};
 use super::intel;
-use super::{Access, ApiError, run, watch_reach};
+use super::{Access, ApiError, run, run_while_asked, watch_reach};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, accept_held, send};
 use crate::auth::Principal;
 use crate::node::NodeState;
@@ -362,11 +362,7 @@ async fn tell_status(
     id: &str,
     told: &mut Option<StatusReply>,
 ) -> bool {
-    let Ok(status) = run(Arc::clone(state), id.to_owned(), Access::Read, |root, _| {
-        git::status_of(root)
-    })
-    .await
-    else {
+    let Ok(status) = run_while_asked(Arc::clone(state), id.to_owned(), git::status_of).await else {
         return true;
     };
     if told.as_ref() == Some(&status) {

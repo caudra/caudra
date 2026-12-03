@@ -3,6 +3,7 @@
 use gix::Url;
 use gix::bstr::ByteSlice;
 use gix::url::Scheme;
+use serde::{Deserialize, Serialize};
 
 const HTTPS: &str = "https";
 const HTTP: &str = "http";
@@ -16,9 +17,9 @@ const COMMIT_PATHS: [(&str, &str); 2] = [("gitlab", "-/commit"), ("bitbucket", "
 
 /// The repository's page on a code host, read from a remote's URL. It keeps
 /// no user name or password the URL carried.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebRemote {
-    scheme: &'static str,
+    scheme: WebScheme,
     host: String,
     port: Option<u16>,
     path: String,
@@ -35,8 +36,8 @@ impl WebRemote {
     /// `None` for a remote that has no web page, such as a local path.
     pub fn from_url(url: &Url) -> Option<Self> {
         let scheme = match url.scheme {
-            Scheme::Https | Scheme::Ssh | Scheme::Git => HTTPS,
-            Scheme::Http => HTTP,
+            Scheme::Https | Scheme::Ssh | Scheme::Git => WebScheme::Https,
+            Scheme::Http => WebScheme::Http,
             Scheme::File | Scheme::Ext | Scheme::Helper(_) | Scheme::HelperUrl(_) => return None,
         };
         let host = url.host().filter(|host| !host.is_empty())?.to_owned();
@@ -81,7 +82,7 @@ impl WebRemote {
     pub fn commit_url(&self, id: &str) -> String {
         format!(
             "{}://{}/{}/{}/{id}",
-            self.scheme,
+            self.scheme.as_str(),
             self.authority(),
             self.path,
             self.commit_path()
@@ -97,6 +98,22 @@ impl WebRemote {
                     .any(|part| part.eq_ignore_ascii_case(label))
             })
             .map_or(DEFAULT_COMMIT_PATH, |(_, path)| path)
+    }
+}
+
+/// How a code host serves a [`WebRemote`]'s pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum WebScheme {
+    Https,
+    Http,
+}
+
+impl WebScheme {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Https => HTTPS,
+            Self::Http => HTTP,
+        }
     }
 }
 
