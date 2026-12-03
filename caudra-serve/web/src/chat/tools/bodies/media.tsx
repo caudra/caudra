@@ -188,9 +188,10 @@ export function DocsBody({ value }: BodyProps<OutputOf<"Docs">>) {
   )
 }
 
-const GRAPH_TEXT_ACTIONS = new Set(["schema", "get", "find", "neighbors", "paths", "evidence", "claims", "facts", "query", "diff"])
+const GRAPH_TEXT_ACTIONS = new Set(["schema", "get", "find", "neighbors", "paths", "evidence", "claims", "facts", "query", "resolve", "queue", "diff"])
+const GRAPH_WRITE_ACTIONS = new Set(["patch", "propose", "review"])
 
-/** A graph as a `graph` call read or left it: the file, which opens it, what a patch changed, the
+/** A graph as a `graph` call read or left it: the file, which opens it, what a write changed, the
  * validator's problems, and a read's answer or a diff's summary. The card's header counts what
  * changed or what the graph holds. */
 export function GraphFileBody({ value }: BodyProps<OutputOf<"Graph">>) {
@@ -198,7 +199,7 @@ export function GraphFileBody({ value }: BodyProps<OutputOf<"Graph">>) {
   return (
     <>
       <FileLink path={value.path} />
-      {value.action === "patch" && value.media && value.before_media && <CallChanges after={value.media.sha256} before={value.before_media.sha256} kind="graph" />}
+      {GRAPH_WRITE_ACTIONS.has(value.action) && value.media && value.before_media && <CallChanges after={value.media.sha256} before={value.before_media.sha256} kind="graph" />}
       {problems.length > 0 && <Text text={[...problems, ...(value.more_problems ? [`${value.more_problems} more`] : [])].map((problem) => `- ${problem}`).join("\n")} />}
       {GRAPH_TEXT_ACTIONS.has(value.action) && <Text text={value.text} />}
     </>

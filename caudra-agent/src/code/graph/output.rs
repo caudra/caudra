@@ -2,10 +2,12 @@
 //! kept serde-stable because sessions store it.
 //!
 //! `ToolOutput::Graph` carries one [`GraphOutput`]. Its JSON is
-//! `{ action, path, media?, before_media?, size?, changes?, problems?, more_problems?, text }`:
+//! `{ action, path, media?, before_media?, size?, changes?, review?, problems?, more_problems?,
+//! text }`:
 //! `path` is the graph's canonical path, `media` the version the call left or read when it read
 //! the file's bytes, and `before_media` the version a patch started from or a diff compared with.
-//! `size` counts what the version holds, `changes` what a patch or a diff changed, and `problems`
+//! `size` counts what the version holds, `changes` what a write or a diff changed, `review` what a
+//! proposal, a review or the queue counted, and `problems`
 //! lists the first [`MAX_LISTED_PROBLEMS`] of the validator's diagnostics, with `more_problems`
 //! counting the rest. `text` is what the model reads: a read's answer, a handle, or a diff's
 //! fenced summary.
@@ -31,6 +33,10 @@ const MORE_PROBLEMS: &str = "more problems";
 const SEPARATOR: &str = ", ";
 const PATH_SEPARATOR: &str = " · ";
 const PROBLEM_BULLET: &str = "- ";
+const PROPOSED: &str = "proposed";
+const REVIEWED: &str = "reviewed";
+const JUDGED: &str = "judged";
+const WAITING: &str = "waiting";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,13 +52,17 @@ pub enum GraphAction {
     Claims,
     Facts,
     Query,
+    Resolve,
+    Queue,
     Patch,
+    Propose,
+    Review,
     Validate,
     Diff,
 }
 
 impl GraphAction {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 18] = [
         Self::Create,
         Self::Open,
         Self::Schema,
@@ -64,7 +74,11 @@ impl GraphAction {
         Self::Claims,
         Self::Facts,
         Self::Query,
+        Self::Resolve,
+        Self::Queue,
         Self::Patch,
+        Self::Propose,
+        Self::Review,
         Self::Validate,
         Self::Diff,
     ];
@@ -82,7 +96,11 @@ impl GraphAction {
             Self::Claims => "claims",
             Self::Facts => "facts",
             Self::Query => "query",
+            Self::Resolve => "resolve",
+            Self::Queue => "queue",
             Self::Patch => "patch",
+            Self::Propose => "propose",
+            Self::Review => "review",
             Self::Validate => "validate",
             Self::Diff => "diff",
         }
@@ -94,7 +112,10 @@ impl GraphAction {
 
     /// Whether the call writes the graph file.
     pub fn writes(self) -> bool {
-        matches!(self, Self::Create | Self::Patch)
+        matches!(
+            self,
+            Self::Create | Self::Patch | Self::Propose | Self::Review
+        )
     }
 
     /// Whether a card shows the model's text: a read's answer or a diff's summary, rather than
@@ -102,7 +123,7 @@ impl GraphAction {
     fn shows_text(self) -> bool {
         !matches!(
             self,
-            Self::Create | Self::Open | Self::Patch | Self::Validate
+            Self::Create | Self::Open | Self::Patch | Self::Propose | Self::Review | Self::Validate
         )
     }
 }
@@ -136,6 +157,39 @@ impl GraphSize {
     }
 }
 
+/// What a `propose`, `review` or `queue` call counted: records proposed, reviews written,
+/// entries a decision model judged, what was already in the file, and entries waiting.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCounts {
+    pub proposed: usize,
+    pub reviewed: usize,
+    pub suggested: usize,
+    pub unchanged: usize,
+    pub waiting: usize,
+}
+
+impl ReviewCounts {
+    fn told(&self, action: GraphAction) -> String {
+        if action == GraphAction::Queue {
+            return format!("{} {WAITING}", self.waiting);
+        }
+        let told: Vec<String> = [
+            (self.proposed, PROPOSED),
+            (self.reviewed, REVIEWED),
+            (self.suggested, JUDGED),
+            (self.unchanged, UNCHANGED),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, word)| format!("{count} {word}"))
+        .collect();
+        match told.is_empty() {
+            true => UNCHANGED.to_owned(),
+            false => told.join(SEPARATOR),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GraphOutput {
     pub action: GraphAction,
@@ -148,6 +202,8 @@ pub struct GraphOutput {
     pub size: Option<GraphSize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<GraphCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewCounts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -165,6 +221,7 @@ impl GraphOutput {
             before_media: None,
             size: None,
             changes: None,
+            review: None,
             problems: Vec::new(),
             more_problems: 0,
             text,
@@ -185,14 +242,18 @@ impl GraphOutput {
         self.problems.len() + self.more_problems
     }
 
-    /// What a card's header says: whether a check found problems, what a patch or a diff
-    /// changed, else what the version holds. A read through the engine has none.
+    /// What a card's header says: whether a check found problems, what a proposal, a review
+    /// or the queue counted, what a patch or a diff changed, else what the version holds. Any
+    /// other read through the engine has none.
     pub fn annotation(&self) -> Option<String> {
         if self.action == GraphAction::Validate {
             return Some(match self.problem_count() {
                 0 => VALID.to_owned(),
                 count => counted(count, PROBLEM_NOUN),
             });
+        }
+        if let Some(review) = &self.review {
+            return Some(review.told(self.action));
         }
         let Some(changes) = &self.changes else {
             return self.size.as_ref().map(GraphSize::told);
@@ -280,6 +341,9 @@ mod tests {
     #[test_case(GraphAction::Diff, None, Some(GraphCounts::default()), 0, Some("unchanged") ; "an_empty_diff")]
     #[test_case(GraphAction::Open, Some(GraphSize { nodes: 1, links: 0, claims: 3 }), None, 0, Some("1 node, no links, 3 claims") ; "an_open")]
     #[test_case(GraphAction::Find, None, None, 0, None ; "a_read")]
+    #[test_case(GraphAction::Propose, None, Some(changes(4, 0, 0, 0)), 0, Some("2 proposed, 1 judged, 1 unchanged") ; "a_proposal_tells_its_counts_over_its_changes")]
+    #[test_case(GraphAction::Review, None, None, 0, Some("unchanged") ; "a_review_that_wrote_nothing")]
+    #[test_case(GraphAction::Queue, None, None, 0, Some("3 waiting") ; "the_queue")]
     fn the_header_tells_problems_then_changes_then_size(
         action: GraphAction,
         size: Option<GraphSize>,
@@ -290,6 +354,20 @@ mod tests {
         let mut output = output(action);
         output.size = size;
         output.changes = changes;
+        output.review = match action {
+            GraphAction::Propose => Some(ReviewCounts {
+                proposed: 2,
+                suggested: 1,
+                unchanged: 1,
+                ..ReviewCounts::default()
+            }),
+            GraphAction::Review => Some(ReviewCounts::default()),
+            GraphAction::Queue => Some(ReviewCounts {
+                waiting: 3,
+                ..ReviewCounts::default()
+            }),
+            _ => None,
+        };
         output.list_problems(&vec![PROBLEM; problems]);
         assert_eq!(output.annotation().as_deref(), expected);
     }

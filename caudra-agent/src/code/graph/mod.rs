@@ -26,7 +26,7 @@ use serde_json::{Map, Number, Value as Json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-pub use output::{GraphAction, GraphOutput, GraphSize};
+pub use output::{GraphAction, GraphOutput, GraphSize, ReviewCounts};
 pub use registry::{
     ADMISSION_TIME, BUDGET, Clock, Graph, Graphs, IDLE_TIME, LIFETIME_CPU, LOAD_TIME, Options,
     Sleep, Stop, SystemClock,
