@@ -84,6 +84,7 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `render` | `html`, `screenshot`: an HTML page shown in the chat, as [HTML previews](/docs/serve/#media-and-html-previews-experimental) describes |
 | `sheet` | `create`, `open`, `write`, `set`, `format`, `read`: `.xlsx` workbooks, computed by IronCalc |
 | `drawing` | `create`, `read`, `add`, `update`, `delete`: Excalidraw `.excalidraw` drawings |
+| `graph` | `create`, `find`, `neighbors`, `paths`, `query`, `patch`, `propose`, `review`, and more: [graph documents](#graphs), experimental |
 | `typst` | `check`, `compile`, `preview`, `templates`, `new`: Typst documents compiled to PDF, PNG, or SVG, as [Typst](#typst) describes |
 | `host` | `environment`: the capabilities of the machine that runs commands |
 | `automation` | `list`, `validate`, `history`, `arm`, `disarm`, `delete` |
@@ -345,6 +346,7 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await render.<action>(...)` | `html_render` |
 | `await sheet.<action>(...)` | `sheet` |
 | `await drawing.<action>(...)` | `drawing` |
+| `await graph.<action>(...)` | `graph` |
 | `await typst.<action>(...)` | `typst` |
 | `await pdf.<action>(...)` | `pdf` |
 | `await docs.<action>(...)` | `docs` |
@@ -385,6 +387,23 @@ Each call reads its PDFs in a separate process that gets 60 seconds and 2 GiB of
 The `docs` calls read Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`) and Excel (`.xlsx`, `.xls`) files in the project. `docs.read(path, { format })` returns `{ text, format, cut }`, the document as `"markdown"` or `"text"`, up to 2 MiB. In a `.docx` file, tracked changes and comments show in [CriticMarkup](/docs/documents/#tracked-changes-and-comments). `docs.info(path)` returns the format, the page, slide or sheet count, the title, author and dates, and for a `.docx` file the number of comments, insertions, deletions and formatting changes. `docs.convert(path, { to, out })` writes the document as `"markdown"` or `"pdf"`, beside it unless `out` names another path in the project, and never over a file.
 
 Each call reads the document in a separate process that gets 60 seconds and 2 GiB of memory, and asks as a file read of the document does. `docs.convert` also asks as a file write, and is refused in plan mode. The format comes from the file's contents, so a misnamed file still reads. A document that needs a password cannot be read. `help("docs")` lists what each call returns.
+
+### Graphs
+
+The `graph` calls build and read graph documents, `.cgraph` files of objects, the links between them, and the claims, sources, and notes behind them. They are experimental. Turn them on with `graphs = true` under [`[experimental]`](/docs/configuration/#experimental-features) in the global `caudra.toml`. While the experiment is off, each call throws an `Error` with the code `unavailable`.
+
+A graph is a text file with one JSON record per line, sorted by id, so git shows a change to one record as a change to its line. It lives in the project at any path ending in `.cgraph`, or in the project's private folder in Caudra's state directory as `private:<name>.cgraph`, which never reaches the repository. A file holds at most 20 MB.
+
+- `graph.create(path, { preset })` starts a graph from a preset's schema: `blank`, `research` for web research, or `software` for dependencies. `graph.open(path)` returns the handle that the other calls take.
+- `schema`, `get`, `find`, `neighbors`, `paths`, `evidence`, `claims`, and `facts` read the graph. Each page holds at most 200 items and returns the `total` and whether it was `truncated`. `query` runs one read-only GQL statement.
+- A `view` with `valid_at` reads the facts that held at that time, and one with `known_at` reads what the file had recorded by then. `include_proposed` adds proposed records.
+- `patch` writes records. It names the version it was made against, so a patch against a file that changed since writes nothing. The engine validates the result first and refuses a patch that breaks the schema, saying what to fix.
+- `propose` writes objects, links, and claims as `proposed`, which keeps them out of reads until `review` accepts them. `queue` lists what waits. `resolve` names an object only when exactly one object has the label as its label, alias, or identifier.
+- `validate` lists the file's problems, and `diff` compares two versions record by record.
+
+When the session has a [decision endpoint](/docs/providers/#decision-endpoints), `propose` asks it about each new entry, such as whether a quote supports its claim, and keeps the answer as a suggestion beside the entry. A suggestion never accepts or rejects anything.
+
+Reads ask as a file read does, and `create`, `patch`, `propose`, and `review` ask as a file write does and are refused in plan mode. A graph opens in a separate process that gets at most 60 seconds to load and memory sized to the file, up to 1 GiB. Open graphs share 2 GiB, and a graph unused for 10 minutes closes. Each call's card names the file, counts what it holds, and lists what a write changed. The web UI opens a project's graph in a [graph tab](/docs/serve/#graph-documents-experimental). `help("graph")` lists the record shapes and what each call returns.
 
 ## pstack scripts
 

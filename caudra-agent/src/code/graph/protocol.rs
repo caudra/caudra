@@ -2,6 +2,8 @@
 //! JSON in the shape the `.cgraph` file writes them, and every list comes as a [`Page`] that
 //! says how many items the view holds and whether some were left out.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
@@ -127,6 +129,185 @@ pub enum Read {
     /// Every batch, by when it became known.
     Batches(Window),
     Attachment(Attach),
+    Resolve(Resolve),
+    Queue(Queue),
+}
+
+/// The review queue: objects, links and claims whose latest status is `proposed`, in the order
+/// they were received, of `kinds` only when it names any and of `targets` only when it names
+/// any.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Queue {
+    pub kinds: Vec<Reviewable>,
+    pub targets: Vec<String>,
+    pub window: Window,
+}
+
+/// The kinds of record a review gives a status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reviewable {
+    Object,
+    Link,
+    Claim,
+}
+
+/// A page of the queue, and how many of each kind wait in all.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pending {
+    pub page: Page<Entry>,
+    pub counts: QueueCounts,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueCounts {
+    pub objects: usize,
+    pub links: usize,
+    pub claims: usize,
+}
+
+/// A record waiting for review, with what a reviewer reads to decide on it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub target: String,
+    pub kind: Reviewable,
+    pub record: Json,
+    /// A link's type, or a claim's predicate.
+    pub predicate: Option<Named>,
+    /// A link's endpoints, or a claim's subject and the object it names.
+    pub ends: Vec<Node>,
+    /// The source a claim cites, or the one a link's first quote names, with that quote.
+    pub source: Option<Json>,
+    pub quote: Option<String>,
+    pub proposed_at: Option<String>,
+    pub proposed_by: Option<String>,
+    /// Why it was proposed or reopened, from its latest review.
+    pub reason: Option<String>,
+    /// For an object, the objects outside the queue whose label or an alias equals its label,
+    /// normalised.
+    pub namesakes: Vec<Node>,
+    pub suggestion: Option<Suggestion>,
+    /// The reviews of it, oldest first.
+    pub reviews: Vec<String>,
+}
+
+/// What a decision model answered about an entry. It decides nothing: the entry stays proposed
+/// until someone reviews it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Judgement {
+    /// `same` or `different` for a namesake, `supports`, `reversed` or `unrelated` for a quote,
+    /// or the link type id a link's quote reads as, else `none`.
+    pub answer: String,
+    /// The review the answer points to, if any.
+    pub verdict: Option<Verdict>,
+    pub confidence: f64,
+    pub model: Option<String>,
+    /// The record it was compared with: the namesake, or the link type the quote reads as.
+    pub about: Option<String>,
+}
+
+/// A judgement as the file keeps it, in the review record `review`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Suggestion {
+    pub review: String,
+    #[serde(flatten)]
+    pub judgement: Judgement,
+}
+
+/// What a screening kept: the file's SHA-256 once it wrote, the reviews that keep the
+/// judgements, and the entries the model gave no answer for in time, which wait without one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Screened {
+    pub sha256: Option<String>,
+    pub suggestions: Vec<String>,
+    pub unanswered: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Accept,
+    Reject,
+    Dispute,
+    /// Back to `proposed`, into the queue.
+    Reopen,
+}
+
+/// The objects the view shows that `label` may name, best first. `type` keeps only objects of
+/// that type or its subtypes, and words of `context` that name an object's neighbours rank it
+/// higher.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Resolve {
+    pub label: String,
+    #[serde(rename = "type")]
+    pub type_name: Option<String>,
+    pub context: Option<String>,
+    pub view: View,
+}
+
+/// The objects a label may name. `id` is the one object whose label, alias or identifier equals
+/// the label, as written or normalised, when no other object's does; otherwise it is none and
+/// `abstained` says why. Word similarity only ranks candidates, never names one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Resolution {
+    pub id: Option<String>,
+    pub abstained: Option<Abstained>,
+    pub candidates: Vec<Candidate>,
+    pub total: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Abstained {
+    /// No object's label, alias, identifier or words match.
+    NoMatch,
+    /// Objects share words with the label, but none has it as a label, alias or identifier.
+    OnlySimilar,
+    /// Several objects have the label as a label, alias or identifier.
+    Ambiguous,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub node: Node,
+    pub score: f64,
+    /// What matched, strongest first.
+    pub evidence: Vec<Clue>,
+}
+
+/// One thing that matched: which text of the object, how, the text itself, and what it scored.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Clue {
+    pub field: ClueField,
+    pub basis: Basis,
+    pub text: String,
+    pub score: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClueField {
+    Label,
+    Alias,
+    Identifier,
+    /// The label of an object linked to the candidate, which the context names.
+    Neighbor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Basis {
+    /// The text equals the label.
+    Exact,
+    /// The text equals the label once both are lowercased with punctuation and spacing folded.
+    Normalized,
+    /// The text shares words with the label, ranked by BM25.
+    Words,
+    /// The context names the text.
+    Context,
 }
 
 /// One page of objects or links the view shows, filtered, ordered, and counted by facet.
@@ -348,6 +529,8 @@ pub enum Answer {
     Batches(Page<Batch>),
     Attachment(Attachment),
     Changes(Changes),
+    Resolved(Resolution),
+    Queue(Pending),
     #[cfg(debug_assertions)]
     Pid(u32),
 }
@@ -733,6 +916,81 @@ pub enum PatchOp {
     Remove {
         id: String,
     },
+}
+
+/// New records for review, made against the file `base`. Objects, links and claims are written
+/// with status `proposed`, each with an entry in the review queue. Sources are written as they
+/// are, so claims and quotes can cite them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Propose {
+    pub base: String,
+    pub records: Vec<Proposal>,
+    /// Source ids to the text read from each, to find every quote that cites it in.
+    #[serde(default)]
+    pub texts: BTreeMap<String, String>,
+    /// Why the records are proposed, which each queue entry keeps.
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub writer: String,
+}
+
+/// One record to propose: its fields as a patch writes them, without `status` or the receipt,
+/// which the host sets. Without an id, it gets a generated one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub kind: ProposalKind,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub fields: Map<String, Json>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalKind {
+    Object,
+    Link,
+    Claim,
+    Source,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposed {
+    pub sha256: String,
+    /// Every record written, generated ids included, in the proposal's order.
+    pub written: Vec<String>,
+    /// The review records that queue them, one per object, link or claim written.
+    pub queued: Vec<String>,
+    /// Records the file already held with the same content, which nothing was added for.
+    pub unchanged: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Statuses for queued records, made against the file `base`. Each is a new `review` record,
+/// so a later review can reverse it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Review {
+    pub base: String,
+    pub decisions: Vec<Decision>,
+    pub writer: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub target: String,
+    pub verdict: Verdict,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reviewed {
+    pub sha256: String,
+    /// The review records written, in the decisions' order.
+    pub written: Vec<String>,
+    /// Targets that already had the status asked, which nothing was written for.
+    pub unchanged: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -16,7 +16,7 @@ use caudra_graph_index::{
 };
 
 use super::engine::{
-    CLAIMS, IDS, LABEL, Loaded, PREDICATE, PROPS, SOURCE, SUBJECT, TYPE, TYPES, WHOLE,
+    CLAIMS, FROM, IDS, LABEL, Loaded, PREDICATE, PROPS, SOURCE, SUBJECT, TO, TYPE, TYPES, WHOLE,
     entry_source, fact, index_direction, index_error, link_visible, moment, object_visible, page,
     reach, resolve, resolve_all, resolved, status_name, step, subtypes, within_count,
 };
@@ -29,8 +29,8 @@ use super::protocol::{
 use super::{GraphError, parse, record_json, sha256, value_json};
 use crate::media_diff::capped;
 
-const ALIASES: &str = "aliases";
-const IDENTIFIERS: &str = "identifiers";
+pub(super) const ALIASES: &str = "aliases";
+pub(super) const IDENTIFIERS: &str = "identifiers";
 const EXTENDS: &str = "extends";
 const INVERSE_LABEL: &str = "inverse_label";
 const DATATYPE: &str = "datatype";
@@ -39,8 +39,6 @@ const RECORDED_AT: &str = "recorded_at";
 const RECORDED_BY: &str = "recorded_by";
 const VALID_FROM: &str = "valid_from";
 const VALID_TO: &str = "valid_to";
-const FROM: &str = "from";
-const TO: &str = "to";
 const STATUS_FIELD: &str = "statuses";
 /// The status facet of a record that has none.
 pub const UNSET_STATUS: &str = "unset";

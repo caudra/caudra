@@ -7,6 +7,7 @@
 //! every other call asks to read each file it reads, so a file tool's rules hold graphs too.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::future;
 use std::io::{self, Write};
@@ -19,16 +20,19 @@ use caudra_storage::StateDir;
 use caudra_storage::media::{MediaHash, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
 use caudra_storage::projects::project_graphs_dir;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use crate::code::graph::protocol::{
-    Answer, Claims, DEFAULT_DEPTH, DEFAULT_MAX_HOPS, Direction, Find, Neighbors, Patch, PatchOp,
-    Paths, Read, View, Window,
+    Answer, Claims, DEFAULT_DEPTH, DEFAULT_MAX_HOPS, Decision, Direction, Find, Neighbors, Patch,
+    PatchOp, Paths, Proposal, Propose, Queue, Read, Resolve, Review, Reviewable, Screened, View,
+    Window,
 };
+use crate::code::graph::screening::Screener;
 use crate::code::graph::{
-    self as graphs, GraphAction, GraphError, GraphOutput, GraphSize, Graphs, Stop,
+    self as graphs, GraphAction, GraphError, GraphOutput, GraphSize, Graphs, ReviewCounts, Stop,
 };
 use crate::media::store_for;
 use crate::media_diff::{Counts, fenced, graph as graph_diff};
@@ -68,8 +72,15 @@ const PATH_FIELD: &str = "path";
 const SHA256_FIELD: &str = "sha256";
 const AGAINST_FIELD: &str = "against";
 const OPS_FIELD: &str = "ops";
+const RECORDS_FIELD: &str = "records";
+const DECISIONS_FIELD: &str = "decisions";
+const WRITTEN_FIELD: &str = "written";
+const UNCHANGED_FIELD: &str = "unchanged";
+const WARNINGS_FIELD: &str = "warnings";
+const TOOL_USE_ID_FIELD: &str = "tool_use_id";
 const MISSING_FIELD: &str = "missing";
-const UNKNOWN_ACTION: &str = "action names no graph call. Use one of create, open, schema, get, find, neighbors, paths, evidence, claims, facts, query, patch, validate or diff";
+const COUNTS_FIELD: &str = "counts";
+const UNKNOWN_ACTION: &str = "action names no graph call. Use one of create, open, schema, get, find, neighbors, paths, evidence, claims, facts, query, resolve, queue, patch, propose, review, validate or diff";
 const GRAPH_SHAPE: &str = "graph names no graph file. Pass what graph.open or graph.create returned, or the path of a .cgraph file";
 const AGAINST_SHAPE: &str = "against names nothing to compare with. Pass a .cgraph path, a git revision, or a sha256 an earlier graph call returned";
 const NOT_CGRAPH: &str = "is not a .cgraph file. Name a file that ends in .cgraph";
@@ -80,7 +91,11 @@ const EXISTS: &str =
     "already exists. Open it with graph.open, or create the graph under another name";
 const ABSENT: &str = "does not exist. Create it with graph.create, or check the path";
 const NO_STATE: &str = "Caudra's state directory is unavailable, so the private folder cannot be reached. Use a path in the project";
-const NO_BASE: &str = "graph.patch needs the sha256 of the version it changes. Pass the handle graph.open returned, or pass base";
+const NO_BASE: &str =
+    "needs the sha256 of the version it changes. Pass the handle graph.open returned, or pass base";
+const PROPOSAL_SHAPE: &str = "{kind: \"object\" | \"link\" | \"claim\" | \"source\", id?, fields}";
+const DECISION_SHAPE: &str =
+    "{target, verdict: \"accept\" | \"reject\" | \"dispute\" | \"reopen\", reason?}";
 const NOT_KEPT: &str = "is not a version an earlier graph call in this session returned. Diff against a git revision or another file";
 
 /// Every field a call may carry besides `action`, `graph`, `path`, `ops` and `against`, as the
@@ -122,6 +137,14 @@ struct Args {
     #[serde(deserialize_with = "null_as_default")]
     params: Map<String, Value>,
     base: Option<String>,
+    label: Option<String>,
+    context: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    kinds: Vec<Reviewable>,
+    #[serde(deserialize_with = "null_as_default")]
+    texts: BTreeMap<String, String>,
+    reason: Option<String>,
+    screen: Option<bool>,
 }
 
 impl Args {
@@ -201,7 +224,17 @@ impl Tool for GraphTool {
             .map(|action| action.name())
             .collect();
         let strings = json!({"type": "array", "items": {"type": "string"}});
-        json!({"type": "object", "properties": {
+        let review = json!({
+            "label": {"type": "string"},
+            "context": {"type": "string"},
+            "kinds": {"type": "array", "items": {"type": "string", "enum": ["object", "link", "claim"]}},
+            RECORDS_FIELD: {"type": "array", "items": {"type": "object"}},
+            "texts": {"type": "object"},
+            "reason": {"type": "string"},
+            "screen": {"type": "boolean"},
+            DECISIONS_FIELD: {"type": "array", "items": {"type": "object"}},
+        });
+        let mut schema = json!({"type": "object", "properties": {
             ACTION_FIELD: {"type": "string", "enum": actions},
             PATH_FIELD: {"type": "string", "description": "For create: the new .cgraph file, or private:<name>.cgraph"},
             GRAPH_FIELD: {"description": "What create or open returned, or the file's path"},
@@ -231,7 +264,13 @@ impl Tool for GraphTool {
             OPS_FIELD: {"type": "array", "items": {"type": "object"}},
             "base": {"type": "string"},
             AGAINST_FIELD: {"description": "For diff: another .cgraph file, a git revision, or a sha256 an earlier call returned"},
-        }, "required": [ACTION_FIELD], "additionalProperties": false})
+        }, "required": [ACTION_FIELD], "additionalProperties": false});
+        if let (Some(properties), Value::Object(review)) =
+            (schema["properties"].as_object_mut(), review)
+        {
+            properties.extend(review);
+        }
+        schema
     }
 
     fn audience(&self) -> ToolAudience {
@@ -262,6 +301,8 @@ struct GraphCall {
     handle_sha256: Option<String>,
     args: Args,
     ops: Vec<PatchOp>,
+    records: Vec<Proposal>,
+    decisions: Vec<Decision>,
     against: Against,
     target: OnceLock<Target>,
 }
@@ -288,6 +329,18 @@ impl GraphCall {
             GraphAction::Patch => ops(input.get(OPS_FIELD))?,
             _ => Vec::new(),
         };
+        let records = match action {
+            GraphAction::Propose => {
+                listed(input.get(RECORDS_FIELD), RECORDS_FIELD, PROPOSAL_SHAPE)?
+            }
+            _ => Vec::new(),
+        };
+        let decisions = match action {
+            GraphAction::Review => {
+                listed(input.get(DECISIONS_FIELD), DECISIONS_FIELD, DECISION_SHAPE)?
+            }
+            _ => Vec::new(),
+        };
         let missing = match action {
             GraphAction::Get | GraphAction::Neighbors | GraphAction::Evidence => {
                 args.ids.is_empty().then_some("ids")
@@ -297,6 +350,7 @@ impl GraphCall {
             }
             GraphAction::Facts => args.id.is_none().then_some("id"),
             GraphAction::Query => args.gql.is_none().then_some("gql"),
+            GraphAction::Resolve => args.label.is_none().then_some("label"),
             _ => None,
         };
         if let Some(field) = missing {
@@ -305,14 +359,20 @@ impl GraphCall {
                 action.name()
             )));
         }
-        if action == GraphAction::Patch && args.base.is_none() && handle_sha256.is_none() {
-            return Err(invalid(NO_BASE));
+        if action.writes()
+            && action != GraphAction::Create
+            && args.base.is_none()
+            && handle_sha256.is_none()
+        {
+            return Err(invalid(format!("graph.{} {NO_BASE}", action.name())));
         }
         Ok(Self {
             action,
             raw_path,
             handle_sha256,
             ops,
+            records,
+            decisions,
             against: match action {
                 GraphAction::Diff => Against::parse(input.get(AGAINST_FIELD))?,
                 _ => Against::Revision(DEFAULT_AGAINST.to_owned()),
@@ -409,6 +469,8 @@ impl GraphCall {
             GraphAction::Validate => self.validated(target, &read_graph(&target.path)?),
             GraphAction::Diff => self.diff(ctx, target).await,
             GraphAction::Patch => self.patch(ctx, target, stop).await,
+            GraphAction::Propose => self.propose(ctx, target, stop).await,
+            GraphAction::Review => self.review(ctx, target, stop).await,
             _ => {
                 let read = self.read().ok_or_else(|| {
                     ToolError::new(
@@ -420,8 +482,19 @@ impl GraphCall {
                     .open(&target.path)
                     .await
                     .map_err(graph_error)?;
-                let value = answer_value(graph.read(read, stop).await.map_err(graph_error)?)?;
-                let output = self.output(target, value.to_string());
+                let answer = graph.read(read, stop).await.map_err(graph_error)?;
+                let waiting = match &answer {
+                    Answer::Queue(pending) => {
+                        Some(pending.counts.objects + pending.counts.links + pending.counts.claims)
+                    }
+                    _ => None,
+                };
+                let value = answer_value(answer)?;
+                let mut output = self.output(target, value.to_string());
+                output.review = waiting.map(|waiting| ReviewCounts {
+                    waiting,
+                    ..ReviewCounts::default()
+                });
                 Ok((value, output))
             }
         }
@@ -490,9 +563,22 @@ impl GraphCall {
                 gql: args.gql.clone().unwrap_or_default(),
                 params: args.params.clone(),
             },
+            GraphAction::Resolve => Read::Resolve(Resolve {
+                label: args.label.clone().unwrap_or_default(),
+                type_name: args.type_name.clone(),
+                context: args.context.clone(),
+                view,
+            }),
+            GraphAction::Queue => Read::Queue(Queue {
+                kinds: args.kinds.clone(),
+                targets: args.ids.clone(),
+                window: args.window(),
+            }),
             GraphAction::Create
             | GraphAction::Open
             | GraphAction::Patch
+            | GraphAction::Propose
+            | GraphAction::Review
             | GraphAction::Validate
             | GraphAction::Diff => {
                 return None;
@@ -558,6 +644,15 @@ impl GraphCall {
         Ok((value, output))
     }
 
+    /// The `sha256` a write names as its base: `base`, else the handle's.
+    fn base(&self) -> Result<String, ToolError> {
+        self.args
+            .base
+            .clone()
+            .or_else(|| self.handle_sha256.clone())
+            .ok_or_else(|| refused(format!("graph.{} {NO_BASE}", self.action.name())))
+    }
+
     /// Applies the ops. The card counts what changed from the version the patch started from,
     /// when the file still held it, to the version it wrote.
     async fn patch(
@@ -566,22 +661,8 @@ impl GraphCall {
         target: &Target,
         stop: Stop,
     ) -> Result<(Value, GraphOutput), ToolError> {
-        let base = self
-            .args
-            .base
-            .clone()
-            .or_else(|| self.handle_sha256.clone())
-            .ok_or_else(|| refused(NO_BASE))?;
-        let writer = ctx.session_id.as_ref().map_or_else(
-            || UNSAVED_WRITER.to_owned(),
-            |session| format!("{SESSION_WRITER}{}", session.id()),
-        );
-        let version = |sha256: &str| {
-            read_graph(&target.path)
-                .ok()
-                .filter(|bytes| graphs::sha256(bytes) == sha256)
-        };
-        let before = version(&base);
+        let base = self.base()?;
+        let before = version(target, &base);
         let graph = Graphs::shared()
             .open(&target.path)
             .await
@@ -591,22 +672,158 @@ impl GraphCall {
                 Patch {
                     base,
                     ops: self.ops.clone(),
-                    writer,
+                    writer: writer(ctx),
                 },
                 stop,
             )
             .await
             .map_err(graph_error)?;
-        let after = version(&patched.sha256);
         let value = json!({
             PATH_FIELD: target.shown,
             SHA256_FIELD: patched.sha256,
-            "written": patched.written,
+            WRITTEN_FIELD: patched.written,
             "removed": patched.removed,
-            "warnings": patched.warnings,
+            WARNINGS_FIELD: patched.warnings,
         });
+        let output = self.written(
+            ctx,
+            target,
+            before,
+            &patched.sha256,
+            &patched.warnings,
+            &value,
+        );
+        Ok((value, output))
+    }
+
+    /// Writes the records as proposed, then has the session's decision model judge the new
+    /// entries unless the call opts out. A screening that fails leaves every entry waiting
+    /// without a judgement, and the proposal stands.
+    async fn propose(
+        &self,
+        ctx: &ToolContext,
+        target: &Target,
+        stop: Stop,
+    ) -> Result<(Value, GraphOutput), ToolError> {
+        let base = self.base()?;
+        let before = version(target, &base);
+        let graph = Graphs::shared()
+            .open(&target.path)
+            .await
+            .map_err(graph_error)?;
+        let propose = Propose {
+            base,
+            records: self.records.clone(),
+            texts: self.args.texts.clone(),
+            reason: self.args.reason.clone(),
+            writer: writer(ctx),
+        };
+        let proposed = graph
+            .propose(propose, stop.clone())
+            .await
+            .map_err(graph_error)?;
+        let screened = match ctx.permissions.decisions() {
+            Some(decisions) if self.args.screen.unwrap_or(true) => {
+                let screener = Screener {
+                    decisions,
+                    context: ctx
+                        .permissions
+                        .decision_context(json!({TOOL_USE_ID_FIELD: ctx.tool_use_id})),
+                    cancel: ctx.cancel.clone(),
+                };
+                screener
+                    .screen(&graph, proposed.written.clone(), stop)
+                    .await
+                    .unwrap_or_else(|error| {
+                        warn!(%error, path = %target.path.display(), "screening the proposed records failed, so they wait without a judgement");
+                        Screened {
+                            unanswered: proposed.written.clone(),
+                            ..Screened::default()
+                        }
+                    })
+            }
+            _ => Screened::default(),
+        };
+        let sha256 = screened.sha256.clone().unwrap_or(proposed.sha256);
+        let value = json!({
+            PATH_FIELD: target.shown,
+            SHA256_FIELD: sha256,
+            WRITTEN_FIELD: proposed.written,
+            "queued": proposed.queued,
+            UNCHANGED_FIELD: proposed.unchanged,
+            WARNINGS_FIELD: proposed.warnings,
+            "screening": {
+                "suggestions": screened.suggestions,
+                "unanswered": screened.unanswered,
+            },
+        });
+        let mut output = self.written(ctx, target, before, &sha256, &proposed.warnings, &value);
+        output.review = Some(ReviewCounts {
+            proposed: proposed.written.len(),
+            suggested: screened.suggestions.len(),
+            unchanged: proposed.unchanged.len(),
+            ..ReviewCounts::default()
+        });
+        Ok((value, output))
+    }
+
+    /// Gives each target the status its decision names, through a new review.
+    async fn review(
+        &self,
+        ctx: &ToolContext,
+        target: &Target,
+        stop: Stop,
+    ) -> Result<(Value, GraphOutput), ToolError> {
+        let base = self.base()?;
+        let before = version(target, &base);
+        let graph = Graphs::shared()
+            .open(&target.path)
+            .await
+            .map_err(graph_error)?;
+        let review = Review {
+            base,
+            decisions: self.decisions.clone(),
+            writer: writer(ctx),
+        };
+        let reviewed = graph.review(review, stop).await.map_err(graph_error)?;
+        let value = json!({
+            PATH_FIELD: target.shown,
+            SHA256_FIELD: reviewed.sha256,
+            WRITTEN_FIELD: reviewed.written,
+            UNCHANGED_FIELD: reviewed.unchanged,
+            WARNINGS_FIELD: reviewed.warnings,
+        });
+        let mut output = self.written(
+            ctx,
+            target,
+            before,
+            &reviewed.sha256,
+            &reviewed.warnings,
+            &value,
+        );
+        output.review = Some(ReviewCounts {
+            reviewed: reviewed.written.len(),
+            unchanged: reviewed.unchanged.len(),
+            ..ReviewCounts::default()
+        });
+        Ok((value, output))
+    }
+
+    /// The card of a write that left the version `sha256`, telling the model `value`: what
+    /// changed from `before`, the version the write started from when the file still held it,
+    /// and the warnings the write added.
+    fn written(
+        &self,
+        ctx: &ToolContext,
+        target: &Target,
+        before: Option<Vec<u8>>,
+        sha256: &str,
+        warnings: &[String],
+        value: &Value,
+    ) -> GraphOutput {
+        let after = version(target, sha256);
         let mut output = self.output(target, value.to_string());
-        output.list_problems(&patched.warnings);
+        output.list_problems(warnings);
         if let Some(after) = &after {
             output.media = keep(ctx, after);
         }
@@ -618,7 +835,7 @@ impl GraphCall {
                 output.changes = Some(graph_diff::counts(&old, &new));
             }
         }
-        Ok((value, output))
+        output
     }
 
     /// What changed in the graph since `against`, as one line per change under a heading that
@@ -784,6 +1001,45 @@ impl ToolInvocation for GraphCall {
             }
         })
     }
+}
+
+/// Who a write is recorded by: the session, else Caudra's agent.
+fn writer(ctx: &ToolContext) -> String {
+    ctx.session_id.as_ref().map_or_else(
+        || UNSAVED_WRITER.to_owned(),
+        |session| format!("{SESSION_WRITER}{}", session.id()),
+    )
+}
+
+/// The file at `target` while it is the version `sha256`.
+fn version(target: &Target, sha256: &str) -> Option<Vec<u8>> {
+    read_graph(&target.path)
+        .ok()
+        .filter(|bytes| graphs::sha256(bytes) == sha256)
+}
+
+/// The items of the list `field`, each refused by its place in the list with `shape`.
+fn listed<T: DeserializeOwned>(
+    value: Option<&Value>,
+    field: &str,
+    shape: &str,
+) -> Result<Vec<T>, ParseError> {
+    let Some(Value::Array(items)) = value else {
+        return Err(invalid(format!(
+            "{field} is missing. Pass a list of {shape}"
+        )));
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            serde_json::from_value(item.clone()).map_err(|error| {
+                invalid(format!(
+                    "{field}[{index}] cannot be read ({error}). Write it as {shape}"
+                ))
+            })
+        })
+        .collect()
 }
 
 /// `null` read as the field's default, as an absent field is.
@@ -1009,6 +1265,14 @@ fn answer_value(answer: Answer) -> Result<Value, ToolError> {
         Answer::Facts(page) => serde_json::to_value(page),
         Answer::Query(result) => serde_json::to_value(result),
         Answer::Stats(stats) => serde_json::to_value(stats),
+        Answer::Resolved(resolution) => serde_json::to_value(resolution),
+        Answer::Queue(pending) => {
+            let mut value = serde_json::to_value(pending.page);
+            if let Ok(Value::Object(fields)) = &mut value {
+                fields.insert(COUNTS_FIELD.to_owned(), json!(pending.counts));
+            }
+            value
+        }
         other => {
             return Err(ToolError::new(
                 ToolFailure::Other,
@@ -1090,6 +1354,21 @@ return {
   ends: deps.items.map((hop) => hop.end),
   added: diff.counts.added,
   summary: diff.summary,
+};"#;
+    const TOKIO: &str = "o_tokio";
+    /// Proposes an object, reads the queue, accepts the entry, and resolves its name.
+    const REVIEW_FLOW: &str = r#"const g = await graph.create("deps.cgraph", { preset: "software" });
+const proposed = await graph.propose(g, [{ kind: "object", id: "o_tokio", fields: { label: "tokio", types: ["t:software/Library"] } }], { reason: "Cargo.toml names it", screen: false });
+const queue = await graph.queue(proposed);
+const reviewed = await graph.review(proposed, [{ target: "o_tokio", verdict: "accept" }]);
+const after = await graph.queue(reviewed);
+const resolved = await graph.resolve(reviewed, "tokio");
+return {
+  proposed: proposed.written,
+  waiting: queue.items.map((entry) => entry.target),
+  reviewed: reviewed.written.length,
+  left: after.total,
+  resolved: resolved.id,
 };"#;
 
     struct Project {
@@ -1189,6 +1468,43 @@ return {
             result["summary"].as_str().unwrap().contains(SERDE),
             "{result}"
         );
+    }
+
+    #[test]
+    fn a_proposal_waits_in_the_queue_until_a_review_accepts_it() {
+        let project = Project::new();
+        let done = project.snippet(REVIEW_FLOW);
+        let ToolOutput::Code(run) = &done.output else {
+            panic!("a code card, got {:?}", done.output);
+        };
+        assert_eq!(run.outcome, CodeOutcome::Completed, "{run:?}");
+        let result: Value = serde_json::from_str(run.result.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "proposed": [TOKIO],
+                "waiting": [TOKIO],
+                "reviewed": 1,
+                "left": 0,
+                "resolved": TOKIO,
+            })
+        );
+    }
+
+    #[test]
+    fn a_propose_card_counts_what_waits_for_review() {
+        let project = Project::new();
+        let created = answer(&project.dispatched(json!({"action": "create", "path": DEPS})));
+        let records = json!([{"kind": "object", "id": TOKIO, "fields": {"label": "tokio"}}]);
+
+        let proposed = project.dispatched(
+            json!({"action": "propose", "graph": created, "records": records, "screen": false}),
+        );
+        let queued = project.dispatched(json!({"action": "queue", "graph": answer(&proposed)}));
+
+        assert!(!proposed.is_error, "{:?}", proposed.output);
+        assert_eq!(card(&proposed).annotation().as_deref(), Some("1 proposed"));
+        assert_eq!(card(&queued).annotation().as_deref(), Some("1 waiting"));
     }
 
     #[test]
@@ -1454,6 +1770,10 @@ return {
     #[test_case("query", json!({"gql": "MATCH (a) RETURN a.label LIMIT 5"}))]
     #[test_case("validate", json!({}))]
     #[test_case("patch", json!({"ops": [{"op": "upsert", "id": "o_new", "fields": {"label": "new"}}]}))]
+    #[test_case("resolve", json!({"label": "serde"}))]
+    #[test_case("queue", json!({}))]
+    #[test_case("propose", json!({"records": [{"kind": "object", "id": "o_new", "fields": {"label": "new"}}]}))]
+    #[test_case("review", json!({"decisions": [{"target": "o_app", "verdict": "dispute"}]}))]
     fn every_answer_holds_every_field_its_declaration_requires(action: &str, fields: Value) {
         let project = Project::new();
         let graph = backed(&project);

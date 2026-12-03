@@ -20,6 +20,7 @@ import {
 } from "./graph-words"
 import { OutlineTree, type TableQuery } from "./outline"
 import { PathsPane } from "./paths-pane"
+import { ReviewPane } from "./review-pane"
 import { RevisionPicker } from "./revision-picker"
 import { GraphSearch } from "./search"
 import { SendDialog } from "./send-dialog"
@@ -51,8 +52,8 @@ function linkedState(search: unknown, tab: string): GraphState {
 }
 
 /** A `.cgraph` file read through the graph engine: search, the schema, a table of its records,
- * the links around a focus, paths, changes between revisions, and the evidence for one record,
- * each at one view of valid and known time. The browser never reads the file itself. */
+ * the links around a focus, paths, changes between revisions, the records waiting for review, and
+ * the evidence for one record, each at one view of valid and known time. The browser never reads the file itself. */
 export default function GraphView({ tab, path, client, version, focused, openSource }: GraphViewProps) {
   const router = useRouter({ warn: false })
   const graph = useMemo(() => graphClient(client), [client])
@@ -123,6 +124,10 @@ export default function GraphView({ tab, path, client, version, focused, openSou
         </TabsContent>
         <TabsContent value="changes" className="flex min-h-0 flex-col">
           <ChangesPane graph={graph} path={path} scope={file} outline={schema} revisions={revisions.kind === "ready" ? revisions.data : null} newer={state.revision} older={state.base} setOlder={base => update({ base })} />
+        </TabsContent>
+        <TabsContent value="review" className="flex min-h-0 flex-col">
+          <ReviewPane graph={graph} path={path} scope={file} revisions={revisions.kind === "ready" ? revisions.data : null} revision={state.revision}
+            reviewed={() => setNonce(value => value + 1)} show={id => select(id, false)} />
         </TabsContent>
       </Tabs>
       <aside aria-label={EVIDENCE} className="shrink-0 border-t @3xl:w-80 @3xl:overflow-y-auto @3xl:border-t-0 @3xl:border-l">

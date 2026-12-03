@@ -1,4 +1,4 @@
-import type { Direction } from "@/graph/schema"
+import type { Direction, Queue, QueueEntry, Verdict } from "@/graph/schema"
 import type { GraphPane, GraphState } from "@/graph/link"
 
 export const GRAPHS_OFF_TITLE = "Graph documents are off on this server"
@@ -12,7 +12,7 @@ export const SEARCH_PLACEHOLDER = "Search labels, aliases and identifiers"
 export const SEARCH_HINT = "Enter selects. Shift+Enter adds to the selection."
 export const NO_HITS = "Nothing matches at this view."
 
-export const PANE_NAMES: Record<GraphPane, string> = { table: "Table", focus: "Focus", paths: "Paths", changes: "Changes" }
+export const PANE_NAMES: Record<GraphPane, string> = { table: "Table", focus: "Focus", paths: "Paths", changes: "Changes", review: "Review" }
 export const GRAPH_PANES_LABEL = "Graph views"
 
 export const OUTLINE_LABEL = "Schema"
@@ -114,6 +114,16 @@ export const LOAD_MORE = "Load more"
 export const NEEDS_REPOSITORY = "Revisions come from git, and this file has none yet."
 export const OPS = { added: "Added", removed: "Removed", changed: "Changed" } as const
 
+export const REVIEW_LABEL = "Waiting for review"
+export const NO_PROPOSALS = "Nothing waits for review."
+export const REVIEW_WORKING_TREE = "Reviews change the working tree's file. Pick the working tree to review."
+export const PROPOSED_BY = "Proposed by"
+export const WHY = "Why"
+export const QUOTED_FROM = "Quoted from"
+export const NAMESAKES = "Same name as"
+export const SUGGESTED = "Suggested"
+export const VERDICT_NAMES: Record<Verdict, string> = { accept: "Accept", reject: "Reject", dispute: "Dispute", reopen: "Reopen" }
+
 export const ADD_TO_CHAT = "Add to chat"
 export const CLEAR_SELECTION = "Clear selection"
 export const SELECTION_LABEL = "Selection"
@@ -125,6 +135,20 @@ export const NO_SESSION = "Open a chat first. The selection goes into its messag
 /** `count` with the noun that fits it. */
 export function counted(count: number, one: string, many: string): string {
   return `${count.toLocaleString()} ${count === 1 ? one : many}`
+}
+
+/** How many records of each kind wait for review. */
+export function waitingText({ objects, links, claims }: Queue["counts"]): string {
+  return `${counted(objects, "object", "objects")}, ${counted(links, "link", "links")} and ${counted(claims, "claim", "claims")} waiting`
+}
+
+/** What a decision model answered, how sure it was, and the review it points to. It decides
+ * nothing. */
+export function suggestionText({ answer, confidence, verdict, about, model }: NonNullable<QueueEntry["suggestion"]>): string {
+  const pointed = verdict ? `, so ${VERDICT_NAMES[verdict].toLowerCase()}` : ""
+  const compared = about ? ` (${about})` : ""
+  const by = model ? ` by ${model}` : ""
+  return `${answer}${compared}${pointed}, ${Math.round(confidence * 100)}% sure${by}`
 }
 
 /** The view in a few words: its valid time, known time and whether proposals count, else "now". */

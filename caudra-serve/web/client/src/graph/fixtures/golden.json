@@ -529,5 +529,53 @@
   "off": {
     "error": "Graph documents are experimental and off on the running server. Set `graphs = true` under [experimental] in the global caudra.toml, then restart Caudra.",
     "reason": "graphs_disabled"
+  },
+  "queue": {
+    "page": {
+      "items": [
+        {
+          "target": "o_dee",
+          "kind": "object",
+          "record": {
+            "kind": "object",
+            "id": "o_dee",
+            "batch": "b_agent",
+            "label": "Dee",
+            "recorded_at": "2025-07-01T00:00:00Z",
+            "recorded_by": "agent:caudra",
+            "status": "proposed",
+            "types": [
+              "t:local/Person"
+            ]
+          },
+          "predicate": null,
+          "ends": [],
+          "source": null,
+          "quote": null,
+          "proposed_at": "2025-07-01T00:00:00Z",
+          "proposed_by": "agent:caudra",
+          "reason": null,
+          "namesakes": [],
+          "suggestion": null,
+          "reviews": []
+        }
+      ],
+      "total": 1,
+      "offset": 0,
+      "truncated": false
+    },
+    "counts": {
+      "objects": 1,
+      "links": 0,
+      "claims": 0
+    }
+  },
+  "review": {
+    "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "written": [
+      "r_fixed"
+    ],
+    "unchanged": [],
+    "warnings": []
   }
 }
