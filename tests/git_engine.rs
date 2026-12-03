@@ -110,6 +110,8 @@ const TAG: &str = "v1";
 const TAG_REF: &str = "refs/tags/v1";
 const TAGGER: &str = "tagger A <a@caudra.invalid> 0 +0000";
 const SHALLOW: &str = "shallow";
+const DOT_GIT: &str = ".git";
+const SEPARATE_GIT_DIR: &str = "separate.git";
 const FILE_MODE: &str = "100644";
 const SIGNATURES: &str =
     "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
@@ -382,6 +384,54 @@ fn a_commits_refs_and_edge_are_read_in_its_engine() {
         name: TAG.to_owned(),
     };
     assert_eq!((read.refs, read.boundary), (vec![tagged], true));
+}
+
+/// A checkout whose git directory lives elsewhere, named by its `.git` file with no
+/// `core.worktree`, as `git init --separate-git-dir` makes one, reads its commits and ranges
+/// through its engine.
+#[test]
+fn a_checkout_with_its_git_directory_elsewhere_reads_through_its_engine() {
+    let (dir, _, commit) = committed();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let git_dir = elsewhere.path().join(SEPARATE_GIT_DIR);
+    fs::rename(dir.path().join(DOT_GIT), &git_dir).unwrap();
+    fs::write(
+        dir.path().join(DOT_GIT),
+        format!("gitdir: {}\n", git_dir.display()),
+    )
+    .unwrap();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let engine = engine(INTERACTIVE_LIMITS);
+    assert_eq!(
+        engine.commit(&checked, &commit, &never).unwrap().commit.id,
+        commit
+    );
+    assert_eq!(
+        engine
+            .range_files(&checked, &commit, &commit, &never)
+            .unwrap()
+            .total,
+        0
+    );
+}
+
+/// A checkout whose `.git` file names another git directory since it was checked is refused.
+#[test]
+fn a_checkout_pointed_at_another_git_directory_since_it_was_checked_is_refused() {
+    let (dir, _, commit) = committed();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let (other, _, _) = committed();
+    fs::remove_dir_all(dir.path().join(DOT_GIT)).unwrap();
+    fs::write(
+        dir.path().join(DOT_GIT),
+        format!("gitdir: {}\n", other.path().join(DOT_GIT).display()),
+    )
+    .unwrap();
+    let refused = engine(INTERACTIVE_LIMITS).commit(&checked, &commit, &never);
+    assert!(
+        matches!(&refused, Err(ScmError::Read(why)) if why == REPOSITORY_CHANGED),
+        "{refused:?}"
+    );
 }
 
 /// A commit's page reads whether the commit sits at a shallow clone's edge in its engine, so a

@@ -3,9 +3,10 @@
 //! object whose rebuild takes without bound ends that process, and the process that asked refuses
 //! the read with the limit it passed.
 //!
-//! The engine opens the repository by the git directory the asking process found, never by
-//! discovery, and refuses a repository whose worktree differs from the one the asking process
-//! checked, or whose object stores differ from those it approved, where it approved them.
+//! The engine opens the repository by the worktree the asking process found, never by
+//! discovery, and refuses a repository whose git directory or worktree differs from the one the
+//! asking process checked, or whose object stores differ from those it approved, where it
+//! approved them.
 
 #[cfg(debug_assertions)]
 use std::env;
@@ -187,17 +188,21 @@ impl Checked {
         })
     }
 
-    /// The repository, its object stores loaded once and never looked up again, while its
-    /// worktree and approved object stores are those checked.
+    /// The repository, opened through its checked worktree, its object stores loaded once and
+    /// never looked up again, while its git directory, worktree and approved object stores are
+    /// those checked. Opening by the worktree finds a git directory that names no worktree of
+    /// its own, as `git init --separate-git-dir` leaves one.
     fn open(&self) -> Result<gix::Repository, ScmError> {
-        let mut repo = workcell_git::open(&self.git_dir).map_err(read_error)?;
+        let at = self.workdir.as_deref().unwrap_or(&self.git_dir);
+        let mut repo = workcell_git::open(at).map_err(read_error)?;
         repo.objects.refresh_never();
+        let git_dir_held = canonical(repo.git_dir())? == canonical(&self.git_dir)?;
         let workdir = repo.workdir().map(canonical).transpose()?;
         let sources_held = match &self.sources {
             Some(sources) => object_sources_of(&repo)? == *sources,
             None => true,
         };
-        match workdir == self.workdir && sources_held {
+        match git_dir_held && workdir == self.workdir && sources_held {
             true => Ok(repo),
             false => Err(ScmError::Read(REPOSITORY_CHANGED.to_owned())),
         }
