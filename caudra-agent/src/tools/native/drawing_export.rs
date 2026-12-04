@@ -960,7 +960,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            let mode = fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, RENDER_FILE_MODE);
         }
     }
