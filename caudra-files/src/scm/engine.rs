@@ -2418,12 +2418,13 @@ mod tests {
     #[test_case(|| checked_refs(Refs { tags: names(MAX_LISTED_REFS + 1), ..Refs::default() }).map(drop) ; "more_refs_than_one_answer_lists")]
     #[test_case(|| checked_branches(branches(Vec::new(), MAX_LISTED_REFS + 1)).map(drop) ; "branches_listing_more_refs_than_one_answer_lists")]
     #[test_case(|| checked_branches(branches(vec![state(0, 0); MAX_LISTED_REFS + 1], 0)).map(drop) ; "more_branch_states_than_one_answer_lists")]
-    #[test_case(|| checked_branches(branches(vec![state(MAX_DIVERGENCE + 2, 0)], 0)).map(drop) ; "a_branch_further_from_its_upstream_than_counted")]
+    #[test_case(|| checked_branches(branches(vec![BranchState { upstream: Some(Divergence { name: String::new(), ahead: MAX_DIVERGENCE + 2, behind: 0 }), ..state(0, 0) }], 0)).map(drop) ; "a_branch_further_ahead_of_its_upstream_than_counted")]
     #[test_case(|| checked_branches(branches(vec![state(0, MAX_DIVERGENCE + 2)], 0)).map(drop) ; "a_branch_further_from_the_default_than_counted")]
     #[test_case(|| checked_branches(branches(vec![BranchState { upstream: Some(Divergence { name: String::new(), ahead: 0, behind: MAX_DIVERGENCE + 2 }), ..state(0, 0) }], 0)).map(drop) ; "a_branch_further_behind_its_upstream_than_counted")]
     #[test_case(|| checked_stashes((0..=MAX_LISTED_STASHES).map(stash).collect()).map(drop) ; "more_stashes_than_one_answer_lists")]
     #[test_case(|| checked_stashes(vec![stash(0), stash(2)]).map(drop) ; "a_stash_out_of_its_place")]
-    #[test_case(|| checked_diverged(Some(apart(ASKED + 1)), ASKED).map(drop) ; "a_divergence_counted_past_its_cap")]
+    #[test_case(|| checked_diverged(Some(apart(ASKED + 1)), ASKED).map(drop) ; "a_divergence_counted_ahead_past_its_cap")]
+    #[test_case(|| checked_diverged(Some(Diverged { behind: ASKED + 1, ..apart(0) }), ASKED).map(drop) ; "a_divergence_counted_behind_past_its_cap")]
     #[test_case(|| checked_mention(detail_listing(COMMIT_FILES + 1)).map(drop) ; "a_mention_listing_more_files_than_it_shows")]
     #[test_case(|| checked_log(logged(ASKED + 1), ASKED).map(drop) ; "a_mention_log_longer_than_asked")]
     #[test_case(|| checked_learned(learned(MAX_REMEMBERED_COMPARISONS + 1)).map(drop) ; "more_comparisons_learned_than_are_remembered")]
@@ -2436,6 +2437,30 @@ mod tests {
     #[test_case(|| checked_logs(overview(0, (0, 0), 1, MAX_PAGE_LINE_BYTES + 1), &[1], ASKED).map(drop) ; "a_reason_past_a_page_line")]
     fn an_answer_past_its_bounds_is_refused(checked: fn() -> Result<(), ScmError>) {
         assert!(matches!(checked(), Err(ScmError::Read(why)) if why == MALFORMED));
+    }
+
+    /// Why a checkout was not read is cut to a page line, however long the path it names.
+    #[test]
+    fn a_reason_a_checkout_was_not_read_is_cut() {
+        let deep = Path::new("/").join("a/".repeat(MAX_PAGE_LINE_BYTES));
+        let checked = Checked {
+            git_dir: deep.clone(),
+            common_dir: deep.clone(),
+            workdir: Some(deep),
+            sources: None,
+        };
+
+        let logs = logs_of(&[vec![checked]], ASKED);
+
+        let [unread] = logs.unread.as_slice() else {
+            panic!("{:?}", logs.unread);
+        };
+        assert!(
+            unread.error.len() <= MAX_PAGE_LINE_BYTES,
+            "{}",
+            unread.error.len()
+        );
+        assert!(unread.error.ends_with(LINE_CUT), "{}", unread.error);
     }
 
     /// Listing every ref or stash entry walks files a repository can hold without bound, so it

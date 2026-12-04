@@ -37,7 +37,7 @@ const TODO: &str = "Todo";
 const DONE: &str = "Done";
 const UNKNOWN: &str = "AAAAAAAAAAAAAAAAAAAAAA";
 /// Far longer than a line the overview carries.
-const LONG_SUMMARY: usize = 64 * 1024;
+const LONG_LINE: usize = 64 * 1024;
 
 fn overview(fixture: &Fixture, query: &str) -> Reply {
     let path = format!("{}?{query}", self_path(OVERVIEW_PATH));
@@ -340,18 +340,22 @@ fn limits_cap_each_list(query: &str, commits: usize, cards: usize) {
     assert_eq!(reply["cards"].as_array().unwrap().len(), cards);
 }
 
-/// A commit whose summary is longer than a line the overview carries is listed with it cut.
+/// A commit whose summary and author are longer than a line the overview carries is listed with
+/// both cut.
 #[test]
-fn a_long_summary_is_cut() {
+fn a_long_summary_and_author_are_cut() {
     let fixture = Fixture::new();
-    let summary = "s".repeat(LONG_SUMMARY);
-    commit_at(fixture.root.path(), &summary, MAIN_TIME);
+    let long = "s".repeat(LONG_LINE);
+    git(fixture.root.path(), &["config", "user.name", &long]);
+    commit_at(fixture.root.path(), &long, MAIN_TIME);
 
     let reply = overview_json(&fixture, "");
 
-    let shown = reply["commits"][0]["summary"].as_str().unwrap();
-    assert!(shown.len() < LONG_SUMMARY, "{}", shown.len());
-    assert!(shown.ends_with(LINE_CUT), "{shown}");
+    for field in ["summary", "author"] {
+        let shown = reply["commits"][0][field].as_str().unwrap();
+        assert!(shown.len() < LONG_LINE, "{field}: {}", shown.len());
+        assert!(shown.ends_with(LINE_CUT), "{field}: {shown}");
+    }
 }
 
 #[test_case("commits=0".to_owned(), StatusCode::BAD_REQUEST, OVERVIEW_RANGE.to_owned(); "no_commits")]

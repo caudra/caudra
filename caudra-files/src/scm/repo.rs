@@ -2763,6 +2763,8 @@ mod tests {
     const UNREADABLE_BLOB: &str = "0123456789abcdef0123456789abcdef01234567";
     const NOT_LISTED: &str = "the change the test made is not in the status";
     const REMEMBERING: &str = "remembering";
+    /// Where a shallow history ends, as a [`KnownApart`] names it.
+    const SHALLOW_EDGE: u64 = 1;
     const ADDED_FILE: &str = "added.txt";
     const MOVED_FROM: &str = "original.txt";
     const MOVED_TO: &str = "a-moved.txt";
@@ -3476,18 +3478,47 @@ mod tests {
         assert_eq!(first.history.next, Some(shown));
         assert_eq!(shown + rest.history.commits.len(), made + 1);
         assert!(json_bytes(&first.history.commits) <= MAX_GRAPH_PAGE_BYTES);
+        let laid = first.layout.rows.iter().filter(|row| row.id.is_some());
+        assert_eq!(laid.count(), shown);
     }
 
-    #[test_case(0, 1 ; "a_commit_past_the_budget_still_shows")]
-    #[test_case(2, 2 ; "as_many_as_fit")]
-    #[test_case(3, 3 ; "all_that_fit")]
-    fn a_page_holds_the_commits_its_budget_fits(budget_commits: usize, fit: usize) {
+    #[test_case(0, false, 1 ; "a_commit_past_the_budget_still_shows")]
+    #[test_case(2, false, 2 ; "as_many_as_fit")]
+    #[test_case(3, false, 3 ; "all_that_fit")]
+    #[test_case(2, true, 1 ; "rows_take_from_the_budget")]
+    fn a_page_holds_the_commits_its_budget_fits(budget_commits: usize, rowed: bool, fit: usize) {
         let (_tmp, repo) = repository();
         let page = repo.graph(&HistorySource::Auto, 0, PAGE).unwrap();
         let commits = vec![page.history.commits[0].clone(); 3];
+        let row = page
+            .layout
+            .rows
+            .iter()
+            .find(|row| row.id.is_some())
+            .unwrap();
+        let rows = match rowed {
+            true => vec![row.clone(); commits.len()],
+            false => Vec::new(),
+        };
         let budget = budget_commits * json_bytes(&commits[0]);
 
-        assert_eq!(fitting(&commits, &[], budget), fit);
+        assert_eq!(fitting(&commits, &rows, budget), fit);
+    }
+
+    /// A comparison is remembered with where the history it was made over ends.
+    #[test]
+    fn a_comparison_is_remembered_with_the_edge_of_its_history() {
+        let key = Path::new(REMEMBERING);
+        let known = KnownApart {
+            left: UNREADABLE_BLOB.to_owned(),
+            right: UNREADABLE_BLOB.to_owned(),
+            edge: SHALLOW_EDGE,
+            apart: None,
+        };
+
+        remember(key, vec![known.clone()]).unwrap();
+
+        assert_eq!(remembered(key), [known]);
     }
 
     /// Comparisons handed back with one that names no commit are none of them remembered, and
@@ -3537,9 +3568,10 @@ mod tests {
         assert_eq!(remembered(other).len(), 1);
     }
 
-    #[test]
-    fn a_message_is_cut_between_characters() {
-        let mut text = "é".repeat(MAX_PAGE_LINE_BYTES);
+    #[test_case("é", MAX_PAGE_LINE_BYTES ; "between_characters")]
+    #[test_case("a", MAX_PAGE_LINE_BYTES + 1 ; "one_byte_past_a_line")]
+    fn a_message_past_a_line_is_cut(character: &str, count: usize) {
+        let mut text = character.repeat(count);
 
         shorten(&mut text, MAX_PAGE_LINE_BYTES, LINE_CUT);
 
