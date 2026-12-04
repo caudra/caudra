@@ -1240,6 +1240,25 @@ fn a_graph_walk_past_its_time_limit_is_refused_within_a_second_of_it() {
     );
 }
 
+/// A graph asked for more commits than a page holds lays out one page and says where the next
+/// starts.
+#[test]
+fn a_graph_page_never_holds_more_than_its_limit() {
+    let dir = long_history();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let page = engine(WALK_LIMITS)
+        .graph(
+            &checked,
+            &HistorySource::all(),
+            0,
+            HISTORY_PAGE_LIMIT,
+            &never,
+        )
+        .unwrap();
+    assert_eq!(page.history.commits.len(), GRAPH_PAGE_LIMIT);
+    assert_eq!(page.history.next, Some(GRAPH_PAGE_LIMIT));
+}
+
 /// A divergence asked for within less time than a walk's limit, as automation asks for one, is
 /// refused once that time passed.
 #[test]
