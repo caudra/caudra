@@ -14,6 +14,19 @@ const TUCKED = "var(--sticky-tuck, 0px)"
 /** How far below its scroll area's top edge a sticky header sticks, past every header stuck above it, as a CSS length. */
 const StickyTop = createContext(EDGE)
 
+/** Where each sticky header of each scroll area ends, below the area's top edge, in pixels. */
+const headerEnds = new WeakMap<HTMLElement, Map<HTMLElement, number>>()
+
+/** Keeps `area`'s scroll padding at the lowest edge of its sticky headers, so a control focused under them scrolls
+ * into sight below them. A null `end` lets `header` go. */
+function reserve(area: HTMLElement, header: HTMLElement, end: number | null) {
+  const ends = headerEnds.get(area) ?? new Map<HTMLElement, number>()
+  headerEnds.set(area, ends)
+  if (end === null) ends.delete(header)
+  else ends.set(header, end)
+  area.style.scrollPaddingTop = ends.size === 0 ? "" : `${Math.max(...ends.values())}px`
+}
+
 /** Where a header with `top` above it sticks. A scroll area with top padding sets `--sticky-inset` to minus that
  * padding, so its headers stick at its very edge. */
 const stuckAt = (top: string) => `calc(${top} + var(--sticky-inset, 0px))`
@@ -33,23 +46,33 @@ function scrollArea(element: HTMLElement): HTMLElement | null {
 }
 
 /** Marks `element` with `data-stuck` while it is stuck: past the line its `top` sets below its scroll area's content
- * box. An observer whose edge sits a pixel below that line tells it, so nothing runs as the area scrolls. A change of
- * `placement`, whatever moves that line, sets the observer up again. */
+ * box. An observer whose edge sits a pixel below that line tells it, so nothing runs as the area scrolls. The area
+ * keeps the header's height below that line as scroll padding. A change of `placement`, whatever moves that line,
+ * sets both up again. */
 function useStuck(element: RefObject<HTMLElement | null>, placement: string) {
   useLayoutEffect(() => {
     const header = element.current
-    if (header === null || typeof IntersectionObserver === "undefined") return
+    if (header === null) return
     const root = scrollArea(header)
+    const area = root ?? document.documentElement
     const line = (parseFloat(getComputedStyle(header).top) || 0) + (root === null ? 0 : parseFloat(getComputedStyle(root).paddingTop) || 0)
-    const observer = new IntersectionObserver(
+    const keep = () => reserve(area, header, line + header.offsetHeight)
+    keep()
+    const resizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(keep)
+    resizes?.observe(header)
+    const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(
       ([entry]) => {
         if (entry === undefined) return
         header.toggleAttribute(STUCK, entry.isIntersecting && entry.intersectionRatio < 1 && entry.boundingClientRect.top < (entry.rootBounds?.top ?? 0))
       },
       { root, rootMargin: `${-(line + 1)}px 0px 0px 0px`, threshold: [0, 1] },
     )
-    observer.observe(header)
-    return () => observer.disconnect()
+    observer?.observe(header)
+    return () => {
+      observer?.disconnect()
+      resizes?.disconnect()
+      reserve(area, header, null)
+    }
   }, [element, placement])
 }
 
