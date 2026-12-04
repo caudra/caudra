@@ -3,7 +3,7 @@ import { EraserIcon, HighlighterIcon, PenIcon, PenToolIcon, PinIcon, Redo2Icon, 
 import { toast } from "sonner"
 
 import { CLEAR_INK, INK_TOOL_NAMES, INK_TOOLBAR, inkColorName, inkFull, KEEP_INK, KEEPING_INK, REDO_INK, STYLUS_DRAWS, STYLUS_DRAWS_HINT, TALK_INK_FULL, UNDO_INK } from "../drawing-words"
-import { cleared, EMPTY_PAGE, erased, forgotten, INK_COLORS, inkColor, inkPoints, MAX_PAGE_STROKES, MAX_TALK_POINTS, redone, undone, withStroke, type InkColor, type InkMode, type InkPage, type InkTool, type Stroke } from "./ink"
+import { cleared, EMPTY_PAGE, erased, forgotten, INK_COLORS, inkColor, inkPoints, MAX_PAGE_STROKES, MAX_TALK_POINTS, redone, talkInkFits, undone, withStroke, type InkColor, type InkMode, type InkPage, type InkTool, type Stroke } from "./ink"
 import type { InkPen } from "./ink-layer"
 
 const ACTION = "media-action text-white"
@@ -34,6 +34,12 @@ export function useInk(slide: string, step: number, live: (stroke: Stroke | null
       const now = next(was)
       return now === was ? current : new Map(current).set(at, now)
     })
+  /** Undoes or redoes a change to the slide's ink, unless the strokes it brings back would hold more
+   * than a talk holds. */
+  const restore = (step: (page: InkPage) => InkPage) => {
+    if (talkInkFits(pages, slide, step(page))) change(step)
+    else toast.info(TALK_INK_FULL)
+  }
   const refusal = (stroke: Stroke) => (page.strokes.length >= MAX_PAGE_STROKES ? inkFull(MAX_PAGE_STROKES) : inkPoints(pages.values()) + stroke.points.length > MAX_TALK_POINTS ? TALK_INK_FULL : null)
   const pen: InkPen = {
     active,
@@ -78,8 +84,8 @@ export function useInk(slide: string, step: number, live: (stroke: Stroke | null
       setErasing(false)
     },
     setStylus,
-    undo: () => change(undone),
-    redo: () => change(redone),
+    undo: () => restore(undone),
+    redo: () => restore(redone),
     clear: () => change(cleared),
     /** Drops the strokes `ids` names from the ink over the slide of the frame `at`, once the slide shows them. */
     forget: (at: string, ids: ReadonlySet<string>) => change((was) => forgotten(was, ids), at),

@@ -68,6 +68,13 @@ export function inkPoints(pages: Iterable<InkPage>): number {
   return count
 }
 
+/** Whether the talk whose ink `pages` holds stays within the ink a talk holds once the slide of the
+ * frame `at` holds `page`. */
+export function talkInkFits(pages: ReadonlyMap<string, InkPage>, at: string, page: InkPage): boolean {
+  const others = [...pages].filter(([frame]) => frame !== at).map(([, held]) => held)
+  return inkPoints([...others, page]) <= MAX_TALK_POINTS
+}
+
 /** The colour `color` draws in on a slide of `theme`. */
 export function inkColor(color: InkColor, theme: "light" | "dark"): string {
   return color === "ink" && theme === "dark" ? DARK_INK : PALETTE[color]

@@ -4,7 +4,7 @@ import { openDrawing } from "@/drawing/scene"
 import { slidesOf, stepOf } from "@/drawing/slides"
 import { isFields, type Fields } from "@/drawing/restore"
 import { FRAME_GONE } from "../drawing-words"
-import { cleared, EMPTY_PAGE, erased, ERASER_RADIUS, eraserSteps, fileWithInk, forgotten, freedrawOf, INK_WIDTH, isStroke, MAX_PAGE_STROKES, MAX_STROKE_POINTS, redone, strokePath, takesPoint, touches, undone, withStroke, type InkPage, type Stroke } from "./ink"
+import { cleared, EMPTY_PAGE, erased, ERASER_RADIUS, eraserSteps, fileWithInk, forgotten, freedrawOf, INK_WIDTH, isStroke, MAX_PAGE_STROKES, MAX_STROKE_POINTS, MAX_TALK_POINTS, redone, strokePath, takesPoint, talkInkFits, touches, undone, withStroke, type InkPage, type Stroke } from "./ink"
 
 const WIDE = 2
 const NOW = 1_700_000_000_000
@@ -55,6 +55,14 @@ test("undo takes back each change to a page and redo brings it again, until a ne
   expect([ids(undone(wiped)), ids(undone(undone(wiped))), ids(redone(undone(undone(wiped))))]).toEqual([["b"], ["a", "b"], ["b"]])
   expect(withStroke(undone(wiped), stroke("c", [0, 1])).future).toEqual([])
   expect([undone(EMPTY_PAGE), redone(drawn), erased(drawn, new Set(["x"])), cleared(EMPTY_PAGE)]).toEqual([EMPTY_PAGE, drawn, drawn, EMPTY_PAGE])
+})
+
+test("undoing a slide's clear fits the talk only while the other slides leave room for its strokes", () => {
+  const half = (id: string) => withStroke(EMPTY_PAGE, stroke(id, Array.from({ length: MAX_TALK_POINTS / 2 + 2 }, () => 0.5)))
+  const clearedA = cleared(half("a"))
+  expect(talkInkFits(new Map([["A", clearedA]]), "A", undone(clearedA)), "an empty talk").toBe(true)
+  const filled = new Map([["A", clearedA], ["B", half("b")]])
+  expect([talkInkFits(filled, "A", undone(clearedA)), talkInkFits(filled, "B", cleared(filled.get("B")!))]).toEqual([false, true])
 })
 
 test("a full page takes no more strokes, and ink kept on the slide leaves nothing to undo", () => {
