@@ -76,7 +76,7 @@ use scm::graph::Range;
 use scm::hunk::ChangeDiff;
 use scm::media::MediaJob;
 use scm::remote::{RemoteOp, RemoteOps};
-use scm::repo::{BlobSides, Change, Commit, ScmError};
+use scm::repo::{BlobSides, Change, Commit, HunkEdit, ScmError};
 use scm::syntax_diffs::SyntaxDiffs;
 use scm::{MIN_SECTION_ROWS, Scm, Section};
 use scroll::{Scrollbar, ScrollbarMouse};
@@ -105,6 +105,8 @@ const STAGED: &str = "index";
 const WORKING: &str = "worktree";
 const CONFLICT: &str = "conflict";
 const NOT_IN_WORKTREE: &str = " is not in the working tree";
+/// Why a question about discarding went away unanswered.
+const DISCARD_SCOPE_MOVED: &str = "The files to discard changed, so nothing was discarded";
 /// Between the path a rename left and the one it made, in a diff tab's title.
 const RENAMED_TO: &str = " \u{2192} ";
 const SAVE_LABEL: &str = "Save";
@@ -387,6 +389,24 @@ impl Confirm {
     }
 }
 
+/// What a question about throwing work away covered when it went up, which is
+/// what answering it acts on. Reads land while it is up, so the cursor and the
+/// active tab can move underneath it.
+enum Discarding {
+    /// The paths a folder or a section covered in the repository at `workdir`.
+    Scope {
+        workdir: Option<PathBuf>,
+        paths: Vec<String>,
+    },
+    /// The hunk under the caret of the diff tab on `tab`, and where the caret
+    /// lands once it is gone.
+    Hunk {
+        tab: WorkbenchPath,
+        edit: HunkEdit,
+        near: usize,
+    },
+}
+
 /// A name the workbench is waiting for, and what it will do with it. It is
 /// typed into the status row, where a question about a path can be read beside
 /// the tree that answers it.
@@ -630,10 +650,10 @@ pub struct Workbench {
     goto: Option<TextField>,
     /// What `/` is asking the graph to look for, while it is being typed.
     graph_find: Option<TextField>,
-    /// The question standing over everything else, if there is one. What it is
-    /// about is not kept: whatever raised it selected its target first, and the
-    /// dialog is modal, so nothing can move the cursor underneath it.
+    /// The question standing over everything else, if there is one.
     confirm: Option<Confirm>,
+    /// What a question about discarding is about, taken when it went up.
+    discarding: Option<Discarding>,
     /// The context menu, which does keep what it was opened on. Any other
     /// input closes it, so what it names cannot move underneath it.
     menu: Option<Menu>,
@@ -704,6 +724,7 @@ impl Workbench {
             goto: None,
             graph_find: None,
             confirm: None,
+            discarding: None,
             menu: None,
             input: None,
             closing: Vec::new(),
@@ -1261,8 +1282,10 @@ impl Workbench {
         let diffed = self.land_syntax_diffs();
         let synced = self.land_remote_op();
         let read = self.land_scm_reads();
+        let dropped = self.drop_stale_question();
         (
-            remote
+            dropped
+                || remote
                 || read
                 || remote_scm
                 || watched
@@ -1273,6 +1296,26 @@ impl Workbench {
                 || synced,
             self.flash.take(),
         )
+    }
+
+    /// Takes down a question about discarding a folder or a section once what
+    /// it covers is not what it showed, which a status landing under it can
+    /// do. Answers whether it did.
+    fn drop_stale_question(&mut self) -> bool {
+        let Some(Discarding::Scope { workdir, paths }) = &self.discarding else {
+            return false;
+        };
+        if self.scm.workdir() == workdir.as_deref() && self.scm.scope() == *paths {
+            return false;
+        }
+        self.dismiss_question();
+        self.flash = Some(DISCARD_SCOPE_MOVED.to_owned());
+        true
+    }
+
+    fn dismiss_question(&mut self) {
+        self.confirm = None;
+        self.discarding = None;
     }
 
     /// Lists a status and opens a change's diff once their reads landed.
@@ -3688,7 +3731,7 @@ impl Workbench {
     fn confirm_key(&mut self, key: KeyEvent) -> Option<WorkbenchAction> {
         let confirm = self.confirm?;
         match key.code {
-            KeyCode::Esc => self.confirm = None,
+            KeyCode::Esc => self.dismiss_question(),
             KeyCode::Left | KeyCode::BackTab => self.confirm = Some(confirm.step(-1)),
             KeyCode::Right | KeyCode::Tab => self.confirm = Some(confirm.step(1)),
             KeyCode::Enter => return Some(self.resolve(confirm.ask, confirm.choice)),
@@ -4176,9 +4219,14 @@ impl Workbench {
         // Only where the row paints the control. A staged folder has an index
         // entry standing between its files and what a discard would restore,
         // so it offers unstaging instead.
-        if self.scm.cursor().section != Section::Unstaged || self.scm.scope_len() == 0 {
+        let paths = self.scm.scope();
+        if self.scm.cursor().section != Section::Unstaged || paths.is_empty() {
             return;
         }
+        self.discarding = Some(Discarding::Scope {
+            workdir: self.scm.workdir().map(Path::to_path_buf),
+            paths,
+        });
         self.confirm = Some(Confirm {
             ask: Ask::Revert,
             choice: Choice::Cancel,
@@ -4208,7 +4256,7 @@ impl Workbench {
             };
             if self
                 .scm
-                .discardable_workspace_paths()
+                .discardable_workspace_paths(&self.scm.scope())
                 .is_ok_and(|paths| paths.contains(&path))
             {
                 self.run_remote_mutation(ScmMutation::Discard { paths: vec![path] });
@@ -4845,10 +4893,11 @@ impl Workbench {
     /// Takes the dialog down and acts on the answer it was given.
     fn resolve(&mut self, ask: Ask, choice: Choice) -> WorkbenchAction {
         self.confirm = None;
+        let discarding = self.discarding.take();
         match ask {
             Ask::Close => return self.resolve_close(choice),
-            Ask::Revert => self.resolve_revert(choice),
-            Ask::RevertHunk => self.resolve_revert_hunk(choice),
+            Ask::Revert => self.resolve_revert(choice, discarding),
+            Ask::RevertHunk => self.resolve_revert_hunk(choice, discarding),
             Ask::Delete(_) => self.resolve_delete(choice),
         }
         WorkbenchAction::Consumed
@@ -4934,12 +4983,15 @@ impl Workbench {
         action
     }
 
-    fn resolve_revert(&mut self, choice: Choice) {
+    fn resolve_revert(&mut self, choice: Choice, discarding: Option<Discarding>) {
+        let Some(Discarding::Scope { paths, .. }) = discarding else {
+            return;
+        };
         if choice != Choice::Discard {
             return;
         }
         if self.remote_scm.is_some() {
-            match self.scm.discardable_workspace_paths() {
+            match self.scm.discardable_workspace_paths(&paths) {
                 Ok(paths) if !paths.is_empty() => {
                     self.run_remote_mutation(ScmMutation::Discard { paths });
                 }
@@ -4950,8 +5002,8 @@ impl Workbench {
             }
             return;
         }
-        match self.scm.discard_scope() {
-            Ok(paths) => {
+        match self.scm.discard_paths(&paths) {
+            Ok(()) => {
                 for relative in &paths {
                     self.reload_tabs_for(relative);
                 }
@@ -5381,14 +5433,14 @@ fn layout_sections<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Ask, Choice, Confirm, Cursor, DEFAULT_SIDEBAR_WIDTH, DISCARD_LABEL, DocumentKey, Drag,
-        EDGE_SCROLL_LINES, ExplorerSection, Focus, HOST_FILE_UNMENTIONABLE, Input, InputKind,
-        LOCAL_GRAPH_SOURCE, LOCAL_REMOTE_OPS, Layout, LocalSourceError, MAX_SIDEBAR_WIDTH,
-        MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH, MediaSummary, MenuAction,
-        NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE, PaintedMarkdown, RENAMED_TO,
-        RENDERED_READ_ONLY, RemoteOp, RemoteOps, SCROLL_COLUMNS, SCROLL_LINES, ScmLayout, Section,
-        SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle, Workbench,
-        WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections,
+        Ask, Choice, Confirm, Cursor, DEFAULT_SIDEBAR_WIDTH, DISCARD_LABEL, DISCARD_SCOPE_MOVED,
+        DocumentKey, Drag, EDGE_SCROLL_LINES, ExplorerSection, Focus, HOST_FILE_UNMENTIONABLE,
+        Input, InputKind, LOCAL_GRAPH_SOURCE, LOCAL_REMOTE_OPS, Layout, LocalSourceError,
+        MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH, MediaSummary,
+        MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE, PaintedMarkdown,
+        RENAMED_TO, RENDERED_READ_ONLY, RemoteOp, RemoteOps, SCROLL_COLUMNS, SCROLL_LINES,
+        ScmLayout, Section, SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle,
+        Workbench, WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections,
         remote_change_sides, scm,
     };
     use crate::chrome::ELLIPSIS;
@@ -5690,6 +5742,10 @@ mod tests {
     /// What [`nested_repository`] commits.
     const NESTED_TEXT: &str = "one\n";
     const NESTED_CHANGE: &str = "src/a.txt";
+    const NESTED_FOLDER_FILES: [&str; 2] = [NESTED_CHANGE, "src/b.txt"];
+    const NESTED_TOP: &str = "top.txt";
+    const STALE_QUESTION: &str =
+        "a discard question acts on what it showed, and goes away once a status changes that";
     const FILE_NOT_OPENED: &str =
         "the open key must open the working-tree file, or say the tree no longer has it";
     /// Longer than what was committed: a rewrite of the same length within the
@@ -9302,6 +9358,59 @@ mod tests {
         for tab in workbench.editor.tabs() {
             assert_ne!(tab.buffer.line(1), NESTED_ADDED_LINE, "{STALE_TAB}");
         }
+    }
+
+    #[test]
+    fn a_status_that_changes_what_a_question_covers_takes_it_down_unanswered() {
+        let (dir, mut workbench) = nested_repository();
+        revert_folder(&mut workbench);
+        for name in NESTED_FOLDER_FILES {
+            fs::write(dir.path().join(name), NESTED_TEXT).expect("a file");
+        }
+
+        workbench.scm.refresh_worktree();
+        let (_, flash) = workbench.tick();
+
+        assert!(workbench.confirm.is_none(), "{STALE_QUESTION}");
+        assert_eq!(flash.as_deref(), Some(DISCARD_SCOPE_MOVED));
+        assert_eq!(
+            nested_content(&dir, NESTED_TOP),
+            NESTED_REWRITE,
+            "{STALE_QUESTION}"
+        );
+    }
+
+    #[test]
+    fn a_question_already_answered_says_nothing_when_its_files_change() {
+        let (dir, mut workbench) = nested_repository();
+        revert_folder(&mut workbench);
+        workbench.handle_key(key(KeyCode::Esc));
+        for name in NESTED_FOLDER_FILES {
+            fs::write(dir.path().join(name), NESTED_TEXT).expect("a file");
+        }
+
+        workbench.scm.refresh_worktree();
+        let (_, flash) = workbench.tick();
+
+        assert_eq!(flash, None, "{STALE_QUESTION}");
+    }
+
+    #[test]
+    fn a_folder_question_discards_what_it_showed_wherever_the_cursor_went() {
+        let (dir, mut workbench) = nested_repository();
+        revert_folder(&mut workbench);
+        select_relative(&mut workbench, Section::Unstaged, NESTED_TOP);
+
+        answer_the_dialog(&mut workbench, Choice::Discard);
+
+        for name in NESTED_FOLDER_FILES {
+            assert_eq!(nested_content(&dir, name), NESTED_TEXT, "{STALE_QUESTION}");
+        }
+        assert_eq!(
+            nested_content(&dir, NESTED_TOP),
+            NESTED_REWRITE,
+            "{STALE_QUESTION}"
+        );
     }
 
     #[test]

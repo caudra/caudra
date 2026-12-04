@@ -727,10 +727,17 @@ impl Scm {
         self.scope().into_iter().map(WorkspacePath::new).collect()
     }
 
+    /// Which of `paths` a workspace session can discard: tracked ones with
+    /// working tree edits or a conflict.
     pub fn discardable_workspace_paths(
         &self,
+        paths: &[String],
     ) -> Result<Vec<WorkspacePath>, caudra_workspace::WorkspacePathError> {
-        let selected: HashSet<_> = self.workspace_paths()?.into_iter().collect();
+        let selected: HashSet<_> = paths
+            .iter()
+            .cloned()
+            .map(WorkspacePath::new)
+            .collect::<Result<_, _>>()?;
         Ok(self
             .workspace_status()
             .iter()
@@ -1198,25 +1205,24 @@ impl Scm {
         Ok(Discard::Done(relative))
     }
 
-    /// Throws away the worktree's copy of every change the cursor covers,
-    /// returning what it restored so open tabs can be brought up to date.
+    /// Throws away the worktree's copy of `paths`, the [`Self::scope`] a
+    /// question showed when it went up.
     ///
     /// No arming here. This is the most destructive thing the pane can do and
     /// a repeated click is not a careful enough way to ask for it, so the
     /// caller raises a dialog and only calls this once it is answered.
-    pub fn discard_scope(&mut self) -> Result<Vec<String>, ScmError> {
+    pub fn discard_paths(&mut self, paths: &[String]) -> Result<(), ScmError> {
         self.armed = None;
-        let paths = self.scope();
         let Some(repo) = &self.repo else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-        for relative in &paths {
+        for relative in paths {
             repo.discard(relative)?;
         }
         if !paths.is_empty() {
             self.refresh();
         }
-        Ok(paths)
+        Ok(())
     }
 
     /// How many paths the cursor covers, which is what a question about
@@ -1520,7 +1526,7 @@ impl Scm {
     /// The repository-relative paths the cursor covers, which is what a staging
     /// key acts on. A rename covers the path it left as well as the one it
     /// made, so the two are staged, unstaged and discarded together.
-    fn scope(&self) -> Vec<String> {
+    pub fn scope(&self) -> Vec<String> {
         let section = self.cursor.section;
         if !section.is_changes() {
             return Vec::new();

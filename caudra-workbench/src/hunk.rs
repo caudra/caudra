@@ -7,9 +7,9 @@
 
 use crossterm::event::KeyEvent;
 
-use crate::editor::Tab;
-use crate::scm::repo::{HunkAction, HunkError};
-use crate::{Ask, Choice, Confirm, Workbench, WorkbenchAction, keys};
+use crate::editor::{Tab, TabKind};
+use crate::scm::repo::{HunkAction, HunkEdit, HunkError};
+use crate::{Ask, Choice, Confirm, Discarding, Workbench, WorkbenchAction, keys};
 
 const HUNK_KEYS: [(keys::Bind, HunkAction); 3] = [
     (keys::STAGE_HUNK, HunkAction::Stage),
@@ -46,42 +46,65 @@ impl Workbench {
         } else if tab.hunk_at(tab.buffer.cursor().line).is_none() {
             self.flash = Some(OUTSIDE_HUNK.to_owned());
         } else if *action == HunkAction::Revert {
+            self.discarding = self
+                .editor
+                .active()
+                .map(|tab| tab.path.clone())
+                .zip(self.caret_edit(HunkAction::Revert))
+                .map(|(tab, (edit, near))| Discarding::Hunk { tab, edit, near });
             self.confirm = Some(Confirm {
                 ask: Ask::RevertHunk,
                 choice: Choice::Cancel,
             });
-        } else {
-            self.apply_hunk(*action);
+        } else if let Some((edit, near)) = self.caret_edit(*action) {
+            self.apply_hunk(Some(self.editor.active_index()), &edit, near);
         }
         Some(WorkbenchAction::Consumed)
     }
 
-    pub(crate) fn resolve_revert_hunk(&mut self, choice: Choice) {
-        if choice == Choice::Discard {
-            self.apply_hunk(HunkAction::Revert);
-        }
-    }
-
-    /// Does `action` to the hunk under the caret, then reads the diff again
-    /// with the caret on the hunk that took its place.
-    fn apply_hunk(&mut self, action: HunkAction) {
-        let index = self.editor.active_index();
-        let Some((edit, near)) = self.editor.active().and_then(|tab| {
-            let span = tab.hunk_at(tab.buffer.cursor().line)?;
-            Some((tab.change_diff()?.edit(span, action), span.index))
-        }) else {
+    /// Discards the hunk the question showed, in the diff tab it was asked
+    /// from wherever that tab is now.
+    pub(crate) fn resolve_revert_hunk(&mut self, choice: Choice, discarding: Option<Discarding>) {
+        let Some(Discarding::Hunk { tab, edit, near }) = discarding else {
             return;
         };
-        match self.scm.apply_hunk(&edit) {
+        if choice != Choice::Discard {
+            return;
+        }
+        let index = self
+            .editor
+            .tabs()
+            .iter()
+            .position(|open| open.path == tab && open.kind() == TabKind::Diff);
+        self.apply_hunk(index, &edit, near);
+    }
+
+    /// What `action` does to the hunk under the active tab's caret, and the
+    /// hunk's index.
+    fn caret_edit(&self, action: HunkAction) -> Option<(HunkEdit, usize)> {
+        let tab = self.editor.active()?;
+        let span = tab.hunk_at(tab.buffer.cursor().line)?;
+        Some((tab.change_diff()?.edit(span, action), span.index))
+    }
+
+    /// Does `edit`, then reads the diff of the tab at `index` again with the
+    /// caret on the hunk that took the place of hunk `near`.
+    fn apply_hunk(&mut self, index: Option<usize>, edit: &HunkEdit, near: usize) {
+        let reread = |workbench: &mut Self| {
+            if let Some(index) = index {
+                workbench.reread_change(index, near);
+            }
+        };
+        match self.scm.apply_hunk(edit) {
             Ok(()) => {
-                self.reread_change(index, near);
-                if action == HunkAction::Revert {
+                reread(self);
+                if edit.action == HunkAction::Revert {
                     self.reload_tabs_for(&edit.path);
                 }
                 self.apply_marks();
             }
             Err(HunkError::Stale) => {
-                self.reread_change(index, near);
+                reread(self);
                 self.flash = Some(HUNK_REREAD.to_owned());
             }
             Err(error) => self.flash = Some(error.to_string()),
@@ -271,6 +294,17 @@ mod tests {
         assert!(workbench.confirm.is_none(), "{NOT_ASKED}");
         assert_eq!(on_disk(tmp.path()), expected, "{NOT_ASKED}");
         assert_eq!(index(tmp.path()), BASE, "{NOT_ASKED}");
+    }
+
+    #[test]
+    fn a_hunk_question_discards_the_hunk_it_showed_after_another_tab_came_up() {
+        let (tmp, mut workbench) = changed(false);
+        workbench.handle_key(press(keys::REVERT_HUNK));
+        workbench.open_file(&tmp.path().join(FILE).into(), None);
+
+        type_char(&mut workbench, DISCARD_ANSWER);
+
+        assert_eq!(on_disk(tmp.path()), SECOND_ONLY, "{NOT_ASKED}");
     }
 
     #[test]
