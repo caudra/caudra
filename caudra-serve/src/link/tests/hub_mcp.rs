@@ -20,7 +20,7 @@ use caudra_config::config_version::CONFIG_VERSION_KEY;
 use caudra_config::global_config_dir;
 use caudra_config::mcp::{MCP_FILE, MCP_VERSION};
 use caudra_link::control::{
-    LeaseGrant, LeaseOutcome, REFUSED_NAME_TAKEN, REFUSED_STALE_DEFINITION,
+    LeaseGrant, LeaseOutcome, MAX_CONTROL_MESSAGE, REFUSED_NAME_TAKEN, REFUSED_STALE_DEFINITION,
 };
 use caudra_providers::accounts::hub::{
     HubCredentials, LentMcpRefusal, install_hub_credentials, lent_mcp, lent_mcp_credential,
@@ -51,13 +51,14 @@ use super::hub_assignments::{
 use super::{Linked, TestNode, WAIT, eventually};
 use crate::link::LinkHub;
 use crate::link::headless::reread_lent_mcp;
-use crate::link::hub_accounts::{LEASE_SIGNED_OUT, Pause, lent_to, tenures};
+use crate::link::hub_accounts::{LEASE_SIGNED_OUT, LEASE_TOO_LARGE, Pause, lent_to, tenures};
 use crate::link::hub_mcp::{
-    HEADER_REFERENCE_KIND, HUB_MCP_FILE, SIGNS_IN_TWICE_KIND, STDIO_KIND, UNKNOWN_MCP_KIND, lend,
+    DISABLED_KIND, HEADER_UNRESOLVED_KIND, HEADER_VALUES_KIND, HUB_MCP_FILE, SIGNS_IN_TWICE_KIND,
+    STDIO_KIND, UNKNOWN_MCP_KIND, lend,
 };
 use crate::link::hub_providers::REFERENCE_KIND;
 use crate::test_logs::capture_logs;
-use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, in_own_config};
+use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
 
 const HUB_MCP_PATH: &str = "/api/hub-mcp";
@@ -67,7 +68,6 @@ const HEADERS_TEST: &str =
 const RENEWAL_TEST: &str =
     "link::tests::hub_mcp::a_session_renews_the_hubs_token_once_the_server_turns_it_away";
 const REFUSED_RENEWAL_TEST: &str = "link::tests::hub_mcp::a_renewal_the_server_refuses_shows_the_server_signed_out_and_is_never_asked_again";
-const HEADER_REFERENCED: &str = "header-referenced";
 const TWICE: &str = "twice";
 const CLIENT_ID: &str = "caudra-test";
 const AUTHORIZATION: &str = "Authorization";
@@ -121,6 +121,20 @@ const HUB_REPLY: &str = "a reply of the hub";
 const SESSION_ERRORS: &str = "the session's errors";
 const SESSION_STATUS: &str = "the session's server status";
 const MOVED_PATH: &str = "/moved";
+const DOTENV: &str = ".env";
+const KEY_VARIABLE: &str = "CAUDRA_TEST_HUB_MCP_KEY";
+const KEY_FILE: &str = "mcp-key";
+const ENV_REFERENCE: &str = "env";
+const FILE_REFERENCE: &str = "file";
+const FIRST_KEY: &str = "sk-canary-first-resolved";
+const SECOND_KEY: &str = "sk-canary-second-resolved";
+const UNSENT_LINE: &str = "a header has no value the hub can send";
+const DEFINITION: &str = "the definition a node gets";
+const REFUSAL: &str = "the lease's refusal";
+const LINE_BREAK: &str = "first\nsecond";
+const FILLER: &str = "a";
+/// One byte past the most a `{file:PATH}` reference reads.
+const OVER_FILE_LIMIT: usize = (1 << 20) + 1;
 
 fn mcp(name: &str, keyless: bool) -> Value {
     json!({ "kind": "mcp", "name": name, "keyless": keyless })
@@ -147,9 +161,8 @@ fn listed(page: &Value, name: &str) -> Value {
 }
 
 /// The hub's global `mcp.toml` holds a keyless remote server, one that
-/// sends a header, a stdio one, one whose URL reads a variable, one whose
-/// header value reads one, and one that sends a header and signs in with
-/// OAuth too. Only the first two may leave the hub, the one with a header
+/// sends a header, a stdio one, one whose URL reads a variable, and one
+/// that sends a header and signs in with OAuth too. Only the first two may leave the hub, the one with a header
 /// only as signing in, its list names the header and never shows its
 /// value, and the node, which shares that file in this process, refuses
 /// each lent server under its own server's name.
@@ -167,7 +180,6 @@ fn a_hub_lends_a_keyless_or_header_remote_server_and_its_node_refuses_its_own_na
              [mcp.{KEYED}]\nurl = \"{OPEN_URL}\"\nheaders = {{ {AUTHORIZATION} = \"{HEADER_SECRET}\" }}\n\
              [mcp.{LOCAL}]\ncommand = [\"manuals-server\"]\n\
              [mcp.{REFERENCED}]\nurl = \"{{env:MCP_URL}}\"\n\
-             [mcp.{HEADER_REFERENCED}]\nurl = \"{OPEN_URL}\"\nheaders = {{ {AUTHORIZATION} = \"{{env:MCP_KEY}}\" }}\n\
              [mcp.{TWICE}]\nurl = \"{OPEN_URL}\"\nheaders = {{ {AUTHORIZATION} = \"{HEADER_SECRET}\" }}\noauth = {{ client_id = \"{CLIENT_ID}\" }}\n"
         ),
     );
@@ -180,7 +192,6 @@ fn a_hub_lends_a_keyless_or_header_remote_server_and_its_node_refuses_its_own_na
             { "resource": mcp(KEYED, false), "add": nodes(&[&linked.id]) },
             { "resource": mcp(LOCAL, true), "add": nodes(&[&linked.id]) },
             { "resource": mcp(REFERENCED, true), "add": nodes(&[&linked.id]) },
-            { "resource": mcp(HEADER_REFERENCED, false), "add": nodes(&[&linked.id]) },
             { "resource": mcp(TWICE, false), "add": nodes(&[&linked.id]) },
             { "resource": mcp(MISSING, true), "add": nodes(&[&linked.id]) },
         ]),
@@ -191,7 +202,6 @@ fn a_hub_lends_a_keyless_or_header_remote_server_and_its_node_refuses_its_own_na
         [
             outcome(&linked.id, ASSIGNED, None),
             outcome(&linked.id, ASSIGNED, None),
-            outcome(&linked.id, REFUSED, Some(NOT_LEASABLE)),
             outcome(&linked.id, REFUSED, Some(NOT_LEASABLE)),
             outcome(&linked.id, REFUSED, Some(NOT_LEASABLE)),
             outcome(&linked.id, REFUSED, Some(NOT_LEASABLE)),
@@ -206,11 +216,10 @@ fn a_hub_lends_a_keyless_or_header_remote_server_and_its_node_refuses_its_own_na
         .map(|result| &result["reason"])
         .collect();
     assert_eq!(
-        reasons[2..6],
+        reasons[2..5],
         [
             &json!(STDIO_KIND),
             &json!(REFERENCE_KIND),
-            &json!(HEADER_REFERENCE_KIND),
             &json!(SIGNS_IN_TWICE_KIND),
         ]
     );
@@ -260,7 +269,6 @@ fn a_hub_lends_a_keyless_or_header_remote_server_and_its_node_refuses_its_own_na
     for (name, unlendable) in [
         (LOCAL, STDIO_KIND),
         (REFERENCED, REFERENCE_KIND),
-        (HEADER_REFERENCED, HEADER_REFERENCE_KIND),
         (TWICE, SIGNS_IN_TWICE_KIND),
     ] {
         let server = listed(&listing, name);
@@ -327,6 +335,189 @@ fn a_hub_mcp_file_that_does_not_load_lends_the_node_no_server_and_fails_nothing_
 
     let lending = lent_to(&links, &linked.id);
     assert!(lending.is_ok_and(|lending| lending.mcp.is_empty()));
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// Where `reference` reads the key beside the hub's `mcp.toml` at `hub_file`:
+/// the `.env` beside it or a file of its own, holding `key`, or removed.
+fn place_key(hub_file: &Path, reference: &str, key: Option<&str>) {
+    let (path, text) = match reference {
+        ENV_REFERENCE => (
+            hub_file.with_file_name(DOTENV),
+            key.map(|key| format!("{KEY_VARIABLE}={key}\n")),
+        ),
+        _ => (hub_file.with_file_name(KEY_FILE), key.map(str::to_owned)),
+    };
+    match text {
+        Some(text) => fs::write(path, text).unwrap(),
+        None => fs::remove_file(path).unwrap(),
+    }
+}
+
+/// The hub assigns `OPEN`, which sends an `Authorization` header `written`
+/// as `mcp.toml` writes it, to a node it manages, and answers the digest
+/// of the definition it lends and what assigning it answered.
+fn lending_header(hub_file: &Path, written: &str) -> (Linked, Arc<LinkHub>, String, Reply) {
+    write_mcp(
+        hub_file,
+        &format!(
+            "[mcp.{OPEN}]\nurl = \"{OPEN_URL}\"\nheaders = {{ {AUTHORIZATION} = \"{written}\" }}\n"
+        ),
+    );
+    HUB_MCP_FILE.set(hub_file.to_path_buf()).unwrap();
+    let linked = managed(TestNode::local(Arc::default()));
+    let given = change_now(
+        &linked.rig,
+        json!([{ "resource": mcp(OPEN, false), "add": nodes(&[&linked.id]) }]),
+    );
+    assert_eq!(outcomes(&given), [outcome(&linked.id, ASSIGNED, None)]);
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let digest = lent_digest(&links, &linked.id);
+    (linked, links, digest, given)
+}
+
+/// The value of the `Authorization` header a lease grants.
+fn sent(outcome: &LeaseOutcome) -> String {
+    let LeaseOutcome::Granted {
+        grant: LeaseGrant::Headers { headers },
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
+    headers[AUTHORIZATION].expose().to_owned()
+}
+
+/// A header value that reads a variable or a file is lent with what it
+/// reads on the hub at each lease, so changing the variable or the file
+/// reaches the next lease under the same definition. Once it reads
+/// nothing, the hub refuses the lease, its list names the header, and its
+/// log names the header. No value it read reaches a log, an audit line, a
+/// reply, the definition, or the refusal.
+#[test_case(ENV_REFERENCE ; "env")]
+#[test_case(FILE_REFERENCE ; "file")]
+fn a_header_reference_lends_what_it_reads_on_the_hub_at_each_lease(reference: &str) {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(thread::current().name().unwrap(), &[]);
+        return;
+    }
+    let logs = capture_logs();
+    let hub_config = TempDir::new().unwrap();
+    let hub_file = hub_config.path().join(MCP_FILE);
+    let written = match reference {
+        ENV_REFERENCE => format!("{BEARER}{{env:{KEY_VARIABLE}}}"),
+        _ => format!("{BEARER}{{file:{KEY_FILE}}}"),
+    };
+    place_key(&hub_file, reference, Some(FIRST_KEY));
+    let (linked, links, digest, given) = lending_header(&hub_file, &written);
+
+    let first = lend(&links, &linked.id, OPEN, None, Some(&digest));
+    place_key(&hub_file, reference, Some(SECOND_KEY));
+    let second = lend(&links, &linked.id, OPEN, None, Some(&digest));
+    let digest_after = lent_digest(&links, &linked.id);
+    place_key(&hub_file, reference, None);
+    let unresolved = lend(&links, &linked.id, OPEN, None, Some(&digest));
+    let page = linked.rig.send(Method::GET, HUB_MCP_PATH, None);
+
+    assert_eq!(
+        [sent(&first), sent(&second)],
+        [
+            format!("{BEARER}{FIRST_KEY}"),
+            format!("{BEARER}{SECOND_KEY}")
+        ]
+    );
+    assert_eq!(digest_after, digest);
+    assert_eq!(unresolved, refused(HEADER_UNRESOLVED_KIND));
+    let listing: Value = serde_json::from_str(&page.body).unwrap();
+    let server = listed(&listing, OPEN);
+    assert_eq!(server["lendable"], true, "{server}");
+    assert_eq!(server["unresolved"], json!([AUTHORIZATION]), "{server}");
+    let text = logs.text();
+    assert!(
+        text.lines()
+            .any(|line| line.contains(UNSENT_LINE) && line.contains(AUTHORIZATION)),
+        "{text}"
+    );
+    let definition = serde_json::to_string(&lent_to(&links, &linked.id).ok().unwrap().mcp).unwrap();
+    let refusal = format!("{unresolved:?}");
+    for key in [FIRST_KEY, SECOND_KEY] {
+        for (surface, shown) in [
+            (LOGS, &text),
+            (HUB_REPLY, &given.body),
+            (HUB_REPLY, &page.body),
+            (DEFINITION, &definition),
+            (REFUSAL, &refusal),
+        ] {
+            assert!(!shown.contains(key), "{SHOWN_SECRET}: {surface}");
+        }
+    }
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// A header value read from a file is held to what a written one is: one
+/// HTTP carries and that fits one link message, and a file larger than a
+/// reference reads lends nothing.
+#[test_case(LINE_BREAK, 1, HEADER_VALUES_KIND ; "a_line_break")]
+#[test_case(FILLER, 2 * MAX_CONTROL_MESSAGE, LEASE_TOO_LARGE ; "too_long_for_a_link_message")]
+#[test_case(FILLER, OVER_FILE_LIMIT, HEADER_UNRESOLVED_KIND ; "a_file_over_the_limit")]
+fn a_header_file_the_hub_cannot_send_lends_nothing(contents: &str, times: usize, code: &str) {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(thread::current().name().unwrap(), &[]);
+        return;
+    }
+    let hub_config = TempDir::new().unwrap();
+    let hub_file = hub_config.path().join(MCP_FILE);
+    place_key(&hub_file, FILE_REFERENCE, Some(&contents.repeat(times)));
+    let (linked, links, digest, _) = lending_header(&hub_file, &format!("{{file:{KEY_FILE}}}"));
+
+    let leased = lend(&links, &linked.id, OPEN, None, Some(&digest));
+
+    assert_eq!(leased, refused(code));
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// A server the hub's `mcp.toml` turns off leaves the node it is assigned
+/// to, which keeps the assignment, and comes back once it is turned on
+/// again.
+#[test]
+fn a_server_the_hub_turns_off_leaves_its_node_until_it_is_turned_on() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(thread::current().name().unwrap(), &[]);
+        return;
+    }
+    let file = global_config_dir().unwrap().join(MCP_FILE);
+    let server = format!("[mcp.{OPEN}]\nurl = \"{OPEN_URL}\"\n");
+    write_mcp(&file, &server);
+    let linked = managed(TestNode::local(Arc::default()));
+    let given = change_now(
+        &linked.rig,
+        json!([{ "resource": mcp(OPEN, true), "add": nodes(&[&linked.id]) }]),
+    );
+    assert_eq!(outcomes(&given), [outcome(&linked.id, ASSIGNED, None)]);
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let lent_names = || -> Vec<String> {
+        lent_to(&links, &linked.id)
+            .ok()
+            .unwrap()
+            .mcp
+            .into_iter()
+            .map(|server| server.name)
+            .collect()
+    };
+
+    write_mcp(&file, &format!("{server}enabled = false\n"));
+    let off = lent_names();
+    let page = linked.rig.send(Method::GET, HUB_MCP_PATH, None);
+    write_mcp(&file, &server);
+    let on = lent_names();
+
+    assert_eq!(off, Vec::<String>::new());
+    let listing: Value = serde_json::from_str(&page.body).unwrap();
+    let listed = listed(&listing, OPEN);
+    assert_eq!(listed["lendable"], false, "{listed}");
+    assert_eq!(listed["unlendable"], DISABLED_KIND, "{listed}");
+    assert_eq!(listed["nodes"], json!([linked.id]), "{listed}");
+    assert_eq!(on, [OPEN]);
     println!("{OWN_CONFIG_DONE}");
 }
 

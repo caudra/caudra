@@ -27,6 +27,8 @@ const NUL: char = '\0';
 const FORBIDDEN_NAME_CHARS: &[char] = &[REFERENCE_START, '=', NUL];
 const HOME: &str = "~";
 const MAX_REFERENCED_FILE_BYTES: u64 = 1 << 20;
+/// The line an error of [`expand_str`] names, as its value stands alone.
+const VALUE_LINE: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum InterpolationError {
@@ -198,14 +200,24 @@ pub fn expand(
     text: &str,
     lookup: Lookup<'_>,
 ) -> Result<(), InterpolationError> {
+    resolving(lookup, |resolve| expand_table(root, text, resolve))
+}
+
+/// `value`, one string of a config file, with its references expanded as
+/// they read now. An error names line 1.
+pub fn expand_str(value: &str, lookup: Lookup<'_>) -> Result<String, InterpolationError> {
+    resolving(lookup, |resolve| substitute(value, Kind::ALL, resolve))
+        .map(|expanded| expanded.unwrap_or_else(|| value.to_owned()))
+        .map_err(|fault| fault.at(VALUE_LINE))
+}
+
+fn resolving<T>(lookup: Lookup<'_>, run: impl FnOnce(&mut Resolve<'_>) -> T) -> T {
     match lookup {
         Lookup::Global(file) => {
             let mut global = Global { file, dotenv: None };
-            expand_table(root, text, &mut |reference| global.resolve(reference))
+            run(&mut |reference| global.resolve(reference))
         }
-        Lookup::Refused => expand_table(root, text, &mut |reference| {
-            Err(Fault::Refused(reference.written.to_owned()))
-        }),
+        Lookup::Refused => run(&mut |reference| Err(Fault::Refused(reference.written.to_owned()))),
     }
 }
 
@@ -481,7 +493,8 @@ mod tests {
 
     use super::{
         ConfigTextError, ENV_FILE, ENV_OPEN, FILE_OPEN, Fault, FileProblem, InterpolationError,
-        Kind, Lookup, MAX_REFERENCED_FILE_BYTES, Reference, expand_table, file_path, from_str,
+        Kind, Lookup, MAX_REFERENCED_FILE_BYTES, Reference, expand_str, expand_table, file_path,
+        from_str,
     };
     use crate::{PROJECT_DIR, load_env_files_scoped};
 
@@ -710,6 +723,22 @@ mod tests {
             table["a"].as_str(),
             Some(format!("x-{FROM_DOTENV}").as_str())
         );
+    }
+
+    #[test_case(format!("x-{{env:{DOTENV_ONLY}}}"), Ok(format!("x-{FROM_DOTENV}")); "variable")]
+    #[test_case(format!("x-{{file:{KEY_FILE}}}"), Ok(format!("x-{FILE_SECRET}")); "file")]
+    #[test_case(SECRET.to_owned(), Ok(SECRET.to_owned()); "no_reference")]
+    #[test_case(format!("{{env:{UNSET}}}"), Err(InterpolationError::Unset { line: LINE, name: UNSET.into() }); "unset")]
+    fn one_value_expands_beside_its_global_file(
+        value: String,
+        expected: Result<String, InterpolationError>,
+    ) {
+        let dir = global_dir(&format!("{DOTENV_ONLY}={FROM_DOTENV}\n"));
+        fs::write(dir.path().join(KEY_FILE), FILE_SECRET).unwrap();
+
+        let expanded = expand_str(&value, Lookup::Global(&dir.path().join(CONFIG)));
+
+        assert_eq!(expanded, expected);
     }
 
     #[test]

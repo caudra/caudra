@@ -1,15 +1,15 @@
 //! The hub's own remote MCP servers, which it lends to the nodes it
 //! manages. A node gets a server's definition, read from the hub's global
 //! `mcp.toml` as written, in memory only. What a server signs in with, the
-//! literal values of its headers or an access token of the hub's own OAuth
-//! sign-in, which the hub renews, is leased per request and never written
-//! down. `GET /api/hub-mcp` lists every server with the nodes it is lent
+//! values of its headers, their references read again on the hub for each
+//! lease, or an access token of the hub's own OAuth sign-in, which the hub
+//! renews, is leased per request and never written down. `GET /api/hub-mcp` lists every server with the nodes it is lent
 //! to and whether the hub is signed in to it, and `/api/hub-assignments`
 //! gives and takes them, in the file [`super::hub_accounts`] keeps. A stdio
 //! server never leaves the hub.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,7 +23,7 @@ use caudra_agent::mcp::config::{RawServerConfig, RawTransport};
 use caudra_agent::mcp::file::{McpFile, McpFileError};
 use caudra_agent::mcp::oauth::silent_refresh;
 use caudra_config::global_config_dir;
-use caudra_config::interpolation::holds_reference;
+use caudra_config::interpolation::{Lookup, expand_str, holds_reference};
 use caudra_config::mcp::{MAX_TIMEOUT_MS, MCP_FILE};
 use caudra_link::Acting;
 use caudra_link::control::{
@@ -56,9 +56,11 @@ pub(crate) const HUB_MCP_PATH: &str = "/api/hub-mcp";
 pub(crate) const UNKNOWN_MCP_KIND: &str = "unknown_mcp_server";
 /// Why a server may not leave the hub: it runs as a process on the hub.
 pub(crate) const STDIO_KIND: &str = "stdio";
-/// Why a server may not leave the hub: a header value reads a variable or
-/// a file.
-pub(crate) const HEADER_REFERENCE_KIND: &str = "header_reference";
+/// Why a server may not leave the hub: `mcp.toml` turns it off.
+pub(crate) const DISABLED_KIND: &str = "disabled";
+/// Why the hub lends no header values now: one reads a variable that is not
+/// set on the hub, or a file it cannot read.
+pub(crate) const HEADER_UNRESOLVED_KIND: &str = "header_unresolved";
 /// Why a server may not leave the hub: it sends headers and signs in with
 /// OAuth too, where a node is lent one or the other.
 pub(crate) const SIGNS_IN_TWICE_KIND: &str = "headers_and_oauth";
@@ -68,7 +70,7 @@ pub(crate) const HEADER_VALUES_KIND: &str = "header_values";
 const STDIO: &str =
     "It runs as a process on the hub, which never leaves it. A hub lends only remote HTTP servers";
 const REFERENCE: &str = "Its URL reads a variable or a file, which never leaves the hub. Write the URL out in mcp.toml to lend it";
-const HEADER_REFERENCE: &str = "A header value reads a variable or a file, which never leaves the hub. Write the value out in mcp.toml to lend it";
+const DISABLED: &str = "It is turned off, so no node gets it until you turn it on";
 const SIGNS_IN_TWICE: &str =
     "It sends headers and signs in with OAuth too. A hub lends a server that signs in one way only";
 const HEADER_VALUES: &str = "A header value holds a line break or a character HTTP does not carry, or the headers are too long to lend";
@@ -120,7 +122,7 @@ fn is_false(value: &bool) -> bool {
 
 /// One of the hub's MCP servers as `mcp.toml` writes it, and what a node
 /// gets of it: its definition, or why it stays on the hub, and the values
-/// of the headers it sends, which only a lease carries.
+/// of the headers it sends as written, whose references only a lease reads.
 struct Exported {
     transport: &'static str,
     auth: Option<HubMcpAuth>,
@@ -245,38 +247,41 @@ pub(crate) enum SignIn {
 }
 
 /// What the hub may lend of each of its own MCP servers, read from its
-/// global `mcp.toml` as written, so no reference is ever expanded.
+/// global `mcp.toml` at `file` as written, so a reference is expanded only
+/// into what a lease carries.
 #[derive(Default)]
-pub(super) struct McpExports(BTreeMap<String, Exported>);
+pub(super) struct McpExports {
+    file: PathBuf,
+    servers: BTreeMap<String, Exported>,
+}
 
 impl McpExports {
     pub(super) fn read(state_dir: &StateDir) -> Result<Self, McpFileError> {
-        let Some(path) = hub_mcp_file() else {
+        let Some(file) = hub_mcp_file() else {
             return Ok(Self::default());
         };
-        let servers = McpFile::load(&path)?.servers()?;
-        Ok(Self(
-            servers
-                .into_iter()
-                .map(|(name, server)| {
-                    let exported = exported(&name, server, state_dir);
-                    (name, exported)
-                })
-                .collect(),
-        ))
+        let servers = McpFile::load(&file)?
+            .servers()?
+            .into_iter()
+            .map(|(name, server)| {
+                let exported = exported(&name, server, state_dir);
+                (name, exported)
+            })
+            .collect();
+        Ok(Self { file, servers })
     }
 
     /// The definition a node gets for `held`, while it may leave the hub
     /// and signs in as it did when it was assigned.
     pub(super) fn lendable(&self, held: &McpHeld) -> Option<&HubMcpServer> {
-        let server = self.0.get(&held.name)?.lent().ok()?;
+        let server = self.servers.get(&held.name)?.lent().ok()?;
         ((server.auth == HubMcpAuth::None) == held.keyless).then_some(server)
     }
 
     /// Whether server `name` may leave the hub, and without a sign-in, or
     /// why it stays; `None` when the hub defines no such server.
     pub(super) fn offered(&self, name: &str) -> Option<Result<bool, &'static str>> {
-        let exported = self.0.get(name)?;
+        let exported = self.servers.get(name)?;
         Some(
             exported
                 .lent()
@@ -326,14 +331,15 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
         HubMcpAuth::None
     };
     let header_values: BTreeMap<String, String> = http.headers.into_iter().collect();
-    let definition = if [name, http.url.as_str()].into_iter().any(holds_reference) {
+    let definition = if !server.enabled {
+        Err(DISABLED_KIND)
+    } else if [name, http.url.as_str()].into_iter().any(holds_reference) {
         Err(REFERENCE_KIND)
-    } else if header_values.values().any(|value| holds_reference(value)) {
-        Err(HEADER_REFERENCE_KIND)
     } else if auth == HubMcpAuth::Headers && signs_in_with_oauth {
         Err(SIGNS_IN_TWICE_KIND)
     } else if !header_values
         .values()
+        .filter(|value| !holds_reference(value))
         .all(|value| header_value_takes(value))
         || !headers_grant(&header_values).fits()
     {
@@ -370,7 +376,7 @@ pub(super) fn unlendable_message(reason: &str) -> &'static str {
     match reason {
         STDIO_KIND => STDIO,
         REFERENCE_KIND => REFERENCE,
-        HEADER_REFERENCE_KIND => HEADER_REFERENCE,
+        DISABLED_KIND => DISABLED,
         SIGNS_IN_TWICE_KIND => SIGNS_IN_TWICE,
         HEADER_VALUES_KIND => HEADER_VALUES,
         REFUSED_DEFINITION => DEFINITION,
@@ -378,10 +384,14 @@ pub(super) fn unlendable_message(reason: &str) -> &'static str {
     }
 }
 
-/// What server `name` signs in with, as the hub lends it.
+/// What server `name` signs in with, as the hub lends it: header values as
+/// `mcp.toml` at `file` writes them, or the hub's OAuth sign-in.
 #[derive(PartialEq, Eq)]
 enum SignsIn {
-    Headers(BTreeMap<String, String>),
+    Headers {
+        written: BTreeMap<String, String>,
+        file: PathBuf,
+    },
     OAuth {
         url: String,
         sign_in: Option<String>,
@@ -422,10 +432,18 @@ pub(super) fn lend(
         Err(code) => return refused(code),
     };
     let (grant, until_ms) = match &lending.signs_in {
-        SignsIn::Headers(headers) => (
-            headers_grant(headers),
-            now_millis().saturating_add(LEASE_TERM.as_millis() as u64),
-        ),
+        SignsIn::Headers { written, file } => match sent_headers(written, file) {
+            Ok(sent) => (
+                headers_grant(&sent),
+                now_millis().saturating_add(LEASE_TERM.as_millis() as u64),
+            ),
+            Err(Unsent { header, code }) => {
+                tracing::warn!(node = %id, server = %name, %header, code, "refused an MCP server lease, as a header has no value the hub can send");
+                return LeaseOutcome::Refused {
+                    code: code.to_owned(),
+                };
+            }
+        },
         SignsIn::OAuth { url, sign_in } => {
             match lend_token(
                 links,
@@ -489,7 +507,7 @@ fn may_lend(
         return Err(LEASE_NOT_ASSIGNED);
     }
     let mut exports = McpExports::read(&links.store).map_err(|_| LEASE_FAILED)?;
-    let Some(exported) = exports.0.remove(name) else {
+    let Some(exported) = exports.servers.remove(name) else {
         return Err(LEASE_NOT_LEASABLE);
     };
     let server = exported.definition.map_err(|_| LEASE_NOT_LEASABLE)?;
@@ -499,7 +517,10 @@ fn may_lend(
     }
     let signs_in = match server.auth {
         HubMcpAuth::None => return Err(LEASE_NOT_LEASABLE),
-        HubMcpAuth::Headers => SignsIn::Headers(exported.header_values),
+        HubMcpAuth::Headers => SignsIn::Headers {
+            written: exported.header_values,
+            file: exports.file,
+        },
         HubMcpAuth::Oauth => SignsIn::OAuth {
             url: server.url,
             sign_in: server.sign_in,
@@ -510,6 +531,35 @@ fn may_lend(
         tenure,
         digest,
     })
+}
+
+/// A header whose value the hub cannot send now, and the code that says why.
+struct Unsent<'a> {
+    header: &'a str,
+    code: &'static str,
+}
+
+/// The values the headers `written` in `mcp.toml` at `file` send now, each
+/// reference read again on the hub, so a changed variable or file reaches
+/// the next lease. Refused for the first header whose reference reads
+/// nothing, or whose value HTTP does not carry.
+fn sent_headers<'a>(
+    written: &'a BTreeMap<String, String>,
+    file: &Path,
+) -> Result<BTreeMap<String, String>, Unsent<'a>> {
+    written
+        .iter()
+        .map(|(header, value)| {
+            let unsent = |code| Unsent { header, code };
+            let sent = expand_str(value, Lookup::Global(file))
+                .map_err(|_| unsent(HEADER_UNRESOLVED_KIND))?;
+            if header_value_takes(&sent) {
+                Ok((header.clone(), sent))
+            } else {
+                Err(unsent(HEADER_VALUES_KIND))
+            }
+        })
+        .collect()
 }
 
 /// An access token of the hub's sign-in `sign_in` to server `name` at
@@ -607,6 +657,10 @@ pub(crate) struct FleetMcpServer {
     /// signs in with OAuth.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignIn>,
+    /// The headers whose `{env:NAME}` or `{file:PATH}` reads nothing on the
+    /// hub now, so it lends no value for them until it does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<String>,
     pub nodes: Vec<String>,
     /// Whether more than one node signs in as the hub, with its headers or
     /// its OAuth sign-in, as each is lent the hub's one identity.
@@ -635,16 +689,19 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
         let lent = links.hub_accounts.current_mcp(&tenures(&links)?)?;
         let exports = McpExports::read(&links.store)?;
         let servers = exports
-            .0
+            .servers
             .iter()
             .map(|(name, exported)| {
-                let sign_in = exported
-                    .definition
-                    .as_ref()
-                    .ok()
+                let definition = exported.definition.as_ref().ok();
+                let sign_in = definition
                     .filter(|server| server.auth == HubMcpAuth::Oauth)
                     .map(|server| links.mcp_sign_ins.state(&links.store, name, &server.url));
-                listed(name, exported, sign_in, &lent)
+                let unresolved = definition
+                    .filter(|server| server.auth == HubMcpAuth::Headers)
+                    .map_or_else(Vec::new, |_| {
+                        unresolved(&exported.header_values, &exports.file)
+                    });
+                listed(name, exported, sign_in, unresolved, &lent)
             })
             .collect();
         Ok(FleetMcpReply { servers })
@@ -657,10 +714,21 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// The headers `written` in `mcp.toml` at `file` whose reference reads
+/// nothing on the hub now.
+fn unresolved(written: &BTreeMap<String, String>, file: &Path) -> Vec<String> {
+    written
+        .iter()
+        .filter(|(_, value)| expand_str(value, Lookup::Global(file)).is_err())
+        .map(|(header, _)| header.clone())
+        .collect()
+}
+
 fn listed(
     name: &str,
     exported: &Exported,
     sign_in: Option<SignIn>,
+    unresolved: Vec<String>,
     lent: &BTreeMap<String, Vec<McpHeld>>,
 ) -> FleetMcpServer {
     let definition = exported.definition.as_ref().ok();
@@ -689,6 +757,7 @@ fn listed(
         reason: unlendable.map(|code| unlendable_message(code).to_owned()),
         headers: definition.map_or_else(Vec::new, |server| server.headers.clone()),
         sign_in,
+        unresolved,
         nodes: holding(false).collect(),
         shared_identity: signed_in && holding(true).nth(1).is_some(),
     }
@@ -776,7 +845,7 @@ mod tests {
     ) {
         let lent = holding(nodes, auth == HubMcpAuth::None);
 
-        let listed = listed(NAME, &exported(auth), sign_in, &lent);
+        let listed = listed(NAME, &exported(auth), sign_in, Vec::new(), &lent);
 
         assert_eq!(listed.shared_identity, shared);
         assert_eq!(listed.nodes, nodes);
