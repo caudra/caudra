@@ -3,7 +3,8 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, createRef } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { BulkApplyDialog, chosenCount, type BulkApplyProps, type SettingSeed } from "#web/bulk/apply-dialog"
+import { BulkApplyDialog, type BulkApplyProps, type SettingSeed } from "#web/bulk/apply-dialog"
+import { chosenCount } from "@/bulk/words"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { CHANGED_ON_NODE, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPTED } from "@/bulk/apply"
 import { RECEIPT_KEY, type Receipt } from "@/bulk/outcomes"

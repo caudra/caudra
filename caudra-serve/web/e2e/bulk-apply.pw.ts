@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from "@playwright/test"
+import { expect, test, type Locator, type Page, type Route } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { CHANGED_ON_NODE, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPTED } from "../client/src/bulk/apply"
 import { OUTCOME_LABELS } from "../client/src/bulk/outcomes"
 import { STRATEGY_LABELS } from "../client/src/accounts/pool"
-import { applyKeyLabel, SHOW_NODES } from "../client/src/bulk/words"
+import { applyKeyLabel, chosenCount, SHOW_NODES } from "../client/src/bulk/words"
 import { selectNode } from "../client/src/nodes/fleet"
 
 const exec = promisify(execFile)
@@ -15,18 +15,23 @@ const SELF_SETTINGS = "/api/n/self/manage/settings"
 const SELF_ACCOUNTS = "/api/n/self/manage/accounts"
 const THEME = "ui.theme"
 const LIGHT = "light"
+const INPUT_LINES = "ui.max_input_lines"
+const LINES = 12
 const STALE = 412
 const OPERATIONS = ["settings.read", "settings.write", "accounts.read", "accounts.write"]
 
 /** A paired node behind the hub, holding a theme and a strategy, refusing its first `stale` writes as changed, and
  * never answering a write while `hold` is set. */
+type Strategy = "drain" | "ordered" | "paced"
+
 interface FakeNode {
   hold?: boolean
   id: string
   label: string
   online: boolean
   theme: string | null
-  strategy: "drain" | "ordered" | "paced"
+  strategy: Strategy
+  openai?: Strategy
   revision: number
   stale: number
 }
@@ -42,19 +47,21 @@ function paired(node: FakeNode) {
   }
 }
 
-const envelope = (theme: string | null) => ({
-  stored: theme === null ? null : { state: "value", value: theme }, effective: { state: "value", value: theme ?? "dark" },
-  source: theme === null ? "default" : "global", locked_by: null, revision: "1", applies: "now", env_invalid: false,
+const envelope = (value: string | number) => ({
+  stored: { state: "value", value }, effective: { state: "value", value },
+  source: "global", locked_by: null, revision: "1", applies: "now", env_invalid: false,
+})
+
+const provider = (slug: string, name: string, strategy: Strategy) => ({
+  provider: slug, name, auto: true, overridden: false, locked_by: null, strategy, switch_below: 5, prefer_below: 20,
+  windows: null, next: null, selection: "auto", effective_selection: "auto", accounts: [],
 })
 
 function accounts(node: FakeNode) {
   return {
     revision: String(node.revision),
     across: [],
-    providers: [{
-      provider: "anthropic", name: "Anthropic", auto: true, overridden: false, locked_by: null, strategy: node.strategy, switch_below: 5, prefer_below: 20,
-      windows: null, next: null, selection: "auto", effective_selection: "auto", accounts: [],
-    }],
+    providers: [provider("anthropic", "Anthropic", node.strategy), provider("openai", "OpenAI", node.openai ?? "drain")],
   }
 }
 
@@ -65,23 +72,29 @@ async function signIn(page: Page) {
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
 }
 
-/** Pairs `nodes` with the hub, which stores a light theme and the ordered strategy, and answers every write. */
+/** Pairs `nodes` with the hub, which stores a light theme, 12 input lines, the ordered Anthropic strategy and the paced
+ * OpenAI one, and answers every write. Each node knows every key the hub does. */
 async function fleet(page: Page, nodes: FakeNode[]) {
   const writes: { node: string; ifMatch: string | undefined; body: unknown }[] = []
+  let defaults: Record<string, unknown> = {}
   await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: nodes.map(paired) }))
   await page.route((url) => url.pathname === SELF_SETTINGS, async (route) => {
     if (route.request().method() !== "GET") return route.fallback()
     const real = await (await route.fetch()).json()
-    return route.fulfill({ json: { ...real, settings: { ...real.settings, [THEME]: envelope(LIGHT) } } })
+    defaults = real.settings
+    return route.fulfill({ json: { ...real, settings: { ...real.settings, [THEME]: envelope(LIGHT), [INPUT_LINES]: envelope(LINES) } } })
   })
-  await page.route((url) => url.pathname === SELF_ACCOUNTS, (route) => route.fulfill({ json: accounts({ ...GPU, strategy: "ordered" }) }))
+  await page.route((url) => url.pathname === SELF_ACCOUNTS, (route) => route.fulfill({ json: accounts({ ...GPU, strategy: "ordered", openai: "paced" }) }))
   for (const node of nodes) {
     await page.route((url) => url.pathname.startsWith(`/api/n/${node.id}/manage/`), async (route: Route) => {
       const request = route.request()
       const path = new URL(request.url()).pathname
       if (!node.online) return route.fulfill({ status: 503, body: "This node is paired but not linked now" })
       if (path.endsWith("/capabilities")) return route.fulfill({ json: { version: 1, operations: OPERATIONS } })
-      if (request.method() === "GET" && path.endsWith("/settings")) return route.fulfill({ json: { revision: String(node.revision), project: null, settings: { [THEME]: envelope(node.theme) } } })
+      if (request.method() === "GET" && path.endsWith("/settings")) {
+        const settings = node.theme === null ? defaults : { ...defaults, [THEME]: envelope(node.theme) }
+        return route.fulfill({ json: { revision: String(node.revision), project: null, settings } })
+      }
       if (request.method() === "GET") return route.fulfill({ json: accounts(node) })
       const body = request.postDataJSON()
       writes.push({ node: node.label, ifMatch: request.headers()["if-match"], body })
@@ -93,10 +106,12 @@ async function fleet(page: Page, nodes: FakeNode[]) {
       }
       node.revision += 1
       if (path.endsWith("/settings")) {
-        node.theme = body.edits[0].value
-        return route.fulfill({ json: { revision: String(node.revision), changed: [{ key: THEME, applies: "now" }] } })
+        const edits: { key: string; value?: string }[] = body.edits
+        node.theme = edits.find((edit) => edit.key === THEME)?.value ?? node.theme
+        return route.fulfill({ json: { revision: String(node.revision), changed: edits.map((edit) => ({ key: edit.key, applies: "now" })) } })
       }
-      node.strategy = body.strategy
+      if (path.endsWith("/openai")) node.openai = body.strategy
+      else node.strategy = body.strategy
       return route.fulfill({ json: { revision: String(node.revision), applies: "now" } })
     })
   }
@@ -104,6 +119,8 @@ async function fleet(page: Page, nodes: FakeNode[]) {
 }
 
 const result = (page: Page, node: FakeNode) => page.getByTestId("bulk-apply-result").and(page.locator(`[data-node="${node.id}"]`))
+const choice = (dialog: Locator, key: string) => dialog.getByTestId("bulk-apply-choice").and(dialog.locator(`[data-key="${key}"]`))
+const groupOf = (dialog: Locator, key: string) => dialog.getByTestId("bulk-apply-group").filter({ has: dialog.page().locator(`[data-testid="bulk-apply-choice"][data-key="${key}"]`) })
 
 test("nodes chosen on Nodes take a setting copied from the hub, a node with its own value and an offline node are left alone, and a changed node is shown before a new review", async ({ page }) => {
   const writes = await fleet(page, [{ ...GPU, stale: 1 }, { ...LAB }, { ...NAS }])
@@ -116,7 +133,7 @@ test("nodes chosen on Nodes take a setting copied from the hub, a node with its 
   await page.getByTestId("nodes-apply-setting").click()
   const dialog = page.getByTestId("bulk-apply-dialog")
   await dialog.getByTestId("bulk-apply-setting-search").fill(THEME)
-  await dialog.getByRole("radio", { name: new RegExp(`${THEME.replace(".", "\\.")} = `) }).check()
+  await choice(dialog, THEME).getByRole("checkbox").click()
   await dialog.getByTestId("bulk-apply-next").click()
   await expect(dialog.getByRole("checkbox", { name: GPU.label, exact: true })).toBeChecked()
   await dialog.getByTestId("bulk-apply-review").click()
@@ -192,4 +209,66 @@ test("a reload mid-run keeps every node's outcome, and a write sent without an a
   const outcomes = receipt.getByTestId("bulk-apply-receipt-node")
   await expect(outcomes).toHaveText([`${LAB.label}${OUTCOME_LABELS.skipped}`, `${NAS.label}${OUTCOME_LABELS.not_attempted}`, `${GPU.label}${OUTCOME_LABELS.unknown}`])
   await expect(receipt).not.toContainText(LIGHT)
+})
+
+test("a group's box chooses every setting in it, the search and group label stay in sight, and each node takes both changes in one write", async ({ page }) => {
+  const writes = await fleet(page, [{ ...GPU }, { ...LAB, theme: null }])
+  await signIn(page)
+  await page.goto("/nodes")
+  const main = page.getByRole("main")
+  for (const node of [GPU, LAB]) await main.getByRole("checkbox", { name: selectNode(node.label), exact: true }).click()
+  await page.getByTestId("nodes-apply-setting").click()
+  const dialog = page.getByTestId("bulk-apply-dialog")
+  const group = groupOf(dialog, THEME)
+  const toggle = group.getByTestId("bulk-apply-group-toggle")
+
+  await choice(dialog, THEME).getByRole("checkbox").click()
+  await expect(toggle).toHaveAttribute("aria-checked", "mixed")
+  await toggle.click()
+  await expect(toggle).toHaveAttribute("aria-checked", "true")
+  const chosen = await group.getByTestId("bulk-apply-choice").getByRole("checkbox", { disabled: false }).count()
+  await expect(dialog.getByTestId("bulk-apply-selected")).toHaveText(chosenCount("setting", chosen))
+
+  const body = dialog.locator('[data-slot="dialog-body"]')
+  const search = dialog.getByTestId("bulk-apply-search-bar")
+  await body.evaluate((element) => { element.scrollTop = element.scrollHeight / 2 })
+  await expect(search).toHaveAttribute("data-stuck", "")
+  const [bodyBox, searchBox] = [await body.boundingBox(), await search.boundingBox()]
+  expect(Math.abs(searchBox!.y - bodyBox!.y)).toBeLessThanOrEqual(1)
+  const label = dialog.locator('[data-testid="bulk-apply-group"] [data-slot="sticky"][data-stuck]')
+  await expect(label).toHaveCount(1)
+  expect(Math.abs((await label.boundingBox())!.y - (searchBox!.y + searchBox!.height))).toBeLessThanOrEqual(1)
+
+  await body.evaluate((element) => { element.scrollTop = 0 })
+  await dialog.getByTestId("bulk-apply-next").click()
+  await dialog.getByTestId("bulk-apply-review").click()
+  await expect(dialog.getByTestId("bulk-apply-changes")).toContainText(INPUT_LINES)
+  await dialog.getByTestId("bulk-apply-apply").click()
+
+  await expect(dialog.getByTestId("bulk-apply-summary")).toHaveText("2 saved")
+  const edits = { edits: [{ op: "set", key: INPUT_LINES, value: LINES }, { op: "set", key: THEME, value: LIGHT }] }
+  expect(writes.map((write) => [write.node, write.body]).sort()).toEqual([[GPU.label, edits], [LAB.label, edits]].sort())
+})
+
+test("strategy fields of several providers go to a node, one provider at a time on the revision the last write answered", async ({ page }) => {
+  const writes = await fleet(page, [{ ...GPU }])
+  await signIn(page)
+  await page.goto("/nodes")
+  await page.getByRole("main").getByRole("checkbox", { name: selectNode(GPU.label), exact: true }).click()
+  await page.getByTestId("nodes-apply-strategy").click()
+  const dialog = page.getByTestId("bulk-apply-dialog")
+  await groupOf(dialog, "anthropic/strategy").getByTestId("bulk-apply-group-toggle").click()
+  await choice(dialog, "openai/strategy").getByRole("checkbox").click()
+  await expect(groupOf(dialog, "openai/strategy").getByTestId("bulk-apply-group-toggle")).toHaveAttribute("aria-checked", "mixed")
+  await expect(dialog.getByTestId("bulk-apply-selected")).toHaveText(chosenCount("strategy", 4))
+  await dialog.getByTestId("bulk-apply-next").click()
+  await dialog.getByTestId("bulk-apply-review").click()
+  await expect(dialog.getByTestId("bulk-apply-changes")).toContainText(STRATEGY_LABELS.paced)
+  await dialog.getByTestId("bulk-apply-apply").click()
+
+  await expect(result(page, GPU)).toHaveAttribute("data-outcome", "saved")
+  expect(writes).toEqual([
+    { node: GPU.label, ifMatch: '"1"', body: { strategy: "ordered" } },
+    { node: GPU.label, ifMatch: '"2"', body: { strategy: "paced" } },
+  ])
 })

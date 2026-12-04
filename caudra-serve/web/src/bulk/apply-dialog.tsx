@@ -32,6 +32,7 @@ import {
   type TargetRow,
 } from "@/bulk/apply"
 import { OUTCOME_LABELS, OUTCOMES, outcomeSummary, type NodeResult, type Outcome } from "@/bulk/outcomes"
+import { chosenCount } from "@/bulk/words"
 import { useBulkApply, useBulkSource, type BulkFlow, type BulkStep, type Progress, type SourceView } from "@/headless/use-bulk-apply"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { matchingNodes, selectAll } from "@/nodes/fleet"
@@ -79,8 +80,6 @@ export const NOTHING_TO_APPLY = "No node needs this change."
 export const applyTo = (count: number) => `Apply to ${nodes(count)}`
 export const reading = ({ done, total }: Progress) => `Read ${done} of ${nodes(total)}…`
 export const writing = ({ done, total }: Progress) => `Saved ${done} of ${nodes(total)}…`
-export const chosenCount = (kind: BulkOperation["kind"], count: number) =>
-  kind === "setting" ? `${count} ${count === 1 ? "setting" : "settings"} selected` : `${count} ${count === 1 ? "field" : "fields"} selected`
 export const STEP_LABELS: Record<BulkStep, string> = { what: "Value", targets: "Nodes", review: "Review", results: "Results" }
 const SHEET = "sm:max-w-lg max-sm:h-[calc(100dvh-2rem)]"
 const TALL = "pointer-coarse:min-h-11"
@@ -299,9 +298,11 @@ function Choose({ kind, preset, pick }: { kind: BulkOperation["kind"]; preset: r
           />
         ))}
       </DialogBody>
-      <DialogFooter className="max-sm:flex-row max-sm:flex-wrap max-sm:items-center sm:items-center">
-        <span role="status" className="mr-auto text-sm text-muted-foreground" data-testid="bulk-apply-selected">{chosenCount(kind, count)}</span>
-        {count > 0 && <Button variant="link" size="sm" onClick={() => setSelected(new Set())} className={TALL} data-testid="bulk-apply-clear">{CLEAR}</Button>}
+      <DialogFooter className="items-center max-sm:flex-row max-sm:flex-wrap max-sm:justify-end">
+        <div className="mr-auto flex items-center gap-2 max-sm:basis-full">
+          <span role="status" className="text-sm text-muted-foreground" data-testid="bulk-apply-selected">{chosenCount(kind, count)}</span>
+          {count > 0 && <Button variant="link" size="sm" onClick={() => setSelected(new Set())} className={TALL} data-testid="bulk-apply-clear">{CLEAR}</Button>}
+        </div>
         <DialogClose asChild><Button variant="outline" className={TALL}>{CANCEL}</Button></DialogClose>
         <Button className={TALL} disabled={operation === null} onClick={() => operation !== null && pick(operation)} data-testid="bulk-apply-next">{NEXT}</Button>
       </DialogFooter>
