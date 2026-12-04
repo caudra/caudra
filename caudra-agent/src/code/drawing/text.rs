@@ -296,6 +296,16 @@ pub fn fit_label(
     Ok(())
 }
 
+/// Whether `label`'s text, wrapped and measured as the editor lays it out in `container`, runs
+/// past the room the container leaves it by more than `slack` pixels.
+pub fn overflows(metrics: &Metrics, container: &Element, label: &Element, slack: f64) -> bool {
+    let font = label.font();
+    let room = max_width(container, Some(label));
+    let wrapped = wrap_text(metrics, label.original_text(), font, room);
+    let [width, height] = metrics.measure(&wrapped, font, label.line_height());
+    width > room + slack || height > max_height(container, label) + slack
+}
+
 /// `getBoundTextMaxWidth`.
 pub fn max_width(container: &Element, label: Option<&Element>) -> f64 {
     let width = container.width();

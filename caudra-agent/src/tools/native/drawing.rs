@@ -26,7 +26,7 @@ use crate::agent::tool_dispatch::unasked_read_target;
 use crate::code::drawing::diff::diff;
 use crate::code::drawing::output::tally;
 use crate::code::drawing::{
-    Camera, Change, Description, DrawingAction, DrawingError, DrawingOutput, Filter,
+    Camera, Change, Deck, Description, DrawingAction, DrawingError, DrawingOutput, Filter,
     MAX_FILE_BYTES, Scene, Unbound, create, read_drawing, require_excalidraw, within_bound,
 };
 use crate::code::editors;
@@ -36,12 +36,12 @@ use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
 };
+use crate::tools::native::media_diff_call::{self, DiffCall};
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PermissionScopes, PlanModeAccess, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure,
     ToolInvocation,
 };
-use crate::tools::native::media_diff_call::{self, DiffCall};
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path};
 use crate::types::ToolOutput;
 
@@ -76,6 +76,9 @@ const READ_ONLY_NOW: &str = "It is read-only now: ";
 const MORE_CHANGED: &str = "more drawings changed (since your last drawing call)";
 const MORE_LATER: &str =
     "Read them with drawing.read, or a later turn reports what changed in each.";
+const ELEMENT_NOUN: &str = "element";
+const SLIDE_NOUN: &str = "slide";
+const ISSUE_NOUN: &str = "issue";
 /// The most changed drawings one turn's start reports in full.
 const MAX_REPORTED: usize = 3;
 /// The drawings past [`MAX_REPORTED`] a turn's start names before it counts the rest.
@@ -143,6 +146,7 @@ enum Request {
         app_state: Option<Map<String, Value>>,
     },
     Read(Filter),
+    Slides,
     Edit(Edit),
 }
 
@@ -213,6 +217,7 @@ impl DrawingCall {
                 props: required(input, PROPS_FIELD)?,
             }),
             DrawingAction::Delete => Request::Edit(Edit::Delete(required(input, IDS_FIELD)?)),
+            DrawingAction::Slides => Request::Slides,
         };
         Ok(Self {
             action,
@@ -405,6 +410,15 @@ struct Described<'a> {
     drawing: &'a Description,
 }
 
+/// What a snippet receives from `slides`: the drawing's version and its deck.
+#[derive(Serialize)]
+struct Presented<'a> {
+    path: String,
+    version: String,
+    #[serde(flatten)]
+    deck: &'a Deck,
+}
+
 /// What a call works with besides its own input.
 struct Session {
     store: MediaStore,
@@ -453,6 +467,11 @@ impl Session {
                 let current = read_drawing(path)?;
                 let description = Scene::load(&current)?.describe(filter);
                 return Ok(self.read(path, self.keep(path, &current)?, &description));
+            }
+            Request::Slides => {
+                let current = read_drawing(path)?;
+                let deck = Scene::load(&current)?.slides()?;
+                return Ok(self.slides(path, self.keep(path, &current)?, &deck));
             }
             Request::Edit(edit) => edit,
         };
@@ -546,6 +565,34 @@ impl Session {
         });
         let output = DrawingOutput::of(
             DrawingAction::Read,
+            path.display().to_string(),
+            media,
+            &Change::default(),
+            text,
+        );
+        (output, value)
+    }
+
+    fn slides(&self, path: &Path, media: StoredMedia, deck: &Deck) -> (DrawingOutput, Value) {
+        let shown = self.shown(path);
+        let issues = deck.issues.len()
+            + deck
+                .slides
+                .iter()
+                .map(|slide| slide.issues.len())
+                .sum::<usize>();
+        let text = format!(
+            "Read the slides of {shown}: {}, {}.",
+            counted(deck.count, SLIDE_NOUN),
+            counted(issues, ISSUE_NOUN)
+        );
+        let value = json!(Presented {
+            path: shown,
+            version: media.sha256.to_string(),
+            deck,
+        });
+        let output = DrawingOutput::of(
+            DrawingAction::Slides,
             path.display().to_string(),
             media,
             &Change::default(),
@@ -673,9 +720,13 @@ fn named(items: &[impl Display]) -> String {
 }
 
 fn elements(count: usize) -> String {
+    counted(count, ELEMENT_NOUN)
+}
+
+fn counted(count: usize, noun: &str) -> String {
     match count {
-        1 => "1 element".to_owned(),
-        count => format!("{count} elements"),
+        1 => format!("1 {noun}"),
+        count => format!("{count} {noun}s"),
     }
 }
 
@@ -909,9 +960,12 @@ mod tests {
         let project = Project::new();
         let (created, _) = project.created();
         assert_eq!(created.before_media, None);
-        let (read, _) = project.call(json!({"action": "read", "path": FLOW})).unwrap();
+        let (read, _) = project
+            .call(json!({"action": "read", "path": FLOW}))
+            .unwrap();
         assert_eq!(read.before_media, None);
-        let camera = json!({"type": "cameraUpdate", "x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0});
+        let camera =
+            json!({"type": "cameraUpdate", "x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0});
         let (unchanged, _) = project
             .call(json!({"action": "add", "path": FLOW, "elements": [camera]}))
             .unwrap();
@@ -1013,6 +1067,74 @@ mod tests {
             .unwrap();
         assert_eq!(saved["startBinding"]["elementId"], "a");
         assert_eq!(saved["endBinding"].is_null(), missed.is_some());
+    }
+
+    #[test]
+    fn slides_lists_the_deck_in_present_order_without_writing() {
+        let project = Project::new();
+        let deck = json!([
+            { "type": "slide", "name": "Goals", "notes": "Why [step] how", "elements": [
+                { "type": "text", "id": "goal", "x": 100, "y": 100, "text": "Ship it", "fontSize": 48 },
+                { "type": "rectangle", "id": "later", "x": 100, "y": 300, "step": 1 },
+            ] },
+            { "type": "slide", "id": "intro", "name": "1 Intro", "hidden": true, "elements": [
+                { "type": "text", "x": 100, "y": 100, "text": "Hello", "fontSize": 48 },
+            ] },
+        ]);
+        project
+            .call(json!({"action": "create", "path": FLOW, "elements": deck}))
+            .unwrap();
+        let before = fs::read(project.path(FLOW)).unwrap();
+        let (output, value) = project
+            .call(json!({"action": "slides", "path": FLOW}))
+            .unwrap();
+        assert_eq!(output.action, DrawingAction::Slides);
+        assert_eq!(fs::read(project.path(FLOW)).unwrap(), before);
+        let listed: Vec<(Value, Value, Value, Value)> = value["slides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|slide| {
+                (
+                    slide["number"].clone(),
+                    slide["title"].clone(),
+                    slide["steps"].clone(),
+                    slide["hidden"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (json!(1), json!("Intro"), json!(0), json!(true)),
+                (json!(2), json!("Goals"), json!(1), json!(false)),
+            ]
+        );
+        assert_eq!(value["slides"][0]["id"], "intro");
+        assert_eq!(value["slides"][1]["notes"], "Why [step] how");
+        assert_eq!(value["issues"], json!([]), "{value}");
+        let (_, read) = project
+            .call(json!({"action": "read", "path": FLOW, "ids": ["later", "intro"]}))
+            .unwrap();
+        let settings: Vec<&Value> = read["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|element| &element["slide"])
+            .collect();
+        assert_eq!(
+            settings,
+            [&json!({ "step": 1 }), &json!({ "hidden": true })]
+        );
+    }
+
+    #[test]
+    fn slides_asks_as_a_read_does() {
+        let call = DrawingTool
+            .parse(&json!({"action": "slides", "path": FLOW}))
+            .unwrap();
+        assert_eq!(call.plan_mode_access(), PlanModeAccess::ReadOnly);
+        assert_eq!(call.call_effect(ToolEffect::Mutating), ToolEffect::ReadOnly);
     }
 
     #[test]

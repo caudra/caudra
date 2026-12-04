@@ -3,6 +3,7 @@
 //! skeletons `convertToExcalidrawElements` takes.
 
 mod binding;
+mod deck;
 pub mod describe;
 pub mod diff;
 pub mod edit;
@@ -10,11 +11,13 @@ mod element;
 mod geometry;
 mod index;
 mod linear;
+mod lint;
 pub mod measure;
 mod outline;
 pub mod output;
 pub mod scene;
 mod skeleton;
+mod slides;
 mod text;
 mod wrap;
 
@@ -26,6 +29,7 @@ use thiserror::Error;
 
 pub use describe::{Description, Filter, Summary};
 pub use edit::{Camera, Change, create};
+pub use lint::Deck;
 pub use output::{DrawingAction, DrawingOutput};
 pub use scene::Scene;
 pub use skeleton::Unbound;

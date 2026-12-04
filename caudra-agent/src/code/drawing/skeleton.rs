@@ -79,15 +79,34 @@ impl fmt::Display for Unbound {
     }
 }
 
+/// A skeleton and its path in the call's elements, such as `elements[2]`, or
+/// `elements[2].elements[0]` for one a slide holds.
+#[derive(Clone, Debug)]
+pub struct Placed<'s> {
+    pub path: String,
+    pub skeleton: Cow<'s, Map<String, Value>>,
+}
+
+impl<'s> Placed<'s> {
+    pub fn new(path: String, skeleton: Cow<'s, Map<String, Value>>) -> Self {
+        Self { path, skeleton }
+    }
+
+    /// The error for `problem` with this skeleton.
+    pub fn refused(&self, problem: impl fmt::Display) -> DrawingError {
+        DrawingError::Skeleton(format!("{}: {problem}", self.path))
+    }
+}
+
 /// The skeleton with excalidraw-mcp's `startBinding` and `endBinding`, `{ elementId, fixedPoint }`,
 /// read as the `start` and `end` `{ id }` they stand for. Every other field of theirs goes into
 /// `ignored`, named by its path in the call's elements: a bound end meets its shape where the
 /// arrow points, as with `start` and `end`.
 pub fn unaliased<'s>(
-    index: usize,
-    skeleton: &'s Map<String, Value>,
+    placed: Placed<'s>,
     ignored: &mut Vec<String>,
-) -> Result<Cow<'s, Map<String, Value>>, DrawingError> {
+) -> Result<Placed<'s>, DrawingError> {
+    let skeleton = placed.skeleton.as_ref();
     let kind = kind_of(skeleton);
     let aliased: Vec<End> = End::BOTH
         .into_iter()
@@ -98,9 +117,9 @@ pub fn unaliased<'s>(
         })
         .collect();
     if aliased.is_empty() || !CREATABLE.contains(&kind) {
-        return Ok(Cow::Borrowed(skeleton));
+        return Ok(placed);
     }
-    let at = |problem: String| DrawingError::Skeleton(format!("element {index}: {problem}"));
+    let at = |problem: String| placed.refused(problem);
     let mut unaliased = skeleton.clone();
     for end in aliased {
         let (alias, key) = (end.binding_key(), end_key(end));
@@ -123,28 +142,32 @@ pub fn unaliased<'s>(
             binding
                 .keys()
                 .filter(|field| *field != ELEMENT_ID)
-                .map(|field| format!("elements[{index}].{alias}.{field}")),
+                .map(|field| format!("{}.{alias}.{field}", placed.path)),
         );
         unaliased.insert(key.to_owned(), json!({ "id": id }));
     }
-    Ok(Cow::Owned(unaliased))
+    Ok(Placed::new(placed.path.clone(), Cow::Owned(unaliased)))
 }
 
-/// Adds the elements `skeletons` describe after those in `elements`, and returns the arrow ends it
-/// left unbound.
+/// Adds the elements the `placed` skeletons describe after those in `elements`, and returns the
+/// arrow ends it left unbound.
 pub fn expand(
     elements: &mut Elements,
     metrics: &Metrics,
-    skeletons: &[&Map<String, Value>],
+    placed: &[Placed<'_>],
 ) -> Result<Vec<Unbound>, DrawingError> {
-    validate(elements, skeletons)?;
+    validate(elements, placed)?;
+    let skeletons: Vec<&Map<String, Value>> = placed
+        .iter()
+        .map(|placed| placed.skeleton.as_ref())
+        .collect();
     let scene_ids: HashSet<String> = elements
         .list()
         .iter()
         .map(|element| element.id().to_owned())
         .collect();
     let mut created = Vec::with_capacity(skeletons.len());
-    for &skeleton in skeletons {
+    for skeleton in skeletons {
         let element = new_from(metrics, skeleton);
         created.push((element.id().to_owned(), skeleton));
         elements.put(element);
@@ -189,7 +212,7 @@ pub fn expand(
     Ok(unbound)
 }
 
-fn kind_of(skeleton: &Map<String, Value>) -> &str {
+pub fn kind_of(skeleton: &Map<String, Value>) -> &str {
     skeleton
         .get("type")
         .and_then(Value::as_str)
@@ -221,10 +244,11 @@ fn given_or(map: &Map<String, Value>, key: &str, fallback: f64) -> f64 {
     map.get(key).and_then(Value::as_f64).unwrap_or(fallback)
 }
 
-fn validate(elements: &Elements, skeletons: &[&Map<String, Value>]) -> Result<(), DrawingError> {
+fn validate(elements: &Elements, placed: &[Placed<'_>]) -> Result<(), DrawingError> {
     let mut ids = HashSet::new();
-    for (index, &skeleton) in skeletons.iter().enumerate() {
-        let at = |problem: &str| DrawingError::Skeleton(format!("element {index}: {problem}"));
+    for placed in placed {
+        let skeleton = placed.skeleton.as_ref();
+        let at = |problem: &str| placed.refused(problem);
         let kind = kind_of(skeleton);
         if NOT_YET.contains(&kind) {
             return Err(DrawingError::Unsupported(format!(
@@ -278,9 +302,10 @@ fn validate(elements: &Elements, skeletons: &[&Map<String, Value>]) -> Result<()
                 .filter(|children| children.iter().all(Value::is_string))
                 .ok_or_else(|| at("a frame needs children: the ids of the elements it holds"))?;
             if children.is_empty()
-                && ["x", "y", "width", "height"]
+                && (["x", "y"]
                     .iter()
-                    .any(|key| truthy(skeleton, key).is_none())
+                    .any(|key| skeleton.get(*key).and_then(Value::as_f64).is_none())
+                    || !sized(skeleton))
             {
                 return Err(at(
                     "a frame without children needs its x, y, width and height",
@@ -690,8 +715,14 @@ fn clamp_off_ends(arrow: &Element, label: &Element, position: f64) -> f64 {
     }
 }
 
+/// Whether a frame skeleton gives its width and height, which keeps the box it gives.
+fn sized(skeleton: &Map<String, Value>) -> bool {
+    truthy(skeleton, "width").is_some() && truthy(skeleton, "height").is_some()
+}
+
 /// Puts the frame's children in it, with their labels and the arrows bound to them, and sizes it
-/// around them unless the skeleton gave its box.
+/// around them unless the skeleton gave its box. A frame given its width and height keeps them and
+/// the `x` and `y` it was given.
 fn size_frame(
     elements: &mut Elements,
     frame_id: &str,
@@ -753,8 +784,12 @@ fn size_frame(
     let Some(frame) = elements.get_mut(frame_id) else {
         return Ok(());
     };
-    let x = truthy(frame.as_map(), "x").unwrap_or(min_x);
-    let y = truthy(frame.as_map(), "y").unwrap_or(min_y);
+    let coordinate = |key: &str| match sized(skeleton) {
+        true => skeleton.get(key).and_then(Value::as_f64),
+        false => truthy(skeleton, key),
+    };
+    let x = coordinate("x").unwrap_or(min_x);
+    let y = coordinate("y").unwrap_or(min_y);
     let width = truthy(frame.as_map(), "width").unwrap_or(max_x - min_x);
     let height = truthy(frame.as_map(), "height").unwrap_or(max_y - min_y);
     frame.set_num("x", x);

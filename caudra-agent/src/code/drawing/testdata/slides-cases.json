@@ -1,0 +1,80 @@
+[
+  {
+    "name": "numbered frames come first by number, then the rest top to bottom and left to right",
+    "elements": [
+      { "id": "taken", "type": "rectangle", "x": 5000, "y": 5000, "width": 10, "height": 10 },
+      { "id": "taken", "type": "frame", "name": "1 Copy", "x": 5000, "y": 5000, "width": 100, "height": 100 },
+      { "id": "gone", "type": "frame", "name": "2 Gone", "x": 5000, "y": 5000, "width": 100, "height": 100, "isDeleted": true },
+      { "id": "right", "type": "frame", "name": null, "x": 500, "y": 0, "width": 100, "height": 100 },
+      { "id": "ten", "type": "frame", "name": "10 End", "x": 0, "y": 900, "width": 100, "height": 100 },
+      { "id": "two", "type": "magicframe", "name": "2. Goals", "x": 0, "y": 600, "width": 100, "height": 100 },
+      { "id": "low", "type": "frame", "name": "Appendix", "x": 0, "y": 300, "width": 100, "height": 100 },
+      { "id": "left", "type": "frame", "name": "Notes", "x": 0, "y": 0, "width": 100, "height": 100 },
+      { "id": "one", "type": "frame", "name": " 1 Intro", "x": 900, "y": 900, "width": 100, "height": 100 }
+    ],
+    "slides": [
+      { "id": "one", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["one"]] },
+      { "id": "two", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["two"]] },
+      { "id": "ten", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["ten"]] },
+      { "id": "left", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["left"]] },
+      { "id": "right", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["right"]] },
+      { "id": "low", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["low"]] }
+    ]
+  },
+  {
+    "name": "a slide shows its frame, what it holds, free shapes over it and their labels, but not another frame's, and a turned shape counts by its turned area",
+    "elements": [
+      { "id": "f", "type": "frame", "name": "1", "x": 0, "y": 0, "width": 100, "height": 100 },
+      { "id": "other", "type": "frame", "name": "2", "x": -100, "y": 0, "width": 100, "height": 100 },
+      { "id": "held", "type": "rectangle", "x": 10, "y": 10, "width": 10, "height": 10, "frameId": "f" },
+      { "id": "heldLabel", "type": "text", "x": 12, "y": 12, "width": 5, "height": 5, "containerId": "held" },
+      { "id": "free", "type": "rectangle", "x": 50, "y": 50, "width": 10, "height": 10 },
+      { "id": "arrow", "type": "arrow", "x": 50, "y": 50, "width": 300, "height": 0, "frameId": null },
+      { "id": "spill", "type": "rectangle", "x": -20, "y": 20, "width": 50, "height": 10, "frameId": "other" },
+      { "id": "spillLabel", "type": "text", "x": 5, "y": 22, "width": 5, "height": 5, "containerId": "spill" },
+      { "id": "gone", "type": "rectangle", "x": 20, "y": 20, "width": 10, "height": 10, "frameId": "f", "isDeleted": true },
+      { "id": "upright", "type": "rectangle", "x": 105, "y": -50, "width": 10, "height": 200 },
+      { "id": "turned", "type": "rectangle", "x": 105, "y": -50, "width": 10, "height": 200, "angle": 1.5707963267948966 }
+    ],
+    "slides": [
+      { "id": "f", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["f", "held", "heldLabel", "free", "arrow", "turned"]] },
+      { "id": "other", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["other", "spill", "spillLabel"]] }
+    ]
+  },
+  {
+    "name": "steps hold elements back until Present reaches them, labels follow their containers, and settings of the wrong kind read as none",
+    "elements": [
+      { "id": "a", "type": "rectangle", "x": 100, "y": 100, "width": 200, "height": 100, "frameId": "f", "customData": { "slide": { "step": 1 } } },
+      { "id": "la", "type": "text", "x": 110, "y": 110, "width": 50, "height": 20, "containerId": "a" },
+      { "id": "b", "type": "rectangle", "x": 600, "y": 100, "width": 200, "height": 100, "frameId": "f", "customData": { "slide": { "step": 3 } } },
+      { "id": "lb", "type": "text", "x": 610, "y": 110, "width": 50, "height": 20, "containerId": "b", "customData": { "slide": { "step": 1 } } },
+      { "id": "ab", "type": "arrow", "x": 300, "y": 150, "width": 300, "height": 0, "points": [[0, 0], [300, 0]], "frameId": "f" },
+      { "id": "c", "type": "ellipse", "x": 100, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": { "slide": { "step": 1.5 } } },
+      { "id": "d", "type": "rectangle", "x": 400, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": { "slide": { "step": "2" } } },
+      { "id": "e", "type": "rectangle", "x": 700, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": { "slide": { "step": -1 } } },
+      { "id": "g", "type": "text", "x": 100, "y": 800, "width": 100, "height": 20, "frameId": "f", "customData": { "slide": { "step": 2 } } },
+      { "id": "f", "type": "frame", "name": "1 Steps", "x": 0, "y": 0, "width": 1920, "height": 1080, "customData": { "slide": { "notes": "Hello [step] world", "transition": "fade" } } },
+      { "id": "h", "type": "frame", "name": "2 Backup", "x": 2200, "y": 0, "width": 1920, "height": 1080, "customData": { "slide": { "hidden": true, "notes": 5, "transition": "spin" } } },
+      { "id": "k", "type": "frame", "name": "3 Odd", "x": 4400, "y": 0, "width": 100, "height": 100, "customData": { "slide": "x" } },
+      { "id": "m", "type": "frame", "name": "4 Odder", "x": 4600, "y": 0, "width": 100, "height": 100, "customData": { "slide": { "hidden": "yes", "transition": "none" } } }
+    ],
+    "slides": [
+      {
+        "id": "f",
+        "notes": "Hello [step] world",
+        "steps": 3,
+        "hidden": false,
+        "transition": "fade",
+        "shown": [
+          ["ab", "c", "d", "e", "f"],
+          ["a", "la", "ab", "c", "d", "e", "f"],
+          ["a", "la", "ab", "c", "d", "e", "g", "f"],
+          ["a", "la", "b", "lb", "ab", "c", "d", "e", "g", "f"]
+        ]
+      },
+      { "id": "h", "notes": null, "steps": 0, "hidden": true, "transition": null, "shown": [["h"]] },
+      { "id": "k", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["k"]] },
+      { "id": "m", "notes": null, "steps": 0, "hidden": false, "transition": "none", "shown": [["m"]] }
+    ]
+  }
+]

@@ -6,7 +6,7 @@ import { NearRoot, useNear } from "#web/chat/near"
 import { useResolvedTheme } from "#web/components/theme"
 import { turns } from "#web/lib/turns"
 import { isFields, type Fields } from "@/drawing/restore"
-import { shownOnSlide, slidesOf, type Slide } from "@/drawing/slides"
+import { shownOnSlide, slidesOf, visibleSlides, type Slide } from "@/drawing/slides"
 import { NotDrawn, pictureKey, slideCamera, slidePicture, usePicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
 import { ADD_SLIDE, BUSY, LEAVE_PRESENTING, NEXT_SLIDE, notDrawn, PRESENTING, PREVIOUS_SLIDE, slidePosition, SLIDES, slideTitle } from "./drawing-words"
 
@@ -29,12 +29,13 @@ const LASER_COLOR = "rgb(239 68 68)"
 const NEXT_KEYS: ReadonlySet<string> = new Set(["ArrowRight", "ArrowDown", " ", "PageDown"])
 const PREVIOUS_KEYS: ReadonlySet<string> = new Set(["ArrowLeft", "ArrowUp", "PageUp"])
 
-/** The frames of the drawing file `text` as slides, or none when it does not parse. */
+/** The frames of the drawing file `text` as the slides Present shows, hidden ones left out, or
+ * none when it does not parse. */
 export function deckOf(text: string): { file: Fields; slides: Slide[] } | null {
   try {
     const file: unknown = JSON.parse(text)
     if (!isFields(file) || !Array.isArray(file.elements)) return null
-    return { file, slides: slidesOf(file.elements.filter(isFields)) }
+    return { file, slides: visibleSlides(slidesOf(file.elements.filter(isFields))) }
   } catch {
     return null
   }

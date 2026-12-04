@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 
 import { byteLength } from "@/composer/draft"
+import type { Fields } from "./restore"
 import { drawingFileOf, openDrawing, readOnlyReasons } from "./scene"
-import { shownOnSlide, slideElements, slideFile, slidesOf } from "./slides"
+import { shownAtStep, shownOnSlide, slideElements, slideFile, slidesOf, visibleSlides, type Transition } from "./slides"
 
 const SIDE = 100
 /** As many shapes as one slide draws, and twice as many are too much work to draw. */
@@ -12,28 +14,37 @@ const HEAVY_SIDE = 1_000
 const frame = (id: string, name: string | null, x: number, y: number, side = SIDE) => ({ id, type: "frame", name, x, y, width: side, height: side })
 const box = (id: string, x: number, y: number, extra: object = {}) => ({ id, type: "rectangle", x, y, width: 10, height: 10, ...extra })
 const ids = (elements: readonly { id?: unknown }[]) => elements.map(({ id }) => id)
+const configured = (id: string, settings: object) => ({ ...frame(id, "1", 0, 0), customData: { slide: settings } })
+
+/** The cases the `drawing` module's slide rules check too. */
+const SHARED = JSON.parse(readFileSync(new URL("../../../../../caudra-agent/src/code/drawing/testdata/slides-cases.json", import.meta.url), "utf8")) as {
+  name: string
+  elements: Fields[]
+  slides: { id: string; notes: string | null; steps: number; hidden: boolean; transition: Transition | null; shown: string[][] }[]
+}[]
+
+describe("shared slide cases", () => {
+  for (const { name, elements, slides } of SHARED) {
+    test(name, () => {
+      const read = slidesOf(elements)
+      expect(read.map(({ id, notes, steps, hidden, transition }) => ({ id, notes, steps, hidden, transition }))).toEqual(slides.map(({ shown: _, ...settings }) => settings))
+      for (const [index, { shown }] of slides.entries()) {
+        expect(shown.map((_, step) => ids(shownAtStep(elements, read[index], step)))).toEqual(shown)
+      }
+    })
+  }
+})
 
 describe("slidesOf", () => {
-  test("numbered frames come first by number, then the rest top to bottom and left to right", () => {
-    const elements = [
-      frame("right", null, 500, 0),
-      frame("ten", "10 End", 0, 900),
-      frame("two", "2. Goals", 0, 600),
-      frame("low", "Appendix", 0, 300),
-      frame("left", "Notes", 0, 0),
-      frame("one", " 1 Intro", 900, 900),
-    ]
-    expect(ids(slidesOf(elements))).toEqual(["one", "two", "ten", "left", "right", "low"])
-  })
-
-  test("a deleted frame, a shape, and a frame reusing an earlier id are no slides", () => {
-    const elements = [box("taken", 0, 0), frame("taken", "1 Copy", 0, 0), frame("gone", "2 Gone", 0, 0), box("shape", 0, 0), frame("kept", "3 Kept", 0, 0)]
-    elements[2] = { ...elements[2], isDeleted: true } as never
-    expect(ids(slidesOf(elements))).toEqual(["kept"])
-  })
-
   test("a slide keeps its frame's name and area", () => {
-    expect(slidesOf([frame("f", "1 Intro", 10, 20)])).toEqual([{ id: "f", name: "1 Intro", box: { left: 10, top: 20, width: SIDE, height: SIDE, points: [] } }])
+    expect(slidesOf([frame("f", "1 Intro", 10, 20)])).toEqual([
+      { id: "f", name: "1 Intro", box: { left: 10, top: 20, width: SIDE, height: SIDE, points: [] }, notes: null, steps: 0, hidden: false, transition: null },
+    ])
+  })
+
+  test("Present leaves hidden slides out", () => {
+    const elements = [configured("shown", {}), { ...configured("skipped", { hidden: true }), x: 500 }]
+    expect(ids(visibleSlides(slidesOf(elements)))).toEqual(["shown"])
   })
 })
 
@@ -90,6 +101,25 @@ describe("slideFile", () => {
     expect(slide.appState).toEqual(file.appState)
     expect(ids(slide.elements)).toEqual(["f", "shown"])
     expect(Object.keys(slide.files)).toEqual(["in"])
+  })
+
+  test("a step's picture leaves out what waits for a later step, with its label and images", () => {
+    const file = {
+      type: "excalidraw",
+      elements: [
+        configured("f", {}),
+        box("now", 10, 10),
+        box("later", 30, 30, { type: "image", fileId: "late", customData: { slide: { step: 2 } } }),
+        { id: "laterLabel", type: "text", x: 32, y: 32, width: 5, height: 5, containerId: "later" },
+      ],
+      files: { late: { id: "late" } },
+    }
+    const [deck] = slidesOf(file.elements)
+    expect(deck.steps).toBe(2)
+    const first = JSON.parse(slideFile(file, deck, 1))
+    expect(ids(first.elements)).toEqual(["f", "now"])
+    expect(first.files).toEqual({})
+    expect(ids(JSON.parse(slideFile(file, deck, 2)).elements)).toEqual(ids(file.elements))
   })
 
   test("each slide of a drawing too heavy to draw whole draws on its own", () => {
