@@ -77,6 +77,15 @@ pub struct TabLabel {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DocumentKey(pub String);
 
+/// What a tab shows of its path. A file, a diff of it and its conflict are
+/// three tabs, so a diff that lands late never takes over the file's buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabKind {
+    File,
+    Diff,
+    Conflict,
+}
+
 pub struct Tab {
     pub path: WorkbenchPath,
     pub resource: Option<ResourceEntry>,
@@ -356,6 +365,19 @@ impl Tab {
 
     pub fn is_editable(&self) -> bool {
         self.notice.is_none() && self.diff_rows.is_none()
+    }
+
+    pub(crate) fn kind(&self) -> TabKind {
+        match (&self.merge, &self.diff_rows) {
+            (Some(_), _) => TabKind::Conflict,
+            (None, Some(_)) => TabKind::Diff,
+            (None, None) => TabKind::File,
+        }
+    }
+
+    /// Whether the tab is the one `path` and `kind` name.
+    fn is(&self, path: &WorkbenchPath, kind: TabKind) -> bool {
+        self.path == *path && self.kind() == kind
     }
 
     /// Whether the tab stands for a file, which a diff and a host's document
@@ -1253,7 +1275,10 @@ impl Editor {
     /// is what the reader needs to see, so there is nothing to pass back.
     fn raise(&mut self, path: &Path) -> Option<&mut Tab> {
         let identity = WorkbenchPath::Local(path.to_path_buf());
-        let index = self.tabs.iter().position(|tab| tab.path == identity)?;
+        let index = self
+            .tabs
+            .iter()
+            .position(|tab| tab.is(&identity, TabKind::File))?;
         self.active = index;
         let tab = &mut self.tabs[index];
         let _ = tab.refresh_if_changed();
@@ -1284,11 +1309,15 @@ impl Editor {
         }
     }
 
-    /// Adds a tab the workbench built rather than read, replacing any tab
-    /// already showing that path.
+    /// Adds a tab the workbench built rather than read, replacing the tab of
+    /// the same kind already showing that path. One with unsaved edits is
+    /// raised as it stands instead.
     pub fn push(&mut self, tab: Tab) {
-        if let Some(index) = self.tabs.iter().position(|open| open.path == tab.path) {
-            self.tabs[index] = tab;
+        let kind = tab.kind();
+        if let Some(index) = self.tabs.iter().position(|open| open.is(&tab.path, kind)) {
+            if !self.tabs[index].is_dirty() {
+                self.tabs[index] = tab;
+            }
             self.active = index;
             return;
         }
@@ -1297,7 +1326,11 @@ impl Editor {
     }
 
     pub fn push_backend(&mut self, mut tab: Tab, preview: bool) {
-        if let Some(index) = self.tabs.iter().position(|open| open.path == tab.path) {
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|open| open.is(&tab.path, tab.kind()))
+        {
             self.tabs[index].preview = false;
             self.active = index;
             return;
@@ -1365,10 +1398,13 @@ impl Editor {
     /// Closes every tab the test picks out. What was active stays active when
     /// it survived, so closing tabs elsewhere does not move the reader.
     pub fn close_where(&mut self, doomed: &dyn Fn(&Tab) -> bool) {
-        let active = self.tabs.get(self.active).map(|tab| tab.path.clone());
+        let active = self
+            .tabs
+            .get(self.active)
+            .map(|tab| (tab.path.clone(), tab.kind()));
         self.tabs.retain(|tab| !doomed(tab));
         self.active = active
-            .and_then(|path| self.tabs.iter().position(|tab| tab.path == path))
+            .and_then(|(path, kind)| self.tabs.iter().position(|tab| tab.is(&path, kind)))
             .unwrap_or_else(|| self.active.min(self.tabs.len().saturating_sub(1)));
     }
 
@@ -1400,7 +1436,7 @@ impl Editor {
 mod tests {
     use super::buffer::Cursor;
     use super::rendered::PaintedMarkdown;
-    use super::{DiffKind, DiffRow, DocumentKey, Editor, Tab, TabLabel, WorkbenchPath};
+    use super::{DiffKind, DiffRow, DocumentKey, Editor, Tab, TabKind, TabLabel, WorkbenchPath};
     use crate::fs::backend::{LoadedFile, ResourceEntry};
     use crate::fs::read;
     use crate::keys;
@@ -1423,6 +1459,8 @@ mod tests {
     const DIRTY_AFTER_EDIT: &str = "an edited buffer must claim to be dirty until it is saved";
     const NO_CLOBBER: &str = "a dirty buffer must not be replaced by what is on disk";
     const NO_ACTIVE: &str = "the tab just pushed must be the active one";
+    const FIRST_DIFF: &str = "main.rs (diff)";
+    const SECOND_DIFF: &str = "main.rs (staged diff)";
     const DIFF_READ_ONLY: &str = "a diff is not a file and must never be written back";
     const BUFFER_IS_THE_LINE: &str = "a diff row's buffer text is the line, not the patch line";
     const FIRST_LINE: &str = "fn main() {}";
@@ -2221,21 +2259,71 @@ mod tests {
     }
 
     /// A second diff of the same file replaces the first, so repeatedly asking
-    /// for one does not pile up tabs that all say the same thing.
+    /// for one does not pile up tabs that all say the same thing. The file
+    /// is a tab of its own beside its diff, whichever opened first.
     #[test]
-    fn pushing_a_tab_for_an_open_path_replaces_it() {
+    fn a_second_diff_replaces_the_first_and_leaves_the_file_tab() {
+        let (_tmp, path) = fixture();
+        let mut editor = Editor::default();
+        let diff = |title: &str| {
+            Tab::synthetic(
+                &path,
+                title.to_owned(),
+                vec![diff_row("new", DiffKind::Added)],
+                0,
+            )
+        };
+        editor.push(diff(FIRST_DIFF));
+        editor.open(&path, 0).unwrap();
+        editor.push(diff(SECOND_DIFF));
+
+        let kinds: Vec<TabKind> = editor.tabs().iter().map(Tab::kind).collect();
+        assert_eq!(kinds, [TabKind::Diff, TabKind::File], "{RAISED}");
+        assert_eq!(editor.active().expect(NO_ACTIVE).title, SECOND_DIFF);
+        editor.open(&path, 0).unwrap();
+        assert_eq!(
+            editor.active().map(Tab::kind),
+            Some(TabKind::File),
+            "{RAISED}"
+        );
+    }
+
+    #[test]
+    fn closing_other_tabs_keeps_the_file_active_rather_than_its_diff() {
+        let (tmp, path) = fixture();
+        let other = tmp.path().join(RENAMED_TEXT_FILE);
+        fs::write(&other, MARKDOWN).unwrap();
+        let mut editor = Editor::default();
+        editor.push(Tab::synthetic(&path, FIRST_DIFF.to_owned(), Vec::new(), 0));
+        editor.open(&other, 0).unwrap();
+        editor.open(&path, 0).unwrap();
+
+        let closed = WorkbenchPath::Local(other);
+        editor.close_where(&|tab| tab.path == closed);
+
+        assert_eq!(
+            editor.active().map(Tab::kind),
+            Some(TabKind::File),
+            "{RAISED}"
+        );
+    }
+
+    #[test]
+    fn pushing_over_a_tab_with_unsaved_edits_raises_it_as_it_stands() {
         let (_tmp, path) = fixture();
         let mut editor = Editor::default();
         editor.open(&path, 0).unwrap();
-        editor.push(Tab::synthetic(
-            &path,
-            "main.rs (diff)".to_owned(),
-            vec![diff_row("new", DiffKind::Added)],
-            0,
-        ));
+        let tab = editor.active_mut().expect(NO_ACTIVE);
+        let edit = tab.buffer.insert(ADDITION);
+        assert!(tab.record(edit));
+        let edited = tab.buffer.text();
 
+        editor.push(Tab::open(&path, 0).unwrap());
+
+        let tab = editor.active().expect(NO_ACTIVE);
         assert_eq!(editor.tabs().len(), 1, "{RAISED}");
-        assert_eq!(editor.active().expect(NO_ACTIVE).title, "main.rs (diff)");
+        assert!(tab.is_dirty(), "{DIRTY_AFTER_EDIT}");
+        assert_eq!(tab.buffer.text(), edited, "{DIRTY_AFTER_EDIT}");
     }
 
     #[test_case("notes.md", true ; "markdown")]

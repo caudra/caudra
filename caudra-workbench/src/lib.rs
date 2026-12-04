@@ -5480,6 +5480,8 @@ mod tests {
     const NO_TAB: &str = "the file under the cursor must have opened as a tab";
     const DIFF_LANDED_EARLY: &str = "a change's diff must wait for its sides to land";
     const DIFF_NOT_LANDED: &str = "the diff of the change asked for last must open once it lands";
+    const EDITS_DROPPED: &str = "a diff that landed late must leave the edited file's tab alone";
+    const TYPED: char = 'q';
     const STATUS_NOT_LANDED: &str = "the change sections must list a status once it lands";
     const UNTRACKED: &str = "untracked.txt";
     const LEADER_TRAPPED: &str =
@@ -8633,6 +8635,28 @@ mod tests {
             panic!("{DIFF_NOT_LANDED}");
         };
         assert!(title.contains(STAGED), "{DIFF_NOT_LANDED}");
+    }
+
+    #[test]
+    fn a_diff_landing_late_leaves_the_file_edited_meanwhile_open() {
+        let (dir, mut workbench) = read_by_hand();
+        workbench.open_diff();
+        let path: WorkbenchPath = dir.path().join(SHAPE_FILE).into();
+        workbench.open_file(&path, None);
+        workbench.handle_key(key(KeyCode::Char(TYPED)));
+        let edited = workbench.editor.active().expect(NO_TAB).buffer.text();
+
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+        let file = workbench
+            .editor
+            .tabs()
+            .iter()
+            .find(|tab| tab.path == path && tab.diff_rows().is_none())
+            .expect(EDITS_DROPPED);
+        assert!(file.is_dirty(), "{EDITS_DROPPED}");
+        assert_eq!(file.buffer.text(), edited, "{EDITS_DROPPED}");
+        assert_eq!(diff_titles(&workbench).len(), 1, "{DIFF_NOT_LANDED}");
     }
 
     #[test_case(1, None ; "a whole status says nothing")]
