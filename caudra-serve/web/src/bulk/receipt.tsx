@@ -10,6 +10,7 @@ import { HIDE_NODES, SHOW_NODES } from "@/bulk/words"
 export const LAST_APPLY = "Last apply"
 export const DISMISS = "Dismiss"
 export const RECEIPT_PAGES = "Pages of the last apply"
+export const RECEIPT_NAMES: Record<Receipt["kind"], string> = { setting: "Settings", strategy: "Providers" }
 
 /** The pages' receipts, told each time a run's receipt changes. */
 const listeners = new Set<() => void>()
@@ -60,6 +61,11 @@ export function BulkReceipt() {
           <ChevronDownIcon aria-hidden className={open ? "rotate-180" : undefined} />
         </Button>
         <div id={id} hidden={!open}>
+          {open && (
+            <p className="pb-1.5 text-xs break-words" data-testid="bulk-apply-receipt-names">
+              <span className="font-medium">{RECEIPT_NAMES[receipt.kind]}:</span> {receipt.names.join(", ")}
+            </p>
+          )}
           {open && (
             <PagedList
               items={nodes.map((node, index) => ({ ...node, index }))}

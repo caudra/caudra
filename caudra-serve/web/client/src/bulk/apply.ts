@@ -6,8 +6,8 @@ import { errorMessage } from "@/lib/error-message"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { WRITE_OPERATION, type Applies, type Envelope, type SettingEdit, type SettingField, type SettingsClient, type Stored } from "@/settings/api"
-import { copyable, lockedBy, namesReference, SOURCE_LABELS, storedText } from "@/settings/form"
-import type { ItemResult, NodeResult, Outcome } from "@/bulk/outcomes"
+import { copyable, lockedBy, namesReference, refusedKeys, SOURCE_LABELS, storedText } from "@/settings/form"
+import { NOT_SENT_DETAIL, type ItemResult, type NodeResult, type Outcome } from "@/bulk/outcomes"
 
 const NOT_FOUND_STATUS = 404
 const STALE_STATUS = 412
@@ -34,9 +34,11 @@ export const KEY_UNKNOWN = "This node's Caudra does not know this setting."
 export const NO_LONGER_MANAGED = "This server no longer manages this node."
 export const NOT_PLAIN_ON_NODE = "It holds a reference or a value this page can't show, so Caudra leaves it."
 export const DIFFERENT_KEPT = "It has a value of its own, so it keeps it. Choose Replace different values to change it too."
-export const CHANGED_ON_NODE = "It changed on the node during the run, so Caudra saved nothing there. Review it again."
-export const WENT_OFFLINE = "The node went offline before the change reached it, so it saved nothing."
+export const CHANGED_ON_NODE = "It changed on the node during the run, so Caudra did not save this change there. Review it again."
+export const WENT_OFFLINE = "The node went offline before this change reached it, so it did not save it."
 export const STOPPED_AFTER_FAILURE = "Caudra sent nothing more to this node after a change failed."
+export const PARTLY_STOPPED = "A change saved only in part, so Caudra sent nothing more to this node. Review it again."
+export const BATCH_REFUSED = "The node refused another setting in the same write, so it saved none of them."
 export const REMOVES_SETTING = "Removes the setting from this node's caudra.toml"
 export const NOT_SET = "Not set"
 export const EVERY_WINDOW = "every window"
@@ -217,7 +219,8 @@ export interface BulkPort {
   read: (node: NodeId, signal?: AbortSignal) => Promise<NodeRead>
   /** The requests a node's writes go in, in order: every setting in one, each provider in its own. */
   batches: (items: readonly ReadyItem[]) => ReadyItem[][]
-  write: (node: NodeId, revision: string, items: readonly ReadyItem[]) => Promise<Written>
+  /** Sends nothing once `signal` aborts, and never cuts off a request already sent. */
+  write: (node: NodeId, revision: string, items: readonly ReadyItem[], signal?: AbortSignal) => Promise<Written>
 }
 
 export interface BulkClients {
@@ -237,9 +240,11 @@ const busy = (error: unknown) => error instanceof Refused && error.status === UN
 /** Whether the hub answered that the node is not linked now, which it says with a 503 and no kind. */
 const offline = (error: unknown) => error instanceof Refused && error.status === UNAVAILABLE_STATUS && kindOf(error) === undefined
 
-/** Runs `work`, asking again with a doubling wait while the node's accounts are busy, at most [`ATTEMPTS`] times. */
-export async function retried<T>(work: () => Promise<T>, wait: (ms: number) => Promise<void>): Promise<T> {
+/** Runs `work`, asking again with a doubling wait while the node's accounts are busy, at most [`ATTEMPTS`] times,
+ * and never again once `signal` aborts, when it throws the signal's reason. */
+export async function retried<T>(work: () => Promise<T>, wait: (ms: number) => Promise<void>, signal?: AbortSignal): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
+    signal?.throwIfAborted()
     try {
       return await work()
     } catch (error) {
@@ -325,10 +330,26 @@ export function bulkPort(operation: BulkOperation, { settings, accounts, writer 
     return { revision: changed.revision, applies: [changed.applies] }
   }
   return {
-    read: (node, signal) => retried(() => readOnce(node, signal), wait).catch(unread),
+    read: (node, signal) => retried(() => readOnce(node, signal), wait, signal).catch(unread),
     batches: (items) => (operation.kind === "setting" ? [[...items]] : items.map((item) => [item])),
-    write: (node, revision, items) => retried(() => writeOnce(node, revision, items), wait),
+    write: (node, revision, items, signal) => retried(() => writeOnce(node, revision, items), wait, signal),
   }
+}
+
+const itemResult = (item: Pick<ItemRead, "key" | "label">, outcome: Outcome, reason: string | null, applies?: Applies): ItemResult =>
+  ({ key: item.key, label: item.label, outcome, reason, ...(applies && { applies }) })
+
+/** `read` without the items a write of this dialog saved on the node already. */
+export function pending(read: ReadyRead, saved: readonly ItemResult[]): ReadyRead {
+  if (saved.length === 0) return read
+  const keys = new Set(saved.map((item) => item.key))
+  return { ...read, items: read.items.filter((item) => !keys.has(item.key)) }
+}
+
+/** `items` in the order `read` lists them. */
+function inOrder(read: ReadyRead, items: ItemResult[]): ItemResult[] {
+  const order = new Map(read.items.map((item, index) => [item.key, index]))
+  return items.sort((one, other) => (order.get(one.key) ?? 0) - (order.get(other.key) ?? 0))
 }
 
 /** What the review leaves each item of a node: a write, or an outcome without one. */
@@ -336,81 +357,120 @@ export function planItems(read: ReadyRead, replace: boolean): { writes: ReadyIte
   const writes: ReadyItem[] = []
   const left: ItemResult[] = []
   for (const item of read.items) {
-    const result = (outcome: Outcome, reason: string | null) => left.push({ key: item.key, label: item.label, outcome, reason })
-    if (item.state === "not_attempted") result("not_attempted", item.reason)
-    else if (item.fit === "unchanged") result("unchanged", null)
-    else if (item.fit === "different" && !replace) result("skipped", DIFFERENT_KEPT)
+    if (item.state === "not_attempted") left.push(itemResult(item, "not_attempted", item.reason))
+    else if (item.fit === "unchanged") left.push(itemResult(item, "unchanged", null))
+    else if (item.fit === "different" && !replace) left.push(itemResult(item, "skipped", DIFFERENT_KEPT))
     else writes.push(item)
   }
   return { writes, left }
 }
 
-/** What the review leaves a node without a write: why not, or null when it is written. */
-export function plannedResult(row: Pick<TargetRow, "id" | "label">, read: NodeRead, replace: boolean): NodeResult | null {
-  if (read.state === "not_attempted") return { node: row.id, label: row.label, outcome: "not_attempted", reason: read.reason, items: [] }
-  const { writes, left } = planItems(read, replace)
+/** What the review leaves a node without a write: why not, or null when it is written. `saved` are the items a write
+ * of this dialog saved there already, which keep that outcome. */
+export function plannedResult(row: Pick<TargetRow, "id" | "label">, read: NodeRead, replace: boolean, saved: readonly ItemResult[] = []): NodeResult | null {
+  if (read.state === "not_attempted") return { node: row.id, label: row.label, outcome: "not_attempted", reason: read.reason, items: [...saved] }
+  const { writes, left } = planItems(pending(read, saved), replace)
   if (writes.length > 0) return null
   const lead = UNWRITTEN_ORDER.flatMap((outcome) => left.find((item) => item.outcome === outcome) ?? [])[0]
-  return { node: row.id, label: row.label, outcome: lead?.outcome ?? "unchanged", reason: lead?.reason ?? null, items: left }
+  const outcome = lead?.outcome ?? (saved.length > 0 ? "saved" : "unchanged")
+  return { node: row.id, label: row.label, outcome, reason: lead?.reason ?? null, items: inOrder(read, [...saved, ...left]) }
 }
 
-/** What a failed write came to: the outcome of its items, the node as it reads now when that tells more, and whether
- * the node may take its next request, at the revision it reads now. */
-async function failedWrite(port: BulkPort, row: Pick<TargetRow, "id">, batch: readonly ReadyItem[], error: unknown): Promise<{ outcome: Outcome; reason: string; fresh?: NodeRead; saved?: string[]; revision?: string }> {
-  if (!(error instanceof Refused)) return { outcome: "unknown", reason: noAnswer(errorMessage(error)) }
-  if (error.status === STALE_STATUS) return { outcome: "changed", reason: CHANGED_ON_NODE, fresh: await port.read(row.id) }
-  if (kindOf(error) === PARTLY_SAVED_KIND) {
-    const now = await port.read(row.id)
-    if (now.state !== "ready") return { outcome: "failed", reason: error.message }
-    const saved = batch.flatMap((item) => (now.items.some((held) => held.key === item.key && held.state === "ready" && held.fit === "unchanged") ? [item.key] : []))
-    return { outcome: "failed", reason: error.message, saved, revision: now.revision }
-  }
-  if (offline(error)) return { outcome: "offline", reason: WENT_OFFLINE }
-  if (error.status >= 500) return { outcome: "failed", reason: error.message }
-  return { outcome: "refused", reason: error.message }
+/** What a request that did not save came to: the node's outcome and why, each item it carried, why the requests after
+ * it go unsent, and the node as it reads now when that tells more. */
+interface Failure {
+  outcome: Outcome
+  reason: string
+  items: ItemResult[]
+  rest: string
+  fresh?: NodeRead
+}
+
+const unsent = (batch: readonly ReadyItem[]): Failure =>
+  ({ outcome: "not_sent", reason: NOT_SENT_DETAIL, items: batch.map((item) => itemResult(item, "not_sent", NOT_SENT_DETAIL)), rest: NOT_SENT_DETAIL })
+
+async function failedWrite(port: BulkPort, row: Pick<TargetRow, "id">, batch: readonly ReadyItem[], error: unknown): Promise<Failure> {
+  const all = (outcome: Outcome, reason: string, fresh?: NodeRead): Failure =>
+    ({ outcome, reason, items: batch.map((item) => itemResult(item, outcome, reason)), rest: STOPPED_AFTER_FAILURE, ...(fresh && { fresh }) })
+  if (!(error instanceof Refused)) return all("unknown", noAnswer(errorMessage(error)))
+  if (error.status === STALE_STATUS) return all("changed", CHANGED_ON_NODE, await port.read(row.id))
+  if (kindOf(error) === PARTLY_SAVED_KIND) return partlySaved(port, row, batch, error)
+  if (offline(error)) return all("offline", WENT_OFFLINE)
+  if (error.status >= 500) return all("failed", error.message)
+  const problems = refusedKeys(error, batch.map((item) => item.key))
+  if (Object.keys(problems).length === 0) return all("refused", error.message)
+  return { outcome: "refused", reason: error.message, items: batch.map((item) => itemResult(item, "refused", problems[item.key] ?? BATCH_REFUSED)), rest: STOPPED_AFTER_FAILURE }
+}
+
+/** A request that saved part of its change: the node read again tells which items landed. Whatever it holds now
+ * besides is unreviewed, so nothing more goes to it before a new review. */
+async function partlySaved(port: BulkPort, row: Pick<TargetRow, "id">, batch: readonly ReadyItem[], error: Refused): Promise<Failure> {
+  const now = await port.read(row.id)
+  const landed = new Set(now.state === "ready" ? now.items.flatMap((held) => (held.state === "ready" && held.fit === "unchanged" ? [held.key] : [])) : [])
+  const items = batch.map((item) => (landed.has(item.key) ? itemResult(item, "saved", null) : itemResult(item, "failed", error.message)))
+  const whole = items.every((item) => item.outcome === "saved")
+  return { outcome: whole ? "changed" : "failed", reason: whole ? PARTLY_STOPPED : error.message, items, rest: PARTLY_STOPPED, fresh: now }
 }
 
 /** Writes what the review leaves `read` to write on `node`, each request at the revision the last one answered,
  * stopping at the first that does not save, and answers its result, with what the node holds now when a write met a
- * change. A write that failed keeps the revision the review read, so trying it again never writes over a change made
- * since. */
-export async function applyTo(port: BulkPort, row: Pick<TargetRow, "id" | "label">, read: ReadyRead, replace: boolean): Promise<{ result: NodeResult; fresh?: NodeRead }> {
-  const { writes, left } = planItems(read, replace)
-  const done: ItemResult[] = []
-  const named = (item: ReadyItem, outcome: Outcome, reason: string | null, applies?: Applies): ItemResult => ({ key: item.key, label: item.label, outcome, reason, ...(applies && { applies }) })
+ * change. `saved` are the items a write of this dialog saved there already: they are not sent again and keep that
+ * outcome. Once `signal` aborts, nothing more is sent. The result's revision is the one the node's next request goes
+ * against: the last a saved write answered, else `read`'s, so trying again never writes over a change made since. */
+export async function applyTo(
+  port: BulkPort,
+  row: Pick<TargetRow, "id" | "label">,
+  read: ReadyRead,
+  replace: boolean,
+  signal?: AbortSignal,
+  saved: readonly ItemResult[] = [],
+): Promise<{ result: NodeResult; fresh?: NodeRead }> {
+  const { writes, left } = planItems(pending(read, saved), replace)
+  const done: ItemResult[] = [...saved]
   let revision = read.revision
+  let stop: Failure | null = null
   let fresh: NodeRead | undefined
   const batches = port.batches(writes)
   for (const [index, batch] of batches.entries()) {
-    try {
-      const written = await port.write(row.id, revision, batch)
-      revision = written.revision
-      done.push(...batch.map((item, at) => named(item, "saved", null, written.applies[at])))
+    if (stop === null && signal?.aborted) stop = unsent([])
+    if (stop !== null) {
+      const reason = stop.rest
+      done.push(...batch.map((item) => itemResult(item, "not_sent", reason)))
       continue
-    } catch (error) {
-      const failed = await failedWrite(port, row, batch, error)
-      fresh = failed.fresh
-      const saved = new Set(failed.saved)
-      done.push(...batch.map((item) => (saved.has(item.key) ? named(item, "saved", null) : named(item, failed.outcome, failed.reason))))
-      if (saved.size === batch.length && failed.revision !== undefined) {
-        revision = failed.revision
-        continue
-      }
     }
-    done.push(...batches.slice(index + 1).flat().map((item) => named(item, "not_sent", STOPPED_AFTER_FAILURE)))
-    break
+    try {
+      const written = await port.write(row.id, revision, batch, signal)
+      revision = written.revision
+      done.push(...batch.map((item, at) => itemResult(item, "saved", null, written.applies[at])))
+    } catch (error) {
+      const failed = signal?.aborted && error === signal.reason ? unsent(batch) : await failedWrite(port, row, batch, error)
+      done.push(...failed.items)
+      fresh = failed.fresh
+      const last = index === batches.length - 1
+      if (!last || failed.items.some((item) => item.outcome !== "saved")) stop = failed
+      else if (fresh?.state === "ready") revision = fresh.revision
+    }
   }
-  const order = new Map(read.items.map((item, index) => [item.key, index]))
-  const items = [...done, ...left].sort((one, other) => (order.get(one.key) ?? 0) - (order.get(other.key) ?? 0))
-  const lead = done.find((item) => item.outcome !== "saved")
-  const applies = done.find((item) => item.applies !== undefined && item.applies !== "now")?.applies
-  const result: NodeResult = { node: row.id, label: row.label, outcome: lead?.outcome ?? "saved", reason: lead?.reason ?? null, ...(applies && { applies }), items }
+  const timings = new Set(done.flatMap((item) => (item.outcome === "saved" ? [item.applies ?? "now"] : [])))
+  const [applies] = timings.size === 1 ? timings : []
+  const result: NodeResult = {
+    node: row.id,
+    label: row.label,
+    outcome: stop?.outcome ?? "saved",
+    reason: stop?.reason ?? null,
+    ...(applies !== undefined && applies !== "now" && { applies }),
+    revision,
+    items: inOrder(read, [...done, ...left]),
+  }
   return fresh === undefined ? { result } : { result, fresh }
 }
 
-/** What a run is called where it is remembered: the keys or providers it copies, never a value. */
+/** The keys or providers a run copies, never a value. */
+export const operationNames = (operation: BulkOperation) => operation.items.map((item) => (operation.kind === "setting" ? item.key : item.label))
+
+/** What a run is called where it is remembered: the first few of its names, counting the rest. */
 export function operationTitle(operation: BulkOperation): string {
-  const names = operation.items.map((item) => (operation.kind === "setting" ? item.key : item.label))
+  const names = operationNames(operation)
   const shown = names.length <= TITLE_NAMES ? names.join(", ") : `${names.slice(0, TITLE_NAMES - 1).join(", ")} and ${names.length - TITLE_NAMES + 1} more`
   return operation.kind === "setting" ? shown : `${shown} accounts`
 }

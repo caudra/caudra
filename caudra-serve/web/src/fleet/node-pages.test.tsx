@@ -41,13 +41,19 @@ const GREETING_FIELD: SettingField = {
   key: GREETING, name: "greeting", label: "Greeting", kind: "text", default: null, default_text: null, min: null, max: null, choices: [], env: null,
   env_overrides: false, description: "", secret: false, scope: "both", applies: "now",
 }
-/** The hub's settings: one text key whose value names a variable. */
+const BANNER = "ui.banner"
+const TITLE = "ui.title"
+const plain = (value: string, locked_by: string | null = null) => ({ stored: { state: "value", value }, effective: null, source: "global", locked_by, revision: "1", applies: "now", env_invalid: false })
+/** The hub's settings: a text key whose value names a variable, a locked one, and a plain one. */
 const SETTINGS: Record<string, unknown> = {
   [capabilitiesPath(SELF_NODE)]: { version: 1, operations: ["settings.read", "settings.write"] },
-  [schemaPath(SELF_NODE)]: { version: 1, sections: [{ id: "ui", title: "Interface", tables: [{ path: ["ui"], docs: "", fields: [GREETING_FIELD] }] }] },
+  [schemaPath(SELF_NODE)]: {
+    version: 1,
+    sections: [{ id: "ui", title: "Interface", tables: [{ path: ["ui"], docs: "", fields: [GREETING_FIELD, { ...GREETING_FIELD, key: BANNER, name: "banner", label: "Banner" }, { ...GREETING_FIELD, key: TITLE, name: "title", label: "Title" }] }] }],
+  },
   [settingsPath(SELF_NODE)]: {
     revision: "1", project: null,
-    settings: { [GREETING]: { stored: { state: "value", value: "hi {env:USER}" }, effective: null, source: "global", locked_by: null, revision: "1", applies: "now", env_invalid: false } },
+    settings: { [GREETING]: plain("hi {env:USER}"), [BANNER]: plain("hello", "policy"), [TITLE]: plain("hello") },
   },
 }
 /** `count` paired nodes named in order. */
@@ -240,6 +246,14 @@ test("a key whose value names a reference says it can't be copied, and offers no
 
   expect(row.querySelector('[data-testid="settings-uncopyable"]')?.textContent).toBe(USES_REFERENCE)
   expect(row.querySelector('[data-testid="settings-apply-others"]')).toBeNull()
+})
+
+test("a locked key offers no copy, and a plain one does", async () => {
+  await mountAt("/nodes/self/settings/ui", <NodePage><NodeSettingsPage /></NodePage>, [NODE], ACCOUNTS, undefined, SETTINGS)
+  const copy = (key: string) => document.querySelector(`[data-testid="settings-field-${key}"] [data-testid="settings-apply-others"]`)
+
+  expect(copy(BANNER)).toBeNull()
+  expect(copy(TITLE)).not.toBeNull()
 })
 
 test("many nodes show a page at a time, and Select all chooses every machine on every page", async () => {

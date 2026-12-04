@@ -6,14 +6,16 @@ import { createRoot, type Root } from "react-dom/client"
 import { BulkApplyDialog, type BulkApplyProps, type SettingSeed } from "#web/bulk/apply-dialog"
 import { chosenCount } from "@/bulk/words"
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { CHANGED_ON_NODE, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPTED } from "@/bulk/apply"
+import { accountsPath, type Strategy } from "@/accounts/api"
+import { PROVIDER } from "@/accounts/fixture"
+import { CHANGED_ON_NODE, DEFAULT_SWITCHING, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPTED, type BulkOperation } from "@/bulk/apply"
 import { RECEIPT_KEY, type Receipt } from "@/bulk/outcomes"
 import { PAGE_SIZE } from "@/lib/pages"
 import { selectAll } from "@/nodes/fleet"
 import { nodeIdSchema, nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { capabilitiesPath, schemaPath, settingsPath, type Envelope, type SettingField, type SettingsSchema, type Stored } from "@/settings/api"
-import { SECRET_NOT_COPIED } from "@/settings/form"
+import { APPLIES_LABELS, SECRET_NOT_COPIED } from "@/settings/form"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 
@@ -53,9 +55,20 @@ const fleet = (count: number) => Array.from({ length: count }, (_, index) => lin
 
 interface Sent {
   node: string
+  /** The provider an account write names. */
+  provider?: string
   ifMatch: string | null
   body: unknown
 }
+
+const PROVIDER_KEYS = ["anthropic", "openai", "zai"]
+/** Copies the ordered strategy of every provider in `PROVIDER_KEYS`, each node holding the default. */
+const STRATEGY: BulkOperation = {
+  kind: "strategy",
+  source: SELF_NODE,
+  items: PROVIDER_KEYS.map((key) => ({ key, label: key, fields: ["strategy"], values: { ...DEFAULT_SWITCHING, strategy: "ordered" }, previous: DEFAULT_SWITCHING })),
+}
+const OPERATIONS = ["settings.read", "settings.write", "accounts.read", "accounts.write"]
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -78,6 +91,7 @@ async function mount(
 ) {
   const sent: Sent[] = []
   const revisions = new Map<string, number>()
+  const strategies = new Map<string, Strategy>()
   const store = createAppStore({
     fetch: async (requested, init) => {
       const path = String(requested)
@@ -87,8 +101,23 @@ async function mount(
       if (path === settingsPath(SELF_NODE)) return Response.json({ revision: "1", project: null, settings: HUB_SETTINGS })
       const node = nodes.find((listed) => listed.online && path.startsWith(nodePrefix(listed.id)))?.id
       if (node === undefined) return new Promise<Response>(() => undefined)
-      if (path.endsWith("/manage/capabilities")) return Response.json({ version: 1, operations: ["settings.read", "settings.write"] })
+      if (path.endsWith("/manage/capabilities")) return Response.json({ version: 1, operations: OPERATIONS })
       const revision = revisions.get(node) ?? 1
+      if (path.startsWith(accountsPath(node))) {
+        if ((init?.method ?? "GET") === "GET") {
+          return Response.json({ revision: String(revision), providers: PROVIDER_KEYS.map((provider) => ({ ...PROVIDER, provider, name: provider, strategy: strategies.get(`${node}/${provider}`) })) })
+        }
+        const provider = decodeURIComponent(path.slice(path.lastIndexOf("/") + 1))
+        const request = { node, provider, ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as { strategy: Strategy } }
+        sent.push(request)
+        const answer = await write(request, sent.length)
+        if (answer.ok) {
+          strategies.set(`${node}/${provider}`, request.body.strategy)
+          revisions.set(node, Number(((await answer.clone().json()) as { revision: string }).revision))
+        }
+        if (answer.status === STALE_STATUS) revisions.set(node, revision + 1)
+        return answer
+      }
       if ((init?.method ?? "GET") === "GET") return Response.json({ revision: String(revision), project: null, settings: { [KEY]: envelope(stored[node] ?? null), [FONT]: envelope(null) } })
       const request = { node, ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown }
       sent.push(request)
@@ -266,5 +295,66 @@ test("a group's box chooses every setting it can copy, and each node takes them 
   expect([...document.querySelectorAll<HTMLElement>(`[data-testid="bulk-apply-result"][data-node="${GPU}"] [data-testid="bulk-apply-result-item"]`)].map((item) => item.dataset.key)).toEqual([KEY, FONT])
   const receipt = JSON.parse(sessionStorage.getItem(RECEIPT_KEY)!) as Receipt
   expect(receipt.title).toBe(`${KEY}, ${FONT}`)
+  expect(receipt.names).toEqual([KEY, FONT])
   expect(JSON.stringify(receipt)).not.toContain("mono")
+})
+
+const GPU_ONLY = [linked(GPU, "gpu", true)]
+/** An account write saved at the revision after the one it names. */
+const savedAfter = (request: Sent) => Response.json({ revision: String(Number(JSON.parse(request.ifMatch!)) + 1), applies: "now" })
+const itemOutcomes = (node: string) =>
+  [...document.querySelectorAll<HTMLElement>(`[data-testid="bulk-apply-result"][data-node="${node}"] [data-testid="bulk-apply-result-item"]`)].map((item) => [item.dataset.key, item.dataset.outcome])
+
+test("Retry failed sends only the providers a node did not save, against the revision its last saved write answered", async () => {
+  const { sent } = await mount((request, count) => (count === 2 ? failed() : savedAfter(request)), {}, GPU_ONLY, STRATEGY)
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-apply"))
+  expect(result(GPU)!.dataset.outcome).toBe("failed")
+
+  await click(testId("bulk-apply-retry"))
+
+  expect(sent.map((request) => [request.provider, request.ifMatch])).toEqual([["anthropic", '"1"'], ["openai", '"2"'], ["openai", '"2"'], ["zai", '"3"']])
+  expect(result(GPU)!.dataset.outcome).toBe("saved")
+  expect(itemOutcomes(GPU)).toEqual(PROVIDER_KEYS.map((key) => [key, "saved"]))
+})
+
+test("a provider that met a change goes to a new review with the rest, and the one saved before keeps its result", async () => {
+  const { sent } = await mount((request, count) => (count === 2 ? stale() : savedAfter(request)), {}, GPU_ONLY, STRATEGY)
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-apply"))
+  expect(itemOutcomes(GPU)).toEqual([["anthropic", "saved"], ["openai", "changed"], ["zai", "not_sent"]])
+
+  await click(testId("bulk-apply-review-changed"))
+  expect([...document.querySelectorAll<HTMLElement>('[data-testid="bulk-apply-planned"] [data-testid="bulk-apply-item"]')].map((item) => item.dataset.key)).toEqual(["openai", "zai"])
+  await click(testId("bulk-apply-apply"))
+
+  expect(sent.map((request) => [request.provider, request.ifMatch])).toEqual([["anthropic", '"1"'], ["openai", '"2"'], ["openai", '"3"'], ["zai", '"4"']])
+  expect(itemOutcomes(GPU)).toEqual(PROVIDER_KEYS.map((key) => [key, "saved"]))
+})
+
+test("closing while a provider's write is on its way sends nothing more to that node", async () => {
+  const answers: ((response: Response) => void)[] = []
+  const { sent, show } = await mount(() => new Promise<Response>((resolve) => answers.push(resolve)), {}, GPU_ONLY, STRATEGY)
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-apply"))
+
+  await show(false)
+  await act(async () => answers.shift()!(Response.json({ revision: "2", applies: "now" })))
+  await settled()
+
+  expect(sent.map((request) => request.provider)).toEqual(["anthropic"])
+})
+
+test("settings that apply at different times each say when in the results", async () => {
+  await mount(() => Response.json({ revision: "2", changed: [{ key: KEY, applies: "now" }, { key: FONT, applies: "new_session" }] }), { [GPU]: null, [LAB]: null }, NODES, "setting")
+  await click(document.querySelector<HTMLElement>('[data-testid="bulk-apply-group"][data-group="ui"] [data-testid="bulk-apply-group-toggle"]'))
+  await click(testId("bulk-apply-next"))
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-apply"))
+
+  const row = result(GPU)!
+  const badges = (selector: string) => [...row.querySelectorAll(`${selector} [data-testid="bulk-apply-applies"]`)].map((badge) => badge.textContent)
+  expect(badges(`[data-key="${KEY}"]`)).toEqual([])
+  expect(badges(`[data-key="${FONT}"]`)).toEqual([APPLIES_LABELS.new_session])
+  expect(row.querySelectorAll('[data-testid="bulk-apply-applies"]')).toHaveLength(1)
 })

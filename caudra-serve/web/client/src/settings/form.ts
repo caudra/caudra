@@ -126,9 +126,10 @@ export function namesReference(stored: Stored): boolean {
 export const usesReference = (field: SettingField, envelope: Envelope | undefined) =>
   !field.secret && envelope?.stored !== null && envelope?.stored !== undefined && namesReference(envelope.stored)
 
-/** Whether a key may be copied to other nodes: never a secret, and only a plain value that names no reference, or none. */
+/** Whether a key may be copied to other nodes: never a secret or a locked key, and only a plain value that names no
+ * reference, or none. */
 export const copyable = (field: SettingField, envelope: Envelope | undefined) =>
-  !field.secret && envelope !== undefined && (envelope.stored === null || envelope.stored.state === "value") && !usesReference(field, envelope)
+  !field.secret && envelope !== undefined && envelope.locked_by === null && (envelope.stored === null || envelope.stored.state === "value") && !usesReference(field, envelope)
 
 /** Why the bulk apply dialog cannot copy a key from its source, null when it can. */
 export function uncopyableReason(field: SettingField, envelope: Envelope): string | null {
@@ -272,17 +273,21 @@ export function saveFailure(error: unknown, edits: readonly SettingEdit[]): Save
   if (error.status === STALE_STATUS) return { kind: "stale", message: STALE }
   const refusal = refusalSchema.safeParse(error.details)
   if (error.status === CONFLICT_STATUS && refusal.success && refusal.data.kind === PENDING_KIND) return { kind: "pending", message: error.message }
-  if (error.status === INVALID_STATUS) {
-    const problems = refusal.success ? keyed(refusal.data.errors ?? [], edits) : {}
-    return { kind: "invalid", message: error.message, problems }
-  }
+  if (error.status === INVALID_STATUS) return { kind: "invalid", message: error.message, problems: refusedKeys(error, edits.map((edit) => edit.key)) }
   return { kind: "failed", message: error.message }
 }
 
-function keyed(problems: Problem[], edits: readonly SettingEdit[]): Record<string, string> {
+/** Why the node refused each key of a write that sent `keys` in order, empty when it named none. */
+export function refusedKeys(error: Refused, keys: readonly string[]): Record<string, string> {
+  const refusal = refusalSchema.safeParse(error.details)
+  if (error.status !== INVALID_STATUS || !refusal.success) return {}
+  return keyed(refusal.data.errors ?? [], keys)
+}
+
+function keyed(problems: Problem[], keys: readonly string[]): Record<string, string> {
   return Object.fromEntries(
     problems
-      .map((problem) => [problem.key ?? edits[problem.index]?.key ?? "", problem.message] as const)
+      .map((problem) => [problem.key ?? keys[problem.index] ?? "", problem.message] as const)
       .filter(([key]) => key !== ""),
   )
 }

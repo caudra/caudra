@@ -8,6 +8,7 @@ import { OUTCOME_LABELS } from "../client/src/bulk/outcomes"
 import { STRATEGY_LABELS } from "../client/src/accounts/pool"
 import { applyKeyLabel, chosenCount, SHOW_NODES } from "../client/src/bulk/words"
 import { selectNode } from "../client/src/nodes/fleet"
+import { stepBackUnderHeaders } from "./sticky"
 
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
@@ -19,6 +20,7 @@ const INPUT_LINES = "ui.max_input_lines"
 const LINES = 12
 const STALE = 412
 const OPERATIONS = ["settings.read", "settings.write", "accounts.read", "accounts.write"]
+const STALE_READ_CHECK = "agent.stale_read_check"
 
 /** A paired node behind the hub, holding a theme and a strategy, refusing its first `stale` writes as changed, and
  * never answering a write while `hold` is set. */
@@ -108,7 +110,7 @@ async function fleet(page: Page, nodes: FakeNode[]) {
       if (path.endsWith("/settings")) {
         const edits: { key: string; value?: string }[] = body.edits
         node.theme = edits.find((edit) => edit.key === THEME)?.value ?? node.theme
-        return route.fulfill({ json: { revision: String(node.revision), changed: edits.map((edit) => ({ key: edit.key, applies: "now" })) } })
+        return route.fulfill({ json: { revision: String(node.revision), changed: edits.map((edit) => ({ key: edit.key, applies: edit.key === THEME ? "now" : "new_session" })) } })
       }
       if (path.endsWith("/openai")) node.openai = body.strategy
       else node.strategy = body.strategy
@@ -248,6 +250,16 @@ test("a group's box chooses every setting in it, the search and group label stay
   await expect(dialog.getByTestId("bulk-apply-summary")).toHaveText("2 saved")
   const edits = { edits: [{ op: "set", key: INPUT_LINES, value: LINES }, { op: "set", key: THEME, value: LIGHT }] }
   expect(writes.map((write) => [write.node, write.body]).sort()).toEqual([[GPU.label, edits], [LAB.label, edits]].sort())
+})
+
+test("a setting stepped back to from the keyboard comes out from under the search and its group's label", async ({ page }) => {
+  await fleet(page, [{ ...GPU }])
+  await signIn(page)
+  await page.goto("/nodes")
+  await page.getByRole("main").getByRole("checkbox", { name: selectNode(GPU.label), exact: true }).click()
+  await page.getByTestId("nodes-apply-setting").click()
+
+  await stepBackUnderHeaders(page, choice(page.getByTestId("bulk-apply-dialog"), STALE_READ_CHECK).getByRole("checkbox"))
 })
 
 test("strategy fields of several providers go to a node, one provider at a time on the revision the last write answered", async ({ page }) => {

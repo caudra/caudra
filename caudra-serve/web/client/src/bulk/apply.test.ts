@@ -3,6 +3,7 @@ import { expect, test } from "bun:test"
 import {
   applyTo,
   ATTEMPTS,
+  BATCH_REFUSED,
   bulkPort,
   CHANGED_ON_NODE,
   DEFAULT_SWITCHING,
@@ -11,12 +12,16 @@ import {
   noAnswer,
   NOT_PLAIN_ON_NODE,
   notSetText,
+  operationNames,
+  operationTitle,
+  PARTLY_STOPPED,
   plannedResult,
   STOPPED_AFTER_FAILURE,
   STRATEGY_FIELDS,
   REMOVES_SETTING,
   retried,
   settingFit,
+  settingItem,
   settingOperation,
   strategyFit,
   strategyOperation,
@@ -35,7 +40,7 @@ import {
 import type { Accounts } from "@/accounts/api"
 import { PROVIDER } from "@/accounts/fixture"
 import { READ_ONLY_ACCOUNTS } from "@/accounts/pool"
-import { receiptText } from "@/bulk/outcomes"
+import { NOT_SENT_DETAIL, receiptText, type ItemResult } from "@/bulk/outcomes"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
 import type { Envelope, SettingField, Stored } from "@/settings/api"
@@ -48,6 +53,7 @@ const NO_ANSWER = new TypeError("Failed to fetch")
 const DRAINING = new Refused("The server is shutting down", 503, { error: "draining", kind: "shutting_down" })
 const STALE = new Refused("stale", 412, { error: "stale", kind: "stale_revision" })
 const PARTLY = new Refused("partly", 500, { error: "partly", kind: "partly_saved" })
+const WRITE_FAILED = new Refused("The node could not save the change", 500, { error: "write failed", kind: "write_failed" })
 const INVALID = new Refused("Enter a number no higher than 100.", 422, { error: "invalid", kind: "invalid" })
 const SOURCE = nodeIdSchema.parse("self")
 const SET_LIGHT: SettingItem = { key: "ui.theme", label: "ui.theme", edit: { op: "set", key: "ui.theme", value: "light" }, previous: null }
@@ -69,7 +75,7 @@ function port(writes: (() => Promise<Written>)[], fresh: NodeRead = { ...READ, i
   const answer: BulkPort = {
     read: async (node) => { reads.push(node); return fresh },
     batches,
-    write: (_, revision, items) => { sent.push({ revision, keys: items.map((item) => item.key) }); return writes.shift()!() },
+    write: (_, revision, items, signal) => { signal?.throwIfAborted(); sent.push({ revision, keys: items.map((item) => item.key) }); return writes.shift()!() },
   }
   return { answer, reads, sent }
 }
@@ -166,17 +172,17 @@ test.each([
   ["a write that got no answer has an unknown outcome", NO_ANSWER, "unknown", noAnswer(NO_ANSWER.message)],
 ] as const)("%s", async (_, error, outcome, reason) => {
   const { answer } = port([() => Promise.reject(error)])
-  expect((await applyTo(answer, ROW, READ, false)).result).toEqual({ node: GPU, label: "gpu", outcome, reason, items: [{ key: SET_LIGHT.key, label: SET_LIGHT.label, outcome, reason }] })
+  expect((await applyTo(answer, ROW, READ, false)).result).toEqual({ node: GPU, label: "gpu", outcome, reason, revision: READ.revision, items: [{ key: SET_LIGHT.key, label: SET_LIGHT.label, outcome, reason }] })
 })
 
-test("a partly saved write is read again, and counts as saved once the node holds the value", async () => {
-  const { answer, reads } = port([() => Promise.reject(PARTLY)])
-  expect((await applyTo(answer, ROW, READ, false)).result.outcome).toBe("saved")
+test("a partly saved last write is read again, and counts as saved once the node holds the value", async () => {
+  const { answer, reads } = port([() => Promise.reject(PARTLY)], { ...READ, revision: "9", items: [{ ...THEME_READ, fit: "unchanged" }] })
+  expect((await applyTo(answer, ROW, READ, false)).result).toMatchObject({ outcome: "saved", revision: "9" })
   expect(reads).toEqual([GPU])
 })
 
 test("a receipt cut off by a reload counts a write never sent apart from one sent without an answer", () => {
-  const receipt = { title: "ui.theme", at: 0, nodes: [{ label: "gpu", outcome: "saved" as const }, { label: "lab", outcome: "sending" as const }, { label: "nas", outcome: "queued" as const }] }
+  const receipt = { title: "ui.theme", kind: "setting" as const, names: ["ui.theme"], at: 0, nodes: [{ label: "gpu", outcome: "saved" as const }, { label: "lab", outcome: "sending" as const }, { label: "nas", outcome: "queued" as const }] }
   expect(receiptText(receipt)).toBe("ui.theme: 1 saved, 1 not sent, 1 outcome unknown.")
 })
 
@@ -246,4 +252,104 @@ test("several settings go in one write, and a node keeps the ones it holds a val
   expect(sent).toEqual([{ revision: "4", keys: [SET_LIGHT.key] }])
   expect(result.outcome).toBe("saved")
   expect(result.items.map((item) => [item.key, item.outcome])).toEqual([[SET_LIGHT.key, "saved"], ["ui.font", "skipped"], ["ui.size", "unchanged"]])
+})
+
+const deferred = <T>() => {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((settle) => { resolve = settle })
+  return { promise, resolve }
+}
+const PROVIDERS: ReadyRead = { state: "ready", revision: "1", items: ["anthropic", "openai", "zai"].map(providerRead) }
+const outcomes = (items: readonly ItemResult[]) => items.map((item) => [item.key, item.outcome, item.reason])
+
+test("closing while a provider's write is on its way sends none of the rest, and the one sent still saves", async () => {
+  const first = deferred<Written>()
+  const { answer, sent } = port([() => first.promise], PROVIDERS, eachAlone)
+  const close = new AbortController()
+  const applying = applyTo(answer, ROW, PROVIDERS, false, close.signal)
+
+  close.abort()
+  first.resolve({ revision: "2", applies: ["now"] })
+  const { result } = await applying
+
+  expect(sent).toEqual([{ revision: "1", keys: ["anthropic"] }])
+  expect(result).toMatchObject({ outcome: "not_sent", reason: NOT_SENT_DETAIL, revision: "2" })
+  expect(outcomes(result.items)).toEqual([["anthropic", "saved", null], ["openai", "not_sent", NOT_SENT_DETAIL], ["zai", "not_sent", NOT_SENT_DETAIL]])
+})
+
+test("closing while a busy node waits to be asked again asks it no more", async () => {
+  const backoff = deferred<void>()
+  const waiting = deferred<void>()
+  let asked = 0
+  const writer = { change: async () => { asked += 1; throw BUSY } } as unknown as BulkClients["writer"]
+  const strategy: BulkOperation = { kind: "strategy", source: SOURCE, items: [] }
+  const live = bulkPort(strategy, { ...clients([], themed(null)), writer }, () => { waiting.resolve(); return backoff.promise })
+  const close = new AbortController()
+  const applying = applyTo(live, ROW, { ...PROVIDERS, items: [providerRead("anthropic")] }, false, close.signal)
+  await waiting.promise
+
+  close.abort()
+  backoff.resolve()
+  const { result } = await applying
+
+  expect(asked).toBe(1)
+  expect(outcomes(result.items)).toEqual([["anthropic", "not_sent", NOT_SENT_DETAIL]])
+})
+
+test("a partly saved write stops the chain, so a provider changed meanwhile waits for a new review", async () => {
+  const now: ReadyRead = { state: "ready", revision: "3", items: [{ ...providerRead("anthropic"), fit: "unchanged" }, { ...providerRead("openai"), fit: "different" }, providerRead("zai")] }
+  const { answer, sent } = port([() => Promise.reject(PARTLY), saved("4")], now, eachAlone)
+  const { result, fresh } = await applyTo(answer, ROW, PROVIDERS, true)
+
+  expect(sent).toEqual([{ revision: "1", keys: ["anthropic"] }])
+  expect(result).toMatchObject({ outcome: "changed", reason: PARTLY_STOPPED, revision: "1" })
+  expect(outcomes(result.items)).toEqual([["anthropic", "saved", null], ["openai", "not_sent", PARTLY_STOPPED], ["zai", "not_sent", PARTLY_STOPPED]])
+  expect(fresh).toEqual(now)
+})
+
+test("trying again sends only what did not save, against the revision the last saved write answered", async () => {
+  const first = port([saved("2"), () => Promise.reject(WRITE_FAILED)], PROVIDERS, eachAlone)
+  const { result } = await applyTo(first.answer, ROW, PROVIDERS, false)
+  expect(result).toMatchObject({ outcome: "failed", revision: "2" })
+
+  const again = port([saved("3"), saved("4")], PROVIDERS, eachAlone)
+  const done = result.items.filter((item) => item.outcome === "saved")
+  const retried = await applyTo(again.answer, ROW, { ...PROVIDERS, revision: result.revision! }, false, undefined, done)
+
+  expect(again.sent).toEqual([{ revision: "2", keys: ["openai"] }, { revision: "3", keys: ["zai"] }])
+  expect(retried.result).toMatchObject({ outcome: "saved", revision: "4" })
+  expect(outcomes(retried.result.items)).toEqual([["anthropic", "saved", null], ["openai", "saved", null], ["zai", "saved", null]])
+})
+
+test("a refused write of several settings names each refused key's reason, and the rest were refused with it", async () => {
+  const read: ReadyRead = { ...READ, items: [THEME_READ, { ...THEME_READ, key: "ui.size", label: "ui.size" }] }
+  const problem = "Enter a number no higher than 100."
+  const refusal = new Refused("Some values do not fit", 422, { error: "invalid", kind: "invalid", errors: [{ index: 1, key: null, kind: "too_high", message: problem }] })
+  const { answer } = port([() => Promise.reject(refusal)], read)
+  const { result } = await applyTo(answer, ROW, read, false)
+
+  expect(result).toMatchObject({ outcome: "refused", reason: refusal.message })
+  expect(outcomes(result.items)).toEqual([[SET_LIGHT.key, "refused", BATCH_REFUSED], ["ui.size", "refused", problem]])
+})
+
+test.each([
+  ["keys that apply at different times each say when, and the node says nothing", ["now", "new_session"], undefined],
+  ["keys that all apply at the same later time let the node say it", ["restart", "restart"], "restart"],
+] as const)("%s", async (_, applies, node) => {
+  const read: ReadyRead = { ...READ, items: [THEME_READ, { ...THEME_READ, key: "ui.size", label: "ui.size" }] }
+  const { answer } = port([async () => ({ revision: "8", applies: [...applies] })], read)
+  const { result } = await applyTo(answer, ROW, read, false)
+
+  expect(result.applies).toBe(node)
+  expect(result.items.map((item) => item.applies ?? "now")).toEqual([...applies])
+})
+
+test("a locked key is never copied", () => {
+  expect(settingItem(TEXT, { ...holding("hello"), locked_by: "policy" }, undefined)).toBeNull()
+})
+
+test("a run's title shortens a long list, and its names keep every key", () => {
+  const operation: BulkOperation = { ...LIGHT, items: ["a", "b", "c", "d", "e"].map((key) => ({ ...SET_LIGHT, key, label: key })) }
+  expect(operationTitle(operation)).toBe("a, b and 3 more")
+  expect(operationNames(operation)).toEqual(["a", "b", "c", "d", "e"])
 })

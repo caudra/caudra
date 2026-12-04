@@ -15,7 +15,7 @@ export const OUTCOME_LABELS: Record<Outcome, string> = {
   not_sent: "Not sent",
   unknown: "Outcome unknown",
 }
-export const NOT_SENT_DETAIL = "Caudra stopped before sending the change, so the node saved nothing."
+export const NOT_SENT_DETAIL = "Caudra stopped before sending the change, so the node did not save it."
 export const UNKNOWN_DETAIL = "Caudra sent the change, but the page stopped before the node answered. Check the node to see whether it saved it."
 
 /** What one setting or provider came to on a node. */
@@ -35,6 +35,9 @@ export interface NodeResult {
   outcome: Outcome
   reason: string | null
   applies?: Applies
+  /** The revision the node's next request goes against: the last a saved write answered, else the one read. Absent
+   * for a node nothing was sent to. */
+  revision?: string
   items: ItemResult[]
 }
 
@@ -52,6 +55,9 @@ export type Unanswered = "queued" | "sending"
 /** What a page keeps of a run so a reload mid-run still shows how far it got: names and outcomes, never a value. */
 export interface Receipt {
   title: string
+  kind: "setting" | "strategy"
+  /** Every key or provider the run copies, which `title` may shorten. */
+  names: string[]
   at: number
   nodes: { label: string; outcome: Outcome | Unanswered }[]
 }

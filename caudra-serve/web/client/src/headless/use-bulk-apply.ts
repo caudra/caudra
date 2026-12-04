@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react"
 
 import type { Accounts } from "@/accounts/api"
 import { eachAtMost, NODES_AT_ONCE } from "@/accounts/fleet"
-import { applyTo, bulkPort, operationTitle, plannedResult, SETTINGS_TOO_OLD, targetRows, type BulkOperation, type BulkPort, type NodeRead, type ReadyRead, type TargetRow } from "@/bulk/apply"
-import { NOT_SENT_DETAIL, type NodeResult, type Outcome, type Receipt, type Unanswered } from "@/bulk/outcomes"
+import { applyTo, bulkPort, operationNames, operationTitle, pending, plannedResult, SETTINGS_TOO_OLD, targetRows, type BulkOperation, type BulkPort, type NodeRead, type ReadyRead, type TargetRow } from "@/bulk/apply"
+import { NOT_SENT_DETAIL, type ItemResult, type NodeResult, type Outcome, type Receipt, type Unanswered } from "@/bulk/outcomes"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
 import { READ_OPERATION, type SettingsReply, type SettingsSchema } from "@/settings/api"
@@ -15,6 +15,10 @@ export type BulkStep = "what" | "targets" | "review" | "results"
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 const RETRIED: ReadonlySet<Outcome> = new Set(["failed", "unknown"])
+const NONE_SAVED: ReadonlyMap<NodeId, ItemResult[]> = new Map()
+
+/** Each of `results`' nodes with the items its writes saved. */
+const savedItems = (results: readonly NodeResult[]) => new Map(results.map((result) => [result.node, result.items.filter((item) => item.outcome === "saved")]))
 
 /** The newest run of this page, the only one whose receipt the page keeps. */
 let newestRun = 0
@@ -30,7 +34,8 @@ export interface Progress {
  * each holds and what it would hold, and the writes go to each node that takes any against the revision read there, at
  * most [`NODES_AT_ONCE`] at a time. A node offline or not managed is never attempted, and nothing waits for it. A node
  * that changed in between is read again and shown, never written over. Closing stops the run: a write already sent
- * still gets its answer, and the rest are never sent. `initial` is the operation, or null to choose one first, and
+ * still gets its answer, and the rest are never sent, on that node too. A node that saved some items keeps them: a
+ * retry or a new review covers only the rest. `initial` is the operation, or null to choose one first, and
  * `preset` the nodes chosen at the start. `onReceipt` hears how the newest run of the page stands as each write goes
  * out and as each node answers.
  */
@@ -44,7 +49,9 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
   const [step, setStep] = useState<BulkStep>(initial === null ? "what" : "targets")
   const [chosen, setChosen] = useState<ReadonlySet<NodeId>>(new Set(preset))
   const [query, setQuery] = useState("")
-  const [reads, setReads] = useState<ReadonlyMap<NodeId, NodeRead>>(new Map())
+  const [read, setReads] = useState<ReadonlyMap<NodeId, NodeRead>>(new Map())
+  /** The items each node under a new review saved in an earlier run of the dialog. */
+  const [saved, setSaved] = useState(NONE_SAVED)
   const [replace, setReplace] = useState(false)
   const [results, setResults] = useState<NodeResult[]>([])
   const [carried, setCarried] = useState<NodeResult[]>([])
@@ -61,6 +68,7 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
     setChosen(new Set(preset))
     setQuery("")
     setReads(new Map())
+    setSaved(NONE_SAVED)
     setReplace(false)
     setResults([])
     setCarried([])
@@ -75,6 +83,8 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
   const rows = targetRows(hub, listed, operation?.source ?? null)
   const port: BulkPort | null = operation === null ? null : bulkPort(operation, { settings, accounts, writer }, pause)
   const targets = rows.filter((row) => chosen.has(row.id))
+  /** What the review shows of each node: the items no earlier run saved there. */
+  const reads = new Map([...read].map(([node, answer]) => [node, answer.state === "ready" ? pending(answer, saved.get(node) ?? []) : answer]))
 
   const choose = (row: TargetRow, on: boolean) => {
     const next = new Set(chosen)
@@ -117,21 +127,23 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
 
   const review = async () => {
     setCarried([])
+    setSaved(NONE_SAVED)
     setStep("review")
     setReads(new Map())
-    const read = await readAll(targets).catch(() => null)
-    if (read !== null) setReads(read)
+    const fresh = await readAll(targets).catch(() => null)
+    if (fresh !== null) setReads(fresh)
   }
 
-  /** Writes to each of `nodes` that the review leaves a write for, keeping the results of every other node. */
-  const run = async (nodes: readonly TargetRow[], read: ReadonlyMap<NodeId, NodeRead>, kept: readonly NodeResult[]) => {
+  /** Writes to each of `nodes` that the review leaves a write for, keeping the results of every other node and the
+   * items `earlier` says each node saved already. */
+  const run = async (nodes: readonly TargetRow[], read: ReadonlyMap<NodeId, NodeRead>, kept: readonly NodeResult[], earlier: ReadonlyMap<NodeId, ItemResult[]>) => {
     if (port === null || operation === null) return
     const planned: NodeResult[] = []
     const writes: { row: TargetRow; read: ReadyRead }[] = []
     for (const row of nodes) {
       const answer = read.get(row.id)
       if (answer === undefined) continue
-      const left = plannedResult(row, answer, replace)
+      const left = plannedResult(row, answer, replace, earlier.get(row.id))
       if (left !== null) planned.push(left)
       else if (answer.state === "ready") writes.push({ row, read: answer })
     }
@@ -141,6 +153,7 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
     const signal = (cancel.current = new AbortController()).signal
     const shows = () => showing.current === id
     const title = operationTitle(operation)
+    const names = operationNames(operation)
     const at = Date.now()
     let heard = [...kept, ...planned]
     const unanswered = new Map<NodeId, Unanswered>(writes.map(({ row }) => [row.id, "queued"]))
@@ -150,7 +163,7 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
         const state = unanswered.get(row.id)
         return state === undefined ? [] : [{ label: row.label, outcome: state }]
       })
-      onReceipt?.({ title, at, nodes: [...heard.map(({ label, outcome }) => ({ label, outcome })), ...waiting] })
+      onReceipt?.({ title, kind: operation.kind, names, at, nodes: [...heard.map(({ label, outcome }) => ({ label, outcome })), ...waiting] })
     }
     const report = () => {
       if (shows()) setResults(heard)
@@ -173,7 +186,7 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
       await eachAtMost(writes, NODES_AT_ONCE, async ({ row, read: ready }) => {
         unanswered.set(row.id, "sending")
         remember()
-        const written = await applyTo(port, row, ready, replace)
+        const written = await applyTo(port, row, ready, replace, signal, earlier.get(row.id))
         unanswered.delete(row.id)
         if (written.fresh) fresh.set(row.id, written.fresh)
         heard = [...heard, written.result]
@@ -193,22 +206,30 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
     setRunning(false)
   }
 
-  const apply = () => run(targets, reads, carried)
+  const apply = () => run(targets, read, carried, saved)
 
   /** The nodes Retry failed writes to again: each that failed, or got the change without an answer coming back. */
   const retryable = results.filter((result) => RETRIED.has(result.outcome))
   const changed = results.filter((result) => result.outcome === "changed")
 
-  /** Writes to each retryable node again against the revision the review read, so a node changed since, by someone
-   * else or by the write that went unanswered, saves nothing and goes to Review changed nodes. */
-  const retryFailed = () =>
-    run(rows.filter((row) => retryable.some((result) => result.node === row.id)), reads, results.filter((result) => !RETRIED.has(result.outcome)))
+  /** Writes each item a retryable node did not save again, against the revision its last saved write answered, else
+   * the one the review read, so a node changed since, by someone else or by the write that went unanswered, saves
+   * nothing and goes to Review changed nodes. */
+  const retryFailed = () => {
+    const resumed = new Map(read)
+    for (const result of retryable) {
+      const answer = read.get(result.node)
+      if (answer?.state === "ready" && result.revision !== undefined) resumed.set(result.node, { ...answer, revision: result.revision })
+    }
+    return run(rows.filter((row) => retryable.some((result) => result.node === row.id)), resumed, results.filter((result) => !RETRIED.has(result.outcome)), savedItems(retryable))
+  }
 
-  /** Goes back to the review with only the nodes that changed under the write, as they read now, keeping the
-   * results of the rest for the next run. */
+  /** Goes back to the review with only the nodes that changed under the write, as they read now, and only the items
+   * they did not save, keeping the results of the rest for the next run. */
   const reviewChanged = () => {
     setChosen(new Set(changed.map((result) => result.node)))
     setCarried(results.filter((result) => result.outcome !== "changed"))
+    setSaved(savedItems(changed))
     setStep("review")
   }
 

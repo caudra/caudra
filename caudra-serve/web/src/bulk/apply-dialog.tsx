@@ -438,7 +438,7 @@ function PlannedRow({ row, read, replace }: { row: TargetRow; read: ReadyRead; r
 
 function AppliesBadge({ applies }: { applies: NodeResult["applies"] | null }) {
   if (applies === undefined || applies === null || applies === "now") return null
-  return <Badge variant="outline" className="text-muted-foreground">{APPLIES_LABELS[applies]}</Badge>
+  return <Badge variant="outline" className="text-muted-foreground" data-testid="bulk-apply-applies">{APPLIES_LABELS[applies]}</Badge>
 }
 
 function ItemPlan({ item, named, replace }: { item: ItemRead; named: boolean; replace: boolean }) {
@@ -518,6 +518,7 @@ function ResultRow({ result }: { result: NodeResult }) {
             <li key={item.key} className="flex flex-wrap gap-x-2" data-testid="bulk-apply-result-item" data-key={item.key} data-outcome={item.outcome}>
               <span className="font-medium break-all">{item.label}</span>
               <span className="text-muted-foreground">{OUTCOME_LABELS[item.outcome]}</span>
+              {result.applies === undefined && <AppliesBadge applies={item.applies} />}
               {item.reason && item.reason !== result.reason && <span className="basis-full text-muted-foreground">{item.reason}</span>}
             </li>
           ))}
