@@ -83,6 +83,9 @@ pub enum McpError {
     #[error("server {server}: {REFUSED_ACCESS}")]
     Refused { server: String },
 
+    #[error("server {server}: the hub that lends it is signed out of it; sign in to it on the hub")]
+    HubSignedOut { server: String },
+
     #[error("server {server} was taken back by the hub that lent it")]
     Withdrawn { server: String },
 
@@ -138,6 +141,7 @@ impl McpError {
             } => ToolFailure::InvalidInput,
             Self::OAuthRequired { .. }
             | Self::Refused { .. }
+            | Self::HubSignedOut { .. }
             | Self::Withdrawn { .. }
             | Self::HttpError {
                 status: HTTP_UNAUTHORIZED | HTTP_FORBIDDEN,

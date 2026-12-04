@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use caudra_providers::accounts::hub::LentMcpAuth;
 use event_listener::Event;
 use futures_lite::future;
 use serde_json::Value;
@@ -25,23 +26,30 @@ struct Revoked {
 }
 
 /// The lend of one server: its definition and the tenure the hub lent it
-/// in, as `binding` names them, and whether the hub took it back.
+/// in, as `binding` names them, how it signs in, and whether the hub took
+/// it back.
 #[derive(Clone)]
 pub struct Revocation {
     binding: Arc<str>,
+    auth: LentMcpAuth,
     state: Arc<Revoked>,
 }
 
 impl Revocation {
-    pub fn new(binding: &str) -> Self {
+    pub fn new(binding: &str, auth: LentMcpAuth) -> Self {
         Self {
             binding: Arc::from(binding),
+            auth,
             state: Arc::default(),
         }
     }
 
     pub fn binding(&self) -> &str {
         &self.binding
+    }
+
+    pub fn auth(&self) -> LentMcpAuth {
+        self.auth
     }
 
     /// Takes the lend back: every request through a transport it guards

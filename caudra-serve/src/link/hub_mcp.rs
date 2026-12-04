@@ -183,6 +183,8 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
     let definition = if [name, http.url.as_str()].into_iter().any(holds_reference) {
         Err(REFERENCE_KIND)
     } else {
+        let mut headers: Vec<String> = http.headers.into_keys().collect();
+        headers.sort_by_key(|header| header.to_ascii_lowercase());
         let server = HubMcpServer {
             version: HUB_MCP_VERSION,
             name: name.to_owned(),
@@ -190,6 +192,7 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
             timeout: server.timeout,
             auth,
             allow_private: http.allow_private,
+            headers,
             unknown: BTreeMap::new(),
         };
         match server.problem() {

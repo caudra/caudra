@@ -98,6 +98,11 @@ pub const MAX_HUB_MCP_SERVERS: usize = 8;
 /// The longest `timeout` a [`HubMcpServer`] may ask, in milliseconds, as
 /// `mcp.toml` bounds it.
 pub const MAX_HUB_MCP_TIMEOUT_MS: u64 = 300_000;
+/// The most headers a [`HubMcpServer`] signs in with.
+pub const MAX_HUB_MCP_HEADERS: usize = 16;
+pub const MAX_HUB_MCP_HEADER_NAME_CHARS: usize = 128;
+/// What an HTTP header name holds beside letters and digits.
+const HEADER_TOKEN_MARKS: &[u8] = b"!#$%&'*+-.^_`|~";
 /// The codes a node refuses a [`HubMcpServer`] with, beside
 /// [`REFUSED_VERSION`], [`REFUSED_BASE_URL`], [`REFUSED_DEFINITION`],
 /// [`REFUSED_NAME_TAKEN`] and [`REFUSED_TOO_MANY`].
@@ -686,7 +691,7 @@ pub struct RefusedEndpoint {
 /// What a lease is for: one of the hub's accounts or the key of one of its
 /// model endpoints, which `provider` and `account` name, or what one of its
 /// MCP servers signs in with, which `account` names.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseResource {
     #[default]
@@ -716,7 +721,9 @@ pub enum HubMcpAuth {
 /// alone. It holds no secret and no reference to a file or a variable.
 /// `timeout` is in milliseconds, and `allow_private` lets the node reach it
 /// at a loopback, private, or link-local address, or over plain HTTP.
-/// `unknown` holds each field this build does not read, which refuses it.
+/// `headers` names, in order, the headers whose values the hub leases for a
+/// server that signs in with [`HubMcpAuth::Headers`]. `unknown` holds each
+/// field this build does not read, which refuses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubMcpServer {
     pub version: u32,
@@ -726,6 +733,8 @@ pub struct HubMcpServer {
     pub auth: HubMcpAuth,
     #[serde(default)]
     pub allow_private: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<String>,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unknown: BTreeMap<String, Value>,
 }
@@ -733,12 +742,15 @@ pub struct HubMcpServer {
 impl HubMcpServer {
     /// The code a node refuses this definition with on its face, `None`
     /// when it is one this build reads: its own shape with no other field,
-    /// an MCP server name, a timeout `mcp.toml` takes, and an `http` or
-    /// `https` URL with no credentials, query, or fragment.
+    /// an MCP server name, a timeout `mcp.toml` takes, header names only for
+    /// a server that signs in with them, each a token named once in order,
+    /// and an `http` or `https` URL with no credentials, query, or fragment.
     pub fn problem(&self) -> Option<&'static str> {
         if self.version != HUB_MCP_VERSION {
             Some(REFUSED_VERSION)
-        } else if !self.unknown.is_empty() || !(1..=MAX_HUB_MCP_TIMEOUT_MS).contains(&self.timeout)
+        } else if !self.unknown.is_empty()
+            || !(1..=MAX_HUB_MCP_TIMEOUT_MS).contains(&self.timeout)
+            || !self.headers_take()
         {
             Some(REFUSED_DEFINITION)
         } else if McpServerName::new(&self.name).is_err() {
@@ -750,6 +762,26 @@ impl HubMcpServer {
         } else {
             None
         }
+    }
+
+    /// Whether `headers` are named for a server that signs in with them
+    /// alone, within bounds, each an HTTP token, ordered by its lowercase
+    /// form with none named twice.
+    fn headers_take(&self) -> bool {
+        let token = |name: &String| {
+            (1..=MAX_HUB_MCP_HEADER_NAME_CHARS).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || HEADER_TOKEN_MARKS.contains(&byte))
+        };
+        let signs_in_with_headers = self.auth == HubMcpAuth::Headers;
+        signs_in_with_headers != self.headers.is_empty()
+            && self.headers.len() <= MAX_HUB_MCP_HEADERS
+            && self.headers.iter().all(token)
+            && self
+                .headers
+                .windows(2)
+                .all(|pair| pair[0].to_ascii_lowercase() < pair[1].to_ascii_lowercase())
     }
 
     /// A digest of every field, which both ends compute alike, so a lease

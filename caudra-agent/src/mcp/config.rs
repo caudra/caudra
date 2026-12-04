@@ -230,9 +230,9 @@ pub struct McpConfig {
     pub sources: HashMap<String, McpConfigSource>,
     #[serde(skip)]
     pub project_root: Option<PathBuf>,
-    /// What binds each server the hub lends to its lend, by name.
+    /// The lend of each server the hub lends, by name.
     #[serde(skip)]
-    pub lent_bindings: HashMap<String, String>,
+    pub lent_bindings: HashMap<String, Revocation>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -844,9 +844,10 @@ pub(super) fn merge_lent(merged: &mut McpConfig, errors: &mut McpConfigErrors, l
         merged
             .sources
             .insert(server.name.clone(), McpConfigSource::Hub);
-        merged
-            .lent_bindings
-            .insert(server.name.clone(), server.definition);
+        merged.lent_bindings.insert(
+            server.name.clone(),
+            Revocation::new(&server.definition, server.auth),
+        );
         merged.mcp.insert(
             server.name,
             RawServerConfig {

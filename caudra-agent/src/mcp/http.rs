@@ -10,6 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use caudra_config::ProxyRoute;
 use caudra_config::client::{self, Body, HttpClient, Response as HttpResponse, TransportError};
+use caudra_providers::accounts::hub::{LentMcpCredential, LentMcpRefusal};
 use caudra_storage::auth::{McpServerName, load_mcp_auth};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, future};
@@ -23,9 +24,9 @@ use smol::Timer;
 use tracing::{debug, info, warn};
 use url::Url;
 
-use super::auth_source::{AccessToken, AuthSource};
+use super::auth_source::AuthSource;
 use super::call::{CallScope, CancelOnDrop, lock, with_progress_token};
-use super::config::HTTP_TRANSPORT;
+use super::config::{HTTP_TRANSPORT, McpServerStatus};
 use super::error::McpError;
 use super::inbound::{Inbound, Route};
 use super::listen::{self, backoff};
@@ -75,6 +76,7 @@ const NOTIFICATION_REJECTED: &str = "notification rejected";
 const LISTEN_REFUSED: &str = "server refused the GET stream";
 const LENT_WITH_AUTHORIZATION: &str =
     "a server that uses a lent token cannot also set an Authorization header";
+const LENT_HEADER_INVALID: &str = "a header the hub lent is not one HTTP takes";
 
 pub struct HttpTransport {
     shared: Arc<Shared>,
@@ -89,8 +91,8 @@ struct Shared {
     client: HttpClient,
     headers: HashMap<String, String>,
     resolved: Vec<IpAddr>,
-    auth: Mutex<Option<String>>,
-    /// Set once a lender was asked for its first token.
+    auth: Mutex<Option<Credential>>,
+    /// Set once a lender was asked for its first credential.
     lent_primed: OnceCell<()>,
     source: Option<AuthSource>,
     negotiated: Mutex<Negotiated>,
@@ -129,17 +131,57 @@ impl ParamHeader {
     }
 }
 
-/// What renewing the bearer token after a 401 came to.
+/// What a request signs in with: an `Authorization` header this process
+/// holds, or what a lender lent.
+#[derive(Clone, PartialEq, Eq)]
+enum Credential {
+    Own(String),
+    Lent(LentMcpCredential),
+}
+
+impl Credential {
+    /// The headers it sends, marked sensitive, or `None` when a lent one
+    /// is not a header HTTP takes.
+    fn headers(&self) -> Option<Vec<(HeaderName, HeaderValue)>> {
+        let sensitive = |value: &str| {
+            let mut value = HeaderValue::from_str(value).ok()?;
+            value.set_sensitive(true);
+            Some(value)
+        };
+        match self {
+            Self::Own(header) => Some(vec![(AUTHORIZATION, sensitive(header)?)]),
+            Self::Lent(LentMcpCredential::Bearer(token)) => {
+                Some(vec![(AUTHORIZATION, sensitive(&bearer(token))?)])
+            }
+            Self::Lent(LentMcpCredential::Headers(headers)) => headers
+                .iter()
+                .map(|(name, value)| Some((HeaderName::try_from(name).ok()?, sensitive(value)?)))
+                .collect(),
+        }
+    }
+}
+
+/// What renewing the credential after a 401 came to.
 enum Renewal {
-    Renewed(String),
+    Renewed(Credential),
     /// Nothing new to try, so the 401 stands.
     Unchanged,
     /// The lender would not renew it: the server stays refused.
-    Refused,
+    Refused(LentMcpRefusal),
 }
 
 fn bearer(access: &str) -> String {
     format!("{}{access}", oauth::BEARER_PREFIX)
+}
+
+/// The access token of `used`, an `Authorization` header this process holds.
+fn own_token(used: Option<&Credential>) -> Option<&str> {
+    match used? {
+        Credential::Own(header) => {
+            Some(header.strip_prefix(oauth::BEARER_PREFIX).unwrap_or(header))
+        }
+        Credential::Lent(_) => None,
+    }
 }
 
 /// The server picks both during initialize and the spec wants them echoed as
@@ -180,7 +222,8 @@ impl HttpTransport {
                 Some(bearer(&tokens.access))
             }),
             None => configured,
-        };
+        }
+        .map(Credential::Own);
 
         let parsed = Url::parse(url);
         let route = parsed
@@ -240,10 +283,20 @@ impl Shared {
 
     /// Refuses the server for good, which its status reports.
     fn refused(&self) -> McpError {
-        self.inbound.refuse();
+        self.inbound.refuse(McpServerStatus::Refused);
         McpError::Refused {
             server: self.server(),
         }
+    }
+
+    /// Refuses the server for good as the hub that lends it is signed out.
+    fn signed_out(&self) -> McpError {
+        let error = McpError::HubSignedOut {
+            server: self.server(),
+        };
+        self.inbound
+            .refuse(McpServerStatus::Failed(error.to_string()));
+        error
     }
 
     fn write_failed(&self, error: TransportError) -> McpError {
@@ -262,7 +315,7 @@ impl Shared {
         method: Method,
         body: Vec<u8>,
         negotiated: &Negotiated,
-        auth: Option<&str>,
+        auth: Option<&Credential>,
         mirrored: &[(HeaderName, HeaderValue)],
     ) -> Result<Request<Vec<u8>>, McpError> {
         let mut builder = Request::builder()
@@ -284,7 +337,12 @@ impl Shared {
         }
 
         if let Some(auth) = auth {
-            builder = builder.header(AUTHORIZATION, auth);
+            let headers = auth
+                .headers()
+                .ok_or_else(|| self.invalid(LENT_HEADER_INVALID))?;
+            for (name, value) in headers {
+                builder = builder.header(name, value);
+            }
         }
 
         for (k, v) in &self.headers {
@@ -644,15 +702,15 @@ impl Shared {
             .await
     }
 
-    /// The bearer header to send. A lender is asked for its first token off
-    /// the async runtime, before the first request.
-    async fn current_auth(&self) -> Option<String> {
+    /// What to sign in with. A lender is asked for its first credential
+    /// off the async runtime, before the first request.
+    async fn current_auth(&self) -> Option<Credential> {
         self.lent_primed
             .get_or_init(|| async {
                 if let Some(AuthSource::Lent(lender)) = &self.source {
                     let lender = Arc::clone(lender);
-                    if let Some(token) = smol::unblock(move || lender.current()).await {
-                        *self.auth.lock().await = Some(bearer(token.secret()));
+                    if let Some(lent) = smol::unblock(move || lender.current()).await {
+                        *self.auth.lock().await = Some(Credential::Lent(lent));
                     }
                 }
             })
@@ -667,13 +725,13 @@ impl Shared {
     async fn send_authorized(
         &self,
         renewed: &mut bool,
-        build: impl Fn(Option<&str>) -> Result<Request<Vec<u8>>, McpError>,
+        build: impl Fn(Option<&Credential>) -> Result<Request<Vec<u8>>, McpError>,
     ) -> Result<HttpResponse, McpError> {
         let mut auth = self.current_auth().await;
         loop {
             let response = self
                 .client
-                .send(build(auth.as_deref())?)
+                .send(build(auth.as_ref())?)
                 .await
                 .map_err(|e| self.write_failed(e))?;
             if response.status() != StatusCode::UNAUTHORIZED {
@@ -682,46 +740,45 @@ impl Shared {
             if *renewed {
                 return Err(self.refused());
             }
-            match self.renewed_auth(auth.as_deref()).await {
-                Renewal::Renewed(header) => {
-                    auth = Some(header);
+            match self.renewed_auth(auth.as_ref()).await {
+                Renewal::Renewed(renewal) => {
+                    auth = Some(renewal);
                     *renewed = true;
                 }
-                Renewal::Refused => return Err(self.refused()),
+                Renewal::Refused(LentMcpRefusal::SignedOut) => return Err(self.signed_out()),
+                Renewal::Refused(LentMcpRefusal::Refused(_)) => return Err(self.refused()),
                 Renewal::Unchanged => return Ok(response),
             }
         }
     }
 
-    /// Single-flight token renewal after a 401. Holds the `auth` lock across
-    /// the renewal so concurrent callers park instead of racing the (rotating)
+    /// Single-flight renewal after a 401. Holds the `auth` lock across the
+    /// renewal so concurrent callers park instead of racing the (rotating)
     /// refresh token. If the held value no longer matches the one the failed
     /// request used, another caller already renewed it: reuse it.
-    async fn renewed_auth(&self, used: Option<&str>) -> Renewal {
+    async fn renewed_auth(&self, used: Option<&Credential>) -> Renewal {
         let Some(source) = &self.source else {
             return Renewal::Unchanged;
         };
         let mut guard = self.auth.lock().await;
 
-        if guard.as_deref() != used {
+        if guard.as_ref() != used {
             return guard.clone().map_or(Renewal::Unchanged, Renewal::Renewed);
         }
 
-        let rejected =
-            used.map(|header| header.strip_prefix(oauth::BEARER_PREFIX).unwrap_or(header));
-        let access = match source {
+        let renewed = match source {
             AuthSource::Stored(storage) => match oauth::silent_refresh(
                 storage,
                 &self.name,
                 &self.url,
                 Some(&self.resolved),
-                rejected,
+                own_token(used),
             )
             .await
             {
                 Ok(data) => data
                     .and_then(|data| data.tokens)
-                    .map(|tokens| tokens.access),
+                    .map(|tokens| Credential::Own(bearer(&tokens.access))),
                 Err(e) => {
                     warn!(server = %self.name, error = %e, "MCP OAuth token refresh failed");
                     None
@@ -729,23 +786,25 @@ impl Shared {
             },
             AuthSource::Lent(lender) => {
                 let lender = Arc::clone(lender);
-                let rejected = rejected.map(|token| AccessToken::new(token.to_owned()));
+                let rejected = match used {
+                    Some(Credential::Lent(lent)) => Some(lent.clone()),
+                    _ => None,
+                };
                 match smol::unblock(move || lender.renew(rejected.as_ref())).await {
-                    Ok(token) => Some(token.secret().to_owned()),
+                    Ok(lent) => Some(Credential::Lent(lent)),
                     Err(refusal) => {
-                        warn!(server = %self.name, %refusal, "lent MCP token was not renewed");
-                        return Renewal::Refused;
+                        warn!(server = %self.name, %refusal, "lent MCP credential was not renewed");
+                        return Renewal::Refused(refusal);
                     }
                 }
             }
         };
-        let Some(access) = access else {
+        let Some(renewed) = renewed else {
             return Renewal::Unchanged;
         };
-        let header = bearer(&access);
-        *guard = Some(header.clone());
-        info!(server = %self.name, "MCP OAuth token renewed after 401");
-        Renewal::Renewed(header)
+        *guard = Some(renewed.clone());
+        info!(server = %self.name, "MCP credential renewed after 401");
+        Renewal::Renewed(renewed)
     }
 
     /// Keeps the GET stream open for as long as the transport lives,
@@ -764,7 +823,7 @@ impl Shared {
                     debug!(server = %self.name, "MCP server offers no GET stream");
                     return;
                 }
-                Err(McpError::Refused { .. }) => {
+                Err(McpError::Refused { .. } | McpError::HubSignedOut { .. }) => {
                     debug!(server = %self.name, "MCP GET stream refused");
                     return;
                 }
@@ -861,13 +920,9 @@ impl McpTransport for HttpTransport {
             }
 
             let auth = shared.auth.lock().await.clone();
-            let Ok(req) = shared.build_request(
-                Method::DELETE,
-                Vec::new(),
-                &negotiated,
-                auth.as_deref(),
-                &[],
-            ) else {
+            let Ok(req) =
+                shared.build_request(Method::DELETE, Vec::new(), &negotiated, auth.as_ref(), &[])
+            else {
                 return;
             };
 
@@ -1086,6 +1141,7 @@ mod tests {
 
     use caudra_storage::StateDir;
     use caudra_storage::auth::{McpAuthData, McpServerName, OAuthTokens, save_mcp_auth};
+    use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader as StdBufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::atomic::AtomicUsize;
@@ -1093,7 +1149,7 @@ mod tests {
     use std::thread;
 
     use crate::mcp::McpToolMeta;
-    use crate::mcp::auth_source::{LentRefusal, TokenLender};
+    use crate::mcp::auth_source::TokenLender;
     use crate::mcp::era::{self, ProtocolEra};
     use crate::mcp::inbound::{ListKind, NOTIFICATIONS_KEY};
     use crate::mcp::protocol::{
@@ -1136,6 +1192,7 @@ mod tests {
     const LENT_TOKEN: &str = "lent-token";
     const RENEWED_TOKEN: &str = "renewed-token";
     const LENDER_REFUSED: &str = "the hub ended the lease";
+    const LENT_HEADER: &str = "x-lent-key";
     const SESSION: &str = "s1";
     const RENEWED_SESSION: &str = "s2";
     const EVENT_ID: &str = "42";
@@ -1476,7 +1533,13 @@ mod tests {
 
         let req = transport
             .shared
-            .build_request(Method::POST, Vec::new(), &negotiated, Some(OLD_BEARER), &[])
+            .build_request(
+                Method::POST,
+                Vec::new(),
+                &negotiated,
+                Some(&Credential::Own(OLD_BEARER.into())),
+                &[],
+            )
             .unwrap();
 
         let headers = req.headers();
@@ -1687,21 +1750,31 @@ mod tests {
     }
 
     struct FakeLender {
-        renewed: Option<&'static str>,
-        rejected: SyncMutex<Vec<Option<String>>>,
+        current: LentMcpCredential,
+        renewed: Result<LentMcpCredential, LentMcpRefusal>,
+        rejected: SyncMutex<Vec<Option<LentMcpCredential>>>,
     }
 
     impl TokenLender for FakeLender {
-        fn current(&self) -> Option<AccessToken> {
-            Some(AccessToken::new(LENT_TOKEN.into()))
+        fn current(&self) -> Option<LentMcpCredential> {
+            Some(self.current.clone())
         }
 
-        fn renew(&self, rejected: Option<&AccessToken>) -> Result<AccessToken, LentRefusal> {
-            lock(&self.rejected).push(rejected.map(|token| token.secret().to_owned()));
-            self.renewed
-                .map(|token| AccessToken::new(token.into()))
-                .ok_or_else(|| LentRefusal(LENDER_REFUSED.into()))
+        fn renew(
+            &self,
+            rejected: Option<&LentMcpCredential>,
+        ) -> Result<LentMcpCredential, LentMcpRefusal> {
+            lock(&self.rejected).push(rejected.cloned());
+            self.renewed.clone()
         }
+    }
+
+    fn lent_bearer(token: &str) -> LentMcpCredential {
+        LentMcpCredential::Bearer(token.into())
+    }
+
+    fn lent_headers(value: &str) -> LentMcpCredential {
+        LentMcpCredential::Headers(BTreeMap::from([(LENT_HEADER.into(), value.into())]))
     }
 
     fn lent_transport(
@@ -1709,7 +1782,24 @@ mod tests {
         headers: HashMap<String, String>,
         renewed: Option<&'static str>,
     ) -> (Result<HttpTransport, McpError>, Arc<FakeLender>) {
+        lending(
+            url,
+            headers,
+            lent_bearer(LENT_TOKEN),
+            renewed
+                .map(lent_bearer)
+                .ok_or_else(|| LentMcpRefusal::Refused(LENDER_REFUSED.into())),
+        )
+    }
+
+    fn lending(
+        url: &str,
+        headers: HashMap<String, String>,
+        current: LentMcpCredential,
+        renewed: Result<LentMcpCredential, LentMcpRefusal>,
+    ) -> (Result<HttpTransport, McpError>, Arc<FakeLender>) {
         let lender = Arc::new(FakeLender {
+            current,
             renewed,
             rejected: SyncMutex::default(),
         });
@@ -1756,7 +1846,80 @@ mod tests {
             }
         }
         assert_eq!(hits.load(Ordering::SeqCst), requests);
-        assert_eq!(*lock(&lender.rejected), [Some(LENT_TOKEN.to_owned())]);
+        assert_eq!(*lock(&lender.rejected), [Some(lent_bearer(LENT_TOKEN))]);
+    }
+
+    /// Lent header values go out as the server's own headers, marked
+    /// sensitive, and a 401 renews them once, naming the values turned away.
+    #[test_case(true,  true  ; "renewed_values_accepted")]
+    #[test_case(false, false ; "renewed_values_turned_away")]
+    fn lent_headers_are_sent_and_renewed_once_on_401(server_takes_renewed: bool, succeeds: bool) {
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
+        let saw = Arc::clone(&seen);
+        let base = spawn_server(move |_| {
+            move |req: &Req| {
+                let value = req.headers.get(LENT_HEADER).cloned();
+                lock(&saw).push(value.clone());
+                match value.as_deref() {
+                    Some(RENEWED_TOKEN) if server_takes_renewed => (200, rpc_ok(req.id())),
+                    _ => (401, String::new()),
+                }
+            }
+        });
+        let (transport, lender) = lending(
+            &format!("{base}/mcp"),
+            HashMap::new(),
+            lent_headers(LENT_TOKEN),
+            Ok(lent_headers(RENEWED_TOKEN)),
+        );
+        let transport = transport.unwrap();
+        let negotiated = Negotiated::default();
+        let built = transport
+            .shared
+            .build_request(
+                Method::POST,
+                Vec::new(),
+                &negotiated,
+                Some(&Credential::Lent(lent_headers(LENT_TOKEN))),
+                &[],
+            )
+            .unwrap();
+
+        let result = send(&transport, TOOLS_LIST_METHOD);
+
+        assert_eq!(result.is_ok(), succeeds, "{result:?}");
+        assert!(built.headers()[LENT_HEADER].is_sensitive());
+        assert_eq!(
+            *lock(&seen),
+            [Some(LENT_TOKEN.to_owned()), Some(RENEWED_TOKEN.to_owned())]
+        );
+        assert_eq!(*lock(&lender.rejected), [Some(lent_headers(LENT_TOKEN))]);
+    }
+
+    /// A lender whose hub is signed out of the server refuses it for good
+    /// with a status that says so, rather than as a sign-in the server
+    /// turned away.
+    #[test]
+    fn a_hub_signed_out_of_a_lent_server_refuses_it_as_signed_out() {
+        let base = spawn_server(|_| |_req: &Req| (401, String::new()));
+        let (transport, _) = lending(
+            &format!("{base}/mcp"),
+            HashMap::new(),
+            lent_bearer(LENT_TOKEN),
+            Err(LentMcpRefusal::SignedOut),
+        );
+        let transport = transport.unwrap();
+        let refusals = transport.shared.inbound.refusals();
+
+        let result = send(&transport, TOOLS_LIST_METHOD);
+
+        let Err(error @ McpError::HubSignedOut { .. }) = result else {
+            panic!("expected the hub signed out, got {result:?}");
+        };
+        assert_eq!(
+            refusals.try_recv(),
+            Ok(McpServerStatus::Failed(error.to_string()))
+        );
     }
 
     #[test]
@@ -1810,7 +1973,7 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert_eq!(*lock(&lender.rejected), [Some(LENT_TOKEN.to_owned())]);
+        assert_eq!(*lock(&lender.rejected), [Some(lent_bearer(LENT_TOKEN))]);
         assert!(refusals.try_recv().is_ok());
     }
 
