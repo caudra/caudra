@@ -1595,7 +1595,8 @@ pub(super) fn listed_pages(pages: &[usize]) -> String {
     }
 }
 
-fn write(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+/// Writes `bytes` to `path` once it still leads where it led when asked for.
+pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
     let failed = |why: String| {
         ToolError::new(
             ToolFailure::Other,

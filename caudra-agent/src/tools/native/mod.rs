@@ -15,6 +15,7 @@ pub mod browser;
 pub mod code;
 pub mod docs;
 pub mod drawing;
+mod drawing_export;
 pub mod graph;
 pub mod html_render;
 pub mod image_generate;

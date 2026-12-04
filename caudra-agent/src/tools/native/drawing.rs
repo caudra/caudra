@@ -14,6 +14,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use caudra_browser::render::Theme;
 use caudra_files::fs::read::{SaveError, replace_snapshot};
 use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
 use caudra_storage::paths::incremental_canonicalize;
@@ -35,6 +36,10 @@ use crate::media_diff::MediaKind;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
+};
+use crate::tools::native::drawing_export::{
+    DeckCall, EXPORT_ACTION, FORMAT_FIELD, FORMATS, NOTES_FIELD, RENDER_ACTION, SLIDES_FIELD,
+    STEP_FIELD, STEPS_FIELD, THEME_FIELD, TO_FIELD,
 };
 use crate::tools::native::media_diff_call::{self, DiffCall};
 use crate::tools::registry::{
@@ -99,7 +104,7 @@ impl Tool for DrawingTool {
         let actions: Vec<&str> = DrawingAction::ALL
             .iter()
             .map(|action| action.name())
-            .chain([media_diff_call::ACTION])
+            .chain([media_diff_call::ACTION, RENDER_ACTION, EXPORT_ACTION])
             .collect();
         json!({"type": "object", "properties": {
             ACTION_FIELD: {"type": "string", "enum": actions},
@@ -111,6 +116,13 @@ impl Tool for DrawingTool {
             ID_FIELD: {"type": "string", "description": "For update: the element"},
             PROPS_FIELD: {"type": "object", "description": "For update: the fields to change"},
             media_diff_call::AGAINST_FIELD: {"description": "For diff: another .excalidraw file, a branch, tag or commit id, or a version an earlier call returned"},
+            SLIDES_FIELD: {"type": "array", "items": {"type": "integer"}, "description": "For render and export: the slides by their number in Present"},
+            STEP_FIELD: {"type": "integer", "description": "For render: the step each slide shows"},
+            STEPS_FIELD: {"type": "boolean", "description": "For export: a page per step"},
+            NOTES_FIELD: {"type": "boolean", "description": "For export: a handout with each slide's notes"},
+            THEME_FIELD: {"type": "string", "enum": [Theme::Light.name(), Theme::Dark.name()], "description": "For render and export: the theme"},
+            TO_FIELD: {"type": "string", "description": "For export: the .pdf or .png file, or a folder for PNGs"},
+            FORMAT_FIELD: {"type": "string", "enum": FORMATS, "description": "For export: pdf or png"},
         }, "required": [ACTION_FIELD, PATH_FIELD], "additionalProperties": false})
     }
 
@@ -127,12 +139,17 @@ impl Tool for DrawingTool {
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        if input.get(ACTION_FIELD).and_then(Value::as_str) == Some(media_diff_call::ACTION) {
-            let path = required(input, PATH_FIELD)?;
-            return DiffCall::parse(MediaKind::Drawing, path, input)
-                .map(|call| Box::new(call) as Box<dyn ToolInvocation>);
+        match input.get(ACTION_FIELD).and_then(Value::as_str) {
+            Some(media_diff_call::ACTION) => {
+                let path = required(input, PATH_FIELD)?;
+                DiffCall::parse(MediaKind::Drawing, path, input)
+                    .map(|call| Box::new(call) as Box<dyn ToolInvocation>)
+            }
+            Some(action @ (RENDER_ACTION | EXPORT_ACTION)) => {
+                DeckCall::parse(input, action).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
+            }
+            _ => DrawingCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>),
         }
-        DrawingCall::parse(input).map(|call| Box::new(call) as Box<dyn ToolInvocation>)
     }
 }
 
@@ -182,7 +199,10 @@ fn invalid(message: impl Into<String>) -> ParseError {
 }
 
 /// The input's `name` field, or `None` when it is absent or null.
-fn field<T: DeserializeOwned>(input: &Value, name: &str) -> Result<Option<T>, ParseError> {
+pub(super) fn field<T: DeserializeOwned>(
+    input: &Value,
+    name: &str,
+) -> Result<Option<T>, ParseError> {
     match input.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => T::deserialize(value)
@@ -191,7 +211,7 @@ fn field<T: DeserializeOwned>(input: &Value, name: &str) -> Result<Option<T>, Pa
     }
 }
 
-fn required<T: DeserializeOwned>(input: &Value, name: &str) -> Result<T, ParseError> {
+pub(super) fn required<T: DeserializeOwned>(input: &Value, name: &str) -> Result<T, ParseError> {
     field(input, name)?.ok_or_else(|| invalid(format!("{name} is required")))
 }
 
@@ -266,7 +286,11 @@ pub(super) fn tool_error(error: DrawingError) -> ToolError {
 /// The canonical path of the drawing a call naming `raw` from `cwd` works on, every link and `..`
 /// resolved, which permissions, versions, reads and writes all use: an existing file's own path,
 /// or for a drawing `create` makes, its folder's with the name appended.
-fn locate(raw: &str, cwd: &Path, action: DrawingAction) -> Result<PathBuf, DrawingError> {
+pub(super) fn locate(
+    raw: &str,
+    cwd: &Path,
+    action: DrawingAction,
+) -> Result<PathBuf, DrawingError> {
     let named = resolve_path(raw, cwd).map_err(DrawingError::Path)?;
     let path = incremental_canonicalize(Path::new(&named))
         .ok_or_else(|| DrawingError::Path(format!("{named} cannot be resolved")))?;
