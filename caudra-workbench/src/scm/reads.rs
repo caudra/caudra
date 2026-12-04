@@ -412,6 +412,11 @@ impl ScmReads {
         self.graph.pending
     }
 
+    /// Stops the read of the commit graph and forgets what it would answer.
+    pub(crate) fn cancel_graph(&mut self) {
+        self.graph.cancel();
+    }
+
     /// Stops every read and forgets what they would answer, without waiting for them.
     pub(crate) fn cancel(&mut self) {
         self.status.cancel();

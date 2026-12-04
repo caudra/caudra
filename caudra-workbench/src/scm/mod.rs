@@ -569,7 +569,17 @@ impl Scm {
         }
         self.view.source = source;
         self.history = History::default();
+        self.stop_graph_reads();
         self.refresh();
+    }
+
+    /// Stops the graph's read and the pages a search seeks, so nothing either would answer lands
+    /// once the graph closed or walks another history.
+    fn stop_graph_reads(&mut self) {
+        self.reads.cancel_graph();
+        if let Some(search) = &mut self.view.search {
+            search.seeking = None;
+        }
     }
 
     /// The local branches the graph can walk on their own, as its last read
@@ -948,6 +958,9 @@ impl Scm {
         self.sections[section.index()].collapsed = collapsed;
         if collapsed && self.cursor.section == section {
             self.cursor.row = None;
+        }
+        if collapsed && section == Section::Graph && !was_collapsed {
+            self.stop_graph_reads();
         }
         // The log is only walked while the graph is open, so opening it is the
         // moment that walk has to happen.
@@ -2184,6 +2197,8 @@ mod tests {
     const CURSOR_MOVED: &str = "the cursor must stay where the reader left it";
     const STALE_LISTED: &str = "the lists must show the newest status that landed";
     const GRAPH_LANDED_EARLY: &str = "the graph must keep what it showed until its walk lands";
+    const DROPPED_READ_LANDED: &str =
+        "a graph read dropped when the graph closed or changed its history landed";
     const ONE: &str = "one";
     const TWO: &str = "two";
     const NO_MESSAGE: &str = "the commit does not say what its message says";
@@ -3218,6 +3233,26 @@ mod tests {
         assert!(!scm.reads_mut().is_graph_pending());
     }
 
+    /// Closing the graph while its walk runs drops the walk: what it read never lands.
+    #[test]
+    fn closing_the_graph_drops_its_walk() {
+        let (dir, mut scm) = read_by_hand();
+        let repo = gix::open(dir.path()).expect("a repository");
+        let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
+        let head = repo.head_id().expect("a commit").detach();
+        repo.commit_as(signature(), signature(), "HEAD", TWO, tree, [head])
+            .expect("a commit");
+        scm.refresh();
+
+        scm.set_collapsed(Section::Graph, true);
+        scm.reads_mut().finish_next();
+        scm.reads_mut().finish_next();
+
+        assert!(!scm.land_graph(), "{DROPPED_READ_LANDED}");
+        assert_eq!(scm.log().len(), 1, "{DROPPED_READ_LANDED}");
+        assert!(!scm.reads_mut().is_graph_pending());
+    }
+
     fn signature() -> SignatureRef<'static> {
         SignatureRef {
             name: "Workbench Test".into(),
@@ -3361,6 +3396,31 @@ mod tests {
 
         assert_eq!(scm.log().len(), PAGED_COMMITS, "{WRONG_PAGES}");
         assert_eq!(selected_summary(&scm), Some(oldest), "{FOUND}");
+    }
+
+    /// Closing the graph, or walking another history, while a search reads pages for a match
+    /// drops the page read and the search's seeking: once the graph is read again, only its first
+    /// page is, and the cursor stays off the match.
+    #[test_case(|scm| scm.set_collapsed(Section::Graph, true) ; "closing_the_graph")]
+    #[test_case(|scm| scm.set_source(HistorySource::all()) ; "walking_another_history")]
+    fn a_search_seeks_no_further_once_its_history_changed(change: fn(&mut Scm)) {
+        let (dir, _) = committed((0..PAGED_COMMITS).map(|index| format!("{PAGED_MESSAGE}{index}")));
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        *scm.reads_mut() = ScmReads::manual();
+        let oldest = format!("{PAGED_MESSAGE}0");
+        assert!(!scm.search(&oldest), "{FOUND}");
+
+        change(&mut scm);
+        assert!(!scm.land_graph(), "{DROPPED_READ_LANDED}");
+        scm.set_collapsed(Section::Graph, false);
+        while scm.reads_mut().is_graph_pending() {
+            scm.reads_mut().finish_next();
+            scm.land_graph();
+        }
+
+        assert_eq!(scm.log().len(), GRAPH_PAGE, "{WRONG_PAGES}");
+        assert_ne!(selected_summary(&scm), Some(oldest), "{FOUND}");
     }
 
     #[test]
