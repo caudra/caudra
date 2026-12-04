@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
 
-use crate::fs::tree::GitMark;
+use crate::scm::engine::{Checked, Engine, Pending};
 use crate::scm::repo::{
     Commit, ID_LENGTH, Operation, RefTarget, Refs, Repo, ScmError, configured_globally,
     split_remote_branch, valid_branch_name, valid_tag_name,
@@ -613,22 +613,15 @@ pub fn commit(
     {
         return Err(OpsError::MessageRequired);
     }
-    let changes = repo.status()?;
-    if changes
-        .iter()
-        .any(|change| change.mark == GitMark::Conflicted)
-    {
+    let pending = pending(repo)?;
+    if pending.conflicted {
         return Err(OpsError::Unresolved);
     }
     if request.amend {
-        if repo.head_commit()?.is_none() {
+        if repo.head_id()?.is_none() {
             return Err(OpsError::NothingToAmend);
         }
-    } else if !changes
-        .iter()
-        .any(|change| change.staged || (request.all && change.mark != GitMark::Untracked))
-        && !repo.merging()?
-    {
+    } else if !(pending.staged || (request.all && pending.tracked)) && !repo.merging()? {
         return Err(if request.all {
             OpsError::NothingTracked
         } else {
@@ -784,7 +777,7 @@ pub fn publish(
     if pointed.as_ref().is_some_and(|url| !urls.contains(url)) {
         return Err(OpsError::RemoteTaken(request.remote));
     }
-    let empty = repo.head_commit()?.is_none();
+    let empty = repo.head_id()?.is_none();
     let mut failures = Vec::new();
     for url in urls {
         let verb = match &pointed {
@@ -892,10 +885,7 @@ pub fn switch(
     request: SwitchRequest,
 ) -> Result<GitOutput, OpsError> {
     if let Some(subject) = &request.refuse_dirty
-        && repo
-            .status()?
-            .iter()
-            .any(|change| change.mark != GitMark::Untracked)
+        && pending(repo)?.tracked
     {
         return Err(OpsError::Uncommitted(
             subject
@@ -1131,7 +1121,7 @@ pub fn merge(
         return Err(OpsError::InProgress(operation));
     }
     let current = current_branch(repo)?;
-    let head = repo.head_commit()?.map(|head| head.id);
+    let head = repo.head_id()?;
     if head
         .as_ref()
         .is_some_and(|head| head.len() != request.expected_head.len())
@@ -1174,10 +1164,12 @@ fn merge_name(name: Option<String>) -> Result<Option<String>, OpsError> {
 }
 
 fn conflicted(repo: &Repo) -> Result<bool, OpsError> {
-    Ok(repo
-        .status()?
-        .iter()
-        .any(|change| change.mark == GitMark::Conflicted))
+    Ok(pending(repo)?.conflicted)
+}
+
+/// What the whole status of `repo` holds, read in the git engine.
+fn pending(repo: &Repo) -> Result<Pending, ScmError> {
+    Engine::current().pending(&Checked::worktree(repo)?, &|| false)
 }
 
 /// Aborts the merge, cherry-pick, revert or rebase under way, which puts
@@ -1254,6 +1246,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::scm::engine::MAX_STATUS_CHANGES;
 
     const FILE: &str = "tracked.txt";
     const FIRST: &str = "first";
@@ -1538,6 +1531,36 @@ mod tests {
         let chosen = remote_for(&repo, asked);
 
         assert_eq!(chosen.as_deref().map_err(OpsError::refusal), expected,);
+    }
+
+    /// Untracked files past [`MAX_STATUS_CHANGES`], each listed before [`FILE`].
+    fn crowd(root: &Path) {
+        for index in 0..=MAX_STATUS_CHANGES {
+            fs::write(root.join(format!("a{index:05}")), FIRST).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tracked_change_past_the_status_cap_is_committed() {
+        let (tmp, repo) = repository();
+        crowd(tmp.path());
+        fs::write(tmp.path().join(FILE), SECOND).unwrap();
+
+        commit(&repo, &Recording::default(), tracked(SECOND)).unwrap();
+
+        assert_eq!(run_git(tmp.path(), &["log", "-1", "--format=%s"]), SECOND);
+    }
+
+    #[test]
+    fn a_conflict_past_the_status_cap_refuses_a_commit() {
+        let (tmp, repo) = repository();
+        crowd(tmp.path());
+        repo.record_conflict(FILE, [Some(FIRST), Some(SECOND), Some(TAG)])
+            .unwrap();
+
+        let error = commit(&repo, &Recording::default(), tracked(SECOND)).unwrap_err();
+
+        assert!(matches!(error, OpsError::Unresolved), "{error}");
     }
 
     #[test]

@@ -994,6 +994,14 @@ impl Repo {
         commit_of(&repo, head.detach()).map(Some)
     }
 
+    /// The id `HEAD` points at as its refs name it, never peeled, so no object is read; `None`
+    /// before the first commit.
+    pub fn head_id(&self) -> Result<Option<String>, ScmError> {
+        let repo = self.open()?;
+        let head = repo.head().map_err(read_error)?;
+        Ok(head.id().map(|id| id.to_string()))
+    }
+
     /// Whether a merge is under way, which a commit concludes even when it
     /// records no change against `HEAD`.
     pub fn merging(&self) -> Result<bool, ScmError> {
