@@ -122,7 +122,7 @@ impl Tool for DrawingTool {
             NOTES_FIELD: {"type": "boolean", "description": "For export: a handout with each slide's notes"},
             THEME_FIELD: {"type": "string", "enum": [Theme::Light.name(), Theme::Dark.name()], "description": "For render and export: the theme"},
             TO_FIELD: {"type": "string", "description": "For export: the .pdf or .png file, or a folder for PNGs"},
-            FORMAT_FIELD: {"type": "string", "enum": FORMATS, "description": "For export: pdf or png"},
+            FORMAT_FIELD: {"type": "string", "enum": FORMATS, "description": "For export: pdf or png, else what `to` names"},
         }, "required": [ACTION_FIELD, PATH_FIELD], "additionalProperties": false})
     }
 

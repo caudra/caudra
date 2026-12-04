@@ -5,9 +5,10 @@
 //! receives once the export named them, and checks each path again as it writes it.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::slice::from_ref;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -51,9 +52,15 @@ const PDF_EXTENSION: &str = "pdf";
 const PNG_EXTENSION: &str = "png";
 /// What `format` takes, which also names each format's file extension.
 pub(super) const FORMATS: [&str; 2] = [PDF_EXTENSION, PNG_EXTENSION];
-pub(super) const TOO_MANY_RENDERED: &str =
-    "render draws at most 20 slides a call; name the ones to draw with `slides`";
+pub(super) static TOO_MANY_RENDERED: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "render draws at most {MAX_RENDERED} slides a call; name the ones to draw with `slides`"
+    )
+});
 pub(super) const PDF_GOES_TO_PDF: &str = "a PDF export needs `to` to name a `.pdf` file";
+pub(super) const FORMAT_DISAGREES: &str =
+    "`format` names one format and the extension of `to` another";
+pub(super) const UNKNOWN_DESTINATION: &str = "`to` names neither a `.pdf` nor a `.png` file; end a folder for PNGs with `/`, or give `format`";
 pub(super) const ONE_PNG: &str = "`to` names one `.png` file, and the export holds more than one page; name a folder for the pages instead";
 pub(super) const TO_IS_THE_DRAWING: &str = "`to` names the drawing itself";
 const NO_LOCAL_SCRATCH: &str = "drawing.render saves to this machine's scratch directory, and this session's tools run on another machine";
@@ -61,6 +68,8 @@ const NO_EXPORT: &str = "the browser answered without the export";
 const NOT_TEXT: &str = "the drawing is not UTF-8 text";
 const WRITE_REFUSED: &str = "writing the export was refused";
 const RENDER_FAILED: &str = "saving a slide's PNG failed";
+const NO_SLIDES: &str = "has no slides to export";
+const RENDERS_NOT_A_FOLDER: &str = "it is a link or a file rather than a folder";
 
 /// Where an export goes: the one file `to` names, or a folder that takes a PNG per page, named as
 /// [`ExportedPage::png_name`] names it.
@@ -70,10 +79,23 @@ enum Destination {
     Folder(PathBuf),
 }
 
+/// What `to` names, as far as its spelling and the file system tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Named {
+    Pdf,
+    Png,
+    Folder,
+    Other,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Kind {
     Render,
-    Export { raw_to: String },
+    /// An export to `raw_to`, in `format` when the call named one.
+    Export {
+        raw_to: String,
+        format: Option<ExportFormat>,
+    },
 }
 
 pub(super) struct DeckCall {
@@ -95,6 +117,8 @@ struct Rendered {
     path: PathBuf,
     width: u32,
     height: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<String>,
 }
 
 fn invalid(message: &str) -> ParseError {
@@ -114,7 +138,7 @@ impl DeckCall {
                     .as_ref()
                     .is_some_and(|slides| slides.len() > MAX_RENDERED)
                 {
-                    return Err(invalid(TOO_MANY_RENDERED));
+                    return Err(invalid(&TOO_MANY_RENDERED));
                 }
                 let options = ExportOptions {
                     slides,
@@ -127,6 +151,8 @@ impl DeckCall {
             }
             _ => {
                 let handout = field::<bool>(input, NOTES_FIELD)?.unwrap_or_default();
+                let raw_to: String = required(input, TO_FIELD)?;
+                let format: Option<ExportFormat> = field(input, FORMAT_FIELD)?;
                 let options = ExportOptions {
                     slides,
                     steps: field(input, STEPS_FIELD)?.unwrap_or_default(),
@@ -136,10 +162,9 @@ impl DeckCall {
                         true => Notes::Handout,
                         false => Notes::None,
                     },
-                    format: field(input, FORMAT_FIELD)?.unwrap_or_default(),
+                    format: format.unwrap_or_else(|| format_named(&raw_to)),
                 };
-                let raw_to = required(input, TO_FIELD)?;
-                (Kind::Export { raw_to }, options)
+                (Kind::Export { raw_to, format }, options)
             }
         };
         Ok(Self {
@@ -172,10 +197,12 @@ impl DeckCall {
         let to = match (&self.kind, self.to.get()) {
             (Kind::Render, _) => None,
             (Kind::Export { .. }, Some(to)) => Some(to),
-            (Kind::Export { raw_to }, None) => {
+            (Kind::Export { raw_to, format }, None) => {
                 let named = resolve_path(raw_to, &ctx.permissions.project_cwd())
                     .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
-                let to = destination(canonical(&named)?, self.options.format, path)?;
+                let named = canonical(&named)?;
+                let kind = named_kind(raw_to, &named);
+                let to = destination(named, kind, self.options.format, format.is_some(), path)?;
                 Some(self.to.get_or_init(|| to))
             }
         };
@@ -199,20 +226,28 @@ impl DeckCall {
         let exported: Exported = serde_json::from_value(answer)
             .map_err(|error| ToolError::new(ToolFailure::Other, format!("{NO_EXPORT}: {error}")))?;
         let cwd = ctx.permissions.project_cwd();
+        let shown = relative_path(&path.to_string_lossy(), &cwd);
+        if exported.pages.is_empty() {
+            return Err(ToolError::new(
+                ToolFailure::InvalidInput,
+                format!("{shown} {NO_SLIDES}"),
+            ));
+        }
         match to {
             None => {
                 let scratch = scratch::local_dir()
                     .ok_or_else(|| ToolError::new(ToolFailure::Other, NO_LOCAL_SCRATCH))?;
-                let folder = scratch.join(RENDERS_DIRECTORY);
                 let theme = self.options.theme;
                 let rendered =
-                    smol::unblock(move || save_renders(&exported, &folder, &path, theme)).await?;
+                    smol::unblock(move || save_renders(&exported, &scratch, &path, theme)).await?;
                 Ok((rendered_output(&rendered), json!(rendered), Vec::new()))
             }
             Some(to) => {
                 let outputs = outputs(&to, &exported)?;
-                let _guards = self.claim(ctx, &to, &outputs).await?;
-                let shown = relative_path(&path.to_string_lossy(), &cwd);
+                let _guards = match to {
+                    Destination::Folder(_) => Some(self.claim(ctx, &outputs).await?),
+                    Destination::File(_) => None,
+                };
                 let writing_from = cwd.clone();
                 let (written, pages) =
                     smol::unblock(move || write_export(&exported, &outputs, &writing_from)).await?;
@@ -232,65 +267,94 @@ impl DeckCall {
     }
 
     /// Asks to write the PNGs a folder receives, which no one knew before the export named them,
-    /// and holds every file from other calls while they are written.
-    async fn claim(
-        &self,
-        ctx: &ToolContext,
-        to: &Destination,
-        outputs: &[PathBuf],
-    ) -> Result<PathGuards, ToolError> {
-        if let Destination::Folder(_) = to {
-            if let Some(reason) = outputs
-                .iter()
-                .find_map(|path| ctx.permissions.boundary_block_reason(path))
-            {
-                return Err(ToolError::new(ToolFailure::Denied, reason));
-            }
-            let accesses: Vec<(&Path, PermissionResourceAccess)> = outputs
-                .iter()
-                .map(|path| (path.as_path(), PermissionResourceAccess::Write))
-                .collect();
-            let intent = filesystem_intent(
-                PermissionResourceKind::File,
-                &accesses,
-                &ctx.permissions.project_cwd(),
-            );
-            typst::ask(
-                ctx,
-                drawing::NAME,
-                intent,
-                &self.input,
-                WRITE_REFUSED,
-                WhenUnsettled::Ask,
-            )
-            .await?;
+    /// and holds them from other calls while they are written. Dispatch asked for and holds the
+    /// one file `to` names before the call runs.
+    async fn claim(&self, ctx: &ToolContext, outputs: &[PathBuf]) -> Result<PathGuards, ToolError> {
+        if let Some(reason) = outputs
+            .iter()
+            .find_map(|path| ctx.permissions.boundary_block_reason(path))
+        {
+            return Err(ToolError::new(ToolFailure::Denied, reason));
         }
+        let accesses: Vec<(&Path, PermissionResourceAccess)> = outputs
+            .iter()
+            .map(|path| (path.as_path(), PermissionResourceAccess::Write))
+            .collect();
+        let intent = filesystem_intent(
+            PermissionResourceKind::File,
+            &accesses,
+            &ctx.permissions.project_cwd(),
+        );
+        typst::ask(
+            ctx,
+            drawing::NAME,
+            intent,
+            &self.input,
+            WRITE_REFUSED,
+            WhenUnsettled::Ask,
+        )
+        .await?;
         let keys: Vec<LockKey> = outputs.iter().cloned().map(LockKey::Local).collect();
         Ok(ctx.path_locks.acquire(&keys, &[]).await)
     }
 }
 
-/// Where an export to `named` in `format` goes: a PDF to the `.pdf` file it names, PNGs to the
-/// `.png` file it names, else into it as a folder. Never the drawing at `drawing`.
+/// The format an export to `raw_to` takes when the call names none: a PDF for a `.pdf` file, else
+/// PNGs.
+fn format_named(raw_to: &str) -> ExportFormat {
+    match extension_of(Path::new(raw_to)) {
+        Named::Pdf if !ends_in_separator(raw_to) => ExportFormat::Pdf,
+        _ => ExportFormat::Png,
+    }
+}
+
+/// What `raw_to`, resolved to `named`, names: a folder when it ends in a separator or is one, else
+/// what its extension says.
+fn named_kind(raw_to: &str, named: &Path) -> Named {
+    match ends_in_separator(raw_to) || named.is_dir() {
+        true => Named::Folder,
+        false => extension_of(named),
+    }
+}
+
+fn ends_in_separator(raw: &str) -> bool {
+    raw.ends_with(['/', MAIN_SEPARATOR])
+}
+
+fn extension_of(path: &Path) -> Named {
+    match path.extension() {
+        None => Named::Folder,
+        Some(extension) if extension.eq_ignore_ascii_case(PDF_EXTENSION) => Named::Pdf,
+        Some(extension) if extension.eq_ignore_ascii_case(PNG_EXTENSION) => Named::Png,
+        Some(_) => Named::Other,
+    }
+}
+
+/// Where an export in `format` to `named`, which names a `kind`, goes: a PDF to the `.pdf` file,
+/// one PNG to the `.png` file, else PNGs into the folder, which takes any name once `given`, the
+/// call's own format, is PNG. Never the drawing at `drawing`.
 fn destination(
     named: PathBuf,
+    kind: Named,
     format: ExportFormat,
+    given: bool,
     drawing: &Path,
 ) -> Result<Destination, ToolError> {
-    let refused = |message: &str| ToolError::new(ToolFailure::InvalidInput, message);
+    let refused = |message: &str| Err(ToolError::new(ToolFailure::InvalidInput, message));
     if named == drawing {
-        return Err(refused(TO_IS_THE_DRAWING));
+        return refused(TO_IS_THE_DRAWING);
     }
-    let names = |extension: &str| {
-        named
-            .extension()
-            .is_some_and(|named| named.eq_ignore_ascii_case(extension))
-    };
-    match format {
-        ExportFormat::Pdf if names(PDF_EXTENSION) => Ok(Destination::File(named)),
-        ExportFormat::Pdf => Err(refused(PDF_GOES_TO_PDF)),
-        ExportFormat::Png if names(PNG_EXTENSION) => Ok(Destination::File(named)),
-        ExportFormat::Png => Ok(Destination::Folder(named)),
+    match (kind, format) {
+        (Named::Pdf, ExportFormat::Pdf) | (Named::Png, ExportFormat::Png) => {
+            Ok(Destination::File(named))
+        }
+        (Named::Pdf, ExportFormat::Png) | (Named::Png, ExportFormat::Pdf) => {
+            refused(FORMAT_DISAGREES)
+        }
+        (Named::Folder | Named::Other, ExportFormat::Pdf) => refused(PDF_GOES_TO_PDF),
+        (Named::Folder, ExportFormat::Png) => Ok(Destination::Folder(named)),
+        (Named::Other, ExportFormat::Png) if given => Ok(Destination::Folder(named)),
+        (Named::Other, ExportFormat::Png) => refused(UNKNOWN_DESTINATION),
     }
 }
 
@@ -303,7 +367,10 @@ fn deck_text(path: &Path, rendering_all: bool) -> Result<String, ToolError> {
             .and_then(|scene| scene.slides())
             .map_err(tool_error)?;
         if deck.slides.iter().filter(|slide| !slide.hidden).count() > MAX_RENDERED {
-            return Err(ToolError::new(ToolFailure::InvalidInput, TOO_MANY_RENDERED));
+            return Err(ToolError::new(
+                ToolFailure::InvalidInput,
+                TOO_MANY_RENDERED.as_str(),
+            ));
         }
     }
     String::from_utf8(bytes).map_err(|_| ToolError::new(ToolFailure::InvalidInput, NOT_TEXT))
@@ -352,17 +419,17 @@ fn write_export(
     Ok((written, pages))
 }
 
-/// Saves each page's PNG under `folder` as the drawing at `drawing` and `theme` name it, so
-/// drawing the same slide again replaces its file.
+/// Saves each page's PNG in the renders folder of `scratch` as the drawing at `drawing` and
+/// `theme` name it, so drawing the same slide again replaces its file.
 fn save_renders(
     exported: &Exported,
-    folder: &Path,
+    scratch: &Path,
     drawing: &Path,
     theme: Theme,
 ) -> Result<Vec<Rendered>, ToolError> {
     let failed =
         |why: String| ToolError::new(ToolFailure::Other, format!("{RENDER_FAILED}: {why}"));
-    fs::create_dir_all(folder).map_err(|error| failed(error.to_string()))?;
+    let folder = scratch.join(RENDERS_DIRECTORY);
     let stem = drawing
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -373,6 +440,8 @@ fn save_renders(
         .map(|page| {
             let path = folder.join(format!("{stem}-{}-{}", theme.name(), page.png_name()));
             let png = decoded(page.png.as_deref())?;
+            own_folder(&folder)
+                .map_err(|error| failed(format!("{}: {error}", folder.display())))?;
             atomic_write_permissions(&path, &png, RENDER_FILE_MODE)
                 .map_err(|error| failed(format!("{}: {error}", path.display())))?;
             Ok(Rendered {
@@ -382,9 +451,23 @@ fn save_renders(
                 path,
                 width: page.width,
                 height: page.height,
+                left_out: page.left_out.clone(),
             })
         })
         .collect()
+}
+
+/// Makes `folder` when it is missing, and refuses it when it is a link or no folder, so a render
+/// never writes through a link out of the scratch directory.
+fn own_folder(folder: &Path) -> io::Result<()> {
+    match fs::create_dir(folder) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+    match fs::symlink_metadata(folder)?.is_dir() {
+        true => Ok(()),
+        false => Err(io::Error::other(RENDERS_NOT_A_FOLDER)),
+    }
 }
 
 fn decoded(encoded: Option<&str>) -> Result<Vec<u8>, ToolError> {
@@ -400,10 +483,15 @@ fn rendered_output(rendered: &[Rendered]) -> ToolOutput {
         .iter()
         .map(|slide| slide.path.display().to_string())
         .collect();
+    let left_out: String = rendered
+        .iter()
+        .filter(|slide| !slide.left_out.is_empty())
+        .map(|slide| format!(" Slide {}: {}.", slide.number, slide.left_out.join("; ")))
+        .collect();
     ToolOutput::SavedImage {
         path: files.first().cloned().unwrap_or_default(),
         text: format!(
-            "Saved {} as PNG: {}",
+            "Saved {} as PNG: {}.{left_out}",
             counted(rendered.len()),
             files.join(", ")
         ),
@@ -424,7 +512,7 @@ impl ToolInvocation for DeckCall {
         let drawing = relative_path(&self.raw_path, root);
         HeaderFuture::Ready(HeaderResult::plain(match &self.kind {
             Kind::Render => format!("{RENDER_ACTION} {drawing}"),
-            Kind::Export { raw_to } => {
+            Kind::Export { raw_to, .. } => {
                 format!(
                     "{EXPORT_ACTION} {drawing} to {}",
                     relative_path(raw_to, root)
@@ -433,6 +521,7 @@ impl ToolInvocation for DeckCall {
         }))
     }
 
+    /// The one file `to` names, which dispatch holds from other calls while this one runs.
     fn mutation_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
         match self.to.get() {
             Some(Destination::File(file)) => vec![file.clone()],
@@ -516,11 +605,29 @@ impl ToolInvocation for DeckCall {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+
+    use caudra_browser::agent::AgentReply;
+    use caudra_config::FeatureFlags;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::tool_dispatch::{self, Emit};
+    use crate::code::hosted::HostedCall;
+    use crate::tools::native::browser::testing::installed;
+    use crate::tools::test_support::stub_ctx_in;
+    use crate::types::ToolDoneEvent;
 
     const DRAWING: &str = "/project/deck.excalidraw";
+    const DECK: &str = "deck.excalidraw";
+    const DECK_FILE: &str =
+        r#"{"type": "excalidraw", "version": 2, "elements": [], "appState": {}, "files": {}}"#;
+    const PDF_BYTES: &[u8] = b"%PDF-1.7 deck";
+    const PNG_BYTES: &[u8] = b"\x89PNG slide";
+    const CALL_ID: &str = "deck-call";
+    const ACTION: &str = "action";
 
     fn page(number: u32, png: Option<&str>) -> ExportedPage {
         ExportedPage {
@@ -530,13 +637,117 @@ mod tests {
             width: 1920,
             height: 1080,
             png: png.map(str::to_owned),
+            left_out: Vec::new(),
         }
     }
 
-    #[test_case(json!({"action": "render", "path": DRAWING, "slides": (1..=21).collect::<Vec<u32>>()}), RENDER_ACTION, TOO_MANY_RENDERED ; "too_many_renders")]
+    /// A project holding [`DECK`], whose sessions reach a browser in `caudra serve`.
+    struct Project {
+        _dir: TempDir,
+        root: PathBuf,
+        ctx: ToolContext,
+    }
+
+    impl Project {
+        fn new() -> Self {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            fs::write(root.join(DECK), DECK_FILE).unwrap();
+            let mut ctx = stub_ctx_in(&root, Vec::new());
+            ctx.config.features = FeatureFlags::all();
+            crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+            Self {
+                _dir: dir,
+                root,
+                ctx,
+            }
+        }
+
+        /// Runs `input` as dispatch runs a snippet's module call, path locks and all, with the
+        /// browser answering `exported`.
+        fn dispatched(&self, input: Value, exported: Exported) -> ToolDoneEvent {
+            let (_fake, _turn) = installed(None, AgentReply::Ok(json!(exported)));
+            let mut ctx = self.ctx.clone();
+            ctx.hosted = Some(HostedCall::new(drawing::NAME, input[ACTION].to_string()));
+            smol::block_on(tool_dispatch::run(
+                &ctx.registry,
+                None,
+                CALL_ID.to_owned(),
+                drawing::NAME,
+                &input,
+                &ctx,
+                Emit::Silent,
+            ))
+        }
+    }
+
+    #[test]
+    fn an_export_to_one_file_writes_it_through_dispatch() {
+        let project = Project::new();
+        let exported = Exported {
+            pages: vec![page(1, None)],
+            pdf: Some(STANDARD.encode(PDF_BYTES)),
+        };
+
+        let done = project.dispatched(
+            json!({"action": EXPORT_ACTION, "path": DECK, "to": "deck.pdf"}),
+            exported,
+        );
+
+        assert!(!done.is_error, "{:?}", done.output);
+        assert_eq!(fs::read(project.root.join("deck.pdf")).unwrap(), PDF_BYTES);
+    }
+
+    #[test]
+    fn an_export_to_a_folder_writes_a_png_per_page_through_dispatch() {
+        let project = Project::new();
+        let png = STANDARD.encode(PNG_BYTES);
+        let exported = Exported {
+            pages: vec![page(1, Some(&png)), page(2, Some(&png))],
+            pdf: None,
+        };
+
+        let done = project.dispatched(
+            json!({"action": EXPORT_ACTION, "path": DECK, "to": "slides/"}),
+            exported,
+        );
+
+        assert!(!done.is_error, "{:?}", done.output);
+        for name in ["01-slide-1.png", "02-slide-2.png"] {
+            assert_eq!(
+                fs::read(project.root.join("slides").join(name)).unwrap(),
+                PNG_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn an_export_of_a_deck_without_slides_says_so() {
+        let project = Project::new();
+        let exported = Exported {
+            pages: Vec::new(),
+            pdf: Some(STANDARD.encode(PDF_BYTES)),
+        };
+
+        let done = project.dispatched(
+            json!({"action": EXPORT_ACTION, "path": DECK, "to": "deck.pdf"}),
+            exported,
+        );
+
+        assert!(done.is_error);
+        assert!(
+            format!("{:?}", done.output).contains(&format!("{DECK} {NO_SLIDES}")),
+            "{:?}",
+            done.output
+        );
+        assert!(!project.root.join("deck.pdf").exists());
+    }
+
+    #[test_case(json!({"action": "render", "path": DRAWING, "slides": (1..=21).collect::<Vec<u32>>()}), RENDER_ACTION, TOO_MANY_RENDERED.as_str() ; "too_many_renders")]
     #[test_case(json!({"action": "export", "path": DRAWING}), EXPORT_ACTION, "to is required" ; "export_without_to")]
     #[test_case(json!({"action": "export", "path": DRAWING, "to": "deck.png", "format": "png", "notes": true}), EXPORT_ACTION, caudra_browser::deck_export::HANDOUT_IS_PDF ; "png_handout")]
-    #[test_case(json!({"action": "render", "path": DRAWING, "step": 100}), RENDER_ACTION, caudra_browser::deck_export::STEP_RANGE ; "step_past_the_last")]
+    #[test_case(json!({"action": "export", "path": DRAWING, "to": "slides/", "notes": true}), EXPORT_ACTION, caudra_browser::deck_export::HANDOUT_IS_PDF ; "a_handout_into_a_folder")]
+    #[test_case(json!({"action": "render", "path": DRAWING, "step": 100}), RENDER_ACTION, caudra_browser::deck_export::STEP_RANGE.as_str() ; "step_past_the_last")]
     #[test_case(json!({"action": "export", "path": DRAWING, "to": "deck.pdf", "format": "svg"}), EXPORT_ACTION, "format" ; "unknown_format")]
     fn calls_are_checked(input: Value, action: &str, refusal: &str) {
         let Err(error) = DeckCall::parse(&input, action) else {
@@ -565,22 +776,48 @@ mod tests {
         assert!(!call.writes());
     }
 
-    #[test_case("/out/deck.pdf", ExportFormat::Pdf, Ok(Destination::File(PathBuf::from("/out/deck.pdf"))) ; "pdf_file")]
-    #[test_case("/out/deck.PDF", ExportFormat::Pdf, Ok(Destination::File(PathBuf::from("/out/deck.PDF"))) ; "pdf_in_capitals")]
-    #[test_case("/out/slides", ExportFormat::Pdf, Err(PDF_GOES_TO_PDF) ; "pdf_to_a_folder")]
-    #[test_case("/out/cover.png", ExportFormat::Png, Ok(Destination::File(PathBuf::from("/out/cover.png"))) ; "one_png")]
-    #[test_case("/out/slides", ExportFormat::Png, Ok(Destination::Folder(PathBuf::from("/out/slides"))) ; "png_folder")]
-    #[test_case(DRAWING, ExportFormat::Png, Err(TO_IS_THE_DRAWING) ; "the_drawing_itself")]
+    #[test_case("/out/deck.pdf", None, Ok(Destination::File(PathBuf::from("/out/deck.pdf"))) ; "a_pdf_file_takes_a_pdf")]
+    #[test_case("/out/deck.PDF", Some(ExportFormat::Pdf), Ok(Destination::File(PathBuf::from("/out/deck.PDF"))) ; "pdf_in_capitals")]
+    #[test_case("/out/slides", Some(ExportFormat::Pdf), Err(PDF_GOES_TO_PDF) ; "pdf_to_a_folder")]
+    #[test_case("/out/cover.png", None, Ok(Destination::File(PathBuf::from("/out/cover.png"))) ; "a_png_file_takes_one_png")]
+    #[test_case("/out/slides", None, Ok(Destination::Folder(PathBuf::from("/out/slides"))) ; "a_name_without_an_extension_takes_pngs")]
+    #[test_case("/out/deck.pdf/", None, Ok(Destination::Folder(PathBuf::from("/out/deck.pdf"))) ; "a_trailing_slash_names_a_folder")]
+    #[test_case("/out/slides.v2", Some(ExportFormat::Png), Ok(Destination::Folder(PathBuf::from("/out/slides.v2"))) ; "pngs_into_a_folder_with_a_dot")]
+    #[test_case("/out/deck.pdf", Some(ExportFormat::Png), Err(FORMAT_DISAGREES) ; "pngs_to_a_pdf_file")]
+    #[test_case("/out/cover.png", Some(ExportFormat::Pdf), Err(FORMAT_DISAGREES) ; "a_pdf_to_a_png_file")]
+    #[test_case("/out/deck.key", None, Err(UNKNOWN_DESTINATION) ; "an_extension_of_neither")]
+    #[test_case(DRAWING, Some(ExportFormat::Png), Err(TO_IS_THE_DRAWING) ; "the_drawing_itself")]
     fn exports_go_where_to_names(
         to: &str,
-        format: ExportFormat,
+        format: Option<ExportFormat>,
         expected: Result<Destination, &str>,
     ) {
-        let destination = destination(PathBuf::from(to), format, Path::new(DRAWING));
+        let mut input = json!({"path": DRAWING, "to": to});
+        if let Some(format) = format {
+            input[FORMAT_FIELD] = json!(format);
+        }
+        let call = DeckCall::parse(&input, EXPORT_ACTION).unwrap();
+        let named = PathBuf::from(to);
+        let kind = named_kind(to, &named);
+        let destination = destination(
+            named,
+            kind,
+            call.options.format,
+            format.is_some(),
+            Path::new(DRAWING),
+        );
         assert_eq!(
             destination.map_err(|error| error.message),
             expected.map_err(str::to_owned)
         );
+    }
+
+    #[test]
+    fn a_folder_that_exists_takes_pngs_whatever_its_name() {
+        let folder = TempDir::new().unwrap();
+        let named = folder.path().join("deck.pdf");
+        fs::create_dir(&named).unwrap();
+        assert_eq!(named_kind(&named.to_string_lossy(), &named), Named::Folder);
     }
 
     #[test]
@@ -611,7 +848,7 @@ mod tests {
 
     #[test]
     fn an_export_writes_its_files_and_reports_pages_without_images() {
-        let folder = tempfile::TempDir::new().unwrap();
+        let folder = TempDir::new().unwrap();
         let pdf = folder.path().join("deck.pdf");
         let exported = Exported {
             pages: vec![page(1, None), page(2, None)],
@@ -625,14 +862,17 @@ mod tests {
 
     #[test]
     fn renders_land_in_files_named_by_drawing_theme_and_slide() {
-        let folder = tempfile::TempDir::new().unwrap();
+        let folder = TempDir::new().unwrap();
         let exported = Exported {
             pages: vec![page(3, Some(&STANDARD.encode(b"png")))],
             pdf: None,
         };
         let rendered =
             save_renders(&exported, folder.path(), Path::new(DRAWING), Theme::Light).unwrap();
-        let path = folder.path().join("deck-light-03-slide-3.png");
+        let path = folder
+            .path()
+            .join(RENDERS_DIRECTORY)
+            .join("deck-light-03-slide-3.png");
         assert_eq!(rendered[0].path, path);
         assert_eq!(fs::read(&path).unwrap(), b"png");
         #[cfg(unix)]
@@ -641,5 +881,28 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, RENDER_FILE_MODE);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_render_refuses_a_renders_folder_that_links_elsewhere() {
+        let scratch = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        symlink(elsewhere.path(), scratch.path().join(RENDERS_DIRECTORY)).unwrap();
+        let exported = Exported {
+            pages: vec![page(1, Some(&STANDARD.encode(PNG_BYTES)))],
+            pdf: None,
+        };
+
+        let refused = save_renders(&exported, scratch.path(), Path::new(DRAWING), Theme::Light)
+            .err()
+            .unwrap();
+
+        assert!(
+            refused.message.contains(RENDERS_NOT_A_FOLDER),
+            "{}",
+            refused.message
+        );
+        assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 }

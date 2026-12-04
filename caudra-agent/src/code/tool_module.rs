@@ -702,7 +702,7 @@ Example: `const flow = \"docs/flow.excalidraw\"`, `await drawing.create(flow, { 
             returns: Type::List(&Type::Dict),
             replay_safe: false,
             read_first: false,
-            page: "Draws slides as Present shows them, in a throwaway tab of the project's browser in `caudra serve`, and saves a PNG of each in the scratch directory for `view_image`. Draws at most 20 slides a call. Returns `[{ number, title, step, path, width, height }]`, where `number` is the slide's place in Present. Needs a running `caudra serve` built with the web UI. Example: `const [cover] = await drawing.render(\"talk.excalidraw\", { slides: [1] })`, then `view_image` on `cover.path`.",
+            page: "Draws slides as Present shows them, in a throwaway tab of the project's browser in `caudra serve`, and saves a PNG of each in the scratch directory for `view_image`. Draws at most 20 slides a call. Returns `[{ number, title, step, path, width, height, left_out }]`, where `number` is the slide's place in Present and `left_out`, when present, lists what the slide draws as a placeholder, such as an image the file does not hold. Needs a running `caudra serve` built with the web UI. Example: `const [cover] = await drawing.render(\"talk.excalidraw\", { slides: [1] })`, then `view_image` on `cover.path`.",
         },
         MemberDoc {
             name: "export",
@@ -711,13 +711,13 @@ Example: `const flow = \"docs/flow.excalidraw\"`, `await drawing.create(flow, { 
                 Param::required(
                     TO_PARAM,
                     Type::Str,
-                    "A `.pdf` file, a `.png` file for one page, or a folder for a PNG per page.",
+                    "A `.pdf` file, a `.png` file for one page, or a folder for a PNG per page: one that exists, or a path ending in `/` or without an extension.",
                 ),
                 Param::optional(
                     FORMAT_PARAM,
                     Type::OneOf(DECK_FORMATS),
                     Fallback::Null,
-                    "`pdf` when left out.",
+                    "What `to` names when left out: `pdf` for a `.pdf` file, else `png`. Refused when it contradicts the extension of `to`.",
                 ),
                 SLIDE_NUMBERS,
                 Param::optional(
@@ -730,14 +730,14 @@ Example: `const flow = \"docs/flow.excalidraw\"`, `await drawing.create(flow, { 
                     NOTES_PARAM,
                     Type::Bool,
                     Fallback::Null,
-                    "A PDF handout: each slide with its speaker notes below it.",
+                    "A PDF handout: each slide on one page with its speaker notes below it, cut short where they would run past the page.",
                 ),
                 SLIDE_THEME,
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Exports slides as Present shows them, in a throwaway tab of the project's browser in `caudra serve`. A PDF has a page of each slide's own size and an outline of the slide titles. PNGs go into the folder `to` names as `<nn>-<title>.png`, or `<nn>-<title>-<step>.png` with `steps`, where `nn` is the slide's place in Present. A `.png` `to` takes exactly one page. Asks to read the drawing and to write `to`, as the file tools ask, and to write each PNG a folder receives once the export named them. Returns `{ written, pages }`: the files, and each page's `number`, `title`, `step`, `width` and `height`. At most 200 pages and 40 MiB. Needs a running `caudra serve` built with the web UI. Example: `await drawing.export(\"talk.excalidraw\", { to: \"talk.pdf\" })`.",
+            page: "Exports slides as Present shows them, in a throwaway tab of the project's browser in `caudra serve`. A PDF has a page of each slide's own size and an outline of the slide titles. PNGs go into the folder `to` names as `<nn>-<title>.png`, or `<nn>-<title>-<step>.png` with `steps`, where `nn` is the slide's place in Present. A `.png` `to` takes exactly one page. A deck that shows no slide is refused. Asks to read the drawing and to write `to`, as the file tools ask, and to write each PNG a folder receives once the export named them. Returns `{ written, pages }`: the files, and each page's `number`, `title`, `step`, `width` and `height`. At most 200 pages and 40 MiB. Needs a running `caudra serve` built with the web UI. Example: `await drawing.export(\"talk.excalidraw\", { to: \"talk.pdf\" })`.",
         },
     ],
 };
