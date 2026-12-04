@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useEffect, useId, useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { GlobeIcon, LockIcon, LogInIcon, LogOutIcon, PencilIcon, PlusIcon, PowerIcon, PowerOffIcon, RefreshCwIcon, ServerCogIcon, TerminalIcon, Trash2Icon } from "lucide-react"
 
@@ -35,6 +35,8 @@ import {
   RECONNECT,
   REMOVE,
   replacedByHub,
+  RETRY_CLEANUP,
+  signInStayed,
   sendsHeaders,
   setsVariables,
   SIGN_IN,
@@ -76,7 +78,6 @@ function Target({ command, url }: { command?: readonly string[]; url?: string })
 
 function ServerCard({ server, mcp, signIn, edit, remove }: { server: McpServer; mcp: NodeMcp; signIn: McpSignIn; edit: () => void; remove: () => void }) {
   const signedIn = server.sign_in?.signed_in === true
-  const beginning = signIn.beginning === server.name
   const start = () => void signIn.start(server.name)
   const actions: RowAction[] = [
     ...(mcp.canWrite
@@ -88,7 +89,7 @@ function ServerCard({ server, mcp, signIn, edit, remove }: { server: McpServer; 
           ...(server.enabled ? [{ label: RECONNECT, icon: RefreshCwIcon, onSelect: () => void mcp.reconnect(server.name), disabled: mcp.busy, testId: "mcp-reconnect" }] : []),
         ]
       : []),
-    ...(mcp.canAuth && signsIn(server) && !signedIn ? [{ label: SIGN_IN, icon: LogInIcon, onSelect: start, disabled: beginning, movesFocus: true, testId: "mcp-sign-in-menu" }] : []),
+    ...(mcp.canAuth && signsIn(server) && !signedIn ? [{ label: SIGN_IN, icon: LogInIcon, onSelect: start, disabled: signIn.busy, movesFocus: true, testId: "mcp-sign-in-menu" }] : []),
     ...(mcp.canAuth && signedIn ? [{ label: SIGN_OUT, icon: LogOutIcon, onSelect: () => void mcp.signOut(server.name), disabled: mcp.busy, testId: "mcp-sign-out" }] : []),
     ...(mcp.canWrite ? [{ label: REMOVE, icon: Trash2Icon, onSelect: remove, destructive: true, movesFocus: true, testId: "mcp-remove" }] : []),
   ]
@@ -121,7 +122,7 @@ function ServerCard({ server, mcp, signIn, edit, remove }: { server: McpServer; 
     >
       {server.enabled && <p className="mt-1 text-xs text-muted-foreground" data-testid="mcp-live-text">{liveText(server.live)}</p>}
       {mcp.canAuth && server.enabled && waitsForSignIn(server) && (
-        <Button size="sm" variant="outline" className="mt-2 self-start pointer-coarse:min-h-11" disabled={beginning} onClick={start} data-testid="mcp-sign-in">{SIGN_IN}</Button>
+        <Button size="sm" variant="outline" className="mt-2 self-start pointer-coarse:min-h-11" disabled={signIn.busy} onClick={start} data-testid="mcp-sign-in">{SIGN_IN}</Button>
       )}
     </ListCard>
   )
@@ -133,6 +134,10 @@ function OwnServers({ servers, mcp, signIn }: { servers: McpServer[]; mcp: NodeM
   const [editing, setEditing] = useState<ServerTarget | null>(null)
   const [removing, setRemoving] = useState<string | null>(null)
   const taken = servers.map((server) => server.name)
+  const gone = editing?.kind === "edit" && !taken.includes(editing.server.name)
+  useEffect(() => {
+    if (gone) setEditing(null)
+  }, [gone])
   const form = (target: ServerTarget) => <ServerForm key={target.kind === "edit" ? target.server.name : ""} target={target} mcp={mcp} taken={taken} done={() => setEditing(null)} />
   return (
     <section aria-labelledby={heading} className="flex flex-col gap-2" data-testid="mcp-own">
@@ -261,6 +266,16 @@ export function McpServersPage({ node }: { node: NodeId }) {
       <p className="text-sm text-muted-foreground">{MCP_DETAIL}</p>
       {mcp.notice && <Notice tone="info" role="status" data-testid="mcp-notice">{mcp.notice}</Notice>}
       {mcp.failure && <Notice tone="danger" role="alert" data-testid="mcp-failed">{mcp.failure}</Notice>}
+      {mcp.cleanup !== null && (
+        <Notice
+          tone="warning"
+          role="alert"
+          action={<Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={mcp.busy} onClick={() => void mcp.finishCleanup()} data-testid="mcp-retry-cleanup">{RETRY_CLEANUP}</Button>}
+          data-testid="mcp-cleanup"
+        >
+          {signInStayed(mcp.cleanup)}
+        </Notice>
+      )}
       {signIn.failure && <Notice tone="danger" role="alert" data-testid="mcp-sign-in-refused">{signIn.failure}</Notice>}
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_MCP}</p>}
       {view.state === "unsupported" && <Notice tone="info" data-testid="mcp-unsupported">{MCP_UNSUPPORTED}</Notice>}

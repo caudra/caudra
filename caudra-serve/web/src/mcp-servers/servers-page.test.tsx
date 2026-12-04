@@ -8,7 +8,7 @@ import { MCP_UNSUPPORTED, McpServersPage } from "#web/mcp-servers/servers-page"
 import { nodeIdSchema } from "@/lib/node"
 import { authPath, finishPath, MCP_AUTH_OPERATION, MCP_READ_OPERATION, MCP_WRITE_OPERATION, mcpPath, serverPath, type McpReply } from "@/mcp-servers/api"
 import { DEFAULT_TIMEOUT_MS } from "@/mcp-servers/form"
-import { FROM_HUB, lentRefused, replacedByHub, savedText, signedInText, STALE_FORM, TRUST_LABELS } from "@/mcp-servers/text"
+import { cleanupSkipped, FROM_HUB, lentRefused, replacedByHub, savedText, signedInText, signedOutText, signInStayed, STALE_FORM, TRUST_LABELS } from "@/mcp-servers/text"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
@@ -54,14 +54,14 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 const card = (name: string) => document.querySelector<HTMLElement>(`[data-testid="mcp-server"][data-server="${name}"]`)!
 
-async function mount(answer: (sent: Sent) => Response | undefined = () => undefined, operations = OPERATIONS) {
+async function mount(answer: (sent: Sent) => Response | undefined = () => undefined, operations = OPERATIONS, listed: () => McpReply = () => REPLY) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
       const request = { path: String(requested), method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
       sent.push(request)
       if (request.path === capabilitiesPath(GPU)) return Response.json({ version: 1, operations })
-      if (request.path === mcpPath(GPU)) return Response.json(REPLY)
+      if (request.path === mcpPath(GPU)) return Response.json(listed())
       return answer(request) ?? new Promise<Response>(() => undefined)
     },
     storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
@@ -154,6 +154,102 @@ test("a save at a stale revision keeps the form and offers Reload", async () => 
 
   expect(testId("mcp-form-stale")?.textContent).toContain(STALE_FORM)
   expect((testId("mcp-form-save") as HTMLButtonElement).disabled).toBe(true)
+})
+
+const withoutDocs = (revision: string): McpReply => ({ ...REPLY, revision, servers: REPLY.servers.filter((server) => server.name !== "docs") })
+
+async function removeDocs() {
+  await menuAction(card("docs"), "mcp-remove")
+  await click(testId("mcp-remove-confirm"))
+}
+
+test("a removal that kept the sign-in offers to finish it, against a fresh read of the list", async () => {
+  let removed = false
+  let cleaned = false
+  const { writes } = await mount(({ method }) => {
+    if (method !== "DELETE") return undefined
+    if (!removed) {
+      removed = true
+      return Response.json({ error: "stays", kind: "partly_removed" }, { status: 500 })
+    }
+    cleaned = true
+    return Response.json({ revision: "rev-3", signed_out: true, applies: "now", sessions: 0, server_sets: 0 })
+  }, OPERATIONS, () => (removed ? withoutDocs("rev-2") : REPLY))
+
+  await removeDocs()
+  expect(testId("mcp-cleanup")?.textContent).toContain(signInStayed("docs"))
+  await click(testId("mcp-retry-cleanup"))
+
+  expect(cleaned).toBe(true)
+  expect(writes().map(({ method, ifMatch }) => [method, ifMatch])).toEqual([["DELETE", `"${REVISION}"`], ["DELETE", '"rev-2"']])
+  expect(testId("mcp-cleanup")).toBeNull()
+  expect(testId("mcp-notice")?.textContent).toBe(signedOutText("docs", { sessions: 0, server_sets: 0 }))
+})
+
+test("the cleanup leaves a server added again under the name signed in", async () => {
+  const { writes } = await mount(({ method }) => (method === "DELETE" ? Response.json({ error: "busy", kind: "retry" }, { status: 503 }) : undefined))
+
+  await removeDocs()
+  await click(testId("mcp-retry-cleanup"))
+
+  expect(writes()).toHaveLength(1)
+  expect(testId("mcp-cleanup")).toBeNull()
+  expect(testId("mcp-notice")?.textContent).toBe(cleanupSkipped("docs"))
+})
+
+test("a stale save of a server that is gone closes its form and frees Add", async () => {
+  let stale = false
+  await mount(({ method }) => {
+    if (method !== "PUT") return undefined
+    stale = true
+    return Response.json({ error: "stale", kind: "stale" }, { status: STALE_STATUS })
+  }, OPERATIONS, () => (stale ? withoutDocs("rev-2") : REPLY))
+
+  await menuAction(card("docs"), "mcp-edit")
+  await click(testId("mcp-form-save"))
+
+  expect(testId("mcp-form")).toBeNull()
+  expect((testId("mcp-add") as HTMLButtonElement).disabled).toBe(false)
+})
+
+test("Reload saves against the revision a read made after it", async () => {
+  let puts = 0
+  const { writes } = await mount(({ method }) => {
+    if (method !== "PUT") return undefined
+    puts += 1
+    return puts === 1 ? Response.json({ error: "stale", kind: "stale" }, { status: STALE_STATUS }) : Response.json({ revision: "rev-3", added: false, applies: "now", ...REACHED })
+  }, OPERATIONS, () => (puts === 0 ? REPLY : { ...REPLY, revision: "rev-2" }))
+
+  await menuAction(card("docs"), "mcp-edit")
+  await click(testId("mcp-form-save"))
+  await click(testId("mcp-form-reload"))
+  await click(testId("mcp-form-save"))
+
+  expect(writes().map(({ ifMatch }) => ifMatch)).toEqual([`"${REVISION}"`, '"rev-2"'])
+  expect(testId("mcp-form")).toBeNull()
+})
+
+test.each([
+  ["an expired sign-in offers a new one", { kind: "expired" }, 410, true],
+  ["an address the node could not read waits for another paste", { kind: "redirect" }, 422, false],
+])("%s", async (_, refusal, status, ended) => {
+  let begun = 0
+  await mount(({ path }) => {
+    if (path === authPath(GPU, "issues")) return Response.json({ flow: `f${++begun}`, authorize_url: AUTHORIZE, redirect_uri: REDIRECT }, { status: 201 })
+    if (path === finishPath(GPU, "issues", "f1")) return Response.json({ error: "no", ...refusal }, { status })
+    return undefined
+  })
+
+  await click(testId("mcp-sign-in", card("issues")))
+  await type("mcp-sign-in-pasted", `${REDIRECT}?code=${CODE_CANARY}&state=s1`)
+  await click(testId("mcp-sign-in-finish"))
+
+  expect(testId("mcp-sign-in-failed")).not.toBeNull()
+  expect(testId("mcp-sign-in-pasted") === null).toBe(ended)
+  if (!ended) return
+  await click(testId("mcp-sign-in-again"))
+  expect(begun).toBe(2)
+  expect(testId("mcp-sign-in-pasted")).not.toBeNull()
 })
 
 test("a sign-in opens the server's page and finishes with the pasted address, which stays out of the page after", async () => {

@@ -9,7 +9,7 @@ import { Textarea } from "#web/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import type { NodeMcp } from "@/headless/use-mcp-servers"
 import type { Transport } from "@/mcp-servers/api"
-import { asksConsent, commandSummary, draftOf, fieldsOf, hidesPart, NEW_ENTRY, problemsOf, type EntryField, type ServerFields, type ServerTarget } from "@/mcp-servers/form"
+import { asksConsent, commandSummary, draftOf, fieldsOf, hidesPart, NEW_ENTRY, problemsOf, withUrl, type EntryField, type ServerFields, type ServerTarget } from "@/mcp-servers/form"
 import { STALE_FORM, STDIO_RUNS_HERE } from "@/mcp-servers/text"
 
 export const ADD_TITLE = "Add a server"
@@ -42,6 +42,7 @@ export const OAUTH_DETAIL = "Most servers register a client by themselves. Give 
 export const CLIENT_ID_LABEL = "Client ID"
 export const CLIENT_SECRET_LABEL = "Client secret"
 export const CLIENT_SECRET_HINT = "Optional. Leave empty to keep a saved one."
+export const REMOVE_CLIENT_SECRET = "Remove the saved secret"
 export const TIMEOUT_LABEL = "Timeout in seconds"
 export const TIMEOUT_HINT = "How long a call waits. Leave empty for 30."
 export const SAVE = "Save"
@@ -94,10 +95,10 @@ export function ServerForm({ target: opening, mcp, taken, done }: { target: Serv
   const [opened, setOpened] = useState(mcp.revision)
   const [fields, setFields] = useState<ServerFields>(() => fieldsOf(opening))
   const [checked, setChecked] = useState(false)
-  const [askConsent, setAskConsent] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const [stale, setStale] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [reloading, setReloading] = useState(false)
   const problems = problemsOf(fields, target, taken)
   const shown = (problem: string | undefined) => (checked ? problem : undefined)
   const set = (changed: Partial<ServerFields>) => setFields((current) => ({ ...current, ...changed }))
@@ -117,27 +118,33 @@ export function ServerForm({ target: opening, mcp, taken, done }: { target: Serv
     }
     setStale(outcome.stale)
     setFailure(outcome.stale ? null : outcome.message)
-    if (outcome.plainHttp) setAskConsent(true)
+    if (outcome.plainHttp) set({ consentAskedFor: fields.url.trim(), allowHttp: false })
   }
 
-  /** Shows the server as the node holds it now, or closes when it is gone, and saves against that. */
-  const reload = () => {
+  /** Reads the node's servers again, then shows this one as the node holds it now and saves against that read, or
+   * closes when it is gone. */
+  const reload = async () => {
+    setReloading(true)
+    const latest = await mcp.refresh()
+    setReloading(false)
+    if (latest === null) return
     if (saved !== null) {
-      const latest = mcp.view.state === "ready" ? mcp.view.reply.servers.find((server) => server.name === saved.name) : undefined
-      if (latest === undefined) {
+      const server = latest.servers.find((listed) => listed.name === saved.name)
+      if (server === undefined) {
         done()
         return
       }
-      const refreshed = { kind: "edit", server: latest } as const
+      const refreshed = { kind: "edit", server } as const
       setTarget(refreshed)
       setFields(fieldsOf(refreshed))
     }
-    setOpened(mcp.revision)
+    setOpened(latest.revision)
     setStale(false)
   }
 
   const invalid = (problem: string | undefined) => ({ "aria-invalid": shown(problem) !== undefined })
-  const consent = asksConsent(fields, target) || askConsent
+  const consent = asksConsent(fields)
+  const savedSecret = saved?.oauth?.client_secret
   const keptCommand = saved?.transport === "stdio" ? commandSummary(saved.command) : null
   return (
     <form onSubmit={(event) => void submit(event)} noValidate className="flex flex-col gap-3 rounded-xl border bg-card p-3 text-card-foreground shadow-xs" aria-labelledby={`${id}-title`} data-testid="mcp-form">
@@ -169,7 +176,7 @@ export function ServerForm({ target: opening, mcp, taken, done }: { target: Serv
       ) : (
         <>
           <Field id={`${id}-url`} label={URL_LABEL} hint={saved?.url !== undefined && hidesPart(saved.url) && fields.url === "" ? URL_HIDDEN : URL_HINT} problem={shown(problems.url)}>
-            <Input id={`${id}-url`} type="url" inputMode="url" autoComplete="off" spellCheck={false} autoCapitalize="none" value={fields.url} onChange={(event) => set({ url: event.target.value })} aria-describedby={`${id}-url-hint`} {...invalid(problems.url)} className={`font-mono ${FIELD_CLASS}`} data-testid="mcp-url" />
+            <Input id={`${id}-url`} type="url" inputMode="url" autoComplete="off" spellCheck={false} autoCapitalize="none" value={fields.url} onChange={(event) => { const url = event.target.value; setFields((current) => withUrl(current, url)) }} aria-describedby={`${id}-url-hint`} {...invalid(problems.url)} className={`font-mono ${FIELD_CLASS}`} data-testid="mcp-url" />
           </Field>
           {consent && (
             <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2.5 text-sm" data-testid="mcp-plain-http">
@@ -194,9 +201,15 @@ export function ServerForm({ target: opening, mcp, taken, done }: { target: Serv
               <Field id={`${id}-client`} label={CLIENT_ID_LABEL} problem={shown(problems.clientId)}>
                 <Input id={`${id}-client`} autoComplete="off" spellCheck={false} autoCapitalize="none" value={fields.clientId} onChange={(event) => set({ clientId: event.target.value })} {...invalid(problems.clientId)} className={`font-mono ${FIELD_CLASS}`} data-testid="mcp-client-id" />
               </Field>
-              <Field id={`${id}-secret`} label={CLIENT_SECRET_LABEL} hint={CLIENT_SECRET_HINT}>
-                <Input id={`${id}-secret`} type="password" autoComplete="off" spellCheck={false} placeholder={saved?.oauth?.client_secret ? (saved.oauth.client_secret.reference ?? SAVED_VALUE) : undefined} value={fields.clientSecret} onChange={(event) => set({ clientSecret: event.target.value })} aria-describedby={`${id}-secret-hint`} className={FIELD_CLASS} data-testid="mcp-client-secret" />
+              <Field id={`${id}-secret`} label={CLIENT_SECRET_LABEL} hint={CLIENT_SECRET_HINT} problem={shown(problems.clientSecret)}>
+                <Input id={`${id}-secret`} type="password" autoComplete="off" spellCheck={false} placeholder={savedSecret && !fields.removeClientSecret ? (savedSecret.reference ?? SAVED_VALUE) : undefined} value={fields.clientSecret} disabled={fields.removeClientSecret} onChange={(event) => set({ clientSecret: event.target.value })} aria-describedby={`${id}-secret-hint`} {...invalid(problems.clientSecret)} className={FIELD_CLASS} data-testid="mcp-client-secret" />
               </Field>
+              {savedSecret && (
+                <div className="flex items-center gap-2 text-sm">
+                  <Checkbox id={`${id}-remove-secret`} checked={fields.removeClientSecret} onCheckedChange={(remove) => set({ removeClientSecret: remove === true, clientSecret: "" })} data-testid="mcp-remove-client-secret" />
+                  <label htmlFor={`${id}-remove-secret`}>{REMOVE_CLIENT_SECRET}</label>
+                </div>
+              )}
             </div>
           )}
         </>
@@ -206,7 +219,7 @@ export function ServerForm({ target: opening, mcp, taken, done }: { target: Serv
       </Field>
       {failure && <Notice tone="danger" role="alert" data-testid="mcp-form-failed">{failure}</Notice>}
       {stale && (
-        <Notice tone="warning" role="alert" data-testid="mcp-form-stale" action={<Button type="button" size="sm" variant="outline" className={FIELD_CLASS} onClick={reload} data-testid="mcp-form-reload">{RELOAD}</Button>}>
+        <Notice tone="warning" role="alert" data-testid="mcp-form-stale" action={<Button type="button" size="sm" variant="outline" className={FIELD_CLASS} disabled={reloading} onClick={() => void reload()} data-testid="mcp-form-reload">{RELOAD}</Button>}>
           {STALE_FORM}
         </Notice>
       )}

@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
 import { MCP_AUTH_OPERATION, MCP_READ_OPERATION, MCP_WRITE_OPERATION, type Begun, type FleetMcpServer, type McpDraft, type McpReply, type Written } from "@/mcp-servers/api"
-import { refusalOf, refusedPlainHttp, refusedStale } from "@/mcp-servers/form"
-import { reconnectedText, removedText, savedText, signedInText, signedOutText, turnedText } from "@/mcp-servers/text"
+import { endsSignIn, refusalOf, refusedKeptSignIn, refusedPlainHttp, refusedStale, refusedUnknown } from "@/mcp-servers/form"
+import { cleanupSkipped, reconnectedText, removedText, savedText, signedInText, signedOutText, turnedText } from "@/mcp-servers/text"
 import { useApp } from "@/store"
 
 /** A node's MCP servers as the page shows them: not read yet, not served by the node, unreadable, or read, with
@@ -28,24 +28,34 @@ export function useNodeMcp(node: NodeId) {
   const [failure, setFailure] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [generation, setGeneration] = useState(0)
+  const [cleanup, setCleanup] = useState<string | null>(null)
+
+  const load = useCallback(async (signal?: AbortSignal): Promise<McpView> => {
+    try {
+      const operations = await capabilities.operations(node, signal)
+      if (!operations.includes(MCP_READ_OPERATION)) return { state: "unsupported" }
+      const reply = await client.read(node, signal)
+      return { state: "ready", reply, canWrite: operations.includes(MCP_WRITE_OPERATION), canAuth: operations.includes(MCP_AUTH_OPERATION) }
+    } catch (error) {
+      return { state: "failed", message: refusalOf(error) }
+    }
+  }, [capabilities, client, node])
 
   useEffect(() => {
     const cancel = new AbortController()
-    const read = async (): Promise<McpView> => {
-      const operations = await capabilities.operations(node, cancel.signal)
-      if (!operations.includes(MCP_READ_OPERATION)) return { state: "unsupported" }
-      const reply = await client.read(node, cancel.signal)
-      return { state: "ready", reply, canWrite: operations.includes(MCP_WRITE_OPERATION), canAuth: operations.includes(MCP_AUTH_OPERATION) }
-    }
-    read().then(
-      (read) => { if (!cancel.signal.aborted) setView(read) },
-      (error: unknown) => { if (!cancel.signal.aborted) setView({ state: "failed", message: refusalOf(error) }) },
-    )
+    void load(cancel.signal).then((read) => { if (!cancel.signal.aborted) setView(read) })
     return () => cancel.abort()
-  }, [capabilities, client, node, generation])
+  }, [load, generation])
 
   const reread = useCallback(() => setGeneration((current) => current + 1), [])
   const revision = view.state === "ready" ? view.reply.revision : null
+
+  /** Reads the list now and shows it, answering what the read found, or null when it failed. */
+  const refresh = async (): Promise<McpReply | null> => {
+    const read = await load()
+    setView(read)
+    return read.state === "ready" ? read.reply : null
+  }
 
   /** Runs one change, says what it reached once it lands, then reads the list again whatever it answered. */
   const run = async (change: () => Promise<Written>, said: (written: Written) => string): Promise<unknown> => {
@@ -69,7 +79,41 @@ export function useNodeMcp(node: NodeId) {
   }
 
   const toggle = (name: string, enabled: boolean) => revision === null ? Promise.resolve() : act(() => client.toggle(node, revision, name, enabled), (written) => turnedText(name, enabled, written))
-  const remove = (name: string) => revision === null ? Promise.resolve() : act(() => client.remove(node, revision, name), (written) => removedText(name, written))
+  /** Removes `name`. When the node removes it from the file but keeps its sign-in, the page offers to finish that. */
+  const remove = async (name: string) => {
+    if (revision === null) return
+    const error = await run(() => client.remove(node, revision, name), (written) => removedText(name, written))
+    if (error === null) return
+    if (refusedKeptSignIn(error)) setCleanup(name)
+    else setFailure(refusalOf(error))
+  }
+
+  /** Signs out the server whose removal kept its sign-in, against a list read now, and only while that list holds
+   * no server by its name: a server added again under the name keeps its sign-in. */
+  const finishCleanup = async () => {
+    if (cleanup === null) return
+    setBusy(true)
+    setFailure(null)
+    setNotice(null)
+    try {
+      const latest = await refresh()
+      if (latest === null) return
+      if (latest.servers.some((server) => server.name === cleanup)) {
+        setCleanup(null)
+        setNotice(cleanupSkipped(cleanup))
+        return
+      }
+      const written = await client.remove(node, latest.revision, cleanup)
+      setCleanup(null)
+      setNotice(signedOutText(cleanup, written))
+    } catch (error) {
+      if (refusedUnknown(error)) setCleanup(null)
+      else setFailure(refusalOf(error))
+    } finally {
+      setBusy(false)
+      reread()
+    }
+  }
   const reconnect = (name: string) => act(() => client.reconnect(node, name), (written) => reconnectedText(name, written))
   const signOut = (name: string) => act(() => client.signOut(node, name), (written) => signedOutText(name, written))
 
@@ -90,7 +134,7 @@ export function useNodeMcp(node: NodeId) {
 
   const canWrite = view.state === "ready" && view.canWrite
   const canAuth = view.state === "ready" && view.canAuth
-  return { view, revision, canWrite, canAuth, notice, failure, busy, toggle, remove, reconnect, signOut, save, signedIn, reread }
+  return { view, revision, canWrite, canAuth, notice, failure, busy, cleanup, toggle, remove, finishCleanup, reconnect, signOut, save, signedIn, refresh }
 }
 
 export type NodeMcp = ReturnType<typeof useNodeMcp>
@@ -113,38 +157,58 @@ export function useFleetMcp() {
   return { servers, failure, reload }
 }
 
+/** The sign-in the dialog shows: the server, and the flow the node began for it, or null once a refusal ended that
+ * flow and only a new one can sign in. */
+export interface Signing {
+  name: string
+  begun: Begun | null
+}
+
 /** A sign-in to one of `node`'s servers by pasting the address the browser lands on. `start` begins it on the node,
- * which answers the page to open, and `finish` sends the pasted address, which this keeps nowhere else. */
+ * which answers the page to open, and `finish` sends the pasted address, which this keeps nowhere else. One sign-in
+ * runs at a time, and an answer for one the dialog no longer shows changes nothing in it. */
 export function useMcpSignIn(node: NodeId, onSigned: (name: string, written: Written) => void) {
   const client = useApp((state) => state.mcpClient)
-  const [signing, setSigning] = useState<{ name: string; begun: Begun } | null>(null)
-  const [beginning, setBeginning] = useState<string | null>(null)
+  const attempt = useRef(0)
+  const [signing, setSigning] = useState<Signing | null>(null)
+  const [beginning, setBeginning] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
   const [finishFailure, setFinishFailure] = useState<string | null>(null)
   const [finishing, setFinishing] = useState(false)
 
+  /** Begins a sign-in to `name`, in the open dialog when it starts one again. */
   const start = async (name: string) => {
-    setBeginning(name)
+    if (beginning || finishing) return
+    const current = ++attempt.current
+    const again = signing !== null
+    setBeginning(true)
     setFailure(null)
     setFinishFailure(null)
     try {
-      setSigning({ name, begun: await client.beginSignIn(node, name) })
+      const begun = await client.beginSignIn(node, name)
+      if (current === attempt.current) setSigning({ name, begun })
     } catch (error) {
-      setFailure(refusalOf(error))
+      if (current !== attempt.current) return
+      if (again) setFinishFailure(refusalOf(error))
+      else setFailure(refusalOf(error))
     } finally {
-      setBeginning(null)
+      setBeginning(false)
     }
   }
 
   const finish = async (pasted: string) => {
-    if (signing === null) return
+    if (!signing?.begun || finishing) return
+    const current = attempt.current
+    const { name, begun } = signing
     setFinishing(true)
     setFinishFailure(null)
     try {
-      const written = await client.finishSignIn(node, signing.name, signing.begun.flow, pasted.trim())
-      setSigning(null)
-      onSigned(signing.name, written)
+      const written = await client.finishSignIn(node, name, begun.flow, pasted.trim())
+      if (current === attempt.current) setSigning(null)
+      onSigned(name, written)
     } catch (error) {
+      if (current !== attempt.current) return
+      if (endsSignIn(error)) setSigning({ name, begun: null })
       setFinishFailure(refusalOf(error))
     } finally {
       setFinishing(false)
@@ -152,11 +216,13 @@ export function useMcpSignIn(node: NodeId, onSigned: (name: string, written: Wri
   }
 
   const close = () => {
+    attempt.current += 1
     setSigning(null)
     setFinishFailure(null)
   }
 
-  return { signing, beginning, failure, finishFailure, finishing, start, finish, close }
+  const busy = beginning || signing !== null
+  return { signing, beginning, busy, failure, finishFailure, finishing, start, finish, close }
 }
 
 export type McpSignIn = ReturnType<typeof useMcpSignIn>

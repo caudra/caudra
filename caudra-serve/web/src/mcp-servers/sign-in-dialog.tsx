@@ -16,6 +16,7 @@ export const pastedHint = (redirect: string) => `It starts with ${redirect}`
 export const FINISH = "Finish sign-in"
 export const FINISHING = "Finishing…"
 export const CANCEL = "Cancel"
+export const START_AGAIN = "Start again"
 const FIELD_CLASS = "pointer-coarse:min-h-11"
 
 /** Where a redirect lands, without anything after the path. */
@@ -51,7 +52,18 @@ export function McpSignInDialog({ signIn }: { signIn: McpSignIn }) {
           <DialogHelpTitle topic="mcp-sign-in">{signInTitle(signing?.name ?? "")}</DialogHelpTitle>
           <DialogDescription>{SIGN_IN_DETAIL}</DialogDescription>
         </DialogHeader>
-        {signing && (
+        {signing && !signing.begun && (
+          <>
+            <DialogBody>
+              {signIn.finishFailure && <Notice tone="danger" role="alert" data-testid="mcp-sign-in-failed">{signIn.finishFailure}</Notice>}
+            </DialogBody>
+            <DialogFooter>
+              <DialogClose asChild><Button type="button" variant="outline" className={FIELD_CLASS}>{CANCEL}</Button></DialogClose>
+              <Button type="button" disabled={signIn.beginning} onClick={() => void signIn.start(signing.name)} className={FIELD_CLASS} data-testid="mcp-sign-in-again">{START_AGAIN}</Button>
+            </DialogFooter>
+          </>
+        )}
+        {signing?.begun && (
           <DialogForm onSubmit={submit} noValidate>
             <DialogBody className="flex flex-col gap-3">
               <a className="inline-flex items-center gap-1 self-start text-sm text-primary underline-offset-2 hover:underline" href={signing.begun.authorize_url} target="_blank" rel="noreferrer" data-testid="mcp-sign-in-open">

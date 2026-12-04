@@ -55,7 +55,7 @@ function HubServerCard({ server, label, signIn, onChanged }: { server: FleetMcpS
   const actions = (
     <div className="mt-2 flex flex-wrap gap-2 empty:hidden">
       {signing && (
-        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={signIn.beginning === server.name} onClick={() => void signIn.start(server.name)} data-testid="hub-mcp-sign-in">
+        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={signIn.busy} onClick={() => void signIn.start(server.name)} data-testid="hub-mcp-sign-in">
           {signing === "refused" ? SIGN_IN_AGAIN : SIGN_IN}
         </Button>
       )}

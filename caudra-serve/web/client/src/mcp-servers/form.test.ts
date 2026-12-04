@@ -1,7 +1,26 @@
 import { expect, test } from "bun:test"
 
+import { Refused } from "@/lib/api"
 import type { McpServer } from "@/mcp-servers/api"
-import { CONSENT_NEEDED, COMMAND_EMPTY, DEFAULT_TIMEOUT_MS, draftOf, ENTRY_VALUE_EMPTY, fieldsOf, NAME_INVALID, NAME_TAKEN, NEW_ENTRY, problemsOf, VALUE_FOR_NEW_DESTINATION, type ServerTarget } from "@/mcp-servers/form"
+import {
+  asksConsent,
+  CONSENT_NEEDED,
+  COMMAND_EMPTY,
+  DEFAULT_TIMEOUT_MS,
+  draftOf,
+  endsSignIn,
+  ENTRY_VALUE_EMPTY,
+  fieldsOf,
+  NAME_INVALID,
+  NAME_TAKEN,
+  NEW_ENTRY,
+  problemsOf,
+  SECRET_FOR_NEW_DESTINATION,
+  TIMEOUT_INVALID,
+  VALUE_FOR_NEW_DESTINATION,
+  withUrl,
+  type ServerTarget,
+} from "@/mcp-servers/form"
 import { liveText, NOT_RUNNING, reachText, unlendableText, UNLENDABLE_FALLBACK } from "@/mcp-servers/text"
 
 const SUMMARY = ["npx", "-y", "…"]
@@ -52,6 +71,67 @@ test.each([
   const target: ServerTarget = { kind: "new" }
 
   expect(problemsOf({ ...fieldsOf(target), name: "fresh", ...changed }, target, ["docs"])).toMatchObject({ [field]: problem })
+})
+
+test("an unchanged plain HTTP address asks for consent again and sends it", () => {
+  const lan = edit({ ...HTTP, url: "http://mcp.lan/mcp", oauth: undefined })
+  const fields = { ...fieldsOf(lan), timeout: "90" }
+
+  expect(problemsOf(fields, lan, []).allowHttp).toBe(CONSENT_NEEDED)
+  expect(draftOf({ ...fields, allowHttp: true }, lan)).toMatchObject({ url: "http://mcp.lan/mcp", allow_http: true })
+})
+
+test("an address the node refused for plain HTTP asks for consent until the address changes, which drops it", () => {
+  const reference = edit({ ...HTTP, url: "{env:DOCS_URL}", oauth: undefined })
+  const asked = { ...fieldsOf(reference), consentAskedFor: "{env:DOCS_URL}" }
+
+  expect(asksConsent(asked)).toBe(true)
+  expect(draftOf({ ...asked, allowHttp: true }, reference)).toMatchObject({ allow_http: true })
+  const moved = withUrl({ ...asked, allowHttp: true }, "http://other.lan/mcp")
+  expect(moved.allowHttp).toBe(false)
+  expect(asksConsent(withUrl(asked, "https://mcp.example.com/mcp"))).toBe(false)
+})
+
+test("a saved value held by a reference is entered again or removed at a new address", () => {
+  const referenced = edit({ ...HTTP, headers: [{ name: "Authorization", reference: "{env:TOKEN}" }], oauth: undefined })
+  const fields = withUrl(fieldsOf(referenced), "https://other.example.com/mcp")
+
+  expect(problemsOf(fields, referenced, []).headers).toBe(VALUE_FOR_NEW_DESTINATION)
+  expect(problemsOf({ ...fields, headers: [] }, referenced, []).headers).toBeUndefined()
+})
+
+test("at a new address the saved client secret is entered again or removed, and a removed one is left out", () => {
+  const fields = withUrl(fieldsOf(edit(HTTP)), "https://other.example.com/mcp")
+
+  expect(problemsOf(fields, edit(HTTP), []).clientSecret).toBe(SECRET_FOR_NEW_DESTINATION)
+  const removed = { ...fields, removeClientSecret: true, headers: [] }
+  expect(problemsOf(removed, edit(HTTP), []).clientSecret).toBeUndefined()
+  expect(draftOf(removed, edit(HTTP)).oauth).toEqual({ client_id: "caudra", callback_port: 8123 })
+  expect(draftOf({ ...fields, clientSecret: "new", headers: [] }, edit(HTTP)).oauth).toMatchObject({ client_secret: "new" })
+})
+
+test.each([
+  ["a saved timeout below a second, left as it is", 1_500, "1.5", undefined],
+  ["a timeout to the millisecond", DEFAULT_TIMEOUT_MS, "2.25", 2_250],
+])("%s saves", (_, saved, typed, sent) => {
+  const target = edit({ ...STDIO, timeout: saved })
+  const fields = { ...fieldsOf(target), timeout: typed }
+
+  expect(problemsOf(fields, target, []).timeout).toBeUndefined()
+  expect(draftOf(fields, target).timeout).toBe(sent)
+})
+
+test.each(["0", "0.0001", "301", "ten"])("a timeout of %s is refused", (typed) => {
+  expect(problemsOf({ ...fieldsOf(edit(STDIO)), timeout: typed }, edit(STDIO), []).timeout).toBe(TIMEOUT_INVALID)
+})
+
+test.each([
+  ["a pasted address the node could not read", new Refused("bad", 422, { kind: "redirect" }), false],
+  ["an expired sign-in", new Refused("expired", 410, { kind: "expired" }), true],
+  ["a server that changed", new Refused("changed", 409, { kind: "server_changed" }), true],
+  ["a request that got no answer", new Error("offline"), false],
+])("whether %s ends the sign-in", (_, error, ends) => {
+  expect(endsSignIn(error)).toBe(ends)
 })
 
 test("plain HTTP to loopback needs no consent", () => {

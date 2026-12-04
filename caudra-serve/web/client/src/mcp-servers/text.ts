@@ -61,6 +61,9 @@ export const removedText = (name: string, reached: Reached) => `Removed ${name}.
 export const reconnectedText = (name: string, reached: Reached) => (reached.sessions === 0 ? `No session runs ${name} now.` : `Reconnecting ${name} in ${sessions(reached.sessions)}.`)
 export const signedInText = (name: string, reached: Reached) => `Signed in to ${name}. ${reachText(reached)}`
 export const signedOutText = (name: string, reached: Reached) => `Signed out of ${name}. ${reachText(reached)}`
+export const signInStayed = (name: string) => `The node removed ${name} from mcp.toml but still holds its sign-in.`
+export const RETRY_CLEANUP = "Retry sign-out cleanup"
+export const cleanupSkipped = (name: string) => `A server named ${name} is in mcp.toml again, so its sign-in stays.`
 
 export const STALE_SERVERS = "This node's MCP servers changed since this page read them, so nothing was saved. The page now shows them as they are."
 export const STALE_FORM = "This node's MCP servers changed after this form opened, so nothing was saved. Reload to see the latest."
