@@ -15,6 +15,7 @@ mod hub_accounts;
 mod hub_assignments;
 mod hub_endpoints;
 mod hub_leases;
+mod hub_mcp;
 mod hub_providers;
 mod lease_work;
 mod limits;
@@ -54,8 +55,8 @@ use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
     Inventory, InventorySession, LeaseOutcome, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS,
-    MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
-    StatusActivity, StatusShell, StatusSubagent,
+    MCP_LEASE_PROVIDER, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey,
+    QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -116,7 +117,7 @@ pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
     NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub,
 };
-use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading};
+use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading, Refusals};
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
@@ -812,8 +813,11 @@ impl LinkHub {
                 Ok(Ok(lending)) if told.as_ref() != Some(&lending) => {
                     let before = told.take().unwrap_or_default();
                     let messages = lending_changes(&before, &lending);
-                    if lending.providers.is_empty() && lending.endpoints.is_empty() {
-                        self.hub_accounts.note_refused(id, Vec::new(), Vec::new());
+                    if lending.providers.is_empty()
+                        && lending.endpoints.is_empty()
+                        && lending.mcp.is_empty()
+                    {
+                        self.hub_accounts.note_refused(id, Refusals::default());
                     }
                     for message in messages {
                         if let Err(error) = link.link.control().send(message) {
@@ -1467,6 +1471,9 @@ impl LinkHub {
                     tokio::spawn(async move {
                         let _in_flight = in_flight;
                         let outcome = blocking(move || {
+                            if provider == MCP_LEASE_PROVIDER {
+                                return hub_mcp::lend(&node, &account);
+                            }
                             hub_accounts::lend(
                                 &links,
                                 &node,
@@ -1486,8 +1493,19 @@ impl LinkHub {
                     });
                     Ok(())
                 }
-                Ok(Message::HubProvidersRefused { refused, endpoints }) => {
-                    self.hub_accounts.note_refused(id, refused, endpoints);
+                Ok(Message::HubProvidersRefused {
+                    refused,
+                    endpoints,
+                    mcp,
+                }) => {
+                    self.hub_accounts.note_refused(
+                        id,
+                        Refusals {
+                            providers: refused,
+                            endpoints,
+                            mcp,
+                        },
+                    );
                     Ok(())
                 }
                 Ok(Message::QuotaReading {
@@ -1989,12 +2007,14 @@ fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
             (before.accounts != after.accounts
                 || before.tenure != after.tenure
                 || before.providers != after.providers
-                || before.endpoints != after.endpoints)
+                || before.endpoints != after.endpoints
+                || before.mcp != after.mcp)
                 .then(|| Message::HubAccounts {
                     tenure: after.tenure.clone(),
                     accounts: after.accounts.clone(),
                     providers: after.providers.clone(),
                     endpoints: after.endpoints.clone(),
+                    mcp: after.mcp.clone(),
                 }),
         )
         .collect()

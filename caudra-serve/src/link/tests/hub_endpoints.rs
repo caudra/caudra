@@ -293,6 +293,7 @@ fn a_hub_lends_its_model_endpoints_by_name_and_never_a_secret() {
         accounts: lending.accounts,
         providers: lending.providers,
         endpoints: lending.endpoints,
+        mcp: lending.mcp,
     }
     .encode()
     .unwrap();

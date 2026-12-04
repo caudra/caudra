@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use super::hub_accounts::{
     Failure, LEASE_BUSY, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING,
-    LEASE_SIGNED_OUT, fits, known_node, managed_in, tenures, unreadable,
+    LEASE_SIGNED_OUT, fits, known_node, lent_mcp, managed_in, tenures, unreadable,
 };
 use super::hub_providers::{Exports, REFERENCE_KIND};
 use super::{LinkHub, blocking};
@@ -503,7 +503,13 @@ async fn replace(
                 }
             }
             let (_, accounts) = links.hub_accounts.assigned(&id, tenure.as_ref())?;
-            if !fits(&accounts, &Exports::read()?, exports.lendable_all(&assigned)) {
+            let mcp = lent_mcp(&links, &id, tenure.as_ref())?;
+            if !fits(
+                &accounts,
+                &Exports::read()?,
+                exports.lendable_all(&assigned),
+                mcp,
+            ) {
                 return Err(Failure::TooMany);
             }
             let (before, after): (BTreeSet<_>, BTreeSet<_>) =

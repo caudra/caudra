@@ -42,6 +42,7 @@ use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE};
 use caudra_config::migration::MigrationError;
 use caudra_config::settings::Applies;
 use caudra_link::identity::random_id;
+use caudra_providers::accounts::hub::{LentMcp, lent_mcp};
 use caudra_storage::auth::{McpServerName, delete_mcp_auth, load_mcp_auth};
 use caudra_storage::mcp_trust::is_project_trusted;
 use caudra_storage::{StateDir, StorageError};
@@ -203,8 +204,34 @@ struct McpReply {
     projects: Vec<ProjectListed>,
     /// Projects past [`MAX_PROJECTS`], whose servers are not listed.
     projects_omitted: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lent: Option<LentListed>,
     #[serde(flatten)]
     running: Reached,
+}
+
+/// The servers the hub that manages this node lends it, which no write here
+/// changes, and those it lends that this node refused.
+#[derive(Serialize)]
+struct LentListed {
+    hub: String,
+    servers: Vec<LentServer>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    refused: Vec<RefusedLent>,
+}
+
+#[derive(Serialize)]
+struct LentServer {
+    name: String,
+    url: String,
+    timeout: u64,
+    live: Live,
+}
+
+#[derive(Serialize)]
+struct RefusedLent {
+    name: String,
+    code: String,
 }
 
 /// The running sessions, and the sets of servers they hold, that a command
@@ -297,6 +324,14 @@ struct ProjectServer {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     headers: Vec<String>,
     trust: Trust,
+    /// The managing hub lends a server by its name, which runs in its
+    /// place.
+    #[serde(skip_serializing_if = "is_false")]
+    replaced_by_hub: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Serialize)]
@@ -646,9 +681,10 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
         Ok(path) => path,
         Err(refusal) => return refusal.into(),
     };
-    let (live, running) = live(&state).await;
+    let (live, lent_live, running) = live(&state).await;
     let (storage, projects) = (state.state_dir.clone(), Arc::clone(&state.projects));
     blocking(move || {
+        let lent = lent_mcp();
         let file = McpFile::load(&path)?;
         let written = file.servers()?;
         let expanded = read_config(&path, McpConfigSource::Global).ok().flatten();
@@ -665,7 +701,10 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
                 listed(name, server, expanded_url, &storage, &live)
             })
             .collect();
-        let (projects, projects_omitted) = project_servers(&projects, &storage);
+        let (mut projects, projects_omitted) = project_servers(&projects, &storage);
+        for server in projects.iter_mut().flat_map(|project| &mut project.servers) {
+            server.replaced_by_hub = lent.servers.iter().any(|lent| lent.name == server.name);
+        }
         let revision = etag(file.revision());
         Ok(with_etag(
             &revision.clone(),
@@ -675,6 +714,7 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
                 servers,
                 projects,
                 projects_omitted,
+                lent: lent_listed(lent, &lent_live),
                 running,
             }),
         ))
@@ -683,17 +723,19 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
 }
 
 /// Where the running sessions stand with each server of the global file,
-/// and how many run.
-async fn live(state: &NodeState) -> (HashMap<String, Live>, Reached) {
-    let mut live: HashMap<String, Live> = HashMap::new();
+/// and with each the managing hub lends, and how many run.
+async fn live(state: &NodeState) -> (HashMap<String, Live>, HashMap<String, Live>, Reached) {
+    let (mut global, mut lent): (HashMap<String, Live>, HashMap<String, Live>) = Default::default();
     let mut running = Reached::default();
     for set in state.host.mcp_servers().await {
         running.sessions += set.sessions;
         running.server_sets += 1;
         for info in &set.handle.reader().load().infos {
-            if info.review.config_source != McpConfigSource::Global {
-                continue;
-            }
+            let live = match info.review.config_source {
+                McpConfigSource::Global => &mut global,
+                McpConfigSource::Hub => &mut lent,
+                McpConfigSource::Project | McpConfigSource::Runtime => continue,
+            };
             *live
                 .entry(info.name.clone())
                 .or_default()
@@ -701,7 +743,32 @@ async fn live(state: &NodeState) -> (HashMap<String, Live>, Reached) {
                 .or_default() += set.sessions;
         }
     }
-    (live, running)
+    (global, lent, running)
+}
+
+/// What `lent` lists, `None` while no hub lends this node a server.
+fn lent_listed(lent: LentMcp, live: &HashMap<String, Live>) -> Option<LentListed> {
+    (!lent.servers.is_empty() || !lent.refused.is_empty()).then(|| LentListed {
+        hub: lent.hub,
+        servers: lent
+            .servers
+            .into_iter()
+            .map(|server| LentServer {
+                live: live.get(&server.name).cloned().unwrap_or_default(),
+                url: shown_url(&server.url),
+                timeout: server.timeout_ms,
+                name: server.name,
+            })
+            .collect(),
+        refused: lent
+            .refused
+            .into_iter()
+            .map(|refused| RefusedLent {
+                name: refused.name,
+                code: refused.code,
+            })
+            .collect(),
+    })
 }
 
 const fn live_state(status: &McpServerStatus) -> &'static str {
@@ -943,6 +1010,7 @@ fn project_server(
         environment,
         headers,
         trust,
+        replaced_by_hub: false,
     }
 }
 
@@ -1316,6 +1384,7 @@ fn checked(edit: &ServerEdit) -> RawServerConfig {
                 callback_path: oauth.callback_path.clone(),
                 callback_hostname: oauth.callback_hostname.clone(),
             }),
+            allow_private: false,
         }),
     };
     RawServerConfig {
@@ -3063,6 +3132,7 @@ mod tests {
                 url: url.to_owned(),
                 headers: HashMap::new(),
                 oauth: None,
+                allow_private: false,
             }),
         };
 

@@ -21,16 +21,16 @@ use caudra_config::named_endpoint::ModelClass as EndpointClass;
 use caudra_config::providers::{PROVIDERS_FILE, Protocol, ProvidersFile};
 use caudra_link::LinkError;
 use caudra_link::control::{
-    Control, HubAccount, HubAccountKind as WireKind, HubEndpoint, HubProvider, LeaseGrant,
-    LeaseOutcome, LeasedSecret, MAX_HUB_ENDPOINTS, MAX_HUB_PROVIDERS, Message, ModelClass,
-    QuotaWindowReading, REFUSED_DEFINITION, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_TAKEN,
-    REFUSED_TOO_MANY, RefusedEndpoint, RefusedProvider,
+    Control, HubAccount, HubAccountKind as WireKind, HubEndpoint, HubMcpServer, HubProvider,
+    LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_ENDPOINTS, MAX_HUB_PROVIDERS, Message,
+    ModelClass, QuotaWindowReading, REFUSED_DEFINITION, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL,
+    REFUSED_TAKEN, REFUSED_TOO_MANY, RefusedEndpoint, RefusedProvider,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{
     CustomProvider, HubAccountKind, HubAssignment, HubCredentials, Lease, Lent, LentEndpoints,
-    define_hub_providers, names_own_provider,
+    LentMcp, define_hub_providers, names_own_provider,
 };
 use caudra_providers::accounts::invalidate;
 use caudra_storage::accounts::{AccountName, StoredAccountHealth};
@@ -40,9 +40,13 @@ use caudra_storage::private_file::PrivateFile;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::watch;
 
-use super::hub_accounts::LEASE_BUSY;
+use self::mcp::{McpFrom, McpScreen};
+use super::hub_accounts::{LEASE_BUSY, LEASE_NOT_LEASABLE};
 use crate::manage::Managers;
+
+mod mcp;
 
 /// The first version of the file.
 pub(crate) const HUB_LEASES_VERSION: u32 = 1;
@@ -148,6 +152,9 @@ struct Leasing {
     /// accounts the file never keeps either.
     defined: Option<(String, HashSet<String>)>,
     lent: Option<LentFrom>,
+    mcp: Option<McpFrom>,
+    /// The providers the hub that told last defined and the node refused.
+    refused_providers: Vec<RefusedProvider>,
 }
 
 /// The decision and embedding endpoints a hub lends, in memory only, and
@@ -288,12 +295,14 @@ impl Leasing {
         due
     }
 
-    /// Whether `hub` told its accounts or endpoints in `tenure`.
+    /// Whether `hub` told its accounts, endpoints, or MCP servers in
+    /// `tenure`.
     fn told_in(&self, hub: &str, tenure: &Locator) -> bool {
         self.assigned
             .get(hub)
             .is_some_and(|told| told.tenure == *tenure)
             || self.lent_by(hub).is_some_and(|lent| lent.tenure == *tenure)
+            || self.mcp_by(hub).is_some_and(|mcp| mcp.tenure == *tenure)
     }
 }
 
@@ -301,6 +310,7 @@ pub(crate) struct HubLeases {
     file: PrivateFile,
     managers: Managers,
     leasing: Mutex<Leasing>,
+    mcp_changed: watch::Sender<()>,
 }
 
 /// Ends the node's use of a link once the code that heard it stops, however
@@ -324,11 +334,12 @@ impl LinkedHub<'_> {
             .answered(&self.hub, self.token, request, outcome, now_millis());
     }
 
-    /// Screens what the hub lends again once `providers.toml` changed, asks
-    /// again for each lease whose term ends soon, and drops each whose term
-    /// ended.
+    /// Screens what the hub lends again once `providers.toml` or `mcp.toml`
+    /// changed, asks again for each lease whose term ends soon, and drops
+    /// each whose term ended.
     pub(super) fn renew(&self) {
         self.leases.rescreen();
+        self.leases.rescreen_mcp();
         self.leases.renew(&self.hub, now_millis());
     }
 }
@@ -364,6 +375,7 @@ impl HubLeases {
                 assigned,
                 ..Leasing::default()
             }),
+            mcp_changed: watch::Sender::new(()),
         })
     }
 
@@ -418,8 +430,9 @@ impl HubLeases {
 
     /// Keeps the accounts `hub` lets the node use while it manages the
     /// node in `told_in`, the tenure it told them for, the definitions of
-    /// the hub's providers those accounts belong to, and the decision and
-    /// embedding endpoints it lends, and drops what it lent for any other,
+    /// the hub's providers those accounts belong to, the decision and
+    /// embedding endpoints, and the MCP servers it lends, and drops what it
+    /// lent for any other,
     /// then asks for a lease of each account and endpoint key it does not
     /// hold. A hub that does not manage the node in that tenure, as far as
     /// the node can confirm under the same lock that publishes the list, is
@@ -431,14 +444,17 @@ impl HubLeases {
         accounts: Vec<HubAccount>,
         defined: Vec<HubProvider>,
         endpoints: Vec<HubEndpoint>,
+        mcp: Vec<HubMcpServer>,
     ) {
-        let told_definitions = !defined.is_empty() || !endpoints.is_empty();
+        let told_definitions = !defined.is_empty() || !endpoints.is_empty() || !mcp.is_empty();
         let stamp = providers_stamp();
         let all = endpoints.clone();
         let (taken, refused) = screen(defined);
         let (lent, refused_endpoints) = screen_endpoints(endpoints);
+        let mcp = McpScreen::of(mcp);
         let (providers, control, asking, answer) = {
             let mut leasing = self.leasing();
+            let mcp_before = leasing.mcp_servers().to_vec();
             let tenure = self
                 .tenure(hub)
                 .filter(|tenure| told_in.as_ref() == Some(tenure));
@@ -518,8 +534,16 @@ impl HubLeases {
                     .flat_map(|told| &told.accounts)
                     .map(|account| account.provider.clone()),
             );
-            let answer = (tenure.is_some() && told_definitions)
-                .then(|| (refused.clone(), refused_endpoints.clone()));
+            leasing.keep_mcp(hub, tenure.as_ref(), mcp);
+            self.note_mcp(&mcp_before, &leasing);
+            leasing.refused_providers = refused.clone();
+            let answer = (tenure.is_some() && told_definitions).then(|| {
+                (
+                    refused.clone(),
+                    refused_endpoints.clone(),
+                    leasing.refused_mcp(hub),
+                )
+            });
             let asking: Vec<(String, String)> = accounts
                 .iter()
                 .filter(|account| account.kind != WireKind::Keyless)
@@ -573,8 +597,12 @@ impl HubLeases {
         let Some(control) = control else {
             return;
         };
-        if let Some((refused, endpoints)) = answer
-            && let Err(error) = control.send(Message::HubProvidersRefused { refused, endpoints })
+        if let Some((refused, endpoints, mcp)) = answer
+            && let Err(error) = control.send(Message::HubProvidersRefused {
+                refused,
+                endpoints,
+                mcp,
+            })
         {
             tracing::debug!(%hub, %error, "could not tell a hub which providers this node refused");
         }
@@ -598,6 +626,11 @@ impl HubLeases {
         let (taken, refused) = screen_endpoints(all.clone());
         let (hub, control, message, asking) = {
             let mut leasing = self.leasing();
+            let refused_mcp = leasing
+                .lent
+                .as_ref()
+                .map(|lent| leasing.refused_mcp(&lent.hub))
+                .unwrap_or_default();
             let Some(lent) = leasing.lent.as_mut().filter(|lent| lent.all == all) else {
                 return;
             };
@@ -610,6 +643,7 @@ impl HubLeases {
             let message = Message::HubProvidersRefused {
                 refused: lent.refused_providers.clone(),
                 endpoints: refused.clone(),
+                mcp: refused_mcp,
             };
             *lent = LentFrom {
                 all,
@@ -671,12 +705,14 @@ impl HubLeases {
     pub(super) fn recheck_management(&self) {
         let providers = {
             let mut leasing = self.leasing();
-            match managing(&self.managers) {
+            let mcp_before = leasing.mcp_servers().to_vec();
+            let providers = match managing(&self.managers) {
                 Ok(current) => self.drop_ended(&mut leasing, current.as_ref()),
                 Err(error) => {
-                    tracing::warn!(%error, "withdrew hub leases, providers, and model endpoints as this node could not read which hub manages it");
+                    tracing::warn!(%error, "withdrew hub leases, providers, model endpoints, and MCP servers as this node could not read which hub manages it");
                     let mut providers = leasing.withdraw_all();
                     leasing.lent = None;
+                    leasing.mcp = None;
                     if let Some((hub, slugs)) = leasing.defined.take() {
                         if let Some(told) = leasing.assigned.get_mut(&hub) {
                             told.accounts
@@ -686,7 +722,9 @@ impl HubLeases {
                     }
                     providers
                 }
-            }
+            };
+            self.note_mcp(&mcp_before, &leasing);
+            providers
         };
         refresh_pools(providers);
     }
@@ -704,6 +742,7 @@ impl HubLeases {
             .keys()
             .chain(leasing.defined.as_ref().map(|(hub, _)| hub))
             .chain(leasing.lent.as_ref().map(|lent| &lent.hub))
+            .chain(leasing.mcp.as_ref().map(|mcp| &mcp.hub))
             .filter(|hub| {
                 current.is_none_or(|(managing, tenure)| {
                     *hub != managing || !leasing.told_in(hub, tenure)
@@ -721,6 +760,9 @@ impl HubLeases {
             if leasing.lent_by(&hub).is_some() {
                 leasing.lent = None;
             }
+            if leasing.mcp_by(&hub).is_some() {
+                leasing.mcp = None;
+            }
             if let Some(told) = leasing.assigned.remove(&hub) {
                 providers.extend(told.accounts.into_iter().map(|account| account.provider));
             }
@@ -732,10 +774,11 @@ impl HubLeases {
         providers
     }
 
-    /// Whether the node keeps any hub's accounts or endpoints.
+    /// Whether the node keeps any hub's accounts, endpoints, or MCP
+    /// servers.
     pub(super) fn keeps_any(&self) -> bool {
         let leasing = self.leasing();
-        !leasing.assigned.is_empty() || leasing.lent.is_some()
+        !leasing.assigned.is_empty() || leasing.lent.is_some() || leasing.mcp.is_some()
     }
 
     /// Writes what each hub told, but for the accounts of a provider a hub
@@ -803,18 +846,29 @@ impl HubLeases {
                         .as_ref()
                         .is_some_and(|tenure| leasing.told_in(hub, tenure)) =>
                 {
-                    leasing.busy.remove(&key);
-                    leasing.held.insert(
-                        key,
-                        Held {
-                            lease: lease(grant.clone()),
-                            until_ms: now_ms.saturating_add(millis(LEASE_TERM)),
-                            definition: asked.definition.clone(),
-                        },
-                    );
-                    LeaseOutcome::Granted {
-                        grant,
-                        tenure: lent_in,
+                    match lease(grant.clone()) {
+                        Some(lease) => {
+                            leasing.busy.remove(&key);
+                            leasing.held.insert(
+                                key,
+                                Held {
+                                    lease,
+                                    until_ms: now_ms.saturating_add(millis(LEASE_TERM)),
+                                    definition: asked.definition.clone(),
+                                },
+                            );
+                            LeaseOutcome::Granted {
+                                grant,
+                                tenure: lent_in,
+                            }
+                        }
+                        None => {
+                            tracing::warn!(%hub, provider = %asked.provider, "refused headers a hub lent for an account or model endpoint, which takes none");
+                            leasing.held.remove(&key);
+                            LeaseOutcome::Refused {
+                                code: LEASE_NOT_LEASABLE.to_owned(),
+                            }
+                        }
                     }
                 }
                 LeaseOutcome::Granted { .. } => {
@@ -1226,22 +1280,25 @@ const fn wire_class(class: EndpointClass) -> ModelClass {
     }
 }
 
-fn lease(grant: LeaseGrant) -> Lease {
+/// What an account or model endpoint holds of `grant`, `None` for the
+/// headers only an MCP server takes.
+fn lease(grant: LeaseGrant) -> Option<Lease> {
     match grant {
         LeaseGrant::Access {
             access,
             expires_ms,
             account_id,
-        } => Lease::Access(OAuthTokens {
+        } => Some(Lease::Access(OAuthTokens {
             access: access.expose().to_owned(),
             refresh: String::new(),
             expires: expires_ms,
             account_id,
-        }),
-        LeaseGrant::ApiKey { key, host } => Lease::ApiKey {
+        })),
+        LeaseGrant::ApiKey { key, host } => Some(Lease::ApiKey {
             key: key.expose().to_owned(),
             host,
-        },
+        }),
+        LeaseGrant::Headers { .. } => None,
     }
 }
 
@@ -1305,7 +1362,12 @@ impl HubCredentials for HubLeases {
             unreachable(hub)
         })?;
         match outcome {
-            LeaseOutcome::Granted { grant, .. } => Ok(lease(grant)),
+            LeaseOutcome::Granted { grant, .. } => lease(grant).ok_or_else(|| {
+                AgentError::api(
+                    401,
+                    format!("hub {hub} lent {provider} account {account} as headers"),
+                )
+            }),
             LeaseOutcome::Refused { code } if code == LEASE_BUSY => Err(AgentError::api(
                 BUSY_STATUS,
                 format!("hub {hub} is busy lending accounts, try again"),
@@ -1343,6 +1405,10 @@ impl HubCredentials for HubLeases {
 
     fn rescreen(&self) {
         Self::rescreen(self);
+    }
+
+    fn lent_mcp(&self) -> LentMcp {
+        self.lent_mcp_now()
     }
 
     fn report_quota(
@@ -1492,6 +1558,7 @@ mod tests {
                 accounts,
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
             );
         }
 
@@ -1501,6 +1568,7 @@ mod tests {
                 Some(self.tenure()),
                 accounts,
                 providers,
+                Vec::new(),
                 Vec::new(),
             );
         }
@@ -1512,6 +1580,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 endpoints,
+                Vec::new(),
             );
         }
 
@@ -1673,6 +1742,7 @@ mod tests {
             vec![account(WORK)],
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(node.leases.assigned().is_empty());
@@ -1688,6 +1758,7 @@ mod tests {
             &node.hub,
             Some(random_id().unwrap()),
             vec![account(WORK)],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -1941,6 +2012,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             vec![lent(ModelClass::Decisions, LENT, false)],
+            Vec::new(),
         );
 
         assert!(node.leases.leasing().lent.is_none());
