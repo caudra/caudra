@@ -57,6 +57,8 @@ pub const INTERACTIVE_LIMITS: Limits = Limits {
     memory: 1024 * MEBIBYTE,
 };
 pub const WALK_LIMITS: Limits = INTERACTIVE_LIMITS;
+/// The most commits one page of a graph walks to lay out.
+pub const GRAPH_PAGE_LIMIT: usize = 200;
 pub const MERGE_LIMITS: Limits = Limits {
     time: Duration::from_secs(60),
     memory: 2048 * MEBIBYTE,
@@ -1157,9 +1159,9 @@ impl Engine {
         }
     }
 
-    /// One page, from `offset` and at most `limit` long, of the history `source` names in
-    /// `repository`, as [`Repo::graph`] reads it, under a walk's limits. Refused once `stop`
-    /// answers true.
+    /// One page, from `offset` and at most `limit` long, and never longer than
+    /// [`GRAPH_PAGE_LIMIT`], of the history `source` names in `repository`, as [`Repo::graph`]
+    /// reads it, under a walk's limits. Refused once `stop` answers true.
     pub fn graph(
         &self,
         repository: &Checked,
@@ -1172,7 +1174,7 @@ impl Engine {
             repository: repository.clone(),
             source: source.clone(),
             offset,
-            limit,
+            limit: limit.min(GRAPH_PAGE_LIMIT),
         };
         match self.run(job, stop)? {
             (Answer::Graph(page), files) if files.is_empty() => Ok(page),

@@ -16,7 +16,7 @@ use caudra_diff::wire::{VERSION, content_hash};
 use caudra_diff::{ENGINE_REVISION, Effort};
 use caudra_files::fs::confined::{self, MAX_FILE_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
-use caudra_files::scm::engine::{Checked, Engine, Sides as ReadSides, SidesOf};
+use caudra_files::scm::engine::{Checked, Engine, GRAPH_PAGE_LIMIT, Sides as ReadSides, SidesOf};
 use caudra_files::scm::ops::{
     self, AbortRequest, BranchRequest, CommitRequest, DeleteBranchRequest,
     DeleteRemoteBranchRequest, DeleteTagRequest, FetchRequest, GitOutput, MergeRequest, OpsError,
@@ -55,7 +55,7 @@ use crate::node::NodeState;
 
 const MAX_PATHS: usize = 1000;
 const GRAPH_PAGE: usize = 100;
-pub(super) const MAX_GRAPH_PAGE: usize = 200;
+pub(super) const MAX_GRAPH_PAGE: usize = GRAPH_PAGE_LIMIT;
 /// How long a git operation holds the connection open: past
 /// [`ops::GIT_TIMEOUT`], so the reply reports git's own deadline.
 const GIT_LIFETIME: Duration = Duration::from_secs(125);

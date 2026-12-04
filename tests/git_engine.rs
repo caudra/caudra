@@ -8,12 +8,13 @@ use std::env;
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::fs::File;
+use std::io::Write as _;
 #[cfg(target_os = "linux")]
 use std::iter;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,11 +31,13 @@ use caudra_agent::{AgentMode, CancelToken};
 use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::engine::{
-    Checked, Class, ConflictRead, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES,
-    MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED, SidesOf, WALK_LIMITS,
-    start_from, statuses_begun, statuses_waiting,
+    Checked, Class, ConflictRead, Engine, GRAPH_PAGE_LIMIT, INTERACTIVE_LIMITS, Limits,
+    MAX_ENGINES, MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED, SidesOf,
+    WALK_LIMITS, start_from, statuses_begun, statuses_waiting,
 };
-use caudra_files::scm::repo::{ConflictLabels, HISTORY_PAGE_LIMIT, Ref, RefKind, Repo, ScmError};
+use caudra_files::scm::repo::{
+    BaseState, ConflictLabels, HISTORY_PAGE_LIMIT, HistorySource, Ref, RefKind, Repo, ScmError,
+};
 use gix::ObjectId;
 use gix::fs::SharedPermissions;
 use gix::index::entry::{Flags, Mode};
@@ -46,7 +49,7 @@ use test_case::test_case;
 use workcell_git::MAX_DELTA_CHAIN;
 #[cfg(unix)]
 use workcell_git::OpenError;
-use workcell_git::testing::{Link, write_pack};
+use workcell_git::testing::{Link, write_pack, write_pack_of};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
 const MEBIBYTE: u64 = 1024 * 1024;
@@ -115,6 +118,12 @@ const PEAK_FIELD: &str = "VmHWM:";
 #[cfg(target_os = "linux")]
 const KIBIBYTE: u64 = 1024;
 const GRAPH: &str = "people.cgraph";
+const BASE_TEXT: &str = "base";
+const MAIN_REF: &str = "refs/heads/main";
+const HEAD_ON_MAIN: &str = "ref: refs/heads/main\n";
+/// A commit of the empty tree, and a tag of it, as a delta rebuilds each in [`swollen`].
+const SWOLLEN_COMMIT: &[u8] = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000\n\nswollen\n";
+const SWOLLEN_TAG: &[u8] = b"object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype tree\ntag v1\ntagger A <a@caudra.invalid> 0 +0000\n\nswollen\n";
 const TEXT: &str = "notes.txt";
 const DRAWING: &str = "flow.excalidraw";
 const DRAWN: &str = r#"{"type":"excalidraw","elements":[]}"#;
@@ -156,6 +165,54 @@ const MILLIS_PER_SECOND: f64 = 1000.0;
 const PERCENT: usize = 100;
 const MEDIAN: usize = 50;
 const P95: usize = 95;
+const GIT: &str = "git";
+/// The configuration every `git` these tests run starts from, so none of the user's reaches it.
+const GIT_SETTINGS: [&str; 6] = [
+    "-c",
+    "user.name=A",
+    "-c",
+    "user.email=a@caudra.invalid",
+    "-c",
+    "init.defaultBranch=main",
+];
+const NO_GLOBAL_CONFIG: (&str, &str) = ("GIT_CONFIG_GLOBAL", "/dev/null");
+const NO_SYSTEM_CONFIG: (&str, &str) = ("GIT_CONFIG_NOSYSTEM", "1");
+/// Commits in a history whose graph takes a walk several times [`BRIEF`] to lay out.
+const LONG_HISTORY: usize = 200_000;
+const BRIEF: Limits = Limits {
+    time: Duration::from_millis(50),
+    memory: WALK_LIMITS.memory,
+};
+/// Every this many commits of [`LONG_HISTORY`] merges the one before its parent too.
+const MERGE_EVERY: usize = 7;
+/// Set in this test binary's environment when it runs as the child of
+/// [`a_walk_outlives_the_process_that_asked_only_until_its_deadline`].
+#[cfg(target_os = "linux")]
+const ORPHANING_MARKER: &str = "CAUDRA_TEST_GIT_ENGINE_ORPHANING";
+#[cfg(target_os = "linux")]
+const ORPHANING_TEST: &str = "a_walk_outlives_the_process_that_asked_only_until_its_deadline";
+/// How long an engine whose asking process is gone may run past its time limit.
+#[cfg(target_os = "linux")]
+const ORPHAN_GRACE: Duration = Duration::from_secs(5);
+/// How often [`gone`] looks again for a process.
+#[cfg(target_os = "linux")]
+const GONE_POLL: Duration = Duration::from_millis(20);
+#[cfg(target_os = "linux")]
+const ZOMBIE: &str = "Z";
+/// The first commit of [`long_history`].
+const ROOT_REF: &str = "refs/heads/root";
+const ORIGIN: &str = "origin";
+const CLONE: &str = "clone";
+const FEATURE: &str = "feature";
+const TOPIC: &str = "topic";
+const ORIGIN_MAIN: &str = "origin/main";
+const ORIGIN_MAIN_REF: &str = "refs/remotes/origin/main";
+/// Commits a checkout makes past its upstream, and those its upstream makes past it.
+const AHEAD: usize = 2;
+const BEHIND: usize = 3;
+/// Commits a shallow clone takes of its origin's history.
+const SHALLOW_DEPTH: &str = "2";
+const DIVERGENCE_CAP: usize = 1_000;
 const SIGNATURES: &str =
     "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
 
@@ -1102,6 +1159,369 @@ fn a_stopped_job_ends_its_engine_at_once() {
     let stopped = stopped.into_inner().unwrap().unwrap();
     assert!(stopped.elapsed() < PROMPTLY, "{:?}", stopped.elapsed());
     assert_eq!(children(), 0);
+}
+
+/// Runs `git` in `dir` with `args`, under [`GIT_SETTINGS`] and none of the user's configuration,
+/// and answers what it wrote, trimmed.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new(GIT)
+        .current_dir(dir)
+        .envs([NO_GLOBAL_CONFIG, NO_SYSTEM_CONFIG])
+        .args(GIT_SETTINGS)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// A repository whose `main` holds [`LONG_HISTORY`] empty commits, every [`MERGE_EVERY`]th
+/// merging another, and whose [`ROOT_REF`] names the first, written by `git fast-import` in one
+/// pack.
+fn long_history() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let mut stream = String::new();
+    for mark in 1..=LONG_HISTORY {
+        stream.push_str(&format!(
+            "commit refs/heads/{MAIN}\nmark :{mark}\ncommitter A <a@caudra.invalid> {mark} +0000\ndata 0\n"
+        ));
+        if mark > 1 {
+            stream.push_str(&format!("from :{}\n", mark - 1));
+        }
+        if mark > 2 && mark % MERGE_EVERY == 0 {
+            stream.push_str(&format!("merge :{}\n", mark - 2));
+        }
+    }
+    stream.push_str(&format!("reset {ROOT_REF}\nfrom :1\n"));
+    let mut import = Command::new(GIT)
+        .current_dir(dir.path())
+        .envs([NO_GLOBAL_CONFIG, NO_SYSTEM_CONFIG])
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    import
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(import.wait().unwrap().success());
+    dir
+}
+
+/// The first page of every branch's history of `dir`, as a workbench's graph reads it.
+fn graph_page(engine: &Engine, dir: &Path) -> Result<(), ScmError> {
+    let checked = Checked::worktree(&Repo::discover(dir).unwrap()).unwrap();
+    engine
+        .graph(&checked, &HistorySource::all(), 0, GRAPH_PAGE_LIMIT, &never)
+        .map(drop)
+}
+
+/// A graph whose walk outlasts its time limit is refused within a second of that limit.
+#[test]
+fn a_graph_walk_past_its_time_limit_is_refused_within_a_second_of_it() {
+    let dir = long_history();
+    let started = Instant::now();
+    let walked = graph_page(&engine(BRIEF), dir.path());
+    assert!(
+        matches!(walked, Err(ScmError::TimeLimit(seconds)) if seconds == BRIEF.time.as_secs()),
+        "{walked:?}"
+    );
+    assert!(
+        started.elapsed() < BRIEF.time + TIME_LIMIT_GRACE,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A divergence asked for within less time than a walk's limit, as automation asks for one, is
+/// refused once that time passed.
+#[test]
+fn a_divergence_is_walked_only_within_the_time_given() {
+    let dir = long_history();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let started = Instant::now();
+    let walked = engine(WALK_LIMITS).diverged(&checked, ROOT_REF, LONG_HISTORY, BRIEF.time, &never);
+    assert!(
+        matches!(walked, Err(ScmError::TimeLimit(seconds)) if seconds == BRIEF.time.as_secs()),
+        "{walked:?}"
+    );
+    assert!(
+        started.elapsed() < BRIEF.time + TIME_LIMIT_GRACE,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// Whether the process `pid` is gone: ended and waited for, or ended and waiting to be.
+#[cfg(target_os = "linux")]
+fn gone(pid: &str) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, fields)| fields.starts_with(ZOMBIE))
+    })
+}
+
+/// The children of the process `pid`.
+#[cfg(target_os = "linux")]
+fn children_of(pid: u32) -> Vec<String> {
+    fs::read_dir(format!("/proc/{pid}/task"))
+        .map(|tasks| {
+            tasks
+                .flatten()
+                .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
+                .flat_map(|children| {
+                    children
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A walk's engine whose asking process was killed ends by its own deadline: its time limit and
+/// the grace an orphan has. This test runs itself again as that process, whose walk computes
+/// until its limit ends it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_walk_outlives_the_process_that_asked_only_until_its_deadline() {
+    if env::var_os(ORPHANING_MARKER).is_some() {
+        engine(SHORT).spin(Class::Walk, &never).unwrap_err();
+        return;
+    }
+    let mut asking = Command::new(env::current_exe().unwrap())
+        .args(["--exact", ORPHANING_TEST, "--nocapture"])
+        .env(ORPHANING_MARKER, "1")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let walking = loop {
+        if let Some(walking) = children_of(asking.id()).pop() {
+            break walking;
+        }
+        assert!(asking.try_wait().unwrap().is_none(), "the walk ended first");
+        thread::yield_now();
+    };
+    asking.kill().unwrap();
+    let killed = Instant::now();
+    asking.wait().unwrap();
+    while !gone(&walking) {
+        assert!(
+            killed.elapsed() < SHORT.time + ORPHAN_GRACE + TIME_LIMIT_GRACE,
+            "{:?}",
+            killed.elapsed()
+        );
+        thread::sleep(GONE_POLL);
+    }
+}
+
+/// A repository whose `main`, checked out, is a commit over a parent commit, and whose tag
+/// [`TAG`] is a tag object, the parent and the tag each rebuilt by a delta over a base past
+/// [`SMALL`]'s memory cap.
+fn swollen() -> (TempDir, Checked) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let git_dir = repo.git_dir().to_path_buf();
+    let objects = git_dir.join(OBJECTS);
+    let swell = |kind, object| write_pack_of(&objects, kind, HUGE_BASE, &[Link::Insert(object)]);
+    let parent = swell(Kind::Commit, SWOLLEN_COMMIT);
+    let tag = swell(Kind::Tag, SWOLLEN_TAG);
+    let tree = repo.objects.write_buf(Kind::Tree, b"").unwrap();
+    let commit = format!("tree {tree}\nparent {parent}\n{SIGNATURES}\n\nchild\n");
+    let commit = repo
+        .objects
+        .write_buf(Kind::Commit, commit.as_bytes())
+        .unwrap();
+    fs::write(git_dir.join(HEAD), HEAD_ON_MAIN).unwrap();
+    fs::write(git_dir.join(MAIN_REF), format!("{commit}\n")).unwrap();
+    fs::write(git_dir.join(TAG_REF), format!("{tag}\n")).unwrap();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    (dir, checked)
+}
+
+/// A walk that reaches a commit or peels a tag rebuilt past the memory cap ends its engine, never
+/// the process that asked, which goes on to start the next.
+#[test_case(|engine, checked, _| engine.graph(checked, &HistorySource::Auto, 0, GRAPH_PAGE_LIMIT, &never).map(drop) ; "a_graph")]
+#[test_case(|engine, checked, _| engine.graph(checked, &HistorySource::all(), 0, GRAPH_PAGE_LIMIT, &never).map(drop) ; "a_graph_of_every_ref")]
+#[test_case(|engine, _, dir| engine.mention_log(dir, GRAPH_PAGE_LIMIT, &never).map(drop) ; "a_commit_mentions_log")]
+#[test_case(|engine, checked, _| engine.diverged(checked, TAG_REF, DIVERGENCE_CAP, SMALL.time, &never).map(drop) ; "a_divergence_from_a_tag")]
+fn a_walk_reaching_an_object_rebuilt_past_the_memory_cap_is_refused(
+    read: fn(&Engine, &Checked, &Path) -> Result<(), ScmError>,
+) {
+    let (dir, checked) = swollen();
+    let engine = engine(SMALL);
+    #[cfg(target_os = "linux")]
+    let peak = peak_memory();
+    let refused = read(&engine, &checked, dir.path());
+    assert!(
+        matches!(refused, Err(ScmError::MemoryLimit(SMALL_MEBIBYTES))),
+        "{refused:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+    engine.noop().unwrap();
+}
+
+/// Commits `count` empty commits in the checkout `dir`, each with `message`.
+fn commit_in(dir: &Path, count: usize, message: &str) {
+    for _ in 0..count {
+        git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+}
+
+/// An origin of one commit, and a checkout of it laid out by `checkout`, which tracks
+/// [`ORIGIN_MAIN`] from [`AHEAD`] commits past it, after the origin went [`BEHIND`] commits on.
+fn tracking(root: &Path, checkout: fn(&Path, &Path) -> PathBuf) -> PathBuf {
+    let origin = root.join(ORIGIN);
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-q"]);
+    commit_in(&origin, SHALLOW_DEPTH.parse().unwrap(), BASE_TEXT);
+    let worktree = checkout(root, &origin);
+    commit_in(&worktree, AHEAD, OURS_TEXT);
+    commit_in(&origin, BEHIND, THEIRS_TEXT);
+    git(&worktree, &["fetch", "-q"]);
+    worktree
+}
+
+fn full_clone(root: &Path, origin: &Path) -> PathBuf {
+    let url = format!("file://{}", origin.display());
+    git(root, &["clone", "-q", &url, CLONE]);
+    root.join(CLONE)
+}
+
+fn shallow_clone(root: &Path, origin: &Path) -> PathBuf {
+    let url = format!("file://{}", origin.display());
+    git(
+        root,
+        &["clone", "-q", "--depth", SHALLOW_DEPTH, &url, CLONE],
+    );
+    root.join(CLONE)
+}
+
+fn linked_tracking(root: &Path, origin: &Path) -> PathBuf {
+    let clone = full_clone(root, origin);
+    let linked = root.join(LINKED);
+    let path = linked.to_str().unwrap();
+    git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--track",
+            "-b",
+            FEATURE,
+            path,
+            ORIGIN_MAIN,
+        ],
+    );
+    linked
+}
+
+/// How far a checkout and its upstream moved apart reads the same in its engine as `git` counts
+/// it, whether the checkout is a clone, a linked worktree or a shallow clone: as its upstream, as
+/// its branch's state, and against the upstream's ref.
+#[test_case(full_clone ; "a_clone")]
+#[test_case(linked_tracking ; "a_linked_worktree")]
+#[test_case(shallow_clone ; "a_shallow_clone")]
+fn ahead_and_behind_read_in_the_engine_as_git_counts_them(checkout: fn(&Path, &Path) -> PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let worktree = tracking(root.path(), checkout);
+    let counted = git(
+        &worktree,
+        &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
+    );
+    let expected = format!("{AHEAD}\t{BEHIND}");
+    assert_eq!(counted, expected);
+    let branch = git(&worktree, &["branch", "--show-current"]);
+    let checked = Checked::worktree(&Repo::discover(&worktree).unwrap()).unwrap();
+    let engine = engine(WALK_LIMITS);
+
+    let upstream = engine
+        .upstream(&checked, &never)
+        .unwrap()
+        .expect("an upstream");
+    let diverged = engine
+        .diverged(
+            &checked,
+            ORIGIN_MAIN_REF,
+            DIVERGENCE_CAP,
+            WALK_LIMITS.time,
+            &never,
+        )
+        .unwrap()
+        .expect("the upstream's ref");
+    let read = engine.branches(&checked, &never).unwrap();
+    let state = read
+        .states
+        .branches
+        .iter()
+        .find(|state| state.name == branch)
+        .and_then(|state| state.upstream.as_ref())
+        .expect("the branch's upstream");
+
+    for counts in [
+        (upstream.ahead, upstream.behind),
+        (diverged.ahead, diverged.behind),
+        (state.ahead, state.behind),
+    ] {
+        assert_eq!(format!("{}\t{}", counts.0, counts.1), expected);
+    }
+}
+
+/// Where a linked worktree's branches stand reads from what its engine compared for the main
+/// checkout, since both share one repository: the commit both branches fork from is gone from
+/// the objects by the time the worktree asks, which a walk would need.
+#[test]
+fn a_linked_worktree_reuses_the_comparisons_of_its_main_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let main = root.path().join(MAIN);
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    commit_in(&main, 1, BASE_TEXT);
+    let fork = git(&main, &["rev-parse", HEAD]);
+    commit_in(&main, 1, THEIRS_TEXT);
+    let linked = root.path().join(LINKED);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            TOPIC,
+            linked.to_str().unwrap(),
+            &fork,
+        ],
+    );
+    commit_in(&linked, AHEAD, OURS_TEXT);
+    let engine = engine(WALK_LIMITS);
+    let topic_base = |worktree: &Path| {
+        let checked = Checked::worktree(&Repo::discover(worktree).unwrap()).unwrap();
+        engine
+            .branches(&checked, &never)
+            .unwrap()
+            .states
+            .branches
+            .into_iter()
+            .find(|state| state.name == TOPIC)
+            .and_then(|state| state.base)
+    };
+    let compared = topic_base(&main);
+    assert_eq!(compared, Some(BaseState::Unmerged { ahead: AHEAD }));
+
+    let (directory, file) = fork.split_at(2);
+    fs::remove_file(main.join(DOT_GIT).join(OBJECTS).join(directory).join(file)).unwrap();
+
+    assert_eq!(topic_base(&linked), compared);
 }
 
 /// The engine starts with none of the asking process's `GIT_*` variables but those naming the

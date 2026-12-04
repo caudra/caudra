@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
 
-use caudra_files::scm::engine::{Checked, Engine, SidesOf, StatusRead};
+use caudra_files::scm::engine::{Checked, Engine, GRAPH_PAGE_LIMIT, SidesOf, StatusRead};
 use caudra_files::scm::repo::{GraphPage, HistorySource};
 #[cfg(test)]
 use smol::channel::{self, Receiver, Sender};
@@ -24,8 +24,8 @@ const THREAD_NAME: &str = "workbench-git";
 const STATUS_READ: &str = "status";
 const SIDES_READ: &str = "sides";
 const GRAPH_READ: &str = "graph";
-/// The most commits one engine job lays out of a graph.
-pub(crate) const GRAPH_PAGE: usize = 200;
+/// Commits a local graph reads at a time.
+pub(crate) const GRAPH_PAGE: usize = GRAPH_PAGE_LIMIT;
 const MILLIS_PER_SECOND: f64 = 1000.0;
 
 pub(crate) type StatusAnswer = Result<StatusRead, ScmError>;
