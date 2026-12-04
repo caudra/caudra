@@ -23,7 +23,7 @@ use gix::status::Item as StatusItem;
 use gix::status::UntrackedFiles;
 use gix::status::tree_index::TrackRenames;
 use gix::traverse::commit::simple::CommitTimeOrder;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::merge::without_external_programs;
 use super::{
@@ -60,7 +60,7 @@ const SNAPSHOT_LIMITS: SnapshotLimits = SnapshotLimits {
     bytes: MAX_SNAPSHOT_BYTES,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RevisionKind {
     Head,
@@ -72,7 +72,7 @@ pub enum RevisionKind {
 }
 
 /// The commit a revision spec names, and what named it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resolved {
     pub id: String,
     /// The ref's short name, or the spec as given for a commit.
@@ -80,7 +80,7 @@ pub struct Resolved {
     pub kind: RevisionKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
     /// A commit, by full or abbreviated id.
     Commit(String),
@@ -90,14 +90,14 @@ pub enum Side {
 
 /// A side, at a path inside it: a folder for a listing, a file for its bytes,
 /// and empty for the whole tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SideAt {
     pub side: Side,
     pub path: String,
 }
 
 /// What `head` has that `base` lacks, newest first, and how the two stand.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRange {
     pub commits: Vec<Commit>,
     /// Set when `commits` stops at [`COMPARE_COMMITS`], or lists none as
@@ -109,12 +109,106 @@ pub struct CommitRange {
     pub behind: Option<usize>,
 }
 
+/// Two sides to compare: `base` and `head` are revision specs, each absent for the working tree,
+/// and `base_path` and `head_path` pick a folder on each side, the whole tree when empty.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompareRequest {
+    pub base: Option<String>,
+    pub head: Option<String>,
+    #[serde(default)]
+    pub base_path: String,
+    #[serde(default)]
+    pub head_path: String,
+    /// Diffs `base` against `head` itself rather than against where the two met.
+    #[serde(default)]
+    pub direct: bool,
+    /// Lists only the files, leaving out the commits and how far apart the sides are, which take
+    /// a walk of the history.
+    #[serde(default)]
+    pub files_only: bool,
+}
+
+/// What `head` changed against `base`, as [`Repo::compare`] reads it.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compared {
+    pub base: Option<Resolved>,
+    pub head: Option<Resolved>,
+    pub merge_base: Option<String>,
+    /// Set when the files read against where the two met, and they never did: `files` is then
+    /// empty, and only a direct compare reads them.
+    pub no_merge_base: bool,
+    pub range: CommitRange,
+    /// The commit `files` are read against, `None` for the working tree.
+    pub old_id: Option<String>,
+    pub files: CommitFiles,
+}
+
 struct SnapshotLimits {
     files: usize,
     bytes: u64,
 }
 
 impl Repo {
+    /// What `request`'s `head` changed against its `base`. Two whole revisions read `head`
+    /// against where it left `base`, unless `direct`, and list the commits `head` has that `base`
+    /// lacks, unless `files_only`. The working tree as `head` reads against where `HEAD` left
+    /// `base`, which is what committing it would bring. Folders always compare as they are.
+    pub fn compare(&self, request: &CompareRequest) -> Result<Compared, ScmError> {
+        let resolve = |spec: &Option<String>| {
+            spec.as_deref()
+                .map(|spec| self.resolve_revision(spec))
+                .transpose()
+        };
+        let (base, head) = (resolve(&request.base)?, resolve(&request.head)?);
+        let whole = request.base_path.is_empty() && request.head_path.is_empty();
+        let met = whole && !request.direct;
+        let range = match (&base, &head) {
+            (Some(base), Some(head)) if whole && !request.files_only => {
+                self.compare_commits(&base.id, &head.id)?
+            }
+            _ => CommitRange::default(),
+        };
+        let merge_base = match (&base, &head) {
+            (Some(base), Some(head)) if whole => self.merge_base(&base.id, &head.id)?,
+            (Some(base), None) if whole => match self.head_commit()? {
+                Some(current) => self.merge_base(&base.id, &current.id)?,
+                None => None,
+            },
+            _ => None,
+        };
+        let no_merge_base = met && base.is_some() && merge_base.is_none();
+        let old_id = base.as_ref().map(|base| {
+            merge_base
+                .clone()
+                .filter(|_| met)
+                .unwrap_or_else(|| base.id.clone())
+        });
+        let files = match no_merge_base {
+            true => CommitFiles::default(),
+            false => self.compare_files(
+                &SideAt {
+                    side: old_id.clone().map_or(Side::Working, Side::Commit),
+                    path: request.base_path.clone(),
+                },
+                &SideAt {
+                    side: head
+                        .as_ref()
+                        .map_or(Side::Working, |head| Side::Commit(head.id.clone())),
+                    path: request.head_path.clone(),
+                },
+            )?,
+        };
+        Ok(Compared {
+            base,
+            head,
+            merge_base,
+            no_merge_base,
+            range,
+            old_id,
+            files,
+        })
+    }
+
     /// The commit `spec` names: a ref by short or full name, peeled through
     /// tags, or anything else git reads as a commit. A full id is read as an
     /// id even where a ref has the same name, as git does.

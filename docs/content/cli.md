@@ -30,19 +30,33 @@ Manage [decision endpoints](/docs/providers/#decision-endpoints) and the decisio
 caudra decisions list
 caudra decisions use openai
 caudra decisions use off
+caudra decisions test
 caudra decisions status
 caudra decisions stats --feature permission
 caudra decisions export --feature permission > decisions.jsonl
 caudra decisions purge --yes
 ```
 
-`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, reports any problem, and makes it active. `use off` turns decisions off. Caudra saves the choice globally. Processes that are already running keep their endpoint until they restart.
+`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, reports any problem, and makes it active. `use off` turns decisions off. Caudra saves the choice globally. Processes that are already running keep their endpoint until they restart. `test [name]` asks the active endpoint, or the one you name, whether a true sentence is true, and prints the model that answered, the latency, and the probability. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers something that is not a decision.
 
 `status` shows effective configuration without contacting the endpoint, including the active `endpoint` name. Reachability is `not_probed`. `stats` prints JSON with counts, errors, latency percentiles and labelled agreement, using the currently configured thresholds. `acted_count` counts the rows whose effect is not `none`, and `last_timestamp` is the newest row's time in epoch seconds. `export` writes JSONL with only labelled questions in laya-evals format. These commands do not enable logging or create a database. The decision log uses tables in `caudra.db`. `purge --yes` deletes recorded decisions and labels from those live tables, leaving sessions, messages, and the shell runs behind shell ETAs intact. It does not erase copies in SQLite free pages, WAL files, or backups.
 
 `stats` and `export` accept `--feature`. Log feature names are `permission`, `auto`, `shell_effect`, `content`, `skill_suggestions`, `code_suggestions`, `goal`, `subagent_routing`, `question_tool_nudge`, `memory_nudge`, `memory_scope`, `todo_nudge`, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, `source_code_context`, and `code`. They differ from some configuration keys. With no database, statistics are empty and export writes nothing. Administration requires local persistent storage and rejects `--ephemeral` and `--workcell`.
 
 Labels are partial evidence, not a complete evaluation dataset. Tool-search actual-use labels and shell-effect observed-filesystem labels are not collected. Effect fields are a partial action record. A value of `none` does not prove that no advice or routing was applied. Redaction is best effort. Review exported states and question text before sharing them. See [decision engine advice](/docs/permissions/#decision-engine-advice) and [configuration](/docs/configuration/#decisions).
+
+## caudra embeddings
+
+Manage [embedding endpoints](/docs/providers/#embedding-endpoints) without starting an agent:
+
+```bash
+caudra embeddings list
+caudra embeddings use gemini
+caudra embeddings use off
+caudra embeddings test [name]
+```
+
+`list` shows every endpoint in `providers.toml` with its model, vector width, host, and key source, and marks the active one. `use <name>` checks the endpoint and makes it active, and `use off` leaves none active. `test` embeds one word with the active endpoint, or the one you name, and prints the vector width and the latency. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers without a vector.
 
 ## caudra message
 
@@ -594,8 +608,10 @@ A remote selector is required. `remote` is available when `experimental.sandboxe
 ```bash
 caudra auth login [provider] [--name NAME] [--method oauth|api-key|import] [--hostname HOST]
 caudra auth login --decision [typesafe|openai|google|custom|<name>]
+caudra auth login --embedding [openai|gemini|mistral|voyage|jina|ollama|custom|<name>]
 caudra auth logout <provider> [NAME] [--all]
 caudra auth logout --decision <name>
+caudra auth logout --embedding <name>
 caudra auth status [--refresh]
 caudra auth use <provider> <NAME|auto>
 caudra auth rename <provider> <FROM> <TO>
@@ -616,9 +632,11 @@ Anthropic OAuth is experimental. The command explains the Anthropic terms limita
 
 `login --decision` sets up a [decision endpoint](/docs/providers/#decision-endpoints) instead of a chat provider. `typesafe`, `openai`, and `google` are the presets, `custom` asks for a name, protocol, base URL, and model, and a configured name replaces that endpoint's key. Without a name, it shows the decision menu, which the plain `login` menu also lists. Before it saves plain HTTP to a non-loopback host, it asks for confirmation and sets `allow_http = true`. It saves the key under the state directory, writes the `[decisions.<name>]` table, and makes a new endpoint active. An empty key keeps the saved one, or falls back to the variable that `api_key_env` names. `logout --decision <name>` deletes the key and the table, and turns decisions off when that endpoint was active.
 
+`login --embedding` sets up an [embedding endpoint](/docs/providers/#embedding-endpoints) the same way. `openai`, `gemini`, `mistral`, `voyage`, `jina`, and `ollama` are the presets, and `custom` asks for a name, base URL, model, and optional vector width. It writes the `[embeddings.<name>]` table and makes a new endpoint active when no other one is. `logout --embedding <name>` deletes the key and the table.
+
 `copilot` and `copilot-enterprise` sign in with GitHub through a device code. Pass `--method import` to copy a token from the gh CLI, the Copilot editor plugin, or the system keyring instead. `copilot-enterprise` also needs the GitHub Enterprise host. Pass it with `--hostname company.ghe.com`, or answer the prompt. A name without a dot, such as `company`, means `company.ghe.com`. Without a terminal and without `--hostname`, the command stops with an error. The two providers keep separate credentials, so logging out of one leaves the other signed in. See [Copilot Enterprise](/docs/providers/#copilot-enterprise).
 
-The TUI `/login` command offers the same method choice for Anthropic, OpenAI, and xAI, and starts the GitHub sign-in directly for both Copilot providers. For a provider that has accounts, it asks first whether to add one or sign in again as one of them. `status` distinguishes saved OAuth, saved API keys, saved Copilot tokens with their enterprise host, environment credentials, configured endpoints, and signed-out accounts. A **Decision endpoints** block lists each decision endpoint with its key source and marks the active one with `●`.
+The TUI `/login` command offers the same method choice for Anthropic, OpenAI, and xAI, and starts the GitHub sign-in directly for both Copilot providers. For a provider that has accounts, it asks first whether to add one or sign in again as one of them. `status` distinguishes saved OAuth, saved API keys, saved Copilot tokens with their enterprise host, environment credentials, configured endpoints, and signed-out accounts. A **Decision endpoints** block lists each decision endpoint with its key source and marks the active one with `●`, and an **Embedding endpoints** block does the same for embedding endpoints.
 
 `auth workcell set` reads a bearer token from a hidden terminal prompt, or from stdin with `--stdin`. It stores or replaces a named credential, referenced as `credential:NAME`. `list` shows names and update times without bearer values. Credentials are stored in owner-only local files, without OS-keyring encryption. They are separate from provider login and MCP OAuth credentials. `auth workcell` needs `experimental.remote_workcell`.
 
@@ -704,10 +722,11 @@ caudra serve pair --node
 caudra serve nodes list
 caudra serve nodes grant <id> <scope>...
 caudra serve nodes grant <id> --none
+caudra serve nodes remove <id>
 caudra serve nodes revoke <id>
 ```
 
-Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It serves the [web UI](/docs/serve/#web-ui). It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features), as does `caudra serve pair`. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `caudra serve restart` has the running server [restart](/docs/serve/#restarting) itself from its binary, which may be a newer build, then prints the new server's process ID and version. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` takes another IP address, such as `::1`, one address of this machine, or `0.0.0.0` or `::` for every address, so that [other devices](/docs/serve/#another-device) reach the server. On an address beyond loopback, it also prints a sign-in link for another device at each address that device reaches. `caudra serve pair` prints a sign-in link for another device, and in a terminal waits until a device signs in with it. `caudra serve pair --node` prints a command that pairs another Caudra process with the server, `caudra serve nodes list` lists the paired processes with the scopes the server grants each, `caudra serve nodes grant` replaces a node's [scopes](/docs/serve/#node-scopes) with the ones named, or takes them all away with `--none`, and `caudra serve nodes revoke` closes a process's links and refuses it from then on, as [Linked processes](/docs/serve/#linked-processes-experimental) describes.
+Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It serves the [web UI](/docs/serve/#web-ui). It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features), as does `caudra serve pair`. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `caudra serve restart` has the running server [restart](/docs/serve/#restarting) itself from its binary, which may be a newer build, then prints the new server's process ID and version. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` takes another IP address, such as `::1`, one address of this machine, or `0.0.0.0` or `::` for every address, so that [other devices](/docs/serve/#another-device) reach the server. On an address beyond loopback, it also prints a sign-in link for another device at each address that device reaches. `caudra serve pair` prints a sign-in link for another device, and in a terminal waits until a device signs in with it. `caudra serve pair --node` prints a command that pairs another Caudra process with the server, `caudra serve nodes list` lists the paired processes with the scopes the server grants each, `caudra serve nodes grant` replaces a node's [scopes](/docs/serve/#node-scopes) with the ones named, or takes them all away with `--none`, `caudra serve nodes remove` closes a process's links and forgets it until a new invitation pairs it again, and `caudra serve nodes revoke` closes a process's links and refuses it from then on, as [Linked processes](/docs/serve/#linked-processes-experimental) describes.
 
 `caudra serve install` asks before replacing the running server with a [login service](/docs/serve/#start-at-login). Pass `--yes` for unattended installation. Put `--bind IP` or `--port PORT` after `install` to set the service address. The installer copies `PATH` and, when set, `CAUDRA_NAMESPACE`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_CACHE_HOME`. The service does not read shell startup files. Keep API keys in [Caudra secrets](/docs/secrets/) or use `caudra auth login`. `caudra serve uninstall` stops and removes the service, and on Linux and macOS asks whether to keep the server's [terminals](/docs/serve/#terminals) running.
 
@@ -733,9 +752,10 @@ caudra link manage <hub>
 caudra link manage --none
 caudra link limits [--root <dir>]... [--allow-new-sessions <bool>] [--max-permission-mode <mode>] [--service <service>]... [--reset]
 caudra link remove <hub>
+caudra link reset-key [--yes]
 ```
 
-Pair this machine with a hub using the invitation `<url>` that `caudra serve pair --node` prints on that hub. `--label` names the hub. Otherwise, its name is its host and port. The hub [manages](/docs/serve/#manage-a-node) this machine when no other hub does, unless you add `--no-manage`. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, URL, and whether it manages this machine. `caudra link status` prints each hub's label, whether it is `paired`, `pending`, `expired`, or `revoked`, with the time, and whether it manages this machine. `caudra link manage <hub>` hands management to the hub named by id or label, and `caudra link manage --none` stops every hub from managing this machine. `caudra link limits` prints or changes this machine's own [link limits](/docs/serve/#link-limits) while no hub manages it. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and stops reconnecting to it. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+Pair this machine with a hub using the invitation `<url>` that `caudra serve pair --node` prints on that hub. `--label` names the hub. Otherwise, its name is its host and port. The hub [manages](/docs/serve/#manage-a-node) this machine when no other hub does, unless you add `--no-manage`. A managing hub can add MCP servers whose commands run on this machine as your user. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, URL, and whether it manages this machine. `caudra link status` prints each hub's label, whether it is `paired`, `pending`, `expired`, `revoked`, or `removed`, with the time, and whether it manages this machine. `caudra link manage <hub>` hands management to the hub named by id or label, and `caudra link manage --none` stops every hub from managing this machine. `caudra link limits` prints or changes this machine's own [link limits](/docs/serve/#link-limits) while no hub manages it. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and stops reconnecting to it. `caudra link reset-key` makes a new link key for this machine and forgets every paired hub. To link to one again, pair with a new invitation from it. Those hubs still trust the old key, so if it may be compromised, revoke this machine on each one. It asks first unless you add `--yes`, and fails with code 1 while a Caudra process uses the key. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
 
 ### `caudra node`
 

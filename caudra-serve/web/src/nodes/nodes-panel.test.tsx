@@ -130,6 +130,11 @@ function fakeHub(nodes: LinkedNode[], unavailable: string | null = null, connect
       }
       return Response.json(invitation)
     }
+    const removed = [...paired.keys()].find((id) => path === `${nodePath(id)}/remove`)
+    if (removed !== undefined && method === "POST") {
+      paired.delete(removed)
+      return new Response(null, { status: NO_CONTENT })
+    }
     const node = [...paired.values()].find((node) => path === nodePath(node.id))
     if (node === undefined) {
       return new Response("No node with this id is paired with this server", { status: NOT_FOUND })
@@ -256,7 +261,7 @@ test("a paired node's menu offers its actions", async () => {
   const container = mountList(store)
   await act(() => store.getState().refreshNodes())
 
-  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "rename-node", "revoke-node"])
+  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "rename-node", "remove-node", "revoke-node"])
 })
 
 test("the processes of the hub's own machine fold into the hub's card, whose details list them", async () => {
@@ -413,6 +418,23 @@ test("revoking a node asks first, then lists it revoked without actions", async 
   expect(hub.asked).toContainEqual({ method: "DELETE", path: nodePath(REMOTE.id) })
   expect(cardOf(container, REMOTE).textContent).toContain(REVOKED)
   expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined])
+})
+
+test("removing a node asks first, then lists it no more", async () => {
+  const hub = fakeHub([REMOTE])
+  const store = hubStore(hub.fetch)
+  const container = mountList(store)
+  await act(() => store.getState().refreshNodes())
+
+  await menuOf(cardOf(container, REMOTE))
+  await click(document.querySelector('[data-testid="remove-node"]'))
+  expect(hub.asked.some((request) => request.method === "POST")).toBe(false)
+  await click(document.querySelector('[data-testid="confirm-remove-node"]'))
+  await act(async () => undefined)
+
+  expect(hub.asked).toContainEqual({ method: "POST", path: `${nodePath(REMOTE.id)}/remove` })
+  expect(container.querySelector(`[data-node-id="${REMOTE.id}"]`)).toBeNull()
+  expect(container.textContent).toContain(NO_NODES)
 })
 
 test("a hub that links nothing shows its reason, which names the fix", async () => {

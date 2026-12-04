@@ -1,6 +1,6 @@
 //! `manage/`: what a node serves the hub that manages it, beside its
 //! workloads: which management operations it answers, its accounts, and
-//! its settings and its link limits.
+//! its settings, its decision and embedding models, and its link limits.
 //! The hub's own node serves them to the hub's command line and devices.
 //! A node across a link serves them only to the hub its pin names its
 //! managing hub, acting for someone. Management is not a workload, so
@@ -9,6 +9,8 @@
 pub(crate) mod accounts;
 pub(crate) mod limits;
 pub(crate) mod logins;
+pub(crate) mod mcp;
+pub(crate) mod models;
 pub(crate) mod settings;
 
 use std::sync::Arc;
@@ -33,9 +35,10 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 11] = [
+const OPERATIONS: [&str; 18] = [
     accounts::READ_OPERATION,
     accounts::REFRESH_OPERATION,
+    accounts::WRITE_OPERATION,
     logins::CHOICES_OPERATION,
     logins::BEGIN_OPERATION,
     logins::READ_OPERATION,
@@ -45,12 +48,18 @@ const OPERATIONS: [&str; 11] = [
     settings::WRITE_OPERATION,
     limits::READ_OPERATION,
     limits::WRITE_OPERATION,
+    models::READ_OPERATION,
+    models::WRITE_OPERATION,
+    models::TEST_OPERATION,
+    mcp::READ_OPERATION,
+    mcp::WRITE_OPERATION,
+    mcp::AUTH_OPERATION,
 ];
 const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 13] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 28] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (
         Method::GET,
@@ -61,6 +70,16 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 13] = [
         Method::POST,
         accounts::ACCOUNTS_REFRESH_PATH,
         accounts::REFRESH_OPERATION,
+    ),
+    (
+        Method::PUT,
+        accounts::SWITCHING_PATH,
+        accounts::WRITE_OPERATION,
+    ),
+    (
+        Method::PATCH,
+        accounts::PROVIDER_PATH,
+        accounts::WRITE_OPERATION,
     ),
     (
         Method::GET,
@@ -88,6 +107,23 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 13] = [
     ),
     (Method::GET, limits::LIMITS_PATH, limits::READ_OPERATION),
     (Method::PATCH, limits::LIMITS_PATH, limits::WRITE_OPERATION),
+    (Method::GET, models::MODELS_PATH, models::READ_OPERATION),
+    (Method::PUT, models::CLASS_PATH, models::WRITE_OPERATION),
+    (Method::PUT, models::ENDPOINT_PATH, models::WRITE_OPERATION),
+    (
+        Method::DELETE,
+        models::ENDPOINT_PATH,
+        models::WRITE_OPERATION,
+    ),
+    (Method::POST, models::TEST_PATH, models::TEST_OPERATION),
+    (Method::GET, mcp::MCP_PATH, mcp::READ_OPERATION),
+    (Method::PUT, mcp::SERVER_PATH, mcp::WRITE_OPERATION),
+    (Method::PATCH, mcp::SERVER_PATH, mcp::WRITE_OPERATION),
+    (Method::DELETE, mcp::SERVER_PATH, mcp::WRITE_OPERATION),
+    (Method::POST, mcp::RECONNECT_PATH, mcp::WRITE_OPERATION),
+    (Method::POST, mcp::AUTH_PATH, mcp::AUTH_OPERATION),
+    (Method::DELETE, mcp::AUTH_PATH, mcp::AUTH_OPERATION),
+    (Method::POST, mcp::FINISH_PATH, mcp::AUTH_OPERATION),
 ];
 const NOT_MANAGING: &str =
     "This node does not let the hub manage it. On the node, caudra link manage hands it management";
@@ -233,6 +269,8 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .merge(logins::routes())
         .merge(settings::routes())
         .merge(limits::routes())
+        .merge(models::routes())
+        .merge(mcp::routes())
         .route_layer(middleware::from_fn(
             move |principal: Extension<Principal>, request: Request, next: Next| {
                 managed_only(managers.clone(), principal.0, request, next)
@@ -275,6 +313,8 @@ pub(crate) fn writes_key(operation: &str, key: &str) -> bool {
     match operation {
         settings::WRITE_OPERATION => SettingKey::find(key).is_some(),
         limits::WRITE_OPERATION => link_limits::KEYS.contains(&key),
+        accounts::WRITE_OPERATION => accounts::WRITE_FIELDS.contains(&key),
+        mcp::WRITE_OPERATION => mcp::WRITE_FIELDS.contains(&key),
         _ => false,
     }
 }
@@ -340,9 +380,10 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 11] = [
+    const OPERATIONS: [&str; 18] = [
         "accounts.read",
         "accounts.refresh",
+        "accounts.write",
         "logins.choices",
         "logins.begin",
         "logins.read",
@@ -352,6 +393,12 @@ mod tests {
         "settings.write",
         "limits.read",
         "limits.write",
+        "models.read",
+        "models.write",
+        "models.test",
+        "mcp.read",
+        "mcp.write",
+        "mcp.auth",
     ];
     const MANAGING_HUB: &str = "managing";
     const OTHER_HUB: &str = "other";
@@ -404,6 +451,9 @@ mod tests {
     #[test_case(Method::GET, "manage/capabilities", "capabilities.read" ; "capabilities")]
     #[test_case(Method::GET, "/manage/accounts", "accounts.read" ; "accounts")]
     #[test_case(Method::POST, "manage/accounts/refresh", "accounts.refresh" ; "refresh")]
+    #[test_case(Method::PATCH, "manage/accounts/anthropic", "accounts.write" ; "accounts_change")]
+    #[test_case(Method::PUT, "manage/accounts/switching", "accounts.write" ; "accounts_across")]
+    #[test_case(Method::PATCH, "manage/accounts/refresh/x", UNKNOWN ; "accounts_change_too_deep")]
     #[test_case(Method::PATCH, "manage/settings", "settings.write" ; "settings_write")]
     #[test_case(Method::GET, "manage/settings/schema", "settings.read" ; "settings_schema")]
     #[test_case(Method::PATCH, "manage/limits", "limits.write" ; "limits_write")]
@@ -411,6 +461,19 @@ mod tests {
     #[test_case(Method::DELETE, "manage/logins/abc", "logins.cancel" ; "login_cancel")]
     #[test_case(Method::GET, "manage/logins/choices", "logins.choices" ; "login_choices")]
     #[test_case(Method::GET, "manage/logins/abc", "logins.read" ; "login_read")]
+    #[test_case(Method::GET, "manage/models", "models.read" ; "models_read")]
+    #[test_case(Method::PUT, "manage/models/decisions", "models.write" ; "models_activate")]
+    #[test_case(Method::PUT, "manage/models/embeddings/local", "models.write" ; "models_save")]
+    #[test_case(Method::DELETE, "manage/models/embeddings/local", "models.write" ; "models_remove")]
+    #[test_case(Method::POST, "manage/models/decisions/typesafe/test", "models.test" ; "models_test")]
+    #[test_case(Method::GET, "manage/mcp", "mcp.read" ; "mcp_read")]
+    #[test_case(Method::PUT, "manage/mcp/docs", "mcp.write" ; "mcp_save")]
+    #[test_case(Method::PATCH, "manage/mcp/docs", "mcp.write" ; "mcp_toggle")]
+    #[test_case(Method::DELETE, "manage/mcp/docs", "mcp.write" ; "mcp_remove")]
+    #[test_case(Method::POST, "manage/mcp/docs/reconnect", "mcp.write" ; "mcp_reconnect")]
+    #[test_case(Method::POST, "manage/mcp/docs/auth", "mcp.auth" ; "mcp_sign_in")]
+    #[test_case(Method::DELETE, "manage/mcp/docs/auth", "mcp.auth" ; "mcp_sign_out")]
+    #[test_case(Method::POST, "manage/mcp/docs/auth/abc/finish", "mcp.auth" ; "mcp_sign_in_finish")]
     #[test_case(Method::POST, "manage/logins//finish", UNKNOWN ; "an_empty_login_id")]
     #[test_case(Method::GET, "manage/accounts/refresh", UNKNOWN ; "refresh_by_the_wrong_method")]
     #[test_case(Method::GET, "manage/sk-ant-api03-secret", UNKNOWN ; "a_path_no_route_answers")]
@@ -430,6 +493,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: None,
+            removed_at: None,
             management: Management::Managing,
         }
     }

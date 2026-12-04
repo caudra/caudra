@@ -27,7 +27,7 @@ use gix::merge::blob::builtin_driver::text::Labels;
 use gix::merge::commit::Options as CommitMergeOptions;
 use gix::merge::tree::{Conflict, Outcome, Resolution, ResolutionFailure, TreatAsUnresolved};
 use gix::worktree::stack::state::attributes::Source as AttributeSource;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::compare::commit_id;
 use super::conflict::{StageEntry, Stages, short, sides};
@@ -49,7 +49,7 @@ const DEFAULT_DRIVER_KEY: &str = "merge.default";
 const MERGE_ATTRIBUTE: &str = "merge";
 
 /// How merging `head` into `base` would go.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Mergeability {
     /// `base` already has every commit `head` has.
@@ -71,7 +71,7 @@ pub enum Mergeability {
 /// reports; the rest are read off what each side holds at the path, as the
 /// merge editor reads a conflict git left in the index. A file that only
 /// `gitattributes` mark binary still reads as `Content`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeConflictKind {
     /// Both sides changed the same lines of a text file.
@@ -94,7 +94,7 @@ pub enum MergeConflictKind {
     Type,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeConflict {
     pub path: String,
     /// Where the file was before a rename moved it to `path`.

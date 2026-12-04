@@ -12,7 +12,7 @@ use std::fs::File;
 use std::iter;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 #[cfg(target_os = "linux")]
@@ -27,11 +27,14 @@ use caudra_agent::tools::registry::ToolFailure;
 use caudra_agent::tools::registry::{Tool, ToolInvocation};
 use caudra_agent::tools::test_support::stub_ctx;
 use caudra_agent::{AgentMode, CancelToken};
+use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use caudra_files::scm::engine::{
-    Class, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES, MERGE_LIMITS, REPOSITORY_CHANGED,
+    Checked, Class, ConflictRead, Engine, INTERACTIVE_LIMITS, Limits, MAX_ENGINES,
+    MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED, SidesOf, WALK_LIMITS,
     start_from,
 };
-use caudra_files::scm::repo::{Repo, ScmError};
+use caudra_files::scm::repo::{ConflictLabels, HISTORY_PAGE_LIMIT, Ref, RefKind, Repo, ScmError};
+use gix::ObjectId;
 use gix::object::Kind;
 use gix::objs::Write as _;
 use serde_json::json;
@@ -102,11 +105,33 @@ const STANDARD_STREAMS: [&str; 3] = ["0", "1", "2"];
 const PEAK_FIELD: &str = "VmHWM:";
 #[cfg(target_os = "linux")]
 const KIBIBYTE: u64 = 1024;
+const GRAPH: &str = "people.cgraph";
+const TEXT: &str = "notes.txt";
 const DRAWING: &str = "flow.excalidraw";
 const DRAWN: &str = r#"{"type":"excalidraw","elements":[]}"#;
 const DIFF: &str = "diff";
 const HEAD: &str = "HEAD";
+const TAG: &str = "v1";
+const TAG_REF: &str = "refs/tags/v1";
+const TAGGER: &str = "tagger A <a@caudra.invalid> 0 +0000";
+const SHALLOW: &str = "shallow";
+const DOT_GIT: &str = ".git";
+const SEPARATE_GIT_DIR: &str = "separate.git";
+const MAIN: &str = "main";
+const LINKED: &str = "linked";
+const BORROWER: &str = "borrower";
+const SUBMODULE: &str = "module";
+const WORKTREES: &str = "worktrees";
+const MODULES: &str = "modules";
+const COMMON_DIR: &str = "commondir";
+const GIT_DIR: &str = "gitdir";
 const FILE_MODE: &str = "100644";
+const MERGED: &str = "merged.txt";
+const PARENT_TEXT: &str = "a\nb\n";
+const OURS_TEXT: &str = "x\nb\n";
+const THEIRS_TEXT: &str = "y\nb\n";
+const OUR_LINE: &str = "o\n";
+const THEIR_LINE: &str = "t\n";
 const SIGNATURES: &str =
     "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
 
@@ -182,6 +207,11 @@ impl Drawn {
         fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
         fs::write(dir.path().join(DRAWING), DRAWN).unwrap();
         Self { dir }
+    }
+
+    /// The repository, approved as a workbench approves its worktree.
+    fn checked(&self) -> Checked {
+        Checked::worktree(&Repo::discover(self.dir.path()).unwrap()).unwrap()
     }
 
     fn call(&self) -> Box<dyn ToolInvocation> {
@@ -279,6 +309,57 @@ fn a_blob_past_the_longest_delta_chain_is_refused_before_it_is_rebuilt() {
     ));
 }
 
+/// A repository whose `HEAD` holds `bytes` as the file `name`, and that commit's id.
+fn committed_file(name: &str, bytes: &[u8]) -> (TempDir, ObjectId) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let blob = repo.objects.write_buf(Kind::Blob, bytes).unwrap();
+    let mut tree = format!("{FILE_MODE} {name}\0").into_bytes();
+    tree.extend(blob.as_bytes());
+    let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+    let commit = format!("tree {tree}\n{SIGNATURES}\n\ncommitted\n");
+    let commit = repo
+        .objects
+        .write_buf(Kind::Commit, commit.as_bytes())
+        .unwrap();
+    fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+    (dir, commit)
+}
+
+/// A file at a revision reads through the binary's engine, held to an interactive read's limits,
+/// up to the limit of its kind: a `.cgraph` graph's, which is past any other file's.
+#[test_case(GRAPH, MAX_GRAPH_BYTES => true ; "a_graph_at_its_limit")]
+#[test_case(GRAPH, MAX_GRAPH_BYTES + 1 => false ; "a_graph_past_its_limit")]
+#[test_case(TEXT, MAX_FILE_BYTES => true ; "a_file_at_its_limit")]
+#[test_case(TEXT, MAX_FILE_BYTES + 1 => false ; "a_file_past_its_limit")]
+fn a_file_at_a_revision_reads_up_to_the_limit_of_its_kind(name: &str, size: u64) -> bool {
+    let (dir, _) = committed_file(name, &vec![b'a'; size as usize]);
+    let engine = engine(INTERACTIVE_LIMITS);
+    let repository = engine.locate(dir.path(), &never).unwrap();
+    match engine.revision_bytes(&repository, HEAD, name, &never) {
+        Ok(bytes) => bytes.map(|bytes| bytes.len() as u64) == Some(size),
+        Err(ScmError::TooLarge) => false,
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+#[test]
+fn a_files_history_is_walked_in_the_binarys_engine() {
+    let (dir, commit) = committed_file(GRAPH, TIP);
+    let engine = engine(WALK_LIMITS);
+    let repository = engine.locate(dir.path(), &never).unwrap();
+    let log = engine
+        .file_log(&repository, GRAPH, 0, HISTORY_PAGE_LIMIT, &never)
+        .unwrap();
+    let ids: Vec<String> = log
+        .revisions
+        .into_iter()
+        .map(|revision| revision.commit.id)
+        .collect();
+    assert_eq!(ids, [commit.to_string()]);
+    assert_eq!(log.next, None);
+}
+
 /// The agent's diff of a drawing against a revision whose blob rebuilds past the memory cap is
 /// refused with that cap, and the asking process, which never held the base, starts the next
 /// engine.
@@ -295,6 +376,316 @@ fn a_drawing_diff_against_a_revision_rebuilt_past_the_memory_cap_is_refused() {
     #[cfg(target_os = "linux")]
     assert!(peak_memory() < peak + PARENT_GROWTH);
     Engine::current().noop().unwrap();
+}
+
+/// The sides of [`DRAWING`] before and after `HEAD`, as a workbench's diff of that commit reads
+/// them.
+fn commit_sides(engine: &Engine, repository: &Checked) -> Result<(), ScmError> {
+    let sides = SidesOf::Commit {
+        revision: HEAD.to_owned(),
+        path: DRAWING.to_owned(),
+        from: None,
+    };
+    engine.sides(repository, sides, None, &never).map(drop)
+}
+
+/// [`DRAWING`] as merging `HEAD` into itself leaves it, as a workbench's merge preview reads it.
+fn merge_preview(engine: &Engine, repository: &Checked) -> Result<(), ScmError> {
+    let preview = MergePreview {
+        base: HEAD.to_owned(),
+        head: HEAD.to_owned(),
+        path: DRAWING.to_owned(),
+        from: None,
+        labels: ConflictLabels::default(),
+    };
+    engine.merge_preview(repository, preview, &never).map(drop)
+}
+
+/// A workbench's read of a file whose revision rebuilds past the memory cap is refused with that
+/// cap, and the asking process, which never held the base, starts the next engine.
+#[test_case(commit_sides ; "a_commits_sides")]
+#[test_case(merge_preview ; "a_merge_preview")]
+fn a_workbench_read_rebuilt_past_the_memory_cap_is_refused(
+    read: fn(&Engine, &Checked) -> Result<(), ScmError>,
+) {
+    let drawn = Drawn::new(HUGE_BASE, &[Link::Insert(TIP)]);
+    let engine = engine(SMALL);
+    #[cfg(target_os = "linux")]
+    let peak = peak_memory();
+    let refused = read(&engine, &drawn.checked());
+    assert!(
+        matches!(refused, Err(ScmError::MemoryLimit(SMALL_MEBIBYTES))),
+        "{refused:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+    engine.noop().unwrap();
+}
+
+/// A repository whose `HEAD` is a commit of an empty tree, and that commit's id.
+fn committed() -> (TempDir, gix::Repository, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, commit) = committed_at(dir.path());
+    (dir, repo, commit)
+}
+
+/// [`committed`] at `path`.
+fn committed_at(path: &Path) -> (gix::Repository, String) {
+    let repo = gix::init(path).unwrap();
+    let tree = repo.objects.write_buf(Kind::Tree, b"").unwrap();
+    let commit = format!("tree {tree}\n{SIGNATURES}\n\ncommitted\n");
+    let commit = repo
+        .objects
+        .write_buf(Kind::Commit, commit.as_bytes())
+        .unwrap();
+    fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+    (repo, commit.to_string())
+}
+
+/// A checkout in `root` and the commit at its `HEAD`.
+type Checkout = (PathBuf, String);
+
+/// A worktree linked to a [`committed`] repository, as `git worktree add --detach` makes one.
+fn linked_worktree(root: &Path) -> Checkout {
+    let (repo, commit) = committed_at(&root.join(MAIN));
+    let private = repo.git_dir().join(WORKTREES).join(LINKED);
+    let worktree = root.join(LINKED);
+    fs::create_dir_all(&private).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(private.join(HEAD), format!("{commit}\n")).unwrap();
+    fs::write(private.join(COMMON_DIR), "../..\n").unwrap();
+    let dot_git = worktree.join(DOT_GIT);
+    fs::write(private.join(GIT_DIR), format!("{}\n", dot_git.display())).unwrap();
+    fs::write(&dot_git, format!("gitdir: {}\n", private.display())).unwrap();
+    (worktree, commit)
+}
+
+/// A [`committed`] repository checked out as a submodule of another, its git directory kept in
+/// the other's, as `git submodule add` leaves it.
+fn submodule(root: &Path) -> Checkout {
+    gix::init(root).unwrap();
+    let worktree = root.join(SUBMODULE);
+    let (_, commit) = committed_at(&worktree);
+    let modules = root.join(DOT_GIT).join(MODULES);
+    fs::create_dir_all(&modules).unwrap();
+    fs::rename(worktree.join(DOT_GIT), modules.join(SUBMODULE)).unwrap();
+    fs::write(
+        worktree.join(DOT_GIT),
+        format!("gitdir: ../.git/{MODULES}/{SUBMODULE}\n"),
+    )
+    .unwrap();
+    (worktree, commit)
+}
+
+/// A repository whose `HEAD` is a commit it holds only through its alternates, which name the
+/// objects of a [`committed`] one.
+fn borrowing(root: &Path) -> Checkout {
+    let (lender, commit) = committed_at(&root.join(MAIN));
+    let worktree = root.join(BORROWER);
+    let repo = gix::init(&worktree).unwrap();
+    let alternates = repo.git_dir().join(OBJECTS).join(ALTERNATES);
+    fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+    let lent = lender.git_dir().join(OBJECTS);
+    fs::write(alternates, format!("{}\n", lent.display())).unwrap();
+    fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+    (worktree, commit)
+}
+
+/// A checkout laid out as git lays out each of these reads its commits through its engine,
+/// whether its repository was approved by the asking process or located by the engine.
+#[test_case(linked_worktree ; "linked_worktree")]
+#[test_case(submodule ; "submodule")]
+#[test_case(borrowing ; "repository_borrowing_objects")]
+fn a_checkout_reads_its_commits_through_its_engine(checkout: fn(&Path) -> Checkout) {
+    let dir = tempfile::tempdir().unwrap();
+    let (worktree, commit) = checkout(dir.path());
+    let engine = engine(INTERACTIVE_LIMITS);
+    let approved = Checked::worktree(&Repo::discover(&worktree).unwrap()).unwrap();
+    let located = engine.locate(&worktree, &never).unwrap();
+    for checked in [approved, located] {
+        let read = engine.commit(&checked, &commit, &never).unwrap();
+        assert_eq!(read.commit.id, commit);
+    }
+}
+
+/// A commit's page reads the annotated tags naming the commit, and whether it sits at a shallow
+/// clone's edge, in its engine.
+#[test]
+fn a_commits_refs_and_edge_are_read_in_its_engine() {
+    let (dir, repo, commit) = committed();
+    let tag = format!("object {commit}\ntype commit\ntag {TAG}\n{TAGGER}\n\ntagged\n");
+    let tag = repo.objects.write_buf(Kind::Tag, tag.as_bytes()).unwrap();
+    fs::write(repo.git_dir().join(TAG_REF), format!("{tag}\n")).unwrap();
+    fs::write(repo.git_dir().join(SHALLOW), format!("{commit}\n")).unwrap();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let read = engine(INTERACTIVE_LIMITS)
+        .commit(&checked, &commit, &never)
+        .unwrap();
+    let tagged = Ref {
+        kind: RefKind::Tag,
+        name: TAG.to_owned(),
+    };
+    assert_eq!((read.refs, read.boundary), (vec![tagged], true));
+}
+
+/// A repository of three commits of [`MERGED`]: one holding `parent`, and two on top of it
+/// holding `ours` and `theirs`, and the ids of those two.
+fn diverged(parent: &str, ours: &str, theirs: &str) -> (TempDir, [String; 2]) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = gix::init(dir.path()).unwrap();
+    let commit = |text: &str, parents: &[String]| {
+        let blob = repo.objects.write_buf(Kind::Blob, text.as_bytes()).unwrap();
+        let mut tree = format!("{FILE_MODE} {MERGED}\0").into_bytes();
+        tree.extend(blob.as_bytes());
+        let tree = repo.objects.write_buf(Kind::Tree, &tree).unwrap();
+        let parents: String = parents.iter().map(|id| format!("parent {id}\n")).collect();
+        let commit = format!("tree {tree}\n{parents}{SIGNATURES}\n\ndiverged\n");
+        repo.objects
+            .write_buf(Kind::Commit, commit.as_bytes())
+            .unwrap()
+            .to_string()
+    };
+    let parent = commit(parent, &[]);
+    let ours = commit(ours, std::slice::from_ref(&parent));
+    let theirs = commit(theirs, &[parent]);
+    fs::write(repo.git_dir().join(HEAD), format!("{ours}\n")).unwrap();
+    (dir, [ours, theirs])
+}
+
+/// [`MERGED`] as merging the second of `heads` into the first in the repository at `dir` leaves
+/// it, read in its engine.
+fn previewed(dir: &TempDir, [base, head]: [String; 2]) -> Result<ConflictRead, ScmError> {
+    let preview = MergePreview {
+        base,
+        head,
+        path: MERGED.to_owned(),
+        from: None,
+        labels: ConflictLabels::default(),
+    };
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    engine(MERGE_LIMITS).merge_preview(&checked, preview, &never)
+}
+
+/// A conflicted file's sides are merged as text in their engine, which answers with the regions
+/// and the result of that merge.
+#[test]
+fn a_conflicts_merge_is_worked_out_in_its_engine() {
+    let (dir, heads) = diverged(PARENT_TEXT, OURS_TEXT, THEIRS_TEXT);
+    let merge = previewed(&dir, heads).unwrap().merge.expect("a merge");
+    let regions = json!([
+        { "kind": "conflict", "base": [0, 1], "ours": [0, 1], "theirs": [0, 1], "result": [0, 1] },
+        { "kind": "unchanged", "base": [1, 2], "ours": [1, 2], "theirs": [1, 2], "result": [1, 2] },
+    ]);
+    assert_eq!(
+        (json!(merge.regions), merge.auto_result.as_str()),
+        (regions, PARENT_TEXT)
+    );
+}
+
+/// A path a merge stopped on reads each of its three stages, and how they merge, through its
+/// engine, which sends each as a file of its own.
+#[test]
+fn a_conflicts_three_stages_are_read_in_its_engine() {
+    let (dir, _) = diverged(PARENT_TEXT, OURS_TEXT, THEIRS_TEXT);
+    let repo = Repo::discover(dir.path()).unwrap();
+    repo.record_conflict(
+        MERGED,
+        [Some(PARENT_TEXT), Some(OURS_TEXT), Some(THEIRS_TEXT)],
+    )
+    .unwrap();
+    let checked = Checked::worktree(&repo).unwrap();
+    let read = engine(INTERACTIVE_LIMITS)
+        .conflict_sides(&checked, MERGED, &never)
+        .unwrap()
+        .expect("a conflict");
+    let sides = [read.sides.base, read.sides.current, read.sides.incoming];
+    let texts = [PARENT_TEXT, OURS_TEXT, THEIRS_TEXT].map(|text| Some(text.to_owned()));
+    let merge = read.merge.expect("a merge");
+    assert_eq!((sides, merge.auto_result.as_str()), (texts, PARENT_TEXT));
+}
+
+/// A merge whose sides differ in more places than a merge answers with is refused in its engine.
+#[test]
+fn a_merge_past_the_most_regions_it_answers_with_is_refused() {
+    let lines: Vec<String> = (0..MAX_MERGE_REGIONS / 2 + 1)
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let parent = lines.concat();
+    let ours: String = lines.iter().flat_map(|line| [line, OUR_LINE]).collect();
+    let (dir, heads) = diverged(&parent, &ours, &format!("{THEIR_LINE}{parent}"));
+    let refused = previewed(&dir, heads);
+    assert!(
+        matches!(refused, Err(ScmError::TooManyMergeRegions)),
+        "{refused:?}"
+    );
+}
+
+/// A checkout whose git directory lives elsewhere, named by its `.git` file with no
+/// `core.worktree`, as `git init --separate-git-dir` makes one, reads its commits and ranges
+/// through its engine.
+#[test]
+fn a_checkout_with_its_git_directory_elsewhere_reads_through_its_engine() {
+    let (dir, _, commit) = committed();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let git_dir = elsewhere.path().join(SEPARATE_GIT_DIR);
+    fs::rename(dir.path().join(DOT_GIT), &git_dir).unwrap();
+    fs::write(
+        dir.path().join(DOT_GIT),
+        format!("gitdir: {}\n", git_dir.display()),
+    )
+    .unwrap();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let engine = engine(INTERACTIVE_LIMITS);
+    assert_eq!(
+        engine.commit(&checked, &commit, &never).unwrap().commit.id,
+        commit
+    );
+    assert_eq!(
+        engine
+            .range_files(&checked, &commit, &commit, &never)
+            .unwrap()
+            .total,
+        0
+    );
+}
+
+/// A checkout whose `.git` file names another git directory since it was checked is refused.
+#[test]
+fn a_checkout_pointed_at_another_git_directory_since_it_was_checked_is_refused() {
+    let (dir, _, commit) = committed();
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let (other, _, _) = committed();
+    fs::remove_dir_all(dir.path().join(DOT_GIT)).unwrap();
+    fs::write(
+        dir.path().join(DOT_GIT),
+        format!("gitdir: {}\n", other.path().join(DOT_GIT).display()),
+    )
+    .unwrap();
+    let refused = engine(INTERACTIVE_LIMITS).commit(&checked, &commit, &never);
+    assert!(
+        matches!(&refused, Err(ScmError::Read(why)) if why == REPOSITORY_CHANGED),
+        "{refused:?}"
+    );
+}
+
+/// A commit's page reads whether the commit sits at a shallow clone's edge in its engine, so a
+/// shallow file that is a FIFO no one writes holds that engine to its time limit, never the
+/// process that asked.
+#[cfg(unix)]
+#[test]
+fn a_commits_shallow_edge_is_read_in_its_engine() {
+    let (dir, repo, commit) = committed();
+    let made = Command::new(MKFIFO)
+        .arg(repo.git_dir().join(SHALLOW))
+        .status()
+        .unwrap();
+    assert!(made.success(), "{made}");
+    let checked = Checked::worktree(&Repo::discover(dir.path()).unwrap()).unwrap();
+    let refused = engine(SHORT).commit(&checked, &commit, &never);
+    assert!(
+        matches!(refused, Err(ScmError::TimeLimit(seconds)) if seconds == SHORT.time.as_secs()),
+        "{refused:?}"
+    );
 }
 
 /// A diff cancelled while the engine reads the drawing's revision, before or after the call's

@@ -52,15 +52,18 @@ interface ListCardProps extends Omit<HTMLAttributes<HTMLElement>, "title"> {
   meta?: ReactNode
   /** Opens the row's details when its title is pressed. */
   onOpen?: () => void
+  /** A control before the icon, such as a box that chooses the row. */
+  leading?: ReactNode
   /** Buttons before the menu that must stay in reach, such as a retry. */
   aside?: ReactNode
   menu?: ReactNode
 }
 
 /** One item of a list as a card: an icon, its title and statuses, one line about it, and a menu. Anything more goes in `children`, under the line. */
-export function ListCard({ as: Root = "li", icon: Icon, title, pills, meta, onOpen, aside, menu, children, className, ...props }: ListCardProps) {
+export function ListCard({ as: Root = "li", icon: Icon, title, pills, meta, onOpen, leading, aside, menu, children, className, ...props }: ListCardProps) {
   return (
     <Root className={cn("flex items-start gap-3 rounded-xl border bg-card p-3 text-card-foreground shadow-xs animate-in fade-in-0 duration-200 motion-reduce:animate-none", className)} {...props}>
+      {leading}
       <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
         <Icon className="size-4" />
       </span>

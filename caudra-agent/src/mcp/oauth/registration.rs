@@ -22,7 +22,7 @@ pub async fn register_client(
         .post(registration_endpoint)
         .header("Content-Type", "application/json")
         .body(serde_json::to_vec(&body).map_err(|e| OAuthError::Other(e.to_string()))?);
-    let body_str = super::send(request).await?;
+    let body_str = super::send(request, &[]).await?;
 
     let resp: serde_json::Value =
         serde_json::from_str(&body_str).map_err(|e| OAuthError::InvalidResponse(e.to_string()))?;

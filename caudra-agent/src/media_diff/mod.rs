@@ -1,18 +1,21 @@
-//! What changed between two versions of a drawing or a workbook, compared by the rules of the
-//! web's visual diff and told as plain text: one line per change, under a heading that counts
-//! them, bounded in lines and bytes. The agent's `drawing.diff` and `sheet.diff`, the TUI
-//! workbench, the web and mobile diffs, and chat cards all read this one summary.
+//! What changed between two versions of a drawing, a workbook or a graph, compared by the rules of
+//! the web's visual diff or the graph's semantic diff and told as plain text: one line per change,
+//! under a heading that counts them, bounded in lines and bytes. The agent's `drawing.diff`,
+//! `sheet.diff` and `graph.diff`, the TUI workbench, the web and mobile diffs, and chat cards all
+//! read this one summary.
 //!
 //! The web's compare and this one read the same test vectors (`testdata/`), so the two cannot
 //! drift. A workbook is read and compared in the sheet engine's process, under its limits.
 
 pub mod align;
 pub mod drawing;
+pub mod graph;
 pub mod sheet;
 mod summary;
 
 use std::path::Path;
 
+use caudra_graph::SIZE_CAP_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -26,6 +29,7 @@ pub use summary::{BookComparison, BookTotals, SheetSummary, compacted};
 const MAX_CAPPED_CHARS: usize = 200;
 const ELLIPSIS: char = '…';
 const DRAWING_EXTENSION: &str = "excalidraw";
+const GRAPH_EXTENSION: &str = "cgraph";
 const OLD_SIDE: &str = "the old version";
 const NEW_SIDE: &str = "the new version";
 const BACKTICK: char = '`';
@@ -39,6 +43,7 @@ pub const FENCE_NOTICE: &str = "The fenced text below is read from the files it 
 pub enum MediaKind {
     Drawing,
     Workbook,
+    Graph,
 }
 
 impl MediaKind {
@@ -48,6 +53,7 @@ impl MediaKind {
         match () {
             () if extension.eq_ignore_ascii_case(DRAWING_EXTENSION) => Some(Self::Drawing),
             () if extension.eq_ignore_ascii_case(workbook::XLSX_EXTENSION) => Some(Self::Workbook),
+            () if extension.eq_ignore_ascii_case(GRAPH_EXTENSION) => Some(Self::Graph),
             () => None,
         }
     }
@@ -57,6 +63,7 @@ impl MediaKind {
         match self {
             Self::Drawing => crate::code::drawing::MAX_FILE_BYTES,
             Self::Workbook => workbook::MAX_FILE_BYTES,
+            Self::Graph => SIZE_CAP_BYTES as u64,
         }
     }
 }
@@ -71,6 +78,8 @@ pub enum SummaryError {
     },
     #[error("{side} is not compared because {reason}")]
     NotDrawing { side: &'static str, reason: String },
+    #[error("{side} is not compared because it is not a graph file. {reason}")]
+    NotGraph { side: &'static str, reason: String },
     #[error(transparent)]
     Sheet(#[from] SheetError),
 }
@@ -92,10 +101,20 @@ pub struct DrawingCounts {
     pub background: bool,
 }
 
+/// How many records changed, were added or were removed, and how many manifest fields changed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GraphCounts {
+    pub changed: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub manifest: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Counts {
     Drawing(DrawingCounts),
+    Graph(GraphCounts),
     /// The first sheets that changed, and how many more did.
     Workbook {
         sheets: Vec<summary::SheetCounts>,
@@ -109,6 +128,7 @@ impl Counts {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Drawing(counts) => *counts == DrawingCounts::default(),
+            Self::Graph(counts) => *counts == GraphCounts::default(),
             Self::Workbook { sheets, .. } => sheets.is_empty(),
         }
     }
@@ -146,19 +166,38 @@ pub fn summarize(
             )))
         }
         MediaKind::Workbook => Ok(summary::workbook(&Engine::current().compare(old, new)?)),
+        MediaKind::Graph => {
+            let parse = |side, bytes: Option<&[u8]>| {
+                bytes
+                    .map(graph::parsed)
+                    .transpose()
+                    .map_err(|reason| SummaryError::NotGraph { side, reason })
+            };
+            let (old, new) = (parse(OLD_SIDE, old)?, parse(NEW_SIDE, new)?);
+            let (text, counts) = graph::summary(old.as_ref(), new.as_ref());
+            Ok(Summary {
+                text,
+                counts: Counts::Graph(counts),
+            })
+        }
     }
 }
 
 /// `text` as the model reads it: [`FENCE_NOTICE`], then `text` inside a fence of more backticks
 /// than any run of them in it, so nothing it quotes from a file can close the fence.
 pub fn fenced(text: &str) -> String {
+    fenced_under(FENCE_NOTICE, text)
+}
+
+/// `text` after `notice`, fenced as [`fenced`] fences it.
+pub fn fenced_under(notice: &str, text: &str) -> String {
     let longest = text
         .split(|character| character != BACKTICK)
         .map(str::len)
         .max()
         .unwrap_or_default();
     let fence = BACKTICK.to_string().repeat((longest + 1).max(MIN_FENCE));
-    format!("{FENCE_NOTICE}\n{fence}\n{text}\n{fence}")
+    format!("{notice}\n{fence}\n{text}\n{fence}")
 }
 
 /// The first [`MAX_CAPPED_CHARS`] characters of `text`, and an ellipsis when it held more.

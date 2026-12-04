@@ -1,8 +1,9 @@
 //! The global preferences the screen reads and writes: the model per mode, the
 //! recent and favorite models, the level chosen per model, the view, the
 //! theme, the workbench layout per project, the image model, the decision
-//! endpoint, and where the changelog starts. Each state dir gets one copy in
-//! memory, loaded the first time anything asks for it, which is at startup.
+//! and embedding endpoints, and where the changelog starts. Each state dir
+//! gets one copy in memory, loaded the first time anything asks for it,
+//! which is at startup.
 //! Reads come from that copy, and writes reach disk on the writer
 //! [`caudra_storage::prefs`] keeps, in the order they were made, so a stalled
 //! state database never holds up the screen and a later choice never loses to
@@ -13,9 +14,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use caudra_agent::decisions::DecisionsError;
+use caudra_agent::named_endpoints::{DecisionEndpoints, EmbeddingEndpoints, switch_active};
 use caudra_providers::model_registry;
-use caudra_storage::decisions::persist_active_decision_endpoint;
+use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::images::{persist_selected_image_model, read_selected_image_model};
 use caudra_storage::model;
 use caudra_storage::prefs::{self as storage_prefs, SelectionPrefs};
@@ -206,13 +207,21 @@ impl Prefs {
         });
     }
 
-    /// The engine already runs on `name`, so this only remembers it for the
+    /// The engine already runs on `selection`, so this only remembers it for the
     /// sessions that start next. `None` turns decisions off.
-    pub(crate) fn select_decision_endpoint(&self, name: Option<&str>) {
-        let name = name.map(str::to_owned);
+    pub(crate) fn select_decision_endpoint(&self, selection: Option<EndpointSelection>) {
         self.submit(move |dir| {
-            persist_active_decision_endpoint(dir, name.as_deref())
-                .map_err(|error| DecisionsError::ActiveRow(error).to_string())
+            switch_active::<DecisionEndpoints>(dir, selection.as_ref())
+                .map_err(|error| error.to_string())
+        });
+    }
+
+    /// No session holds the active embedding endpoint, so this only stores
+    /// it. `None` leaves none active.
+    pub(crate) fn select_embedding_endpoint(&self, selection: Option<EndpointSelection>) {
+        self.submit(move |dir| {
+            switch_active::<EmbeddingEndpoints>(dir, selection.as_ref())
+                .map_err(|error| error.to_string())
         });
     }
 
@@ -351,8 +360,11 @@ mod tests {
     }
 
     fn switch_decisions(app: &mut App) {
-        app.switch_decision_endpoint(Some(ENDPOINT), decision_providers)
-            .unwrap();
+        app.switch_decision_endpoint(
+            Some(&EndpointSelection::Own(ENDPOINT.to_owned())),
+            decision_providers,
+        )
+        .unwrap();
     }
 
     fn decision_endpoint_stored(app: &App) -> bool {

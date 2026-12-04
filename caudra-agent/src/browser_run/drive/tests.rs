@@ -611,6 +611,7 @@ fn an_endpoint_that_refuses_images_gets_text_only_for_the_rest_of_the_run() {
         false => Err(DecisionError::Http {
             status: BAD_REQUEST,
             retry_after: None,
+            detail: None,
         }),
     });
     let harness = harness(Form::default(), true, answers, None);

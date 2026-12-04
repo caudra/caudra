@@ -286,6 +286,7 @@ automations = true
 | `serve` | `false` | The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. A TUI shares live controls and session status with linked hubs, and hands sessions over only while this is on. |
 | `connect` | `false` | `caudra connect`: reach the web server from anywhere through a relay, set up in [`[connect]`](#connect). Needs `serve` too. |
 | `push` | `false` | Push notifications from the web server to the mobile apps, set up in [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, or fails reaches each phone whose app is not connected. Needs `serve` too. |
+| `graphs` | `false` | The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which create, query and patch `.cgraph` files of objects, links and sourced claims. |
 
 Each switch is independent, so turning one on never turns on another. A missing file, table, or key leaves a switch off, and an unknown key is an error. `caudra remote` and `/remote` work when either `sandboxes` or `remote_workcell` is on, and each session checks the switch for its own source.
 
@@ -436,7 +437,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `index` | 3 | `file_index`, `source_code_context`, `source_code_refs`, `code_intel` |
 | `grep` | 3 | `file_grep`, `file_glob` |
 | `read` | 3 | `file_read` |
-| `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan`, `sheet`, `drawing`, `typst`, `pdf`, `docs` |
+| `write` | 7 | `file_write`, `file_edit`, `file_apply_patch`, `image_generate`, `memory`, `plan`, `sheet`, `drawing`, `graph`, `typst`, `pdf`, `docs` |
 | `web` | 3 | `webfetch`, `websearch` |
 | `other` | 3 | `automation`, `batch`, `browser`, `commission`, `execution_environment`, `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment` |
 
@@ -797,15 +798,15 @@ The `[decisions]` table holds the settings every decision endpoint shares: deadl
 
 These settings are global-only. Projects may set individual features to `"off"`, set `log = false`, or keep or shorten inherited log retention. Other project overrides are errors, even when they repeat a global value. Disabling Auto screening or its active content screening restores prompting for eligible Auto calls. When the global file sets that screening explicitly, the prompting applies even with no active endpoint. When the screening is on only by default, it applies only while an endpoint is active. `base_url`, `protocol`, `model`, `api_key_env`, and `allow_http` are not accepted here. The error for each one shows the `providers.toml` table that replaces it. The [upgrade](#config-file-versions) comments out `allow_remote`, because configuring an endpoint is now the consent to send decision context to it.
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `timeout_ms` | integer | `10000` | Positive decision-request deadline in milliseconds, separate from shell execution timeouts. Tool search and every reranking feature except memory recall use `rerank_timeout_ms` instead. |
-| `rerank_timeout_ms` | integer | `10000` | Positive deadline in milliseconds for tool search and the reranking features, per 16 candidates a request judges. A request holds up to 64, so a full one waits up to four budgets. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from a `code` snippet may ask for up to the larger of the two. |
-| `browser_timeout_ms` | integer | `15000` | Positive deadline in milliseconds for one decision of the `browser` feature, which can carry screenshots. |
-| `log` | boolean | `false` | Retain bounded decision records in the local `caudra.db`. |
-| `log_retention_days` | integer | `90` | Positive retention period for decision records. |
-| `features` | table | `{}` | Per-feature modes below. |
-| `thresholds` | table | `{}` | Probability thresholds, all finite and from 0 to 1 inclusive. |
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `timeout_ms` | integer | `10000` | 1 | Positive decision-request deadline in milliseconds, separate from shell execution timeouts. Tool search and every reranking feature except memory recall use `rerank_timeout_ms` instead. |
+| `rerank_timeout_ms` | integer | `10000` | 1 | Positive deadline in milliseconds for tool search and the reranking features, per 16 candidates a request judges. A request holds up to 64, so a full one waits up to four budgets. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from a `code` snippet may ask for up to the larger of the two. |
+| `browser_timeout_ms` | integer | `15000` | 1 | Positive deadline in milliseconds for one decision of the `browser` feature, which can carry screenshots. |
+| `log` | boolean | `false` | - | Retain bounded decision records in the local `caudra.db`. |
+| `log_retention_days` | integer | `90` | 1 | Positive retention period for decision records. |
+| `features` | table | `{}` | - | Per-feature modes below. |
+| `thresholds` | table | `{}` | - | Probability thresholds, all finite and from 0 to 1 inclusive. |
 
 TypeSafe sends text only. OpenAI and Google endpoints also take the browser feature's screenshots, unless the endpoint sets `images = false`. OpenAI maps native boolean questions to predicates, retaining the true and false criteria in the instruction text. Google sorts choice options by name before it scores them, and its yes/no probabilities stay between 0.01 and 0.99, so a threshold above 0.99 never matches. Answers normalize to the same typed results, so MCP snippets read the same answers under every protocol. A refusal fails the whole evaluation without applying partial answers. Google refuses an input that its safety filters block.
 
@@ -851,20 +852,20 @@ Redaction is best effort. Decision context can include commands, task text, tool
 
 Flag thresholds trigger at or above the configured value. Goal prescreening uses an at-or-below comparison. Content screening requires both signals in the same chunk. After content is flagged, Auto uses 75% of `auto_flag` for upload and credential flags.
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `permission_flag` | float | `0.85` | Probability for a permission warning. |
-| `auto_flag` | float | `0.85` | Probability for escalating an eligible Auto call. |
-| `content_injection` | float | `0.9` | Probability that sampled content attempts instruction injection. |
-| `content_addressed_to_agent` | float | `0.9` | Probability that sampled content addresses the agent. |
-| `routing_confidence` | float | `0.9` | Confidence required to suggest a skill or a `code` module. Subagent routing picks the Fast model when this much difficulty probability is at or below routine work, and the Best model when this much is on open-ended work. Memory duplicates and output pointers name a candidate only at or above this relevance probability. |
-| `goal_skip_below` | float | `0.05` | Skip an evaluator at or below this completion probability, within the continuation budget. |
-| `shell_writes` | float | unset | Optional project-write warning threshold. Omission leaves the warning disabled. There is no built-in enforcement threshold. |
-| `question_tool_nudge` | float | `0.85` | Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn. |
-| `todo_nudge` | float | `0.85` | Minimum noul score for treating a request as multi-step work, which lets the todo-list reminder go in after one edit. It applies only in `advise`. Errors and lower scores leave the configured edit count in force. |
-| `relevance_floor` | float | `0.1` | Relevance probability below which an enforcing rerank feature prunes or demotes a candidate. Memory search omits it, compaction retention keeps a newer result in its place, and tool search ranks it after the candidates judged relevant, in keyword order. A list the engine could not judge is never emptied. |
-| `recall_confidence` | float | `0.75` | Relevance probability a note needs before memory recall names it in a reminder. |
-| `index_confidence` | float | `0.5` | Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`. |
+| Field | Type | Default | Min | Max | Description |
+|-------|------|---------|-----|-----|-------------|
+| `permission_flag` | float | `0.85` | 0 | 1 | Probability for a permission warning. |
+| `auto_flag` | float | `0.85` | 0 | 1 | Probability for escalating an eligible Auto call. |
+| `content_injection` | float | `0.9` | 0 | 1 | Probability that sampled content attempts instruction injection. |
+| `content_addressed_to_agent` | float | `0.9` | 0 | 1 | Probability that sampled content addresses the agent. |
+| `routing_confidence` | float | `0.9` | 0 | 1 | Confidence required to suggest a skill or a `code` module. Subagent routing picks the Fast model when this much difficulty probability is at or below routine work, and the Best model when this much is on open-ended work. Memory duplicates and output pointers name a candidate only at or above this relevance probability. |
+| `goal_skip_below` | float | `0.05` | 0 | 1 | Skip an evaluator at or below this completion probability, within the continuation budget. |
+| `shell_writes` | float | unset | 0 | 1 | Optional project-write warning threshold. Omission leaves the warning disabled. There is no built-in enforcement threshold. |
+| `question_tool_nudge` | float | `0.85` | 0 | 1 | Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn. |
+| `todo_nudge` | float | `0.85` | 0 | 1 | Minimum noul score for treating a request as multi-step work, which lets the todo-list reminder go in after one edit. It applies only in `advise`. Errors and lower scores leave the configured edit count in force. |
+| `relevance_floor` | float | `0.1` | 0 | 1 | Relevance probability below which an enforcing rerank feature prunes or demotes a candidate. Memory search omits it, compaction retention keeps a newer result in its place, and tool search ranks it after the candidates judged relevant, in keyword order. A list the engine could not judge is never emptied. |
+| `recall_confidence` | float | `0.75` | 0 | 1 | Relevance probability a note needs before memory recall names it in a reminder. |
+| `index_confidence` | float | `0.5` | 0 | 1 | Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`. |
 
 #### Question-tool nudge
 
@@ -1120,7 +1121,7 @@ Each TOML config file starts with a top-level `version`, the version of its form
 | `caudra.toml` | 9 | Read as version 1 | Caudra stops with an error |
 | `permissions.toml` | 3 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
-| `providers.toml` | 1 | Read as version 1 | Caudra stops with an error |
+| `providers.toml` | 2 | Read as version 1 | Caudra stops with an error |
 | `plugin.toml` | 1 | Read as version 1 | Every permission of that plugin is denied |
 | `workcell.toml` | 1 | Rejected | Rejected with an error |
 | `sandboxes.toml` | 1 | Rejected | Rejected with an error |

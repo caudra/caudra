@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use caudra_workspace::{ResourceKind, WorkspacePath};
 use ignore::{DirEntry, WalkBuilder};
+use serde::{Deserialize, Serialize};
 
 use super::backend::{ResourceEntry, WorkbenchPath};
 
@@ -28,7 +29,7 @@ pub enum EntryKind {
 
 /// A file's standing with the repository, painted at the end of its row.
 /// Source control is what produces them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitMark {
     Modified,
     Added,

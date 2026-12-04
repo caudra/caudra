@@ -67,7 +67,8 @@ async fn token_request(
         .post(token_endpoint)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body);
-    parse_token_response(&super::send(request).await?)
+    let submitted: Vec<&str> = params.iter().map(|(_, value)| *value).collect();
+    parse_token_response(&super::send(request, &submitted).await?)
 }
 
 fn parse_token_response(body: &str) -> Result<OAuthTokens, OAuthError> {

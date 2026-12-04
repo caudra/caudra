@@ -301,7 +301,8 @@ fn connect(
         Arc::clone(host) as Arc<dyn HostSessions>,
     )
     .browsing(config.agent.browser.clone(), paths::cache_dir()?)
-    .with_code_intel(config.agent.code_intel.clone());
+    .with_code_intel(config.agent.code_intel.clone())
+    .with_graphs(config.agent.features.enabled(Feature::Graphs));
     Ok(LinkedProcess::tui(
         store,
         NodeParts {

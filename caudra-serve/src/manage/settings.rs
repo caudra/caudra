@@ -49,7 +49,7 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 /// Names the keys a write named, each a key the node knows, so the hub's
 /// audit names them without reading the body that carries their values.
 pub(crate) const KEYS_HEADER: &str = "caudra-changed-keys";
-const KEYS_SEPARATOR: &str = ",";
+pub(super) const KEYS_SEPARATOR: &str = ",";
 /// The revision of a global file that does not exist yet.
 const MISSING_REVISION: &str = "none";
 const NO_CONFIG_DIRECTORY: &str =
@@ -523,7 +523,7 @@ fn unloaded(error: &GlobalFileError) -> Response {
 }
 
 /// The revision a client names the global file at, as its ETag carries it.
-fn etag(revision: &FileRevision) -> String {
+pub(super) fn etag(revision: &FileRevision) -> String {
     match revision {
         FileRevision::Missing => MISSING_REVISION.to_owned(),
         FileRevision::Present(digest) => digest.iter().fold(String::new(), |mut text, byte| {

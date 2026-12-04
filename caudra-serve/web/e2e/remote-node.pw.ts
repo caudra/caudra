@@ -15,6 +15,7 @@ const exec = promisify(execFile)
 const LINK_COMMAND = /^caudra link '([^']+)'$/
 const LINKED = /^Linked to hub /m
 const TOLD_REVOKED = /revoked this machine, so caudra node no longer dials it$/m
+const TOLD_REMOVED = /removed this machine, so caudra node no longer dials it\./m
 const NODE_CONFIG = `version = 7\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
 const FIXTURE = "node-fixture.txt"
 const FIXTURE_TEXT = "Hello from the linked node.\n"
@@ -87,6 +88,28 @@ async function stop(process: ChildProcess | undefined) {
   clearTimeout(force)
 }
 
+/** The invitation in the command the Pair dialog shows, once closed again. */
+async function invitation(page: Page): Promise<string> {
+  await page.getByTestId("fleet").getByTestId("pair-node").click()
+  const pair = page.getByRole("dialog", { name: "Pair a node", exact: true })
+  const command = await pair.getByTestId("link-command").locator("code").first().textContent()
+  const url = command?.match(LINK_COMMAND)?.[1]
+  expect(url, `the Pair dialog shows a caudra link command, not ${command}`).toBeDefined()
+  await page.keyboard.press("Escape")
+  await expect(pair).not.toBeVisible()
+  return url!
+}
+
+/** Pairs `machine` with the hub through `url` as `caudra link` does, then
+ * starts `caudra node` there and waits until it linked. */
+async function linkNode(runtime: { binary: string }, machine: NodeMachine, url: string, label: string): Promise<ChildProcess> {
+  await exec(runtime.binary, ["link", url], { env: machine.env, cwd: machine.root })
+  const node = spawn(runtime.binary, ["node", "--root", machine.root, "--name", label], { env: machine.env, cwd: machine.root, stdio: ["ignore", "pipe", "pipe"] })
+  node.stderr!.on("data", (chunk) => { void appendFile(join(machine.dir, NODE_LOG), chunk) })
+  await printed(node, LINKED)
+  return node
+}
+
 async function signIn(page: Page, runtime: { binary: string; env: NodeJS.ProcessEnv; project: string }) {
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -137,18 +160,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await openSettings(page)
       await page.getByTestId("open-nodes").click()
       await expect(sheet).toBeVisible()
-      await sheet.getByTestId("pair-node").click()
-      const pair = page.getByRole("dialog", { name: "Pair a node", exact: true })
-      const command = await pair.getByTestId("link-command").locator("code").first().textContent()
-      const invitation = command?.match(LINK_COMMAND)?.[1]
-      expect(invitation, `the Pair dialog shows a caudra link command, not ${command}`).toBeDefined()
-      await page.keyboard.press("Escape")
-      await expect(pair).not.toBeVisible()
-
-      await exec(runtime.binary, ["link", invitation!], { env: machine.env, cwd: machine.root })
-      node = spawn(runtime.binary, ["node", "--root", machine.root, "--name", label], { env: machine.env, cwd: machine.root, stdio: ["ignore", "pipe", "pipe"] })
-      node.stderr!.on("data", (chunk) => { void appendFile(join(machine.dir, NODE_LOG), chunk) })
-      await printed(node, LINKED)
+      node = await linkNode(runtime, machine, await invitation(page), label)
 
       const ours = sheet.getByTestId("node-card").filter({ has: page.getByTestId("node-label").getByText(label, { exact: true }) })
       await expect(ours).toContainText(ONLINE, { timeout: LINK_TIMEOUT })
@@ -292,6 +304,42 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(page.getByTestId("prompt")).toHaveValue(DRAFT)
     })
     expect(errors).toEqual([])
+  } finally {
+    await stop(node)
+  }
+})
+
+test("remove a node from its page, and a new invitation pairs it again", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const machine = await nodeMachine(runtime, `${info.project.name}-removed`)
+  const label = `Removed box ${info.project.name}`
+  const sheet = page.getByTestId("fleet")
+  const ours = sheet.getByTestId("node-card").filter({ has: page.getByTestId("node-label").getByText(label, { exact: true }) })
+  let node: ChildProcess | undefined
+  try {
+    await signIn(page, runtime)
+    await openSettings(page)
+    await page.getByTestId("open-nodes").click()
+    node = await linkNode(runtime, machine, await invitation(page), label)
+    await expect(ours).toContainText(ONLINE, { timeout: LINK_TIMEOUT })
+    const id = (await ours.getAttribute("data-node-id"))!
+
+    await ours.getByTestId("node-label").click()
+    await expect(page).toHaveURL(new RegExp(`/nodes/${id}/overview$`))
+    const told = printed(node, TOLD_REMOVED)
+    await page.getByTestId("node-details-remove").click()
+    await page.getByTestId("confirm-remove-node").click()
+    await told
+    await expect(page).toHaveURL(/\/nodes$/)
+    await expect(ours).toHaveCount(0)
+    await expect(page.getByTestId("node-details-revoke")).toHaveCount(0)
+    await stop(node)
+
+    node = await linkNode(runtime, machine, await invitation(page), label)
+    await expect(ours).toContainText(ONLINE, { timeout: LINK_TIMEOUT })
+    await expect(ours).toHaveAttribute("data-node-id", id)
+    await expect(ours).not.toContainText(REVOKED)
   } finally {
     await stop(node)
   }

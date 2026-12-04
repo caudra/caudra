@@ -3,9 +3,10 @@
 //! object whose rebuild takes without bound ends that process, and the process that asked refuses
 //! the read with the limit it passed.
 //!
-//! The engine opens the repository by the git directory the asking process found, never by
-//! discovery, loads its object stores once, and refuses a repository whose worktree or object
-//! stores differ from those the asking process checked.
+//! The engine opens the repository by the worktree the asking process found, never by
+//! discovery, and refuses a repository whose git directory or worktree differs from the one the
+//! asking process checked, or whose object stores differ from those it approved, where it
+//! approved them.
 
 #[cfg(debug_assertions)]
 use std::env;
@@ -19,6 +20,7 @@ use std::process::{Command, ExitCode};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use caudra_diff::{Merge, MergeRegion, merge3};
 use caudra_engine::frame::{Layout, MAGIC_START};
 use caudra_engine::{
     self as engine, EngineError, EngineProcess, MEBIBYTE, Slot, Slots, Spec, process,
@@ -28,8 +30,13 @@ use serde::{Deserialize, Serialize};
 
 pub use caudra_engine::Limits;
 
-use super::repo::{Repo, RevisionReader, ScmError, bounded_blob, object_sources_of, read_error};
-use crate::fs::confined::MAX_FILE_BYTES;
+use super::repo::{
+    BlobSides, Commit, CommitFiles, CompareRequest, Compared, ConflictKind, ConflictLabels,
+    ConflictSides, ConflictStages, FileLog, Mergeability, Ref, Repo, Resolved, RevisionReader,
+    ScmError, SideAt, Template, TemplatePaths, bounded_blob, file_log_in, object_sources_of,
+    read_error,
+};
+use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 
 /// The hidden subcommand that runs the engine.
 pub const ENGINE_COMMAND: &str = "__git-engine";
@@ -54,8 +61,18 @@ const STACK_BYTES: usize = 16 * 1024 * 1024;
 const MAGIC: [u8; 4] = [MAGIC_START, b'G', b'I', b'T'];
 /// The largest JSON head a frame carries: a status of 10,000 entries, or a page of commits.
 const MAX_HEAD_BYTES: usize = 16 * 1024 * 1024;
-/// The most files one frame carries: a path's two sides.
-const MAX_FILES: u8 = 2;
+/// The most files one frame carries: a conflicted path's three sides, and their merge.
+const MAX_FILES: u8 = 4;
+/// The most bytes of files one frame carries: three sides and their merge, which holds no more
+/// than all three, or one `.cgraph` graph, whichever is larger.
+const MAX_FILES_BYTES: usize = if MAX_GRAPH_BYTES > 2 * 3 * MAX_FILE_BYTES {
+    MAX_GRAPH_BYTES as usize
+} else {
+    2 * 3 * MAX_FILE_BYTES as usize
+};
+/// The most regions a conflicted path's merge answers with. Each takes under a hundred bytes of
+/// the head, and the page that shows them holds every one.
+pub const MAX_MERGE_REGIONS: usize = 50_000;
 /// Where the engine runs, so no relative path it meets resolves against the asking process's
 /// folder.
 const WORKING_DIRECTORY: &str = "/";
@@ -134,7 +151,8 @@ impl Class {
 pub struct Checked {
     git_dir: PathBuf,
     workdir: Option<PathBuf>,
-    sources: Vec<PathBuf>,
+    /// `None` where the repository may read objects from wherever it reads them as a job starts.
+    sources: Option<Vec<PathBuf>>,
 }
 
 impl Checked {
@@ -143,9 +161,20 @@ impl Checked {
     }
 
     /// Every place the repository reads objects from: the git directory every worktree shares,
-    /// its own object directory, then every alternate object directory it borrows from.
-    pub fn object_sources(&self) -> &[PathBuf] {
-        &self.sources
+    /// its own object directory, then every alternate object directory it borrows from. `None`
+    /// where they were not approved.
+    pub fn object_sources(&self) -> Option<&[PathBuf]> {
+        self.sources.as_deref()
+    }
+
+    /// `repo` as its worktree was approved, to read objects from wherever the repository reads
+    /// them as each job starts. Reads none of the repository's files.
+    pub fn worktree(repo: &Repo) -> Result<Self, ScmError> {
+        Ok(Self {
+            git_dir: repo.git_dir().to_path_buf(),
+            workdir: Some(canonical(repo.workdir())?),
+            sources: None,
+        })
     }
 
     /// The repository with a worktree that holds `folder`, as it stands now.
@@ -157,7 +186,7 @@ impl Checked {
         Ok(Self {
             git_dir: repo.git_dir().to_path_buf(),
             workdir: Some(canonical(workdir)?),
-            sources: object_sources_of(&repo)?,
+            sources: Some(object_sources_of(&repo)?),
         })
     }
 
@@ -167,21 +196,191 @@ impl Checked {
         Ok(Self {
             git_dir: repo.git_dir().to_path_buf(),
             workdir: Some(canonical(repo.workdir())?),
-            sources: approved.to_vec(),
+            sources: Some(approved.to_vec()),
         })
     }
 
-    /// The repository, its object stores loaded once and never looked up again, while its
-    /// worktree and object stores are those checked.
+    /// The repository, opened through its checked worktree, its object stores loaded once and
+    /// never looked up again, while its git directory, worktree and approved object stores are
+    /// those checked. Opening by the worktree finds a git directory that names no worktree of
+    /// its own, as `git init --separate-git-dir` leaves one.
     fn open(&self) -> Result<gix::Repository, ScmError> {
-        let mut repo = workcell_git::open(&self.git_dir).map_err(read_error)?;
+        let at = self.workdir.as_deref().unwrap_or(&self.git_dir);
+        let mut repo = workcell_git::open(at).map_err(read_error)?;
         repo.objects.refresh_never();
+        let git_dir_held = canonical(repo.git_dir())? == canonical(&self.git_dir)?;
         let workdir = repo.workdir().map(canonical).transpose()?;
-        match workdir == self.workdir && object_sources_of(&repo)? == self.sources {
+        let sources_held = match &self.sources {
+            Some(sources) => object_sources_of(&repo)? == *sources,
+            None => true,
+        };
+        match git_dir_held && workdir == self.workdir && sources_held {
             true => Ok(repo),
             false => Err(ScmError::Read(REPOSITORY_CHANGED.to_owned())),
         }
     }
+
+    /// [`Self::open`] as a [`Repo`], which opens the repository afresh for each read. Only for a
+    /// repository whose object stores were not approved, as nothing pins them between reads.
+    fn repo(&self) -> Result<Repo, ScmError> {
+        Repo::at(&self.open()?).ok_or_else(|| ScmError::NotARepository(self.git_dir.clone()))
+    }
+}
+
+/// The two sides of one path that a diff reads.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum SidesOf {
+    /// The index at `before`, the old side of the worktree's change, whose new side is on disk.
+    Index { before: String },
+    /// `HEAD` at `before`, and the index at `path`.
+    Staged { before: String, path: String },
+    /// Before and after the commit `revision`, at `path`, or before it at `from`.
+    Commit {
+        revision: String,
+        path: String,
+        from: Option<String>,
+    },
+    /// At `base` and at `head`, at `path`, or at `base` at `from`.
+    Range {
+        base: String,
+        head: String,
+        path: String,
+        from: Option<String>,
+    },
+    /// One side of a comparison each.
+    Compare { old: SideAt, new: SideAt },
+}
+
+/// One file of merging the commit `head` into the commit `base`: read at `path`, or at `from` on
+/// a side without `path`, with `labels` naming `base` and `head`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MergePreview {
+    pub base: String,
+    pub head: String,
+    pub path: String,
+    pub from: Option<String>,
+    pub labels: ConflictLabels,
+}
+
+/// A commit as [`Engine::commit`] reads it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CommitRead {
+    pub commit: Commit,
+    pub files: CommitFiles,
+    /// The branches, remote branches and tags naming the commit.
+    pub refs: Vec<Ref>,
+    /// Whether the commit sits at a shallow clone's edge.
+    pub boundary: bool,
+}
+
+/// A path's two sides as [`Engine::sides`] read them, `None` for a side without the file.
+#[derive(Debug)]
+pub struct Sides {
+    pub old: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+    /// Whether the repository's attributes keep the path out of text diffs, when asked.
+    pub diff_unset: bool,
+}
+
+/// A conflicted path as [`Engine::conflict_sides`] and [`Engine::merge_preview`] read it.
+#[derive(Debug)]
+pub struct ConflictRead {
+    pub sides: ConflictSides,
+    /// How the sides merge as text, `None` unless they do.
+    pub merge: Option<Merge>,
+}
+
+/// [`ConflictRead`] without the text of its stages and of their merge, which travel as files.
+#[derive(Debug, Serialize, Deserialize)]
+struct Conflict {
+    kind: ConflictKind,
+    stages: ConflictStages,
+    labels: ConflictLabels,
+    /// Which of base, current and incoming have text, in that order.
+    texts: [bool; 3],
+    /// The regions of the merge, whose text travels after the stages'.
+    regions: Option<Vec<MergeRegion>>,
+}
+
+impl Conflict {
+    /// `sides` as the engine answers them, merged as text where they merge: this, the text of
+    /// each stage that has one, and the merge's.
+    fn of(sides: ConflictSides) -> Result<(Self, Vec<Vec<u8>>), ScmError> {
+        let merge = merged(&sides)?;
+        let (texts, mut files) = files(
+            [sides.base, sides.current, sides.incoming].map(|text| text.map(String::into_bytes)),
+        );
+        let regions = merge.map(|merge| {
+            files.push(merge.auto_result.into_bytes());
+            merge.regions
+        });
+        let conflict = Self {
+            kind: sides.kind,
+            stages: sides.stages,
+            labels: sides.labels,
+            texts,
+            regions,
+        };
+        Ok((conflict, files))
+    }
+
+    /// The path again, with the text of each stage and of the merge from `files`.
+    fn read(self, mut files: Vec<Vec<u8>>) -> Result<ConflictRead, ScmError> {
+        let text = |file: Option<Vec<u8>>| {
+            file.map(|bytes| String::from_utf8(bytes).map_err(|_| mismatched()))
+                .transpose()
+        };
+        let merge = match self.regions {
+            Some(regions) => Some(Merge {
+                regions,
+                auto_result: text(files.pop())?.ok_or_else(mismatched)?,
+            }),
+            None => None,
+        };
+        let [base, current, incoming] = placed(self.texts, files)?;
+        let sides = ConflictSides {
+            kind: self.kind,
+            base: text(base)?,
+            current: text(current)?,
+            incoming: text(incoming)?,
+            stages: self.stages,
+            labels: self.labels,
+        };
+        Ok(ConflictRead { sides, merge })
+    }
+}
+
+/// How `sides` merge as text, `None` unless both sides are text, refused past
+/// [`MAX_MERGE_REGIONS`].
+fn merged(sides: &ConflictSides) -> Result<Option<Merge>, ScmError> {
+    let (true, Some(current), Some(incoming)) =
+        (sides.kind.is_text(), &sides.current, &sides.incoming)
+    else {
+        return Ok(None);
+    };
+    let merge = merge3(sides.base.as_deref().unwrap_or_default(), current, incoming);
+    match merge.regions.len() > MAX_MERGE_REGIONS {
+        true => Err(ScmError::TooManyMergeRegions),
+        false => Ok(Some(merge)),
+    }
+}
+
+/// Which of `sides` are present, and the bytes of those that are, in order.
+fn files<const N: usize>(sides: [Option<Vec<u8>>; N]) -> ([bool; N], Vec<Vec<u8>>) {
+    let present = sides.each_ref().map(Option::is_some);
+    (present, sides.into_iter().flatten().collect())
+}
+
+/// `files` back in the places `present` marks, the others `None`.
+fn placed<const N: usize>(
+    present: [bool; N],
+    files: Vec<Vec<u8>>,
+) -> Result<[Option<Vec<u8>>; N], ScmError> {
+    if present.iter().filter(|&&present| present).count() != files.len() {
+        return Err(mismatched());
+    }
+    let mut files = files.into_iter();
+    Ok(present.map(|present| if present { files.next() } else { None }))
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, ScmError> {
@@ -207,7 +406,7 @@ impl EngineProcess for Git {
         frame: Layout {
             magic: MAGIC,
             max_head_bytes: MAX_HEAD_BYTES,
-            max_frame_bytes: MAX_HEAD_BYTES + MAX_FILES as usize * MAX_FILE_BYTES as usize,
+            max_frame_bytes: MAX_HEAD_BYTES + MAX_FILES_BYTES,
             max_parts: MAX_FILES,
         },
         panicked: PANICKED,
@@ -281,6 +480,65 @@ enum Job {
         revision: String,
         relative: String,
     },
+    /// Reads the two sides `sides` names, and with `attributes`, whether the repository's
+    /// attributes keep the path there out of text diffs. Gives each side present, old first.
+    Sides {
+        repository: Checked,
+        sides: SidesOf,
+        attributes: Option<String>,
+    },
+    /// Reads the commit `revision` names, every path it touched, the refs naming it, and whether
+    /// it sits at a shallow clone's edge.
+    Commit {
+        repository: Checked,
+        revision: String,
+    },
+    /// Lists every path that differs from `base` to `head`.
+    Range {
+        repository: Checked,
+        base: String,
+        head: String,
+    },
+    /// Compares the two sides `request` names.
+    Compare {
+        repository: Checked,
+        request: CompareRequest,
+    },
+    /// Resolves each revision spec to the commit it names.
+    Resolve {
+        repository: Checked,
+        revisions: Vec<String>,
+    },
+    /// Reads the change request templates the branch `base` holds.
+    Templates {
+        repository: Checked,
+        base: String,
+        files: Vec<String>,
+        directories: Vec<String>,
+        preferred: Option<String>,
+    },
+    /// Reads each stage of the conflicted path at `path`. Gives each stage's text present, in
+    /// the order [`Conflict::texts`] tells.
+    Conflict { repository: Checked, path: String },
+    /// Tells how merging `head` into `base` would go.
+    Mergeability {
+        repository: Checked,
+        base: String,
+        head: String,
+    },
+    /// Reads one file as merging leaves it, as [`Self::Conflict`] gives one.
+    MergePreview {
+        repository: Checked,
+        preview: MergePreview,
+    },
+    /// Lists the page from `offset` of at most `limit` commits `HEAD` reaches that wrote the file
+    /// at `relative` new bytes.
+    FileLog {
+        repository: Checked,
+        relative: String,
+        offset: usize,
+        limit: usize,
+    },
     /// Computes as a job of the class given until a limit ends it.
     #[cfg(debug_assertions)]
     Spin(Class),
@@ -304,6 +562,20 @@ enum Answer {
     Blob,
     /// Gives the file's bytes, or nothing when the commit has no such file.
     Revision,
+    /// Gives each side present, old first.
+    Sides {
+        present: [bool; 2],
+        diff_unset: bool,
+    },
+    Commit(CommitRead),
+    Files(CommitFiles),
+    Compared(Compared),
+    Resolved(Vec<Resolved>),
+    Templates(Vec<Template>),
+    /// Gives each stage's text present, in the order [`Conflict::texts`] tells.
+    Conflict(Option<Conflict>),
+    Mergeability(Mergeability),
+    FileLog(FileLog),
     #[cfg(debug_assertions)]
     Names(Vec<String>),
     #[cfg(debug_assertions)]
@@ -317,7 +589,16 @@ impl Job {
             | Self::Sources { .. }
             | Self::Locate { .. }
             | Self::Blob { .. }
-            | Self::RevisionBytes { .. } => Class::Interactive,
+            | Self::RevisionBytes { .. }
+            | Self::Sides { .. }
+            | Self::Commit { .. }
+            | Self::Range { .. }
+            | Self::Compare { .. }
+            | Self::Resolve { .. }
+            | Self::Templates { .. }
+            | Self::Conflict { .. } => Class::Interactive,
+            Self::Mergeability { .. } | Self::MergePreview { .. } => Class::Merge,
+            Self::FileLog { .. } => Class::Walk,
             #[cfg(debug_assertions)]
             Self::Spin(class) => *class,
             #[cfg(debug_assertions)]
@@ -407,8 +688,8 @@ impl Engine {
     /// The bytes of the file at `relative` in the commit `revision` names exactly in
     /// `repository`, which [`Self::locate`] found when the caller approved its object stores,
     /// `None` when that commit has no such file. Read only while the repository's worktree and
-    /// object stores are still those, and refused past [`MAX_FILE_BYTES`] or once `stop` answers
-    /// true.
+    /// object stores are still those, and refused past [`MAX_GRAPH_BYTES`] for a `.cgraph` graph
+    /// and [`MAX_FILE_BYTES`] for any other file, or once `stop` answers true.
     pub fn revision_bytes(
         &self,
         repository: &Checked,
@@ -423,6 +704,215 @@ impl Engine {
         };
         match self.run(job, stop)? {
             (Answer::Revision, files) if files.len() <= 1 => Ok(files.into_iter().next()),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The two sides of a path `sides` names in the worktree `repository`, and with
+    /// `attributes`, whether the repository's attributes keep the path there out of text diffs.
+    /// Refused once `stop` answers true.
+    pub fn sides(
+        &self,
+        repository: &Checked,
+        sides: SidesOf,
+        attributes: Option<&str>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Sides, ScmError> {
+        let job = Job::Sides {
+            repository: repository.clone(),
+            sides,
+            attributes: attributes.map(str::to_owned),
+        };
+        match self.run(job, stop)? {
+            (
+                Answer::Sides {
+                    present,
+                    diff_unset,
+                },
+                files,
+            ) => {
+                let [old, new] = placed(present, files)?;
+                Ok(Sides {
+                    old,
+                    new,
+                    diff_unset,
+                })
+            }
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The commit `revision` names in `repository`, every path it touched, the refs naming it,
+    /// and whether it sits at a shallow clone's edge.
+    pub fn commit(
+        &self,
+        repository: &Checked,
+        revision: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CommitRead, ScmError> {
+        let job = Job::Commit {
+            repository: repository.clone(),
+            revision: revision.to_owned(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Commit(read), _) => Ok(read),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// Every path that differs from `base` to `head` in `repository`.
+    pub fn range_files(
+        &self,
+        repository: &Checked,
+        base: &str,
+        head: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CommitFiles, ScmError> {
+        let job = Job::Range {
+            repository: repository.clone(),
+            base: base.to_owned(),
+            head: head.to_owned(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Files(files), _) => Ok(files),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// What `request`'s `head` changed against its `base` in `repository`, as
+    /// [`Repo::compare`] reads it.
+    pub fn compare(
+        &self,
+        repository: &Checked,
+        request: &CompareRequest,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Compared, ScmError> {
+        let job = Job::Compare {
+            repository: repository.clone(),
+            request: request.clone(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Compared(compared), _) => Ok(compared),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The commit each of `revisions` names in `repository`, in their order.
+    pub fn resolve<const N: usize>(
+        &self,
+        repository: &Checked,
+        revisions: [&str; N],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<[Resolved; N], ScmError> {
+        let job = Job::Resolve {
+            repository: repository.clone(),
+            revisions: revisions.map(str::to_owned).into(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Resolved(resolved), _) => resolved.try_into().map_err(|_| mismatched()),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The change request templates `paths` finds on the branch `base` in `repository`.
+    pub fn templates(
+        &self,
+        repository: &Checked,
+        base: &str,
+        paths: &TemplatePaths<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Template>, ScmError> {
+        let job = Job::Templates {
+            repository: repository.clone(),
+            base: base.to_owned(),
+            files: paths.files.to_vec(),
+            directories: paths.directories.to_vec(),
+            preferred: paths.preferred.map(str::to_owned),
+        };
+        match self.run(job, stop)? {
+            (Answer::Templates(templates), _) => Ok(templates),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// What each stage of the conflicted path at `path` in `repository` holds, and how they
+    /// merge as text, `None` when the path is not conflicted.
+    pub fn conflict_sides(
+        &self,
+        repository: &Checked,
+        path: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<ConflictRead>, ScmError> {
+        let job = Job::Conflict {
+            repository: repository.clone(),
+            path: path.to_owned(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Conflict(None), files) if files.is_empty() => Ok(None),
+            (Answer::Conflict(Some(conflict)), files) => conflict.read(files).map(Some),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// How merging commit `head` into commit `base` in `repository` would go, under a merge's
+    /// limits.
+    pub fn mergeability(
+        &self,
+        repository: &Checked,
+        base: &str,
+        head: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Mergeability, ScmError> {
+        let job = Job::Mergeability {
+            repository: repository.clone(),
+            base: base.to_owned(),
+            head: head.to_owned(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Mergeability(mergeability), _) => Ok(mergeability),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// What merging `preview`'s `head` into its `base` in `repository` makes of one file, as
+    /// [`Repo::merge_preview`] reads it, and how its sides merge as text, under a merge's limits.
+    pub fn merge_preview(
+        &self,
+        repository: &Checked,
+        preview: MergePreview,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<ConflictRead, ScmError> {
+        let job = Job::MergePreview {
+            repository: repository.clone(),
+            preview,
+        };
+        match self.run(job, stop)? {
+            (Answer::Conflict(Some(conflict)), files) => conflict.read(files),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// One page, from `offset` and at most `limit` long, of the commits `HEAD` reaches in
+    /// `repository` that wrote the file at `relative` new bytes, newest first, each with the
+    /// SHA-256 of what it wrote. Walked only while the repository's git directory and worktree
+    /// are those checked, and its object stores those approved where they were, and refused once
+    /// `stop` answers true.
+    pub fn file_log(
+        &self,
+        repository: &Checked,
+        relative: &str,
+        offset: usize,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<FileLog, ScmError> {
+        let job = Job::FileLog {
+            repository: repository.clone(),
+            relative: relative.to_owned(),
+            offset,
+            limit,
+        };
+        match self.run(job, stop)? {
+            (Answer::FileLog(log), files) if files.is_empty() => Ok(log),
             _ => Err(mismatched()),
         }
     }
@@ -474,7 +964,7 @@ impl Engine {
     fn run(&self, job: Job, stop: &dyn Fn() -> bool) -> Response {
         let class = job.class();
         let (command, limits) = match self {
-            Self::Own => (process::own_command::<Git>()?, class.limits()),
+            Self::Own => (lifted(process::own_command::<Git>()?), class.limits()),
             #[cfg(debug_assertions)]
             Self::InProcess => return answer(job),
             #[cfg(debug_assertions)]
@@ -502,6 +992,17 @@ fn at_root(mut command: Command) -> Command {
 #[cfg(debug_assertions)]
 fn unbounded(mut command: Command) -> Command {
     command.env(workcell_git::UNBOUNDED_VARIABLE, "1");
+    command
+}
+
+/// `command` with gix's allocation limit lifted in the engine it starts while it is lifted in this
+/// process, so a test of a binary that runs its own engines reaches their limits. Debug builds
+/// only.
+fn lifted(command: Command) -> Command {
+    #[cfg(debug_assertions)]
+    if env::var_os(workcell_git::UNBOUNDED_VARIABLE).is_some() {
+        return unbounded(command);
+    }
     command
 }
 
@@ -536,6 +1037,119 @@ fn answer(job: Job) -> Response {
             let bytes = RevisionReader::new(repository.open()?).bytes(&revision, &relative)?;
             Ok((Answer::Revision, bytes.into_iter().collect()))
         }
+        Job::Sides {
+            repository,
+            sides,
+            attributes,
+        } => {
+            let repo = repository.repo()?;
+            let (old, new) = read_sides(&repo, &sides)?;
+            let diff_unset = match attributes {
+                Some(path) => repo.diff_unset(&path)?,
+                None => false,
+            };
+            let (present, files) = files([old, new]);
+            Ok((
+                Answer::Sides {
+                    present,
+                    diff_unset,
+                },
+                files,
+            ))
+        }
+        Job::Commit {
+            repository,
+            revision,
+        } => {
+            let repo = repository.repo()?;
+            let commit = repo.commit(&revision)?;
+            let read = CommitRead {
+                files: repo.commit_files(&commit.id)?,
+                refs: repo.refs_at(&commit.id)?,
+                boundary: repo.boundary(&commit.id)?,
+                commit,
+            };
+            Ok((Answer::Commit(read), Vec::new()))
+        }
+        Job::Range {
+            repository,
+            base,
+            head,
+        } => Ok((
+            Answer::Files(repository.repo()?.range_files(&base, &head)?),
+            Vec::new(),
+        )),
+        Job::Compare {
+            repository,
+            request,
+        } => Ok((
+            Answer::Compared(repository.repo()?.compare(&request)?),
+            Vec::new(),
+        )),
+        Job::Resolve {
+            repository,
+            revisions,
+        } => {
+            let repo = repository.repo()?;
+            let resolved = revisions
+                .iter()
+                .map(|revision| repo.resolve_revision(revision))
+                .collect::<Result<_, _>>()?;
+            Ok((Answer::Resolved(resolved), Vec::new()))
+        }
+        Job::Templates {
+            repository,
+            base,
+            files,
+            directories,
+            preferred,
+        } => {
+            let paths = TemplatePaths {
+                files: &files,
+                directories: &directories,
+                preferred: preferred.as_deref(),
+            };
+            let templates = repository.repo()?.change_request_templates(&base, &paths)?;
+            Ok((Answer::Templates(templates), Vec::new()))
+        }
+        Job::Conflict { repository, path } => match repository.repo()?.conflict_sides(&path)? {
+            Some(sides) => {
+                let (conflict, files) = Conflict::of(sides)?;
+                Ok((Answer::Conflict(Some(conflict)), files))
+            }
+            None => Ok((Answer::Conflict(None), Vec::new())),
+        },
+        Job::Mergeability {
+            repository,
+            base,
+            head,
+        } => Ok((
+            Answer::Mergeability(repository.repo()?.mergeability(&base, &head)?),
+            Vec::new(),
+        )),
+        Job::MergePreview {
+            repository,
+            preview,
+        } => {
+            let sides = repository.repo()?.merge_preview(
+                &preview.base,
+                &preview.head,
+                &preview.path,
+                preview.from.as_deref(),
+                preview.labels,
+            )?;
+            let (conflict, files) = Conflict::of(sides)?;
+            Ok((Answer::Conflict(Some(conflict)), files))
+        }
+        Job::FileLog {
+            repository,
+            relative,
+            offset,
+            limit,
+        } => {
+            let log = file_log_in(&repository.open()?, &relative, offset, limit)?;
+            Ok((Answer::FileLog(log), Vec::new()))
+        }
         #[cfg(debug_assertions)]
         Job::Spin(_) => loop {
             hint::spin_loop();
@@ -556,6 +1170,26 @@ fn answer(job: Job) -> Response {
         )),
         #[cfg(all(debug_assertions, target_os = "linux"))]
         Job::Descriptors => Ok((Answer::Names(descriptors()?), Vec::new())),
+    }
+}
+
+fn read_sides(repo: &Repo, sides: &SidesOf) -> Result<BlobSides, ScmError> {
+    let indexed = |path| Ok::<_, ScmError>(repo.indexed_file(path)?.map(|file| file.bytes));
+    match sides {
+        SidesOf::Index { before } => Ok((indexed(before)?, None)),
+        SidesOf::Staged { before, path } => Ok((repo.head_bytes(before)?, indexed(path)?)),
+        SidesOf::Commit {
+            revision,
+            path,
+            from,
+        } => repo.commit_bytes(revision, path, from.as_deref()),
+        SidesOf::Range {
+            base,
+            head,
+            path,
+            from,
+        } => repo.range_sides(base, head, path, from.as_deref()),
+        SidesOf::Compare { old, new } => repo.compare_bytes(old, new),
     }
 }
 

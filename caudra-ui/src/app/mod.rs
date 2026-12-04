@@ -15,6 +15,7 @@ pub(crate) use btw::ASKED_FROM_PREFIX;
 mod command_sources;
 pub(crate) mod decisions;
 mod delegation;
+mod embeddings;
 mod env;
 mod extract;
 pub(crate) mod file_revert;
@@ -91,6 +92,7 @@ use crate::agent::ModelSlot;
 use crate::agent::SharedMode;
 use crate::agent::ToolsPreviewSource;
 use crate::app::decisions::decision_choices;
+use crate::app::embeddings::{active_embedding, embedding_choices};
 use crate::app::env::ShellEnvLink;
 use crate::app::prefs::Prefs;
 use crate::app::settings::SettingsLink;
@@ -258,6 +260,7 @@ use caudra_providers::{
     ResolvedThinking, ThinkingConfig, TokenUsage, add_cost, project_messages,
 };
 use caudra_storage::StateDir;
+use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::autopilot::AutopilotStopper;
 use caudra_storage::background::JobKind;
 use caudra_storage::cache_warming::{CacheWarmLedger, WarmingSummary};
@@ -791,6 +794,8 @@ pub struct App {
     pub(crate) automatic_wakes_suppressed: bool,
     /// The site that suppressed automatic wakes, kept with the session.
     pub(crate) wakes_suppressed_reason: Option<String>,
+    /// What the footer waited on when it was last logged, while it waits.
+    pub(crate) background_wait: Option<tasks::BackgroundWait>,
     /// The automatic wakes the session's runtime holds, as it last published them. The tab
     /// shows and saves them but never tells the runtime of them again.
     pub(crate) runtime_wakes: WakeSuppression,
@@ -1076,6 +1081,16 @@ impl App {
                     let storage = storage.clone();
                     move || decision_choices(&ProvidersConfig::load(), &storage)
                 })
+                .with_embedding_source(
+                    {
+                        let storage = storage.clone();
+                        move || embedding_choices(&ProvidersConfig::load(), &storage)
+                    },
+                    {
+                        let storage = storage.clone();
+                        move || active_embedding(&storage)
+                    },
+                )
                 .with_image_source(
                     {
                         let storage = storage.clone();
@@ -1209,6 +1224,7 @@ impl App {
             status: Status::Idle,
             automatic_wakes_suppressed: false,
             wakes_suppressed_reason: None,
+            background_wait: None,
             runtime_wakes: WakeSuppression::restored(&state.session.meta),
             state,
             exit_request: ExitRequest::None,
@@ -3504,6 +3520,15 @@ impl App {
                 self.login_picker.open_decisions(self.storage.clone());
                 vec![]
             }
+            ModelPickerAction::SelectEmbedding(name) => {
+                self.select_embedding_endpoint(name, ProvidersConfig::load);
+                vec![]
+            }
+            ModelPickerAction::AddEmbeddingEndpoint => {
+                self.model_picker.close();
+                self.login_picker.open_embeddings(self.storage.clone());
+                vec![]
+            }
             ModelPickerAction::Copy(text) => {
                 self.copy_to_clipboard(&text);
                 vec![]
@@ -3814,7 +3839,7 @@ impl App {
                 account,
             }],
             LoginPickerAction::DecisionConfigured { name, activate } => activate
-                .then(|| Action::SetDecisionEndpoint(Some(name)))
+                .then(|| Action::SetDecisionEndpoint(Some(EndpointSelection::Own(name))))
                 .into_iter()
                 .collect(),
         };

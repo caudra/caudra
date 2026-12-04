@@ -7,6 +7,7 @@ import { useHostedWorkbench, type HostedWorkbench } from "./editors"
 import { CHANGE_LANGUAGE } from "./language-names"
 import { dirty, type Document } from "@/workbench/model"
 import { isTypst } from "@/workbench/typst"
+import { isGraphFile } from "@/graph/link"
 import type { Workbench } from "./use-workbench"
 
 const IntelStatus = lazy(() => import("#web/intel/status"))
@@ -50,7 +51,8 @@ export function useSaveFile(id: TabId, path: string, workbench: Workbench) {
 
 /** A file tab's actions in the tab bar: Find on touch screens while the editor shows,
  * Save while it has unsaved edits, and Source or Preview for a text format with a viewer. A
- * binary file with a viewer has Hex or Preview: its bytes are its source. A `.typ` file has
+ * binary file with a viewer has Hex or Preview: its bytes are its source. A `.cgraph` file has
+ * Source or Preview like a text format with a viewer. A `.typ` file has
  * Preview, which shows or hides its compiled PDF beside the editor. */
 export function FileTabTools({ id }: { id: TabId }) {
   const tab = useApp(state => state.center.tabs[id])
@@ -75,10 +77,11 @@ function Tools({ id, path, worktree, workbench, client }: { id: TabId; path: str
   const document = Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
   const media = documentMedia(path, document, client)
   const toggle = (label: string) => <Button variant="ghost" size="sm" className={TOOL} aria-pressed={sourceOpen} onClick={() => setSourceOpen(id, !sourceOpen)}>{sourceOpen ? PREVIEW : label}</Button>
+  const graph = isGraphFile(path)
   if (document?.snapshot?.kind === "binary") return media && toggle(HEX)
-  if (document?.snapshot?.kind !== "text") return null
-  const textPreview = hasTextPreview(media)
-  const editing = media === null || (textPreview && sourceOpen)
+  if (document?.snapshot?.kind !== "text") return graph && toggle(SOURCE)
+  const textPreview = hasTextPreview(media) || graph
+  const editing = (media === null && !graph) || (textPreview && sourceOpen)
   return <>
     {editing && <Suspense fallback={null}><IntelStatus worktree={worktree} path={path} /></Suspense>}
     {editing && <LanguageButton id={id} />}

@@ -2,16 +2,16 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use caudra_diff::{MergeRegion, merge3};
+use caudra_diff::MergeRegion;
+use caudra_files::scm::engine::{Checked, ConflictRead, Engine};
 use caudra_files::scm::repo::{
-    Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
-    ResolveError,
+    Choice, ConflictKind, ConflictLabels, ConflictStages, Expected, Resolution, ResolveError,
 };
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::git::repository;
-use super::{Access, ApiError, run};
+use super::{Access, ApiError, run, run_while_asked};
 use crate::node::NodeState;
 
 pub(super) const PATH_REQUIRED: &str = "Provide the path of a conflicted file";
@@ -69,11 +69,11 @@ pub(super) async fn conflict(
     if query.path.is_empty() {
         return Err(ApiError::bad(PATH_REQUIRED));
     }
-    run(state, id, Access::Read, move |root, _| {
+    run_while_asked(state, id, move |root, stop| {
         root.entry_path(&query.path)?;
         let repo = repository(root)?;
-        let sides = repo
-            .conflict_sides(&query.path)?
+        let read = Engine::current()
+            .conflict_sides(&Checked::worktree(&repo)?, &query.path, stop)?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NOT_CONFLICTED))?;
         let (result, result_hash) = match repo.working_result(root, &query.path)? {
             Some(file) => (
@@ -87,24 +87,16 @@ pub(super) async fn conflict(
         Ok(Json(ConflictReply {
             result,
             result_hash,
-            ..ConflictReply::new(sides)
+            ..ConflictReply::new(read)
         }))
     })
     .await
 }
 
 impl ConflictReply {
-    /// `sides` with the regions a three-way merge of them cuts the file into,
-    /// and no file on disk.
-    pub(super) fn new(sides: ConflictSides) -> Self {
-        let merge = match (sides.kind.is_text(), &sides.current, &sides.incoming) {
-            (true, Some(current), Some(incoming)) => Some(merge3(
-                sides.base.as_deref().unwrap_or_default(),
-                current,
-                incoming,
-            )),
-            _ => None,
-        };
+    /// `read`'s sides and the regions their merge cuts the file into, with no file on disk.
+    pub(super) fn new(read: ConflictRead) -> Self {
+        let ConflictRead { sides, merge } = read;
         let (regions, auto_result) = merge
             .map(|merge| (merge.regions, Some(merge.auto_result)))
             .unwrap_or_default();

@@ -50,26 +50,29 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
-use crate::fs::confined::MAX_FILE_BYTES;
+use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use crate::fs::tree::GitMark;
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
 use crate::scm::remote::{NamedWebRemote, WebRemote};
 
 mod compare;
 mod conflict;
+mod file_log;
 mod hunk;
 mod merge;
 mod revision;
 mod templates;
 
 pub use compare::{
-    COMPARE_COMMITS, CommitRange, INVALID_REVISION, NOT_A_FOLDER, Resolved, RevisionKind, Side,
-    SideAt, TOO_LARGE_TO_COMPARE, valid_revision_spec,
+    COMPARE_COMMITS, CommitRange, CompareRequest, Compared, INVALID_REVISION, NOT_A_FOLDER,
+    Resolved, RevisionKind, Side, SideAt, TOO_LARGE_TO_COMPARE, valid_revision_spec,
 };
 pub use conflict::{
     Choice, ConflictKind, ConflictLabels, ConflictSides, ConflictStages, Expected, Resolution,
     ResolveError, STALE_CONFLICT, WorkingResult,
 };
+pub use file_log::{FileLog, FileRevision};
+pub(in crate::scm) use file_log::file_log_in;
 pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
@@ -81,6 +84,7 @@ pub const NOT_UTF8_SOURCE: &str = "is not a UTF-8 path, so a permission check ca
 pub const SEPARATE_REPOSITORY: &str =
     "is a separate git repository. Open it on its own to see or commit its changes";
 const LOG_LIMIT: usize = 200;
+const GRAPH_EXTENSION: &str = "cgraph";
 pub(crate) const ID_LENGTH: usize = 7;
 /// How many commits one history walk reads before it stops. The view pages
 /// through what the walk found, so this bounds the work behind every page.
@@ -89,6 +93,7 @@ pub const HISTORY_WALK_LIMIT: usize = 10_000;
 pub const HISTORY_PAGE_LIMIT: usize = 500;
 /// What a detached `HEAD` is called among the refs of its commit.
 const DETACHED_HEAD: &str = "HEAD";
+const HEAD: &str = "HEAD";
 /// How many paths of one commit are listed and line-counted. A merge or a
 /// formatting sweep can touch tens of thousands, and counting their lines is
 /// the slow part of reading a commit.
@@ -173,6 +178,8 @@ pub enum ScmError {
     TooLargeToCompare,
     #[error("{0} {NOT_UTF8_SOURCE}")]
     NotUtf8(String),
+    #[error("This file's sides differ in too many places to merge line by line")]
+    TooManyMergeRegions,
     #[error("Reading the repository took longer than the {0}-second limit")]
     TimeLimit(u64),
     #[error("Reading the repository needed more than {0} MiB of memory")]
@@ -230,7 +237,7 @@ pub struct Change {
 /// The message is kept whole. A workspace session only ever learns a body from
 /// the log page it already asked for, so a body dropped here is one no later
 /// read can recover.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Commit {
     pub id: String,
     pub summary: String,
@@ -247,7 +254,7 @@ pub struct Commit {
 /// Every path one commit touched, which is what the graph lists under it. The
 /// two sides of any one of them are read later, and only for the path a reader
 /// actually opened.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitFiles {
     pub files: Vec<CommitPath>,
     /// Set when `files` leaves paths out.
@@ -270,7 +277,7 @@ pub struct IndexedFile {
 /// A path's old and new bytes, `None` for a side without the file.
 pub type BlobSides = (Option<Vec<u8>>, Option<Vec<u8>>);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitPath {
     pub relative: String,
     /// The path a rename moved the file from, in the parent.
@@ -281,7 +288,7 @@ pub struct CommitPath {
     pub stats: Option<LineStats>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineStats {
     pub additions: u32,
     pub deletions: u32,
@@ -312,7 +319,7 @@ impl HistorySource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RefKind {
     /// The checked-out branch, or `HEAD` itself when it is detached.
@@ -324,7 +331,7 @@ pub enum RefKind {
 
 /// A name pointing at a commit. Ordered by kind first, so a commit lists the
 /// checked-out branch before its other branches, remotes and tags.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Ref {
     pub kind: RefKind,
     /// Short form: `main`, `origin/main`, `v1.0`, or `HEAD` when detached.
@@ -484,13 +491,14 @@ impl Repo {
     /// inside a subdirectory still finds it.
     pub fn discover(root: &Path) -> Result<Self, ScmError> {
         let repo = workcell_git::discover(root).map_err(read_error)?;
-        let workdir = repo
-            .workdir()
-            .ok_or_else(|| ScmError::NotARepository(root.to_path_buf()))?
-            .to_path_buf();
-        Ok(Self {
+        Self::at(&repo).ok_or_else(|| ScmError::NotARepository(root.to_path_buf()))
+    }
+
+    /// `repo` by its git directory and worktree, `None` without a worktree.
+    pub(super) fn at(repo: &Repository) -> Option<Self> {
+        Some(Self {
             git_dir: repo.git_dir().to_path_buf(),
-            workdir,
+            workdir: repo.workdir()?.to_path_buf(),
         })
     }
 
@@ -709,6 +717,28 @@ impl Repo {
         Ok(refs)
     }
 
+    /// The branches, remote branches and tags naming the commit `id`, the checked-out branch
+    /// first.
+    pub fn refs_at(&self, id: &str) -> Result<Vec<Ref>, ScmError> {
+        let id = ObjectId::from_hex(id.as_bytes()).map_err(read_error)?;
+        let repo = self.open()?;
+        let current = repo.head_name().map_err(read_error)?;
+        let current = current.map(|name| name.shorten().to_string());
+        let mut named: Vec<Ref> = named_refs(&repo)?
+            .into_iter()
+            .filter(|(_, target)| *target == id)
+            .map(|(reference, _)| Ref {
+                kind: match reference.kind {
+                    RefKind::Branch if current.as_deref() == Some(&reference.name) => RefKind::Head,
+                    kind => kind,
+                },
+                name: reference.name,
+            })
+            .collect();
+        named.sort();
+        Ok(named)
+    }
+
     /// Each branch and remote branch against its upstream and against the
     /// default branch. Each comparison reads at most [`COMPARE_BUDGET`]
     /// commits and leaves its state out past that, and comparisons of tips
@@ -894,10 +924,7 @@ impl Repo {
     /// page or cannot be read.
     pub fn web_remote(&self) -> Result<Option<WebRemote>, ScmError> {
         let repo = self.open()?;
-        let tracked = repo
-            .head_name()
-            .ok()
-            .flatten()
+        let tracked = head_branch(&repo)
             .and_then(|branch| repo.branch_remote(branch.shorten(), Direction::Fetch));
         let remote = tracked.or_else(|| {
             let name = repo.remote_default_name(Direction::Fetch)?;
@@ -919,10 +946,7 @@ impl Repo {
     /// reads, then the rest by name.
     pub fn web_remotes(&self) -> Result<Vec<NamedWebRemote>, ScmError> {
         let repo = self.open()?;
-        let tracked = repo
-            .head_name()
-            .ok()
-            .flatten()
+        let tracked = head_branch(&repo)
             .and_then(|branch| repo.branch_remote_name(branch.shorten(), Direction::Fetch))
             .map(|name| name.as_symbol().map(str::to_owned));
         let first = tracked.unwrap_or_else(|| {
@@ -1819,6 +1843,17 @@ fn is_commit(repo: &Repository, id: ObjectId) -> bool {
         .is_ok_and(|header| header.kind() == Kind::Commit)
 }
 
+/// The branch `HEAD` names, read from `HEAD` alone, which opening the
+/// repository checked. `head_name` also reads the branch's own ref, unchecked,
+/// to tell whether it is born.
+fn head_branch(repo: &Repository) -> Option<FullName> {
+    repo.find_reference(HEAD)
+        .ok()?
+        .target()
+        .try_name()
+        .map(ToOwned::to_owned)
+}
+
 /// The short name of the branch `branch` tracks and the commit it points at,
 /// which is `None` when the tracking branch is gone. A branch whose upstream
 /// cannot be worked out, such as one naming a remote that was removed, tracks
@@ -2329,8 +2364,29 @@ fn optional_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Option<Vec<u
 }
 
 pub(super) fn bounded_blob(repo: &Repository, id: ObjectId) -> Result<Vec<u8>, ScmError> {
+    blob_within(repo, id, MAX_FILE_BYTES)
+}
+
+/// The most bytes a version of the file at `relative` may hold to be read from git:
+/// [`MAX_GRAPH_BYTES`] for a `.cgraph` graph, else [`MAX_FILE_BYTES`].
+pub(super) fn blob_limit(relative: &str) -> u64 {
+    let graph = Path::new(relative)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(GRAPH_EXTENSION));
+    if graph {
+        MAX_GRAPH_BYTES
+    } else {
+        MAX_FILE_BYTES
+    }
+}
+
+pub(super) fn blob_within(
+    repo: &Repository,
+    id: ObjectId,
+    limit: u64,
+) -> Result<Vec<u8>, ScmError> {
     let header = checked_header(repo, id)?;
-    if header.size() > MAX_FILE_BYTES {
+    if header.size() > limit {
         return Err(ScmError::TooLarge);
     }
     let blob = repo.find_blob(id).map_err(read_error)?;
@@ -4337,6 +4393,50 @@ mod tests {
                 (MIRROR, format!("{MIRROR_PAGE}{SUBJECT}")),
                 (FORK, format!("{FORK_PAGE}{SUBJECT}")),
             ],
+            "{WRONG_REMOTE}"
+        );
+    }
+
+    /// A loose ref far past any a branch holds, which reading would take whole.
+    const OVERSIZED_REF_BYTES: u64 = 256 * 1024 * 1024;
+
+    #[cfg(unix)]
+    fn fifo(path: &Path) {
+        mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR).unwrap();
+    }
+
+    fn oversized(path: &Path) {
+        fs::File::create(path)
+            .unwrap()
+            .set_len(OVERSIZED_REF_BYTES)
+            .unwrap();
+    }
+
+    #[cfg_attr(unix, test_case(fifo ; "a_fifo"))]
+    #[test_case(oversized ; "oversized")]
+    fn the_tracked_remote_is_found_without_reading_the_branch_ref(plant: fn(&Path)) {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        for remote in [ORIGIN, MIRROR] {
+            git(&dir, &["remote", "add", remote, &remote_url(remote)]);
+        }
+        git(&dir, &["config", &format!("branch.{MAIN}.remote"), MIRROR]);
+        let heads = dir.join(".git/refs/heads");
+        fs::create_dir_all(&heads).unwrap();
+        plant(&heads.join(MAIN));
+        let repo = Repo::discover(&dir).unwrap();
+
+        let web = repo.web_remote().unwrap();
+        let remotes = repo.web_remotes().unwrap();
+
+        assert_eq!(
+            web.map(|web| web.commit_url(SUBJECT)),
+            Some(format!("{MIRROR_PAGE}{SUBJECT}")),
+            "{WRONG_REMOTE}"
+        );
+        assert_eq!(
+            remotes.first().map(|remote| remote.name.as_str()),
+            Some(MIRROR),
             "{WRONG_REMOTE}"
         );
     }

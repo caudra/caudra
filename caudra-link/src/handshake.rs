@@ -186,14 +186,15 @@ impl Session {
                 created_at: now_ms,
                 expires_at: None,
                 revoked_at: None,
+                removed_at: None,
                 management: Management::Operational,
             };
-            trust.save_pin(&pin).await?;
+            trust.pair_pin(&pin).await?;
             send_handshake(&mut frames, &mut noise, &identity.public().payload()).await?;
             let mut records = SecureRecords::new(frames, noise.into_transport_mode()?);
             node_confirmation(&mut records, identity.public(), &peer).await?;
             pin.state = TrustState::Active;
-            trust.save_pin(&pin).await?;
+            trust.pair_pin(&pin).await?;
             send_json(&mut records, &Confirmation::AuthenticatedAck).await?;
             Ok(Self {
                 records,
@@ -337,31 +338,30 @@ impl<A: HubAuthenticator> Acceptor<A> {
         }
         .build_responder()?;
         let first = read_handshake(&mut frames, &mut noise).await?;
-        let (peer, revoked) = if pair {
+        let (peer, told) = if pair {
             if !first.is_empty() {
                 return Err(LinkError::Protocol("unexpected initial payload"));
             }
             send_handshake(&mut frames, &mut noise, &self.identity.public().payload()).await?;
             let payload = read_handshake(&mut frames, &mut noise).await?;
             let peer = PublicIdentity::from_payload(&payload, noise.get_remote_static())?;
-            let revoked = revocation(self.authenticator.commit_pair(&parsed.locator, &peer).await)?;
-            (peer, revoked)
+            let told = told_refusal(self.authenticator.commit_pair(&parsed.locator, &peer).await)?;
+            (peer, told)
         } else {
             let peer = PublicIdentity::from_payload(&first, noise.get_remote_static())?;
-            let revoked = if local {
+            let told = if local {
                 if &peer != self.identity.public() {
                     return Err(LinkError::Authentication);
                 }
-                false
+                None
             } else {
-                revocation(self.authenticator.authorize(&peer).await)?
+                told_refusal(self.authenticator.authorize(&peer).await)?
             };
             send_handshake(&mut frames, &mut noise, &self.identity.public().payload()).await?;
-            (peer, revoked)
+            (peer, told)
         };
         let mut records = SecureRecords::new(frames, noise.into_transport_mode()?);
-        if revoked {
-            let code = CloseCode::Revoked;
+        if let Some(code) = told {
             send_json(&mut records, &Confirmation::Closed { code: code.clone() }).await?;
             return Err(LinkError::Closed(code));
         }
@@ -431,13 +431,13 @@ enum Confirmation {
     },
 }
 
-/// Whether the hub's `verdict` on a node whose keys the handshake proved is
-/// a revocation, which the hub tells the node. Any other refusal fails the
+/// The refusal the hub tells a node whose keys the handshake proved, when
+/// its `verdict` revoked or removed the node. Any other refusal fails the
 /// handshake untold, so a stranger cannot learn which keys the hub knows.
-fn revocation(verdict: Result<()>) -> Result<bool> {
+fn told_refusal(verdict: Result<()>) -> Result<Option<CloseCode>> {
     match verdict {
-        Ok(()) => Ok(false),
-        Err(LinkError::Closed(CloseCode::Revoked)) => Ok(true),
+        Ok(()) => Ok(None),
+        Err(LinkError::Closed(code @ (CloseCode::Revoked | CloseCode::Removed))) => Ok(Some(code)),
         Err(refusal) => Err(refusal),
     }
 }

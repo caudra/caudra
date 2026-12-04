@@ -1,0 +1,238 @@
+import { Refused } from "@/lib/api"
+import type { ClassReply, Endpoint, EndpointDraft, KeyState, Lapsed, ModelClass, Preset, Tested } from "@/models/api"
+import type { Applies } from "@/settings/api"
+
+const STALE_STATUS = 412
+const KEY_REQUIRED_KIND = "key_required"
+const PLAIN_HTTP_KIND = "plain_http"
+const NUMERIC_LOOPBACK = /^(127(\.\d{1,3}){3}|\[::1\])$/
+const MAX_DIMENSIONS = 65_536
+
+export const CLASS_TITLES: Record<ModelClass, string> = { decisions: "Decision models", embeddings: "Embedding models" }
+export const CLASS_DETAILS: Record<ModelClass, string> = {
+  decisions: "The decision engine asks one of these to judge Auto mode's tool calls and to answer decide() and rerank().",
+  embeddings: "One of these turns text into vectors for this node.",
+}
+export const CLASS_EMPTY: Record<ModelClass, string> = {
+  decisions: "No decision model yet, so this node's decision engine stays off.",
+  embeddings: "No embedding model yet, so nothing on this node turns text into vectors.",
+}
+export const KEY_LABELS: Record<KeyState, string> = { stored: "Key saved", env: "Key from environment", hub: "Key leased from hub", lease_ended: "Lease ended", none: "No key" }
+/** Whether `endpoint` is the one chosen for its class: the same name from the same source. */
+export const isChosen = (reply: ClassReply, endpoint: Endpoint) => reply.active === endpoint.name && (reply.active_source ?? "own") === endpoint.source
+/** Why a class is off although a model is chosen for it. */
+export const LAPSED_NOTICES: Record<Lapsed["reason"], (name: string) => string> = {
+  lease_ended: (name) => `Off: the hub's key lease for ${name} ended, so the node uses none of these models until the hub lends the key again.`,
+  missing: (name) => `Off: ${name} is chosen, but neither this node nor its hub defines it any more. Choose another model, or Off.`,
+  name_taken: (name) => `Off: ${name} was chosen from the hub, but this node now has a model of its own named ${name}, so it uses neither. Choose one, or Off.`,
+}
+export const SAVED = "Saved."
+export const NOW_IN_USE = "Now in use."
+export const TURNED_OFF = "Turned off."
+export const REMOVED = "Removed."
+/** When the node picks a change up, said after what changed, or nothing when it does at once. */
+export const WHEN_APPLIED: Record<Applies, string | null> = {
+  now: null,
+  new_session: "New sessions pick it up, and a terminal session does after /reload.",
+  restart: "The node picks it up after a restart.",
+}
+export const changedNotice = (changed: string, applies: Applies) => [changed, WHEN_APPLIED[applies]].filter((part) => part !== null).join(" ")
+export const MODELS_DETAIL = "The decision and embedding models this node calls. Their keys never come back to this page."
+export const OFF = "Off"
+export const IN_USE = "In use"
+/** On a chosen endpoint the class does not use now, which the class's notice explains. */
+export const CHOSEN_BUT_OFF = "Chosen, off"
+export const FROM_HUB = "From hub"
+export const NAME_EMPTY = "Enter a name."
+export const NAME_TAKEN = "Another model here has this name."
+export const MODEL_EMPTY = "Enter the model's name."
+export const URL_EMPTY = "Enter the address its API answers at."
+export const URL_INVALID = "Use an http:// or https:// address with no user name, password, query, or fragment."
+export const DIMENSIONS_INVALID = `Enter a whole number from 1 to ${MAX_DIMENSIONS}, or leave it empty.`
+export const KEY_FOR_NEW_ADDRESS = "Enter the key for this address, or check that it takes none. The saved key only goes to the address it was saved for."
+export const CONSENT_NEEDED = "Check this box to use an http:// address on another machine."
+export const STALE_MODELS = "This node's models changed since this page read them, so nothing was saved. The page now shows them as they are."
+export const STALE_FORM = "This node's models changed after this form opened, so nothing was saved. Reload to see the latest."
+
+/** Where a test stands: running, answered, or refused before it reached the endpoint. */
+export type TestState = { state: "testing" } | { state: "done"; tested: Tested } | { state: "refused"; message: string }
+
+/** The form's fields, as the user types them. */
+export interface EndpointFields {
+  name: string
+  protocol: string
+  baseUrl: string
+  model: string
+  dimensions: string
+  key: string
+  allowHttp: boolean
+  /** Saves it with no key, deleting the saved one. */
+  keyless: boolean
+}
+
+/** What the form edits: a new endpoint from `preset`, or none for a custom one, or the saved `endpoint`. */
+export type FormTarget = { kind: "new"; preset: Preset | null } | { kind: "edit"; endpoint: Endpoint }
+
+const PROTOCOL_LABELS: Record<string, string> = { typesafe: "TypeSafe", openai: "OpenAI", google: "Google" }
+
+export const protocolLabel = (protocol: string) => PROTOCOL_LABELS[protocol] ?? protocol
+
+/** The host an address sends to, or the address itself when it does not parse. */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).host
+  } catch {
+    return url
+  }
+}
+
+/** Whether two base URLs name one server, a trailing slash aside, as the node compares them. */
+export function sameUrl(first: string, second: string): boolean {
+  try {
+    const [a, b] = [new URL(first.trim()), new URL(second.trim())]
+    return a.origin === b.origin && a.pathname.replace(/\/+$/, "") === b.pathname.replace(/\/+$/, "")
+  } catch {
+    return false
+  }
+}
+
+/** Whether `url` sends in plain HTTP to a host other than numeric loopback, which needs consent. */
+export function needsConsent(url: string): boolean {
+  try {
+    const parsed = new URL(url.trim())
+    return parsed.protocol === "http:" && !NUMERIC_LOOPBACK.test(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+function urlProblem(url: string): string | null {
+  const given = url.trim()
+  if (given === "") return URL_EMPTY
+  try {
+    const parsed = new URL(given)
+    const clean = parsed.username === "" && parsed.password === "" && parsed.search === "" && parsed.hash === "" && !/[?#]$/.test(given)
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") && clean ? null : URL_INVALID
+  } catch {
+    return URL_INVALID
+  }
+}
+
+function dimensionsProblem(text: string): string | null {
+  if (text.trim() === "") return null
+  const width = Number(text)
+  return Number.isInteger(width) && width >= 1 && width <= MAX_DIMENSIONS ? null : DIMENSIONS_INVALID
+}
+
+/** A name for a new endpoint from `preset`, the preset's own unless another endpoint holds it. */
+export function freeName(base: string, taken: readonly string[]): string {
+  if (!taken.includes(base)) return base
+  for (let suffix = 2; ; suffix++) if (!taken.includes(`${base}-${suffix}`)) return `${base}-${suffix}`
+}
+
+/** The form's fields for `target`. A custom endpoint starts on the first of the class's `protocols`. */
+export function fieldsOf(target: FormTarget, taken: readonly string[], protocols: readonly string[]): EndpointFields {
+  if (target.kind === "edit") {
+    const { endpoint } = target
+    return { name: endpoint.name, protocol: endpoint.protocol, baseUrl: endpoint.base_url ?? "", model: endpoint.model, dimensions: endpoint.dimensions?.toString() ?? "", key: "", allowHttp: endpoint.allow_http, keyless: false }
+  }
+  const { preset } = target
+  return {
+    name: preset === null ? "" : freeName(preset.name, taken),
+    protocol: preset?.protocol ?? protocols[0] ?? "",
+    baseUrl: preset?.base_url ?? "",
+    model: preset?.model ?? "",
+    dimensions: "",
+    key: "",
+    allowHttp: false,
+    keyless: false,
+  }
+}
+
+export type FieldProblems = Partial<Record<"name" | "baseUrl" | "model" | "dimensions" | "allowHttp", string>>
+
+/** What keeps `fields` from saving, by field. The node checks them again. */
+export function problemsOf(fields: EndpointFields, target: FormTarget, taken: readonly string[]): FieldProblems {
+  const name = fields.name.trim()
+  const problems: FieldProblems = {}
+  if (target.kind === "new" && name === "") problems.name = NAME_EMPTY
+  else if (target.kind === "new" && taken.includes(name)) problems.name = NAME_TAKEN
+  const url = urlProblem(fields.baseUrl)
+  if (url !== null) problems.baseUrl = url
+  else if (needsConsent(fields.baseUrl) && !fields.allowHttp) problems.allowHttp = CONSENT_NEEDED
+  if (fields.model.trim() === "") problems.model = MODEL_EMPTY
+  const dimensions = dimensionsProblem(fields.dimensions)
+  if (dimensions !== null) problems.dimensions = dimensions
+  return problems
+}
+
+/** The preset a target starts from, by its name for a saved endpoint. */
+export function presetOf(target: FormTarget, presets: readonly Preset[]): Preset | null {
+  return target.kind === "new" ? target.preset : (presets.find((preset) => preset.name === target.endpoint.preset) ?? null)
+}
+
+/** Whether the form asks for the base URL: a custom endpoint does, and a preset only when it runs on your own machine. */
+export function asksBaseUrl(target: FormTarget, presets: readonly Preset[]): boolean {
+  const preset = presetOf(target, presets)
+  return preset === null || preset.keyless
+}
+
+/** Whether the form asks for a vector width: an embedding model whose server takes one. */
+export function asksDimensions(kind: ModelClass, target: FormTarget, presets: readonly Preset[]): boolean {
+  return kind === "embeddings" && (presetOf(target, presets)?.dimensions ?? true)
+}
+
+export function draftOf(fields: EndpointFields, target: FormTarget, kind: ModelClass, presets: readonly Preset[]): EndpointDraft {
+  const preset = presetOf(target, presets)
+  const width = fields.dimensions.trim()
+  return {
+    protocol: fields.protocol,
+    base_url: fields.baseUrl.trim(),
+    model: fields.model.trim(),
+    ...(asksDimensions(kind, target, presets) && width !== "" && { dimensions: Number(width) }),
+    ...(needsConsent(fields.baseUrl) && { allow_http: fields.allowHttp }),
+    ...(fields.keyless ? { keyless: true } : fields.key.trim() !== "" && { api_key: fields.key.trim() }),
+    ...(target.kind === "new" && preset !== null && { preset: preset.name }),
+  }
+}
+
+/** Whether `fields` move a saved endpoint that has a key to another address, where that key never goes. */
+export function movesKeyedEndpoint(fields: EndpointFields, target: FormTarget): boolean {
+  if (target.kind !== "edit" || target.endpoint.key === "none") return false
+  return target.endpoint.base_url === null || !sameUrl(fields.baseUrl, target.endpoint.base_url)
+}
+
+/** Why `fields` need a key, or to say they take none, before a test or a save, or null when they do not. */
+export function keyNeededForTest(fields: EndpointFields, target: FormTarget): string | null {
+  return movesKeyedEndpoint(fields, target) && fields.key.trim() === "" && !fields.keyless ? KEY_FOR_NEW_ADDRESS : null
+}
+
+const kindOf = (error: unknown) => (error instanceof Refused ? (error.details as { kind?: unknown } | undefined)?.kind : undefined)
+
+/** Whether the node refused a write because its models changed after the revision it carried. */
+export const refusedStale = (error: unknown) => error instanceof Refused && error.status === STALE_STATUS
+
+/** What the page says of a refused write or test. */
+export function refusalOf(error: unknown): string {
+  if (refusedStale(error)) return STALE_MODELS
+  if (kindOf(error) === KEY_REQUIRED_KIND) return KEY_FOR_NEW_ADDRESS
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Whether the node refused an address because it needs consent to plain HTTP. */
+export const refusedPlainHttp = (error: unknown) => kindOf(error) === PLAIN_HTTP_KIND
+
+/** One line on what a passed test saw, naming the configured model. */
+export function passedText(tested: Extract<Tested, { outcome: "passed" }>): string {
+  const answered = `${tested.model} answered in ${tested.latency_ms} ms`
+  return tested.width === null ? answered : `${answered} with ${tested.width} dimensions`
+}
+
+/** The presets whose label, name or host hold every word of `query`. */
+export function matchingPresets(presets: readonly Preset[], query: string): Preset[] {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  return presets.filter((preset) => {
+    const named = `${preset.label} ${preset.name} ${hostOf(preset.base_url)}`.toLowerCase()
+    return words.every((word) => named.includes(word))
+  })
+}

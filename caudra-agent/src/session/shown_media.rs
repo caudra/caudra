@@ -152,6 +152,11 @@ impl ShownMedia {
                 self.file(&drawing.media);
                 drawing.before_media.iter().for_each(|media| self.file(media));
             }
+            ToolOutput::Graph(graph) => graph
+                .media
+                .iter()
+                .chain(&graph.before_media)
+                .for_each(|media| self.file(media)),
             ToolOutput::Batch { entries, .. } => entries
                 .iter()
                 .filter_map(|entry| entry.output.as_ref())

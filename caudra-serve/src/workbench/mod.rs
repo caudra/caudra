@@ -6,6 +6,7 @@ mod diffs;
 mod download;
 mod files;
 mod git;
+mod graphs;
 pub(crate) mod intel;
 mod merges;
 mod overview;
@@ -22,11 +23,13 @@ mod upload;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::DefaultBodyLimit;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
+use caudra_agent::code::graph::protocol::{Focus, Paths, Queue, Rows, Search};
 use caudra_agent::code::sheet::MAX_ENGINE_BYTES;
 use caudra_config::LinkService;
 use caudra_files::fs::confined::{self, MAX_DRAWING_BYTES, MAX_FILE_BYTES, Root};
@@ -185,6 +188,7 @@ impl From<ScmError> for ApiError {
             ScmError::TooLarge
             | ScmError::ObjectTooLarge
             | ScmError::TooLargeToCompare
+            | ScmError::TooManyMergeRegions
             | ScmError::MemoryLimit(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ScmError::UnknownRef(_) | ScmError::UnknownCommit(_) | ScmError::NoSuchPath(_) => {
                 StatusCode::NOT_FOUND
@@ -299,6 +303,32 @@ async fn run<T: Send + 'static>(
     run_busy_as(state, id, access, StatusCode::CONFLICT, work).await
 }
 
+/// [`run`] for reading work handed what tells it whether the request is gone, so a client that
+/// leaves ends the git engine the work started.
+async fn run_while_asked<T: Send + 'static>(
+    state: Arc<NodeState>,
+    id: String,
+    work: impl FnOnce(&Root, &dyn Fn() -> bool) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let asked = Asked::default();
+    let gone = Arc::clone(&asked.0);
+    run(state, id, Access::Read, move |root, _| {
+        work(root, &|| gone.load(Ordering::Relaxed))
+    })
+    .await
+}
+
+/// Lives as long as the request that holds it, and marks the request gone once dropped,
+/// answered or not.
+#[derive(Default)]
+struct Asked(Arc<AtomicBool>);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// [`run`], answering `busy` when the worktree is still busy after the wait.
 async fn run_busy_as<T: Send + 'static>(
     state: Arc<NodeState>,
@@ -404,6 +434,37 @@ pub(crate) fn reads() -> Router<Arc<NodeState>> {
         .route("/worktrees/{id}/typst", get(typst::preview))
         .route("/worktrees/{id}/typst/templates", get(typst::templates))
         .route("/worktrees/{id}/typst/plan", get(typst::plan_document))
+        .route("/worktrees/{id}/graph/revisions", get(graphs::revisions))
+        .route(
+            "/worktrees/{id}/graph/outline",
+            post(graphs::read::<graphs::OutlineAsk>),
+        )
+        .route("/worktrees/{id}/graph/rows", post(graphs::read::<Rows>))
+        .route("/worktrees/{id}/graph/search", post(graphs::read::<Search>))
+        .route("/worktrees/{id}/graph/focus", post(graphs::read::<Focus>))
+        .route("/worktrees/{id}/graph/routes", post(graphs::read::<Paths>))
+        .route(
+            "/worktrees/{id}/graph/records",
+            post(graphs::read::<graphs::RecordsAsk>),
+        )
+        .route(
+            "/worktrees/{id}/graph/facts",
+            post(graphs::read::<graphs::FactsAsk>),
+        )
+        .route(
+            "/worktrees/{id}/graph/evidence",
+            post(graphs::read::<graphs::EvidenceAsk>),
+        )
+        .route(
+            "/worktrees/{id}/graph/batches",
+            post(graphs::read::<graphs::BatchesAsk>),
+        )
+        .route(
+            "/worktrees/{id}/graph/attachment",
+            post(graphs::read::<graphs::AttachAsk>),
+        )
+        .route("/worktrees/{id}/graph/diff", post(graphs::diff))
+        .route("/worktrees/{id}/graph/queue", post(graphs::read::<Queue>))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
@@ -436,6 +497,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
             post(files::create).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
         )
         .route("/worktrees/{id}/typst/new", post(typst::new_document))
+        .route("/worktrees/{id}/graph/review", post(graphs::review))
         .route("/worktrees/{id}/rename", post(files::rename))
         .route("/worktrees/{id}/delete", post(files::delete))
         .route("/worktrees/{id}/upload", put(upload::upload))

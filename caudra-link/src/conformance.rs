@@ -38,14 +38,16 @@ use crate::{
     WIRE_VERSION,
     clock::{Clock, SystemClock},
     control::{
-        Counter, HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubAccount, HubAccountKind,
-        HubProvider, Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE,
-        LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_MODEL_ID_CHARS, MAX_HUB_PROVIDER_MODELS,
-        MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_INVENTORY_ENTRIES,
-        MAX_LABEL_CHARS, Message, MessageQueue, MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL,
-        Policy, ProcessKind, QuotaWindowReading, REFUSED_BASE_URL, REFUSED_MODELS,
-        REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION, RefusedProvider,
-        StatusActivity, StatusShell, StatusSubagent, read_json, write_json,
+        Counter, HUB_ENDPOINT_VERSION, HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubAccount,
+        HubAccountKind, HubEndpoint, HubProvider, Inventory, InventorySession, LIVENESS_TIMEOUT,
+        LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_MODEL_ID_CHARS,
+        MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
+        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome,
+        MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading,
+        REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME, REFUSED_MODELS,
+        REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION,
+        RefusedEndpoint, RefusedProvider, StatusActivity, StatusShell, StatusSubagent, read_json,
+        write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
@@ -115,6 +117,8 @@ const DEFINED_PROVIDER: &str = "ninfer";
 const DEFINED_PROTOCOL: &str = "openai";
 const DEFINED_BASE_URL: &str = "https://ninfer.example.com/v1";
 const DEFINED_MODEL: &str = "ninfer-large";
+const LENT_ENDPOINT: &str = "tunnel";
+const LENT_PROTOCOL: &str = "openai";
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
 const ENDED_UNADVISED: &str = "an unadvised end must wait for the close advisory";
@@ -230,6 +234,7 @@ struct Authority {
     invitations: Mutex<Invitations>,
     nodes: Mutex<Vec<PublicIdentity>>,
     revoked: AtomicBool,
+    removed: AtomicBool,
     fail_persistence: AtomicBool,
 }
 
@@ -257,6 +262,7 @@ impl HubAuthenticator for Arc<Authority> {
                         return Err(LinkError::Authentication);
                     }
                     self.nodes.lock().unwrap().push(peer.clone());
+                    self.removed.store(false, Ordering::Release);
                     Ok(())
                 })
         })
@@ -266,6 +272,9 @@ impl HubAuthenticator for Arc<Authority> {
         Box::pin(async move {
             if self.revoked.load(Ordering::Acquire) {
                 return Err(LinkError::Closed(CloseCode::Revoked));
+            }
+            if self.removed.load(Ordering::Acquire) {
+                return Err(LinkError::Closed(CloseCode::Removed));
             }
             if self.nodes.lock().unwrap().contains(peer) {
                 Ok(())
@@ -652,6 +661,72 @@ async fn a_hub_drops_a_key_it_never_paired_without_a_word(transport: TransportCa
         );
         let dropped = node.err().map(|error| error.close_code());
         assert_eq!(dropped, Some(CloseCode::LinkLost));
+    })
+    .await
+    .unwrap();
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn a_hub_tells_a_node_it_removed_and_a_new_invitation_pairs_it_again(
+    transport: TransportCase,
+) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        fixture.pair(&transport).await.unwrap();
+        fixture.authority.removed.store(true, Ordering::Release);
+        let hub_key = fixture.acceptor.identity().clone();
+        let pin = hub_key.fingerprint().to_string();
+        let (node_frames, hub_frames) = transport.pair().await.unwrap();
+
+        let (node, hub) = futures::join!(
+            Session::reconnect(node_frames, &fixture.node, &fixture.trust, &pin, NOW_MS),
+            fixture.acceptor.accept(hub_frames)
+        );
+        fixture
+            .trust
+            .mark_removed(&hub_key.ed25519_public, NOW_MS, NOW_MS)
+            .unwrap();
+        let removed = fixture.trust.list().unwrap().remove(0);
+        let invitation =
+            Invitation::generate(Url::parse(TEST_ADDRESS).unwrap(), hub_key.fingerprint()).unwrap();
+        fixture
+            .authority
+            .invitations
+            .lock()
+            .unwrap()
+            .insert(&invitation, Instant::now())
+            .unwrap();
+        let (node_frames, hub_frames) = transport.pair().await.unwrap();
+        futures::try_join!(
+            Session::pair(
+                node_frames,
+                &fixture.node,
+                &invitation,
+                &fixture.trust,
+                NOW_MS
+            ),
+            fixture.acceptor.accept(hub_frames)
+        )
+        .unwrap();
+
+        assert!(
+            matches!(node, Err(LinkError::Closed(CloseCode::Removed))),
+            "{:?}",
+            node.err()
+        );
+        assert!(matches!(hub, Err(LinkError::Closed(CloseCode::Removed))));
+        assert_eq!(removed.removed_at, Some(NOW_MS));
+        assert_eq!(
+            removed.authorize(NOW_MS).unwrap_err().close_code(),
+            CloseCode::Removed
+        );
+        let paired = fixture.trust.list().unwrap();
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].removed_at, None);
+        assert_eq!(paired[0].authorize(NOW_MS).unwrap(), &hub_key);
     })
     .await
     .unwrap();
@@ -1292,6 +1367,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                     kind: HubAccountKind::Subscription,
                 }],
                 providers: Vec::new(),
+                endpoints: Vec::new(),
             },
             "hub_accounts",
         ),
@@ -1304,6 +1380,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                     kind: HubAccountKind::Keyless,
                 }],
                 providers: vec![defined_provider()],
+                endpoints: vec![lent_endpoint()],
             },
             "hub_accounts",
         ),
@@ -1313,8 +1390,23 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                     slug: DEFINED_PROVIDER.into(),
                     code: REFUSED_TAKEN.into(),
                 }],
+                endpoints: vec![RefusedEndpoint {
+                    class: ModelClass::Embeddings,
+                    name: LENT_ENDPOINT.into(),
+                    code: REFUSED_NAME_TAKEN.into(),
+                }],
             },
             "hub_providers_refused",
+        ),
+        (
+            Message::LeaseRequest {
+                request: request.clone(),
+                provider: ModelClass::Decisions.as_str().into(),
+                account: LENT_ENDPOINT.into(),
+                rejected: None,
+                definition: Some(lent_endpoint().digest()),
+            },
+            "lease_request",
         ),
         (
             Message::LeaseRequest {
@@ -1322,6 +1414,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                 provider: LEASED_PROVIDER.into(),
                 account: LEASED_ACCOUNT.into(),
                 rejected: Some(LeasedSecret::new(LEASED_ACCESS)),
+                definition: None,
             },
             "lease_request",
         ),
@@ -1424,6 +1517,66 @@ fn a_node_takes_a_hub_provider_only_within_bounds(
     assert_eq!(defined.problem(), expected);
 }
 
+fn lent_endpoint() -> HubEndpoint {
+    HubEndpoint {
+        version: HUB_ENDPOINT_VERSION,
+        class: ModelClass::Decisions,
+        name: LENT_ENDPOINT.into(),
+        protocol: LENT_PROTOCOL.into(),
+        base_url: DEFINED_BASE_URL.into(),
+        model: DEFINED_MODEL.into(),
+        dimensions: None,
+        images: None,
+        allow_http: false,
+        keyed: true,
+    }
+}
+
+/// A model endpoint's class names its key's lease, and the wire spells it
+/// as `providers.toml` names its table.
+#[test_case(ModelClass::Decisions, "decisions" ; "decisions")]
+#[test_case(ModelClass::Embeddings, "embeddings" ; "embeddings")]
+fn a_model_class_is_spelled_as_its_table(class: ModelClass, table: &str) {
+    assert_eq!(class.as_str(), table);
+    assert_eq!(ModelClass::of(table), Some(class));
+    assert_eq!(serde_json::to_value(class).unwrap(), table);
+}
+
+#[test_case(|_| {}, None ; "within_bounds")]
+#[test_case(|lent| lent.version += 1, Some(REFUSED_VERSION) ; "newer_shape")]
+#[test_case(|lent| lent.name = "Tunnel".into(), Some(REFUSED_ENDPOINT_NAME) ; "uppercase_name")]
+#[test_case(|lent| lent.name = String::new(), Some(REFUSED_ENDPOINT_NAME) ; "empty_name")]
+#[test_case(|lent| lent.base_url = "https://user:sk@ninfer.example.com/v1".into(), Some(REFUSED_BASE_URL) ; "credentials_in_url")]
+#[test_case(|lent| lent.base_url = format!("{DEFINED_BASE_URL}?key=sk"), Some(REFUSED_BASE_URL) ; "query_in_url")]
+#[test_case(|lent| lent.base_url = format!("{DEFINED_BASE_URL}#sk"), Some(REFUSED_BASE_URL) ; "fragment_in_url")]
+#[test_case(|lent| lent.model = String::new(), Some(REFUSED_DEFINITION) ; "no_model")]
+#[test_case(|lent| lent.model = "m".repeat(MAX_HUB_MODEL_ID_CHARS + 1), Some(REFUSED_DEFINITION) ; "long_model")]
+fn a_node_takes_a_hub_endpoint_only_within_bounds(
+    change: fn(&mut HubEndpoint),
+    expected: Option<&str>,
+) {
+    let mut lent = lent_endpoint();
+    change(&mut lent);
+
+    assert_eq!(lent.problem(), expected);
+}
+
+/// A definition's digest moves with each field a node calls with, so a
+/// key lease named by it never goes to another address or model.
+#[test_case(|lent| lent.base_url = format!("{DEFINED_BASE_URL}/moved") ; "base_url")]
+#[test_case(|lent| lent.model = format!("{DEFINED_MODEL}-next") ; "model")]
+#[test_case(|lent| lent.protocol = "anthropic".into() ; "protocol")]
+#[test_case(|lent| lent.allow_http = true ; "allow_http")]
+#[test_case(|lent| lent.keyed = false ; "keyed")]
+#[test_case(|lent| lent.dimensions = Some(1) ; "dimensions")]
+fn a_hub_endpoint_digest_moves_with_its_definition(change: fn(&mut HubEndpoint)) {
+    let mut changed = lent_endpoint();
+    change(&mut changed);
+
+    assert_eq!(lent_endpoint().digest(), lent_endpoint().digest());
+    assert_ne!(changed.digest(), lent_endpoint().digest());
+}
+
 #[test]
 fn inventory_is_atomic_bounded_and_excludes_private_sessions() {
     let session = inventory_session(INVENTORY_TITLE, None);
@@ -1493,6 +1646,7 @@ fn hub_pin(id: &str) -> HubPin {
         created_at: NOW_MS,
         expires_at: None,
         revoked_at: None,
+        removed_at: None,
         management: Default::default(),
     }
 }
@@ -1717,6 +1871,7 @@ fn persisted_identity_and_hubs_are_private_and_versioned() {
         created_at: NOW_MS,
         expires_at: None,
         revoked_at: None,
+        removed_at: None,
         management: Default::default(),
     };
     trust.save(&pin).unwrap();

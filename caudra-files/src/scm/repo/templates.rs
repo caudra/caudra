@@ -6,7 +6,7 @@ use std::iter;
 
 use gix::bstr::{BStr, ByteSlice};
 use gix::{ObjectId, Repository};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{BRANCH_PREFIX, Repo, ScmError, read_error, resolve, valid_branch_name};
 
@@ -23,7 +23,7 @@ const PATH_SEPARATOR: char = '/';
 const REMOTE_PREFIX: &str = "refs/remotes/";
 const DEFAULT_REMOTE: &str = "origin";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Template {
     pub name: String,
     /// Where the tree holds it, as the tree spells it.

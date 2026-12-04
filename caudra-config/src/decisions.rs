@@ -1,11 +1,9 @@
-use std::fmt;
-
 use caudra_storage::auth::{NameError, validate_name};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::workcell::{WorkcellEndpoint, WorkcellEndpointError};
+use crate::named_endpoint::{self, ApiKey, INVALID_BASE_URL_MESSAGE, is_env_name, resolve_api_key};
 use crate::{ConfigField, ConfigValue};
 
 /// The `providers.toml` table holding named decision endpoints.
@@ -30,15 +28,11 @@ const DEFAULT_TODO_NUDGE: f64 = 0.85;
 const DEFAULT_RELEVANCE_FLOOR: f64 = 0.1;
 const DEFAULT_RECALL_CONFIDENCE: f64 = 0.75;
 const DEFAULT_INDEX_CONFIDENCE: f64 = 0.5;
-const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without credentials, query, fragment, whitespace or control characters";
 const FULL_ENDPOINT_MESSAGE: &str =
     "Caudra appends /v1/systemone; set base_url to the part before it";
 const OPENAI_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://api.openai.com/v1";
 const GOOGLE_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://generativelanguage.googleapis.com/v1beta";
 const PLAIN_HTTP_MESSAGE: &str = "non-loopback HTTP endpoints send data and credentials without TLS; set allow_http = true on this endpoint to opt in";
-const INVALID_CREDENTIAL_MESSAGE: &str =
-    "credential must be nonempty and contain no control characters";
-const STORED_KEY_FIELD: &str = "api_key";
 const API_KEY_ENV_FIELD: &str = "api_key_env";
 const IMAGES_FIELD: &str = "images";
 
@@ -291,6 +285,16 @@ macro_rules! features {
                 description: $description,
             }),+];
 
+            /// Each feature as a key that takes one of its modes, for a settings page.
+            pub const FIELDS: &[ConfigField] = &[$(ConfigField {
+                name: stringify!($field),
+                ty: "string",
+                default: ConfigValue::Str(features!(@default $($default)?).as_str()),
+                choices: &[FeatureMode::Off.as_str(), FeatureMode::Shadow.as_str() $(, FeatureMode::$mode.as_str())+],
+                description: $description,
+                ..ConfigField::SHARED
+            }),+];
+
             pub fn validate(&self) -> Result<(), DecisionsConfigError> {
                 $(if !matches!(self.$field, FeatureMode::Off | FeatureMode::Shadow $(| FeatureMode::$mode)+) {
                     return Err(invalid(concat!("features.", stringify!($field)), "unsupported feature mode"));
@@ -400,8 +404,8 @@ impl DecisionThresholds {
             name: "permission_flag",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_FLAG_THRESHOLD),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Probability for a permission warning.",
@@ -411,8 +415,8 @@ impl DecisionThresholds {
             name: "auto_flag",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_FLAG_THRESHOLD),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Probability for escalating an eligible Auto call.",
@@ -422,8 +426,8 @@ impl DecisionThresholds {
             name: "content_injection",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_CONFIDENCE_THRESHOLD),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Probability that sampled content attempts instruction injection.",
@@ -433,8 +437,8 @@ impl DecisionThresholds {
             name: "content_addressed_to_agent",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_CONFIDENCE_THRESHOLD),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Probability that sampled content addresses the agent.",
@@ -444,8 +448,8 @@ impl DecisionThresholds {
             name: "routing_confidence",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_CONFIDENCE_THRESHOLD),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Confidence required to suggest a skill or a `code` module. Subagent routing picks the Fast model when this much difficulty probability is at or below routine work, and the Best model when this much is on open-ended work. Memory duplicates and output pointers name a candidate only at or above this relevance probability.",
@@ -455,8 +459,8 @@ impl DecisionThresholds {
             name: "goal_skip_below",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_GOAL_SKIP_BELOW),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Skip an evaluator at or below this completion probability, within the continuation budget.",
@@ -466,8 +470,8 @@ impl DecisionThresholds {
             name: "shell_writes",
             ty: "float",
             default: ConfigValue::Unset,
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Optional project-write warning threshold. Omission leaves the warning disabled. There is no built-in enforcement threshold.",
@@ -477,8 +481,8 @@ impl DecisionThresholds {
             name: "question_tool_nudge",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_QUESTION_TOOL_NUDGE),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Minimum noul score for a question-tool reminder. The score is provisional rather than a calibrated probability. It applies only in `advise`, and errors or uncertainty never reopen the turn.",
@@ -488,8 +492,8 @@ impl DecisionThresholds {
             name: "todo_nudge",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_TODO_NUDGE),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Minimum noul score for treating a request as multi-step work, which lets the todo-list reminder go in after one edit. It applies only in `advise`. Errors and lower scores leave the configured edit count in force.",
@@ -499,8 +503,8 @@ impl DecisionThresholds {
             name: "relevance_floor",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_RELEVANCE_FLOOR),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Relevance probability below which an enforcing rerank feature prunes or demotes a candidate. Memory search omits it, compaction retention keeps a newer result in its place, and tool search ranks it after the candidates judged relevant, in keyword order. A list the engine could not judge is never emptied.",
@@ -510,8 +514,8 @@ impl DecisionThresholds {
             name: "recall_confidence",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_RECALL_CONFIDENCE),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Relevance probability a note needs before memory recall names it in a reminder.",
@@ -521,8 +525,8 @@ impl DecisionThresholds {
             name: "index_confidence",
             ty: "float",
             default: ConfigValue::F64(DEFAULT_INDEX_CONFIDENCE),
-            min: None,
-            max: None,
+            min: Some(0),
+            max: Some(1),
             env: None,
             choices: &[],
             description: "Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`.",
@@ -802,7 +806,7 @@ impl DecisionsConfig {
             name: "timeout_ms",
             ty: "integer",
             default: ConfigValue::U64(DEFAULT_TIMEOUT_MS),
-            min: None,
+            min: Some(1),
             max: None,
             env: None,
             choices: &[],
@@ -813,7 +817,7 @@ impl DecisionsConfig {
             name: "rerank_timeout_ms",
             ty: "integer",
             default: ConfigValue::U64(DEFAULT_RERANK_TIMEOUT_MS),
-            min: None,
+            min: Some(1),
             max: None,
             env: None,
             choices: &[],
@@ -824,7 +828,7 @@ impl DecisionsConfig {
             name: "browser_timeout_ms",
             ty: "integer",
             default: ConfigValue::U64(DEFAULT_BROWSER_TIMEOUT_MS),
-            min: None,
+            min: Some(1),
             max: None,
             env: None,
             choices: &[],
@@ -846,7 +850,7 @@ impl DecisionsConfig {
             name: "log_retention_days",
             ty: "integer",
             default: ConfigValue::U64(DEFAULT_LOG_RETENTION_DAYS as u64),
-            min: None,
+            min: Some(1),
             max: None,
             env: None,
             choices: &[],
@@ -917,10 +921,7 @@ impl DecisionsConfig {
     }
 
     /// The active endpoint's credential; see [`DecisionEndpoint::api_key`].
-    pub fn api_key(
-        &self,
-        stored: Option<String>,
-    ) -> Result<Option<DecisionApiKey>, DecisionsConfigError> {
+    pub fn api_key(&self, stored: Option<String>) -> Result<Option<ApiKey>, DecisionsConfigError> {
         self.endpoint
             .as_ref()
             .map_or(Ok(None), |endpoint| endpoint.api_key(stored))
@@ -963,6 +964,7 @@ impl DecisionEndpointDef {
             protocol: self.protocol.clone(),
             allow_http,
             images: self.images,
+            lent: false,
         };
         endpoint.validate()?;
         Ok(endpoint)
@@ -997,47 +999,9 @@ pub struct DecisionEndpoint {
     pub allow_http: bool,
     /// `None` sends images when the protocol takes them.
     pub images: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecisionKeySource {
-    Stored,
-    Environment,
-}
-
-impl DecisionKeySource {
-    /// Where an endpoint's key comes from as listings show it: `saved`,
-    /// `env`, or `none` for a keyless endpoint.
-    pub const fn label(source: Option<Self>) -> &'static str {
-        match source {
-            Some(Self::Stored) => "saved",
-            Some(Self::Environment) => "env",
-            None => "none",
-        }
-    }
-
-    const fn field(self) -> &'static str {
-        match self {
-            Self::Stored => STORED_KEY_FIELD,
-            Self::Environment => API_KEY_ENV_FIELD,
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct DecisionApiKey {
-    pub value: String,
-    pub source: DecisionKeySource,
-}
-
-impl fmt::Debug for DecisionApiKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("DecisionApiKey")
-            .field("value", &"<redacted>")
-            .field("source", &self.source)
-            .finish()
-    }
+    /// Lent by the hub that manages this machine, so its key comes only
+    /// from the hub's lease, never from this machine's keys or variables.
+    pub lent: bool,
 }
 
 impl DecisionEndpoint {
@@ -1123,6 +1087,7 @@ impl DecisionEndpoint {
             api_key_env: None,
             allow_http: false,
             images: None,
+            lent: false,
         }
     }
 
@@ -1152,18 +1117,13 @@ impl DecisionEndpoint {
 
     fn check(&self) -> Result<(), DecisionsConfigError> {
         parse_base_url(self.base_url.as_str(), &self.protocol, self.allow_http)?;
-        if let Some(variable) = &self.api_key_env {
-            let mut bytes = variable.bytes();
-            if !bytes
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
-                || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            {
-                return Err(invalid(
-                    API_KEY_ENV_FIELD,
-                    "must be an environment variable name, not a credential",
-                ));
-            }
+        if let Some(variable) = &self.api_key_env
+            && !is_env_name(variable)
+        {
+            return Err(invalid(
+                API_KEY_ENV_FIELD,
+                "must be an environment variable name, not a credential",
+            ));
         }
         if self.model.trim().is_empty() || self.model.chars().any(char::is_control) {
             return Err(invalid(
@@ -1179,34 +1139,10 @@ impl DecisionEndpoint {
 
     /// The saved key wins; otherwise the global value of `api_key_env`. A
     /// keyless endpoint, such as a loopback server, answers `None`.
-    pub fn api_key(
-        &self,
-        stored: Option<String>,
-    ) -> Result<Option<DecisionApiKey>, DecisionsConfigError> {
+    pub fn api_key(&self, stored: Option<String>) -> Result<Option<ApiKey>, DecisionsConfigError> {
         self.validate()?;
-        let key = match (stored, &self.api_key_env) {
-            (Some(value), _) => Some(DecisionApiKey {
-                value,
-                source: DecisionKeySource::Stored,
-            }),
-            (None, Some(variable)) => crate::global_env_value(variable)
-                .map_err(|_| {
-                    invalid(API_KEY_ENV_FIELD, "credential must be UTF-8").for_endpoint(&self.name)
-                })?
-                .map(|value| DecisionApiKey {
-                    value,
-                    source: DecisionKeySource::Environment,
-                }),
-            (None, None) => None,
-        };
-        if let Some(key) = &key
-            && (key.value.is_empty() || key.value.chars().any(char::is_control))
-        {
-            return Err(
-                invalid(key.source.field(), INVALID_CREDENTIAL_MESSAGE).for_endpoint(&self.name)
-            );
-        }
-        Ok(key)
+        resolve_api_key(stored, self.api_key_env.as_deref())
+            .map_err(|error| invalid(error.field, error.message).for_endpoint(&self.name))
     }
 }
 
@@ -1215,24 +1151,8 @@ fn parse_base_url(
     protocol: &DecisionProtocol,
     allow_http: bool,
 ) -> Result<Url, DecisionsConfigError> {
-    if base_url
-        .chars()
-        .any(|character| character.is_control() || character.is_whitespace())
-        || !base_url
-            .split_once(':')
-            .and_then(|(_, authority)| authority.strip_prefix("//"))
-            .is_some_and(|authority| !authority.starts_with(['/', '\\']))
-    {
-        return Err(invalid("base_url", INVALID_BASE_URL_MESSAGE));
-    }
-    let (url, is_loopback) = match WorkcellEndpoint::parse(base_url) {
-        Ok(endpoint) => (endpoint.as_url().clone(), endpoint.is_loopback()),
-        Err(WorkcellEndpointError::InsecureRemote) => (
-            Url::parse(base_url).map_err(|_| invalid("base_url", INVALID_BASE_URL_MESSAGE))?,
-            false,
-        ),
-        Err(_) => return Err(invalid("base_url", INVALID_BASE_URL_MESSAGE)),
-    };
+    let url = named_endpoint::parse_base_url(base_url, true)
+        .map_err(|_| invalid("base_url", INVALID_BASE_URL_MESSAGE))?;
     if url
         .path()
         .trim_end_matches('/')
@@ -1240,22 +1160,20 @@ fn parse_base_url(
     {
         return Err(invalid("base_url", protocol.full_endpoint_message()));
     }
-    if !is_loopback && url.scheme() == "http" && !allow_http {
-        return Err(invalid("allow_http", PLAIN_HTTP_MESSAGE));
-    }
-    Ok(url)
+    named_endpoint::parse_base_url(base_url, allow_http)
+        .map_err(|_| invalid("allow_http", PLAIN_HTTP_MESSAGE))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AutoRestriction, DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR, DEFAULT_RERANK_TIMEOUT_MS,
-        DecisionApiKey, DecisionEndpoint, DecisionEndpointDef, DecisionKeySource, DecisionPreset,
+        ApiKey, AutoRestriction, DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR,
+        DEFAULT_RERANK_TIMEOUT_MS, DecisionEndpoint, DecisionEndpointDef, DecisionPreset,
         DecisionProtocol, DecisionsConfig, DecisionsConfigError, FULL_ENDPOINT_MESSAGE,
         FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE, IMAGES_FIELD, INVALID_BASE_URL_MESSAGE,
-        INVALID_CREDENTIAL_MESSAGE, OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE,
-        RawDecisionsConfig,
+        OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE, RawDecisionsConfig,
     };
+    use crate::named_endpoint::{INVALID_CREDENTIAL_MESSAGE, KeySource};
     use crate::{ConfigError, RawConfig};
     use caudra_storage::auth::NameError;
     use test_case::test_case;
@@ -1651,14 +1569,14 @@ mod tests {
         );
     }
 
-    #[test_case(Some(STORED_KEY), Some(ENV_KEY), Some((STORED_KEY, DecisionKeySource::Stored)); "stored_over_env")]
-    #[test_case(None, Some(ENV_KEY), Some((ENV_KEY, DecisionKeySource::Environment)); "env_fallback")]
-    #[test_case(Some(STORED_KEY), None, Some((STORED_KEY, DecisionKeySource::Stored)); "stored_only")]
+    #[test_case(Some(STORED_KEY), Some(ENV_KEY), Some((STORED_KEY, KeySource::Stored)); "stored_over_env")]
+    #[test_case(None, Some(ENV_KEY), Some((ENV_KEY, KeySource::Environment)); "env_fallback")]
+    #[test_case(Some(STORED_KEY), None, Some((STORED_KEY, KeySource::Stored)); "stored_only")]
     #[test_case(None, None, None; "keyless")]
     fn stored_key_wins_over_the_environment(
         stored: Option<&str>,
         environment: Option<&str>,
-        expected: Option<(&str, DecisionKeySource)>,
+        expected: Option<(&str, KeySource)>,
     ) {
         const VARIABLE: &str = "TEST_CAUDRA_DECISION_ENDPOINT_KEY";
         match environment {
@@ -1675,7 +1593,7 @@ mod tests {
         unsafe { std::env::remove_var(VARIABLE) };
         assert_eq!(
             key,
-            expected.map(|(value, source)| DecisionApiKey {
+            expected.map(|(value, source)| ApiKey {
                 value: value.into(),
                 source,
             })
@@ -1696,9 +1614,9 @@ mod tests {
 
     #[test]
     fn api_key_debug_redacts_the_value() {
-        let key = DecisionApiKey {
+        let key = ApiKey {
             value: STORED_KEY.into(),
-            source: DecisionKeySource::Stored,
+            source: KeySource::Stored,
         };
         assert!(!format!("{key:?}").contains(STORED_KEY));
     }

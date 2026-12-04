@@ -142,6 +142,7 @@ use caudra_providers::{AgentError, Message, Model, UserFailure};
 use caudra_storage::StateDir;
 use caudra_storage::StorageError;
 use caudra_storage::accounts::AccountName;
+use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
 use caudra_storage::id::{IdParseError, SessionId};
@@ -4232,6 +4233,7 @@ impl<'t> EventLoop<'t> {
         for runtime in &mut self.sessions {
             dirty |= Dirty::from(runtime.app.observe_terminal_saves());
             runtime.commit_selection();
+            runtime.app.log_background_wait(Instant::now());
         }
         let storing = self.tab_saves.is_some();
         for runtime in &self.sessions {
@@ -6616,7 +6618,9 @@ impl<'t> EventLoop<'t> {
                 };
                 self.sessions[idx].app.flash(message);
             }
-            Action::SetDecisionEndpoint(name) => self.set_decision_endpoint(idx, name.as_deref()),
+            Action::SetDecisionEndpoint(selection) => {
+                self.set_decision_endpoint(idx, selection.as_ref());
+            }
             Action::SetDecisionFeature { feature, mode } => {
                 self.set_decision_feature(idx, &feature, &mode);
             }
@@ -6757,10 +6761,10 @@ impl<'t> EventLoop<'t> {
 
     /// Every open session screens with the new engine at once, and the base
     /// manager carries it to each session forked later.
-    fn set_decision_endpoint(&mut self, idx: usize, name: Option<&str>) {
+    fn set_decision_endpoint(&mut self, idx: usize, selection: Option<&EndpointSelection>) {
         let Some(decisions) = self.sessions[idx]
             .app
-            .switch_decision_endpoint(name, ProvidersConfig::load)
+            .switch_decision_endpoint(selection, ProvidersConfig::load)
         else {
             return;
         };

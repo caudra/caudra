@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use caudra_config_macro::ConfigSection;
+use caudra_storage::auth::MAX_MCP_SERVER_NAME_BYTES;
+pub use caudra_storage::auth::is_valid_mcp_server_name as is_valid_server_name;
 use caudra_storage::paths;
 use caudra_storage::retention::{GroupBy, KeepPolicy};
 use caudra_storage::sessions::{SOURCE_CODE_TOOL_RENAMES, StoredMode};
@@ -113,6 +115,7 @@ pub mod config_version;
 pub mod connect;
 pub mod decision_features_file;
 pub mod decisions;
+pub mod embeddings;
 pub mod example;
 pub mod experimental;
 pub mod files;
@@ -125,6 +128,7 @@ pub mod mcp;
 pub mod memory;
 pub mod migration;
 pub mod models;
+pub mod named_endpoint;
 mod network;
 pub mod own_writes;
 pub mod profile_tools;
@@ -170,7 +174,7 @@ pub const DEFAULT_MAX_INPUT_LINES: u32 = 20;
 
 pub const MIN_MAX_INPUT_LINES: u32 = 1;
 
-pub const MAX_SERVER_NAME_LEN: usize = 64;
+pub const MAX_SERVER_NAME_LEN: usize = MAX_MCP_SERVER_NAME_BYTES;
 
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
 pub const DEFAULT_BACKGROUND_REMINDER_TURNS: u32 = 0;
@@ -495,6 +499,7 @@ pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "commission",
     "docs",
     "drawing",
+    "graph",
     "html_render",
     "image_generate",
     "list_sessions",
@@ -554,6 +559,7 @@ pub const CODE_HOSTED_TOOLS: &[&str] = &[
     "image_generate",
     "sheet",
     "drawing",
+    "graph",
     "typst",
     "pdf",
     "docs",
@@ -663,6 +669,7 @@ pub const FILE_WRITE_TOOLS: &[&str] = &[
     "image_generate",
     "sheet",
     "drawing",
+    "graph",
     "typst",
     "pdf",
     "docs",
@@ -3038,6 +3045,7 @@ impl ToolOutputLines {
                 "plan",
                 "sheet",
                 "drawing",
+                "graph",
                 "typst",
                 "pdf",
                 "docs",
@@ -4618,12 +4626,6 @@ fn rule_scope_error(tool: &ToolKey, scope: Option<&str>, effect: Effect) -> Opti
 
 fn validate_shell_command_pattern(pattern: &str) -> Result<(), String> {
     caudra_storage::permission_state::validate_command_pattern(pattern)
-}
-
-pub fn is_valid_server_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_SERVER_NAME_LEN
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 impl McpPermissions {

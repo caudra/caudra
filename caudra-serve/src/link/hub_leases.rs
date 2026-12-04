@@ -7,31 +7,39 @@
 //! over the next one. [`HubLeases`] is the process's [`HubCredentials`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use caudra_config::providers::Protocol;
+use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef};
+use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
+use caudra_config::named_endpoint::ModelClass as EndpointClass;
+use caudra_config::providers::{PROVIDERS_FILE, Protocol, ProvidersFile};
 use caudra_link::LinkError;
 use caudra_link::control::{
-    Control, HubAccount, HubAccountKind as WireKind, HubProvider, LeaseGrant, LeaseOutcome,
-    LeasedSecret, MAX_HUB_PROVIDERS, Message, QuotaWindowReading, REFUSED_PROTOCOL, REFUSED_TAKEN,
-    REFUSED_TOO_MANY, RefusedProvider,
+    Control, HubAccount, HubAccountKind as WireKind, HubEndpoint, HubProvider, LeaseGrant,
+    LeaseOutcome, LeasedSecret, MAX_HUB_ENDPOINTS, MAX_HUB_PROVIDERS, Message, ModelClass,
+    QuotaWindowReading, REFUSED_DEFINITION, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_TAKEN,
+    REFUSED_TOO_MANY, RefusedEndpoint, RefusedProvider,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{
-    CustomProvider, HubAccountKind, HubAssignment, HubCredentials, Lease, define_hub_providers,
-    names_own_provider,
+    CustomProvider, HubAccountKind, HubAssignment, HubCredentials, Lease, Lent, LentEndpoints,
+    define_hub_providers, names_own_provider,
 };
 use caudra_providers::accounts::invalidate;
 use caudra_storage::accounts::{AccountName, StoredAccountHealth};
 use caudra_storage::auth::{OAuthTokens, now_millis};
+use caudra_storage::paths::config_dir_path;
 use caudra_storage::private_file::PrivateFile;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::hub_accounts::LEASE_BUSY;
 use crate::manage::Managers;
@@ -49,6 +57,10 @@ pub(super) const LEASE_TERM: Duration = Duration::from_secs(15 * 60);
 const RENEW_BEFORE: Duration = Duration::from_secs(5 * 60);
 /// How often a link checks the terms of what its hub lent.
 pub(super) const TERMS_CHECKED_EVERY: Duration = Duration::from_secs(30);
+/// How long after a busy hub's first refusal of an endpoint key the node
+/// asks again, doubling with each refusal after up to [`BUSY_RETRY_MAX`].
+const BUSY_RETRY_FIRST: Duration = TERMS_CHECKED_EVERY;
+const BUSY_RETRY_MAX: Duration = Duration::from_secs(8 * 60);
 /// The code a request gets once what it asked for was withdrawn, or its
 /// link ended, before the hub answered.
 pub(crate) const LEASE_WITHDRAWN: &str = "withdrawn";
@@ -84,13 +96,37 @@ struct Asked {
     account: String,
     link: u64,
     generation: u64,
+    /// The digest of the endpoint definition a key was asked for.
+    definition: Option<String>,
     waiter: Option<SyncSender<LeaseOutcome>>,
+}
+
+/// How often a busy hub refused a key in a row, and when the node asks
+/// again, in Unix milliseconds.
+struct Backoff {
+    refusals: u32,
+    next_ms: u64,
+}
+
+impl Backoff {
+    fn after(refusals: u32, now_ms: u64) -> Self {
+        let delay = BUSY_RETRY_FIRST
+            .saturating_mul(1 << refusals.saturating_sub(1).min(u32::BITS - 1))
+            .min(BUSY_RETRY_MAX);
+        Self {
+            refusals,
+            next_ms: now_ms.saturating_add(millis(delay)),
+        }
+    }
 }
 
 struct Held {
     lease: Lease,
     /// Unix milliseconds, when the node stops using it.
     until_ms: u64,
+    /// The digest of the endpoint definition the key was lent for, which
+    /// it is used with alone.
+    definition: Option<String>,
 }
 
 #[derive(Default)]
@@ -104,10 +140,45 @@ struct Leasing {
     generations: HashMap<String, u64>,
     asked: HashMap<String, Asked>,
     held: HashMap<Key, Held>,
+    /// Each endpoint key a busy hub refused, which the node holds none of
+    /// and asks for again once its backoff ends.
+    busy: HashMap<Key, Backoff>,
     /// The hub whose provider definitions this process holds, in memory
     /// only, while it lists accounts of theirs, and their slugs, whose
     /// accounts the file never keeps either.
     defined: Option<(String, HashSet<String>)>,
+    lent: Option<LentFrom>,
+}
+
+/// The decision and embedding endpoints a hub lends, in memory only, and
+/// the tenure it told them in: all it told, screened against
+/// `providers.toml` as `stamp` found it, those the node took, and those it
+/// refused, which it tells the hub with the providers it refused.
+struct LentFrom {
+    hub: String,
+    tenure: Locator,
+    all: Vec<HubEndpoint>,
+    stamp: Option<FileStamp>,
+    told: Vec<HubEndpoint>,
+    endpoints: LentEndpoints,
+    refused: Vec<RefusedEndpoint>,
+    refused_providers: Vec<RefusedProvider>,
+}
+
+/// When `providers.toml` was last changed, and how long it is.
+type FileStamp = (SystemTime, u64);
+
+impl LentFrom {
+    /// The digest of the keyed endpoint whose key's lease `provider` and
+    /// `name` name.
+    fn key_definition(&self, provider: &str, name: &str) -> Option<String> {
+        self.told
+            .iter()
+            .find(|endpoint| {
+                endpoint.keyed && endpoint.class.as_str() == provider && endpoint.name == name
+            })
+            .map(HubEndpoint::digest)
+    }
 }
 
 impl Leasing {
@@ -115,12 +186,27 @@ impl Leasing {
         self.generations.get(hub).copied().unwrap_or_default()
     }
 
+    /// Whether the node may hold a lease from `hub` of `provider`'s
+    /// `account`, or of the key of the endpoint the [`ModelClass`]
+    /// `provider` names.
     fn allows(&self, hub: &str, provider: &str, account: &str) -> bool {
         self.assigned.get(hub).is_some_and(|told| {
             told.accounts
                 .iter()
                 .any(|held| held.provider == provider && held.account == account)
-        })
+        }) || self.lends_key(hub, provider, account)
+    }
+
+    fn lends_key(&self, hub: &str, provider: &str, name: &str) -> bool {
+        self.key_definition(hub, provider, name).is_some()
+    }
+
+    fn key_definition(&self, hub: &str, provider: &str, name: &str) -> Option<String> {
+        self.lent_by(hub)?.key_definition(provider, name)
+    }
+
+    fn lent_by(&self, hub: &str) -> Option<&LentFrom> {
+        self.lent.as_ref().filter(|lent| lent.hub == hub)
     }
 
     /// Withdraws whatever `hub` lent or was asked for that `drops` picks,
@@ -135,7 +221,7 @@ impl Leasing {
             }
             !dropped
         });
-        take_held(self, |(lender, provider, account)| {
+        take_held(self, |(lender, provider, account), _| {
             lender == hub && drops(provider, account)
         })
     }
@@ -159,11 +245,55 @@ impl Leasing {
             .is_some_and(|(defining, _)| defining == hub)
     }
 
-    /// Whether `hub` told its accounts in `tenure`.
+    /// What to ask `hub` for at `now_ms`: each lease whose term ends within
+    /// [`RENEW_BEFORE`], and each endpoint key a busy hub refused once its
+    /// backoff ended, while the node holds none and asks for none.
+    fn due(&mut self, hub: &str, now_ms: u64) -> Vec<(String, String)> {
+        let renew_from = now_ms.saturating_add(millis(RENEW_BEFORE));
+        let asking: HashSet<(&str, &str)> = self
+            .asked
+            .values()
+            .filter(|asked| asked.hub == hub)
+            .map(|asked| (asked.provider.as_str(), asked.account.as_str()))
+            .collect();
+        let lent = self.lent_by(hub);
+        let mut stale = Vec::new();
+        let retried = self.busy.iter().filter_map(|(key, backoff)| {
+            let (lender, class, name) = key;
+            let wanted = lent.is_some_and(|lent| lent.key_definition(class, name).is_some())
+                && !self.held.contains_key(key);
+            if lender == hub && !wanted {
+                stale.push(key.clone());
+            }
+            (lender == hub
+                && wanted
+                && backoff.next_ms <= now_ms
+                && !asking.contains(&(class.as_str(), name.as_str())))
+            .then(|| (class.clone(), name.clone()))
+        });
+        let due = self
+            .held
+            .iter()
+            .filter(|((lender, provider, account), held)| {
+                lender == hub
+                    && held.until_ms <= renew_from
+                    && !asking.contains(&(provider.as_str(), account.as_str()))
+            })
+            .map(|((_, provider, account), _)| (provider.clone(), account.clone()))
+            .chain(retried)
+            .collect();
+        for key in stale {
+            self.busy.remove(&key);
+        }
+        due
+    }
+
+    /// Whether `hub` told its accounts or endpoints in `tenure`.
     fn told_in(&self, hub: &str, tenure: &Locator) -> bool {
         self.assigned
             .get(hub)
             .is_some_and(|told| told.tenure == *tenure)
+            || self.lent_by(hub).is_some_and(|lent| lent.tenure == *tenure)
     }
 }
 
@@ -194,9 +324,11 @@ impl LinkedHub<'_> {
             .answered(&self.hub, self.token, request, outcome, now_millis());
     }
 
-    /// Asks again for each lease whose term ends soon, and drops each whose
-    /// term ended.
+    /// Screens what the hub lends again once `providers.toml` changed, asks
+    /// again for each lease whose term ends soon, and drops each whose term
+    /// ended.
     pub(super) fn renew(&self) {
+        self.leases.rescreen();
         self.leases.renew(&self.hub, now_millis());
     }
 }
@@ -285,11 +417,12 @@ impl HubLeases {
     }
 
     /// Keeps the accounts `hub` lets the node use while it manages the
-    /// node in `told_in`, the tenure it told them for, and the definitions
-    /// of the hub's providers those accounts belong to, and drops what it
-    /// lent for any other, then asks for a lease of each it does not hold.
-    /// A hub that does not manage the node in that tenure, as far as the
-    /// node can confirm under the same lock that publishes the list, is
+    /// node in `told_in`, the tenure it told them for, the definitions of
+    /// the hub's providers those accounts belong to, and the decision and
+    /// embedding endpoints it lends, and drops what it lent for any other,
+    /// then asks for a lease of each account and endpoint key it does not
+    /// hold. A hub that does not manage the node in that tenure, as far as
+    /// the node can confirm under the same lock that publishes the list, is
     /// heard as listing none.
     pub(super) fn told(
         &self,
@@ -297,24 +430,31 @@ impl HubLeases {
         told_in: Option<Locator>,
         accounts: Vec<HubAccount>,
         defined: Vec<HubProvider>,
+        endpoints: Vec<HubEndpoint>,
     ) {
-        let told_definitions = !defined.is_empty();
+        let told_definitions = !defined.is_empty() || !endpoints.is_empty();
+        let stamp = providers_stamp();
+        let all = endpoints.clone();
         let (taken, refused) = screen(defined);
+        let (lent, refused_endpoints) = screen_endpoints(endpoints);
         let (providers, control, asking, answer) = {
             let mut leasing = self.leasing();
             let tenure = self
                 .tenure(hub)
                 .filter(|tenure| told_in.as_ref() == Some(tenure));
-            let (accounts, mut taken, refused) = if tenure.is_some() {
-                (accounts, taken, refused)
+            let (accounts, mut taken, refused, all, lent, refused_endpoints) = if tenure.is_some() {
+                (accounts, taken, refused, all, lent, refused_endpoints)
             } else {
                 if !accounts.is_empty() || told_definitions {
                     tracing::warn!(%hub, "ignored hub accounts told outside the hub's current management of this node");
                 }
-                (Vec::new(), Vec::new(), Vec::new())
+                Default::default()
             };
             for refusal in &refused {
                 tracing::warn!(%hub, provider = %refusal.slug, code = %refusal.code, "refused a provider the hub defined");
+            }
+            for refusal in &refused_endpoints {
+                tracing::warn!(%hub, class = refusal.class.as_str(), endpoint = %refusal.name, code = %refusal.code, "refused a model endpoint the hub lends");
             }
             let accounts: Vec<HubAccount> = accounts
                 .into_iter()
@@ -341,12 +481,34 @@ impl HubLeases {
                 });
                 providers.extend(define_hub_providers(taken));
             }
+            let keyed: Vec<(String, String, String)> = lent
+                .iter()
+                .filter(|(told, _)| told.keyed)
+                .map(|(told, _)| {
+                    (
+                        told.class.as_str().to_owned(),
+                        told.name.clone(),
+                        told.digest(),
+                    )
+                })
+                .collect();
             let kept = |provider: &str, account: &str| {
                 accounts
                     .iter()
                     .any(|kept| kept.provider == provider && kept.account == account)
+                    || keyed
+                        .iter()
+                        .any(|(class, name, _)| class == provider && name == account)
             };
             providers.extend(leasing.withdraw(hub, |provider, account| !kept(provider, account)));
+            take_held(&mut leasing, |(lender, provider, account), held| {
+                lender == hub
+                    && held.definition.as_ref().is_some_and(|definition| {
+                        !keyed.iter().any(|(class, name, digest)| {
+                            (class, name, digest) == (provider, account, definition)
+                        })
+                    })
+            });
             providers.extend(accounts.iter().map(|account| account.provider.clone()));
             providers.extend(
                 leasing
@@ -356,14 +518,26 @@ impl HubLeases {
                     .flat_map(|told| &told.accounts)
                     .map(|account| account.provider.clone()),
             );
-            let answer = (tenure.is_some() && told_definitions).then_some(refused);
-            match tenure {
+            let answer = (tenure.is_some() && told_definitions)
+                .then(|| (refused.clone(), refused_endpoints.clone()));
+            let asking: Vec<(String, String)> = accounts
+                .iter()
+                .filter(|account| account.kind != WireKind::Keyless)
+                .map(|account| (account.provider.clone(), account.account.clone()))
+                .chain(keyed.into_iter().map(|(class, name, _)| (class, name)))
+                .filter(|(provider, account)| {
+                    !leasing
+                        .held
+                        .contains_key(&(hub.to_owned(), provider.clone(), account.clone()))
+                })
+                .collect();
+            match &tenure {
                 Some(tenure) if !accounts.is_empty() => {
                     leasing.assigned.insert(
                         hub.to_owned(),
                         Told {
-                            tenure,
-                            accounts: accounts.clone(),
+                            tenure: tenure.clone(),
+                            accounts,
                         },
                     );
                 }
@@ -371,18 +545,23 @@ impl HubLeases {
                     leasing.assigned.remove(hub);
                 }
             }
+            match tenure {
+                Some(tenure) if !all.is_empty() => {
+                    leasing.lent = Some(LentFrom {
+                        all,
+                        stamp,
+                        refused: refused_endpoints,
+                        refused_providers: refused,
+                        ..lent_from(hub, tenure, lent)
+                    });
+                }
+                _ if leasing.lent_by(hub).is_some() => {
+                    tracing::info!(%hub, "dropped the model endpoints a hub no longer lends");
+                    leasing.lent = None;
+                }
+                _ => {}
+            }
             self.keep(&leasing);
-            let asking: Vec<HubAccount> = accounts
-                .into_iter()
-                .filter(|account| {
-                    account.kind != WireKind::Keyless
-                        && !leasing.held.contains_key(&(
-                            hub.to_owned(),
-                            account.provider.clone(),
-                            account.account.clone(),
-                        ))
-                })
-                .collect();
             (
                 providers,
                 leasing.links.get(hub).map(|(_, control)| control.clone()),
@@ -394,20 +573,91 @@ impl HubLeases {
         let Some(control) = control else {
             return;
         };
-        if let Some(refused) = answer
-            && let Err(error) = control.send(Message::HubProvidersRefused { refused })
+        if let Some((refused, endpoints)) = answer
+            && let Err(error) = control.send(Message::HubProvidersRefused { refused, endpoints })
         {
             tracing::debug!(%hub, %error, "could not tell a hub which providers this node refused");
         }
-        for account in asking {
-            if let Err(error) = self.ask(
-                hub,
-                &control,
-                &account.provider,
-                &account.account,
-                None,
-                None,
-            ) {
+        for (provider, account) in asking {
+            if let Err(error) = self.ask(hub, &control, &provider, &account, None, None) {
+                tracing::debug!(%hub, %error, "could not ask a hub for a lease");
+            }
+        }
+    }
+
+    /// Screens the endpoints the hub lends again once `providers.toml`
+    /// changed since they were screened: one whose name an endpoint of the
+    /// node's own took since is dropped with its key, one whose name was
+    /// freed is taken, and the hub hears what the node refuses now.
+    pub(super) fn rescreen(&self) {
+        let stamp = providers_stamp();
+        let all = match &self.leasing().lent {
+            Some(lent) if lent.stamp != stamp => lent.all.clone(),
+            _ => return,
+        };
+        let (taken, refused) = screen_endpoints(all.clone());
+        let (hub, control, message, asking) = {
+            let mut leasing = self.leasing();
+            let Some(lent) = leasing.lent.as_mut().filter(|lent| lent.all == all) else {
+                return;
+            };
+            lent.stamp = stamp;
+            if lent.refused == refused {
+                return;
+            }
+            let hub = lent.hub.clone();
+            tracing::info!(%hub, refused = refused.len(), "screened the hub's model endpoints again as providers.toml changed");
+            let message = Message::HubProvidersRefused {
+                refused: lent.refused_providers.clone(),
+                endpoints: refused.clone(),
+            };
+            *lent = LentFrom {
+                all,
+                stamp,
+                refused,
+                refused_providers: lent.refused_providers.clone(),
+                ..lent_from(&hub, lent.tenure.clone(), taken)
+            };
+            let keyed: Vec<(String, String, String)> = lent
+                .told
+                .iter()
+                .filter(|endpoint| endpoint.keyed)
+                .map(|endpoint| {
+                    (
+                        endpoint.class.as_str().to_owned(),
+                        endpoint.name.clone(),
+                        endpoint.digest(),
+                    )
+                })
+                .collect();
+            take_held(&mut leasing, |(lender, provider, account), held| {
+                *lender == hub
+                    && held.definition.as_ref().is_some_and(|definition| {
+                        !keyed.iter().any(|(class, name, digest)| {
+                            (class, name, digest) == (provider, account, definition)
+                        })
+                    })
+            });
+            let asking: Vec<(String, String)> = keyed
+                .into_iter()
+                .filter(|(class, name, _)| {
+                    !leasing
+                        .held
+                        .contains_key(&(hub.clone(), class.clone(), name.clone()))
+                })
+                .map(|(class, name, _)| (class, name))
+                .collect();
+            let control = leasing.links.get(&hub).map(|(_, control)| control.clone());
+            (hub, control, message, asking)
+        };
+        let Some(control) = control else {
+            return;
+        };
+        if let Err(error) = control.send(message) {
+            tracing::debug!(%hub, %error, "could not tell a hub which model endpoints this node refuses now");
+        }
+        for (class, name) in asking {
+            if let Err(error) = self.ask(&hub, &control, &class, &name, None, None) {
                 tracing::debug!(%hub, %error, "could not ask a hub for a lease");
             }
         }
@@ -424,8 +674,9 @@ impl HubLeases {
             match managing(&self.managers) {
                 Ok(current) => self.drop_ended(&mut leasing, current.as_ref()),
                 Err(error) => {
-                    tracing::warn!(%error, "withdrew hub leases and providers as this node could not read which hub manages it");
+                    tracing::warn!(%error, "withdrew hub leases, providers, and model endpoints as this node could not read which hub manages it");
                     let mut providers = leasing.withdraw_all();
+                    leasing.lent = None;
                     if let Some((hub, slugs)) = leasing.defined.take() {
                         if let Some(told) = leasing.assigned.get_mut(&hub) {
                             told.accounts
@@ -452,6 +703,7 @@ impl HubLeases {
             .assigned
             .keys()
             .chain(leasing.defined.as_ref().map(|(hub, _)| hub))
+            .chain(leasing.lent.as_ref().map(|lent| &lent.hub))
             .filter(|hub| {
                 current.is_none_or(|(managing, tenure)| {
                     *hub != managing || !leasing.told_in(hub, tenure)
@@ -466,6 +718,9 @@ impl HubLeases {
                 leasing.defined = None;
                 providers.extend(define_hub_providers(Vec::new()));
             }
+            if leasing.lent_by(&hub).is_some() {
+                leasing.lent = None;
+            }
             if let Some(told) = leasing.assigned.remove(&hub) {
                 providers.extend(told.accounts.into_iter().map(|account| account.provider));
             }
@@ -477,9 +732,10 @@ impl HubLeases {
         providers
     }
 
-    /// Whether the node keeps any hub's accounts.
+    /// Whether the node keeps any hub's accounts or endpoints.
     pub(super) fn keeps_any(&self) -> bool {
-        !self.leasing().assigned.is_empty()
+        let leasing = self.leasing();
+        !leasing.assigned.is_empty() || leasing.lent.is_some()
     }
 
     /// Writes what each hub told, but for the accounts of a provider a hub
@@ -536,7 +792,8 @@ impl HubLeases {
             let current = asked.hub == hub
                 && asked.link == link
                 && asked.generation == leasing.generation(hub)
-                && leasing.allows(hub, &asked.provider, &asked.account);
+                && leasing.allows(hub, &asked.provider, &asked.account)
+                && asked.definition == leasing.key_definition(hub, &asked.provider, &asked.account);
             let outcome = match outcome {
                 LeaseOutcome::Granted {
                     grant,
@@ -546,11 +803,13 @@ impl HubLeases {
                         .as_ref()
                         .is_some_and(|tenure| leasing.told_in(hub, tenure)) =>
                 {
+                    leasing.busy.remove(&key);
                     leasing.held.insert(
                         key,
                         Held {
                             lease: lease(grant.clone()),
                             until_ms: now_ms.saturating_add(millis(LEASE_TERM)),
+                            definition: asked.definition.clone(),
                         },
                     );
                     LeaseOutcome::Granted {
@@ -565,6 +824,16 @@ impl HubLeases {
                 LeaseOutcome::Refused { code } => {
                     if code != LEASE_BUSY {
                         leasing.held.remove(&key);
+                    } else if current
+                        && asked.definition.is_some()
+                        && !leasing.held.contains_key(&key)
+                    {
+                        let refusals = leasing
+                            .busy
+                            .get(&key)
+                            .map_or(1, |backoff| backoff.refusals.saturating_add(1));
+                        tracing::info!(%hub, class = %asked.provider, endpoint = %asked.account, refusals, "a busy hub refused a model endpoint's key; asking again later");
+                        leasing.busy.insert(key, Backoff::after(refusals, now_ms));
                     }
                     LeaseOutcome::Refused { code }
                 }
@@ -602,10 +871,9 @@ impl HubLeases {
         }
     }
 
-    /// Asks `hub` again for each lease whose term ends within
-    /// [`RENEW_BEFORE`] of `now_ms`, and drops each whose term ended.
+    /// Asks `hub` for what is [`Leasing::due`] at `now_ms`, and drops each
+    /// lease whose term ended.
     fn renew(&self, hub: &str, now_ms: u64) {
-        let renew_from = now_ms.saturating_add(millis(RENEW_BEFORE));
         let (expired, due, control) = {
             let mut leasing = self.leasing();
             let mut expired = HashSet::new();
@@ -616,22 +884,7 @@ impl HubLeases {
                 }
                 !ended
             });
-            let asking: HashSet<(&str, &str)> = leasing
-                .asked
-                .values()
-                .filter(|asked| asked.hub == hub)
-                .map(|asked| (asked.provider.as_str(), asked.account.as_str()))
-                .collect();
-            let due: Vec<(String, String)> = leasing
-                .held
-                .iter()
-                .filter(|((lender, provider, account), held)| {
-                    lender == hub
-                        && held.until_ms <= renew_from
-                        && !asking.contains(&(provider.as_str(), account.as_str()))
-                })
-                .map(|((_, provider, account), _)| (provider.clone(), account.clone()))
-                .collect();
+            let due = leasing.due(hub, now_ms);
             (
                 expired,
                 due,
@@ -665,10 +918,11 @@ impl HubLeases {
     ) -> Result<String, LinkError> {
         let request = random_id()?;
         let key = request.to_string();
-        {
+        let definition = {
             let mut leasing = self.leasing();
             let link = leasing.links.get(hub).map_or(0, |(token, _)| *token);
             let generation = leasing.generation(hub);
+            let definition = leasing.key_definition(hub, provider, account);
             leasing.asked.insert(
                 key.clone(),
                 Asked {
@@ -677,15 +931,18 @@ impl HubLeases {
                     account: account.to_owned(),
                     link,
                     generation,
+                    definition: definition.clone(),
                     waiter,
                 },
             );
-        }
+            definition
+        };
         let sent = control.send(Message::LeaseRequest {
             request,
             provider: provider.to_owned(),
             account: account.to_owned(),
             rejected: rejected.map(LeasedSecret::new),
+            definition,
         });
         if let Err(error) = sent {
             self.leasing().asked.remove(&key);
@@ -703,13 +960,17 @@ impl HubLeases {
 
     /// What `key`'s hub lent, while its term lasts at `now_ms` and the hub
     /// still manages the node in the tenure it told the account in.
-    fn held_at(&self, key: &Key, now_ms: u64) -> Option<Lease> {
+    fn held_at(&self, key: &Key, definition: Option<&str>, now_ms: u64) -> Option<Lease> {
         let tenure = self.tenure(&key.0)?;
         let leasing = self.leasing();
         leasing
             .held
             .get(key)
-            .filter(|held| held.until_ms > now_ms && leasing.told_in(&key.0, &tenure))
+            .filter(|held| {
+                held.until_ms > now_ms
+                    && held.definition.as_deref() == definition
+                    && leasing.told_in(&key.0, &tenure)
+            })
             .map(|held| held.lease.clone())
     }
 }
@@ -723,10 +984,10 @@ fn managing(managers: &Managers) -> Result<Option<(String, Locator)>, LinkError>
 }
 
 /// Drops each lease `drops` picks, answering the providers they were for.
-fn take_held(leasing: &mut Leasing, drops: impl Fn(&Key) -> bool) -> HashSet<String> {
+fn take_held(leasing: &mut Leasing, drops: impl Fn(&Key, &Held) -> bool) -> HashSet<String> {
     let mut providers = HashSet::new();
-    leasing.held.retain(|key, _| {
-        let dropped = drops(key);
+    leasing.held.retain(|key, held| {
+        let dropped = drops(key, held);
         if dropped {
             providers.insert(key.1.clone());
         }
@@ -749,7 +1010,8 @@ fn millis(duration: Duration) -> u64 {
 /// provider instances built with what was withdrawn, off the caller's
 /// thread since it reads storage, and with or without a runtime, as a
 /// link's end may come while the runtime stops.
-fn refresh_pools(providers: HashSet<String>) {
+fn refresh_pools(mut providers: HashSet<String>) {
+    providers.retain(|provider| ModelClass::of(provider).is_none());
     if providers.is_empty() {
         return;
     }
@@ -798,6 +1060,170 @@ fn screen(defined: Vec<HubProvider>) -> (Vec<CustomProvider>, Vec<RefusedProvide
         }
     }
     (taken, refused)
+}
+
+/// The endpoints among `told` this node takes from its managing hub, each
+/// with what it calls, and why it refuses each other: over the bounds, out
+/// of shape, or under a name an endpoint of its own of that class already
+/// answers to.
+fn screen_endpoints(told: Vec<HubEndpoint>) -> (Vec<(HubEndpoint, Built)>, Vec<RefusedEndpoint>) {
+    let own = if told.is_empty() {
+        Some(HashSet::new())
+    } else {
+        own_endpoint_names()
+    };
+    let mut taken: Vec<(HubEndpoint, Built)> = Vec::new();
+    let mut refused = Vec::new();
+    for (position, endpoint) in told.into_iter().enumerate() {
+        let named = (endpoint.class, endpoint.name.clone());
+        let built = if position >= MAX_HUB_ENDPOINTS {
+            Err(REFUSED_TOO_MANY)
+        } else if let Some(code) = endpoint.problem() {
+            Err(code)
+        } else if own.as_ref().is_none_or(|own| own.contains(&named))
+            || taken
+                .iter()
+                .any(|(kept, _)| (kept.class, kept.name.as_str()) == (named.0, named.1.as_str()))
+        {
+            Err(REFUSED_NAME_TAKEN)
+        } else {
+            built(&endpoint)
+        };
+        match built {
+            Ok(built) => taken.push((endpoint, built)),
+            Err(code) => refused.push(RefusedEndpoint {
+                class: endpoint.class,
+                name: endpoint.name,
+                code: code.to_owned(),
+            }),
+        }
+    }
+    (taken, refused)
+}
+
+/// The names of this node's own decision and embedding endpoints, by class,
+/// as `providers.toml` writes them. `None` when it cannot be read, so no
+/// hub endpoint is taken under a name the node might use.
+pub(super) fn own_endpoint_names() -> Option<HashSet<(ModelClass, String)>> {
+    let file = match ProvidersFile::load() {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(path = %error.path().display(), kind = error.kind(), "refused the hub's model endpoints as providers.toml could not be read");
+            return None;
+        }
+    };
+    let written = file.written();
+    Some(
+        written
+            .decisions
+            .keys()
+            .map(|name| (ModelClass::Decisions, name.clone()))
+            .chain(
+                written
+                    .embeddings
+                    .keys()
+                    .map(|name| (ModelClass::Embeddings, name.clone())),
+            )
+            .collect(),
+    )
+}
+
+/// A lent endpoint as this node calls it.
+enum Built {
+    Decisions(DecisionEndpoint),
+    Embeddings(EmbeddingEndpoint),
+}
+
+/// What `endpoint` resolves to, marked lent and with no variable for its
+/// key, or why it does not.
+fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
+    let model = endpoint.model.clone();
+    let allow_http = Some(endpoint.allow_http);
+    match endpoint.class {
+        ModelClass::Decisions => {
+            let def = DecisionEndpointDef {
+                protocol: protocol(&endpoint.protocol)?,
+                base_url: endpoint.base_url.clone(),
+                model: Some(model),
+                api_key_env: None,
+                allow_http,
+                images: endpoint.images,
+            };
+            let mut resolved = def
+                .resolve(&endpoint.name)
+                .map_err(|_| REFUSED_DEFINITION)?;
+            resolved.lent = true;
+            Ok(Built::Decisions(resolved))
+        }
+        ModelClass::Embeddings => {
+            let def = EmbeddingEndpointDef {
+                protocol: protocol(&endpoint.protocol)?,
+                base_url: endpoint.base_url.clone(),
+                model,
+                dimensions: endpoint.dimensions,
+                api_key_env: None,
+                allow_http,
+            };
+            let mut resolved = def
+                .resolve(&endpoint.name)
+                .map_err(|_| REFUSED_DEFINITION)?;
+            resolved.lent = true;
+            Ok(Built::Embeddings(resolved))
+        }
+    }
+}
+
+fn protocol<T: DeserializeOwned>(name: &str) -> Result<T, &'static str> {
+    serde_json::from_value(Value::String(name.to_owned())).map_err(|_| REFUSED_PROTOCOL)
+}
+
+/// What the hub lends, as `taken` holds it, with nothing it refused yet.
+fn lent_from(hub: &str, tenure: Locator, taken: Vec<(HubEndpoint, Built)>) -> LentFrom {
+    let mut endpoints = LentEndpoints {
+        hub: hub.to_owned(),
+        ..LentEndpoints::default()
+    };
+    let mut told = Vec::with_capacity(taken.len());
+    for (endpoint, built) in taken {
+        let (keyed, definition) = (endpoint.keyed, endpoint.digest());
+        match built {
+            Built::Decisions(built) => endpoints.decisions.push(Lent {
+                endpoint: built,
+                keyed,
+                definition,
+            }),
+            Built::Embeddings(built) => endpoints.embeddings.push(Lent {
+                endpoint: built,
+                keyed,
+                definition,
+            }),
+        }
+        told.push(endpoint);
+    }
+    LentFrom {
+        hub: hub.to_owned(),
+        tenure,
+        all: Vec::new(),
+        stamp: None,
+        told,
+        endpoints,
+        refused: Vec::new(),
+        refused_providers: Vec::new(),
+    }
+}
+
+/// When `providers.toml` last changed and its length, `None` while it
+/// cannot be read, which no stamp of a readable file equals.
+fn providers_stamp() -> Option<FileStamp> {
+    let metadata = fs::metadata(config_dir_path().ok()?.join(PROVIDERS_FILE)).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+const fn wire_class(class: EndpointClass) -> ModelClass {
+    match class {
+        EndpointClass::Decisions => ModelClass::Decisions,
+        EndpointClass::Embeddings => ModelClass::Embeddings,
+    }
 }
 
 fn lease(grant: LeaseGrant) -> Lease {
@@ -850,6 +1276,7 @@ impl HubCredentials for HubLeases {
     fn held(&self, hub: &str, provider: &str, account: &AccountName) -> Option<Lease> {
         self.held_at(
             &(hub.to_owned(), provider.to_owned(), account.to_string()),
+            None,
             now_millis(),
         )
     }
@@ -888,6 +1315,34 @@ impl HubCredentials for HubLeases {
                 format!("hub {hub} refused to lend {provider} account {account}: {code}"),
             )),
         }
+    }
+
+    /// What the hub that manages the node now lends, while it does so in
+    /// the tenure it told them in.
+    fn lent_endpoints(&self) -> LentEndpoints {
+        let Some(hub) = self.leasing().lent.as_ref().map(|lent| lent.hub.clone()) else {
+            return LentEndpoints::default();
+        };
+        let tenure = self.tenure(&hub);
+        let leasing = self.leasing();
+        leasing
+            .lent_by(&hub)
+            .filter(|lent| tenure.as_ref() == Some(&lent.tenure))
+            .map(|lent| lent.endpoints.clone())
+            .unwrap_or_default()
+    }
+
+    fn lent_key(&self, class: EndpointClass, name: &str, definition: &str) -> Option<String> {
+        let hub = self.leasing().lent.as_ref()?.hub.clone();
+        let key = (hub, wire_class(class).as_str().to_owned(), name.to_owned());
+        match self.held_at(&key, Some(definition), now_millis())? {
+            Lease::ApiKey { key, .. } => Some(key),
+            Lease::Access(_) => None,
+        }
+    }
+
+    fn rescreen(&self) {
+        Self::rescreen(self);
     }
 
     fn report_quota(
@@ -932,11 +1387,14 @@ mod tests {
     use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver};
 
-    use caudra_config::providers::ProvidersConfig;
+    use caudra_config::decisions::{DecisionEndpointDef, DecisionProtocol};
+    use caudra_config::named_endpoint::ModelClass as EndpointClass;
+    use caudra_config::providers::{ProvidersConfig, ProvidersFile};
     use caudra_link::control::{
-        HUB_PROVIDER_VERSION, HubAccount, HubAccountKind as WireKind, HubProvider, LeaseGrant,
-        LeaseOutcome, LeasedSecret, MAX_HUB_PROVIDERS, REFUSED_BASE_URL, REFUSED_TAKEN,
-        REFUSED_TOO_MANY,
+        HUB_ENDPOINT_VERSION, HUB_PROVIDER_VERSION, HubAccount, HubAccountKind as WireKind,
+        HubEndpoint, HubProvider, LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_ENDPOINTS,
+        MAX_HUB_PROVIDERS, ModelClass, REFUSED_BASE_URL, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL,
+        REFUSED_STALE_DEFINITION, REFUSED_TAKEN, REFUSED_TOO_MANY,
     };
     use caudra_link::identity::{Locator, random_id};
     use caudra_link::{AddressKind, HubPin, HubTrust, Management, NodeIdentity, TrustState};
@@ -946,7 +1404,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        Asked, HubLeases, LEASE_BUSY, LEASE_TERM, LEASE_WITHDRAWN, millis, screen, withdrawn,
+        Asked, BUSY_RETRY_FIRST, BUSY_RETRY_MAX, HubLeases, LEASE_BUSY, LEASE_TERM,
+        LEASE_WITHDRAWN, millis, screen, screen_endpoints, withdrawn,
     };
     use crate::manage::Managers;
     use crate::test_server::private_dir;
@@ -967,6 +1426,19 @@ mod tests {
     const DEFINED_PROTOCOL: &str = "openai";
     const OWN_PROVIDER: &str = "anthropic";
     const UNSAFE_URL: &str = "https://ninfer.example.com/v1?key=sk";
+    const LENT: &str = "tunnel";
+    const LENT_URL: &str = "https://models.example.com/v1";
+    const MOVED_URL: &str = "https://moved.example.com/v1";
+    const LENT_PROTOCOL: &str = "openai";
+    const LENT_MODEL: &str = "jev-1";
+    const UNKNOWN_PROTOCOL: &str = "carrier-pigeon";
+    /// The name of an endpoint of the node's own, which no other test in
+    /// the run lends, as they share one `providers.toml`.
+    const OWN_ENDPOINT: &str = "own-tunnel";
+    const OWN_URL: &str = "https://own.example.com/v1";
+    /// A lent endpoint whose name an endpoint of the node's own takes
+    /// later, which no other test in the run defines.
+    const LATE: &str = "late-tunnel";
 
     /// A node whose pins name a managing hub and another, and its leases.
     struct Node {
@@ -1014,28 +1486,56 @@ mod tests {
         }
 
         fn told(&self, accounts: Vec<HubAccount>) {
-            self.leases
-                .told(&self.hub, Some(self.tenure()), accounts, Vec::new());
+            self.leases.told(
+                &self.hub,
+                Some(self.tenure()),
+                accounts,
+                Vec::new(),
+                Vec::new(),
+            );
         }
 
         fn told_defined(&self, accounts: Vec<HubAccount>, providers: Vec<HubProvider>) {
-            self.leases
-                .told(&self.hub, Some(self.tenure()), accounts, providers);
+            self.leases.told(
+                &self.hub,
+                Some(self.tenure()),
+                accounts,
+                providers,
+                Vec::new(),
+            );
+        }
+
+        fn told_endpoints(&self, endpoints: Vec<HubEndpoint>) {
+            self.leases.told(
+                &self.hub,
+                Some(self.tenure()),
+                Vec::new(),
+                Vec::new(),
+                endpoints,
+            );
         }
 
         /// Waits for a lease of `account` as asked before anything changed.
         fn asking(&self, account: &str) -> Receiver<LeaseOutcome> {
+            self.asking_for(PROVIDER, account)
+        }
+
+        /// Waits for a lease of `provider`'s `account` as asked before
+        /// anything changed.
+        fn asking_for(&self, provider: &str, account: &str) -> Receiver<LeaseOutcome> {
             let (waiter, answer) = mpsc::sync_channel(1);
             let mut leasing = self.leases.leasing();
             let generation = leasing.generation(&self.hub);
+            let definition = leasing.key_definition(&self.hub, provider, account);
             leasing.asked.insert(
                 REQUEST.to_owned(),
                 Asked {
                     hub: self.hub.clone(),
-                    provider: PROVIDER.to_owned(),
+                    provider: provider.to_owned(),
                     account: account.to_owned(),
                     link: 0,
                     generation,
+                    definition,
                     waiter: Some(waiter),
                 },
             );
@@ -1079,6 +1579,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: None,
+            removed_at: None,
             management: Management::Operational,
         }
     }
@@ -1099,6 +1600,21 @@ mod tests {
             protocol: DEFINED_PROTOCOL.to_owned(),
             base_url: DEFINED_URL.to_owned(),
             models: Vec::new(),
+        }
+    }
+
+    fn lent(class: ModelClass, name: &str, keyed: bool) -> HubEndpoint {
+        HubEndpoint {
+            version: HUB_ENDPOINT_VERSION,
+            class,
+            name: name.to_owned(),
+            protocol: LENT_PROTOCOL.to_owned(),
+            base_url: LENT_URL.to_owned(),
+            model: LENT_MODEL.to_owned(),
+            dimensions: None,
+            images: None,
+            allow_http: false,
+            keyed,
         }
     }
 
@@ -1157,6 +1673,7 @@ mod tests {
             Some(random_id().unwrap()),
             vec![account(WORK)],
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(node.leases.assigned().is_empty());
@@ -1172,6 +1689,7 @@ mod tests {
             &node.hub,
             Some(random_id().unwrap()),
             vec![account(WORK)],
+            Vec::new(),
             Vec::new(),
         );
 
@@ -1266,8 +1784,8 @@ mod tests {
         let key = (node.hub.clone(), PROVIDER.to_owned(), WORK.to_owned());
         let ended = NOW_MS + millis(LEASE_TERM);
 
-        assert!(node.leases.held_at(&key, ended - 1).is_some());
-        assert!(node.leases.held_at(&key, ended).is_none());
+        assert!(node.leases.held_at(&key, None, ended - 1).is_some());
+        assert!(node.leases.held_at(&key, None, ended).is_none());
         node.leases.renew(&node.hub, ended);
         assert!(node.leases.leasing().held.is_empty());
     }
@@ -1390,5 +1908,294 @@ mod tests {
         );
 
         assert!(node.leases.leasing().held.is_empty());
+    }
+
+    /// What the managing hub lends of its model endpoints lives in this
+    /// process only, marked lent, and goes once the hub's management ends.
+    #[test]
+    fn a_lent_endpoint_lives_in_memory_only_until_the_tenure_ends() {
+        let node = Node::managed();
+
+        node.told_endpoints(vec![
+            lent(ModelClass::Decisions, LENT, false),
+            lent(ModelClass::Embeddings, LENT, true),
+        ]);
+
+        let held = node.leases.lent_endpoints();
+        assert!(held.decisions[0].endpoint.lent && !held.decisions[0].keyed);
+        assert!(held.embeddings[0].endpoint.lent && held.embeddings[0].keyed);
+        assert!(!written_under(node.state.path(), LENT_URL).unwrap());
+        assert!(!written_under(&config_dir_path().unwrap(), LENT_URL).unwrap());
+        node.hand_over_and_back();
+        assert_eq!(node.leases.lent_endpoints(), Default::default());
+        node.leases.recheck_management();
+        assert!(node.leases.leasing().lent.is_none());
+    }
+
+    #[test]
+    fn a_node_takes_no_endpoints_told_outside_the_hubs_tenure() {
+        let node = Node::managed();
+
+        node.leases.told(
+            &node.hub,
+            Some(random_id().unwrap()),
+            Vec::new(),
+            Vec::new(),
+            vec![lent(ModelClass::Decisions, LENT, false)],
+        );
+
+        assert!(node.leases.leasing().lent.is_none());
+    }
+
+    /// A keyed endpoint's key is leased like an account's: held in memory
+    /// for its term, asked for again before, gone after, and gone with the
+    /// endpoint once the hub stops lending it.
+    #[test]
+    fn a_lent_endpoint_key_is_held_for_its_term_and_withdrawn_with_the_endpoint() {
+        let node = Node::managed();
+        let endpoint = lent(ModelClass::Embeddings, LENT, true);
+        let definition = endpoint.digest();
+        node.told_endpoints(vec![endpoint]);
+        let answer = node.asking_for(ModelClass::Embeddings.as_str(), LENT);
+
+        node.answered(0, node.granted());
+
+        assert!(answer.try_recv().is_ok());
+        assert_eq!(
+            node.leases
+                .lent_key(EndpointClass::Embeddings, LENT, &definition)
+                .as_deref(),
+            Some(KEY)
+        );
+        assert!(
+            node.leases
+                .lent_key(EndpointClass::Decisions, LENT, &definition)
+                .is_none()
+        );
+        assert!(!written_under(node.state.path(), KEY).unwrap());
+        let key = (
+            node.hub.clone(),
+            ModelClass::Embeddings.as_str().to_owned(),
+            LENT.to_owned(),
+        );
+        let ended = NOW_MS + millis(LEASE_TERM);
+        let held = |at| node.leases.held_at(&key, Some(&definition), at);
+        assert!(held(ended - 1).is_some());
+        assert!(held(ended).is_none());
+        node.told_endpoints(Vec::new());
+        assert!(node.leases.leasing().held.is_empty());
+        assert!(
+            node.leases
+                .lent_key(EndpointClass::Embeddings, LENT, &definition)
+                .is_none()
+        );
+    }
+
+    /// A hub that moves an endpoint to another address with another key
+    /// while a renewal is on its way: the node drops the key it held for
+    /// the old definition, a grant asked for that definition is dropped,
+    /// and no key is used until the hub lends one for the new definition.
+    #[test]
+    fn a_renewal_never_lends_a_key_to_an_endpoint_s_old_address() {
+        let node = Node::managed();
+        let before = lent(ModelClass::Embeddings, LENT, true);
+        let mut moved = before.clone();
+        moved.base_url = MOVED_URL.to_owned();
+        node.told_endpoints(vec![before.clone()]);
+        node.asking_for(ModelClass::Embeddings.as_str(), LENT);
+        node.answered(0, node.granted());
+        let renewal = node.asking_for(ModelClass::Embeddings.as_str(), LENT);
+
+        node.told_endpoints(vec![moved.clone()]);
+        node.answered(0, node.granted());
+
+        assert_eq!(renewal.try_recv().unwrap(), withdrawn());
+        assert!(node.leases.leasing().held.is_empty());
+        let key = |definition: &str| {
+            node.leases
+                .lent_key(EndpointClass::Embeddings, LENT, definition)
+        };
+        assert!(key(&before.digest()).is_none());
+        assert!(key(&moved.digest()).is_none());
+        let lent = node.leases.lent_endpoints();
+        assert_eq!(lent.embeddings[0].endpoint.base_url.as_str(), MOVED_URL);
+        assert_eq!(lent.embeddings[0].definition, moved.digest());
+        node.asking_for(ModelClass::Embeddings.as_str(), LENT);
+        node.answered(0, node.granted());
+        assert_eq!(key(&moved.digest()).as_deref(), Some(KEY));
+        assert!(key(&before.digest()).is_none());
+    }
+
+    /// A hub that replaced a lent endpoint's key revokes the lease, and the
+    /// node drops its copy before it asks again.
+    #[test]
+    fn a_revoked_endpoint_key_drops_the_nodes_copy() {
+        let node = Node::managed();
+        let endpoint = lent(ModelClass::Embeddings, LENT, true);
+        node.told_endpoints(vec![endpoint.clone()]);
+        node.asking_for(ModelClass::Embeddings.as_str(), LENT);
+        node.answered(0, node.granted());
+
+        node.leases
+            .revoked(&node.hub, ModelClass::Embeddings.as_str(), LENT);
+
+        assert!(node.leases.leasing().held.is_empty());
+        assert!(
+            node.leases
+                .lent_key(EndpointClass::Embeddings, LENT, &endpoint.digest())
+                .is_none()
+        );
+    }
+
+    /// A busy hub's refusal of an endpoint key is asked for again once a
+    /// backoff that doubles with each refusal ends, and a grant ends it.
+    #[test]
+    fn a_busy_hub_is_asked_again_for_an_endpoint_key_after_a_backoff() {
+        let node = Node::managed();
+        node.told_endpoints(vec![lent(ModelClass::Embeddings, LENT, true)]);
+        let class = ModelClass::Embeddings.as_str();
+        let busy = || LeaseOutcome::Refused {
+            code: LEASE_BUSY.to_owned(),
+        };
+        let due = |at: u64| node.leases.leasing().due(&node.hub, at);
+        let wanted = vec![(class.to_owned(), LENT.to_owned())];
+        let first = millis(BUSY_RETRY_FIRST);
+
+        node.asking_for(class, LENT);
+        node.answered(0, busy());
+        assert!(due(NOW_MS + first - 1).is_empty());
+        assert_eq!(due(NOW_MS + first), wanted);
+        node.asking_for(class, LENT);
+        assert!(due(NOW_MS + first).is_empty());
+        node.answered(0, busy());
+        assert!(due(NOW_MS + 2 * first - 1).is_empty());
+        assert_eq!(due(NOW_MS + 2 * first), wanted);
+        node.asking_for(class, LENT);
+        node.answered(0, node.granted());
+
+        assert!(due(NOW_MS + millis(BUSY_RETRY_MAX)).is_empty());
+        assert!(node.leases.leasing().busy.is_empty());
+    }
+
+    #[test]
+    fn a_stale_definition_refusal_drops_the_key() {
+        let node = Node::managed();
+        node.told_endpoints(vec![lent(ModelClass::Embeddings, LENT, true)]);
+        node.asking_for(ModelClass::Embeddings.as_str(), LENT);
+        node.answered(0, node.granted());
+        node.asking_for(ModelClass::Embeddings.as_str(), LENT);
+
+        node.answered(
+            0,
+            LeaseOutcome::Refused {
+                code: REFUSED_STALE_DEFINITION.to_owned(),
+            },
+        );
+
+        assert!(node.leases.leasing().held.is_empty());
+    }
+
+    fn own_decisions() -> DecisionEndpointDef {
+        DecisionEndpointDef {
+            protocol: DecisionProtocol::OpenAI,
+            base_url: OWN_URL.to_owned(),
+            model: Some(LENT_MODEL.to_owned()),
+            api_key_env: None,
+            allow_http: None,
+            images: None,
+        }
+    }
+
+    /// An endpoint of the node's own that takes a lent endpoint's name after
+    /// the hub lent it drops the hub's with its key and refuses it, and once
+    /// the name is free again the hub's is taken back.
+    #[test]
+    fn a_name_the_node_takes_later_drops_the_hubs_endpoint_and_its_key() {
+        let node = Node::managed();
+        let endpoint = lent(ModelClass::Decisions, LATE, true);
+        node.told_endpoints(vec![endpoint.clone()]);
+        node.asking_for(ModelClass::Decisions.as_str(), LATE);
+        node.answered(0, node.granted());
+        let key = || {
+            node.leases
+                .lent_key(EndpointClass::Decisions, LATE, &endpoint.digest())
+        };
+        let refused = || {
+            node.leases
+                .leasing()
+                .lent
+                .as_ref()
+                .map(|lent| lent.refused.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(key().as_deref(), Some(KEY));
+
+        let mut file = ProvidersFile::load().unwrap();
+        file.upsert_endpoint(LATE, &own_decisions()).unwrap();
+        file.save().unwrap();
+        node.leases.rescreen();
+
+        assert!(node.leases.lent_endpoints().decisions.is_empty());
+        assert!(key().is_none());
+        let taken = refused();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].name, LATE);
+        assert_eq!(taken[0].code, REFUSED_NAME_TAKEN);
+
+        file.remove_endpoint::<DecisionEndpointDef>(LATE);
+        file.save().unwrap();
+        node.leases.rescreen();
+
+        assert_eq!(node.leases.lent_endpoints().decisions.len(), 1);
+        assert!(refused().is_empty());
+    }
+
+    /// A hub endpoint under a name an endpoint of the node's own class
+    /// already answers to is refused, while the same name in the other
+    /// class is taken.
+    #[test]
+    fn a_lent_endpoint_never_takes_the_name_of_one_of_the_nodes_own() {
+        let mut file = ProvidersFile::load().unwrap();
+        file.upsert_endpoint(OWN_ENDPOINT, &own_decisions())
+            .unwrap();
+        file.save().unwrap();
+
+        let (taken, refused) = screen_endpoints(vec![
+            lent(ModelClass::Decisions, OWN_ENDPOINT, false),
+            lent(ModelClass::Embeddings, OWN_ENDPOINT, false),
+        ]);
+
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0.class, ModelClass::Embeddings);
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].class, ModelClass::Decisions);
+        assert_eq!(refused[0].code, REFUSED_NAME_TAKEN);
+    }
+
+    #[test]
+    fn a_node_refuses_each_endpoint_out_of_shape_or_past_the_bounds() {
+        let mut told: Vec<HubEndpoint> = (0..=MAX_HUB_ENDPOINTS)
+            .map(|position| lent(ModelClass::Decisions, &format!("{LENT}-{position}"), false))
+            .collect();
+        told[0].base_url = UNSAFE_URL.to_owned();
+        told[1].protocol = UNKNOWN_PROTOCOL.to_owned();
+        told[3].name = told[2].name.clone();
+
+        let (taken, refused) = screen_endpoints(told);
+
+        assert_eq!(taken.len(), MAX_HUB_ENDPOINTS - 3);
+        let codes: Vec<&str> = refused
+            .iter()
+            .map(|refusal| refusal.code.as_str())
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                REFUSED_BASE_URL,
+                REFUSED_PROTOCOL,
+                REFUSED_NAME_TAKEN,
+                REFUSED_TOO_MANY
+            ]
+        );
     }
 }

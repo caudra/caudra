@@ -7,6 +7,9 @@ const TS_UNKNOWN: &str = "unknown";
 const TS_ANY: &str = "any";
 const TS_INPUT_RECORD: &str = "Record<string, unknown>";
 const TS_OUTPUT_RECORD: &str = "Record<string, any>";
+const TS_NULL: &str = "null";
+/// What an object's index signature calls its keys.
+const TS_FIELD_KEY: &str = "field";
 /// Indents a declaration inside a namespace, and a member inside an interface.
 pub const TS_INDENT: &str = "  ";
 pub const TS_MEMBER_INDENT: &str = "    ";
@@ -24,8 +27,30 @@ pub enum Type {
     /// An object with string keys and values of any type.
     Dict,
     Object(&'static [Param]),
+    /// An object with these fields and any others.
+    Open(&'static [Param]),
     /// One of these strings.
     OneOf(&'static [&'static str]),
+    /// A value of any one of these types.
+    Union(&'static [Type]),
+    /// The type, or `null`.
+    Nullable(&'static Type),
+    /// A type its namespace declares once under a name, which a snippet can name too.
+    Named(&'static NamedType),
+}
+
+/// A type alias a module's namespace declares, typed for the side its values cross on.
+pub struct NamedType {
+    pub name: &'static str,
+    pub side: Side,
+    pub ty: Type,
+}
+
+impl NamedType {
+    /// `type Name = ...;` as the namespace declares it.
+    pub fn declaration(&self) -> String {
+        format!("type {} = {};", self.name, self.ty.typescript(self.side))
+    }
 }
 
 /// Which way a value crosses a call. TypeScript accepts anything a snippet passes as `unknown`,
@@ -53,23 +78,59 @@ impl Type {
             Self::Str => "string".to_owned(),
             Self::Int | Self::Float => "number".to_owned(),
             Self::Bool => "boolean".to_owned(),
-            Self::List(item @ Self::OneOf(_)) => format!("({})[]", item.typescript(side)),
+            Self::List(item @ (Self::OneOf(_) | Self::Union(_) | Self::Nullable(_))) => {
+                format!("({})[]", item.typescript(side))
+            }
             Self::List(item) => format!("{}[]", item.typescript(side)),
             Self::Dict => match side {
                 Side::Input => TS_INPUT_RECORD.to_owned(),
                 Side::Output => TS_OUTPUT_RECORD.to_owned(),
             },
-            Self::Object(fields) => format!(
-                "{{ {} }}",
-                fields
-                    .iter()
-                    .map(Param::typescript)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
+            Self::Object(fields) => object(fields, None, side),
+            Self::Open(fields) => object(fields, Some(side.unknown()), side),
             Self::OneOf(values) => quoted(values).join(" | "),
+            Self::Union(types) => types
+                .iter()
+                .map(|ty| ty.typescript(side))
+                .collect::<Vec<_>>()
+                .join(" | "),
+            Self::Nullable(ty) => format!("{} | {TS_NULL}", ty.typescript(side)),
+            Self::Named(named) => named.name.to_owned(),
         }
     }
+
+    /// Every named type this one refers to, itself included, each once, in the order first met.
+    pub fn named(&self, into: &mut Vec<&'static NamedType>) {
+        match self {
+            Self::List(item) | Self::Nullable(item) => item.named(into),
+            Self::Object(fields) | Self::Open(fields) => {
+                fields.iter().for_each(|field| field.ty.named(into));
+            }
+            Self::Union(types) => types.iter().for_each(|ty| ty.named(into)),
+            Self::Named(named) => {
+                if !into.iter().any(|known| known.name == named.name) {
+                    into.push(*named);
+                    named.ty.named(into);
+                }
+            }
+            Self::Any
+            | Self::Str
+            | Self::Int
+            | Self::Float
+            | Self::Bool
+            | Self::Dict
+            | Self::OneOf(_) => {}
+        }
+    }
+}
+
+/// `{ a: T; b?: U }`, with an index signature of `rest` when other fields may appear too.
+fn object(fields: &[Param], rest: Option<&str>, side: Side) -> String {
+    let fields = fields
+        .iter()
+        .map(|field| field.typescript_on(side))
+        .chain(rest.map(|rest| format!("[{TS_FIELD_KEY}: string]: {rest}")));
+    format!("{{ {} }}", fields.collect::<Vec<_>>().join("; "))
 }
 
 /// What an optional parameter is when a call leaves it out.
@@ -162,7 +223,12 @@ impl Param {
 
     /// The parameter as TypeScript takes it positionally, or as an options object's field.
     pub fn typescript(&self) -> String {
-        let (name, ty) = (self.name, self.ty.typescript(Side::Input));
+        self.typescript_on(Side::Input)
+    }
+
+    /// The parameter, or an object's field, as it crosses on `side`.
+    fn typescript_on(&self, side: Side) -> String {
+        let (name, ty) = (self.name, self.ty.typescript(side));
         match self.arity {
             Arity::Required => format!("{name}: {ty}"),
             Arity::Rest => format!("...{name}: {ty}[]"),

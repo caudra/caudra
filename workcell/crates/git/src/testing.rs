@@ -13,7 +13,10 @@ use gix::zlib::stream::deflate;
 const PACK_SIGNATURE: &[u8] = b"PACK";
 const INDEX_SIGNATURE: &[u8] = b"\xfftOc";
 const FORMAT_VERSION: u32 = 2;
+const COMMIT_TYPE: u8 = 1;
+const TREE_TYPE: u8 = 2;
 const BLOB_TYPE: u8 = 3;
+const TAG_TYPE: u8 = 4;
 const OFS_DELTA_TYPE: u8 = 6;
 const MAX_INSERT: usize = 0x7f;
 const MAX_COPY: u64 = 0x80_0000;
@@ -32,6 +35,11 @@ pub enum Link {
 /// object the last link rebuilds, which must be an [`Link::Insert`]; every other entry is
 /// reached by its offset, as a read of that object reaches it. Returns its id.
 pub fn write_pack(objects: &Path, base_size: u64, chain: &[Link]) -> ObjectId {
+    write_pack_of(objects, Kind::Blob, base_size, chain)
+}
+
+/// [`write_pack`] for an object of `kind`, which every entry of the chain shares.
+pub fn write_pack_of(objects: &Path, kind: Kind, base_size: u64, chain: &[Link]) -> ObjectId {
     let Some(Link::Insert(tip)) = chain.last() else {
         panic!("the chain must end in an insert");
     };
@@ -41,7 +49,7 @@ pub fn write_pack(objects: &Path, base_size: u64, chain: &[Link]) -> ObjectId {
     pack.extend(entries.to_be_bytes());
 
     let mut previous = pack.len() as u64;
-    pack.extend(entry_header(BLOB_TYPE, base_size));
+    pack.extend(entry_header(pack_type(kind), base_size));
     pack.extend(compressed(io::repeat(0).take(base_size)));
     let mut size = base_size;
     for link in chain {
@@ -60,7 +68,7 @@ pub fn write_pack(objects: &Path, base_size: u64, chain: &[Link]) -> ObjectId {
     let pack_checksum = checksum(&pack);
     pack.extend(pack_checksum.as_bytes());
 
-    let tip_id = compute_hash(HashKind::Sha1, Kind::Blob, tip).unwrap();
+    let tip_id = compute_hash(HashKind::Sha1, kind, tip).unwrap();
     let directory = objects.join("pack");
     fs::create_dir_all(&directory).unwrap();
     let name = format!("pack-{pack_checksum}");
@@ -71,6 +79,15 @@ pub fn write_pack(objects: &Path, base_size: u64, chain: &[Link]) -> ObjectId {
     )
     .unwrap();
     tip_id
+}
+
+fn pack_type(kind: Kind) -> u8 {
+    match kind {
+        Kind::Commit => COMMIT_TYPE,
+        Kind::Tree => TREE_TYPE,
+        Kind::Blob => BLOB_TYPE,
+        Kind::Tag => TAG_TYPE,
+    }
 }
 
 fn delta(base_size: u64, link: &Link) -> Vec<u8> {

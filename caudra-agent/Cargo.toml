@@ -12,10 +12,13 @@ caudra-providers = { workspace = true }
 caudra-automation = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
+caudra-proxy = { workspace = true }
 caudra-decision = { workspace = true }
 caudra-diff = { workspace = true }
 caudra-engine = { workspace = true }
 caudra-files = { workspace = true }
+caudra-graph = { workspace = true }
+caudra-graph-index = { workspace = true }
 caudra-otel = { workspace = true }
 caudra-emil = { workspace = true }
 caudra-knowledge-work = { workspace = true }
@@ -89,6 +92,7 @@ workspace-hack.workspace = true
 criterion = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [[bench]]
 name = "code_corpus"

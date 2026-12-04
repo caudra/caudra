@@ -1,8 +1,9 @@
 //! Copies Caudra takes before it rewrites a file in place: the session
-//! database before a schema migration or a permission repair, and a config
-//! file before a format upgrade. Everything lands under `backups/` in the
-//! state directory, which is private and is not the config directory users
-//! sync between machines. Nothing here prunes.
+//! database before a schema migration or a permission repair, a config
+//! file before a format upgrade, and a link file before a reset. Everything
+//! lands under `backups/` in the state directory, which is private and is
+//! not the config directory users sync between machines. Nothing here
+//! prunes.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -19,6 +20,7 @@ use crate::{StateClass, StateDir, StorageError, sync_parent_dir_durable};
 
 pub const BACKUPS_DIR: &str = "backups";
 const CONFIG_DIR: &str = "config";
+const LINK_DIR: &str = "link";
 const GLOBAL_DIR: &str = "global";
 const PROJECTS_DIR: &str = "projects";
 const BACKUP_EXTENSION: &str = "bak";
@@ -90,6 +92,27 @@ pub fn back_up_config(
     Ok(path)
 }
 
+/// Writes `contents`, the bytes of link file `file` before a reset, to
+/// `backups/link/`, named `{file}.{at as YYYYMMDDTHHMMSSZ}.bak` under the
+/// persistent root, and returns its path. As with [`back_up_config`], a
+/// second backup within the same second fails with `AlreadyExists`.
+pub fn back_up_link(
+    state_dir: &StateDir,
+    file: &str,
+    contents: &[u8],
+    at: Timestamp,
+) -> Result<PathBuf, StorageError> {
+    let dir = state_dir
+        .for_class(StateClass::Persistent)
+        .ensure_subdir(Path::new(BACKUPS_DIR).join(LINK_DIR))?;
+    let path = dir.join(format!(
+        "{file}.{}.{BACKUP_EXTENSION}",
+        at.strftime(STAMP_FORMAT)
+    ));
+    write_new_private(&path, contents)?;
+    Ok(path)
+}
+
 fn write_new_private(path: &Path, contents: &[u8]) -> Result<(), StorageError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -122,6 +145,8 @@ mod tests {
     const BACKUP_AT: Timestamp = Timestamp::constant(1_792_404_000, 0);
     const BACKUP_NAME: &str = "caudra.toml.v1.20261019T100000Z.bak";
     const PROJECT_ROOT: &str = "/work/example";
+    const LINK_FILE: &str = "hubs.json";
+    const LINK_BACKUP_NAME: &str = "hubs.json.20261019T100000Z.bak";
 
     fn state_dir() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
@@ -187,6 +212,28 @@ mod tests {
         assert!(
             matches!(&error, StorageError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists),
             "{error}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), CONFIG_CONTENTS);
+    }
+
+    #[test]
+    fn link_backup_is_a_private_copy_under_the_persistent_root() {
+        let (_volatile_temp, volatile) = state_dir();
+        let (_persistent_temp, persistent) = state_dir();
+        let split = StateDir::split(
+            volatile.path().to_path_buf(),
+            persistent.path().to_path_buf(),
+        );
+
+        let path = back_up_link(&split, LINK_FILE, CONFIG_CONTENTS, BACKUP_AT).unwrap();
+
+        assert_eq!(
+            path,
+            persistent
+                .path()
+                .join(BACKUPS_DIR)
+                .join(LINK_DIR)
+                .join(LINK_BACKUP_NAME)
         );
         assert_eq!(fs::read(&path).unwrap(), CONFIG_CONTENTS);
     }

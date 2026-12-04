@@ -51,7 +51,7 @@ const commitFields = {
   id: z.string(), summary: z.string(), body: z.string().nullable(),
   author: z.string(), email: z.string(), committed: z.number().int(), parents: z.array(z.string()),
 }
-const commitSchema = z.strictObject(commitFields)
+export const commitSchema = z.strictObject(commitFields)
 const refSchema = z.strictObject({ kind: z.enum(["head", "branch", "remote", "tag"]), name: z.string() })
 const laneColor = z.union([z.enum(["current", "remote", "base"]), z.strictObject({ palette: natural })])
 const lane = z.strictObject({ id: z.string(), color: laneColor, remote_only: z.boolean().optional() })

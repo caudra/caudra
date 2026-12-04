@@ -19,7 +19,7 @@ use caudra_config::providers::{
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{
     AccountId, AccountIdentity, AccountName, AccountSelection, SavedSelection, StoredAccount,
-    StoredAccountHealth, StoredSecret, list_account_providers, list_accounts,
+    StoredAccountHealth, StoredSecret, list_account_providers, list_accounts, lock_account_edits,
     persist_saved_selection, read_saved_selection, save_account_health,
 };
 use caudra_storage::auth::now_millis;
@@ -28,7 +28,9 @@ use tracing::warn;
 use super::credential::{AccountCredential, AccountSecret, CredentialSource, SourceKind};
 use super::health::{HealthBook, QuotaSource};
 use super::hub::{HubAccountKind, HubAssignment, Lease, hub_credentials};
-use super::policy::{Strategy, Thresholds, Unusable};
+use super::policy::{
+    Candidate, Lineage, PolicyInput, Selection, Strategy, Thresholds, Unusable, assess, next_up,
+};
 use super::quota::{QuotaWindow, WindowKind};
 use super::route::{AccountTier, SelectionMode};
 use crate::AgentError;
@@ -1047,6 +1049,7 @@ pub fn select_account(
     provider: &str,
     selection: &AccountSelection,
 ) -> Result<(), AgentError> {
+    let _edits = lock_account_edits(dir)?;
     persist_saved_selection(dir, provider, &saved_selection(provider, selection)).map_err(
         |error| AgentError::Config {
             message: format!("failed to save the {provider} account selection: {error}"),
@@ -1155,6 +1158,8 @@ pub struct AccountStatus {
     /// The hub's own name for an account a hub lends, which listings show
     /// as `work (hub)`.
     pub hub_account: Option<String>,
+    /// The hub that lends it, by the hub's id.
+    pub hub: Option<String>,
     pub kind: AccountKind,
     pub billing: Billing,
     pub fallback: bool,
@@ -1165,10 +1170,37 @@ pub struct AccountStatus {
     pub windows: Vec<QuotaWindow>,
     /// Epoch milliseconds of the latest quota reading, 0 when there is none.
     pub observed_at: u64,
+    /// Epoch milliseconds of the latest reading with windows this process
+    /// holds, 0 when there is none, which a block never moves.
+    pub read_at: u64,
     pub blocked_until: Option<u64>,
     pub tier: AccountTier,
     pub left_percent: Option<u8>,
     pub tightest_window: Option<WindowKind>,
+}
+
+impl AccountStatus {
+    /// The saved selection that pins it: a hub's account by its hub and the
+    /// hub's own name, which keep naming it whatever name the pool gives it.
+    pub fn pin(&self) -> Option<SavedSelection> {
+        match (&self.hub, &self.hub_account) {
+            (Some(hub), Some(account)) => Some(SavedSelection::Hub {
+                hub: hub.clone(),
+                account: AccountName::new(account).ok()?,
+            }),
+            _ => AccountName::new(&self.name)
+                .ok()
+                .map(|name| SavedSelection::Own(AccountSelection::Pinned(name))),
+        }
+    }
+}
+
+/// The account Auto gives a new conversation now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextUp {
+    pub name: String,
+    /// It is spent, so the conversation waits for its quota to reset.
+    pub exhausted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1180,7 +1212,12 @@ pub struct PoolStatus {
     pub strategy: SwitchStrategy,
     pub switch_below: u8,
     pub prefer_below: u8,
+    /// The windows the thresholds watch, `None` for every window.
+    pub windows: Option<Vec<QuotaWindowName>>,
     pub accounts: Vec<AccountStatus>,
+    /// The account Auto gives a new conversation now, for any model, `None`
+    /// while no account is usable.
+    pub next: Option<NextUp>,
 }
 
 /// Where every account of the slug stands, as of the latest readings.
@@ -1192,21 +1229,46 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
     let snapshot = state.snapshot();
     let now_ms = now_millis();
     let model_id = model_id.unwrap_or_default();
+    let healths: Vec<_> = snapshot
+        .accounts
+        .iter()
+        .map(|slot| state.health.get(slot.name.as_str()))
+        .collect();
+    let candidates: Vec<Candidate> = snapshot
+        .accounts
+        .iter()
+        .zip(&healths)
+        .map(|(slot, health)| Candidate {
+            name: slot.name.as_str(),
+            billing: slot.billing(),
+            fallback: slot.fallback,
+            unusable: state.unusable(slot, model_id),
+            windows: &health.windows,
+            blocked_until: health.blocked_until,
+        })
+        .collect();
+    let next = next_up(&PolicyInput {
+        candidates: &candidates,
+        selection: Selection::Auto,
+        strategy: snapshot.strategy,
+        thresholds: snapshot.thresholds,
+        watched: snapshot.watched.as_deref(),
+        model_id,
+        lineage: Lineage::New { parent: None },
+        now_ms,
+    })
+    .map(|(index, exhausted)| NextUp {
+        name: snapshot.accounts[index].name.to_string(),
+        exhausted,
+    });
     let accounts = snapshot
         .accounts
         .iter()
-        .map(|slot| {
-            let health = state.health.get(slot.name.as_str());
-            let candidate = super::policy::Candidate {
-                name: slot.name.as_str(),
-                billing: slot.billing(),
-                fallback: slot.fallback,
-                unusable: state.unusable(slot, model_id),
-                windows: &health.windows,
-                blocked_until: health.blocked_until,
-            };
-            let assessment = super::policy::assess(
-                &candidate,
+        .zip(&candidates)
+        .zip(&healths)
+        .map(|((slot, candidate), health)| {
+            let assessment = assess(
+                candidate,
                 snapshot.thresholds,
                 snapshot.watched.as_deref(),
                 model_id,
@@ -1215,6 +1277,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
             AccountStatus {
                 name: slot.name.to_string(),
                 hub_account: slot.hub.as_ref().map(|lent| lent.account.to_string()),
+                hub: slot.hub.as_ref().map(|lent| lent.hub.clone()),
                 kind: account_kind(slot),
                 billing: slot.billing(),
                 fallback: slot.fallback,
@@ -1238,8 +1301,9 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
                         | CredentialSource::Config
                         | CredentialSource::Hub { .. } => None,
                     }),
-                windows: health.windows,
+                windows: health.windows.clone(),
                 observed_at: health.observed_at,
+                read_at: health.read_at,
                 blocked_until: health.blocked_until.filter(|until| *until > now_ms),
                 tier: assessment.tier,
                 left_percent: assessment.left.map(percent),
@@ -1258,7 +1322,9 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
         strategy: switching.strategy,
         switch_below: switching.switch_below,
         prefer_below: switching.prefer_below,
+        windows: switching.windows,
         accounts,
+        next,
     })
 }
 
@@ -1319,6 +1385,18 @@ pub async fn fetch_account_usage(
         state.persist_health(row);
     }
     Ok(usage)
+}
+
+/// Tells the hub that lends `provider`'s `account` the windows this process
+/// holds of it again, however long ago they were read and whether or not
+/// they moved, as after the hub restarted and forgot them. Does nothing
+/// for an account no hub lends or with no windows.
+pub fn report_reading_to_hub(provider: &str, account: &str) -> Result<(), AgentError> {
+    let state = slug_state(provider)?;
+    if let Some(row) = state.health.reading(account) {
+        state.report_to_hub(&row);
+    }
+    Ok(())
 }
 
 /// Asks the provider for the quota windows of `credential` alone, outside

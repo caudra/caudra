@@ -37,7 +37,7 @@ const PARENT_OF: &str = "parent of ";
 pub const STALE_CONFLICT: &str =
     "The conflict changed after it was read. Reload it and resolve again";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictKind {
     /// Both sides edited a text file the base had.
@@ -62,7 +62,7 @@ impl ConflictKind {
 
 /// Who each side is, in words a reader recognises: a branch name where one
 /// points at the commit, else its short hash.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictLabels {
     pub current: Option<String>,
     pub incoming: Option<String>,

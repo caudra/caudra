@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_agent::mcp::McpServerSet;
 use caudra_link::Acting;
 use caudra_link::CloseCode as LinkCloseCode;
 use caudra_storage::StateDir;
@@ -133,6 +134,12 @@ pub trait AcpConnector: HostSessions {
 
     fn mobile_session(&self, _session: SessionId) -> BoxFuture<'static, Option<MobileSession>> {
         Box::pin(async { None })
+    }
+
+    /// The MCP servers the running sessions hold, each set once with the
+    /// sessions that share it. A host that runs no session holds none.
+    fn mcp_servers(&self) -> BoxFuture<'static, Vec<McpServerSet>> {
+        Box::pin(async { Vec::new() })
     }
 
     fn recorded_edit_counts(

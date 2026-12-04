@@ -378,6 +378,7 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
             vec![cwd.clone()],
             Vec::new(),
             NODE_NAME.parse::<NodeLabel>().ok(),
+            false,
         )
         .unwrap()
         .unwrap();

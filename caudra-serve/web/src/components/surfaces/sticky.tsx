@@ -1,0 +1,129 @@
+import { createContext, useContext, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject } from "react"
+import { cn } from "cn"
+
+const STUCK = "data-stuck"
+const SCROLLS = /auto|scroll/
+const EDGE = "0px"
+/** Sticks to the top of the nearest scroll area, over what scrolls under it, and draws its hairline only while stuck. */
+const STICKY =
+  "sticky z-10 border-b border-transparent bg-[var(--sticky-surface,var(--background))] transition-[border-color] duration-150 data-stuck:border-border motion-reduce:transition-none"
+/** On a phone, how much of a tucking stack's header scrolls away: its first row and the space below it. */
+const TUCKS = "contents max-sm:[--sticky-tuck:var(--sticky-tuck-size)]"
+const TUCKED = "var(--sticky-tuck, 0px)"
+
+/** How far below its scroll area's top edge a sticky header sticks, past every header stuck above it, as a CSS length. */
+const StickyTop = createContext(EDGE)
+
+/** Where each sticky header of each scroll area ends, below the area's top edge, in pixels. */
+const headerEnds = new WeakMap<HTMLElement, Map<HTMLElement, number>>()
+
+/** Keeps `area`'s scroll padding at the lowest edge of its sticky headers, so a control focused under them scrolls
+ * into sight below them. A null `end` lets `header` go. */
+function reserve(area: HTMLElement, header: HTMLElement, end: number | null) {
+  const ends = headerEnds.get(area) ?? new Map<HTMLElement, number>()
+  headerEnds.set(area, ends)
+  if (end === null) ends.delete(header)
+  else ends.set(header, end)
+  area.style.scrollPaddingTop = ends.size === 0 ? "" : `${Math.max(...ends.values())}px`
+}
+
+/** Where a header with `top` above it sticks. A scroll area with top padding sets `--sticky-inset` to minus that
+ * padding, so its headers stick at its very edge. */
+const stuckAt = (top: string) => `calc(${top} + var(--sticky-inset, 0px))`
+
+export const useStickyTop = () => useContext(StickyTop)
+
+/** Starts a new stack of sticky headers, for a scroll area of its own such as a dialog's body. */
+export function StickyScope({ children }: { children: ReactNode }) {
+  return <StickyTop.Provider value={EDGE}>{children}</StickyTop.Provider>
+}
+
+function scrollArea(element: HTMLElement): HTMLElement | null {
+  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+    if (SCROLLS.test(getComputedStyle(parent).overflowY)) return parent
+  }
+  return null
+}
+
+/** Marks `element` with `data-stuck` while it is stuck: past the line its `top` sets below its scroll area's content
+ * box. An observer whose edge sits a pixel below that line tells it, so nothing runs as the area scrolls. The area
+ * keeps the header's height below that line as scroll padding. A change of `placement`, whatever moves that line,
+ * sets both up again. */
+function useStuck(element: RefObject<HTMLElement | null>, placement: string) {
+  useLayoutEffect(() => {
+    const header = element.current
+    if (header === null) return
+    const root = scrollArea(header)
+    const area = root ?? document.documentElement
+    const line = (parseFloat(getComputedStyle(header).top) || 0) + (root === null ? 0 : parseFloat(getComputedStyle(root).paddingTop) || 0)
+    const keep = () => reserve(area, header, line + header.offsetHeight)
+    keep()
+    const resizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(keep)
+    resizes?.observe(header)
+    const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(
+      ([entry]) => {
+        if (entry === undefined) return
+        header.toggleAttribute(STUCK, entry.isIntersecting && entry.intersectionRatio < 1 && entry.boundingClientRect.top < (entry.rootBounds?.top ?? 0))
+      },
+      { root, rootMargin: `${-(line + 1)}px 0px 0px 0px`, threshold: [0, 1] },
+    )
+    observer?.observe(header)
+    return () => {
+      observer?.disconnect()
+      resizes?.disconnect()
+      reserve(area, header, null)
+    }
+  }, [element, placement])
+}
+
+/** A header that sticks under the headers of the stack it is in. */
+export function Sticky({ className, style, ...props }: ComponentProps<"div">) {
+  const top = useStickyTop()
+  const header = useRef<HTMLDivElement>(null)
+  useStuck(header, top)
+  return <div ref={header} data-slot="sticky" className={cn(STICKY, className)} style={{ top: stuckAt(top), ...style }} {...props} />
+}
+
+interface StickyStackProps extends Omit<ComponentProps<"div">, "children"> {
+  header: ReactNode
+  children: ReactNode
+  /** On a phone, let the header's first row scroll away and stick only the rest, so the stack stays short. */
+  tuck?: boolean
+}
+
+/** `header` stuck at the top of its scroll area, under the headers stuck above it, over `children`, whose own sticky
+ * headers stick under it. The header and `children` share a parent, which the header sticks within. */
+export function StickyStack({ header, children, tuck = false, className, ...props }: StickyStackProps) {
+  const top = useStickyTop()
+  const element = useRef<HTMLDivElement>(null)
+  const [height, setHeight] = useState(0)
+  const [tucked, setTucked] = useState(0)
+  const shownTop = tuck ? `calc(${top} - ${TUCKED})` : top
+  useStuck(element, `${shownTop} ${tucked}`)
+  useLayoutEffect(() => {
+    const shown = element.current
+    if (shown === null) return
+    const measure = () => {
+      setHeight(shown.offsetHeight)
+      const first = shown.firstElementChild
+      const style = getComputedStyle(shown)
+      if (tuck && first instanceof HTMLElement) setTucked(first.offsetHeight + (parseFloat(style.rowGap) || 0) + (parseFloat(style.paddingTop) || 0))
+    }
+    measure()
+    if (typeof ResizeObserver === "undefined") return
+    const observer = new ResizeObserver(measure)
+    observer.observe(shown)
+    return () => observer.disconnect()
+  }, [tuck])
+  const below = `calc(${shownTop} + ${height}px)`
+  const stack = (
+    <>
+      <div ref={element} data-slot="sticky" className={cn(STICKY, className)} style={{ top: stuckAt(shownTop) }} {...props}>
+        {header}
+      </div>
+      <StickyTop.Provider value={below}>{children}</StickyTop.Provider>
+    </>
+  )
+  if (!tuck) return stack
+  return <div className={TUCKS} style={{ "--sticky-tuck-size": `${tucked}px` } as CSSProperties}>{stack}</div>
+}

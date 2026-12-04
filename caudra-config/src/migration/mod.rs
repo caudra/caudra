@@ -97,6 +97,12 @@ pub enum MigrationError {
         "{file} lists an upgrade from version {from} out of order: this Caudra build is broken"
     )]
     StrayStep { file: &'static str, from: u32 },
+    /// A step that cannot upgrade what the file holds without guessing.
+    #[error("{file} cannot be upgraded: {reason}")]
+    Refused {
+        file: &'static str,
+        reason: &'static str,
+    },
     #[error(
         "{file} cannot be saved until it is upgraded to this Caudra's format: close the other Caudra sessions and start Caudra again, or run `caudra config migrate`"
     )]

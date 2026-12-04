@@ -108,7 +108,7 @@ fn pick(backends: Vec<ImageBackend>, storage: &StateDir) -> Result<ImageBackend>
         .ok_or_else(|| eyre!(INVALID_SELECTION))
 }
 
-fn menu_index(answer: &str, rows: usize) -> Option<usize> {
+pub(super) fn menu_index(answer: &str, rows: usize) -> Option<usize> {
     answer
         .trim()
         .parse::<usize>()

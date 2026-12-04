@@ -754,6 +754,7 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
             vec![root],
             Vec::new(),
             NODE_NAME.parse::<NodeLabel>().ok(),
+            false,
         )
         .unwrap()
         .unwrap();

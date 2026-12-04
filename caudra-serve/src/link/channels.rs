@@ -921,9 +921,10 @@ async fn hear(
                 tenure,
                 accounts,
                 providers,
+                endpoints,
             }) => {
                 if let Some(leases) = leases {
-                    leases.told(hub, tenure, accounts, providers);
+                    leases.told(hub, tenure, accounts, providers, endpoints);
                 }
             }
             Ok(Message::Lease { request, outcome }) => {
@@ -1167,6 +1168,10 @@ mod tests {
                 Ok(())
             }
             .boxed()
+        }
+
+        fn pair_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
+            self.save_pin(pin)
         }
     }
 

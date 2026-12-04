@@ -1,0 +1,18 @@
+{"cgraph":0,"id":"software","namespaces":{"software":"urn:cgraph:software:"},"presets":[],"title":"Software dependencies","version":"0.1.0"}
+{"kind":"type","id":"t:software/Component","batch":"software-schema","extends":["t:software/Element"],"label":"Component","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"type","id":"t:software/Container","batch":"software-schema","extends":["t:software/Element"],"label":"Container","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"type","id":"t:software/Crate","batch":"software-schema","extends":["t:software/Package"],"label":"Crate","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"type","id":"t:software/Element","batch":"software-schema","label":"Element","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"type","id":"t:software/Library","batch":"software-schema","extends":["t:software/Package"],"label":"Library","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"type","id":"t:software/Package","batch":"software-schema","extends":["t:software/Component"],"label":"Package","props":["p:software/version"],"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"type","id":"t:software/System","batch":"software-schema","extends":["t:software/Element"],"label":"System","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"link_type","id":"lt:software/depends_on","batch":"software-schema","from":["t:software/Package"],"label":"depends on","props":["p:software/alias","p:software/default_features","p:software/features","p:software/kind","p:software/optional","p:software/requirement","p:software/target"],"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset","to":["t:software/Package"]}
+{"kind":"link_type","id":"lt:software/part_of","acyclic":true,"batch":"software-schema","from":["t:software/Element"],"label":"part of","recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset","to":["t:software/Element"]}
+{"kind":"prop","id":"p:software/alias","batch":"software-schema","datatype":"string","label":"alias","many":false,"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"prop","id":"p:software/default_features","batch":"software-schema","datatype":"boolean","label":"default features","many":false,"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"prop","id":"p:software/features","batch":"software-schema","datatype":"string","label":"features","many":true,"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"prop","id":"p:software/kind","batch":"software-schema","datatype":"string","label":"kind","many":false,"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"prop","id":"p:software/optional","batch":"software-schema","datatype":"boolean","label":"optional","many":false,"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"prop","id":"p:software/requirement","batch":"software-schema","datatype":"string","label":"requirement","many":false,"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"prop","id":"p:software/target","batch":"software-schema","datatype":"string","label":"target","many":false,"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}
+{"kind":"prop","id":"p:software/version","batch":"software-schema","datatype":"string","label":"version","many":false,"recorded_at":"2024-01-01T00:00:00Z","recorded_by":"import:preset"}

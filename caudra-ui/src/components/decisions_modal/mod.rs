@@ -11,7 +11,8 @@ use std::path::Path;
 use arc_swap::ArcSwapOption;
 use caudra_agent::decisions::{DecisionFeature, DecisionStatus, Taint};
 use caudra_config::ClockFormat;
-use caudra_config::decisions::{DecisionKeySource, DecisionsConfig, FeatureMode};
+use caudra_config::decisions::{DecisionsConfig, FeatureMode};
+use caudra_config::named_endpoint::KeySource;
 use caudra_grab::grab_scope;
 use caudra_storage::decision_log::{DecisionStats, LoggedDecision};
 use caudra_storage::sessions::PermissionMode;
@@ -214,7 +215,7 @@ pub struct DecisionsModalContext<'a> {
     pub status: &'a DecisionStatus,
     pub taint: Taint,
     pub mode: &'a PermissionMode,
-    pub key_source: Option<DecisionKeySource>,
+    pub key_source: Option<KeySource>,
     pub log_path: &'a Path,
     pub clock: ClockFormat,
 }
@@ -1170,7 +1171,7 @@ mod tests {
         config: DecisionsConfig,
         status: DecisionStatus,
         mode: PermissionMode,
-        key_source: Option<DecisionKeySource>,
+        key_source: Option<KeySource>,
         taint: Taint,
     }
 
@@ -1461,10 +1462,10 @@ mod tests {
         assert!(screen.contains(ENGINE_OFF), "{screen}");
     }
 
-    #[test_case(Some(DecisionKeySource::Stored); "saved")]
-    #[test_case(Some(DecisionKeySource::Environment); "env")]
+    #[test_case(Some(KeySource::Stored); "saved")]
+    #[test_case(Some(KeySource::Environment); "env")]
     #[test_case(None; "none")]
-    fn the_overview_names_the_endpoint_and_its_key_source(key_source: Option<DecisionKeySource>) {
+    fn the_overview_names_the_endpoint_and_its_key_source(key_source: Option<KeySource>) {
         let mut fixture = Fixture::new(true);
         fixture.key_source = key_source;
         let mut modal = opened(DecisionsFetchState::Loading);
@@ -1478,7 +1479,7 @@ mod tests {
                 line.contains(API_KEY_FIELD)
                     && line
                         .split_whitespace()
-                        .any(|field| field == DecisionKeySource::label(key_source))
+                        .any(|field| field == KeySource::label(key_source))
             }),
             "{screen}"
         );

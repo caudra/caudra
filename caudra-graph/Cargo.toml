@@ -1,0 +1,21 @@
+[package]
+name = "caudra-graph"
+description = "Graph documents for Caudra: the strict .cgraph reader, typed records and values, and the canonical writer."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+jiff.workspace = true
+ryu.workspace = true
+thiserror.workspace = true
+workspace-hack.workspace = true
+
+[dev-dependencies]
+test-case.workspace = true
+
+[lints]
+workspace = true

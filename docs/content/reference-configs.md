@@ -94,6 +94,10 @@ version = 9
 # Type: bool.
 # push = false
 
+# Turn on graph documents and the `graph` tool.
+# Type: bool.
+# graphs = false
+
 [ui]
 
 # Show splash animation on startup.
@@ -298,7 +302,7 @@ version = 9
 # read = 3
 
 # Rows for `file_write`, `file_edit`, `file_apply_patch`, `image_generate`,
-# `memory`, `plan`, `sheet`, `drawing`, `typst`, `pdf`, `docs`.
+# `memory`, `plan`, `sheet`, `drawing`, `graph`, `typst`, `pdf`, `docs`.
 # Type: usize, at least 1.
 # write = 7
 
@@ -1106,7 +1110,7 @@ version = 9
 # Positive decision-request deadline in milliseconds, separate from shell
 # execution timeouts. Tool search and every reranking feature except memory
 # recall use `rerank_timeout_ms` instead.
-# Type: integer.
+# Type: integer, at least 1.
 # timeout_ms = 10000
 
 # Positive deadline in milliseconds for tool search and the reranking features,
@@ -1114,12 +1118,12 @@ version = 9
 # waits up to four budgets. Memory recall keeps `timeout_ms` because it delays
 # the start of a turn. A `decide()` or `rerank()` call from a `code` snippet
 # may ask for up to the larger of the two.
-# Type: integer.
+# Type: integer, at least 1.
 # rerank_timeout_ms = 10000
 
 # Positive deadline in milliseconds for one decision of the `browser` feature,
 # which can carry screenshots.
-# Type: integer.
+# Type: integer, at least 1.
 # browser_timeout_ms = 15000
 
 # Retain bounded decision records in the local `caudra.db`.
@@ -1127,7 +1131,7 @@ version = 9
 # log = false
 
 # Positive retention period for decision records.
-# Type: integer.
+# Type: integer, at least 1.
 # log_retention_days = 90
 
 [decisions.features]
@@ -1330,19 +1334,19 @@ version = 9
 # prune or demote candidates below the relevance floor.
 
 # Probability for a permission warning.
-# Type: float.
+# Type: float, 0 to 1.
 # permission_flag = 0.85
 
 # Probability for escalating an eligible Auto call.
-# Type: float.
+# Type: float, 0 to 1.
 # auto_flag = 0.85
 
 # Probability that sampled content attempts instruction injection.
-# Type: float.
+# Type: float, 0 to 1.
 # content_injection = 0.9
 
 # Probability that sampled content addresses the agent.
-# Type: float.
+# Type: float, 0 to 1.
 # content_addressed_to_agent = 0.9
 
 # Confidence required to suggest a skill or a `code` module. Subagent routing
@@ -1350,29 +1354,29 @@ version = 9
 # routine work, and the Best model when this much is on open-ended work. Memory
 # duplicates and output pointers name a candidate only at or above this
 # relevance probability.
-# Type: float.
+# Type: float, 0 to 1.
 # routing_confidence = 0.9
 
 # Skip an evaluator at or below this completion probability, within the
 # continuation budget.
-# Type: float.
+# Type: float, 0 to 1.
 # goal_skip_below = 0.05
 
 # Optional project-write warning threshold. Omission leaves the warning
 # disabled. There is no built-in enforcement threshold.
-# Type: float. Default: unset.
+# Type: float, 0 to 1. Default: unset.
 # shell_writes = <float>
 
 # Minimum noul score for a question-tool reminder. The score is provisional
 # rather than a calibrated probability. It applies only in `advise`, and errors
 # or uncertainty never reopen the turn.
-# Type: float.
+# Type: float, 0 to 1.
 # question_tool_nudge = 0.85
 
 # Minimum noul score for treating a request as multi-step work, which lets the
 # todo-list reminder go in after one edit. It applies only in `advise`. Errors
 # and lower scores leave the configured edit count in force.
-# Type: float.
+# Type: float, 0 to 1.
 # todo_nudge = 0.85
 
 # Relevance probability below which an enforcing rerank feature prunes or
@@ -1380,18 +1384,18 @@ version = 9
 # newer result in its place, and tool search ranks it after the candidates
 # judged relevant, in keyword order. A list the engine could not judge is never
 # emptied.
-# Type: float.
+# Type: float, 0 to 1.
 # relevance_floor = 0.1
 
 # Relevance probability a note needs before memory recall names it in a
 # reminder.
-# Type: float.
+# Type: float, 0 to 1.
 # recall_confidence = 0.75
 
 # Relevance probability a row of the topic index needs before memory recall
 # weighs the notes it names. Recall still judges each note against
 # `recall_confidence`.
-# Type: float.
+# Type: float, 0 to 1.
 # index_confidence = 0.5
 
 [automations]
@@ -2015,7 +2019,7 @@ version = 2
 #
 # Full reference: https://caudra.ai/docs/providers/#providers-toml
 
-version = 1
+version = 2
 
 # [my-provider]
 # Each top-level table is one provider, named by its slug. A new slug, such as
@@ -2371,6 +2375,47 @@ version = 1
 # `false` keeps it to text. TypeSafe takes text only and refuses `true`.
 # Type: boolean. Default: `true` for openai and google, `false` for typesafe.
 # images = <boolean>
+
+# [embeddings.my-embeddings]
+# One embedding endpoint, named my-embeddings here. Configuring it is the
+# consent to send text to it, and `caudra embeddings use` makes it the active
+# one.
+
+# Embedding wire protocol. `openai` covers OpenAI's `/embeddings` and every
+# server compatible with it, such as Gemini, Mistral, Voyage AI, Jina AI,
+# Ollama, vLLM, llama.cpp or LM Studio.
+# Type: string. Required.
+# protocol = "openai"
+
+# Versioned API base URL, such as `https://api.openai.com/v1`. Caudra appends
+# `/embeddings`, and a full endpoint is rejected. HTTPS is required, except for
+# numeric loopback HTTP or with `allow_http`. No credentials, query, fragment,
+# whitespace, or control characters.
+# Type: string. Required.
+# base_url = "https://api.openai.com/v1"
+
+# Embedding model identifier, nonblank and without control characters.
+# Type: string. Required.
+# model = "text-embedding-3-small"
+
+# Vector width to ask for, sent as `dimensions` and checked against each
+# answer. Unset takes the model's own width. Set it only for a model that takes
+# it, such as `text-embedding-3-small`. An endpoint at Voyage AI's address
+# refuses it, because Voyage AI reads its width from a field Caudra does not
+# send.
+# Type: integer, 1 to 65536. Default: unset.
+# dimensions = <integer>
+
+# Environment variable holding the key when none is saved for this endpoint,
+# never the key itself. Project environment values are excluded. A keyless
+# endpoint, such as a local server, leaves it unset.
+# Type: string. Default: unset.
+# api_key_env = <string>
+
+# Opt-in for plain HTTP to a non-loopback host. Use only with transport
+# protection you control, such as a trusted encrypted tunnel.
+# Type: boolean.
+# allow_http = false
 
 # [images.my-images]
 # One image endpoint, named my-images here. Its models show on the Images page
