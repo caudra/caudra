@@ -191,8 +191,9 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
 
 export function NodeOverviewPage() {
   const { id, node } = useRoutedNode()
+  const navigate = useNavigate()
   if (id === SELF_NODE) return <HubOverview />
-  return node ? <NodeOverview key={node.id} node={node} /> : null
+  return node ? <NodeOverview key={node.id} node={node} onRemoved={() => void navigate({ to: "/nodes" })} /> : null
 }
 
 export function NodeAccountsPage() {

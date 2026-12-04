@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
+import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_REMOVED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
 import { nodeIdSchema } from "@/lib/node"
 import { type ModeSetting, SLOW_ABOVE_MS, SLOW_FOR_MS } from "@/terminal/adapt"
 import { HIGH_WATERMARK, LOW_WATERMARK, type Mode, REPLAY_ALL } from "@/terminal/flow"
@@ -635,6 +635,7 @@ test("a terminal whose node's link was lost reconnects with backoff", async () =
 test.each([
   [LINK_REFUSED_CLOSE, LINK_END_TEXT.refused],
   [LINK_VERSION_CLOSE, LINK_END_TEXT.version],
+  [LINK_REMOVED_CLOSE, LINK_END_TEXT.removed],
 ])("a terminal closed with %d says why and connects no more", async (code, why) => {
   const { shown, opened, ended, timers, settled } = rig()
   await settled()

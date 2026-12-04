@@ -101,6 +101,7 @@ export interface NodesApi {
   rename: (id: NodeId, label: string) => Promise<LinkedNode>
   grant: (id: NodeId, scopes: string[]) => Promise<LinkedNode>
   revoke: (id: NodeId) => Promise<void>
+  remove: (id: NodeId) => Promise<void>
   /** Names the hub `label`, or by its host name for null, and answers the server's info. */
   renameHub: (label: string | null) => Promise<ServerInfo>
 }
@@ -142,6 +143,9 @@ export function nodesApi(fetch: Fetch, storage: TokenStorage): NodesApi {
     grant: (id, scopes) => change(id, { scopes }),
     revoke: async (id) => {
       await send(nodePath(id), { method: "DELETE" })
+    },
+    remove: async (id) => {
+      await send(`${nodePath(id)}/remove`, { method: "POST" })
     },
     renameHub: async (label) => {
       const renamed = await signed(HUB_PATH, {
