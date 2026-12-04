@@ -47,6 +47,10 @@ export const CANCEL_NOTES = "Cancel"
 export const LARGER_NOTES = "Larger notes"
 export const SMALLER_NOTES = "Smaller notes"
 export const NOTES_NOT_SAVED = "Could not save the notes"
+export const NOTES_MOVED = "These notes changed since you started editing them."
+export const USE_THEIR_NOTES = "Use theirs"
+export const SAVE_MY_NOTES = "Save mine"
+export const NOTES_TOO_LONG_TO_SHOW = "These notes are too long to show in full."
 export const FRAME_GONE = "The slide's frame is no longer in the drawing."
 export const START_TIMER = "Start timer"
 export const PAUSE_TIMER = "Pause timer"
@@ -70,6 +74,16 @@ export const TALK_INK_FULL = "This talk holds all the ink it can. Clear a slide 
 
 const INK_COLOR_NAMES = { red: "Red", blue: "Blue", green: "Green", yellow: "Yellow" } as const
 const INK_NAMES = { light: "Black", dark: "White" } as const
+
+/** Why Present leaves a drawing file as it is: `reason`, what the file is now. */
+export function notChanged(reason: string): string {
+  return `The drawing was left as it is because ${reason}.`
+}
+
+/** Why Present leaves a drawing file as it is: once changed, `reason`, so it would no longer open here. */
+export function changeRefused(reason: string): string {
+  return `The drawing was left as it is. With this change, ${reason}, so it would no longer open here.`
+}
 
 /** Why a stroke is not drawn: the slide holds `strokes` already. */
 export function inkFull(strokes: number): string {

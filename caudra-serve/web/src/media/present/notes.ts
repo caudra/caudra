@@ -1,10 +1,12 @@
 import { byteLength } from "@/composer/draft"
 import { DRAWING_LIMITS } from "@/drawing/limits"
+import { MAX_STEP } from "@/drawing/slide-limits"
 import { isFields, type Fields } from "@/drawing/restore"
 import { saveConflict } from "@/media/sheet"
 import { STEP_MARKER } from "../drawing-print"
 import type { WriteDrawing } from "../drawing-saver"
-import { FRAME_GONE } from "../drawing-words"
+import { NOTES_MOVED } from "../drawing-words"
+import { changedFrame, DeckRefusal, type DeckChange } from "./change"
 
 /** Where a notes segment stands against the step Present shows: it belongs to a step already passed,
  * to the step shown, or to one still to come. */
@@ -15,14 +17,19 @@ export const NOTES_FONT = { least: 12, most: 40, initial: 18, by: 2 } as const
 export const NOTES_FONT_KEY = "caudra-present-notes-font"
 /** The most bytes a slide's notes hold, as the `drawing` module bounds any text. */
 export const MAX_NOTES_BYTES = DRAWING_LIMITS.textBytes
-const JSON_INDENT = 2
+/** The most parts between `[step]` markers the presenter's view shows. */
+const MAX_SHOWN_SEGMENTS = MAX_STEP + 1
 /** The bound of the random `versionNonce` Excalidraw gives a changed element. */
 const NONCE_BOUND = 2 ** 31
 
 /** The parts of `notes` between `[step]` markers: part k belongs to step k, part 0 to the slide
- * before any step. */
-export function noteSegments(notes: string): string[] {
-  return notes.split(STEP_MARKER)
+ * before any step. Notes past the bytes a slide's notes hold, or past the steps a slide has, are
+ * left out, and `cut` says so. */
+export function noteSegments(notes: string): { segments: string[]; cut: boolean } {
+  const kept = notes.length > MAX_NOTES_BYTES ? notes.slice(0, MAX_NOTES_BYTES) : notes
+  const segments = kept.split(STEP_MARKER, MAX_SHOWN_SEGMENTS + 1)
+  const cut = kept !== notes || segments.length > MAX_SHOWN_SEGMENTS
+  return { segments: segments.slice(0, MAX_SHOWN_SEGMENTS), cut }
 }
 
 export function segmentState(segment: number, step: number): SegmentState {
@@ -53,16 +60,32 @@ export function withNotes(customData: unknown, notes: string): Fields {
   return { ...custom, slide: notes.trim() === "" ? settings : { ...settings, notes } }
 }
 
+/** The notes of a frame `element`, empty when it holds none. */
+export function notesOf(element: Fields): string {
+  const slide = isFields(element.customData) ? element.customData.slide : undefined
+  return isFields(slide) && typeof slide.notes === "string" ? slide.notes : ""
+}
+
+/** The notes of a frame changed since the presenter started to edit them: `notes` are those it holds now. */
+export class NotesMoved extends DeckRefusal {
+  readonly notes: string
+
+  constructor(notes: string) {
+    super(NOTES_MOVED)
+    this.notes = notes
+  }
+}
+
 /** The drawing file `text` with the notes of the frame `frame` set to `notes`, the frame at its next
- * version as an editor would leave it, or null when the file holds no such frame. */
-export function fileWithNotes(text: string, frame: string, notes: string, now = Date.now(), nonce = Math.floor(Math.random() * NONCE_BOUND)): string | null {
-  const file: unknown = JSON.parse(text)
-  if (!isFields(file) || !Array.isArray(file.elements)) return null
-  const index = file.elements.findIndex((element) => isFields(element) && element.id === frame && !element.isDeleted)
-  if (index < 0) return null
-  const element = file.elements[index] as Fields
-  const elements = file.elements.with(index, { ...element, customData: withNotes(element.customData, notes), version: (typeof element.version === "number" ? element.version : 0) + 1, versionNonce: nonce, updated: now })
-  return JSON.stringify({ ...file, elements }, null, JSON_INDENT)
+ * version as an editor would leave it, as `changedFrame` writes it. Throws `NotesMoved` when the frame
+ * no longer holds the notes `base` the edit started from. */
+export function fileWithNotes(text: string, frame: string, notes: string, base: string, now = Date.now(), nonce = Math.floor(Math.random() * NONCE_BOUND)): string {
+  return changedFrame(text, frame, (elements, index) => {
+    const element = elements[index]!
+    const current = notesOf(element)
+    if (current !== base) throw new NotesMoved(current)
+    return elements.with(index, { ...element, customData: withNotes(element.customData, notes), version: (typeof element.version === "number" ? element.version : 0) + 1, versionNonce: nonce, updated: now })
+  })
 }
 
 /** A version of a drawing file: its text and its hash. */
@@ -71,18 +94,11 @@ export interface FileVersion {
   hash: string
 }
 
-/** A change to the text of a drawing file, or null when the file no longer holds the slide it
- * changes. */
-export type DeckChange = (text: string) => string | null
-
 /** Writes `change` of the version of the drawing file `file` holds over that version. When the file
  * changed since, makes the change once more to the version `latest` reads, so it joins whatever else
- * changed. Answers the hash of the file written. */
+ * changed, unless the change refuses that version. Answers the hash of the file written. */
 export async function writeChange(file: FileVersion, change: DeckChange, write: WriteDrawing, latest: () => Promise<FileVersion>): Promise<string> {
-  const written = (version: FileVersion) => {
-    const text = change(version.text)
-    return text === null ? Promise.reject(new Error(FRAME_GONE)) : write(text, version.hash)
-  }
+  const written = async (version: FileVersion) => write(change(version.text), version.hash)
   try {
     return await written(file)
   } catch (error) {

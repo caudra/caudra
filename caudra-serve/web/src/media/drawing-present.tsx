@@ -40,6 +40,7 @@ import {
   typedSlide,
 } from "./drawing-words"
 import { openAudience, type AudienceOpened, type AudienceWindow } from "./present/audience"
+import type { DeckChange } from "./present/change"
 import { GoTo } from "./present/goto"
 import { KeyHelp } from "./present/help"
 import { fileWithInk } from "./present/ink"
@@ -49,7 +50,7 @@ import { activatesControl, commandOf, isDigit, overviewMove, releaseClicked, typ
 import { LaserDot } from "./present/laser"
 import type { PresentRole } from "./present/link"
 import { FIRST, jumpTo, locate, nextStep, pictureStep, placed, previousStep, slideAway, type Place, type Position } from "./present/navigation"
-import { fileWithNotes, type DeckChange } from "./present/notes"
+import { fileWithNotes } from "./present/notes"
 import { Overview, overviewColumns } from "./present/overview"
 import { NearSlide, SlideImage } from "./present/picture"
 import { Presenter } from "./present/presenter"
@@ -462,7 +463,7 @@ export function DrawingPresent({
 
   const audienceView = role === "audience"
   const forward = (command: Command) => toPresenter.current?.(command)
-  const saveNotes = changeDeck && ((frame: string, notes: string) => changeDeck((text) => fileWithNotes(text, frame, notes)))
+  const saveNotes = changeDeck && ((frame: string, notes: string, base: string) => changeDeck((text) => fileWithNotes(text, frame, notes, base)))
   /** Puts the ink over the slide shown into the drawing, each stroke from the step it was drawn at,
    * and drops it from the ink layer once the picture of the changed drawing shows. */
   const keepInk =

@@ -3,6 +3,7 @@ import { expect, test } from "bun:test"
 import { openDrawing } from "@/drawing/scene"
 import { slidesOf, stepOf } from "@/drawing/slides"
 import { isFields, type Fields } from "@/drawing/restore"
+import { FRAME_GONE } from "../drawing-words"
 import { cleared, EMPTY_PAGE, erased, ERASER_RADIUS, eraserSteps, fileWithInk, forgotten, freedrawOf, INK_WIDTH, isStroke, MAX_PAGE_STROKES, MAX_STROKE_POINTS, redone, strokePath, takesPoint, touches, undone, withStroke, type InkPage, type Stroke } from "./ink"
 
 const WIDE = 2
@@ -107,7 +108,7 @@ test("a stroke kept on a slide is a freehand element in its frame, in scene unit
 test("ink kept on a slide goes on top of the drawing where its frame is now, shows from the step each stroke was drawn at, and the drawing still opens whole", () => {
   const moved = { ...frame, x: 1_000 }
   const drawnAt = new Map([["a", 1], ["b", 0]])
-  const text = fileWithInk(fileOf(moved), "f", [stroke("a", [0, 0, 1, 1]), stroke("b", [0.5, 0.5])], ({ id }) => drawnAt.get(id)!, NOW)!
+  const text = fileWithInk(fileOf(moved), "f", [stroke("a", [0, 0, 1, 1]), stroke("b", [0.5, 0.5])], ({ id }) => drawnAt.get(id)!, NOW)
   const elements = (JSON.parse(text) as { elements: Fields[] }).elements
   expect(elements.map(({ type, x, frameId }) => [type, x, frameId ?? null])).toEqual([
     ["frame", 1_000, null],
@@ -125,5 +126,6 @@ test("ink kept on a slide goes on top of the drawing where its frame is now, sho
 })
 
 test("ink is not kept on a slide whose frame the file no longer holds", () => {
-  expect([fileWithInk(fileOf(), "f", [stroke("a", [0, 0])], () => 0), fileWithInk(fileOf({ ...frame, isDeleted: true }), "f", [stroke("a", [0, 0])], () => 0)]).toEqual([null, null])
+  expect(() => fileWithInk(fileOf(), "f", [stroke("a", [0, 0])], () => 0)).toThrow(FRAME_GONE)
+  expect(() => fileWithInk(fileOf({ ...frame, isDeleted: true }), "f", [stroke("a", [0, 0])], () => 0)).toThrow(FRAME_GONE)
 })

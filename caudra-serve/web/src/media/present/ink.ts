@@ -1,6 +1,7 @@
 import { DRAWING_LIMITS } from "@/drawing/limits"
 import { boxOf, isFields, type Box, type Fields } from "@/drawing/restore"
 import { randomId } from "@/lib/random-id"
+import { changedFrame } from "./change"
 
 export const INK_TOOLS = ["pen", "highlighter"] as const
 export const INK_COLORS = ["red", "blue", "green", "yellow", "ink"] as const
@@ -35,7 +36,6 @@ const KEPT_PRECISION = 100
 const PATH_PRECISION = 1e5
 const SEED_BOUND = 2 ** 31
 const STROKE_ID_LENGTH = 64
-const JSON_INDENT = 2
 
 export type InkTool = (typeof INK_TOOLS)[number]
 export type InkColor = (typeof INK_COLORS)[number]
@@ -218,14 +218,12 @@ export function freedrawOf(stroke: Stroke, box: Pick<Box, "left" | "top" | "widt
 
 /** The drawing file `text` with `strokes`, drawn over the slide of the frame `frame`, added on top as
  * freehand elements in that frame where the file has it now, each shown from the step `stepOf` says
- * it was drawn at, or null when the file holds no live frame `frame`. */
-export function fileWithInk(text: string, frame: string, strokes: readonly Stroke[], stepOf: (stroke: Stroke) => number, now = Date.now()): string | null {
-  const file: unknown = JSON.parse(text)
-  if (!isFields(file) || !Array.isArray(file.elements)) return null
-  const holder = file.elements.find((element): element is Fields => isFields(element) && element.id === frame && !element.isDeleted)
-  if (holder === undefined) return null
-  const box = boxOf(holder)
-  return JSON.stringify({ ...file, elements: [...file.elements, ...strokes.map((stroke) => freedrawOf(stroke, box, frame, stepOf(stroke), now))] }, null, JSON_INDENT)
+ * it was drawn at, as `changedFrame` writes it. */
+export function fileWithInk(text: string, frame: string, strokes: readonly Stroke[], stepOf: (stroke: Stroke) => number, now = Date.now()): string {
+  return changedFrame(text, frame, (elements, index) => {
+    const box = boxOf(elements[index]!)
+    return [...elements, ...strokes.map((stroke) => freedrawOf(stroke, box, frame, stepOf(stroke), now))]
+  })
 }
 
 function round(value: number): number {

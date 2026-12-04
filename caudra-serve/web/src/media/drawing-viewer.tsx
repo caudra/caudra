@@ -31,7 +31,8 @@ import { deckOf, DrawingPresent, type Talk } from "./drawing-present"
 import type { Place } from "./present/navigation"
 import { linkedPlace, NOT_PRESENTING, presentSearch } from "./present/link"
 import { deckKey, rememberedPlace, rememberPlace } from "./present/memory"
-import { writeChange, type DeckChange } from "./present/notes"
+import type { DeckChange } from "./present/change"
+import { writeChange } from "./present/notes"
 import type { Slide } from "@/drawing/slides"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
 import { DrawingSaver, keptDrawings, type SaveState, type Unsaved } from "./drawing-saver"
@@ -452,14 +453,17 @@ export default function DrawingViewer({
         }
       : undefined
   /** Writes `change` of the file once it holds every edit the editor made, then reads the file anew,
-   * so Present and the editor show the change. */
+   * so Present and the editor show the change, or what changed instead when the change was refused. */
   const changeDeck = async (change: DeckChange) => {
     const shown = await savedFile()
     if (source === null || !shown) return
     const where = target()
     const write = async (text: string, base: string) => (await writeFileBytes(source, where, encoded(text), base, mediaRequest)).hash
-    await writeChange(shown, change, write, () => readDrawing(item, where, mediaRequest))
-    await readAnew()
+    try {
+      await writeChange(shown, change, write, () => readDrawing(item, where, mediaRequest))
+    } finally {
+      await readAnew()
+    }
   }
   const deckEditable = editable && source !== null && drawing !== null && !unopened
   useEffect(() => {

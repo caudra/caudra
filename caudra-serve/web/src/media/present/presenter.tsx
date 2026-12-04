@@ -1,63 +1,29 @@
-import { Component, useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react"
-import { AArrowDownIcon, AArrowUpIcon, PauseIcon, PencilIcon, PlayIcon, RotateCcwIcon } from "lucide-react"
-import { toast } from "sonner"
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react"
+import { PauseIcon, PlayIcon, RotateCcwIcon } from "lucide-react"
 
-import { Markdown } from "#web/chat/markdown"
-import { Textarea } from "#web/components/ui/textarea"
 import type { Fields } from "@/drawing/restore"
 import type { Slide } from "@/drawing/slides"
-import { mediaError } from "../client"
 import type { PictureOptions } from "../drawing-render"
-import {
-  audienceBlank,
-  CANCEL_NOTES,
-  COUNTDOWN_MINUTES,
-  EDIT_NOTES,
-  END_OF_DECK,
-  LARGER_NOTES,
-  NO_NOTES,
-  NOTES,
-  NOTES_NOT_SAVED,
-  notesTooLong,
-  PACE,
-  PAUSE_TIMER,
-  RESET_TIMER,
-  SAVE_NOTES,
-  SAVING_NOTES,
-  slidePosition,
-  SMALLER_NOTES,
-  START_TIMER,
-  STEP_SCRUBBER,
-  stepMarker,
-  stepPosition,
-  UP_NEXT,
-  WALL_CLOCK,
-} from "../drawing-words"
+import { audienceBlank, COUNTDOWN_MINUTES, END_OF_DECK, PACE, PAUSE_TIMER, RESET_TIMER, slidePosition, START_TIMER, STEP_SCRUBBER, stepPosition, UP_NEXT, WALL_CLOCK } from "../drawing-words"
 import { LaserDot, SHOWN_PICTURE } from "./laser"
 import { following, pictureStep, type Position } from "./navigation"
-import { MAX_NOTES_BYTES, NOTES_FONT_KEY, notesFit, notesFontStep, noteSegments, segmentState, storedNotesFont, type SegmentState } from "./notes"
 import { SlideImage } from "./picture"
+import { SlideNotes, useNoteDrafts, type SaveNotes } from "./slide-notes"
 import { slidePoint, type Blank, type SlidePoint } from "./sync"
 import { clockText, elapsed, paceOf, paused, reset, running, started, type Pace, type TimerState } from "./timer"
-import { reducedMotion } from "./transition"
 
 const TICK_MS = 1_000
 const MINUTE_MS = 60_000
 /** The longest countdown the presenter sets, in minutes. */
 const MAX_MINUTES = 600
 const ACTION = "media-action text-white"
-const SEGMENT_STYLE: Record<SegmentState, string> = {
-  past: "opacity-50",
-  current: "rounded bg-white/10 ring-1 ring-white/40",
-  future: "",
-}
 const PACE_STYLE: Record<Pace, string> = { on: "bg-green-500", behind: "bg-amber-500", late: "bg-red-500" }
 const CLOCK: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" }
 
 /** The presenter's view of a talk: the slide at `at` with the laser the presenter points through
  * `point` and the `ink` layer over it, what comes next, the slide's notes with the part for the step
  * shown marked, the timer, the time of day, and a scrubber over the slide's steps. With `saveNotes`
- * the notes edit in place. */
+ * the notes edit in place, and a draft stays with its slide while the talk moves. */
 export function Presenter({
   file,
   slides,
@@ -87,12 +53,13 @@ export function Presenter({
   point: (cursor: SlidePoint | null) => void
   blank: Blank | null
   ink: ReactNode
-  saveNotes?: (frame: string, notes: string) => Promise<void>
+  saveNotes?: SaveNotes
 }) {
   const slide = slides[at.slide]!
   const steps = stepsAt(at.slide)
   const next = following(at, slides.length, stepsAt)
   const pointing = useRef(false)
+  const drafts = useNoteDrafts(saveNotes)
 
   const aim = (event: PointerEvent<HTMLElement>) => {
     const picture = event.currentTarget.querySelector(SHOWN_PICTURE)
@@ -141,7 +108,7 @@ export function Presenter({
             )}
           </div>
         </div>
-        <SlideNotes key={slide.id} slide={slide} step={at.step} steps={steps} jump={(step) => go({ slide: at.slide, step })} save={saveNotes} />
+        <SlideNotes key={slide.id} slide={slide} step={at.step} steps={steps} jump={(step) => go({ slide: at.slide, step })} drafts={drafts} />
       </div>
     </div>
   )
@@ -206,131 +173,4 @@ function TalkBar({ at, count, steps, go, timer, setTimer }: { at: Position; coun
       )}
     </div>
   )
-}
-
-/** The notes of `slide`, a part for each step, which marks the part for the step shown and jumps to
- * a part's step on a double click or its chip. With `save` an Edit button turns them into text to
- * change, which Escape leaves as they were. */
-function SlideNotes({ slide, step, steps, jump, save }: { slide: Slide; step: number; steps: number; jump: (step: number) => void; save?: (frame: string, notes: string) => Promise<void> }) {
-  const notes = slide.notes ?? ""
-  const segments = noteSegments(notes)
-  const shown = Math.min(step, segments.length - 1)
-  const [size, setSize] = useState(() => storedNotesFont(localStorage))
-  const [draft, setDraft] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
-  const current = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    current.current?.scrollIntoView({ block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" })
-  }, [shown, draft === null])
-
-  const resize = (by: 1 | -1) => {
-    const next = notesFontStep(size, by)
-    setSize(next)
-    try {
-      localStorage.setItem(NOTES_FONT_KEY, String(next))
-    } catch {
-      // Private browsing and full storage only lose the size the next Present starts at.
-    }
-  }
-  const store = (frame: string, text: string) => {
-    if (!save) return
-    setSaving(true)
-    save(frame, text)
-      .then(() => setDraft(null))
-      .catch((error: unknown) => toast.error(NOTES_NOT_SAVED, { description: mediaError(error) }))
-      .finally(() => setSaving(false))
-  }
-  const fits = draft === null || notesFit(draft)
-
-  return (
-    <section aria-label={NOTES} className="flex min-h-0 flex-[2] flex-col gap-1 md:max-w-[40%]" data-testid="slide-notes">
-      <div className="flex shrink-0 items-center gap-1">
-        <span className="flex-1 text-xs opacity-70">{NOTES}</span>
-        <button type="button" className={ACTION} onClick={() => resize(-1)} aria-label={SMALLER_NOTES} title={SMALLER_NOTES}>
-          <AArrowDownIcon className="size-4" />
-        </button>
-        <button type="button" className={ACTION} onClick={() => resize(1)} aria-label={LARGER_NOTES} title={LARGER_NOTES}>
-          <AArrowUpIcon className="size-4" />
-        </button>
-        {save && draft === null && (
-          <button type="button" className={ACTION} onClick={() => setDraft(notes)}>
-            <PencilIcon className="size-4" />
-            {EDIT_NOTES}
-          </button>
-        )}
-        {draft !== null && (
-          <>
-            <button type="button" className={ACTION} disabled={saving} onClick={() => setDraft(null)}>
-              {CANCEL_NOTES}
-            </button>
-            <button type="button" className={ACTION} disabled={saving || !fits} onClick={() => store(slide.id, draft)}>
-              {saving ? SAVING_NOTES : SAVE_NOTES}
-            </button>
-          </>
-        )}
-      </div>
-      {!fits && (
-        <p className="text-xs text-red-400" role="alert">
-          {notesTooLong(MAX_NOTES_BYTES)}
-        </p>
-      )}
-      {draft !== null ? (
-        <Textarea
-          aria-label={NOTES}
-          className="min-h-0 flex-1 resize-none border-white/30 p-2 font-mono select-text field-sizing-fixed dark:bg-transparent"
-          style={{ fontSize: size }}
-          value={draft}
-          autoFocus
-          readOnly={saving}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== "Escape" || saving) return
-            event.preventDefault()
-            setDraft(null)
-          }}
-        />
-      ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto pr-1 select-text" style={{ fontSize: size }}>
-          {notes.trim() === "" ? (
-            <p className="opacity-70">{NO_NOTES}</p>
-          ) : (
-            segments.map((text, index) => (
-              <div
-                key={index}
-                ref={index === shown ? current : undefined}
-                className={`p-1 motion-safe:transition-opacity ${SEGMENT_STYLE[segmentState(index, shown)]}`}
-                data-testid="notes-segment"
-                data-state={segmentState(index, shown)}
-                onDoubleClick={() => jump(Math.min(index, steps))}
-              >
-                {index > 0 && (
-                  <button type="button" className="rounded-full border border-white/40 px-2 text-xs" onClick={() => jump(Math.min(index, steps))}>
-                    {stepMarker(index)}
-                  </button>
-                )}
-                {text.trim() !== "" && (
-                  <PlainOnFailure text={text}>
-                    <Markdown text={text} />
-                  </PlainOnFailure>
-                )}
-              </div>
-            ))
-          )}
-        </div>
-      )}
-    </section>
-  )
-}
-
-/** Shows `text` as it is when the Markdown of it fails to render. */
-class PlainOnFailure extends Component<{ text: string; children: ReactNode }, { failed: boolean }> {
-  state = { failed: false }
-
-  static getDerivedStateFromError() {
-    return { failed: true }
-  }
-
-  render() {
-    return this.state.failed ? <p className="whitespace-pre-wrap">{this.props.text}</p> : this.props.children
-  }
 }

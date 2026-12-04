@@ -4,9 +4,10 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { resetShownDrawings } from "#web/test/excalidraw"
 import { deckOf, DrawingPresent, type Talk } from "../drawing-present"
-import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, GO_TO_SLIDE, KEEP_INK, KEEPING_INK, PRESENTER, SAVE_NOTES, SLIDES, STEP_SCRUBBER, stepMarker, stepPosition, STYLUS_DRAWS } from "../drawing-words"
+import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, GO_TO_SLIDE, KEEP_INK, KEEPING_INK, NOTES_MOVED, PRESENTER, SAVE_MY_NOTES, SAVE_NOTES, SLIDES, STEP_SCRUBBER, stepMarker, stepPosition, STYLUS_DRAWS } from "../drawing-words"
 import { images } from "../image-store"
-import { NOTES_FONT_KEY, type DeckChange } from "./notes"
+import type { DeckChange } from "./change"
+import { NOTES_FONT_KEY } from "./notes"
 import type { Stroke } from "./ink"
 import { channelName, type PageInk, type PresentState, type SyncMessage } from "./sync"
 import { STOPPED } from "./timer"
@@ -209,7 +210,7 @@ test("Open audience window brings the audience's window forward while it is open
 })
 
 /** The notes of each frame of the file once `change` changed it. */
-const notesAfter = (change: DeckChange) => (JSON.parse(change(FILE_TEXT)!) as { elements: { id: string; customData?: { slide?: { notes?: string } } }[] }).elements.flatMap(({ id, customData }) => (customData?.slide?.notes ? [[id, customData.slide.notes]] : []))
+const notesAfter = (change: DeckChange, text = FILE_TEXT) => (JSON.parse(change(text)) as { elements: { id: string; customData?: { slide?: { notes?: string } } }[] }).elements.flatMap(({ id, customData }) => (customData?.slide?.notes ? [[id, customData.slide.notes]] : []))
 
 test("notes edit in place and save through changeDeck, and Escape leaves the edit without leaving Present", async () => {
   const saved: string[][][] = []
@@ -228,6 +229,40 @@ test("notes edit in place and save through changeDeck, and Escape leaves the edi
   await press("ArrowRight", document.querySelector("textarea")!)
   await press("Escape", document.querySelector("textarea")!)
   expect([document.querySelector("textarea"), segments()[0], closed.count]).toEqual([null, "current", 0])
+})
+
+async function typeNotes(text: string) {
+  const area = document.querySelector("textarea")!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(area, text)
+    area.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+test("a draft of notes stays with its slide while the audience's keys move the talk away and back", async () => {
+  const audience = onChannel()
+  await show({ talk: talkAs("presenter"), changeDeck: async () => {} })
+  const { presenter } = audience.states()[0]!
+  await act(async () => button(EDIT_NOTES)!.click())
+  await typeNotes("Draft")
+  await audience.send({ type: "command", command: "next-slide", presenter })
+  expect(document.querySelector("textarea")).toBeNull()
+  await audience.send({ type: "command", command: "previous-slide", presenter })
+  expect(document.querySelector("textarea")?.value).toBe("Draft")
+})
+
+test("notes someone changed while the presenter edited them are not saved over until the presenter says so", async () => {
+  const theirs = FILE_TEXT.replace("Open with the goal.", "Their notes.")
+  const saved: string[][][] = []
+  await show({ talk: talkAs("presenter"), changeDeck: async (change) => void saved.push(notesAfter(change, theirs)) })
+  await act(async () => button(EDIT_NOTES)!.click())
+  await typeNotes("Mine")
+  await act(async () => button(SAVE_NOTES)!.click())
+  await settle()
+  expect([saved, testId("notes-moved")?.textContent?.includes(NOTES_MOVED)]).toEqual([[], true])
+  await act(async () => button(SAVE_MY_NOTES)!.click())
+  await settle()
+  expect([saved, testId("notes-moved"), document.querySelector("textarea")]).toEqual([[[["s0", "Mine"]]], null, null])
 })
 
 test("notes do not edit where Present cannot save them", async () => {
