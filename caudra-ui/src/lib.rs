@@ -30,7 +30,6 @@ mod pointer;
 mod provenance;
 mod render_worker;
 pub mod repaint;
-pub mod sandbox;
 mod selection;
 pub mod splash;
 mod theme;
@@ -364,15 +363,6 @@ pub enum RunOutcome {
         focused: usize,
         request: WorktreeRequest,
     },
-    Sandbox {
-        tabs: Vec<SessionTab>,
-        attachment: sandbox::SandboxAttachment,
-    },
-    SandboxControl {
-        tabs: Vec<SessionTab>,
-        focused: usize,
-        control: sandbox::SandboxControl,
-    },
 }
 
 /// Paints the themed, empty screen the loading card sits on before the event
@@ -474,19 +464,6 @@ fn finish_run(report: ShutdownReport, default_mode: StoredMode) -> RunOutcome {
             };
         }
         None => {}
-    }
-    if let Some(attachment) = report.sandbox {
-        return RunOutcome::Sandbox {
-            tabs: report.tabs,
-            attachment,
-        };
-    }
-    if let Some(control) = report.sandbox_control {
-        return RunOutcome::SandboxControl {
-            tabs: report.tabs,
-            focused: report.focused,
-            control,
-        };
     }
     match report.exit {
         components::ExitRequest::Reload => RunOutcome::Reload {

@@ -194,11 +194,7 @@ fn runtime_resolver(
     Arc::new(
         move |cwd: PathBuf, stored: Option<StoredWorkspaceBinding>| {
             let resolve = || -> Result<AcpRuntime> {
-                let mut selection = selection.clone();
                 startup.features.require_source(stored.as_ref())?;
-                if let Some(binding) = &stored {
-                    super::sandbox::recover_binding_source(&mut selection, &storage, binding)?;
-                }
                 let registry = Arc::new(ToolRegistry::default());
                 let runtime = Arc::new(WorkcellRuntime::initialize_session(
                     &selection,

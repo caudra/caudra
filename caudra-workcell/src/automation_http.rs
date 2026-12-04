@@ -1,8 +1,8 @@
 //! The [`HttpClient`] behind automations' `http()`. Workcell's bounded client sends each request
 //! once, follows only same-origin redirects, and checks every hop against the public-internet
 //! policy, or a private-network one when the session allows it. Requests run on a runtime of their
-//! own that serves every session for the life of the process, so remote and sandboxed sessions
-//! send theirs from this machine too.
+//! own that serves every session for the life of the process, so remote sessions send theirs
+//! from this machine too.
 
 use std::future::{Future, ready};
 use std::pin::Pin;

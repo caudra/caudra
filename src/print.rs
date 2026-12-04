@@ -416,7 +416,7 @@ pub fn run(
         prompt_profiles,
         excluded_tools: vec![QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME],
         mcp_handle,
-        // `cwd` is the sandbox's path once a remote environment exists, so the
+        // `cwd` is the remote Workcell's path once a remote environment exists, so the
         // host checkout has to be named separately.
         host_cwd: remote_environment
             .is_some()

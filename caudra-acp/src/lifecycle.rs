@@ -368,7 +368,7 @@ pub(crate) struct StartContext {
 }
 
 impl StartContext {
-    /// The sandbox workspace the tab hands over, the only one the session may run in.
+    /// The remote workspace the tab hands over, the only one the session may run in.
     fn tab_workspace(&self) -> Option<&TabWorkspace> {
         self.tab.as_ref().and_then(|tab| tab.workspace.as_ref())
     }
@@ -1758,7 +1758,7 @@ fn interactive_params(
         workspace_session: runtime.workspace_session.clone(),
         remote_project_context: runtime.remote_project_context.clone(),
         // An editor launches ACP from a directory that need not be the project
-        // the sandbox holds, so only a tab's own workspace names a host overlay.
+        // the remote workspace holds, so only a tab's own workspace names a host overlay.
         host_cwd: ctx
             .tab_workspace()
             .map(|workspace| workspace.host_cwd.clone()),
@@ -1937,7 +1937,6 @@ async fn resolve_runtime(
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::id::SandboxId;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use agent_client_protocol_schema::v1::ErrorCode;
@@ -1959,7 +1958,7 @@ mod tests {
         TestServer, caller, history_items, logged, state_dir,
     };
 
-    const SANDBOX_ANCHOR: &str = "https://sandbox.test";
+    const REMOTE_ANCHOR: &str = "https://workcell.test";
     const GONE_DIRECTORY: &str = "gone";
     const NO_RUNTIME: &str = "this test resolves no runtime";
     const REMOTE_CWD: &str = "/workspace";
@@ -1973,24 +1972,22 @@ mod tests {
     const EXECUTOR_HELD: &str = "a runtime stopping must not hold up the executor";
     const LEASE_FREED_EARLY: &str = "a session must keep its lease until its runtime has stopped";
 
-    fn sandbox_binding() -> StoredWorkspaceBinding {
+    fn remote_binding() -> StoredWorkspaceBinding {
         let local = StoredWorkspaceBinding::local_from_cwd(".");
         serde_json::from_str::<StoredWorkspaceBinding>(
             &serde_json::to_string(&local)
                 .unwrap()
-                .replace(local.trust_anchor().as_str(), SANDBOX_ANCHOR),
+                .replace(local.trust_anchor().as_str(), REMOTE_ANCHOR),
         )
-        .unwrap()
-        .with_sandbox_record(SandboxId::generate())
         .unwrap()
     }
 
-    #[test_case(false; "fresh_server_restores_sandbox_provenance")]
+    #[test_case(false; "fresh_server_restores_remote_provenance")]
     #[test_case(true; "mismatched_runtime_is_refused")]
     fn runtime_resolver_precedes_restore_identity_validation(mismatch: bool) {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().join("state"));
-        let remote = sandbox_binding();
+        let remote = remote_binding();
         let mut session =
             caudra_agent::StoredSession::new_with_workspace(OFFLINE_SPEC, ".", remote.clone());
         session.save(&storage).unwrap();
@@ -2053,11 +2050,11 @@ mod tests {
     #[test_case(false, false ; "local_new_is_refused")]
     #[test_case(false, true ; "local_restore_is_refused")]
     #[test_case(true, false ; "remote_new_is_resolved")]
-    #[test_case(true, true ; "remote_sandbox_restore_is_resolved")]
+    #[test_case(true, true ; "remote_restore_is_resolved")]
     fn a_local_directory_that_is_gone_refuses_only_a_local_runtime(remote: bool, restoring: bool) {
         let temp = TempDir::new().unwrap();
         let gone = temp.path().join(GONE_DIRECTORY);
-        let stored = (remote && restoring).then(sandbox_binding);
+        let stored = (remote && restoring).then(remote_binding);
         let binding = stored.clone();
         let resolver: AcpRuntimeResolver = Arc::new(move |_, _| {
             Ok(AcpRuntime {
@@ -2093,8 +2090,8 @@ mod tests {
     /// directory, and any other says why it failed.
     #[test_case(false, true ; "local_in_a_directory_that_is_gone_names_it")]
     #[test_case(false, false ; "local_in_a_directory_says_why")]
-    #[test_case(true, true ; "sandbox_with_a_local_directory_that_is_gone_says_why")]
-    fn a_failed_resolution_names_a_local_directory_that_is_gone(sandbox: bool, gone: bool) {
+    #[test_case(true, true ; "remote_with_a_local_directory_that_is_gone_says_why")]
+    fn a_failed_resolution_names_a_local_directory_that_is_gone(remote: bool, gone: bool) {
         let temp = TempDir::new().unwrap();
         let cwd = if gone {
             temp.path().join(GONE_DIRECTORY)
@@ -2106,14 +2103,14 @@ mod tests {
         let result = smol::block_on(resolve_runtime(
             &resolver,
             cwd.clone(),
-            sandbox.then(sandbox_binding),
-            sandbox,
+            remote.then(remote_binding),
+            remote,
             None,
             &mut None,
         ));
 
         let refusal = format!("the directory {} {NO_DIRECTORY}", cwd.display());
-        let expected = if gone && !sandbox {
+        let expected = if gone && !remote {
             refusal.as_str()
         } else {
             NO_RUNTIME

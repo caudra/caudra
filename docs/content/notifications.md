@@ -50,8 +50,7 @@ not acknowledge them.
 `blocked` means you must act: a permission, question, plan approval, or held
 [peer messages](/docs/messaging/#find-peers-and-review-messages) waiting for you. An open login picker is
 `blocked` with kind `auth`. While Caudra waits on its own work, such as saving
-a permission choice, acknowledging a sandbox, or transferring files, the status
-is `working`. Herdr and Orca read the same status.
+a permission choice, the status is `working`. Herdr and Orca read the same status.
 
 While [autopilot](/docs/autopilot/) decides a prompt, question, or plan for
 you, the pane reads as `working`. When autopilot leaves one to you, the pane

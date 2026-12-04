@@ -636,7 +636,7 @@ mod tests {
     const HOUR_MS: u64 = 3_600_000;
     const PAGE_BYTES: usize = 10;
     const RELATIVE_DIR: &str = "work/relative";
-    const REMOTE_SOURCE: &str = "https://sandbox.test";
+    const REMOTE_SOURCE: &str = "https://workcell.test";
 
     fn texts(page: &HistoryPage) -> Vec<String> {
         page.hits

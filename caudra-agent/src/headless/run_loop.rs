@@ -8568,12 +8568,12 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Unmessaged {
         Off,
-        Sandboxed,
+        Remote,
     }
 
     #[cfg(unix)]
     #[test_case(Unmessaged::Off ; "with_the_experiment_off")]
-    #[test_case(Unmessaged::Sandboxed ; "in_a_sandbox")]
+    #[test_case(Unmessaged::Remote ; "on_a_remote_host")]
     fn a_session_that_cannot_message_registers_no_peer(unmessaged: Unmessaged) {
         smol::block_on(async {
             let (_directory, host, _cwd) = messaging_host();
@@ -8585,7 +8585,7 @@ mod tests {
                 Unmessaged::Off => {
                     session.features = session.features.without(Feature::AgentMessaging);
                 }
-                Unmessaged::Sandboxed => session.host_cwd = Some(session.project.clone()),
+                Unmessaged::Remote => session.host_cwd = Some(session.project.clone()),
             }
             let handle = session.spawn().await;
             let registered = handle.peer().current().is_some();

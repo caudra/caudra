@@ -7587,7 +7587,7 @@ mod tests {
     const MOVE_UNANSWERED: &str = "a save of a tab's state asked after a move never answered";
 
     #[test]
-    fn a_tab_session_in_a_sandbox_names_its_platform_and_directory_after_a_cd() {
+    fn a_remote_tab_session_names_its_platform_and_directory_after_a_cd() {
         smol::block_on(async {
             let session = tab_session(TabRuntime::default());
             let (workspace, _) = crate::stored_session::tests::remote_workspace(NESTED, "");

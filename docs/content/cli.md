@@ -287,7 +287,6 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `--permission-mode` | no | no | yes |
 | `--include-partial-messages` | no | no | yes |
 | `--workcell-profile` or direct Workcell selectors | yes | yes | yes |
-| `--sandbox`, `--sandbox-resume` | yes | yes | yes |
 
 ### Shared flags (detail)
 
@@ -351,17 +350,6 @@ caudra --workcell-endpoint https://workcell.example/mcp \
 
 These flags are global. A Workcell profile cannot be combined with any direct selector. A fresh run without a selector uses embedded Workcell. Selection errors and remote failures stop the operation without local fallback. See [Remote Workspaces](/docs/remote-workspaces/) for server setup, endpoint restrictions, and resume identity.
 
-### Managed sandbox selection
-
-Managed sandboxes are experimental. These flags need `experimental.sandboxes`, and they work without `experimental.remote_workcell`.
-
-| Flag | Description |
-|------|-------------|
-| `--sandbox <NAME>` | Attach the exact saved sandbox. Never creates a VM implicitly. Conflicts with the `--workcell-*` selectors |
-| `--sandbox-resume` | Explicitly permit cold-boot resume of a paused sandbox selected by `--sandbox` or recovered from session provenance |
-
-These selectors also work with ACP. `--session ID` restores a saved sandbox source before validating the workspace. `--continue` can recover the last sandbox used from the client directory. A fresh run remains local by default. See [Managed Sandboxes](/docs/sandboxes/#configure-and-connect) for setup, ownership and the current release-dependency limitation.
-
 ### Tool name lists
 
 `--allowed-tools` / `--disallowed-tools` accept PascalCase (`FileRead,FileEdit,Shell`) or snake_case (`file_read,file_edit,shell`). Caudra converts PascalCase to snake_case and checks the result against the built-in tool names. Tools that Lua plugins register match by their exact name, and only while plugins run. Unknown names fail with the complete list of valid names.
@@ -422,7 +410,7 @@ set = { AWS_PROFILE = "readonly", AGENT_TOKEN = "{env:CAUDRA_AGENT_TOKEN}" }
 - Only the global file may hold this table. A project `.caudra/caudra.toml` that holds it fails to load.
 - A change applies from the next shell command, with no restart.
 - The commands [pstack's scripts](/docs/code/#pstack-scripts) run, such as `git` and `gh`, get the same environment.
-- The setting applies to local sessions. A [sandbox](/docs/sandboxes/#shell-environment) forwards its guest's own variables instead, and a [remote Workcell](/docs/remote-workspaces/) uses the environment its operator gives the server.
+- The setting applies to local sessions. A [remote Workcell](/docs/remote-workspaces/) uses the environment its operator gives the server.
 
 The `execution_environment` tool lists the forwarded names without their values, so the agent can tell you when a command needs a variable you have not forwarded. When a command needs a token, the agent can ask for it on a private card instead. See [Secrets](/docs/secrets/).
 
@@ -576,19 +564,6 @@ This is fresh destination authorization. It never transfers project-config trust
 
 Unlike CLI `rebind`, the TUI manager's Copy action leaves all source rules active. Revoking a copied source is a separate reviewed action. The CLI's selected-allow retirement behavior is unchanged.
 
-### `caudra sandbox`
-
-Managed sandbox administration needs `experimental.sandboxes`:
-
-```bash
-caudra sandbox doctor --provider local --local
-caudra sandbox create dev --profile rust
-caudra sandbox attach dev
-caudra --sandbox dev
-```
-
-`create` and `attach` verify Workcell and print the saved instance record. `--sandbox` opens the workspace session. The `sandbox` subcommand also provides List, Inspect/Reconcile, Pause, Resume, Extend, Delete, Detach, Cancel create, Acknowledge failure, Network, Images and reviewed Transfer actions. Use the exact [lifecycle commands](/docs/sandboxes/#lifecycle-controls-and-failure-recovery), [image-admin request schema](/docs/sandboxes/#images-and-template-catalog) and [transfer commands and prompts](/docs/sandboxes/#exact-cli-commands-and-prompts). Transfers require explicit file selection and plan consent, with no `--yes` shortcut.
-
 ### `caudra remote`
 
 Inspect or recover the selected remote workspace without running a model:
@@ -601,7 +576,7 @@ caudra --workcell-profile dev remote reconcile
 caudra --workcell-profile dev remote acknowledge OPERATION_ID --accept-possible-effects
 ```
 
-A remote selector is required. `remote` is available when `experimental.sandboxes` or `experimental.remote_workcell` is on, and the selector needs its own feature: `--sandbox` needs `sandboxes`, and the `--workcell-*` selectors need `remote_workcell`. With no action, `remote` shows status. Pending operations never block tool calls. Acknowledgement clears an operation from the pending report and accepts that it may have had effects or may still be running. It does not cancel, undo, or resend the operation. See [recovery commands](/docs/remote-workspaces/#recovery-commands) for the TUI and SDK forms and the inspection steps to take first.
+A remote selector is required, and `remote` needs `experimental.remote_workcell`. With no action, `remote` shows status. Pending operations never block tool calls. Acknowledgement clears an operation from the pending report and accepts that it may have had effects or may still be running. It does not cancel, undo, or resend the operation. See [recovery commands](/docs/remote-workspaces/#recovery-commands) for the TUI and SDK forms and the inspection steps to take first.
 
 ### `caudra auth`
 
@@ -618,10 +593,6 @@ caudra auth rename <provider> <FROM> <TO>
 caudra auth workcell set <NAME> [--stdin]
 caudra auth workcell list
 caudra auth workcell delete <NAME>
-caudra auth sandbox generate <NAME>
-caudra auth sandbox set <NAME> [--stdin]
-caudra auth sandbox list
-caudra auth sandbox delete <NAME>
 ```
 
 `login` stores credentials under the state directory and can write plan or base URL choices into `providers.toml` (see [Configuration](/docs/configuration/#directory-layout) for the platform path). The picker asks for subscription OAuth or an API key when you choose Anthropic, OpenAI, or xAI. Named Anthropic, OpenAI, and xAI logins default to OAuth. Pass `--method api-key` to store a key instead. Key prompts hide what you type.
@@ -639,8 +610,6 @@ Anthropic OAuth is experimental. The command explains the Anthropic terms limita
 The TUI `/login` command offers the same method choice for Anthropic, OpenAI, and xAI, and starts the GitHub sign-in directly for both Copilot providers. For a provider that has accounts, it asks first whether to add one or sign in again as one of them. `status` distinguishes saved OAuth, saved API keys, saved Copilot tokens with their enterprise host, environment credentials, configured endpoints, and signed-out accounts. A **Decision endpoints** block lists each decision endpoint with its key source and marks the active one with `●`, and an **Embedding endpoints** block does the same for embedding endpoints.
 
 `auth workcell set` reads a bearer token from a hidden terminal prompt, or from stdin with `--stdin`. It stores or replaces a named credential, referenced as `credential:NAME`. `list` shows names and update times without bearer values. Credentials are stored in owner-only local files, without OS-keyring encryption. They are separate from provider login and MCP OAuth credentials. `auth workcell` needs `experimental.remote_workcell`.
-
-`auth sandbox` needs `experimental.sandboxes` and manages lifecycle keys in a separate purpose store, referenced as `sandbox-api:NAME`. `generate` saves a new 256-bit key without printing it. `set` uses a hidden prompt or bounded stdin, and `list` omits secret values. Deleting a credential does not delete sandbox resources. See [sandbox configuration](/docs/sandboxes/#configuration-schema).
 
 ### `caudra models`
 

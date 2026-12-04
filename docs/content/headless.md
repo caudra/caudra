@@ -72,7 +72,7 @@ A session that takes part answers to a [messaging name](/docs/messaging/#messagi
 
 To tell running agents about an event from a script or CI job without starting an agent, use [`caudra message`](/docs/cli/#caudra-message).
 
-The same [inbound policy, same-user trust assumption, and provider exposure](/docs/permissions/#cross-session-messages) apply as in the TUI. Remote Workcell and managed sandbox sessions do not participate.
+The same [inbound policy, same-user trust assumption, and provider exposure](/docs/permissions/#cross-session-messages) apply as in the TUI. Remote Workcell sessions do not participate.
 
 ## SDK / Stream Mode
 
@@ -293,7 +293,7 @@ When `experimental.automations` is off or the runtime failed to start, `automati
 
 `--automation` is refused with `--print`, SDK mode included, so the client arms with [`automation_arm`](#automation-controls). As in the TUI, the `automations:` entries of the session's [system prompt profile](/docs/system-prompts/) arm at launch, and so do scripts that declare `arm: "always"`. Bindings are saved with the session. `--resume <ID>` arms them again, and those with an `armed` trigger fire it with reason `resume`.
 
-Project scripts live in `.caudra/automations/<name>.ts` and user scripts in `~/.config/caudra/automations/`. A session on a remote workspace or a sandbox loads only user scripts. A project script arms only after its content digest has been trusted: take `digest` from its `automation_list` entry and pass it to `automation_trust`. Arming an untrusted script answers with `trust_required`, whose `detail` carries the `name`, `digest`, and `path` to trust. A script that changes on disk gets a new digest and must be trusted again.
+Project scripts live in `.caudra/automations/<name>.ts` and user scripts in `~/.config/caudra/automations/`. A session on a remote workspace loads only user scripts. A project script arms only after its content digest has been trusted: take `digest` from its `automation_list` entry and pass it to `automation_trust`. Arming an untrusted script answers with `trust_required`, whose `detail` carries the `name`, `digest`, and `path` to trust. A script that changes on disk gets a new digest and must be trusted again.
 
 An SDK session reports only the `working` and `idle` statuses, so a `needs_input` trigger has nothing to fire on. An SDK session's automations take no [peer messages](#cross-session-messaging) or group work. A script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `meta.messaging` capabilities, is therefore invalid here. `automation_list` lists it with an `availability` of kind `invalid` and a reason such as `meta.triggers[0]: needs_input is unavailable in SDK sessions`. `automation_validate` returns the same reason as its `report`, with `ok` set to `false`, and `automation_arm` answers with the `invalid` error. A saved binding of such a script stays with the session, and the TUI arms it again when it resumes the session.
 

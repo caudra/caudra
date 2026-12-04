@@ -62,18 +62,6 @@ pub(in super::super) fn finish(
     migrate_plans(connection, root)?;
     migrate_integrations(root)?;
     migrate_changes(root)?;
-    rewrite_file(&root.join("sandboxes/instances.json"), |value| {
-        paths(
-            value,
-            &[
-                ("records/*/id", Kind::Uuid(id::Sandbox::PREFIX)),
-                (
-                    "records/*/workcell_binding/sandbox_record",
-                    Kind::Uuid(id::Sandbox::PREFIX),
-                ),
-            ],
-        )
-    })?;
     migrate_remote_journal(root)?;
     // Lease names are transient lock identities, not data. Never move or unlink a possibly
     // locked inode: the lease catalog removes inactive files, and migration excludes live leases.
@@ -427,9 +415,6 @@ mod tests {
             json!({"holder":old,"client":{"session_id":old,"at":old},"text":old}).to_string(),
         )
         .unwrap();
-        let sandboxes = temporary.path().join("sandboxes");
-        fs::create_dir_all(&sandboxes).unwrap();
-        fs::write(sandboxes.join("instances.json"), json!({"records":[{"id":old,"workcell_binding":{"sandbox_record":old,"workspace":old}}]}).to_string()).unwrap();
         let viewed = temporary.path().join("integrations/viewed");
         fs::create_dir_all(&viewed).unwrap();
         fs::write(viewed.join(format!("{old}.json")), CONTENT).unwrap();
@@ -451,22 +436,6 @@ mod tests {
             "{KEPT}"
         );
         assert_eq!(value["text"], old, "{KEPT}");
-        let value: Value =
-            serde_json::from_slice(&fs::read(sandboxes.join("instances.json")).unwrap()).unwrap();
-        assert_eq!(
-            value["records"][0]["id"],
-            canonical(id::Sandbox::PREFIX, &old).unwrap(),
-            "{KEPT}"
-        );
-        assert_eq!(
-            value["records"][0]["workcell_binding"]["sandbox_record"],
-            canonical(id::Sandbox::PREFIX, &old).unwrap(),
-            "{KEPT}"
-        );
-        assert_eq!(
-            value["records"][0]["workcell_binding"]["workspace"], old,
-            "{KEPT}"
-        );
         assert_eq!(
             fs::read_to_string(viewed.join(format!(
                 "{}.json",

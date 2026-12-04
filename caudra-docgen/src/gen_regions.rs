@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use caudra_agent::automation::catalog::needed_features;
 use caudra_automation::meta::parse_meta;
-use caudra_config::example::{Document, mcp, permissions, sandboxes, workcell};
+use caudra_config::example::{Document, mcp, permissions, workcell};
 use caudra_config::files::{self, ConfigFile};
 
 use crate::gen_config::write_entries;
@@ -128,32 +128,6 @@ pub const REGIONS: &[Region] = &[
                 heading: None,
                 paths: &[workcell::PROFILE],
             }],
-            footer: true,
-        },
-    },
-    Region {
-        page: "sandboxes",
-        name: "sandbox-records",
-        source: Source::Keys {
-            file: &files::SANDBOXES,
-            tables: &[
-                RegionTable {
-                    heading: Some("`[sandbox.providers.NAME]`"),
-                    paths: &[sandboxes::PROVIDER],
-                },
-                RegionTable {
-                    heading: Some("`[sandbox.networks.NAME]`"),
-                    paths: &[sandboxes::NETWORK],
-                },
-                RegionTable {
-                    heading: Some("`[sandbox.transfers.NAME]`"),
-                    paths: &[sandboxes::TRANSFER],
-                },
-                RegionTable {
-                    heading: Some("`[sandbox.profiles.NAME]`"),
-                    paths: &[sandboxes::PROFILE],
-                },
-            ],
             footer: true,
         },
     },

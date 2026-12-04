@@ -134,7 +134,6 @@ pub mod own_writes;
 pub mod profile_tools;
 pub mod providers;
 pub mod push;
-pub mod sandbox;
 pub mod serve;
 pub mod settings;
 pub mod settings_file;

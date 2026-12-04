@@ -12,7 +12,7 @@ use crate::remote_project_context::RemoteProjectContext;
 use crate::template::Vars;
 
 /// Ranked by precedence, and shared with the remote loader so a project cannot
-/// be governed by one file on the host and a different one inside a sandbox.
+/// be governed by one file on the host and a different one in the remote workspace.
 pub(crate) const INSTRUCTION_FILES: &[&str] = &[
     "AGENTS.md",
     "CLAUDE.md",
@@ -223,7 +223,7 @@ impl InstructionScope {
     }
 }
 
-/// Which filesystem a block came from. Only a sandbox session has two of them,
+/// Which filesystem a block came from. Only a remote session has two of them,
 /// so the attribute is omitted otherwise and a local prompt stays byte-identical
 /// to the one the previous release produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,7 +312,7 @@ fn collect_instruction_files(
 }
 
 /// Always read from the host, in both modes: it is the user's own standing
-/// preference, not the project's, and a sandbox has no copy of it.
+/// preference, not the project's, and a remote workspace has no copy of it.
 fn global_instruction_file(
     xdg_config: Option<&Path>,
     origin: Option<InstructionOrigin>,
@@ -357,9 +357,9 @@ pub(crate) fn load_instructions_in(cwd: &str, xdg_config: Option<&Path>) -> Inst
     instr
 }
 
-/// A sandbox session reads from two filesystems. `host_cwd` is the directory
+/// A remote session reads from two filesystems. `host_cwd` is the directory
 /// Caudra itself runs in, which is not the `{cwd}` the model sees: that one
-/// names a path inside the VM. Pass `None` where no host directory applies.
+/// names a path on the remote host. Pass `None` where no host directory applies.
 pub fn load_remote_instructions(
     context: &RemoteProjectContext,
     host_cwd: Option<&Path>,
@@ -1023,9 +1023,9 @@ mod tests {
         );
     }
 
-    /// A sandbox session reads from two filesystems. The workspace supplies the
-    /// project's own rules; the host supplies what a transfer respecting
-    /// gitignore could never have carried, plus the user's global file.
+    /// A remote session reads from two filesystems. The workspace supplies the
+    /// project's own rules; the host supplies the gitignored files the workspace
+    /// may lack, plus the user's global file.
     #[test]
     fn a_remote_session_layers_the_host_overlay_and_global_over_the_workspace() {
         let host = tempfile::tempdir().unwrap();
@@ -1083,8 +1083,8 @@ mod tests {
         assert_eq!(text.matches(WORKSPACE_RULE).count(), 1, "{text}");
     }
 
-    /// The attribute is what lets the model tell a rule about the sandbox from
-    /// one about the machine it is driving the sandbox from.
+    /// The attribute is what lets the model tell a rule about the remote
+    /// workspace from one about the machine it is driving that workspace from.
     #[test]
     fn origin_marks_remote_blocks_and_never_appears_in_a_local_render() {
         let host = tempfile::tempdir().unwrap();

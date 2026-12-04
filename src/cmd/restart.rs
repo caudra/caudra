@@ -31,8 +31,6 @@ const OWN_BINARY: &str = "/proc/self/exe";
 /// Flags that shape the whole run rather than its first session, which the
 /// restarted process needs again.
 const FORWARDED: &[&str] = &[
-    "sandbox",
-    "sandbox_resume",
     "profile",
     "endpoint",
     "cwd",
@@ -351,7 +349,7 @@ mod tests {
     #[test_case(&["--account", "a:b", "--account", "c:d"], &[CONTINUE, "--account=a:b", "--account=c:d"]; "repeated_values_repeat")]
     #[test_case(&["--link", "home", "--link", "work"], &[CONTINUE, "--link=home", "--link=work"]; "hub_selection_follows_the_process")]
     #[test_case(&["--append-system-prompt=-be brief"], &[CONTINUE, "--append-system-prompt=-be brief"]; "hyphen_values_stay_values")]
-    #[test_case(&["--sandbox", "box", "--sandbox-resume"], &[CONTINUE, "--sandbox=box", "--sandbox-resume"]; "the_sandbox_follows")]
+    #[test_case(&["--workcell-profile", "box"], &[CONTINUE, "--workcell-profile=box"]; "the_workcell_follows")]
     #[test_case(&["--dangerously-skip-permissions"], &[CONTINUE, "--yolo"]; "aliases_forward_by_their_name")]
     fn restart_keeps_run_wide_flags(argv: &[&str], expected: &[&str]) {
         assert_eq!(args(argv), expected);

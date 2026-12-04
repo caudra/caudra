@@ -1,6 +1,6 @@
 use caudra_config::Feature;
 use caudra_ui::keybindings::{
-    ALT_SEP, KEYBINDS, KeyLabel, Keybind, KeybindContext, LEADER_PREFIX, all_contexts,
+    ALT_SEP, KEYBINDS, KeyLabel, KeybindContext, LEADER_PREFIX, all_contexts,
 };
 
 use crate::page_header;
@@ -33,7 +33,6 @@ const MAIN_CONTEXTS: &[KeybindContext] = &[
     KeybindContext::Picker,
     KeybindContext::Docs,
     KeybindContext::Changelog,
-    KeybindContext::SandboxManager,
     KeybindContext::Workbench,
 ];
 
@@ -43,16 +42,6 @@ fn label_str(label: KeyLabel) -> String {
         .map(|part| format!("`{part}`"))
         .collect::<Vec<_>>()
         .join(ALT_SEP)
-}
-
-fn description_str(kb: &Keybind) -> String {
-    match kb
-        .feature()
-        .filter(|&feature| kb.context.feature() != Some(feature))
-    {
-        Some(feature) => format!("{} (needs `{feature}`)", kb.description),
-        None => kb.description.to_string(),
-    }
 }
 
 fn experiment_note(ctx: KeybindContext) -> Option<String> {
@@ -84,20 +73,11 @@ fn write_section(out: &mut String, ctx: KeybindContext) {
     let rows: Vec<_> = KEYBINDS
         .iter()
         .filter(|kb| kb.context == ctx)
-        .map(|kb| (label_str(kb.label), description_str(kb)))
+        .map(|kb| (label_str(kb.label), kb.description.to_string()))
         .collect();
 
     if !rows.is_empty() {
         write_table_2col(out, &rows);
-    }
-    if ctx == KeybindContext::SandboxManager {
-        out.push_str(
-            "\nSee [Managed Sandboxes](/docs/sandboxes/#tui-manager) for instance actions and \
-             [image forms](/docs/sandboxes/#images-and-template-catalog) for the host picker and \
-             approved probe. File uploads and downloads live in the \
-             [workbench Transfer view](/docs/workbench/#transfer), available after attaching \
-             to a sandbox. Leaving Transfer requests cancellation and waits for cleanup.\n",
-        );
     }
 }
 
@@ -194,7 +174,7 @@ fn write_context_specific(out: &mut String) {
         out.push_str(&format!(
             "| {} | {key} | {} |\n",
             kb.context.label(),
-            description_str(kb)
+            kb.description
         ));
         if let Some(feature) = kb.context.feature()
             && !experimental.iter().any(|(ctx, _)| *ctx == kb.context)

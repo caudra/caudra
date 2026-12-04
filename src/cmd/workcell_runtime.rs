@@ -6,8 +6,6 @@ use caudra_agent::code::runner as script_runner;
 use caudra_agent::mcp::config::{http_endpoints, load_global_config};
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::tools::{RegistryError, ToolRegistry};
-use caudra_agent::workspace_transfer::RemoteRootIdentity;
-use caudra_config::sandbox::{Revision, SandboxName, SandboxProfile, persistence::SandboxStore};
 use caudra_config::{
     Feature, FeatureDisabled, FeatureFlags, load_env_files, load_global_env_file,
     workcell::{
@@ -15,8 +13,6 @@ use caudra_config::{
         WorkcellSelectionError, WorkcellSourceRef, load_workcell_profiles, select_workcell,
     },
 };
-use caudra_sandbox::{Controller as SandboxController, InstanceRecord, ResumePolicy, RuntimeLease};
-use caudra_storage::auth::WorkcellCredentialRef;
 use caudra_storage::auth::{
     WorkcellCredential, WorkcellCredentialName, WorkcellCredentialNameError,
     load_workcell_credential,
@@ -28,16 +24,12 @@ use caudra_storage::remote_operation_journal::{
 };
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
-use caudra_workcell::host_contract::ShellEnvironmentSelection;
 use caudra_workcell::{
-    GuestShellEnvironment, HostError, NamedBearerCredential, RemoteConnectionStatus,
-    RemoteHostRegistrationError, RemoteWorkcellClient, RemoteWorkcellError, RemoteWorkcellHost,
-    ShellEnvironmentTarget, WorkcellHost,
+    HostError, NamedBearerCredential, RemoteConnectionStatus, RemoteHostRegistrationError,
+    RemoteWorkcellClient, RemoteWorkcellError, RemoteWorkcellHost, ShellEnvironmentTarget,
+    WorkcellHost,
 };
-use caudra_workspace::{
-    DirectoryNavigation, IdentifierError, SessionBindingId, WorkspaceCapability, WorkspaceError,
-    WorkspacePath, WorkspaceReadService, WorkspaceSession,
-};
+use caudra_workspace::{IdentifierError, SessionBindingId, WorkspaceError, WorkspaceSession};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -71,12 +63,6 @@ pub struct WorkcellDisplay {
 pub enum WorkcellRuntimeError {
     #[error(transparent)]
     Feature(#[from] FeatureDisabled),
-    #[error(transparent)]
-    Sandbox(#[from] caudra_sandbox::Error),
-    #[error(
-        "--sandbox-resume requires a selected sandbox; use --sandbox NAME, or restore a sandbox session with --continue or --session"
-    )]
-    SandboxSelectionRequired,
     #[error("remote control requires a remote Workcell selection")]
     RemoteRequired,
     #[error("failed to load local Workcell profiles")]
@@ -124,7 +110,6 @@ pub struct WorkcellRuntime {
     remote_project_context: Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
     display: WorkcellDisplay,
     shell_environment: ShellEnvironmentTarget,
-    _sandbox_lifecycle: Option<RuntimeLease>,
 }
 
 impl WorkcellRuntime {
@@ -159,20 +144,6 @@ impl WorkcellRuntime {
         features: FeatureFlags,
     ) -> Result<Self, WorkcellRuntimeError> {
         args.require_features(features)?;
-        if let Some(name) = &args.sandbox {
-            let name = SandboxName::parse(name).map_err(caudra_sandbox::Error::from)?;
-            return Self::initialize_sandbox(
-                &name,
-                args.sandbox_resume,
-                client_cwd,
-                storage,
-                registry,
-                features,
-            );
-        }
-        if args.sandbox_resume {
-            return Err(WorkcellRuntimeError::SandboxSelectionRequired);
-        }
         let selection = resolve_selection(args)?;
 
         if load_environment {
@@ -196,67 +167,17 @@ impl WorkcellRuntime {
             WorkcellSelection::Embedded => Self::embedded(client_cwd, registry, features),
             WorkcellSelection::Remote(selection) => {
                 let client = connect_remote(&selection, storage, features)?;
-                Self::initialize_remote(
-                    *selection, client, client_cwd, storage, registry, None, features,
-                )
+                Self::initialize_remote(*selection, client, client_cwd, storage, registry, features)
             }
         }
     }
 
-    pub fn initialize_sandbox(
-        name: &SandboxName,
-        resume: bool,
-        client_cwd: &Path,
-        storage: &StateDir,
-        registry: &ToolRegistry,
-        features: FeatureFlags,
-    ) -> Result<Self, WorkcellRuntimeError> {
-        Self::initialize_sandbox_reviewed(
-            name, resume, client_cwd, storage, registry, None, features,
-        )
-    }
-
-    pub fn initialize_sandbox_reviewed(
-        name: &SandboxName,
-        resume: bool,
-        client_cwd: &Path,
-        storage: &StateDir,
-        registry: &ToolRegistry,
-        revision: Option<&Revision>,
-        features: FeatureFlags,
-    ) -> Result<Self, WorkcellRuntimeError> {
-        let SandboxConnection {
-            selection,
-            client,
-            binding,
-            lease,
-            shell_environment: (profile, shell_selection),
-        } = connect_sandbox(name, resume, storage, revision, features)?;
-        let guest =
-            GuestShellEnvironment::attach(client.clone(), name.clone(), profile, shell_selection);
-        let mut runtime = Self::initialize_remote(
-            selection,
-            client,
-            client_cwd,
-            storage,
-            registry,
-            Some((binding, lease)),
-            features,
-        )?;
-        runtime.display.label = format!("sandbox '{name}'");
-        runtime.shell_environment = ShellEnvironmentTarget::Sandbox(guest);
-        Ok(runtime)
-    }
-
-    /// Shared by direct and managed connections, so it checks neither
-    /// experiment: each entry point checked its own before connecting.
     fn initialize_remote(
         selection: RemoteWorkcellSelection,
         client: RemoteWorkcellClient,
         client_cwd: &Path,
         storage: &StateDir,
         registry: &ToolRegistry,
-        sandbox: Option<(StoredWorkspaceBinding, RuntimeLease)>,
         features: FeatureFlags,
     ) -> Result<Self, WorkcellRuntimeError> {
         let workspace = client
@@ -264,22 +185,9 @@ impl WorkcellRuntime {
             .map_err(WorkcellRuntimeError::Workspace)?;
         let session_binding = client.session_binding().clone();
         let root_cursor = client.root_cursor().clone();
-        let (stored_binding, sandbox_lifecycle) = match sandbox {
-            Some((binding, lease)) => (binding, Some(lease)),
-            None => (client.stored_binding().clone(), None),
-        };
+        let stored_binding = client.stored_binding().clone();
         let workspace_session = WorkspaceSession::new(workspace, session_binding, root_cursor)
             .map_err(WorkcellRuntimeError::Workspace)?;
-        // A sandbox runs the Workcell its image ships, so one without change
-        // records is out of date. Any other host may lack them: its calls run
-        // unrecorded and file revert is unavailable.
-        if sandbox_lifecycle.is_some() {
-            workspace_session
-                .workspace()
-                .capabilities()
-                .require(WorkspaceCapability::ChangeRecords)
-                .map_err(WorkcellRuntimeError::Workspace)?;
-        }
         let local_documents = Arc::new(LocalDocumentStore::remote(
             storage.clone(),
             workspace_session.binding(),
@@ -347,7 +255,6 @@ impl WorkcellRuntime {
             remote_project_context: Some(remote_project_context),
             display,
             shell_environment,
-            _sandbox_lifecycle: sandbox_lifecycle,
         }
         .ready())
     }
@@ -372,7 +279,6 @@ impl WorkcellRuntime {
             stored_binding: None,
             local_documents: None,
             remote_project_context: None,
-            _sandbox_lifecycle: None,
             shell_environment: ShellEnvironmentTarget::Local,
             display: WorkcellDisplay {
                 label: "embedded Workcell".to_owned(),
@@ -386,7 +292,7 @@ impl WorkcellRuntime {
 
     fn ready(self) -> Self {
         // Every shell call parses its command locally, for the permission check and the ETA, so
-        // the sandboxed parser loads now rather than on the first call.
+        // the WebAssembly parser loads now rather than on the first call.
         workcell_syntax_runtime::warm();
         tracing::debug!(
             remote = self.is_remote(),
@@ -469,7 +375,7 @@ impl WorkcellRuntime {
 fn resolve_selection(
     args: &WorkcellSelectorArgs,
 ) -> Result<WorkcellSelection, WorkcellRuntimeError> {
-    if !args.is_direct() {
+    if !args.is_set() {
         return Ok(WorkcellSelection::Embedded);
     }
     let profiles = match args.profile {
@@ -486,9 +392,9 @@ fn resolve_selection(
     .map_err(WorkcellRuntimeError::Selection)
 }
 
-/// A bearer supplied by the process that launched us, for endpoints whose token
-/// is minted per sandbox and dies with it. Saving such a token would leave the
-/// auth store full of credentials for machines that no longer exist.
+/// A bearer supplied by the process that launched us, for a Workcell server
+/// whose token lives only as long as that server. Saving such a token would
+/// leave the auth store full of credentials for servers that no longer exist.
 const EPHEMERAL_TOKEN_ENV: &str = "CAUDRA_WORKCELL_TOKEN";
 /// Names the ephemeral credential in diagnostics. It is never written to the
 /// auth store, so it cannot collide with a saved credential.
@@ -514,7 +420,7 @@ fn resolve_credential(
     }
 
     // Selection already refused a non-loopback endpoint without a saved
-    // reference, so an inherited variable can only ever reach a local sandbox.
+    // reference, so an inherited variable can only ever reach a loopback endpoint.
     env::var(EPHEMERAL_TOKEN_ENV)
         .ok()
         .filter(|token| !token.is_empty())
@@ -533,8 +439,6 @@ fn ephemeral_credential(token: String) -> Result<NamedBearerCredential, Workcell
     Ok(NamedBearerCredential::new(name, credential))
 }
 
-/// A direct connection only; a sandbox reaches the shared transport through
-/// `connect_sandbox` under its own experiment.
 fn connect_remote(
     selection: &RemoteWorkcellSelection,
     storage: &StateDir,
@@ -564,148 +468,25 @@ fn connect_remote_with_credential(
     .map_err(WorkcellRuntimeError::Connection)
 }
 
-struct SandboxConnection {
-    selection: RemoteWorkcellSelection,
-    client: RemoteWorkcellClient,
-    binding: StoredWorkspaceBinding,
-    lease: RuntimeLease,
-    shell_environment: (Option<SandboxName>, ShellEnvironmentSelection),
-}
-
-fn connect_sandbox(
-    name: &SandboxName,
-    resume: bool,
-    storage: &StateDir,
-    revision: Option<&Revision>,
-    features: FeatureFlags,
-) -> Result<SandboxConnection, WorkcellRuntimeError> {
-    features.require(Feature::Sandboxes)?;
-    if revision.is_none() {
-        load_global_env_file();
-    }
-    let controller = SandboxController::new(storage)?;
-    let mut ticket = if let Some(revision) = revision {
-        smol::block_on(controller.prepare_attach_at(name, revision))?
-    } else {
-        smol::block_on(controller.prepare_attach(
-            name,
-            if resume {
-                ResumePolicy::Confirmed
-            } else {
-                ResumePolicy::Refuse
-            },
-        ))?
-    };
-    let mut selection = ticket.selection.clone();
-    let shell_environment = sandbox_shell_environment(&ticket.record);
-    let credential = ephemeral_credential(ticket.take_token())?;
-    selection.credential_ref = Some(WorkcellCredentialRef::new(credential.name().clone()));
-    let client = connect_remote_with_credential(&selection, storage, Some(credential))?;
-    let (binding, lease) = controller.confirm_attachment(ticket, client.stored_binding())?;
-    Ok(SandboxConnection {
-        selection,
-        client,
-        binding,
-        lease,
-        shell_environment,
-    })
-}
-
-/// The saved profile wins, so `/env` edits reach later attaches. The launch snapshot covers a
-/// profile deleted since, and an instance with neither forwards what its guest allows.
-fn sandbox_shell_environment(
-    record: &InstanceRecord,
-) -> (Option<SandboxName>, ShellEnvironmentSelection) {
-    let Some(launch) = record.launch.as_ref().map(|launch| launch.configuration()) else {
-        return (None, ShellEnvironmentSelection::everything());
-    };
-    let saved = SandboxStore::user_global()
-        .and_then(|store| store.load())
-        .ok()
-        .and_then(|loaded| {
-            loaded
-                .saved()
-                .configuration()
-                .profiles
-                .get(&launch.profile_name)
-                .map(SandboxProfile::effective_shell_env)
-        });
-    (
-        Some(launch.profile_name.clone()),
-        saved.unwrap_or_else(|| launch.profile.value().effective_shell_env()),
-    )
-}
-
-pub struct ControlConnection {
-    pub workspace: WorkspaceSession,
-    _lifecycle: Option<RuntimeLease>,
-}
-
-pub(super) fn connect_transfer(
-    name: &SandboxName,
-    revision: &Revision,
-    root: &WorkspacePath,
-    state: &StateDir,
-    features: FeatureFlags,
-) -> Result<(RemoteWorkcellClient, RemoteRootIdentity, RuntimeLease), WorkcellRuntimeError> {
-    let connected = connect_sandbox(name, false, state, Some(revision), features)?;
-    let base = &connected.selection.cwd;
-    let parents = if base.is_root() {
-        0
-    } else {
-        base.as_str().split('/').count()
-    };
-    let navigation =
-        DirectoryNavigation::new(format!("{}{}", "../".repeat(parents), root.as_str()))
-            .map_err(|_| WorkcellRuntimeError::Workspace(WorkspaceError::PermissionDenied))?;
-    let resolved = smol::block_on(connected.client.navigate_directory(
-        connected.client.session_binding(),
-        connected.client.root_cursor(),
-        &navigation,
-    ))
-    .map_err(WorkcellRuntimeError::Workspace)?;
-    if resolved.resource.path.as_ref() != Some(root) {
-        return Err(WorkcellRuntimeError::Workspace(
-            WorkspaceError::IdentityMismatch,
-        ));
-    }
-    let identity = RemoteRootIdentity {
-        binding: connected.client.session_binding().clone(),
-        cursor: resolved.cursor,
-        cwd: root.clone(),
-    };
-    Ok((connected.client, identity, connected.lease))
-}
-
 pub fn connect_control(
     args: &WorkcellSelectorArgs,
     storage: &StateDir,
     features: FeatureFlags,
-) -> Result<ControlConnection, WorkcellRuntimeError> {
+) -> Result<WorkspaceSession, WorkcellRuntimeError> {
     args.require_features(features)?;
-    let (client, lifecycle) = if let Some(name) = &args.sandbox {
-        let name = SandboxName::parse(name).map_err(caudra_sandbox::Error::from)?;
-        let connected = connect_sandbox(&name, args.sandbox_resume, storage, None, features)?;
-        (connected.client, Some(connected.lease))
-    } else {
-        let WorkcellSelection::Remote(selection) = resolve_selection(args)? else {
-            return Err(WorkcellRuntimeError::RemoteRequired);
-        };
-        load_global_env_file();
-        (connect_remote(&selection, storage, features)?, None)
+    let WorkcellSelection::Remote(selection) = resolve_selection(args)? else {
+        return Err(WorkcellRuntimeError::RemoteRequired);
     };
-    let workspace = WorkspaceSession::new(
+    load_global_env_file();
+    let client = connect_remote(&selection, storage, features)?;
+    WorkspaceSession::new(
         client
             .workspace_handle()
             .map_err(WorkcellRuntimeError::Workspace)?,
         client.session_binding().clone(),
         client.root_cursor().clone(),
     )
-    .map_err(WorkcellRuntimeError::Workspace)?;
-    Ok(ControlConnection {
-        workspace,
-        _lifecycle: lifecycle,
-    })
+    .map_err(WorkcellRuntimeError::Workspace)
 }
 
 /// Makes the JavaScript runtime the `code` tool's runner and starts compiling it, so the first
@@ -739,72 +520,15 @@ mod tests {
     const INVALID_DISCOVER_RESPONSE: &str = "{}";
     const MAX_TEST_REQUEST_BYTES: usize = 4096;
 
-    #[test_case::test_case(false; "session_initialization")]
-    #[test_case::test_case(true; "environment_initialization")]
-    fn resume_without_selection_fails_before_initializing_a_backend(load_environment: bool) {
-        let root = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(root.path().join("state"));
-        let registry = ToolRegistry::new();
-        let args = WorkcellSelectorArgs {
-            sandbox_resume: true,
-            ..Default::default()
-        };
-        assert!(matches!(
-            WorkcellRuntime::initialize_environment(
-                &args,
-                root.path(),
-                &storage,
-                &registry,
-                load_environment,
-                FeatureFlags::all(),
-            ),
-            Err(WorkcellRuntimeError::SandboxSelectionRequired)
-        ));
-        for name in caudra_workcell::NATIVE_TOOL_NAMES {
-            assert!(registry.get(name).is_none());
-        }
-        assert!(!storage.path().exists());
-    }
-
     #[test]
-    fn missing_sandbox_never_falls_back_or_registers_embedded_tools() {
+    fn a_disabled_selector_is_refused_before_any_backend() {
         let root = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(root.path().join("state"));
         let registry = ToolRegistry::new();
+        let feature = Feature::RemoteWorkcell;
         let args = WorkcellSelectorArgs {
-            sandbox: Some("does-not-exist".into()),
-            ..Default::default()
-        };
-        assert!(
-            WorkcellRuntime::initialize(
-                &args,
-                root.path(),
-                &storage,
-                &registry,
-                FeatureFlags::all()
-            )
-            .is_err()
-        );
-        for name in caudra_workcell::NATIVE_TOOL_NAMES {
-            assert!(registry.get(name).is_none());
-        }
-        assert!(!storage.path().join("sandboxes/instances.json").exists());
-    }
-
-    #[test_case::test_case(Some("box"), None, Feature::Sandboxes; "sandbox")]
-    #[test_case::test_case(None, Some(SECRET_ENDPOINT), Feature::RemoteWorkcell; "direct_endpoint")]
-    fn disabled_selectors_are_refused_before_any_backend(
-        sandbox: Option<&str>,
-        endpoint: Option<&str>,
-        feature: Feature,
-    ) {
-        let root = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(root.path().join("state"));
-        let registry = ToolRegistry::new();
-        let args = WorkcellSelectorArgs {
-            sandbox: sandbox.map(Into::into),
-            endpoint: endpoint.map(Into::into),
-            cwd: endpoint.map(|_| "project".into()),
+            endpoint: Some(SECRET_ENDPOINT.into()),
+            cwd: Some("project".into()),
             ..Default::default()
         };
         let error = WorkcellRuntime::initialize(
@@ -829,31 +553,8 @@ mod tests {
     }
 
     #[test]
-    fn managed_sandboxes_do_not_need_direct_remote() {
-        let root = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(root.path().join("state"));
-        let args = WorkcellSelectorArgs {
-            sandbox: Some("does-not-exist".into()),
-            ..Default::default()
-        };
-        let error = WorkcellRuntime::initialize(
-            &args,
-            root.path(),
-            &storage,
-            &ToolRegistry::new(),
-            FeatureFlags::NONE.with(Feature::Sandboxes),
-        )
-        .err()
-        .expect("a missing sandbox must fail");
-        assert!(
-            !matches!(error, WorkcellRuntimeError::Feature(_)),
-            "{error}"
-        );
-    }
-
-    #[test]
     fn ephemeral_credential_uses_the_reserved_name() {
-        let credential = ephemeral_credential("sandbox-token".to_owned()).unwrap();
+        let credential = ephemeral_credential("launch-token".to_owned()).unwrap();
 
         assert_eq!(credential.name().as_str(), EPHEMERAL_CREDENTIAL_NAME);
     }

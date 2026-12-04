@@ -35,7 +35,6 @@ use crate::components::docs_link::BADGE;
 use crate::components::learn_inspector::LearnAction;
 use crate::components::messages::ASSISTANT_LABEL;
 use crate::components::permission_prompt::{MCP_NOTE, mcp_request};
-use crate::components::sandbox_manager::SandboxView;
 use crate::components::worktree_picker::{WorktreeOverview, WorktreeView};
 use crate::components::{Overlay, key};
 use crate::components::{accounts_modal, link_modal};
@@ -422,14 +421,6 @@ const SURFACES: &[Surface] = &[
             app.finish_permission_jobs();
         },
         shown: |app| app.permissions_picker.is_open(),
-    },
-    Surface {
-        name: "sandbox_manager",
-        open: |app, _| {
-            let session = app.state.session.id;
-            let _ = app.sandbox_manager.open(session, SandboxView::Profiles);
-        },
-        shown: |app| app.sandbox_manager.is_open(),
     },
     Surface {
         name: "stash_picker",

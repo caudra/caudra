@@ -7,9 +7,7 @@ Caudra stores conversation history as parent-linked items. User prompts, assista
 
 For remote sessions, transcripts stay on the client and [file change records](#file-revert) stay on the Workcell host. Resume requires the original remote workspace identity and generation. See [Remote session identity and recovery](/docs/remote-workspaces/#cwd-and-resume) before moving an endpoint, replacing a workspace, or recovering an interrupted mutation. Caudra disables the `storage` subcommand when you supply a remote Workcell selector.
 
-Managed sandbox sessions keep their sandbox source. `caudra --session ID` resolves it before it validates the remote workspace, and a paused VM resumes only after you approve it. See [sandbox conversation and VM resume](/docs/sandboxes/#resume-a-conversation-or-vm). Saving or deleting conversation history does not delete the VM or extend its disk-retention deadline.
-
-Resuming a session bound to a managed sandbox needs `experimental.sandboxes`, and one bound to a direct remote workspace needs `experimental.remote_workcell`. The rule covers `--continue`, `--session`, the session picker, the SDK, and ACP. Without the switch, resume fails with an error and never falls back to local execution. The session data stays intact, so the session resumes once the switch is on. See [Experimental features](/docs/configuration/#experimental-features).
+Resuming a session bound to a direct remote workspace needs `experimental.remote_workcell`. The rule covers `--continue`, `--session`, the session picker, the SDK, and ACP. Without the switch, resume fails with an error and never falls back to local execution. The session data stays intact, so the session resumes once the switch is on. See [Experimental features](/docs/configuration/#experimental-features).
 
 A session that ran under [autopilot](/docs/autopilot/#resume) resumes engaged, with the budget it has used, and so does one that [moved](#moving-sessions-to-another-directory) to another directory.
 
@@ -30,7 +28,7 @@ closes its tab with a notice, and stops the session there. The server then opens
 it at once, so `caudra --session <id>`
 then reports the session in use. When no browser opens the session within a
 minute, the server closes it again, and the TUI can open it. Unsaved workbench
-edits, and a sandbox transfer or workspace change under way, keep the session in
+edits, and a workspace change under way, keep the session in
 the TUI, even when they start while the TUI saves the session. Other programs
 that hold a session, such as `caudra acp`, cannot be asked to let go of it.
 
@@ -198,8 +196,6 @@ Caudra creates a private temporary state root under `XDG_RUNTIME_DIR` or the [sc
 
 Credentials, configuration, trust, model preferences, plans, memory notes, and logs keep their normal persistent locations. Project and global permission decisions remain durable. Ephemeral mode starts with an empty session store, so saved sessions and the persisted tab layout are unavailable during that run. The [automation inspector](/docs/automations/#other-sessions) lists other sessions from that store too, so an ephemeral run and the sessions outside it never see each other's automations.
 
-Managed sandbox lifecycle records and transfer recovery journals also remain persistent. `--ephemeral` is not a disposable-VM or automatic-delete policy.
-
 What the run spends is still recorded in the persistent [usage ledger](/docs/token-economy/#lifetime-spend), labelled as ephemeral, so an ephemeral run stays visible in your spending totals.
 
 ## Titles
@@ -264,7 +260,7 @@ Forking does not restore files. The child uses the same working directory and se
 
 Inside a [Herdr](/docs/worktrees/#herdr-integration) pane or an [Orca](/docs/worktrees/#orca-integration) terminal, the child opens in a new tab of that host, which takes focus. Caudra saves the child and starts `caudra --session <id>` in the tab, so the child runs in a Caudra of its own. Herdr labels the tab with the child's title, and Orca titles the terminal with it. The parent stays open in the pane it was in.
 
-Remote and sandbox sessions, and sessions in an [ephemeral](#ephemeral-sessions) store, still open the child as a tab of the current Caudra, because a separate Caudra cannot load them. So does every fork outside Herdr and Orca. When the host cannot open the tab or start Caudra in it, the child opens in the current Caudra and a warning names the host's error.
+Remote sessions, and sessions in an [ephemeral](#ephemeral-sessions) store, still open the child as a tab of the current Caudra, because a separate Caudra cannot load them. So does every fork outside Herdr and Orca. When the host cannot open the tab or start Caudra in it, the child opens in the current Caudra and a warning names the host's error.
 
 The new Caudra starts with only `--session` and the environment of the host's shell. Command-line options of the current process, such as `--model` or `--no-plugins`, do not carry over. Neither does a `CAUDRA_NAMESPACE` set for the current process alone, and the new Caudra then looks for the child in another store.
 

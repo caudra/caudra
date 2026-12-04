@@ -34,7 +34,6 @@ Remote sessions load only the client's global configuration. They skip both proj
 | [`mcp.toml`](/docs/mcp/) | global, project | MCP servers | Caudra writes it when `/mcp` turns a server on or off, and it starts processes | [`caudra config example mcp`](/docs/reference-configs/#mcp-toml) |
 | [`providers.toml`](/docs/providers/#providers-toml) | global | model providers, their models, and their accounts | `caudra auth login` and `caudra auth logout` write it, and it can hold API keys | [`caudra config example providers`](/docs/reference-configs/#providers-toml) |
 | [`workcell.toml`](/docs/remote-workspaces/#configure-a-profile) | global | profiles for direct remote Workcell connections (needs `experimental.remote_workcell`) | It decides where credentials go, so it has to be a private file | [`caudra config example workcell`](/docs/reference-configs/#workcell-toml) |
-| [`sandboxes.toml`](/docs/sandboxes/#configuration-schema) | global | managed sandbox providers, networks, transfers, and profiles (needs `experimental.sandboxes`) | The `/sandbox` manager writes it, and it has to be a private file | [`caudra config example sandboxes`](/docs/reference-configs/#sandboxes-toml) |
 | [`init.lua`](/docs/plugins/) | global, project | Lua code that sets up plugins (needs `experimental.lua_plugins`) | It is a program, not settings | - |
 | [`.env`](/docs/configuration/#environment-variables) | global, project | environment variables, such as API keys, for any the environment does not set | It holds secrets | - |
 | [`commands/`](/docs/commands/#custom-commands) | global, project | custom slash commands, one Markdown file each | Each command is a file of its own | - |
@@ -71,7 +70,7 @@ timeout_secs = 180
 max_file_size_mb = 4
 ```
 
-All fields are optional. A file starts with `version = 9`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
+All fields are optional. A file starts with `version = 10`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
 
 For every setting in one file, with its type, default, and description, see [Reference configs](/docs/reference-configs/#caudra-toml) or run [`caudra config example`](/docs/cli/#caudra-config).
 
@@ -87,7 +86,7 @@ endpoint = "https://{env:OTEL_HOST}"
 headers = { authorization = "Bearer {env:OTEL_TOKEN}" }
 ```
 
-- It works in the global `caudra.toml`, `permissions.toml`, `mcp.toml`, `providers.toml`, and `workcell.toml`. `sandboxes.toml` keeps every value as written.
+- It works in the global `caudra.toml`, `permissions.toml`, `mcp.toml`, `providers.toml`, and `workcell.toml`.
 - A reference can be the whole value or part of it, and one value can hold several. Only string values expand, so keys, numbers, and booleans cannot come from the environment.
 - Caudra looks in the process environment first, then in the global `.env`. A project `.env` never supplies a value.
 - An unset variable is an error that names the file, the line, and the variable. At startup, a bad `caudra.toml` stops startup and a bad `providers.toml` exits. A bad `permissions.toml` fails closed and denies every tool call. A bad `mcp.toml` loads none of its servers, and `/mcp` shows the error. An edit that breaks a file while Caudra runs follows the [hot reload](#hot-reload) rules instead.
@@ -130,7 +129,7 @@ A tab that works in another directory, such as one a linked hub opened, has its 
 | System prompt profiles | From the next turn. |
 | Custom commands | At once. |
 | Automations | Caudra reads them again each time it lists or arms one. |
-| `workcell.toml` and `sandboxes.toml` | After `/reload`. |
+| `workcell.toml` | After `/reload`. |
 | `init.lua` | After `/reload`, which runs it again. A changed script never runs by itself. A changed project script runs only after you [trust it](/docs/plugins/#project-trust) again. |
 | Global `.env` | `{env:NAME}` references follow it at once. `[websearch]` takes up both its references and the backend variables it leaves to the environment, such as `SEARXNG_URL`. Shell commands and other keys read from the environment keep their startup values until a restart. |
 | Files that `{file:PATH}` reads | When the config file that names them reloads. Caudra does not watch them. |
@@ -278,8 +277,7 @@ automations = true
 
 | Key | Default | Turns on |
 |-----|---------|----------|
-| `sandboxes` | `false` | [Managed sandboxes](/docs/sandboxes/): `caudra sandbox`, `caudra auth sandbox`, `--sandbox`, `/sandbox`, and the workbench Transfer view. Sandboxes bring their own connection to Workcell and do not need `remote_workcell`. |
-| `remote_workcell` | `false` | Direct [remote Workcell](/docs/remote-workspaces/) connections: the `--workcell-*` flags and `caudra auth workcell`. |
+| `remote_workcell` | `false` | Direct [remote Workcell](/docs/remote-workspaces/) connections: the `--workcell-*` flags, `caudra auth workcell`, `caudra remote`, and `/remote`. |
 | `lua_plugins` | `false` | Every use of Lua: [plugins](/docs/plugins/), the [Lua API](/docs/lua-api/), global and project `init.lua`, and the `caudra-plugin-dev` skill. `--no-plugins` still turns Lua off for one run. |
 | `agent_messaging` | `false` | [Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. It needs `serve` too, and every participating process must opt in. |
 | `automations` | `false` | [Automations](/docs/automations/): scripts that act on session events when their conditions hold, within the limits in [`[automations]`](#automations), and the `caudra-automation-dev` skill. Messaging triggers and actions also need `agent_messaging`. |
@@ -288,13 +286,13 @@ automations = true
 | `push` | `false` | Push notifications from the web server to the mobile apps, set up in [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, or fails reaches each phone whose app is not connected. Needs `serve` too. |
 | `graphs` | `false` | The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which create, query and patch `.cgraph` files of objects, links and sourced claims. |
 
-Each switch is independent, so turning one on never turns on another. A missing file, table, or key leaves a switch off, and an unknown key is an error. `caudra remote` and `/remote` work when either `sandboxes` or `remote_workcell` is on, and each session checks the switch for its own source.
+Each switch is independent, so turning one on never turns on another. A missing file, table, or key leaves a switch off, and an unknown key is an error.
 
 Only the global file may hold `[experimental]`. Caudra rejects a project `.caudra/caudra.toml` that contains the table, even an empty one, so a repository cannot opt you in. Lua, tool allowlists, and saved sessions cannot turn a feature on either.
 
 Caudra reads the switches once at startup and keeps them until it exits. `/reload`, session switches, and ACP sessions all use the startup values. When the table changes on disk, Caudra shows a notice asking for a restart.
 
-A feature that is off is hidden and does no work. Its tools, commands, shortcuts, help entries, and status chips are gone, and startup skips it. Asking for it directly, such as typing its command or passing its flag, fails with a message that names the switch. A saved session attached to a sandbox or a remote workspace does not resume while its switch is off, and it never falls back to local execution. Turning a feature off keeps its data and leaves external resources alone, so a running sandbox keeps running until you stop it.
+A feature that is off is hidden and does no work. Its tools, commands, shortcuts, help entries, and status chips are gone, and startup skips it. Asking for it directly, such as typing its command or passing its flag, fails with a message that names the switch. A saved session attached to a remote workspace does not resume while its switch is off, and it never falls back to local execution. Turning a feature off keeps its data and leaves external resources alone.
 
 ## Migrating from Lua settings
 
@@ -498,7 +496,7 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `pass` | string[] | `[]` | Host variables forwarded to local shell commands: exact names or NAME_* prefixes, never a bare *. Values come from Caudra's environment and the global .env, never a project .env |
 | `set` | table | `{}` | Values set for local shell commands. {env:NAME} reads Caudra's environment and {file:PATH} reads a file. A value here wins over pass |
 
-These choose which host variables reach local [shell commands](/docs/cli/#forwarding-more-variables), and `/env` edits them. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot forward your credentials to the commands it asks for. A [sandbox](/docs/sandboxes/#shell-environment) forwards its guest's variables instead, set per profile.
+These choose which host variables reach local [shell commands](/docs/cli/#forwarding-more-variables), and `/env` edits them. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot forward your credentials to the commands it asks for.
 
 ### `agent.steering`
 
@@ -531,7 +529,7 @@ Recovery and advisory budgets are separate. Advisory rules allow at most 4 total
 
 Tool-planning evidence starts after the last response containing any successful tool result, including results outside the retained batch window. A background admission ends the failure episode without proving that the background work succeeded. Later terminal outcomes do not retroactively change that admission into a failed attempt.
 
-Relative-path evidence is the latest response only, and the hint yields to repetition and tool-planning advisories. While an earlier hint remains in context, even across user turns, no new hint is added. Once compaction removes it, another hint appears only if a later response uses absolute paths again. A suggestion climbs at most one directory with `../`. Local sessions get suggestions only when the working directory the model sees is the canonical project path. Remote workspaces, sandboxes, and source-code scopes get suggestions inside the working directory only. Paths with backticks, angle brackets, control characters, or invisible Unicode formatting characters are never quoted. Caudra never rewrites the paths a model sends.
+Relative-path evidence is the latest response only, and the hint yields to repetition and tool-planning advisories. While an earlier hint remains in context, even across user turns, no new hint is added. Once compaction removes it, another hint appears only if a later response uses absolute paths again. A suggestion climbs at most one directory with `../`. Local sessions get suggestions only when the working directory the model sees is the canonical project path. Remote workspaces and source-code scopes get suggestions inside the working directory only. Paths with backticks, angle brackets, control characters, or invisible Unicode formatting characters are never quoted. Caudra never rewrites the paths a model sends.
 
 An empty-response episode lives in the transcript tail, so it survives a restore and a new invocation. A message typed into a stall is answered, but it does not refill the budget: only a response carrying a tool call or visible text ends the episode. `max_stalled_turns` bounds the turns that interleaved rules spend between them, independently of any single rule's allowance.
 
@@ -736,7 +734,7 @@ Inside a Herdr pane, `auto` asks Herdr to create and remove worktrees, so each o
 | `tool` | bool | `false` | - | - | Give the model the read-only `code_intel` tool in local sessions: diagnostics, definitions, references, hover and symbol search |
 | `max_files` | usize | `20000` | 1 | 200000 | Most source files to index per project. Past it, Caudra indexes part of the project and reports the coverage as incomplete |
 
-Code intelligence is built in and runs on this machine. It parses each file for syntax errors and matches definitions and references by name, without a language server. It stays off for agents until `edit_feedback` or `tool` turns it on, and skips remote workspaces and sandboxes. See [Code intelligence](/docs/code-intelligence/).
+Code intelligence is built in and runs on this machine. It parses each file for syntax errors and matches definitions and references by name, without a language server. It stays off for agents until `edit_feedback` or `tool` turns it on, and skips remote workspaces. See [Code intelligence](/docs/code-intelligence/).
 
 ### `[images]`
 
@@ -919,7 +917,7 @@ Limits for [autopilot](/docs/autopilot/). Only the global `caudra.toml` may hold
 | `user_agent` | string | `auto` | The `User-Agent` header `webfetch` and `websearch` send. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires |
 | `render_fallback` | boolean | `false` | Lets `webfetch` load a page with little readable text again in the built-in browser, which may start the project's browser. Off by default: the page's WebRTC traffic leaves the browser directly, outside these network rules |
 
-`webfetch` reaches only the public internet unless this table names private targets as well. This table applies to local sessions. A [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/) keeps the public-internet rule. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point the model at your network.
+`webfetch` reaches only the public internet unless this table names private targets as well. This table applies to local sessions. A [remote workspace](/docs/remote-workspaces/) keeps the public-internet rule. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point the model at your network.
 
 ```toml
 [web]
@@ -928,7 +926,7 @@ allow_private_hosts = ["100.64.0.2:8787", "localhost:3000", "[fd7a::1]:80"]
 allow_private_networks = ["tailscale", "10.20.0.0/16"]
 ```
 
-With `user_agent = "auto"`, `webfetch` and `websearch` send the `User-Agent` of a current desktop Chrome. When Cloudflare answers with status 403 and a `cf-mitigated: challenge` header, they retry the request once with Caudra's own, such as `caudra/0.2.0 (linux; x86_64; abc1234)`. Any other value is sent as written, with no retry. The value must be printable ASCII. Sites with their own rule, such as Reddit, keep the `User-Agent` that site requires. A remote workspace or a sandbox sends Workcell's, such as `workcell/0.2.0 (linux; x86_64)`.
+With `user_agent = "auto"`, `webfetch` and `websearch` send the `User-Agent` of a current desktop Chrome. When Cloudflare answers with status 403 and a `cf-mitigated: challenge` header, they retry the request once with Caudra's own, such as `caudra/0.2.0 (linux; x86_64; abc1234)`. Any other value is sent as written, with no retry. The value must be printable ASCII. Sites with their own rule, such as Reddit, keep the `User-Agent` that site requires. A remote workspace sends Workcell's, such as `workcell/0.2.0 (linux; x86_64)`.
 
 An `allow_private_hosts` entry admits one host name or address on one port, whatever the name resolves to. An `allow_private_networks` entry admits any port, and a name only when every address it resolves to is public or inside a listed network. It takes a CIDR or one of these names:
 
@@ -1100,7 +1098,7 @@ Caudra follows platform directory conventions. On Linux and macOS that is XDG. O
 | Cache | `~/.cache/caudra/` | `%LOCALAPPDATA%\caudra\` |
 | Scratch | `$TMPDIR/caudra/` | `%TEMP%\caudra\` |
 
-Config holds `caudra.toml`, `permissions.toml`, `mcp.toml`, `providers.toml`, `workcell.toml`, `sandboxes.toml`, `init.lua`, `.env` and `commands/`. State holds sessions, the images and PDFs they refer to in `media/`, auth tokens, memories, plans, model-job bindings, sandbox lifecycle records, transfer recovery journals, and the [backups](#backups) Caudra saves before it upgrades a file. The install script puts the binary under `%LOCALAPPDATA%\caudra` on Windows, separate from these runtime directories.
+Config holds `caudra.toml`, `permissions.toml`, `mcp.toml`, `providers.toml`, `workcell.toml`, `init.lua`, `.env` and `commands/`. State holds sessions, the images and PDFs they refer to in `media/`, auth tokens, memories, plans, model-job bindings, and the [backups](#backups) Caudra saves before it upgrades a file. The install script puts the binary under `%LOCALAPPDATA%\caudra` on Windows, separate from these runtime directories.
 
 Scratch holds work that belongs outside your project, such as a file the model writes while thinking or a temporary a command leaves behind. Each project gets its own subdirectory, named by the project directory plus a three-word phrase derived from its path, as in `caudra-heroic-easy-grouse`. Two checkouts sharing a name get different phrases, so they cannot overwrite each other. The phrase is derived rather than drawn at random, so a project returns to the same directory on every run. Caudra creates it at startup and points `TMPDIR`, `TMP`, and `TEMP` at it, so every command Caudra runs puts its own temporary files there instead of the shared temp root. The model is told the path, and writing anywhere under the scratch root needs no approval. Paths beside the root still ask.
 
@@ -1114,17 +1112,16 @@ Set `CAUDRA_NAMESPACE` to choose the directory name yourself instead of letting 
 
 ## Config file versions
 
-Each TOML config file starts with a top-level `version`, the version of its format. A file without the key predates versioning, so Caudra reads it as version 1 and adds the key when it upgrades the file. `workcell.toml` and `sandboxes.toml` always required the key and reject a file without it. A build that finds a newer version than it reads refuses the file instead of guessing what it means, with an error that says the file needs a newer Caudra and where its backup is.
+Each TOML config file starts with a top-level `version`, the version of its format. A file without the key predates versioning, so Caudra reads it as version 1 and adds the key when it upgrades the file. `workcell.toml` has always required the key and rejects a file without it. A build that finds a newer version than it reads refuses the file instead of guessing what it means, with an error that says the file needs a newer Caudra and where its backup is.
 
 | File | Version | Without `version` | Newer than this build reads |
 |------|---------|-------------------|-----------------------------|
-| `caudra.toml` | 9 | Read as version 1 | Caudra stops with an error |
+| `caudra.toml` | 10 | Read as version 1 | Caudra stops with an error |
 | `permissions.toml` | 3 | Read as version 1 | Fails closed. Tool calls are denied until the file is fixed |
 | `mcp.toml` | 2 | Read as version 1 | Servers from that file do not start, and Caudra shows the error |
 | `providers.toml` | 2 | Read as version 1 | Caudra stops with an error |
 | `plugin.toml` | 1 | Read as version 1 | Every permission of that plugin is denied |
 | `workcell.toml` | 1 | Rejected | Rejected with an error |
-| `sandboxes.toml` | 1 | Rejected | Rejected with an error |
 
 When a release changes a format, it raises the version and Caudra upgrades older files as it reads them. A renamed key or tool name gets its new name, and a removed key is commented out rather than deleted. If an old key and its new name are both set, or the upgraded file would not load, Caudra leaves the file unchanged and shows the error.
 
@@ -1132,7 +1129,7 @@ When a release changes a format, it raises the version and Caudra upgrades older
 
 ### Global and project files
 
-At startup, Caudra rewrites each global file that is behind its format, after it saves a [backup](#backups). It does this only while no other Caudra process is running, because an older Caudra that is still open would refuse the upgraded file the next time it reloads it. While another session is open, Caudra reads the file upgraded in memory and leaves it unchanged on disk. A notice names the open sessions, and the next start tries again. Until then, saving to that file from inside Caudra fails with an error that says how to finish the upgrade. That covers `/env`, switching a feature in `/decisions`, turning a server on or off in `/mcp`, saving a key in `/login`, and the `/sandbox` manager.
+At startup, Caudra rewrites each global file that is behind its format, after it saves a [backup](#backups). It does this only while no other Caudra process is running, because an older Caudra that is still open would refuse the upgraded file the next time it reloads it. While another session is open, Caudra reads the file upgraded in memory and leaves it unchanged on disk. A notice names the open sessions, and the next start tries again. Until then, saving to that file from inside Caudra fails with an error that says how to finish the upgrade. That covers `/env`, switching a feature in `/decisions`, turning a server on or off in `/mcp`, and saving a key in `/login`.
 
 Caudra never rewrites the files in a project's `.caudra/` directory on its own, because they are usually committed and your teammates may run an older Caudra. It reads them upgraded in memory and shows a notice that names the command to update them.
 
@@ -1159,7 +1156,7 @@ reads like this after the upgrade:
 # My settings
 
 # Added by Caudra 0.2.0-preview.12 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 9
+version = 10
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 0.2.0-preview.12 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.

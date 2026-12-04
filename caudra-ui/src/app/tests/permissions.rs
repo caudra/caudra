@@ -7,9 +7,6 @@ const LOAD_BENCH_SESSION: &str = "CAUDRA_BENCH_SESSION";
 
 const LOAD_BENCH_SIZE: (u16, u16) = (120, 34);
 
-#[cfg(unix)]
-const PROGRAM_STATUS_SAVE: &str = "Sandbox save must await durable acknowledgment";
-
 const PERMISSION_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 const PATTERN_TEST_OTHER_COMMAND: &str = "fixture-second";
@@ -23,15 +20,6 @@ const PERMISSION_ALLOW_HINT: &str = "1. Yes";
 const PERMISSION_GUIDANCE_KEY: char = 'n';
 
 const PERMISSION_GUIDANCE_PROMPT: &str = "› ";
-
-/// The instance from the reported bug, named the way `/sandbox` lists it.
-const SANDBOX_INSTANCE_NAME: &str = "prowlix-instance";
-
-const UNNAMED_SANDBOX_MSG: &str = "the footer must name the sandbox the runtime attached to";
-
-const MANAGER_LOADED_MSG: &str = "naming the footer must not build the sandbox manager";
-
-const DAEMON_POLLED_MSG: &str = "naming the footer must not start a live instance snapshot";
 
 const GOAL_SPEND_IS_ITS_OWN: &str = "goal evaluation must not be billed as the conversation";
 
@@ -307,50 +295,6 @@ fn a_withdrawn_request_closes_its_form_without_a_reply() {
         Err(TryRecvError::Empty),
         "{EXPECT_NO_REPLY}"
     );
-}
-
-/// What `caudra --sandbox NAME` hands the runtime: a session attached to the
-/// named instance, with nothing having opened `/sandbox`.
-fn attached_at_startup() -> App {
-    let mut app = sandboxed_app(true);
-    app.sandbox_live.name = Some(SandboxName::parse(SANDBOX_INSTANCE_NAME).unwrap());
-    app
-}
-
-/// The reported bug. `caudra --sandbox prowlix-instance --sandbox-resume`
-/// attaches before anything opens `/sandbox`, and the footer still has to name
-/// the instance rather than the opaque server id the session is bound by.
-#[test]
-fn a_session_attached_at_startup_names_its_sandbox_without_opening_the_manager() {
-    let mut app = attached_at_startup();
-
-    let frame = rendered(&mut app);
-
-    assert!(!app.sandbox_manager.allocated(), "{MANAGER_LOADED_MSG}");
-    assert_eq!(footer_sandbox(&app), Some(SANDBOX_INSTANCE_NAME));
-    assert!(
-        frame.contains(&format!("[sandbox: {SANDBOX_INSTANCE_NAME}]")),
-        "{UNNAMED_SANDBOX_MSG}"
-    );
-}
-
-/// The name is local: it came from the selection that built the runtime. The
-/// live instance state is a daemon query, and naming the footer must not start
-/// one, so the snapshot poll stays gated on the manager being open.
-#[test]
-fn naming_the_sandbox_never_queries_the_daemon() {
-    let mut app = attached_at_startup();
-
-    let frame = rendered(&mut app);
-
-    assert_eq!(app.poll_sandbox(), Dirty::NO);
-    assert!(
-        frame.contains(SANDBOX_INSTANCE_NAME),
-        "{UNNAMED_SANDBOX_MSG}"
-    );
-    assert!(!app.sandbox_manager.is_open());
-    assert!(app.sandbox_live.snapshot.is_none(), "{DAEMON_POLLED_MSG}");
-    assert!(app.sandbox_live.scope.is_none(), "{DAEMON_POLLED_MSG}");
 }
 
 /// The bar is the fast way down a long transcript, and it has to beat the
@@ -2020,33 +1964,6 @@ fn pane_status_permission_persistence_is_automatic(closed: bool) {
             .any(|record| record.rule.lifetime == PermissionLifetime::Project)
     );
     assert_eq!(app.pane_status().state, PaneState::Idle);
-}
-
-#[cfg(unix)]
-#[test_case(false, PaneState::Blocked(None); "unsaved_draft")]
-#[test_case(true, PaneState::Working; "draft_awaiting_persistence")]
-fn pane_status_sandbox_draft_and_save(pending: bool, expected: PaneState) {
-    let (_directory, _store, manager) = sandbox_manager_fixture();
-    let mut app = test_app();
-    app.sandbox_manager = manager;
-    app.sandbox_manager.handle_key(key(KeyCode::Delete));
-    app.sandbox_manager.handle_key(key(KeyCode::Char('s')));
-    assert!(app.sandbox_manager.dirty());
-    if pending {
-        assert!(
-            matches!(
-                app.sandbox_manager.handle_key(kb::SAVE.to_key_event()),
-                SandboxAction::Store { .. }
-            ),
-            "{PROGRAM_STATUS_SAVE}"
-        );
-    }
-    assert_eq!(app.sandbox_manager.pending(), pending);
-    assert_eq!(
-        app.pane_status().state,
-        expected,
-        "{PROGRAM_STATUS_DECISION}"
-    );
 }
 
 /// Checkpointing mid-batch used to freeze the tools as failed forever. The

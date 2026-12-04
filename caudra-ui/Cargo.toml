@@ -12,7 +12,6 @@ caudra-agent = { workspace = true }
 caudra-terminal-host = { workspace = true }
 caudra-automation = { workspace = true }
 caudra-config = { workspace = true }
-caudra-sandbox = { workspace = true }
 caudra-diff = { workspace = true }
 caudra-docs = { workspace = true }
 caudra-grab = { workspace = true }

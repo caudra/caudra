@@ -21,8 +21,6 @@ mod open;
 mod permissions;
 mod prompt;
 mod restart;
-mod sandbox;
-mod sandbox_transfer;
 mod serve;
 mod service;
 mod storage;
@@ -553,17 +551,11 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
     }
     match &cli.command {
         Some(
-            Command::Sandbox { .. }
-            | Command::Auth {
-                action: AuthAction::Sandbox { .. },
-            },
-        ) => features.require(Feature::Sandboxes),
-        Some(Command::Auth {
-            action: AuthAction::Workcell { .. },
-        }) => features.require(Feature::RemoteWorkcell),
-        Some(Command::Remote { .. }) if !features.enabled(Feature::Sandboxes) => {
-            features.require(Feature::RemoteWorkcell)
-        }
+            Command::Auth {
+                action: AuthAction::Workcell { .. },
+            }
+            | Command::Remote { .. },
+        ) => features.require(Feature::RemoteWorkcell),
         Some(Command::Message {
             action: MessageAction::Check,
         }) => Ok(()),
@@ -648,10 +640,6 @@ pub fn dispatch(
     }
     apply_account_overrides(&cli.accounts)?;
     match cli.command.take() {
-        Some(Command::Sandbox { action }) => {
-            let storage = StateDir::resolve().context("resolve data directory")?;
-            sandbox::run(action, &storage, cli.startup.features)?;
-        }
         Some(Command::Permissions { action, database }) => {
             if cli.workcell.is_set() || cli.ephemeral {
                 return Err(color_eyre::eyre::eyre!(
@@ -672,7 +660,6 @@ pub fn dispatch(
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
-                AuthAction::Sandbox { action } => sandbox::auth(action, &storage)?,
                 AuthAction::Login {
                     provider,
                     image: true,

@@ -42,7 +42,7 @@ use test_case::test_case;
 
 use super::Host;
 use super::native::{PROJECT, open_tab};
-use super::tab_inputs::{SANDBOX_CWD, TAB_SANDBOX};
+use super::tab_inputs::{REMOTE_CWD, TAB_REMOTE};
 use crate::lifecycle::STOP_WITHIN;
 use crate::native::{
     COPY_NOT_SERVED, FORK_ADOPTION_INTENT, LinkControllers, NativeLink, OperationIds,
@@ -74,8 +74,8 @@ const STATE_DIVERGED: &str = "a remote tab's command must leave the session as t
 const NOT_A_SERVER: &str = "no-such-server";
 const NO_RUN: u64 = 999;
 const NOT_A_TASK: &str = "no-such-task";
-/// A directory the sandbox workspace does not resolve.
-const OUTSIDE_THE_SANDBOX: &str = "elsewhere";
+/// A directory the remote workspace does not resolve.
+const OUTSIDE_THE_WORKSPACE: &str = "elsewhere";
 const NOT_QUEUED: &str = "a tab's prompt must be queued";
 const NOT_RECONCILED: &str = "the host's session reconciles its record as it opens";
 const GUIDED_TASK: &str = "guided-task";
@@ -318,7 +318,7 @@ fn tools_preview() -> SessionQuery {
         thinking: ThinkingConfig::Off,
         mode: AgentMode::Build,
         session_plan: false,
-        cwd: SANDBOX_CWD.into(),
+        cwd: REMOTE_CWD.into(),
     }))
 }
 
@@ -664,19 +664,16 @@ fn a_remote_tab_forks_on_its_host_through_the_hosts_intents() {
 /// A remote tab's move within the remote workspace its host's session works in resolves there,
 /// as the host's own `cd` does: a directory the workspace resolves moves the session within it,
 /// and one it does not is refused, the session left where it was.
-#[test_case(SANDBOX_CWD, true ; "a_directory_the_workspace_resolves")]
-#[test_case(OUTSIDE_THE_SANDBOX, false ; "one_it_does_not")]
+#[test_case(REMOTE_CWD, true ; "a_directory_the_workspace_resolves")]
+#[test_case(OUTSIDE_THE_WORKSPACE, false ; "one_it_does_not")]
 fn a_remote_tab_moves_within_its_hosts_remote_workspace(cwd: &str, moves: bool) {
     super::isolated(|| {
         let host = Host::for_tabs_with(None, None, STOP_WITHIN, |_| {});
         let client = host.connect();
         let (project, _script) = client.project(PROJECT);
-        let workspace = TAB_SANDBOX.workspace(&project);
-        let session = StoredSession::new_with_workspace(
-            SELECTED_SPEC,
-            SANDBOX_CWD,
-            workspace.binding.clone(),
-        );
+        let workspace = TAB_REMOTE.workspace(&project);
+        let session =
+            StoredSession::new_with_workspace(SELECTED_SPEC, REMOTE_CWD, workspace.binding.clone());
         let lease =
             Arc::new(SessionLease::acquire(&StateDir::resolve().unwrap(), session.id).unwrap());
         let attach = Open::Attach {
@@ -718,7 +715,7 @@ fn a_remote_tab_moves_within_its_hosts_remote_workspace(cwd: &str, moves: bool) 
         assert_eq!(moved.starts_with("Ok"), moves, "{moved}");
         assert_eq!(
             working_in.as_deref(),
-            Some(Path::new(SANDBOX_CWD)),
+            Some(Path::new(REMOTE_CWD)),
             "{NOT_MOVED}"
         );
     });

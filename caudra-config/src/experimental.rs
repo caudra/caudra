@@ -5,8 +5,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use thiserror::Error;
 
 /// Indexed by [`Feature`] discriminant, so the enum and its config keys stay one list.
-const FEATURE_KEYS: [&str; 9] = [
-    "sandboxes",
+const FEATURE_KEYS: [&str; 8] = [
     "remote_workcell",
     "lua_plugins",
     "agent_messaging",
@@ -21,7 +20,6 @@ const FEATURE_KEYS: [&str; 9] = [
 /// `[experimental]` table of the global `caudra.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Feature {
-    Sandboxes,
     RemoteWorkcell,
     LuaPlugins,
     AgentMessaging,
@@ -33,8 +31,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 9] = [
-        Self::Sandboxes,
+    pub const ALL: [Self; 8] = [
         Self::RemoteWorkcell,
         Self::LuaPlugins,
         Self::AgentMessaging,
@@ -56,7 +53,6 @@ impl Feature {
     /// What the switch covers, phrased to read before "are experimental".
     pub fn subject(self) -> &'static str {
         match self {
-            Self::Sandboxes => "managed sandboxes",
             Self::RemoteWorkcell => "direct remote Workcell connections",
             Self::LuaPlugins => "Lua plugins and init.lua",
             Self::AgentMessaging => "agent messages",
@@ -114,15 +110,12 @@ impl FeatureFlags {
     }
 
     /// A saved workspace reconnects only through a source this process
-    /// enabled. Managed sandboxes are known by their lifecycle record, since
-    /// they reach Workcell over the same remote transport as a direct
-    /// connection; any other non-local source is a direct one.
+    /// enabled; any non-local source is a direct remote Workcell connection.
     pub fn require_source(
         self,
         binding: Option<&StoredWorkspaceBinding>,
     ) -> Result<(), FeatureDisabled> {
         match binding {
-            Some(binding) if binding.sandbox_record().is_some() => self.require(Feature::Sandboxes),
             Some(binding) if !binding.is_local() => self.require(Feature::RemoteWorkcell),
             _ => Ok(()),
         }
@@ -200,7 +193,7 @@ mod tests {
         }
     }
 
-    #[test_case(Feature::Sandboxes, "experimental.sandboxes"; "sandboxes")]
+    #[test_case(Feature::RemoteWorkcell, "experimental.remote_workcell"; "remote_workcell")]
     #[test_case(Feature::AgentMessaging, "experimental.agent_messaging"; "agent_messaging")]
     #[test_case(Feature::Automations, "experimental.automations"; "automations")]
     #[test_case(Feature::Serve, "experimental.serve"; "serve")]

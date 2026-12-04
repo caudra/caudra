@@ -944,18 +944,10 @@ impl AgentHandles {
     }
 
     pub(crate) fn apply_to_app(&self, app: &mut App) {
-        let sandbox = app
-            .state
-            .session
-            .workspace_binding()
-            .and_then(|binding| binding.sandbox_record());
-        let gate = app.sandbox_live.network_gate.clone();
         let stop_latch = Arc::clone(&self.shares.stop_latch);
-        self.queue.sender().set_dispatch_guard(Arc::new(move || {
-            !crate::sandbox::transfer::active()
-                && stop_latch.refusal().is_none()
-                && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
-        }));
+        self.queue
+            .sender()
+            .set_dispatch_guard(Arc::new(move || stop_latch.refusal().is_none()));
         let state = self.events.snapshot().state;
         app.session_selection = state.selection;
         app.runtime_wakes = state.wakes;

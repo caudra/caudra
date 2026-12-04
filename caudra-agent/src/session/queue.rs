@@ -32,10 +32,6 @@ pub const COMPACT_LABEL: &str = "/compact";
 const PAUSED_AFTER_FAILURE: u8 = 1;
 const PAUSED_BY_CONTROLLER: u8 = 2;
 
-/// Whether the host holds every dispatch for a while, such as during a
-/// sandbox transfer, whatever the session's own guard says.
-pub type DispatchHold = fn() -> bool;
-
 /// Tells the session's hosts of an item that left the queue without a run
 /// taking it, so a host that owes its sender an answer gives one.
 pub type RemovalAnnouncer = Arc<dyn Fn(QueueRemoval) + Send + Sync>;
@@ -220,7 +216,6 @@ pub struct QueueSender {
 
 pub struct QueueReceiver {
     dispatch_guard: SharedDispatchGuard,
-    hold: DispatchHold,
     next_ready: Arc<AtomicBool>,
     /// Readiness a controller across a link asserted while a run processed, which it hears no
     /// finish to assert again: finishing the run lets the next turn go for it.
@@ -267,10 +262,6 @@ struct Adoption {
 }
 
 pub fn queue() -> (QueueSender, QueueReceiver) {
-    queue_held_by(|| false)
-}
-
-pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
     let (queue, receiver) = editable_queue();
     let paused = Arc::new(AtomicU8::new(0));
     let claim_gate = Arc::new(Mutex::new(()));
@@ -303,7 +294,6 @@ pub fn queue_held_by(hold: DispatchHold) -> (QueueSender, QueueReceiver) {
         },
         QueueReceiver {
             dispatch_guard,
-            hold,
             next_ready,
             owed_next_turn,
             queue: receiver,
@@ -980,7 +970,7 @@ impl QueueReceiver {
     }
 
     fn dispatch_allowed(&self) -> bool {
-        !(self.hold)() && guard_allows(&self.dispatch_guard)
+        guard_allows(&self.dispatch_guard)
     }
 
     pub fn claim_idle(&self, min_run_id: u64) -> Vec<(QueueItemId, QueueItem)> {

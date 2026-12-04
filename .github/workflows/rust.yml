@@ -433,10 +433,6 @@ jobs:
           cargo test --locked -p workcell-mcp-files --lib staged_files_keep_exact_permission_bits
           cargo test --locked -p workcell-mcp-files --lib metadata_descriptors_refuse_unsupported_platforms
       - run: cargo test --locked -p caudra-agent directory_ancestry_respects_sticky_permissions
-      - name: Check sandbox platform guards
-        run: |
-          cargo clippy --locked -p caudra-sandbox --tests -- -D warnings
-          cargo test --locked -p caudra-sandbox local_admin::image
       - run: make build ARGS=--locked
 
   windows:

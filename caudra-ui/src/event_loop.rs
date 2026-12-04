@@ -16,7 +16,7 @@ use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Weak, mpsc};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -82,10 +82,6 @@ use color_eyre::eyre::{Context, Report, eyre};
 use flume::{Sender, TryRecvError};
 use peers::{MovingOut, PeerRegistration, Release, Vacating};
 
-use crate::sandbox::{
-    LiveOperation, NETWORK_RECOVERY, NetworkGate, SandboxAttachment, SandboxConnector,
-    SandboxControl, SandboxReadiness,
-};
 use caudra_agent::autopilot::autopilot_caveats;
 #[cfg(test)]
 use caudra_agent::background::BackgroundTasks;
@@ -101,8 +97,8 @@ use caudra_agent::prompt::profile::{
 use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::session::control::{
     BEING_REMOVED, ControlError, Controller, HostImplemented, PlanImplementation, QueueControl,
-    QueueOutcome, QueuePrompt, QueueRequest, RunControl, SessionCommand as ControlRequest,
-    Transition, TransitionReceipt, VacateHook, WorkspaceRebindTarget,
+    QueueOutcome, QueuePrompt, QueueRequest, SessionCommand as ControlRequest, Transition,
+    TransitionReceipt, VacateHook, WorkspaceRebindTarget,
 };
 use caudra_agent::session::restore_guard::RestoreGuard;
 use caudra_agent::session::scheduler::{AutomaticInput, DeliveryReport, SessionFacts, Verdict};
@@ -123,7 +119,6 @@ use caudra_automation::snapshot::{AutomationEvent, SettleBlocker};
 use caudra_config::decision_features_file::set_decision_feature_mode;
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
-use caudra_config::sandbox::SandboxName;
 use caudra_config::{
     AutomationsConfig, AutopilotConfig, Feature, FeatureMode, ModelPolicy, PermissionsConfig,
     SnapshotsConfig, UiConfig, fail_closed_permissions, try_load_permissions,
@@ -146,7 +141,6 @@ use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
 use caudra_storage::id::{IdParseError, SessionId};
-use caudra_storage::remote_operation_journal::RemoteOperationJournal;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
     SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation,
@@ -155,7 +149,6 @@ use caudra_storage::sessions::{
 use caudra_storage::state::WorkspaceTabs;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::worktrees;
-use caudra_workbench::WorkbenchAction;
 use caudra_workcell::{ShellEnvironmentTarget, WebsearchControl, automation_http_client};
 use caudra_workspace::{WorkspaceControlCommand, WorkspaceSession};
 use crossterm::event::KeyEventKind;
@@ -169,7 +162,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 pub(crate) use crate::agent::SessionTransition;
-use crate::agent::{AgentCommand, AgentHandles, ModelSlot, TransitionSource};
+use crate::agent::{AgentHandles, ModelSlot, TransitionSource};
 use crate::app::decisions::feature_saved;
 use crate::app::permission_editor::{
     ConversationPermissions, GrantRow, attach_session_permissions,
@@ -248,7 +241,6 @@ const NOT_LIVE_ERR: &str = "session not live";
 const CWD_BUSY_ERR: &str = "Wait for all sessions to become idle before changing directory";
 const CWD_REVERT_ERR: &str = "Resolve pending reverts before changing directory";
 const CD_SAVE_FAILED: &str = "cd: changed working directory but failed to persist every session";
-const SANDBOX_SAVE_FAILED: &str = "Session save failed; workspace unchanged";
 const WORKSPACE_UNSETTLED: &str = "Workspace unchanged, because saving a session keeps failing";
 const NOTHING_TO_NAME_ERR: &str = "Nothing said yet, so there is nothing to name";
 const NO_TITLE_ERR: &str = "The model returned nothing usable";
@@ -262,8 +254,6 @@ const RELOCATION_CHANGED_ERR: &str = "Session selection changed; reopen the relo
 const RELOCATION_SHUTDOWN_ERR: &str = "Session relocation aborted before changing directories";
 const RELOCATION_ADMISSION_ERR: &str =
     "Session relocation is in progress; retry after the workspace restarts";
-const SANDBOX_WORK_BUSY: &str =
-    "Wait for agents, queues, background tasks and shells before a sandbox action";
 const WORKTREE_REPOSITORY_ERR: &str =
     "Worktrees need a git repository, and this session works outside one";
 const SESSION_OPEN_ELSEWHERE: &str =
@@ -393,8 +383,6 @@ pub(crate) struct ShutdownReport {
     /// reports the time since the reload rather than since launch.
     pub run_time: Duration,
     pub relocation: Option<Handoff>,
-    pub sandbox: Option<SandboxAttachment>,
-    pub sandbox_control: Option<SandboxControl>,
 }
 
 /// Hears the models each discovery listing finds.
@@ -457,14 +445,6 @@ pub struct EventLoopParams {
     pub permissions: Arc<PermissionManager>,
     pub pattern_suggestion_loader: Option<PatternSuggestionLoader>,
     pub permission_authority_factory: Option<PermissionAuthorityFactory>,
-    pub sandbox_connector: Option<SandboxConnector>,
-    pub transfer_connector: Option<crate::sandbox::transfer::TransferConnector>,
-    pub initial_seed: Option<crate::sandbox::InitialSeed>,
-    pub sandbox_readiness: Option<SandboxReadiness>,
-    /// The sandbox the runtime was built on. Carried rather than looked up,
-    /// because the selection that built the runtime already named it and the
-    /// binding a session stores keeps only an opaque record id.
-    pub sandbox_name: Option<SandboxName>,
     /// Where shell commands run, which decides what `/env` lists and edits.
     pub shell_environment: ShellEnvironmentTarget,
     pub timeouts: Timeouts,
@@ -1050,7 +1030,7 @@ impl SessionRuntime {
             running: self.app.status != Status::Idle,
             awaiting_input: self.app.awaiting_input(),
             holds_recovery: self.app.holds_recovery_text(),
-            admission_blocked: self.app.sandbox_network_dispatch_blocker().is_some(),
+            admission_blocked: false,
             paused: self.handles.queue.sender().controller_paused(),
             suppressed: self.app.automatic_wakes_suppressed,
             retry_pending: self.app.background_delivery.retry_pending(Instant::now()),
@@ -1072,8 +1052,6 @@ impl SessionRuntime {
             && !self.app.holds_recovery_text()
             && !self.app.plan_choice_pending()
             && self.app.shell.active_ids().is_empty()
-            && self.app.sandbox_network_dispatch_blocker().is_none()
-            && !crate::sandbox::transfer::active()
     }
 
     /// What keeps the session from settling, as its automations see it; empty once it has.
@@ -1117,9 +1095,7 @@ impl SessionRuntime {
         let name = self.messaging_name();
         self.app.observe_automations(held_messages, name, blockers);
         self.handles.allow_automation_delivery(
-            self.admits(AutomaticInput::Automation)
-                && !crate::sandbox::transfer::active()
-                && self.app.automation_delivery_due(),
+            self.admits(AutomaticInput::Automation) && self.app.automation_delivery_due(),
         );
     }
 
@@ -1553,12 +1529,7 @@ struct SpawnCtx {
     permissions: Arc<PermissionManager>,
     pattern_suggestion_loader: Option<PatternSuggestionLoader>,
     permission_authority_factory: Option<PermissionAuthorityFactory>,
-    sandbox_connector: Option<SandboxConnector>,
-    transfer_connector: Option<crate::sandbox::transfer::TransferConnector>,
-    sandbox_readiness: Option<SandboxReadiness>,
-    sandbox_name: Option<SandboxName>,
     shell_environment: ShellEnvironmentTarget,
-    network_gate: Arc<Mutex<NetworkGate>>,
     timeouts: Timeouts,
     custom_commands: Arc<[CustomCommand]>,
     no_commands: bool,
@@ -1590,8 +1561,8 @@ struct SpawnCtx {
     untrusted_init_lua: Option<UntrustedInit>,
     workspace_session: Option<WorkspaceSession>,
     websearch: Option<WebsearchControl>,
-    /// The directory Caudra itself runs in, kept only for a sandbox session:
-    /// there `{cwd}` names a path inside the VM, and the host checkout is a
+    /// The directory Caudra itself runs in, kept only for a remote Workcell session:
+    /// there `{cwd}` names a path on the remote host, and the local checkout is a
     /// second, separate source of instruction files.
     host_cwd: Option<PathBuf>,
     remote_platform: Option<String>,
@@ -1882,7 +1853,7 @@ impl SpawnCtx {
         })
     }
 
-    /// The sandbox workspace `app`'s session works in, which the host never resolves itself.
+    /// The remote workspace `app`'s session works in, which the host never resolves itself.
     fn tab_workspace(&self, app: &App) -> Option<TabWorkspace> {
         Some(TabWorkspace {
             session: app.workspace_session.clone()?,
@@ -2116,13 +2087,8 @@ impl SpawnCtx {
         app.memory_config = self.config.memory.clone();
         app.skill_packs = self.config.builtin_skills.packs();
         app.settings.task_model_choice = self.config.task_model_choice;
-        app.sandbox_live.connector = self.sandbox_connector.clone();
-        app.sandbox_live.transfer_connector = self.transfer_connector.clone();
-        app.sandbox_live.readiness = self.sandbox_readiness.clone();
-        app.sandbox_live.name = self.sandbox_name.clone();
         app.shell_env.target = self.shell_environment.clone();
         app.settings.websearch = self.websearch.clone();
-        app.sandbox_live.network_gate = self.network_gate.clone();
         app.conversation_permissions = conversation_permissions;
         app.permission_authority_factory = self.permission_authority_factory.clone();
         app.sync_permission_authority()
@@ -2456,11 +2422,6 @@ pub(crate) struct EventLoop<'t> {
     /// The saves a workspace change waits on, holding every tab's next turn meanwhile.
     tab_saves: Option<TabSaves>,
     cd_saves: Option<CdSaves>,
-    sandbox: Option<SandboxAttachment>,
-    sandbox_control: Option<SandboxControl>,
-    sandbox_holds: Vec<SessionTransition>,
-    /// The transitions a sandbox action waits on, holding input and peer runs meanwhile.
-    sandbox_reserving: Option<Reservation>,
     config_reload: ConfigReload,
     release_rx: Option<flume::Receiver<ReleaseRequest>>,
     releases: Vec<Release>,
@@ -2469,23 +2430,6 @@ pub(crate) struct EventLoop<'t> {
 }
 
 impl SessionTransition {
-    fn release_settled<'a>(
-        reservations: &mut Vec<Self>,
-        apps: impl IntoIterator<Item = &'a App>,
-    ) -> bool {
-        if reservations.is_empty()
-            || apps.into_iter().any(|app| {
-                app.sandbox_live.reply.is_some()
-                    || app.sandbox_live.transfer.is_some()
-                    || app.sandbox_live.attachment.is_some()
-            })
-        {
-            return false;
-        }
-        reservations.clear();
-        true
-    }
-
     async fn reserve_held(source: TransitionSource) -> Result<Self, String> {
         source.hold().await
     }
@@ -2533,29 +2477,6 @@ fn answer_off_loop<T: Send + 'static>(
     })
     .detach();
     answered
-}
-
-struct Reservation {
-    reserved: smol::Task<Result<Vec<SessionTransition>, String>>,
-    asked: bool,
-}
-
-impl Reservation {
-    fn start(sessions: &[SessionRuntime]) -> Self {
-        Self {
-            reserved: smol::spawn(SessionTransition::reserve_all(sessions)),
-            asked: true,
-        }
-    }
-
-    /// What the reservation came to, once it did.
-    fn landed(&mut self) -> Option<Result<Vec<SessionTransition>, String>> {
-        self.asked = true;
-        if !self.reserved.is_finished() {
-            return None;
-        }
-        future::block_on(future::poll_once(&mut self.reserved))
-    }
 }
 
 /// What the stopped sessions go on to once every one of them is saved.
@@ -2852,11 +2773,6 @@ impl<'t> EventLoop<'t> {
             permissions,
             pattern_suggestion_loader,
             permission_authority_factory,
-            sandbox_connector,
-            transfer_connector,
-            initial_seed,
-            sandbox_readiness,
-            sandbox_name,
             shell_environment,
             timeouts,
             exit_on_done,
@@ -2950,7 +2866,6 @@ impl<'t> EventLoop<'t> {
                 host.messaging()
                     && config.features.enabled(Feature::AgentMessaging)
                     && workspace_session.is_none()
-                    && sandbox_name.is_none()
             }),
             storage,
             background_enabled: !exit_on_done,
@@ -2969,14 +2884,9 @@ impl<'t> EventLoop<'t> {
             permissions,
             pattern_suggestion_loader,
             permission_authority_factory,
-            sandbox_connector,
-            transfer_connector,
-            sandbox_readiness,
-            sandbox_name,
             shell_environment,
             timeouts,
             custom_commands: Arc::from(commands),
-            network_gate: Arc::default(),
             no_commands,
             lua_command_reader,
             keymap_reader,
@@ -3042,7 +2952,6 @@ impl<'t> EventLoop<'t> {
         if launch_autopilot {
             app.engage_autopilot_alone();
         }
-        app.install_initial_seed(initial_seed);
         app.exit_on_done = exit_on_done;
         let show_login = match login {
             StartupLogin::Ready => false,
@@ -3122,10 +3031,6 @@ impl<'t> EventLoop<'t> {
             relocation_reserving: None,
             tab_saves: None,
             cd_saves: None,
-            sandbox: None,
-            sandbox_control: None,
-            sandbox_holds: Vec::new(),
-            sandbox_reserving: None,
             config_reload: ConfigReload::new(settings_reloader, &cwd),
             release_rx,
             releases: Vec::new(),
@@ -3291,19 +3196,18 @@ impl<'t> EventLoop<'t> {
         let mut urgent = false;
         self.open_changelog_if_owed(initial_prompt.is_some());
         let result = loop {
-            if self.relocation.is_some() || self.sandbox.is_some() || self.sandbox_control.is_some()
-            {
+            if self.relocation.is_some() {
                 break Ok(());
             }
             dirty |= self.tick();
-            if self.sandbox_control.is_some() || self.relocation.is_some() {
+            if self.relocation.is_some() {
                 break Ok(());
             }
             match self.drain_channels() {
                 Ok(d) => dirty |= d,
                 Err(e) => break Err(e),
             }
-            if self.relocation.is_some() || self.sandbox.is_some() {
+            if self.relocation.is_some() {
                 break Ok(());
             }
             if self.focused_app().lifecycle_blocker().is_none()
@@ -3396,7 +3300,6 @@ impl<'t> EventLoop<'t> {
     /// stepping session's own events wait until its step lands.
     fn next_wake(&self, timeout: Duration) -> Option<Wake> {
         let holding = !self.pending_opens.is_empty()
-            || self.sandbox_reserving.is_some()
             || self.relocation_reserving.is_some()
             || self.sessions.iter().any(SessionRuntime::stepping)
             || self.sessions.iter().any(SessionRuntime::reserving);
@@ -3744,11 +3647,6 @@ impl<'t> EventLoop<'t> {
     /// looking at would lose the output.
     fn tick(&mut self) -> Dirty {
         self.sync_linked_tabs();
-        let blocked: Vec<_> = self
-            .sessions
-            .iter()
-            .map(|runtime| runtime.app.sandbox_network_dispatch_blocker())
-            .collect();
         self.sync_auto_theme();
         let mut dirty = self.poll_appearance();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
@@ -3759,12 +3657,9 @@ impl<'t> EventLoop<'t> {
                 dirty |= rt.app.tick();
             } else {
                 let _ = rt.app.float_mgr.tick();
-                dirty |= rt.app.poll_sandbox();
             }
         }
         self.drop_unasked_tab_saves();
-        self.drop_unasked_reservation();
-        dirty |= self.poll_sandbox_actions();
         dirty |= self.advance_relocation();
         dirty |= self.land_cd_saves();
         let settings_stale = self.sessions.iter_mut().fold(false, |stale, runtime| {
@@ -3774,95 +3669,7 @@ impl<'t> EventLoop<'t> {
             self.reread_settings();
             dirty |= Dirty::YES;
         }
-        for (runtime, previous) in self.sessions.iter_mut().zip(blocked) {
-            let current = runtime.app.sandbox_network_dispatch_blocker();
-            if previous.is_some() && current.is_none() {
-                runtime.handles.queue.sender().wake_dispatch();
-            }
-            if current == Some(NETWORK_RECOVERY) && previous != current {
-                runtime.app.flash(NETWORK_RECOVERY.into());
-                if runtime.app.status == Status::Streaming {
-                    let run_id = runtime.app.begin_main_cancel(true, true);
-                    let run_id = runtime.latest_run(run_id);
-                    let _ = runtime.handles.run_command(AgentCommand::Cancel { run_id });
-                }
-            }
-        }
         dirty
-    }
-
-    /// [`Self::sandbox_admission`], which a transition asks for once every tab is stored:
-    /// `None` while their saves land.
-    fn sandbox_gate(&mut self, transition: bool) -> Result<Option<Vec<SessionTransition>>, String> {
-        if transition && self.sandbox_reserving.is_none() {
-            match self.tabs_stored() {
-                Landing::Waiting => return Ok(None),
-                Landing::Failed { error, .. } => {
-                    return Err(format!("{SANDBOX_SAVE_FAILED}: {error}"));
-                }
-                Landing::Stored => self.saves_settled()?,
-            }
-        }
-        self.sandbox_admission(transition, None)
-    }
-
-    fn sandbox_work_idle(&self) -> Result<(), String> {
-        if self.sessions.iter().all(SessionRuntime::work_quiescent) {
-            Ok(())
-        } else {
-            Err(SANDBOX_WORK_BUSY.into())
-        }
-    }
-
-    /// Every tab's transitions, once they are reserved and the sandbox action may go ahead:
-    /// `None` while the reservation runs.
-    fn sandbox_admission(
-        &mut self,
-        transition: bool,
-        transfer_owner: Option<usize>,
-    ) -> Result<Option<Vec<SessionTransition>>, String> {
-        if let Err(refusal) = self.sandbox_action_free(transition, transfer_owner) {
-            self.sandbox_reserving = None;
-            return Err(refusal);
-        }
-        let Some(reserved) = self
-            .sandbox_reserving
-            .get_or_insert_with(|| Reservation::start(&self.sessions))
-            .landed()
-        else {
-            return Ok(None);
-        };
-        self.sandbox_reserving = None;
-        reserved.map(Some)
-    }
-
-    /// Refuses a sandbox action while a tab works, blocks it, or holds unreconciled mutations.
-    fn sandbox_action_free(
-        &self,
-        transition: bool,
-        transfer_owner: Option<usize>,
-    ) -> Result<(), String> {
-        self.sandbox_work_idle()?;
-        for (index, runtime) in self.sessions.iter().enumerate() {
-            if let Some(reason) = if transfer_owner == Some(index) {
-                runtime.app.transfer_start_blocker()
-            } else {
-                runtime.app.sandbox_action_blocker(transition)
-            } {
-                return Err(reason.into());
-            }
-            if let Some(binding) = runtime.app.state.session.workspace_binding()
-                && RemoteOperationJournal::open(&self.ctx.storage)
-                    .map_err(|error| error.to_string())?
-                    .list_pending(binding)
-                    .map_err(|error| error.to_string())?
-                    .iter()
-                    .any(|record| record.reachable_from(binding))
-            {
-                return Err("Reconcile pending Workcell mutations before a sandbox action".into());
-            }
-        }
-        Ok(())
     }
 
     /// Whether every tab is stored as it stands, starting their saves when none are under way.
@@ -3890,231 +3697,6 @@ impl<'t> EventLoop<'t> {
         }
         if let Some(saves) = &mut self.tab_saves {
             saves.unask();
-        }
-    }
-
-    /// Lets go of the reservation no sandbox action asked after since the last call.
-    fn drop_unasked_reservation(&mut self) {
-        if let Some(reserving) = &mut self.sandbox_reserving
-            && !mem::take(&mut reserving.asked)
-        {
-            self.sandbox_reserving = None;
-        }
-    }
-
-    fn poll_sandbox_actions(&mut self) -> Dirty {
-        if let Err(disabled) = self.ctx.config.features.require(Feature::Sandboxes) {
-            return Dirty::any(
-                self.sessions
-                    .iter_mut()
-                    .map(|runtime| runtime.app.refuse_sandbox_work(&disabled)),
-            );
-        }
-        self.release_settled_sandbox_reservations();
-        let mut dirty = Dirty::NO;
-        for index in 0..self.sessions.len() {
-            if self.sessions[index].app.sandbox_live.transfer.is_some()
-                && self.sessions[index]
-                    .app
-                    .sandbox_live
-                    .transfer_queued
-                    .as_ref()
-                    .is_some_and(|(_, command)| {
-                        matches!(
-                            command,
-                            crate::sandbox::transfer::TransferCommand::Open { .. }
-                        )
-                    })
-            {
-                continue;
-            }
-            if let Some((scope, command)) =
-                self.sessions[index].app.sandbox_live.transfer_queued.take()
-            {
-                if !self.sessions[index].app.transfer_scope_current(&scope) {
-                    self.sessions[index].app.transfer_failed(
-                        "Attachment or transfer roots changed; compare again".into(),
-                    );
-                    continue;
-                }
-                let opening = matches!(
-                    command,
-                    crate::sandbox::transfer::TransferCommand::Open { .. }
-                );
-                // A reservation runs on the global executor, whose agent dispatchers block
-                // that thread while they wait for a claim. So reserve first, then take the
-                // claims and confirm quiescence again under them.
-                let admitted = if opening {
-                    self.sandbox_admission(false, Some(index))
-                } else {
-                    Ok(Some(Vec::new()))
-                };
-                let admitted = match admitted {
-                    Ok(None) => {
-                        self.sessions[index].app.sandbox_live.transfer_queued =
-                            Some((scope, command));
-                        continue;
-                    }
-                    Ok(Some(reservations)) => Ok(reservations),
-                    Err(error) => Err(error),
-                };
-                let queues: Vec<_> = self
-                    .sessions
-                    .iter()
-                    .map(|runtime| runtime.handles.queue.sender().clone())
-                    .collect();
-                let _claims: Vec<_> = queues.iter().map(|queue| queue.lock_dispatch()).collect();
-                let admitted = admitted.and_then(|reservations| {
-                    if opening {
-                        self.sandbox_work_idle()?;
-                    }
-                    Ok(reservations)
-                });
-                match admitted {
-                    Ok(reservations) => {
-                        self.sessions[index].app.start_transfer(command);
-                        if opening && self.sessions[index].app.sandbox_live.transfer.is_some() {
-                            self.sandbox_holds = reservations;
-                        }
-                    }
-                    Err(error) => self.sessions[index].app.transfer_failed(error),
-                }
-                dirty = Dirty::YES;
-            }
-            if let Some(request) = self.sessions[index].app.sandbox_live.queued.take() {
-                if let Some(control) = request.control() {
-                    let result = caudra_sandbox::Controller::new(&self.ctx.storage)
-                        .and_then(|controller| controller.store().get(&control.name));
-                    match result {
-                        Ok(record)
-                            if self.sessions[index]
-                                .app
-                                .state
-                                .session
-                                .workspace_binding()
-                                .and_then(StoredWorkspaceBinding::sandbox_record)
-                                == Some(record.id) =>
-                        {
-                            let other_holder =
-                                self.sessions.iter().enumerate().any(|(other, runtime)| {
-                                    other != index
-                                        && runtime
-                                            .app
-                                            .state
-                                            .session
-                                            .workspace_binding()
-                                            .and_then(StoredWorkspaceBinding::sandbox_record)
-                                            == Some(record.id)
-                                });
-                            let admitted = if other_holder {
-                                Err("Another tab holds this sandbox; close it before exclusive control".into())
-                            } else {
-                                self.sandbox_gate(true)
-                            };
-                            match admitted {
-                                Ok(None) => {
-                                    self.sessions[index].app.sandbox_live.queued = Some(request);
-                                }
-                                Ok(Some(holds)) => {
-                                    self.sandbox_holds = holds;
-                                    self.sandbox_control = Some(control);
-                                    return Dirty::YES;
-                                }
-                                Err(error) => self.sessions[index].app.sandbox_failed(error),
-                            }
-                            continue;
-                        }
-                        Err(error) => {
-                            self.sessions[index].app.sandbox_failed(error.to_string());
-                            continue;
-                        }
-                        Ok(record) => {
-                            let other_holder = self.sessions.iter().any(|runtime| {
-                                runtime
-                                    .app
-                                    .state
-                                    .session
-                                    .workspace_binding()
-                                    .and_then(StoredWorkspaceBinding::sandbox_record)
-                                    == Some(record.id)
-                            });
-                            let blocker = if other_holder {
-                                Some("Another tab holds this sandbox; control it from that tab")
-                            } else {
-                                self.sessions[index].app.sandbox_detached_action_blocker()
-                            };
-                            if let Some(reason) = blocker {
-                                self.sessions[index].app.sandbox_failed(reason.into());
-                            } else {
-                                self.sessions[index].app.start_sandbox_live(*request);
-                            }
-                            dirty = Dirty::YES;
-                            continue;
-                        }
-                    }
-                }
-                let transition = matches!(
-                    request.operation,
-                    LiveOperation::Attach { .. } | LiveOperation::Borrow { .. }
-                );
-                let readonly = matches!(
-                    request.operation,
-                    LiveOperation::Doctor { .. }
-                        | LiveOperation::Reconcile { .. }
-                        | LiveOperation::Credential { .. }
-                );
-                let admitted = if readonly {
-                    Ok(Some(Vec::new()))
-                } else {
-                    self.sandbox_gate(transition)
-                };
-                match admitted {
-                    Ok(None) => self.sessions[index].app.sandbox_live.queued = Some(request),
-                    Ok(Some(holds)) => {
-                        if transition {
-                            self.sandbox_holds = holds;
-                        }
-                        self.sessions[index].app.start_sandbox_live(*request);
-                    }
-                    Err(error) => self.sessions[index].app.sandbox_failed(error),
-                }
-                dirty = Dirty::YES;
-            }
-            if let Some(attachment) = self.sessions[index].app.sandbox_live.attachment.take() {
-                let reserved = if self.sandbox_holds.is_empty() {
-                    self.sandbox_gate(true)
-                } else if self.sessions.iter().all(SessionRuntime::quiescent) {
-                    Ok(Some(std::mem::take(&mut self.sandbox_holds)))
-                } else {
-                    self.sandbox_holds.clear();
-                    Err(CWD_BUSY_ERR.into())
-                };
-                match reserved {
-                    Ok(None) => self.sessions[index].app.sandbox_live.attachment = Some(attachment),
-                    Ok(Some(holds)) => {
-                        self.sandbox_holds = holds;
-                        self.sandbox = Some(attachment);
-                    }
-                    Err(error) => self.sessions[index].app.sandbox_failed(error),
-                }
-                dirty = Dirty::YES;
-            }
-        }
-        self.release_settled_sandbox_reservations();
-        dirty
-    }
-
-    fn release_settled_sandbox_reservations(&mut self) {
-        if self.sandbox.is_none()
-            && self.sandbox_control.is_none()
-            && SessionTransition::release_settled(
-                &mut self.sandbox_holds,
-                self.sessions.iter().map(|runtime| &*runtime.app),
-            )
-        {
-            for runtime in &self.sessions {
-                runtime.handles.queue.sender().wake_dispatch();
-            }
         }
     }
 
@@ -4273,36 +3855,6 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_ui_action(&mut self, action: UiAction) {
-        if crate::sandbox::transfer::active() {
-            let message = "Cancel Transfer and await cleanup before editing sessions";
-            match &action {
-                UiAction::OpenEditor { reply_tx, .. } => {
-                    let _ = reply_tx.send(-1);
-                    return;
-                }
-                UiAction::Session {
-                    req: SessionRequest::Focus { .. },
-                    ..
-                } => self.cancel_transfers(),
-                UiAction::Session { reply_tx, .. }
-                | UiAction::Model { reply_tx, .. }
-                | UiAction::Task { reply_tx, .. } => {
-                    let _ = reply_tx.send(Err(message.into()));
-                    return;
-                }
-                UiAction::RunCommand { reply_tx, .. } => {
-                    let _ = reply_tx.send(Err(message.into()));
-                    return;
-                }
-                UiAction::OpenWorkbench { .. }
-                | UiAction::OpenWin { .. }
-                | UiAction::Builtin(_) => {
-                    self.focused_app().flash(message.into());
-                    return;
-                }
-                _ => {}
-            }
-        }
         match action {
             UiAction::Flash(msg) => {
                 self.focused_app().flash(msg);
@@ -5132,12 +4684,6 @@ impl<'t> EventLoop<'t> {
     /// Focuses session `id`, unless it needs a runtime of its own, which
     /// comes back to open.
     fn bring_up(&mut self, id: SessionId) -> Result<Option<FocusOpen>, String> {
-        if crate::sandbox::transfer::active() && self.sessions[self.focused].id() != id {
-            self.cancel_transfers();
-            return Err(
-                "Cancelling Transfer; retry switching sessions after cleanup completes".into(),
-            );
-        }
         if let Some(i) = self.position(id) {
             validate_session_focus(
                 &self.sessions[i].app.state.session,
@@ -5470,17 +5016,6 @@ impl<'t> EventLoop<'t> {
         Ok(id)
     }
 
-    fn cancel_transfers(&mut self) {
-        for runtime in &mut self.sessions {
-            if runtime.app.sandbox_live.transfer.is_some() {
-                let action = runtime.app.workbench.cancel_transfer();
-                if let WorkbenchAction::Transfer(action) = action {
-                    runtime.app.handle_transfer_action(action);
-                }
-            }
-        }
-    }
-
     /// Handles one input event plus any leftover produced while coalescing
     /// bursts of scroll/drag events.
     fn handle_input(&mut self, raw: Event) {
@@ -5654,9 +5189,6 @@ impl<'t> EventLoop<'t> {
     }
 
     fn dispatch(&mut self, idx: usize, actions: Vec<Action>) {
-        if crate::sandbox::transfer::active() {
-            return;
-        }
         let mut actions = actions.into_iter();
         while let Some(action) = actions.next() {
             if self.relocation.is_some() {
@@ -6668,11 +6200,6 @@ impl<'t> EventLoop<'t> {
                 visible,
             } => {
                 let rt = &mut self.sessions[idx];
-                if let Some(reason) = rt.app.sandbox_network_dispatch_blocker() {
-                    rt.app.shell.release_id(&id);
-                    rt.app.flash(reason.into());
-                    return;
-                }
                 let (trigger, cancel) = CancelToken::new();
                 rt.app.shell.add_trigger(trigger);
                 if let Some(workspace) = rt.app.workspace_session.clone() {
@@ -7039,8 +6566,7 @@ impl<'t> EventLoop<'t> {
             }
         }
         let started = Instant::now();
-        let relocating =
-            self.relocation.is_some() || self.sandbox.is_some() || self.sandbox_control.is_some();
+        let relocating = self.relocation.is_some();
         let mut relocation_error = None;
         let mut phase_start = started;
         let mut lap = || {
@@ -7220,8 +6746,6 @@ impl<'t> EventLoop<'t> {
             attached,
             run_time: self.started.elapsed(),
             relocation: self.relocation.map(|pending| pending.handoff),
-            sandbox: self.sandbox,
-            sandbox_control: self.sandbox_control,
         })
     }
 }
@@ -7324,7 +6848,6 @@ mod tests {
     use crate::components::changelog_modal::fixture as changelog_fixture;
     use crate::components::docs_modal::fixture as docs_fixture;
     use crate::components::{key, test_model};
-    use crate::sandbox::transfer::{TransferCommand, TransferLink, TransferScope};
     use crate::test_host;
     use caudra_acp::HostLua;
     use caudra_agent::McpConfigErrors;
@@ -7339,7 +6862,6 @@ mod tests {
     };
     use caudra_automation::event::InputKind;
     use caudra_config::providers::{Protocol, ProviderDef};
-    use caudra_config::sandbox::Revision;
     use caudra_config::{FeatureFlags, PermissionsConfig, ToolKey};
     use caudra_providers::copilot_auth::CopilotIdentity;
     use caudra_providers::provider::BoxFuture;
@@ -7588,12 +7110,7 @@ mod tests {
             permissions: Arc::clone(&source.permissions),
             pattern_suggestion_loader: None,
             permission_authority_factory: None,
-            sandbox_connector: None,
-            transfer_connector: None,
-            sandbox_readiness: None,
-            sandbox_name: None,
             shell_environment: ShellEnvironmentTarget::Local,
-            network_gate: Arc::default(),
             timeouts: Timeouts::default(),
             custom_commands: Arc::from([]),
             no_commands: true,
@@ -7745,64 +7262,6 @@ mod tests {
         if let Some(runtime) = runtime {
             runtime.handles.cancel();
         }
-    }
-
-    #[test]
-    fn settled_transfer_reservations_release_before_queued_compare() {
-        const REVISION: &str =
-            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let mut app = test_app();
-        let tasks = smol::block_on(BackgroundTasks::spawn(
-            app.storage.clone(),
-            app.state.session.id,
-        ))
-        .unwrap();
-        let mut reservations = vec![
-            smol::block_on(SessionTransition::reserve_held(TransitionSource::Local {
-                background: Some(tasks.clone()),
-            }))
-            .unwrap(),
-        ];
-        let scope = TransferScope {
-            conversation: app.state.session.id,
-            binding: StoredWorkspaceBinding::local_from_cwd("/tmp"),
-            name: SandboxName::parse("test").unwrap(),
-            instance_revision: Revision::parse(REVISION).unwrap(),
-            configuration_revision: Revision::parse(REVISION).unwrap(),
-            generation: 1,
-        };
-        app.sandbox_live.transfer_queued = Some((
-            scope.clone(),
-            TransferCommand::Open {
-                scope: Box::new(scope.clone()),
-                link: Box::new(TransferLink {
-                    name: scope.name,
-                    instance_revision: scope.instance_revision,
-                    configuration_revision: scope.configuration_revision,
-                    local_root: std::env::temp_dir(),
-                    remote_root: WorkspacePath::root(),
-                    attached_binding: None,
-                    include_ignored: false,
-                    skip_dotfiles: false,
-                }),
-            },
-        ));
-        let (_sender, receiver) = flume::bounded(1);
-        app.sandbox_live.reply = Some(receiver);
-        assert!(!SessionTransition::release_settled(
-            &mut reservations,
-            [&app]
-        ));
-        assert!(tasks.suspend().is_err());
-        app.sandbox_live.reply = None;
-        assert!(SessionTransition::release_settled(
-            &mut reservations,
-            [&app]
-        ));
-        assert!(app.sandbox_live.transfer_queued.is_some());
-        let next = crate::agent::reserve_background_transition(&tasks).unwrap();
-        drop(next);
-        smol::block_on(tasks.shutdown()).unwrap();
     }
 
     #[test_case(false; "held")]
@@ -9144,10 +8603,6 @@ mod tests {
             relocation_reserving: None,
             tab_saves: None,
             cd_saves: None,
-            sandbox: None,
-            sandbox_control: None,
-            sandbox_holds: Vec::new(),
-            sandbox_reserving: None,
             config_reload,
             release_rx: None,
             releases: Vec::new(),
@@ -10640,60 +10095,10 @@ mod tests {
         close_tabs(event_loop);
     }
 
-    const RESERVE_STALLED: &str = "a sandbox action must not wait on the loop for its reservation";
-    const RESERVATION_UNLANDED: &str = "the sandbox action never got the tab's reservation";
-    const KEY_TAKEN_WHILE_RESERVING: &str = "a key pressed while a sandbox action reserves waits";
-    const KEY_UNTAKEN_ONCE_RESERVED: &str = "a key held while a sandbox action reserved is taken";
-
-    #[test]
-    fn a_sandbox_action_never_waits_on_the_loop_for_task_admission() {
-        let (runtime, ctx) = idle_runtime_with_background();
-        let background = test_host::runtime_tasks(&runtime.handles).expect(NO_BACKGROUND);
-        let lift = smol::block_on(background.admission()).unwrap();
-        let cwd = PathBuf::from(&runtime.app.state.session.cwd);
-        let reload = config_reload::tests::tab_roots_only(&cwd);
-        let mut terminal = undrawn_terminal();
-        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-        let (reserving, watchdog) = lift_when_told(lift);
-
-        let first = event_loop.sandbox_gate(false);
-        event_loop.paint().unwrap();
-        event_loop.input.feed(Event::FocusGained);
-        while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
-            event_loop.handle_wake(wake).unwrap();
-        }
-        let held = event_loop.input.receiver().len();
-        let _ = reserving.send(());
-
-        assert!(!watchdog.join().unwrap(), "{RESERVE_STALLED}");
-        assert!(matches!(first, Ok(None)), "{RESERVE_STALLED}");
-        assert_eq!(held, 1, "{KEY_TAKEN_WHILE_RESERVING}");
-        let deadline = Instant::now() + OPEN_DEADLINE;
-        let admitted = loop {
-            match event_loop.sandbox_gate(false) {
-                Ok(None) if Instant::now() < deadline => {
-                    let _ = event_loop.next_wake(WAKE_POLL);
-                }
-                gated => break gated,
-            }
-        };
-        assert_eq!(
-            admitted.map(|reserved| reserved.map(|holds| holds.len())),
-            Ok(Some(1)),
-            "{RESERVATION_UNLANDED}"
-        );
-        drive_while(&mut event_loop, |event_loop| {
-            !event_loop.input.receiver().is_empty()
-        });
-        assert!(
-            event_loop.input.receiver().is_empty(),
-            "{KEY_UNTAKEN_ONCE_RESERVED}"
-        );
-        close_tabs(event_loop);
-    }
-
     const CD_STALLED: &str = "a local cd must not wait on the loop for the tabs it moves";
     const CD_UNLANDED: &str = "the tab never moved once the tabs it moves were held";
+    const KEY_TAKEN_WHILE_RESERVING: &str = "a key pressed while tabs are being reserved waits";
+    const KEY_UNTAKEN_ONCE_RESERVED: &str = "a key held while tabs were reserved is taken";
 
     #[test]
     fn a_local_cd_never_waits_on_the_loop_for_task_admission() {

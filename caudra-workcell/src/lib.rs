@@ -15,9 +15,6 @@ mod shell_environment;
 mod shell_glob;
 mod shell_record_scope;
 mod transfer;
-mod transfer_authorization;
-mod transfer_inventory;
-mod transfer_session;
 mod websearch;
 
 pub use automation_http::{AutomationHttpClient, automation_http_client};
@@ -36,16 +33,8 @@ pub use remote::{
     RemotePreparedToolCall, RemoteToolResultEnvelope, RemoteWorkcellClient, RemoteWorkcellError,
 };
 use remote::{RemoteToolExecutionError, STALE_RESOURCE_CODE};
-pub use shell_environment::{GuestShellEnvironment, ShellEnvironmentTarget};
+pub use shell_environment::ShellEnvironmentTarget;
 use shell_environment::{forwarded_summary, local_shell_environment};
-pub use transfer::LocalTransferPublisher;
-pub use transfer_authorization::NativeTransferAuthorization;
-pub use transfer_inventory::{
-    ReviewedTransferHost, RootedTransferInventory, reviewed_workspace_transfer,
-};
-pub use transfer_session::{
-    TransferReport, TransferSession, TransferSessionHost, TransferValidity,
-};
 pub use websearch::{BackendStatus, SettingSource, WebsearchControl, WebsearchReport};
 pub use workcell::host_contract;
 

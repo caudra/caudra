@@ -673,11 +673,11 @@ mod tests {
     /// Wide enough that every row fits inside the modal.
     const WIDE_TERMINAL: u16 = 300;
     const TERMINAL_HEIGHT: u16 = 40;
-    /// Finds the sandbox manager's save row, whose description alone is as
+    /// Finds the goal panel's log filter row, whose description alone is as
     /// wide as a narrow modal, so its end is off the edge whatever the key
     /// column.
-    const LONG_ROW_QUERY: &str = "export preview";
-    const CUT_DESCRIPTION: &str = "as a new file";
+    const LONG_ROW_QUERY: &str = "log filter verdicts";
+    const CUT_DESCRIPTION: &str = "skipped and discarded";
     /// Enough steps to bring a row's end into view past the widest key column.
     const PANS_PAST_KEY_COLUMN: usize = 3;
     const NESTED_HEADING: &str = "    ";

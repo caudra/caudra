@@ -1085,33 +1085,12 @@ impl App {
             self.resolve_permission_prompt(&decision.request_id);
             return;
         }
-        let manager = self
-            .sandbox_live
-            .transfer
-            .as_ref()
-            .map(|worker| &worker.permissions)
-            .filter(|manager| manager.pending_request(&decision.request_id).is_some())
-            .unwrap_or(&self.permissions)
-            .clone();
-        if self.sandbox_live.transfer.as_ref().is_some_and(|worker| {
-            Arc::ptr_eq(&manager, &worker.permissions)
-                && !self.transfer_scope_current(&worker.scope)
-        }) {
-            self.resolve_permission_prompt(&decision.request_id);
-            return;
-        }
-        let session_owned = Arc::ptr_eq(&manager, &self.permissions);
+        let manager = self.permissions.clone();
         let elsewhere = self
             .session_runtime
             .clone()
-            .filter(|_| session_owned && !self.runtime_in_process);
-        let pending = elsewhere.is_some()
-            || if session_owned {
-                self.session_pending_request(&decision.request_id).is_some()
-            } else {
-                manager.pending_request(&decision.request_id).is_some()
-            };
-        if !pending {
+            .filter(|_| !self.runtime_in_process);
+        if elsewhere.is_none() && self.session_pending_request(&decision.request_id).is_none() {
             self.resolve_permission_prompt(&decision.request_id);
             return;
         }
@@ -1274,26 +1253,13 @@ impl App {
         let Some(pending) = self.permission_ui.pending.take() else {
             return Dirty::NO;
         };
-        if let Ok(PermissionReply::Answered { request, accepted }) = &result
+        if let Ok(PermissionReply::Answered { request, .. }) = &result
             && !pending
                 .guard
                 .owner
                 .ptr_eq(&Arc::downgrade(&self.permissions))
         {
-            let current = self.sandbox_live.transfer.as_ref().is_some_and(|worker| {
-                pending.guard.session == self.state.session.id
-                    && self.transfer_scope_current(&worker.scope)
-                    && pending
-                        .guard
-                        .owner
-                        .ptr_eq(&Arc::downgrade(&worker.permissions))
-                    && pending.guard.context == worker.permissions.pattern_candidate_context()
-            });
-            if *accepted || !current {
-                self.resolve_permission_prompt(request);
-            } else {
-                self.flash("Could not save permission decision".into());
-            }
+            self.resolve_permission_prompt(request);
             return Dirty::YES;
         }
         let valid_authority = match &result {
@@ -1589,7 +1555,6 @@ pub(super) mod tests {
 
     use crate::app::Msg;
     use crate::app::mode::{Mode, PlanState};
-    use crate::app::sandbox::WORKBENCH_BUSY;
     use crate::app::tests::{pattern_suggestion_candidate, remote_workspace_session, test_app};
     use crate::components::buffer_text;
     use crate::components::permission_prompt::{assert_plain, buffer_rows};
@@ -1945,7 +1910,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn hidden_remote_workbench_drains_before_sandbox_control() {
+    fn a_hidden_remote_workbench_still_writes_once_it_drains() {
         let mut app = test_app();
         let (workspace, remote, write_started) = source_remote_workspace();
         app.workbench.toggle_workspace(workspace.clone()).unwrap();
@@ -1964,12 +1929,10 @@ pub(super) mod tests {
         app.workbench.close();
         assert!(!app.workbench.is_open());
         assert!(app.workbench.is_busy());
-        assert!(app.sandbox_action_blocker(true).is_some());
-        assert_eq!(app.transfer_start_blocker(), Some(WORKBENCH_BUSY));
         assert!(remote.writes.lock().unwrap().is_empty());
         release.send(()).unwrap();
         settle_source_workbenches(&mut app);
-        assert!(app.sandbox_action_blocker(true).is_none());
+        assert!(!app.workbench.is_busy());
         assert!(!app.workbench.is_open());
         let writes = remote.writes.lock().unwrap();
         assert_eq!(writes.len(), 1);

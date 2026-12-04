@@ -1,5 +1,5 @@
 //! What a tab hands the host in place of what the host resolves is what the session opened for
-//! it runs with: a sandbox workspace, change stores, how its automations start, automation and
+//! it runs with: a remote workspace, change stores, how its automations start, automation and
 //! autopilot limits, the resolver of its directories, the model it runs on, and the plan it
 //! plans in.
 
@@ -54,16 +54,16 @@ const INSTRUCTIONS_FILE: &str = "AGENTS.md";
 const MANIFEST_VERSION: &str = "project-assets.v2";
 const MANIFEST_REVISION: &str = "manifest-1";
 const ASSET_REVISION: &str = "revision-1";
-pub(super) const SANDBOX_CWD: &str = ".";
-pub(super) const TAB_SANDBOX: Sandbox = Sandbox {
+pub(super) const REMOTE_CWD: &str = ".";
+pub(super) const TAB_REMOTE: RemoteFixture = RemoteFixture {
     subject: "tab",
-    rule: "Rule from the tab's sandbox.",
-    platform: "tab-sandbox-os",
+    rule: "Rule from the tab's remote workspace.",
+    platform: "tab-remote-os",
 };
-const RESOLVED_SANDBOX: Sandbox = Sandbox {
+const RESOLVED_REMOTE: RemoteFixture = RemoteFixture {
     subject: "resolved",
-    rule: "Rule from the host's sandbox.",
-    platform: "host-sandbox-os",
+    rule: "Rule from the host's remote workspace.",
+    platform: "host-remote-os",
 };
 const HOST_RULE: &str = "Rule from the checkout Caudra runs in.";
 const LOCAL_RULE: &str = "Rule from the directory the tab opened.";
@@ -78,7 +78,7 @@ const TUI_ONLY_FILE: &str = "on-prompt.ts";
 /// A script whose trigger waits on a prompt, which only a TUI shows.
 const TUI_ONLY_SOURCE: &str = r#"export const meta = { name: "on-prompt", description: "Watches the prompts the session shows.", triggers: [{ kind: "needs_input" }] };
 "#;
-/// A directory of the sandbox only the tab resolved, which the sandbox the tests hand over
+/// A directory of the remote workspace only the tab resolved, which the one the tests hand over
 /// resolves no more.
 const RESUMED_CWD: &str = "resumed";
 /// The session whose plan a session stored before plans moved into documents names.
@@ -90,15 +90,15 @@ const WRITTEN: &str = "notes.txt";
 const WRITTEN_CONTENT: &str = "ship it\n";
 const RECORDED_WHILE_OFF: &str = "a tab session records its writes only while snapshots are on";
 
-/// A sandbox whose project holds one instruction file, saying `rule`.
-pub(super) struct Sandbox {
+/// A remote workspace whose project holds one instruction file, saying `rule`.
+pub(super) struct RemoteFixture {
     subject: &'static str,
     rule: &'static str,
     platform: &'static str,
 }
 
-impl Sandbox {
-    /// The workspace a tab hands the host for this sandbox, with Caudra running in `host_cwd`.
+impl RemoteFixture {
+    /// The workspace a tab hands the host for this fixture, with Caudra running in `host_cwd`.
     pub(super) fn workspace(&self, host_cwd: &Path) -> TabWorkspace {
         let authority = AuthorityIdentity::new(
             SourceTrustAnchor::new(self.subject).unwrap(),
@@ -123,7 +123,7 @@ impl Sandbox {
             1,
             CwdHandle::new("cwd").unwrap(),
         );
-        let project = Arc::new(SandboxProject(self.rule));
+        let project = Arc::new(RemoteProject(self.rule));
         let handle = WorkspaceHandle::new(
             authority,
             WorkspaceCapabilities::from([
@@ -149,7 +149,7 @@ impl Sandbox {
             session,
             project_context,
             environment: RemoteEnvironment {
-                cwd: SANDBOX_CWD.into(),
+                cwd: REMOTE_CWD.into(),
                 platform: self.platform.into(),
             },
             host_cwd: host_cwd.to_path_buf(),
@@ -157,11 +157,11 @@ impl Sandbox {
     }
 }
 
-/// A sandbox project rooted at [`SANDBOX_CWD`], whose one instruction file holds the text it
+/// A remote project rooted at [`REMOTE_CWD`], whose one instruction file holds the text it
 /// carries. It reads nothing else.
-struct SandboxProject(&'static str);
+struct RemoteProject(&'static str);
 
-impl SandboxProject {
+impl RemoteProject {
     fn instructions(&self) -> ProjectAsset {
         ProjectAsset {
             path: WorkspacePath::new(INSTRUCTIONS_FILE).unwrap(),
@@ -175,7 +175,7 @@ impl SandboxProject {
 }
 
 #[async_trait]
-impl WorkspaceReadService for SandboxProject {
+impl WorkspaceReadService for RemoteProject {
     async fn resolve(
         &self,
         _: &SessionWorkspaceBinding,
@@ -245,7 +245,7 @@ impl WorkspaceReadService for SandboxProject {
 }
 
 #[async_trait]
-impl WorkspaceAssetService for SandboxProject {
+impl WorkspaceAssetService for RemoteProject {
     async fn discover(
         &self,
         _: &SessionWorkspaceBinding,
@@ -274,20 +274,20 @@ impl WorkspaceAssetService for SandboxProject {
     }
 }
 
-/// A session works in the sandbox workspace its tab hands the host: it reads that project's
-/// instructions and those of the checkout Caudra runs in, names the sandbox's directory and
+/// A session works in the remote workspace its tab hands the host: it reads that project's
+/// instructions and those of the checkout Caudra runs in, names the remote workspace's directory and
 /// platform, and is stored against that workspace. Nothing comes from the directory the tab
-/// opened, nor from a sandbox the host resolved for it.
+/// opened, nor from a remote workspace the host resolved for it.
 #[test_case(false; "host_resolves_its_directory")]
-#[test_case(true; "host_resolves_another_sandbox")]
-fn a_tab_session_works_in_the_tabs_sandbox_workspace(resolves_sandbox: bool) {
+#[test_case(true; "host_resolves_another_remote_workspace")]
+fn a_tab_session_works_in_the_tabs_remote_workspace(resolves_remote: bool) {
     isolated(|| {
         let checkout = TempDir::new().unwrap();
         fs::write(checkout.path().join(INSTRUCTIONS_FILE), HOST_RULE).unwrap();
-        let resolved = RESOLVED_SANDBOX.workspace(checkout.path());
+        let resolved = RESOLVED_REMOTE.workspace(checkout.path());
         let host = Host::start_with(CONNECTION_BUDGET_BYTES, move |models| {
             let mut params = params(SELECTED_SPEC, models);
-            if resolves_sandbox {
+            if resolves_remote {
                 let resolve = Arc::clone(&params.runtime_resolver);
                 params.runtime_resolver = Arc::new(move |cwd, stored| {
                     let mut runtime = resolve(cwd, stored)?;
@@ -300,7 +300,7 @@ fn a_tab_session_works_in_the_tabs_sandbox_workspace(resolves_sandbox: bool) {
         let client = host.connect();
         let (cwd, script) = client.project(PROJECT);
         fs::write(cwd.join(INSTRUCTIONS_FILE), LOCAL_RULE).unwrap();
-        let workspace = TAB_SANDBOX.workspace(checkout.path());
+        let workspace = TAB_REMOTE.workspace(checkout.path());
         let binding = workspace.binding.clone();
         let tab = TabParams {
             workspace: Some(workspace),
@@ -324,21 +324,16 @@ fn a_tab_session_works_in_the_tabs_sandbox_workspace(resolves_sandbox: bool) {
             .chain(said(&sent))
             .collect::<Vec<_>>()
             .join("\n");
-        let directory = format!("{WORKING_DIRECTORY_LABEL}{SANDBOX_CWD}\n");
-        for expected in [
-            TAB_SANDBOX.rule,
-            HOST_RULE,
-            TAB_SANDBOX.platform,
-            &directory,
-        ] {
+        let directory = format!("{WORKING_DIRECTORY_LABEL}{REMOTE_CWD}\n");
+        for expected in [TAB_REMOTE.rule, HOST_RULE, TAB_REMOTE.platform, &directory] {
             assert!(prompt.contains(expected), "{expected:?} in {prompt}");
         }
-        for absent in [LOCAL_RULE, RESOLVED_SANDBOX.rule, RESOLVED_SANDBOX.platform] {
+        for absent in [LOCAL_RULE, RESOLVED_REMOTE.rule, RESOLVED_REMOTE.platform] {
             assert!(!prompt.contains(absent), "{absent:?} in {prompt}");
         }
         let stored = StoredSession::load(id, &StateDir::resolve().unwrap()).unwrap();
         assert_eq!(stored.workspace_binding(), Some(&binding));
-        assert_eq!(stored.cwd, SANDBOX_CWD);
+        assert_eq!(stored.cwd, REMOTE_CWD);
     });
 }
 
@@ -402,17 +397,17 @@ fn a_tab_opens_on_the_resolver_it_hands_over(handed: bool) {
 /// A session stored on `workspace`, as a tab working in it leaves one.
 fn stored_on(workspace: &TabWorkspace) -> SessionId {
     let mut stored =
-        StoredSession::new_with_workspace(SELECTED_SPEC, SANDBOX_CWD, workspace.binding.clone());
+        StoredSession::new_with_workspace(SELECTED_SPEC, REMOTE_CWD, workspace.binding.clone());
     stored.save(&StateDir::resolve().unwrap()).unwrap();
     stored.id
 }
 
-/// A tab loads a session stored on a sandbox workspace only when it hands over that workspace,
+/// A tab loads a session stored on a remote workspace only when it hands over that workspace,
 /// though the host resolves the directory locally, and the host is never asked for one.
-#[test_case(TAB_SANDBOX, None; "its_own_workspace")]
-#[test_case(RESOLVED_SANDBOX, Some(WORKSPACE_IDENTITY_CHANGED); "another_workspace")]
-fn a_tab_loads_a_sandbox_session_only_on_the_workspace_it_was_stored_on(
-    handed: Sandbox,
+#[test_case(TAB_REMOTE, None; "its_own_workspace")]
+#[test_case(RESOLVED_REMOTE, Some(WORKSPACE_IDENTITY_CHANGED); "another_workspace")]
+fn a_tab_loads_a_remote_session_only_on_the_workspace_it_was_stored_on(
+    handed: RemoteFixture,
     refusal: Option<&str>,
 ) {
     isolated(|| {
@@ -420,7 +415,7 @@ fn a_tab_loads_a_sandbox_session_only_on_the_workspace_it_was_stored_on(
         let host = recording_host(&asked);
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
-        let session = stored_on(&TAB_SANDBOX.workspace(&cwd));
+        let session = stored_on(&TAB_REMOTE.workspace(&cwd));
         let tab = TabParams {
             workspace: Some(handed.workspace(&cwd)),
             ..TabParams::default()
@@ -456,7 +451,7 @@ fn a_tab_fork_is_stored_on_the_tabs_workspace(stored: bool) {
             client.response(close);
         }
         let source: SessionId = sid.as_str().unwrap().parse().unwrap();
-        let workspace = TAB_SANDBOX.workspace(&cwd);
+        let workspace = TAB_REMOTE.workspace(&cwd);
         let binding = workspace.binding.clone();
         let tab = TabParams {
             workspace: Some(workspace),
@@ -478,14 +473,14 @@ fn a_tab_fork_is_stored_on_the_tabs_workspace(stored: bool) {
 
         let stored = StoredSession::load(id, &StateDir::resolve().unwrap()).unwrap();
         assert_eq!(stored.workspace_binding(), Some(&binding));
-        assert_eq!(stored.cwd, SANDBOX_CWD);
+        assert_eq!(stored.cwd, REMOTE_CWD);
         assert!(asked_for_none(&asked), "{:?}", locked(&asked));
     });
 }
 
-/// A tab attaches its session in the sandbox directory it resumed it in, which the host never
+/// A tab attaches its session in the remote directory it resumed it in, which the host never
 /// resolves again, where a load resumes the stored session itself and fails on a directory the
-/// sandbox no longer resolves.
+/// remote workspace no longer resolves.
 #[test_case(true; "attached")]
 #[test_case(false; "loaded")]
 fn an_attached_session_runs_where_its_tab_resumed_it(attached: bool) {
@@ -498,7 +493,7 @@ fn an_attached_session_runs_where_its_tab_resumed_it(attached: bool) {
         };
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
-        let mut workspace = TAB_SANDBOX.workspace(&cwd);
+        let mut workspace = TAB_REMOTE.workspace(&cwd);
         workspace.environment.cwd = RESUMED_CWD.into();
         let storage = StateDir::resolve().unwrap();
         let mut session = StoredSession::new_with_workspace(
@@ -567,7 +562,7 @@ fn plans_in(dir: &Path) -> usize {
 /// stored with alone, where a load adopts it into the workspace's documents.
 #[test_case(true; "attached")]
 #[test_case(false; "loaded")]
-fn only_a_loaded_sandbox_session_adopts_its_legacy_plan(attached: bool) {
+fn only_a_loaded_remote_session_adopts_its_legacy_plan(attached: bool) {
     isolated(|| {
         let documenting = |models: &Models| {
             let mut params = params(SELECTED_SPEC, models);
@@ -597,13 +592,10 @@ fn only_a_loaded_sandbox_session_adopts_its_legacy_plan(attached: bool) {
             .plan_dir(LEGACY_PLAN_OWNER)
             .join(legacy.as_str())
             .with_extension(PLAN_EXTENSION);
-        let workspace = TAB_SANDBOX.workspace(&cwd);
+        let workspace = TAB_REMOTE.workspace(&cwd);
         let storage = StateDir::resolve().unwrap();
-        let mut session = StoredSession::new_with_workspace(
-            SELECTED_SPEC,
-            SANDBOX_CWD,
-            workspace.binding.clone(),
-        );
+        let mut session =
+            StoredSession::new_with_workspace(SELECTED_SPEC, REMOTE_CWD, workspace.binding.clone());
         session.meta.plan_path = Some(legacy.to_string_lossy().into_owned());
         session.save(&storage).unwrap();
         let id = session.id;

@@ -33,7 +33,6 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget};
 
 use super::accounts::account_chip;
 use super::permission_editor::LOCAL_SOURCE_NOTICE;
-use super::sandbox::attached_sandbox_instance;
 use super::tooltip::ChordTopic;
 use super::{App, Mode};
 
@@ -682,7 +681,6 @@ impl App {
         render_if_open!(self.session_relocation_picker);
         render_if_open!(self.worktree_picker);
         render_if_open!(self.accounts_modal);
-        render_if_open!(self.sandbox_manager);
         if !self.question_form.is_open() {
             render_if_open!(self.mode_submission);
             render_if_open!(self.update_prompt);
@@ -867,7 +865,6 @@ impl App {
         let chat = &self.chats[render_chat];
         let goal = self.state.goal.snapshot();
         let chat_name = (self.chats.len() > 1).then_some(chat.name.as_str());
-        let sandbox = attached_sandbox_instance(&self.state.session, &self.sandbox_live);
         let mode = self.mode_label();
         let main_chat = render_chat == 0;
         let effective_model = main_chat.then(|| self.status_main_model()).flatten();
@@ -962,7 +959,6 @@ impl App {
             },
             auto_scroll: chat.auto_scroll(),
             chat_name,
-            sandbox,
             main_chat,
             retry_info: chat.retry(),
             thinking,
@@ -1164,9 +1160,8 @@ impl App {
                 SidebarView::Explorer => KeybindContext::WorkbenchExplorer,
                 SidebarView::SourceControl => KeybindContext::WorkbenchSourceControl,
                 SidebarView::Search => KeybindContext::WorkbenchSearch,
-                SidebarView::Transfer => KeybindContext::WorkbenchTransfer,
             });
-            if self.workbench.focus() == Focus::Editor && !self.workbench.transfer_input_active() {
+            if self.workbench.focus() == Focus::Editor {
                 contexts.push(KeybindContext::WorkbenchEditor);
             }
         } else if self.image_viewer.is_open() {

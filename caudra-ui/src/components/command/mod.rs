@@ -1967,7 +1967,6 @@ mod tests {
     #[test_case("/topics", Feature::AgentMessaging; "topics")]
     #[test_case("/groups", Feature::AgentMessaging; "groups")]
     #[test_case("/automations", Feature::Automations; "automations")]
-    #[test_case("/sandbox", Feature::Sandboxes; "sandbox")]
     fn a_command_is_absent_until_its_experiment_is_on(name: &str, feature: Feature) {
         let mut off = synced_with(name, FeatureFlags::all().without(feature));
         assert!(off.rows(false).iter().all(|row| row.name != name));
@@ -1988,9 +1987,8 @@ mod tests {
     }
 
     #[test_case(FeatureFlags::NONE => false; "neither")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Sandboxes) => true; "managed_sandboxes")]
     #[test_case(FeatureFlags::NONE.with(Feature::RemoteWorkcell) => true; "direct_remote")]
-    fn remote_follows_either_remote_experiment(features: FeatureFlags) -> bool {
+    fn remote_follows_its_experiment(features: FeatureFlags) -> bool {
         const REMOTE: &str = "/remote";
         synced_with(REMOTE, features).resolve(REMOTE).is_some()
     }

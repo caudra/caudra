@@ -13,16 +13,15 @@
 # writes itself, or what needs rules of its own: permissions.toml (permission
 # rules for tools and MCP servers), mcp.toml (MCP servers), providers.toml
 # (model providers, their models, and their accounts), workcell.toml (profiles
-# for direct remote Workcell connections), sandboxes.toml (managed sandbox
-# providers, networks, transfers, and profiles), init.lua (Lua code that sets
-# up plugins), .env (environment variables, such as API keys, for any the
+# for direct remote Workcell connections), init.lua (Lua code that sets up
+# plugins), .env (environment variables, such as API keys, for any the
 # environment does not set), commands/ (custom slash commands, one Markdown
 # file each). `caudra config files` shows where each one lives, and
 # `caudra config example FILE` prints the reference of a TOML file.
 #
 # Full reference: https://caudra.ai/docs/configuration/
 
-version = 9
+version = 10
 
 # Start every session with YOLO mode, which skips permission prompts while deny
 # rules still apply. Global config only.
@@ -49,10 +48,6 @@ version = 9
 # Experimental features stay off until you turn them on, and each switch is
 # independent. Only the global caudra.toml may hold this table. Caudra reads it
 # once at startup, so a change needs a restart.
-
-# Turn on managed sandboxes.
-# Type: bool.
-# sandboxes = false
 
 # Turn on direct remote Workcell connections.
 # Type: bool.

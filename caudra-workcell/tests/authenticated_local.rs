@@ -6,30 +6,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(unix)]
-use async_trait::async_trait;
 use caudra_agent::agent::tool_dispatch::{self, Emit};
 use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::runner::{
     ReplLease, ReplSlot, ScriptCall, ScriptHost, ScriptInvocation, ScriptRun, ScriptRunner,
     ScriptStatus,
 };
-#[cfg(unix)]
-use caudra_agent::permissions::{PermissionSubject, PluginRuleStore};
 use caudra_agent::tools::{FileReadTracker, ToolRegistry, stale_read_message, standalone_tool_ctx};
-#[cfg(unix)]
-use caudra_agent::workspace_transfer::{
-    CleanBufferLease, ComparisonKind, ExclusionReason, FileOutcome, LocalAccess, LocalRootIdentity,
-    NodeKind, OrchestrationLimits, PlannedFile, PullBufferGuard, RemoteRootIdentity, Side,
-    TransferAction, TransferAuthorization, TransferError, TransferEvent, TransferEvents,
-    TransferFilters, TransferJournal, TransferPlan, TransferRoots,
-};
 use caudra_agent::{
     AgentEvent, AgentMode, CancelToken, EventSender, ToolOutput,
     permissions::{PermissionAnswer, PermissionManager},
 };
-#[cfg(unix)]
-use caudra_config::sandbox::TransferPolicy;
 use caudra_config::workcell::{
     ExpectedWorkcellId, RemoteWorkcellSelection, WorkcellEndpoint, WorkcellSourceRef,
 };
@@ -46,18 +33,11 @@ use caudra_workbench::{
     WorkspaceFilesystem,
 };
 use caudra_workcell::RemoteWorkcellHost;
-#[cfg(unix)]
-use caudra_workcell::{LocalTransferPublisher, ReviewedTransferHost, reviewed_workspace_transfer};
 use caudra_workcell::{
     NamedBearerCredential, RemoteToolResultEnvelope, RemoteWorkcellClient, RemoteWorkcellError,
 };
-#[cfg(unix)]
-use caudra_workcell::{TransferSession, TransferSessionHost};
-#[cfg(unix)]
-use caudra_workspace::PreparedTransferPublication;
 use caudra_workspace::WorkspaceError;
-#[cfg(unix)]
-use caudra_workspace::{ByteRange, OperationId};
+use caudra_workspace::{ByteRange, LocalTransferSource, WorkspaceTransferService};
 use caudra_workspace::{
     ChangeOperationPreview, ChangeOperationResult, DirectoryNavigation, ListRequest,
     MutationResult, OperationState, OperationStatus, ReadBytesRequest, ReadTextRequest,
@@ -66,13 +46,6 @@ use caudra_workspace::{
     ToolPrepareRequest, WatchOpenRequest, WatchPollRequest, WatchPollState, WorkspaceAssetService,
     WorkspaceChangeService, WorkspaceCursor, WorkspacePath, WorkspaceReadService,
     WorkspaceScmReadService, WorkspaceSearchService, WorkspaceWatchService,
-};
-#[cfg(unix)]
-use caudra_workspace::{
-    LocalTransferAuthorization, LocalTransferCondition, LocalTransferDestination,
-    LocalTransferPath, LocalTransferReview, LocalTransferService, LocalTransferSource,
-    TransferContent, TransferDigest, TransferMode, TransferPublicationRequest,
-    TransferPublicationState, WorkspaceTransferService,
 };
 use caudra_workspace::{
     Mutation, MutationCondition, MutationRequest, WorkspaceCapability, WorkspaceMutationService,
@@ -83,21 +56,10 @@ use caudra_workspace::{
     ScmDiffRequest, ScmDiffTarget, ScmLogRequest, ScmMutation, ScmReadSideRequest, ScmSide,
     WorkspaceScmMutationService,
 };
-#[cfg(unix)]
-use futures_lite::io::{AsyncReadExt, repeat};
+use futures_lite::io::AsyncReadExt;
 use image::{DynamicImage, ImageFormat};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
-#[cfg(unix)]
-use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use std::os::unix::fs::{PermissionsExt, symlink};
-#[cfg(unix)]
-use std::{
-    collections::BTreeMap,
-    fmt::Write as _,
-    sync::atomic::{AtomicBool, Ordering},
-};
 use std::{collections::BTreeSet, fmt::Debug, path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -108,79 +70,10 @@ const RECOVERED_CONTENT: &str = "exactly once\n";
 const TOMBSTONE_CAPACITY: usize = 256;
 const BINARY_BYTES: u64 = 6 * 1024 * 1024;
 const BINARY_BYTE: u8 = 0xff;
-#[cfg(unix)]
-const TRANSFER_CHUNK: usize = 64 * 1024;
-#[cfg(unix)]
-const LOCAL_CANARY: &[u8] = b"client-owned canary";
-#[cfg(unix)]
-const INVENTORY_FIRST: &str = "inventory-seed/deep/first.bin";
-#[cfg(unix)]
-const INVENTORY_SECOND: &str = "inventory-seed/deep/second.bin";
-#[cfg(unix)]
-const INVENTORY_RESTART: &str = "inventory-restart/deep/file.bin";
-#[cfg(unix)]
-const INVENTORY_CONTENT: &[u8] = b"\xff\0reviewed inventory bytes";
-#[cfg(unix)]
-const PARTIAL_ROOT: &str = "partial-tree";
-#[cfg(unix)]
-const PARTIAL_GITIGNORE: &str = "stage/\n";
-#[cfg(unix)]
-const PARTIAL_LEAF: &str = "a/b/c/leaf.txt";
-#[cfg(unix)]
-const PARTIAL_NESTED: [&str; 4] = ["a", "a/b", "a/b/c", PARTIAL_LEAF];
-#[cfg(unix)]
-const PARTIAL_CHANGED: &str = "a/b/changed.txt";
-#[cfg(unix)]
-const PARTIAL_IGNORED: &str = "stage";
-#[cfg(unix)]
-const PARTIAL_IGNORED_FILE: &str = "stage/built.txt";
-#[cfg(unix)]
-const PARTIAL_PROTECTED: &str = ".caudra";
-#[cfg(unix)]
-const PARTIAL_PROTECTED_FILE: &str = ".caudra/state.txt";
-#[cfg(unix)]
-const PARTIAL_SYMLINK: &str = "link";
-#[cfg(unix)]
-const PARTIAL_REPOSITORY: &str = "vendor/repo";
-#[cfg(unix)]
-const PARTIAL_REPOSITORY_MARKER: &str = "vendor/repo/.git/HEAD";
-/// At the leaf's depth and sorted after it, so the breadth-first scan lists the leaf before
-/// this folder overflows Workcell's 4,096-entry inventory.
-#[cfg(unix)]
-const PARTIAL_OVERSIZED: &str = "z/y/bulk";
-#[cfg(unix)]
-const PARTIAL_OVERSIZED_FILES: usize = 4_200;
-#[cfg(unix)]
-const PARTIAL_CONTENT: &[u8] = b"partial tree bytes\n";
-#[cfg(unix)]
-const PARTIAL_LOCAL_EDIT: &[u8] = b"local edit\n";
-#[cfg(unix)]
-const DOTFILES_ROOT: &str = "dotfiles-tree";
-/// Sorts ahead of `DOTFILES_FOLDER` and outgrows Workcell's 4,096-entry inventory, the way a
-/// hidden checkout left a sandbox's `docs` unlisted.
-#[cfg(unix)]
-const DOTFILES_BULK: &str = ".bulk";
-#[cfg(unix)]
-const DOTFILES_FOLDER: &str = "docs";
-#[cfg(unix)]
-const DOTFILES_FILE: &str = "docs/guide.md";
-#[cfg(unix)]
-const PRIVATE_STATE_MODE: u32 = 0o700;
-#[cfg(unix)]
-const NATIVE_FILE: &str = "native/deep/reviewed.txt";
-#[cfg(unix)]
-const NATIVE_UPLOAD_DIRECTORY: &str = "native-empty-upload/deep/leaf";
-#[cfg(unix)]
-const NATIVE_DOWNLOAD_DIRECTORY: &str = "native-empty-download/deep/leaf";
-#[cfg(unix)]
-const NATIVE_UNCERTAIN_DIRECTORY: &str = "native-empty-uncertain";
-#[cfg(unix)]
-const NATIVE_DIRECTORY_FAULT: &[u8] = b"native directory publication";
-#[cfg(unix)]
-const EXECUTE_METHOD: &str = "ai.workcell/execute";
+const BINARY_FILE: &str = "binary-read.bin";
+const BINARY_RANGE_BYTES: u64 = 1024;
+const CORRUPT_FAULT_EXTENSION: &str = "corrupt";
 const RPC_REQUEST_TRACE: &str = "batch-rpc-trace";
-#[cfg(unix)]
-const TRANSFER_SESSION_ID: &str = "transfer-session";
 const REMOTE_ISOLATED_CODE: &str = "code";
 const SUM: &str = "return 1 + 1";
 const SUM_RESULT: i64 = 2;
@@ -200,8 +93,6 @@ const LAPSED_EXECUTIONS: usize = 1;
 const REMOTE_PREPARATION_CAPACITY: usize = 64;
 /// The shell held before dispatch and the write held at its prompt.
 const HELD_PREPARATIONS: usize = 2;
-#[cfg(unix)]
-const PUBLICATION_OVERWRITE: &str = "written while the publication awaited reconciliation";
 const STALE_EDIT_FILE: &str = "stale-edit.txt";
 const STALE_EDIT_ORIGINAL: &str = "prepared against this\n";
 const STALE_EDIT_OURS: &str = "the agent's change\n";
@@ -283,1235 +174,6 @@ const WORKBENCH_FRAME_HEIGHT: u16 = 30;
 const WORKBENCH_WORKLOAD_DIRECTORIES: usize = 5_000;
 const WORKBENCH_FILES_PER_DIRECTORY: usize = 4;
 const WORKBENCH_WORKLOAD_TIMEOUT: Duration = Duration::from_secs(420);
-
-#[cfg(unix)]
-struct TransferTestHost {
-    root: PathBuf,
-    fault: PathBuf,
-    lose_response: AtomicBool,
-}
-#[cfg(unix)]
-struct TransferCleanLease;
-#[cfg(unix)]
-impl CleanBufferLease for TransferCleanLease {}
-
-#[cfg(unix)]
-#[async_trait]
-impl TransferAuthorization for TransferTestHost {
-    async fn roots(&self, roots: &TransferRoots) -> Result<(), TransferError> {
-        if roots.local.canonical_path() == self.root {
-            Ok(())
-        } else {
-            Err(TransferError::Stale)
-        }
-    }
-    async fn local(
-        &self,
-        _: &TransferRoots,
-        _: &WorkspacePath,
-        _: LocalAccess,
-    ) -> Result<(), TransferError> {
-        Ok(())
-    }
-    async fn review_plan(&self, plan: &TransferPlan) -> Result<(), TransferError> {
-        assert!(!plan.review().atomic_across_files);
-        assert!(
-            plan.review()
-                .files
-                .iter()
-                .all(|file| file.path.as_str().starts_with("inventory-"))
-        );
-        Ok(())
-    }
-    async fn review_remote_publication(
-        &self,
-        _: &TransferPlan,
-        file: &PlannedFile,
-        prepared: &PreparedTransferPublication,
-    ) -> Result<(), TransferError> {
-        assert_eq!(prepared.request.create_directories, file.create_directories);
-        if self.lose_response.swap(false, Ordering::AcqRel) {
-            fs::write(
-                self.fault.with_extension("preparation"),
-                prepared.operation.preparation_id.as_str(),
-            )
-            .unwrap();
-            fs::write(&self.fault, b"lose reviewed inventory publication response").unwrap();
-        }
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-#[async_trait]
-impl PullBufferGuard for TransferTestHost {
-    async fn lock_clean(
-        &self,
-        _: &LocalRootIdentity,
-        _: &WorkspacePath,
-    ) -> Result<Box<dyn CleanBufferLease>, TransferError> {
-        Ok(Box::new(TransferCleanLease))
-    }
-}
-#[cfg(unix)]
-impl TransferEvents for TransferTestHost {
-    fn emit(&self, _: TransferEvent) {}
-}
-
-#[cfg(unix)]
-struct FactoryLocalApproval;
-#[cfg(unix)]
-#[async_trait]
-impl LocalTransferAuthorization for FactoryLocalApproval {
-    async fn authorize(&self, review: &LocalTransferReview) -> Result<(), WorkspaceError> {
-        if review.destination.path.as_str() == INVENTORY_FIRST {
-            Ok(())
-        } else {
-            Err(WorkspaceError::PermissionDenied)
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn production_inventory_transfer(
-    client: RemoteWorkcellClient,
-    remote_path: &Path,
-    fault: &Path,
-    selection: &RemoteWorkcellSelection,
-    credential: &NamedBearerCredential,
-    remote_state: &StateDir,
-) -> RemoteWorkcellClient {
-    let local = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    fs::set_permissions(state.path(), fs::Permissions::from_mode(PRIVATE_STATE_MODE)).unwrap();
-    fs::create_dir_all(local.path().join("inventory-seed/deep")).unwrap();
-    for name in [
-        INVENTORY_FIRST,
-        INVENTORY_SECOND,
-        ".env",
-        "local-only",
-        "remote-only",
-    ] {
-        fs::write(local.path().join(name), INVENTORY_CONTENT).unwrap();
-    }
-    fs::write(local.path().join(".gitignore"), "local-only\n").unwrap();
-    fs::write(remote_path.join(".gitignore"), "remote-only\n").unwrap();
-    fs::create_dir(local.path().join("target")).unwrap();
-    fs::write(local.path().join("target/not-selected"), INVENTORY_CONTENT).unwrap();
-    let approval = Arc::new(TransferTestHost {
-        root: local.path().to_owned(),
-        fault: fault.to_owned(),
-        lose_response: AtomicBool::new(false),
-    });
-    let build = |client: RemoteWorkcellClient| {
-        reviewed_workspace_transfer(
-            local.path().into(),
-            state.path().join("local-publications.json"),
-            client.clone(),
-            RemoteRootIdentity {
-                binding: client.session_binding().clone(),
-                cursor: client.root_cursor().clone(),
-                cwd: WorkspacePath::root(),
-            },
-            TransferFilters::new(&TransferPolicy::default(), &[], false).unwrap(),
-            OrchestrationLimits::default(),
-            ReviewedTransferHost {
-                authorization: approval.clone(),
-                local_publication: Arc::new(FactoryLocalApproval),
-                buffers: approval.clone(),
-                events: approval.clone(),
-            },
-        )
-    };
-    let engine = build(client.clone()).await.unwrap();
-    let comparison = engine.compare(&CancelToken::none()).await.unwrap();
-    assert!(comparison.complete());
-    for name in [".env", "local-only", "remote-only", "target"] {
-        assert_eq!(
-            comparison
-                .rows()
-                .iter()
-                .find(|row| row.path.as_str() == name)
-                .unwrap()
-                .kind,
-            ComparisonKind::Excluded,
-            "{name}"
-        );
-    }
-    let selected = [
-        WorkspacePath::new(INVENTORY_FIRST).unwrap(),
-        WorkspacePath::new(INVENTORY_SECOND).unwrap(),
-    ];
-    let parents = BTreeSet::from([
-        WorkspacePath::new("inventory-seed").unwrap(),
-        WorkspacePath::new("inventory-seed/deep").unwrap(),
-    ]);
-    let plan = engine
-        .plan(
-            &comparison,
-            TransferAction::Seed,
-            &selected,
-            &parents,
-            &CancelToken::none(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        plan.review().files[0].create_directories.len(),
-        parents.len()
-    );
-    assert!(!remote_path.join("inventory-seed").exists());
-    let mut journal = TransferJournal::new(state.path().join("transfers.json")).unwrap();
-    let run = engine
-        .execute(&plan, &mut journal, &CancelToken::none())
-        .await;
-    assert!(run.stopped.is_none(), "{:?}", run.stopped);
-    assert_eq!(run.outcomes.len(), selected.len());
-    for name in [INVENTORY_FIRST, INVENTORY_SECOND] {
-        assert_eq!(fs::read(remote_path.join(name)).unwrap(), INVENTORY_CONTENT);
-    }
-    assert!(!remote_path.join(".env").exists());
-    assert!(!remote_path.join("target").exists());
-    fs::write(local.path().join(INVENTORY_FIRST), LOCAL_CANARY).unwrap();
-    let comparison = engine.compare(&CancelToken::none()).await.unwrap();
-    let pull = engine
-        .plan(
-            &comparison,
-            TransferAction::Pull,
-            &selected[..1],
-            &parents,
-            &CancelToken::none(),
-        )
-        .await
-        .unwrap();
-    let run = engine
-        .execute(&pull, &mut journal, &CancelToken::none())
-        .await;
-    assert!(run.stopped.is_none(), "{:?}", run.stopped);
-    assert_eq!(
-        fs::read(local.path().join(INVENTORY_FIRST)).unwrap(),
-        INVENTORY_CONTENT
-    );
-    fs::remove_dir_all(local.path().join("inventory-seed")).unwrap();
-    let comparison = engine.compare(&CancelToken::none()).await.unwrap();
-    let pull = engine
-        .plan(
-            &comparison,
-            TransferAction::Pull,
-            &selected[..1],
-            &parents,
-            &CancelToken::none(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        pull.review().files[0].create_directories.len(),
-        parents.len()
-    );
-    assert!(!local.path().join("inventory-seed").exists());
-    let run = engine
-        .execute(&pull, &mut journal, &CancelToken::none())
-        .await;
-    assert!(run.stopped.is_none(), "{:?}", run.stopped);
-    assert_eq!(
-        fs::read(local.path().join(INVENTORY_FIRST)).unwrap(),
-        INVENTORY_CONTENT
-    );
-    assert_eq!(
-        journal
-            .entries()
-            .unwrap()
-            .iter()
-            .find(|entry| entry.operation_id == pull.review().files[0].operation_id)
-            .unwrap()
-            .created_directories
-            .len(),
-        parents.len()
-    );
-    native_reviewed_session(
-        &client,
-        remote_path,
-        approval.clone(),
-        selection,
-        credential,
-        remote_state,
-    )
-    .await;
-    fs::create_dir_all(local.path().join("inventory-restart/deep")).unwrap();
-    fs::write(local.path().join(INVENTORY_RESTART), INVENTORY_CONTENT).unwrap();
-    let comparison = engine.compare(&CancelToken::none()).await.unwrap();
-    let plan = engine
-        .plan(
-            &comparison,
-            TransferAction::Seed,
-            &[WorkspacePath::new(INVENTORY_RESTART).unwrap()],
-            &BTreeSet::from([
-                WorkspacePath::new("inventory-restart").unwrap(),
-                WorkspacePath::new("inventory-restart/deep").unwrap(),
-            ]),
-            &CancelToken::none(),
-        )
-        .await
-        .unwrap();
-    approval.lose_response.store(true, Ordering::Release);
-    let run = engine
-        .execute(&plan, &mut journal, &CancelToken::none())
-        .await;
-    assert_eq!(
-        run.outcomes[&plan.review().files[0].operation_id],
-        FileOutcome::Unknown
-    );
-    let count = fs::read_to_string(fault.with_extension("count")).unwrap();
-    fs::remove_file(fault).unwrap();
-    fs::write(
-        fault.with_extension("restart"),
-        b"restart standalone server",
-    )
-    .unwrap();
-    drop(engine);
-    drop(client);
-    let client = RemoteWorkcellClient::connect(
-        selection,
-        Some(credential.clone()),
-        SessionBindingId::new("transfer-session").unwrap(),
-        RemoteOperationJournal::open(remote_state).unwrap(),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let reopened = build(client.clone()).await.unwrap();
-    let run = reopened.reconcile(&mut journal, &CancelToken::none()).await;
-    assert!(run.stopped.is_none(), "{:?}", run.stopped);
-    assert_eq!(
-        run.outcomes[&plan.review().files[0].operation_id],
-        FileOutcome::Confirmed
-    );
-    assert_eq!(
-        fs::read(remote_path.join(INVENTORY_RESTART)).unwrap(),
-        INVENTORY_CONTENT
-    );
-    assert_eq!(
-        fs::read_to_string(fault.with_extension("count")).unwrap(),
-        count
-    );
-    eprintln!(
-        "PASS production inventory, excluded files, reviewed nested directories, Pull, and per-file standalone restart recovery"
-    );
-    client
-}
-
-#[cfg(unix)]
-async fn partial_inventory_tree(client: &RemoteWorkcellClient, remote_path: &Path, fault: &Path) {
-    let local = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    fs::set_permissions(state.path(), fs::Permissions::from_mode(PRIVATE_STATE_MODE)).unwrap();
-    let remote = remote_path.join(PARTIAL_ROOT);
-    for root in [local.path(), remote.as_path()] {
-        for file in [
-            PARTIAL_LEAF,
-            PARTIAL_CHANGED,
-            PARTIAL_IGNORED_FILE,
-            PARTIAL_PROTECTED_FILE,
-            PARTIAL_REPOSITORY_MARKER,
-        ] {
-            let path = root.join(file);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, PARTIAL_CONTENT).unwrap();
-        }
-        fs::write(root.join(".gitignore"), PARTIAL_GITIGNORE).unwrap();
-        symlink(PARTIAL_NESTED[0], root.join(PARTIAL_SYMLINK)).unwrap();
-    }
-    fs::write(local.path().join(PARTIAL_CHANGED), PARTIAL_LOCAL_EDIT).unwrap();
-    let oversized = local.path().join(PARTIAL_OVERSIZED);
-    fs::create_dir_all(&oversized).unwrap();
-    for index in 0..PARTIAL_OVERSIZED_FILES {
-        fs::write(oversized.join(index.to_string()), PARTIAL_CONTENT).unwrap();
-    }
-    let cwd = WorkspacePath::new(PARTIAL_ROOT).unwrap();
-    let resolved = client
-        .resolve_directory_cursor(client.session_binding(), client.root_cursor(), &cwd)
-        .await
-        .unwrap();
-    let host = Arc::new(TransferTestHost {
-        root: local.path().to_owned(),
-        fault: fault.to_owned(),
-        lose_response: AtomicBool::new(false),
-    });
-    for respect_gitignore in [true, false] {
-        let engine = reviewed_workspace_transfer(
-            local.path().into(),
-            state.path().join("local-publications.json"),
-            client.clone(),
-            RemoteRootIdentity {
-                binding: client.session_binding().clone(),
-                cursor: resolved.cursor.clone(),
-                cwd: cwd.clone(),
-            },
-            TransferFilters::new(
-                &TransferPolicy {
-                    respect_gitignore,
-                    ..TransferPolicy::default()
-                },
-                &[],
-                false,
-            )
-            .unwrap(),
-            OrchestrationLimits::default(),
-            ReviewedTransferHost {
-                authorization: host.clone(),
-                local_publication: Arc::new(FactoryLocalApproval),
-                buffers: host.clone(),
-                events: host.clone(),
-            },
-        )
-        .await
-        .unwrap();
-        let comparison = engine.compare(&CancelToken::none()).await.unwrap();
-        assert!(comparison.rows().iter().all(|row| !row.path.is_root()));
-        let rows = comparison
-            .rows()
-            .iter()
-            .map(|row| (row.path.as_str(), row))
-            .collect::<BTreeMap<_, _>>();
-        let kind = |path: &str| (rows[path].kind.clone(), rows[path].excluded);
-        for path in PARTIAL_NESTED {
-            assert_eq!(kind(path), (ComparisonKind::Equal, None), "{path}");
-        }
-        assert_eq!(kind(PARTIAL_CHANGED), (ComparisonKind::Conflict, None));
-        assert_eq!(
-            kind(PARTIAL_PROTECTED),
-            (ComparisonKind::Excluded, Some(ExclusionReason::Protected))
-        );
-        assert!(!rows.contains_key(PARTIAL_PROTECTED_FILE));
-        for (path, node) in [
-            (PARTIAL_SYMLINK, NodeKind::Symlink),
-            (PARTIAL_REPOSITORY, NodeKind::NestedRepository),
-        ] {
-            assert_eq!(kind(path), (ComparisonKind::Unsupported, None), "{path}");
-            assert_eq!(rows[path].local_kind.as_ref(), Some(&node), "{path}");
-            assert_eq!(rows[path].remote_kind.as_ref(), Some(&node), "{path}");
-        }
-        if respect_gitignore {
-            assert_eq!(
-                kind(PARTIAL_IGNORED),
-                (ComparisonKind::Excluded, Some(ExclusionReason::Gitignore))
-            );
-            assert!(!rows.contains_key(PARTIAL_IGNORED_FILE));
-        } else {
-            assert_eq!(kind(PARTIAL_IGNORED_FILE), (ComparisonKind::Equal, None));
-        }
-        assert!(!comparison.scan(&Side::Local).complete());
-        assert!(comparison.scan(&Side::Remote).complete());
-        assert_eq!(kind(PARTIAL_OVERSIZED), (ComparisonKind::Incomplete, None));
-        assert!(matches!(
-            engine
-                .inspect_preview(
-                    &comparison,
-                    &WorkspacePath::new(PARTIAL_CHANGED).unwrap(),
-                    &CancelToken::none()
-                )
-                .await,
-            Err(TransferError::PartialInventory)
-        ));
-    }
-    fs::remove_dir_all(remote).unwrap();
-    eprintln!(
-        "PASS partial inventory: nested rows without a root row, exclusion reasons, include ignored, oversized local side, previews refused"
-    );
-}
-
-#[cfg(unix)]
-async fn skipped_dotfiles_tree(client: &RemoteWorkcellClient, remote_path: &Path, fault: &Path) {
-    let local = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    fs::set_permissions(state.path(), fs::Permissions::from_mode(PRIVATE_STATE_MODE)).unwrap();
-    let remote = remote_path.join(DOTFILES_ROOT);
-    for root in [local.path(), remote.as_path()] {
-        let bulk = root.join(DOTFILES_BULK);
-        fs::create_dir_all(&bulk).unwrap();
-        for index in 0..PARTIAL_OVERSIZED_FILES {
-            fs::write(bulk.join(index.to_string()), PARTIAL_CONTENT).unwrap();
-        }
-        fs::create_dir_all(root.join(DOTFILES_FOLDER)).unwrap();
-        fs::write(root.join(DOTFILES_FILE), PARTIAL_CONTENT).unwrap();
-    }
-    let cwd = WorkspacePath::new(DOTFILES_ROOT).unwrap();
-    let resolved = client
-        .resolve_directory_cursor(client.session_binding(), client.root_cursor(), &cwd)
-        .await
-        .unwrap();
-    let host = Arc::new(TransferTestHost {
-        root: local.path().to_owned(),
-        fault: fault.to_owned(),
-        lose_response: AtomicBool::new(false),
-    });
-    for skip_dotfiles in [false, true] {
-        let engine = reviewed_workspace_transfer(
-            local.path().into(),
-            state.path().join("local-publications.json"),
-            client.clone(),
-            RemoteRootIdentity {
-                binding: client.session_binding().clone(),
-                cursor: resolved.cursor.clone(),
-                cwd: cwd.clone(),
-            },
-            TransferFilters::new(&TransferPolicy::default(), &[], skip_dotfiles).unwrap(),
-            OrchestrationLimits::default(),
-            ReviewedTransferHost {
-                authorization: host.clone(),
-                local_publication: Arc::new(FactoryLocalApproval),
-                buffers: host.clone(),
-                events: host.clone(),
-            },
-        )
-        .await
-        .unwrap();
-        let comparison = engine.compare(&CancelToken::none()).await.unwrap();
-        let rows = comparison
-            .rows()
-            .iter()
-            .map(|row| (row.path.as_str(), (row.kind.clone(), row.excluded)))
-            .collect::<BTreeMap<_, _>>();
-        assert_eq!(comparison.complete(), skip_dotfiles);
-        if skip_dotfiles {
-            assert_eq!(
-                rows,
-                BTreeMap::from([
-                    (
-                        DOTFILES_BULK,
-                        (ComparisonKind::Excluded, Some(ExclusionReason::Dotfile))
-                    ),
-                    (DOTFILES_FOLDER, (ComparisonKind::Equal, None)),
-                    (DOTFILES_FILE, (ComparisonKind::Equal, None)),
-                ])
-            );
-        } else {
-            assert!(!rows.contains_key(DOTFILES_FOLDER));
-        }
-    }
-    fs::remove_dir_all(remote).unwrap();
-    eprintln!(
-        "PASS skipped dotfiles: a hidden folder that fills the inventory starves later folders until dotfiles are skipped"
-    );
-}
-
-#[cfg(unix)]
-async fn native_reviewed_session(
-    client: &RemoteWorkcellClient,
-    remote_path: &Path,
-    buffers: Arc<TransferTestHost>,
-    selection: &RemoteWorkcellSelection,
-    credential: &NamedBearerCredential,
-    remote_state: &StateDir,
-) {
-    let local = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    fs::set_permissions(state.path(), fs::Permissions::from_mode(PRIVATE_STATE_MODE)).unwrap();
-    fs::create_dir_all(local.path().join("native/deep")).unwrap();
-    fs::write(local.path().join(NATIVE_FILE), INVENTORY_CONTENT).unwrap();
-    let permissions = Arc::new(PermissionManager::new_nonpersistent(
-        PermissionsConfig::default(),
-        local.path().into(),
-        Arc::new(PluginRuleStore::default()),
-    ));
-    let (events, received) = flume::unbounded();
-    let deny = Arc::new(AtomicBool::new(false));
-    let prompts = smol::spawn({
-        let permissions = permissions.clone();
-        let deny = deny.clone();
-        async move {
-            let mut subjects = Vec::new();
-            while let Ok(envelope) = received.recv_async().await {
-                let caudra_agent::Envelope { event, .. } = envelope;
-                if let AgentEvent::PermissionRequest(request) = event {
-                    subjects.push(request.subject.clone());
-                    assert!(!request.resources.is_empty());
-                    if !permissions.answer(
-                        &request.id,
-                        if deny.load(Ordering::Acquire) {
-                            PermissionAnswer::Deny
-                        } else {
-                            PermissionAnswer::AllowOnce
-                        },
-                    ) {
-                        eprintln!("Rejected native decision: {request:?}");
-                        permissions.answer(&request.id, PermissionAnswer::Deny);
-                        break;
-                    }
-                }
-            }
-            subjects
-        }
-    });
-    let remote_root = WorkspacePath::new("inventory-seed").unwrap();
-    let resolved = client
-        .resolve_directory_cursor(client.session_binding(), client.root_cursor(), &remote_root)
-        .await
-        .unwrap();
-    let remote = RemoteRootIdentity {
-        binding: client.session_binding().clone(),
-        cursor: resolved.cursor,
-        cwd: remote_root.clone(),
-    };
-    let host = || TransferSessionHost {
-        permissions: permissions.clone(),
-        permission_events: EventSender::new(events.clone(), 0),
-        buffers: buffers.clone(),
-        progress: buffers.clone(),
-        cancel: CancelToken::none(),
-        validity: Arc::new(|| Ok(())),
-    };
-    let mut session = TransferSession::open(
-        local.path().into(),
-        client.clone(),
-        remote.clone(),
-        &TransferPolicy::default(),
-        false,
-        &StateDir::from_path(state.path().into()),
-        host(),
-    )
-    .await
-    .unwrap();
-    let comparison = session.compare(&CancelToken::none()).await.unwrap();
-    assert!(comparison.complete());
-    let selected = [WorkspacePath::new(NATIVE_FILE).unwrap()];
-    let plan = session
-        .review(TransferAction::Seed, &selected, &CancelToken::none())
-        .await
-        .unwrap();
-    assert!(
-        !remote_path
-            .join(remote_root.as_str())
-            .join(NATIVE_FILE)
-            .exists()
-    );
-    deny.store(true, Ordering::Release);
-    let denied = session
-        .execute(plan.digest(), &CancelToken::none())
-        .await
-        .unwrap();
-    assert!(denied.stopped.is_some());
-    assert!(
-        !remote_path
-            .join(remote_root.as_str())
-            .join(NATIVE_FILE)
-            .exists()
-    );
-    deny.store(false, Ordering::Release);
-    session.compare(&CancelToken::none()).await.unwrap();
-    let plan = session
-        .review(TransferAction::Seed, &selected, &CancelToken::none())
-        .await
-        .unwrap();
-    let result = session
-        .execute(plan.digest(), &CancelToken::none())
-        .await
-        .unwrap();
-    assert!(result.stopped.is_none(), "{:?}", result.stopped);
-    assert_eq!(
-        fs::read(remote_path.join(remote_root.as_str()).join(NATIVE_FILE)).unwrap(),
-        INVENTORY_CONTENT
-    );
-    assert!(!remote_path.join(NATIVE_FILE).exists());
-    assert!(
-        session
-            .execute(plan.digest(), &CancelToken::none())
-            .await
-            .is_err()
-    );
-    assert!(session.supports_directory_publication());
-    fs::create_dir_all(local.path().join(NATIVE_UPLOAD_DIRECTORY)).unwrap();
-    let sandbox_root = remote_path.join(remote_root.as_str());
-    fs::create_dir_all(sandbox_root.join(NATIVE_DOWNLOAD_DIRECTORY)).unwrap();
-    for (direction, path, destination) in [
-        (
-            TransferAction::Push,
-            NATIVE_UPLOAD_DIRECTORY,
-            sandbox_root.join(NATIVE_UPLOAD_DIRECTORY),
-        ),
-        (
-            TransferAction::Pull,
-            NATIVE_DOWNLOAD_DIRECTORY,
-            local.path().join(NATIVE_DOWNLOAD_DIRECTORY),
-        ),
-    ] {
-        assert!(
-            session
-                .compare(&CancelToken::none())
-                .await
-                .unwrap()
-                .complete()
-        );
-        let plan = session
-            .review_selection(
-                direction,
-                &[WorkspacePath::new(path).unwrap()],
-                &CancelToken::none(),
-            )
-            .await
-            .unwrap();
-        assert!(plan.review().files.is_empty());
-        assert_eq!(plan.review().directories.len(), 1);
-        assert!(!destination.exists());
-        let result = session
-            .execute(plan.digest(), &CancelToken::none())
-            .await
-            .unwrap();
-        assert!(result.stopped.is_none(), "{result:?}");
-        assert_eq!(result.cleanup_deferred, json!([]), "{result:?}");
-        assert!(destination.is_dir());
-        assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
-    }
-    fs::create_dir(local.path().join(NATIVE_UNCERTAIN_DIRECTORY)).unwrap();
-    session.compare(&CancelToken::none()).await.unwrap();
-    let preview = session
-        .preview(&selected[0], &CancelToken::none())
-        .await
-        .unwrap();
-    assert!(preview.local_preview.is_some());
-    assert!(preview.remote_preview.is_some());
-    let plan = session
-        .review_selection(
-            TransferAction::Push,
-            &[WorkspacePath::new(NATIVE_UNCERTAIN_DIRECTORY).unwrap()],
-            &CancelToken::none(),
-        )
-        .await
-        .unwrap();
-    fs::write(&buffers.fault, NATIVE_DIRECTORY_FAULT).unwrap();
-    fs::write(
-        buffers.fault.with_extension("unknown"),
-        NATIVE_DIRECTORY_FAULT,
-    )
-    .unwrap();
-    let result = session
-        .execute(plan.digest(), &CancelToken::none())
-        .await
-        .unwrap();
-    let outcomes: BTreeMap<OperationId, FileOutcome> =
-        serde_json::from_value(result.outcomes.clone()).unwrap();
-    assert_eq!(
-        outcomes.get(&plan.review().directories[0].operation_id),
-        Some(&FileOutcome::Unknown),
-        "{result:?}"
-    );
-    assert!(sandbox_root.join(NATIVE_UNCERTAIN_DIRECTORY).is_dir());
-    drop(session);
-    fs::remove_file(&buffers.fault).unwrap();
-    fs::remove_file(buffers.fault.with_extension("unknown")).unwrap();
-    let execute_requests = || {
-        fs::read_to_string(buffers.fault.with_file_name(RPC_REQUEST_TRACE))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|request| request["method"] == EXECUTE_METHOD)
-            .count()
-    };
-    let executions_before_recovery = execute_requests();
-    assert!(executions_before_recovery > 0);
-    let restarted = RemoteWorkcellClient::connect(
-        selection,
-        Some(credential.clone()),
-        SessionBindingId::new(TRANSFER_SESSION_ID).unwrap(),
-        RemoteOperationJournal::open(remote_state).unwrap(),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let resolved = restarted
-        .resolve_directory_cursor(
-            restarted.session_binding(),
-            restarted.root_cursor(),
-            &remote_root,
-        )
-        .await
-        .unwrap();
-    let mut session = TransferSession::open(
-        local.path().into(),
-        restarted.clone(),
-        RemoteRootIdentity {
-            binding: restarted.session_binding().clone(),
-            cursor: resolved.cursor,
-            cwd: remote_root,
-        },
-        &TransferPolicy::default(),
-        false,
-        &StateDir::from_path(state.path().into()),
-        host(),
-    )
-    .await
-    .unwrap();
-    let recovered = session.reconcile(&CancelToken::none()).await.unwrap();
-    assert!(recovered.stopped.is_none(), "{recovered:?}");
-    assert_eq!(recovered.cleanup_deferred, json!([]), "{recovered:?}");
-    let outcomes: BTreeMap<OperationId, FileOutcome> =
-        serde_json::from_value(recovered.outcomes).unwrap();
-    assert_eq!(
-        outcomes.get(&plan.review().directories[0].operation_id),
-        Some(&FileOutcome::Confirmed)
-    );
-    assert_eq!(execute_requests(), executions_before_recovery);
-    drop(session);
-    drop(events);
-    let subjects = prompts.await;
-    assert!(
-        subjects
-            .iter()
-            .any(|subject| matches!(subject, PermissionSubject::Native { .. }))
-    );
-    assert!(
-        subjects
-            .iter()
-            .any(|subject| matches!(subject, PermissionSubject::RemoteNative { .. }))
-    );
-    eprintln!(
-        "PASS shared UI/CLI transfer session, native permissions, empty directory Push/Pull and lost-response restart recovery without replay"
-    );
-}
-
-#[cfg(unix)]
-struct PullAuthorization;
-
-#[cfg(unix)]
-#[async_trait]
-impl LocalTransferAuthorization for PullAuthorization {
-    async fn authorize(&self, review: &LocalTransferReview) -> Result<(), WorkspaceError> {
-        if review.destination.path.as_str() == "pulled.bin" {
-            Ok(())
-        } else {
-            Err(WorkspaceError::PermissionDenied)
-        }
-    }
-}
-
-#[cfg(unix)]
-fn binary_content(size: u64) -> TransferContent {
-    let mut hash = Sha256::new();
-    let chunk = [BINARY_BYTE; TRANSFER_CHUNK];
-    let mut left = size;
-    while left > 0 {
-        let count = left.min(chunk.len() as u64) as usize;
-        hash.update(&chunk[..count]);
-        left -= count as u64;
-    }
-    let mut digest = String::from("sha256:");
-    for byte in hash.finalize() {
-        write!(digest, "{byte:02x}").unwrap();
-    }
-    TransferContent {
-        digest: TransferDigest::new(digest).unwrap(),
-        size_bytes: size,
-        mode: TransferMode::Regular,
-    }
-}
-
-#[cfg(unix)]
-async fn assert_binary(source: LocalTransferSource, expected: u64) {
-    let mut reader = source.into_reader();
-    let mut buffer = vec![0; TRANSFER_CHUNK].into_boxed_slice();
-    let mut received = 0u64;
-    loop {
-        let count = reader.read(&mut buffer).await.unwrap();
-        if count == 0 {
-            break;
-        }
-        assert!(buffer[..count].iter().all(|byte| *byte == BINARY_BYTE));
-        received += count as u64;
-        assert!(received <= expected);
-    }
-    assert_eq!(received, expected);
-}
-
-#[cfg(unix)]
-#[test]
-fn reviewed_transfer() {
-    if env::var_os("WORKCELL_TEST_ENDPOINT").is_none() {
-        return;
-    }
-    smol::block_on(async {
-        let endpoint = env::var("WORKCELL_TEST_ENDPOINT").unwrap();
-        let root = PathBuf::from(env::var_os("WORKCELL_TEST_ROOT").unwrap());
-        let state = StateDir::from_path(PathBuf::from(env::var_os("WORKCELL_TEST_STATE").unwrap()));
-        let fault = PathBuf::from(env::var_os("WORKCELL_TEST_FAULT").unwrap());
-        let selection = RemoteWorkcellSelection {
-            source: WorkcellSourceRef::Direct,
-            endpoint: WorkcellEndpoint::parse(&endpoint).unwrap(),
-            cwd: WorkspacePath::root(),
-            credential_ref: Some(
-                WorkcellCredentialRef::from_str("credential:integration").unwrap(),
-            ),
-            expected_server_id: Some(ExpectedWorkcellId::new("integration-server-id").unwrap()),
-            expected_workspace_id: Some(
-                ExpectedWorkcellId::new("integration-workspace-id").unwrap(),
-            ),
-        };
-        let credential = NamedBearerCredential::new(
-            WorkcellCredentialName::new("integration").unwrap(),
-            WorkcellCredential::new(
-                fs::read_to_string(env::var_os("WORKCELL_TEST_TOKEN_FILE").unwrap()).unwrap(),
-            )
-            .unwrap(),
-        );
-        let connect = || {
-            RemoteWorkcellClient::connect(
-                &selection,
-                Some(credential.clone()),
-                SessionBindingId::new(TRANSFER_SESSION_ID).unwrap(),
-                RemoteOperationJournal::open(&state).unwrap(),
-                CancellationToken::new(),
-            )
-        };
-        let client = connect().await.unwrap();
-        partial_inventory_tree(&client, &root, &fault).await;
-        skipped_dotfiles_tree(&client, &root, &fault).await;
-        let client =
-            production_inventory_transfer(client, &root, &fault, &selection, &credential, &state)
-                .await;
-        assert!(
-            client
-                .workspace_handle()
-                .unwrap()
-                .capabilities()
-                .supports(WorkspaceCapability::ReviewedTransfer)
-        );
-        assert!(
-            !client
-                .limits()
-                .unwrap()
-                .atomic_replace_against_external_writers
-        );
-        let local = tempfile::tempdir().unwrap();
-        fs::create_dir(local.path().join("nested")).unwrap();
-        fs::write(local.path().join("nested/transfer.bin"), LOCAL_CANARY).unwrap();
-        let binding = client.session_binding();
-        let cursor = client.root_cursor();
-        let content = binary_content(BINARY_BYTES);
-        let stage = client
-            .stage(
-                binding,
-                cursor,
-                LocalTransferSource::new(repeat(BINARY_BYTE).take(BINARY_BYTES)),
-                &content,
-            )
-            .await
-            .unwrap();
-        let sealed = client.seal(&stage).await.unwrap();
-        let prepared = client
-            .prepare_publication(
-                &sealed,
-                &TransferPublicationRequest {
-                    publication_id: OperationId::new("binary-publication").unwrap(),
-                    create_directories: Vec::new(),
-                    path: WorkspacePath::new("nested/transfer.bin").unwrap(),
-                    condition: MutationCondition::MustNotExist,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(!root.join("nested/transfer.bin").exists());
-        assert_eq!(prepared.review["mutating"], true);
-        let mut tampered = prepared.clone();
-        tampered.request.path = WorkspacePath::new("unreviewed.bin").unwrap();
-        assert!(matches!(
-            client.execute_publication(&tampered).await,
-            Err(WorkspaceError::Conflict)
-        ));
-        let result = client.execute_publication(&prepared).await.unwrap();
-        assert!(
-            matches!(result.state, OperationState::Completed { .. }),
-            "{result:?}"
-        );
-        assert_eq!(
-            client.publication_status(&prepared).await.unwrap().state,
-            TransferPublicationState::Completed
-        );
-        assert!(client.pending_remote_operations().is_empty());
-        client.release_stage(&stage).await.unwrap();
-        assert_eq!(
-            fs::read(local.path().join("nested/transfer.bin")).unwrap(),
-            LOCAL_CANARY
-        );
-        let file = WorkspaceTransferService::stat(&client, binding, cursor, &prepared.request.path)
-            .await
-            .unwrap();
-        assert_eq!(file.content, content);
-        fs::write(
-            fault.with_extension("corrupt"),
-            b"corrupt streamed response",
-        )
-        .unwrap();
-        assert!(matches!(
-            client.download(&file, None).await,
-            Err(WorkspaceError::TransferIntegrity)
-        ));
-        fs::remove_file(fault.with_extension("corrupt")).unwrap();
-        let range = ByteRange {
-            start: BINARY_BYTES - 1024,
-            end_exclusive: BINARY_BYTES,
-        };
-        let partial = client.download(&file, Some(range)).await.unwrap();
-        assert!(!partial.whole_file_verified);
-        assert_binary(partial.source, 1024).await;
-        let full = client.download(&file, None).await.unwrap();
-        assert!(full.whole_file_verified);
-        let publisher =
-            LocalTransferPublisher::new(local.path().to_owned(), Arc::new(PullAuthorization))
-                .await
-                .unwrap();
-        let pull = publisher
-            .prepare(
-                full.source,
-                LocalTransferDestination {
-                    create_directories: Vec::new(),
-                    path: LocalTransferPath::new("pulled.bin").unwrap(),
-                    condition: LocalTransferCondition::MustNotExist,
-                },
-                full.content,
-            )
-            .await
-            .unwrap();
-        assert!(!local.path().join("pulled.bin").exists());
-        publisher.execute(&pull).await.unwrap();
-        assert_binary(
-            LocalTransferSource::new(
-                smol::fs::File::open(local.path().join("pulled.bin"))
-                    .await
-                    .unwrap(),
-            ),
-            BINARY_BYTES,
-        )
-        .await;
-        // Larger than the workspace hashes, so only reviewed transfer can
-        // answer for it; the content digest still has to be what a byte read
-        // reports, and the transfer revision still has to stay out of it.
-        let content_revision = ResourceRevision::new(file.content.digest.as_str()).unwrap();
-        assert_ne!(content_revision, file.revision);
-        let read = WorkspaceReadService::read_bytes(
-            &client,
-            binding,
-            cursor,
-            &ReadBytesRequest {
-                resource: ResourceSelector::Path(prepared.request.path.clone()),
-                byte_offset: range.start,
-                max_bytes: 1024,
-                if_revision: Some(content_revision.clone()),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(read.bytes, vec![BINARY_BYTE; 1024]);
-        assert_eq!(read.revision, content_revision);
-        assert!(matches!(
-            WorkspaceReadService::read_bytes(
-                &client,
-                binding,
-                cursor,
-                &ReadBytesRequest {
-                    resource: ResourceSelector::Path(prepared.request.path.clone()),
-                    byte_offset: range.start,
-                    max_bytes: 1024,
-                    if_revision: Some(file.revision.clone()),
-                },
-            )
-            .await,
-            Err(WorkspaceError::StaleResource { .. })
-        ));
-        let short = binary_content(1024);
-        let stage = client
-            .stage(
-                binding,
-                cursor,
-                LocalTransferSource::new(repeat(BINARY_BYTE).take(1024)),
-                &short,
-            )
-            .await
-            .unwrap();
-        let sealed = client.seal(&stage).await.unwrap();
-        let mut request = TransferPublicationRequest {
-            publication_id: OperationId::new("must-not-replace").unwrap(),
-            create_directories: Vec::new(),
-            path: prepared.request.path.clone(),
-            condition: MutationCondition::MustNotExist,
-        };
-        assert!(matches!(
-            client.prepare_publication(&sealed, &request).await,
-            Err(WorkspaceError::Conflict)
-        ));
-        request.publication_id = OperationId::new("stale-replace").unwrap();
-        request.condition = MutationCondition::Matches(file.revision.clone());
-        let stale = client.prepare_publication(&sealed, &request).await.unwrap();
-        fs::write(root.join("nested/transfer.bin"), LOCAL_CANARY).unwrap();
-        assert!(matches!(
-            client.download(&file, None).await,
-            Err(WorkspaceError::Conflict)
-        ));
-        let result = client.execute_publication(&stale).await.unwrap();
-        assert!(
-            matches!(
-                result.state,
-                OperationState::Failed {
-                    side_effects_possible: false,
-                    ..
-                }
-            ),
-            "{result:?}"
-        );
-        assert_eq!(
-            fs::read(root.join("nested/transfer.bin")).unwrap(),
-            LOCAL_CANARY
-        );
-        client.release_stage(&stage).await.unwrap();
-        let abandoned = client
-            .stage(
-                binding,
-                cursor,
-                LocalTransferSource::new(repeat(BINARY_BYTE).take(1024)),
-                &short,
-            )
-            .await
-            .unwrap();
-        client.seal(&abandoned).await.unwrap();
-        client.release_stage(&abandoned).await.unwrap();
-        assert!(client.seal(&abandoned).await.is_err());
-        let mismatch = client
-            .stage(
-                binding,
-                cursor,
-                LocalTransferSource::new(repeat(0).take(1024)),
-                &short,
-            )
-            .await;
-        assert!(matches!(mismatch, Err(WorkspaceError::TransferIntegrity)));
-        let image = WorkspaceMutationService::execute(
-            &client,
-            binding,
-            cursor,
-            &MutationRequest {
-                mutations: vec![Mutation::Write {
-                    path: WorkspacePath::new("image.png").unwrap(),
-                    content: WriteContent::Bytes(vec![BINARY_BYTE; BINARY_BYTES as usize]),
-                    condition: MutationCondition::MustNotExist,
-                }],
-            },
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(image.state, OperationState::Completed { .. }),
-            "{image:?}"
-        );
-        assert_eq!(
-            fs::metadata(root.join("image.png")).unwrap().len(),
-            BINARY_BYTES
-        );
-        eprintln!(
-            "PASS 6MiB binary Push/Pull, review, Range/If-Match, stale and no-replace, local canary, image binary compatibility"
-        );
-        for restart in [false, true] {
-            let client = connect().await.unwrap();
-            let nested = client
-                .resolve_directory_cursor(
-                    client.session_binding(),
-                    client.root_cursor(),
-                    &WorkspacePath::new("nested").unwrap(),
-                )
-                .await
-                .unwrap();
-            let stage = client
-                .stage(
-                    client.session_binding(),
-                    &nested.cursor,
-                    LocalTransferSource::new(repeat(BINARY_BYTE).take(1024)),
-                    &short,
-                )
-                .await
-                .unwrap();
-            let sealed = client.seal(&stage).await.unwrap();
-            let name = if restart { "restart.bin" } else { "lost.bin" };
-            let prepared = client
-                .prepare_publication(
-                    &sealed,
-                    &TransferPublicationRequest {
-                        publication_id: OperationId::new(name).unwrap(),
-                        create_directories: Vec::new(),
-                        path: WorkspacePath::new(name).unwrap(),
-                        condition: MutationCondition::MustNotExist,
-                    },
-                )
-                .await
-                .unwrap();
-            fs::write(
-                fault.with_extension("preparation"),
-                prepared.operation.preparation_id.as_str(),
-            )
-            .unwrap();
-            fs::write(&fault, b"lose execute response").unwrap();
-            let result = client.execute_publication(&prepared).await.unwrap();
-            assert!(matches!(result.state, OperationState::Indeterminate { .. }));
-            let pending = client.pending_remote_operations();
-            assert_eq!(pending.len(), 1);
-            assert_eq!(
-                client.execute_publication(&prepared).await.err(),
-                Some(WorkspaceError::PendingOperation {
-                    operation_id: pending[0].operation_id.as_str().to_owned(),
-                })
-            );
-            let count = fs::read_to_string(fault.with_extension("count")).unwrap();
-            fs::remove_file(&fault).unwrap();
-            let published = root.join("nested").join(name);
-            assert_binary(
-                LocalTransferSource::new(smol::fs::File::open(&published).await.unwrap()),
-                1024,
-            )
-            .await;
-            tool(
-                &client,
-                client.root_cursor(),
-                "file_write",
-                json!({"filePath":format!("nested/{name}"), "content":PUBLICATION_OVERWRITE}),
-            )
-            .await;
-            assert_eq!(
-                fs::read_to_string(&published).unwrap(),
-                PUBLICATION_OVERWRITE
-            );
-            assert_eq!(client.pending_remote_operations(), pending);
-            if restart {
-                fs::write(fault.with_extension("restart"), b"restart").unwrap();
-            }
-            fs::write(fault.with_extension("unknown"), b"forget durable result").unwrap();
-            drop(client);
-            let recovered = connect().await.unwrap();
-            assert_eq!(recovered.pending_remote_operations().len(), 1);
-            let restored =
-                serde_json::from_value(serde_json::to_value(&prepared).unwrap()).unwrap();
-            assert_eq!(
-                recovered.publication_status(&restored).await.unwrap().state,
-                TransferPublicationState::Unknown
-            );
-            fs::remove_file(fault.with_extension("unknown")).unwrap();
-            recovered
-                .reconnect(&CancellationToken::new())
-                .await
-                .unwrap();
-            assert!(recovered.pending_remote_operations().is_empty());
-            let status = recovered.publication_status(&restored).await.unwrap();
-            assert_eq!(status.state, TransferPublicationState::Completed);
-            assert!(status.file.is_some());
-            assert_eq!(
-                fs::read_to_string(fault.with_extension("count")).unwrap(),
-                count
-            );
-            assert_eq!(
-                fs::read_to_string(&published).unwrap(),
-                PUBLICATION_OVERWRITE
-            );
-        }
-        eprintln!(
-            "PASS lost execute, durable restart recovery, replay refused by identity, same-file write never held back, Unknown keeps the record, no replay"
-        );
-    });
-}
 
 async fn tool(
     client: &RemoteWorkcellClient,
@@ -2414,6 +1076,80 @@ async fn remote_editor_revision_namespace(client: &RemoteWorkcellClient, root: &
         "PASS remote byte reads report workspace revisions, conditional saves commit, same-size/mtime content overwrite refuses stale save"
     );
     remote_image_bytes(client, root).await;
+    remote_binary_reads(client, root).await;
+}
+
+async fn read_all(source: LocalTransferSource) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    source.into_reader().read_to_end(&mut bytes).await.unwrap();
+    bytes
+}
+
+/// A file larger than the workspace hashes, written straight into the root,
+/// so only the transfer path can answer for its digest.
+async fn remote_binary_reads(client: &RemoteWorkcellClient, root: &Path) {
+    let binding = client.session_binding();
+    let cursor = client.root_cursor();
+    fs::write(
+        root.join(BINARY_FILE),
+        vec![BINARY_BYTE; BINARY_BYTES as usize],
+    )
+    .unwrap();
+    let path = WorkspacePath::new(BINARY_FILE).unwrap();
+    let file = WorkspaceTransferService::stat(client, binding, cursor, &path)
+        .await
+        .unwrap();
+    assert_eq!(file.content.size_bytes, BINARY_BYTES);
+
+    let corrupt = PathBuf::from(env::var_os("WORKCELL_TEST_FAULT").unwrap())
+        .with_extension(CORRUPT_FAULT_EXTENSION);
+    fs::write(&corrupt, b"corrupt streamed response").unwrap();
+    assert!(matches!(
+        client.download(&file, None).await,
+        Err(WorkspaceError::TransferIntegrity)
+    ));
+    fs::remove_file(&corrupt).unwrap();
+
+    let range = ByteRange {
+        start: BINARY_BYTES - BINARY_RANGE_BYTES,
+        end_exclusive: BINARY_BYTES,
+    };
+    let partial = client.download(&file, Some(range)).await.unwrap();
+    assert!(!partial.whole_file_verified);
+    assert_eq!(
+        read_all(partial.source).await,
+        vec![BINARY_BYTE; BINARY_RANGE_BYTES as usize]
+    );
+    let full = client.download(&file, None).await.unwrap();
+    assert!(full.whole_file_verified);
+    assert_eq!(read_all(full.source).await.len() as u64, BINARY_BYTES);
+
+    let content_revision = ResourceRevision::new(file.content.digest.as_str()).unwrap();
+    assert_ne!(content_revision, file.revision);
+    let read_at = |revision: ResourceRevision| ReadBytesRequest {
+        resource: ResourceSelector::Path(path.clone()),
+        byte_offset: range.start,
+        max_bytes: BINARY_RANGE_BYTES,
+        if_revision: Some(revision),
+    };
+    let read = WorkspaceReadService::read_bytes(
+        client,
+        binding,
+        cursor,
+        &read_at(content_revision.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read.bytes, vec![BINARY_BYTE; BINARY_RANGE_BYTES as usize]);
+    assert_eq!(read.revision, content_revision);
+    assert!(matches!(
+        WorkspaceReadService::read_bytes(client, binding, cursor, &read_at(file.revision.clone()))
+            .await,
+        Err(WorkspaceError::StaleResource { .. })
+    ));
+    eprintln!(
+        "PASS 6MiB binary download refuses corruption, serves a range, reads by content digest but not transfer revision"
+    );
 }
 
 /// `view_image` resolves and stats a remote image, then reads its bytes under

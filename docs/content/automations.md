@@ -58,7 +58,7 @@ Args are saved with the session. Resuming it arms each automation again with its
 | User | `~/.config/caudra/automations/<name>.ts` | trusted as written |
 | Bundled | shipped inside Caudra by a feature you turned on, such as [pstack](/docs/skills/#pstack) | trusted as shipped |
 
-Debug builds use `~/.config/caudra-debug/automations/` instead, following the platform directory rule in [Configuration](/docs/configuration/#directory-layout). A session on a remote workspace or a sandbox loads user and bundled scripts only, because its project lives on another machine.
+Debug builds use `~/.config/caudra-debug/automations/` instead, following the platform directory rule in [Configuration](/docs/configuration/#directory-layout). A session on a remote workspace loads user and bundled scripts only, because its project lives on another machine.
 
 `automation.list()` reports the resolved `session_dir`, `project_dir`, and `user_dir`. Use these paths rather than guessing. A session script survives closing and reopening that session, and deleting the session removes it. When tools run remotely, `session_dir` is absent. The agent must report that session scripts are unavailable rather than write the script into another scope.
 

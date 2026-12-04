@@ -6,22 +6,14 @@ use std::collections::HashSet;
 use caudra_agent::origin_capture::OriginCapture;
 use caudra_agent::secrets::SessionSecrets;
 use caudra_agent::shell_environment::local_shell_overlay;
-use caudra_config::sandbox::SandboxName;
 use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::shell_visible_environment;
-use workcell::host_contract::{
-    EnvironmentListResponse, ShellEnvironmentCapability, ShellEnvironmentSelection,
-};
 use workcell::shell::ShellEnvironment;
-
-use crate::RemoteWorkcellClient;
 
 const UNSET_SUFFIX: &str = " (unset)";
 const SET_SUFFIX: &str = " (set)";
 const SESSION_SECRET_SUFFIX: &str = " (session secret)";
 const LIST_SEPARATOR: &str = ", ";
-const GUEST_LISTING_UNAVAILABLE: &str =
-    "this sandbox's Workcell does not list its environment; update its image";
 pub(crate) const BUILT_IN_ONLY: &str =
     "built-in only; the user can forward more with /env or [agent.shell_env]";
 
@@ -82,65 +74,6 @@ pub enum ShellEnvironmentTarget {
     Remote {
         label: String,
     },
-    Sandbox(GuestShellEnvironment),
-}
-
-/// A sandbox session's guest variable selection. Values resolve in the guest, so only names and
-/// literals ever leave this machine.
-#[derive(Clone)]
-pub struct GuestShellEnvironment {
-    client: RemoteWorkcellClient,
-    sandbox: SandboxName,
-    profile: Option<SandboxName>,
-}
-
-impl GuestShellEnvironment {
-    /// Applies `selection` to every later shell call on `client`.
-    pub fn attach(
-        client: RemoteWorkcellClient,
-        sandbox: SandboxName,
-        profile: Option<SandboxName>,
-        selection: ShellEnvironmentSelection,
-    ) -> Self {
-        client.set_guest_shell_environment(Some(selection));
-        Self {
-            client,
-            sandbox,
-            profile,
-        }
-    }
-
-    pub fn sandbox(&self) -> &SandboxName {
-        &self.sandbox
-    }
-
-    /// The saved profile the sandbox launched from, which edits persist to.
-    pub fn profile(&self) -> Option<&SandboxName> {
-        self.profile.as_ref()
-    }
-
-    /// `None` when the guest's Workcell cannot forward its variables.
-    pub fn capability(&self) -> Option<ShellEnvironmentCapability> {
-        self.client.shell_environment_capability().cloned()
-    }
-
-    pub fn selection(&self) -> ShellEnvironmentSelection {
-        self.client.guest_shell_environment().unwrap_or_default()
-    }
-
-    /// Applies from the next shell call.
-    pub fn replace(&self, selection: ShellEnvironmentSelection) {
-        self.client.set_guest_shell_environment(Some(selection));
-    }
-
-    /// The guest's variables as the current selection treats them, for display only.
-    pub async fn list(&self) -> Result<EnvironmentListResponse, String> {
-        self.client
-            .list_guest_environment(&self.selection())
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| GUEST_LISTING_UNAVAILABLE.to_owned())
-    }
 }
 
 #[cfg(test)]

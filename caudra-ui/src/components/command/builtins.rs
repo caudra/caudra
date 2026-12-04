@@ -458,19 +458,6 @@ const LINK_SUBS: &[Subcommand] = &[
     Subcommand::new("resume", "Allow remote changes again", LEAF),
 ];
 
-const SANDBOX_SUBS: &[Subcommand] = &[
-    Subcommand::new(words::INSTANCES_ARG, "Live sandboxes", LEAF).aliases(&[words::STATUS_ARG]),
-    Subcommand::new(words::PROFILES_ARG, "Sandbox profiles", LEAF),
-    Subcommand::new(words::IMAGES_ARG, "Sandbox images", LEAF),
-    Subcommand::new(words::PROVIDERS_ARG, "Sandbox providers and Doctor", LEAF)
-        .aliases(&[words::DOCTOR_ARG]),
-    Subcommand::new(
-        words::RECONCILE_NETWORK_ARG,
-        "Inspect durable outcomes, then reconcile saved networks",
-        LEAF,
-    ),
-];
-
 /// What the `/btw` composer runs. Custom commands join these, since their
 /// text can be sent as a side question.
 pub(crate) const ASIDE_COMMANDS: &[BuiltinCommand] = &[
@@ -747,12 +734,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         Node::with(REMOTE_SUBS, &[]),
     )
     .main_only()
-    .requires(&[Feature::RemoteWorkcell, Feature::Sandboxes]),
-    BuiltinCommand::new(
-        "/sandbox",
-        "Manage live sandboxes, profiles, images and providers; explicit reviewed actions, Doctor and recovery",
-        Node::with(SANDBOX_SUBS, &[]),
-    )
-    .requires(&[Feature::Sandboxes]),
+    .requires(&[Feature::RemoteWorkcell]),
     BuiltinCommand::new("/pair-phone", "Show a QR code to sign the mobile app in", LEAF),
 ];

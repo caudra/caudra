@@ -3,9 +3,9 @@ title: "Workbench"
 description: "File explorer, editor, source control, and search beside the transcript."
 ---
 
-The workbench combines a file explorer, tabbed editor, source control, project search, and sandbox file transfers. It takes over the terminal beside the transcript, so you can read a file, stage a change, or point the agent at an exact line without leaving Caudra.
+The workbench combines a file explorer, tabbed editor, source control, and project search. It takes over the terminal beside the transcript, so you can read a file, stage a change, or point the agent at an exact line without leaving Caudra.
 
-Press `Ctrl+X w` to open it, or run `/workbench`. `Esc` or `Ctrl+X w` goes back to the transcript. If the editor has a selection, the first `Esc` clears it and a second press returns to the transcript. Leaving an active Transfer view waits for cancellation and cleanup. The session keeps running while the workbench is on screen.
+Press `Ctrl+X w` to open it, or run `/workbench`. `Esc` or `Ctrl+X w` goes back to the transcript. If the editor has a selection, the first `Esc` clears it and a second press returns to the transcript. The session keeps running while the workbench is on screen.
 
 ## Layout
 
@@ -285,78 +285,6 @@ The first `Enter` runs the search. Once results are current, `Enter` opens the s
 
 The walk respects `.gitignore` and skips `.git`, binaries, and files above the size limit. Results stream in as they are found and stop at 5000 matches. The pane reports when it reaches that limit.
 
-## Transfer
-
-After attaching to a sandbox, select `TRANSFER` or press `Ctrl+X 4`. The editor area shows local files on the left and sandbox files on the right. Your open editor tabs keep their contents and cursor positions. Local-only sessions and direct Workcell connections do not expose this view. It belongs to [managed sandboxes](/docs/sandboxes/), so it needs `experimental.sandboxes`.
-
-The local root starts at Caudra's current working directory and the sandbox root at the workspace. Change either with `L` or `S`, then Compare. The local root must be an existing absolute directory, and the sandbox root an existing workspace-relative directory. Each pane header shows its root, or offers `L` while no local root is set. A root that cannot be compared is named in the status bar, together with the key that edits it. The sandbox root is relative to the exposed Workcell workspace, not the guest filesystem. A remote conversation path is never used as a local directory automatically. Changing the root pair discards the old review and requires a fresh comparison.
-
-The comparison is one tree, laid out like the Explorer. Each row holds the same relative path in both panes. An entry that exists on one side only leaves a dim `·` on the other, so the rows stay aligned. Folders expand in place. Expanded folders stay open when you compare again, and the cursor returns to the same path or its nearest remaining parent.
-
-Comparison checks content and executable metadata rather than choosing the newest timestamp. Marks on the right of each row:
-
-| Mark | Meaning |
-|------|---------|
-| `≠` | Content differs |
-| `+` | Present only on this side |
-| `!` | File and folder type conflict |
-| `?` | Not determined, for example on an incomplete side |
-| `● n` | Folder with n changed entries below it |
-
-Identical rows carry no mark. A folder with matching names can still contain changed or unreadable files. Ignored, skipped, protected, excluded, symlink, nested-repository, special and unsupported entries are dimmed and labelled with a word badge. An expanded folder that is empty, left out or not fully scanned ends with a note row that explains why. A partly listed folder shows the entries that were listed first.
-
-| Note | Meaning |
-|------|---------|
-| Ignored by .gitignore | `I` includes ignored files |
-| Skipped as a dotfile | `.` includes dotfiles |
-| Protected | Never transferred |
-| Excluded by a transfer pattern | Matched a configured exclude |
-| Symbolic link, nested repository or special file | Never followed or transferred |
-| Unsupported | Never transferred |
-| Not fully scanned | A scan limit or listing error stopped here. `Enter` compares this folder |
-| Contents unknown | That side is incomplete. `Enter` compares this folder |
-| Empty folder | Can still be transferred |
-
-`I` compares again with `.gitignore` filtering turned off for this Transfer session. Protected names and configured excludes stay excluded. `.` compares again with dotfiles skipped: every name that starts with a dot is left out, and neither side is listed inside a skipped folder. Dotfiles are shown by default. Neither choice is saved, and both reset when Transfer reopens. A review made under one setting cannot be approved under another.
-
-Large trees can stop at a scan limit. Folders that were listed still compare by content. Entries present on one side only stay undetermined while either side is partial. When the Workcell inventory cap truncates a side, file diffs are refused too. A banner names the incomplete side. A large dot folder, such as a tool cache or a second checkout, can use up the limit before later names are listed. `.` skips dotfiles and leaves the limit to the rest of the tree. `Enter` on a "Not fully scanned" or "Contents unknown" note re-roots both sides to the folder that holds the note. That folder must exist on both sides. `Backspace` restores the previous root pair, including one changed with `L` or `S`.
-
-Select files or folders with `Space`, then press `U` to review an upload or `D` to review a download. Without a selection, the row under the cursor is reviewed. Folder selection includes eligible descendants and empty directories. Skipped entries remain visible. Review requires a complete comparison. One review carries at most 128 paths, counting every file and new folder under a selected folder. A larger selection is refused whole rather than copying only part of it. File/directory type conflicts cannot be overwritten by a transfer.
-
-Empty-directory creation requires negotiated directory-publication support. Local directory publication currently requires Linux and private staging on the same filesystem as the destination, outside the transferred tree. When that support is unavailable, file transfers remain available.
-
-`Enter` on a changed file opens a read-only diff drawn like the editor's diff tabs, with line numbers and syntax colours. `←` and `→` pan a wide diff. Each side reads at most 64 KiB, and a badge marks truncation. Binary files show size, digest and kind per side. Inspecting a file does not authorize copying it. The review lists new files, overwrites and directory creation, and native permissions still apply on both ends.
-
-| Key | Action |
-|-----|--------|
-| `↑` / `↓`, `j` / `k`, `PgUp` / `PgDn`, `Home` / `End` | Move |
-| `→` / `Enter` | Expand a folder or open a file's diff. On a note row, run its action |
-| `←` | Collapse, or go to the parent |
-| `C` | Collapse all |
-| `Tab` / `Shift+Tab` | Focus the local or sandbox pane. A narrow terminal shows one pane at a time |
-| `Space` | Select or deselect a file or folder |
-| `U` / `D` | Review an upload or download of the selection, or of the row under the cursor |
-| `A` | Approve the displayed executable review |
-| `=` / `F5` | Compare again |
-| `I` | Include or exclude ignored files for this session |
-| `.` | Skip or include dotfiles for this session |
-| `F` | Show changes only |
-| `L` / `S` | Edit the local or sandbox root |
-| `Ctrl+U` | Clear the root being edited |
-| `Backspace` | Restore the previous root pair |
-| `O` | Show the last transfer report |
-| `Q` | Reconcile recorded uncertain outcomes. This needs the connection a comparison opens, so compare again if it has closed |
-| `X` | Stop the running operation |
-| `Esc` | Close the prompt or panel, then leave Transfer |
-
-The sidebar sums up the changes, what the selection would carry each way, and the last transfer report. `Ctrl+X b`, `Ctrl+X -` and `Ctrl+X =` hide and resize it as in the other views. `Ctrl+P` leaves Transfer for the Explorer and opens quick open once cleanup ends.
-
-The mouse follows the Explorer. Click a row to move the cursor, click its marker or double-click a folder to expand it, and click the check column to select. Double-click a file to open its diff. Toolbar buttons run their action, and clicking a pane header edits that root. Clicking a key in the status row presses it. While a root is being edited, the toolbar waits for it to be confirmed or cancelled, and the status row offers the keys that do either.
-
-While a transfer connection holds the editing guard, ordinary editing, saves, source-control mutations and composer submission are blocked across Caudra sessions. Save or discard dirty buffers and let active work settle before connecting. Leaving Transfer cancels its worker and waits for cleanup before returning to editing. External editors and processes are outside this guard.
-
-Transfers do not delete destination-only files or synchronize automatically. Earlier confirmed operations remain applied after a later failure. Unknown outcomes require Reconcile, which queries recorded status without retrying publication. See [reviewed transfers](/docs/sandboxes/#reviewed-file-transfers) for permissions, exclusions, CLI commands and recovery guarantees.
-
 ## Sending a reference to the agent
 
 `Ctrl+X Enter` puts what you are looking at into the composer as a [mention](/docs/context/), then closes the workbench so you can finish the sentence. `Send to Composer` in a row's [context menu](#context-menu) does the same for a path you have not opened.
@@ -394,4 +322,4 @@ The workbench provides editing beside the agent. It has no language server, comp
 
 ## Keys
 
-Every binding is in the [keybindings reference](/docs/keybindings/) under Workbench, Workbench Explorer, Workbench Editor, Workbench Source Control, Workbench Search, and Workbench Transfer. The editing keys every field shares are under [Text Fields](/docs/keybindings/#text-fields).
+Every binding is in the [keybindings reference](/docs/keybindings/) under Workbench, Workbench Explorer, Workbench Editor, Workbench Source Control, and Workbench Search. The editing keys every field shares are under [Text Fields](/docs/keybindings/#text-fields).

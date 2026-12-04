@@ -13,7 +13,7 @@ use caudra_agent::session::queue::COMPACT_LABEL;
 pub(crate) use caudra_agent::session::queue::QueueReceiver;
 pub(crate) use caudra_agent::session::queue::QueueSender;
 #[cfg(test)]
-use caudra_agent::session::queue::queue_held_by;
+use caudra_agent::session::queue::queue as session_queue;
 #[cfg(test)]
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::{PromptAdmission, QueueItemId};
@@ -66,7 +66,7 @@ impl From<Submission> for QueuedMessage {
 
 #[cfg(test)]
 pub(crate) fn queue() -> (SessionQueue, QueueReceiver) {
-    let (sender, receiver) = queue_held_by(crate::sandbox::transfer::active);
+    let (sender, receiver) = session_queue();
     let queue = SessionQueue::new(sender, Arc::default(), Arc::new(|| None));
     (queue, receiver)
 }
@@ -74,7 +74,7 @@ pub(crate) fn queue() -> (SessionQueue, QueueReceiver) {
 /// A queue no runtime claims from that still takes items: it holds its own receiver.
 #[cfg(test)]
 pub(crate) fn unclaimed_queue() -> SessionQueue {
-    let (sender, receiver) = queue_held_by(crate::sandbox::transfer::active);
+    let (sender, receiver) = session_queue();
     let open = Arc::new(receiver);
     SessionQueue::new(
         sender,

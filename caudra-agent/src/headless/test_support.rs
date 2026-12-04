@@ -496,7 +496,7 @@ impl Provider for ScriptedProvider {
     }
 }
 
-pub(super) const REMOTE_PLATFORM: &str = "sandbox-os";
+pub(super) const REMOTE_PLATFORM: &str = "remote-os";
 
 /// An interactive session over a scripted provider.
 pub(super) struct TestSession {

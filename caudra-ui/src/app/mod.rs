@@ -39,7 +39,6 @@ pub(crate) mod prefs;
 pub(crate) mod questions;
 pub(crate) mod queue;
 pub(crate) mod restart;
-mod sandbox;
 mod search;
 mod session;
 mod session_reads;
@@ -56,7 +55,6 @@ pub(crate) mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tooltip;
-mod transfer;
 pub(crate) mod view;
 mod workbench;
 
@@ -164,7 +162,6 @@ use crate::components::queue_actions::{QueueActionKind, QueueActions, QueueActio
 use crate::components::queue_panel::{QueueHit, QueueHitTarget};
 use crate::components::review::{ReviewAction, ReviewModal};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
-use crate::components::sandbox_manager::SandboxManager;
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal, SearchTab};
 use crate::components::session_picker::{SessionPicker, SessionRow};
@@ -201,7 +198,6 @@ use crate::inline_image::{self, ImageRef};
 use crate::input_document::{InputDraft, PasteId};
 use crate::pointer::PointerMap;
 use crate::repaint::{Cadence, Dirty, Watch};
-use crate::sandbox::{SandboxWorkers, StoreReply};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
 use crate::{
     AppSession, LinkCommand, LinkStatus, PatternDiscoveryMode, PatternDiscoveryOutcome,
@@ -365,8 +361,6 @@ const AUTOMATION_NOTICE_PREFIX: &str = "automation";
 const LOGIN_BLOCKER: &str = "Provider login required";
 const MCP_TRUST_BLOCKER: &str = "MCP trust required";
 const PROJECT_PERMISSION_CONFIG_TRUST_BLOCKER: &str = "Project permission config trust required";
-const SANDBOX_DRAFT_BLOCKER: &str =
-    "Open /sandbox and Save or Discard the unsaved configuration draft";
 const PATTERN_DISCOVERY_DISABLED: &str =
     "Local history discovery is disabled for remote or ephemeral sessions.";
 const PATTERN_WORKER_UNAVAILABLE: &str =
@@ -655,9 +649,6 @@ pub struct App {
     pub(super) image_viewer: ImageViewer,
     pub(super) permission_prompt: PermissionPrompt,
     pub(super) permissions_picker: PermissionsPicker,
-    pub(super) sandbox_manager: SandboxManager,
-    sandbox_reply: Option<Receiver<StoreReply>>,
-    pub(crate) sandbox_live: SandboxWorkers,
     permission_ui: permission_editor::PermissionUi,
     parked_workbench: Option<Workbench>,
     permission_config_trust_deferred: bool,
@@ -1155,9 +1146,6 @@ impl App {
             image_viewer: ImageViewer::default(),
             permission_prompt: PermissionPrompt::new(),
             permissions_picker: PermissionsPicker::new(),
-            sandbox_manager: SandboxManager::default(),
-            sandbox_reply: None,
-            sandbox_live: SandboxWorkers::default(),
             permission_ui: permission_editor::PermissionUi::default(),
             parked_workbench: None,
             permission_config_trust_deferred: false,
@@ -2183,9 +2171,6 @@ impl App {
             _ => {}
         }
         self.sync_execution_mode();
-        if crate::sandbox::transfer::active() && !matches!(msg, Msg::Agent(_)) {
-            return self.transfer_input(msg);
-        }
         match &msg {
             Msg::Mouse(event) if event.kind == MouseEventKind::Moved => {
                 self.tooltip
@@ -2231,9 +2216,6 @@ impl App {
                     if !self.claim_deciding_permission() {
                         self.permission_prompt.handle_paste(&text);
                     }
-                    return vec![];
-                }
-                if self.sandbox_manager.handle_paste(&text) {
                     return vec![];
                 }
                 if self.permissions_picker.is_open() {
@@ -2421,10 +2403,6 @@ impl App {
     /// was answered elsewhere, so both clear it too.
     pub(crate) fn apply_permission_decision(&mut self, decision: PermissionDecision) {
         self.request_permission_answer(decision);
-    }
-
-    pub(super) fn permission_prompt_key(&mut self, key: KeyEvent) {
-        self.permission_prompt_keyboard(key, None);
     }
 
     fn permission_prompt_keyboard(&mut self, key: KeyEvent, text: Option<Option<&str>>) {
@@ -2910,15 +2888,6 @@ impl App {
             }
             let action = self.update_prompt.handle_key(key);
             return Some(self.handle_update_prompt(action));
-        }
-        if self.sandbox_manager.is_open() {
-            keyboard_text!(sandbox_manager, self.sandbox_manager.text_input_active());
-            if command_key.is_none() {
-                return Some(vec![]);
-            }
-            let action = self.sandbox_manager.handle_key(key);
-            self.handle_sandbox_action(action);
-            return Some(vec![]);
         }
         if self.image_viewer.is_open() {
             guard_repeat!(false);
@@ -3585,20 +3554,7 @@ impl App {
     }
 
     fn handle_workbench_action(&mut self, action: WorkbenchAction) -> Vec<Action> {
-        if crate::sandbox::transfer::active()
-            && !matches!(
-                action,
-                WorkbenchAction::Transfer(_)
-                    | WorkbenchAction::Consumed
-                    | WorkbenchAction::Passthrough
-                    | WorkbenchAction::Flash(_)
-                    | WorkbenchAction::Copy(_)
-            )
-        {
-            return Vec::new();
-        }
         match action {
-            WorkbenchAction::Transfer(action) => self.handle_transfer_action(action),
             WorkbenchAction::Consumed | WorkbenchAction::Passthrough => {}
             WorkbenchAction::Close => self.close_permission_source(),
             WorkbenchAction::Flash(message) => self.status_bar.flash(message),
@@ -4481,7 +4437,7 @@ impl App {
         // The workbench answers first so a pane can claim a letter the
         // transcript spends elsewhere, and passes back what it does not want.
         if self.workbench.is_open() {
-            match self.workbench_leader(key) {
+            match self.workbench.handle_leader(key) {
                 WorkbenchAction::Passthrough => {}
                 action => return self.handle_workbench_action(action),
             }
@@ -5290,10 +5246,6 @@ impl App {
         }
 
         if let Some(prefix) = shell::parse_shell_prefix(&sub.text) {
-            if let Some(reason) = self.sandbox_network_dispatch_blocker() {
-                self.flash(reason.into());
-                return Vec::new();
-            }
             let cmd = prefix.command.trim();
             if cmd == "cd" || cmd.starts_with("cd ") {
                 self.flash("Only /cd can change the working directory".into());
@@ -6896,10 +6848,6 @@ impl App {
                     vec![]
                 }
             },
-            "/sandbox" => {
-                self.open_sandbox(&cmd.args);
-                vec![]
-            }
             "/auto" => {
                 let msg = if self.permissions.toggle_auto() {
                     AUTO_ON_MSG
@@ -7409,7 +7357,7 @@ impl App {
         inline_image::set_local_root(local.then(|| Path::new(&self.state.session.cwd)));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 55] {
+    fn overlays(&self) -> [&dyn Overlay; 54] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -7453,7 +7401,6 @@ impl App {
             &self.env_modal,
             &self.settings_modal,
             &self.permissions_picker,
-            &self.sandbox_manager,
             &self.stash_picker,
             &self.memory_inspector,
             &self.task_picker,
@@ -7469,7 +7416,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 55] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 54] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -7513,7 +7460,6 @@ impl App {
             &mut self.env_modal,
             &mut self.settings_modal,
             &mut self.permissions_picker,
-            &mut self.sandbox_manager,
             &mut self.stash_picker,
             &mut self.memory_inspector,
             &mut self.task_picker,
@@ -7573,24 +7519,6 @@ impl App {
     /// What of [`Self::lifecycle_blocker`] no answer from the user and no
     /// cancelled turn ends: work this session must finish first.
     pub(crate) fn standing_blocker(&self) -> Option<Cow<'static, str>> {
-        if self.sandbox_network_reconciliation_pending() {
-            return Some(Cow::Borrowed(
-                "Wait for saved-network reconciliation to finish before closing this session; its results must be retained",
-            ));
-        }
-        if crate::sandbox::transfer::active() {
-            return Some(Cow::Borrowed(
-                "Close/cancel the transfer and await cleanup before changing sessions or exiting",
-            ));
-        }
-        if self.sandbox_manager.pending() {
-            return Some(Cow::Borrowed(
-                "Waiting for durable sandbox configuration acknowledgment",
-            ));
-        }
-        if self.sandbox_manager.dirty() {
-            return Some(Cow::Borrowed(SANDBOX_DRAFT_BLOCKER));
-        }
         if self.permission_mutation_pending() {
             return Some(Cow::Borrowed(
                 "Waiting for durable permission acknowledgment",
@@ -7661,11 +7589,6 @@ impl App {
                     Some(BlockKind::Auth),
                     LOGIN_BLOCKER,
                 ),
-                (
-                    self.sandbox_manager.dirty() && !self.sandbox_manager.pending(),
-                    None,
-                    SANDBOX_DRAFT_BLOCKER,
-                ),
             ]
             .into_iter()
             .find_map(|(blocked, kind, label)| blocked.then_some((kind, Cow::Borrowed(label))))
@@ -7677,12 +7600,7 @@ impl App {
             };
         }
         PaneStatus::new(
-            if self.has_lifecycle_work()
-                || self.sandbox_network_reconciliation_pending()
-                || crate::sandbox::transfer::active()
-                || self.sandbox_manager.pending()
-                || self.permission_mutation_pending()
-            {
+            if self.has_lifecycle_work() || self.permission_mutation_pending() {
                 PaneState::Working
             } else {
                 PaneState::Idle
@@ -7857,7 +7775,6 @@ impl App {
             | self.poll_record_index()
             | self.poll_pattern_suggestions()
             | self.poll_permission_editor()
-            | self.poll_sandbox()
             | self.poll_env()
             | self.poll_settings()
             | self.model_picker.refresh()
@@ -8363,9 +8280,6 @@ impl App {
             && !self.permission_prompt_holds_input()
             && !self.question_form.is_open()
         {
-            return;
-        }
-        if self.sandbox_manager.handle_paste(text) {
             return;
         }
         self.sync_subagent_input_target();

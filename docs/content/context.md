@@ -110,7 +110,7 @@ Mentioned files and mentioned commits share one budget per turn, so a message ca
 
 A sent hash stays clickable in the transcript. Hovering one puts the commit subject, author, and date in the status bar. Clicking it opens [source control](/docs/workbench/) in the workbench with the cursor on that commit. Only hashes in your own messages are clickable. A hash the model quotes back stays as text.
 
-In a [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/), `#` works the same way. The popup uses the log that source control already read from the workspace rather than reading a repository on your machine. The same read supplies both the popup and the source control pane in one round trip. Caudra fetches the commit itself from the workspace when you send.
+In a [remote workspace](/docs/remote-workspaces/), `#` works the same way. The popup uses the log that source control already read from the workspace rather than reading a repository on your machine. The same read supplies both the popup and the source control pane in one round trip. Caudra fetches the commit itself from the workspace when you send.
 
 ## Instruction files
 
@@ -157,9 +157,9 @@ Putting a file back the way it was withdraws the announcement rather than leavin
 
 Put coding conventions, repo quirks, and off-limits directories in these files. Keep them short, for the reason the next section gives.
 
-### In a sandbox
+### In a remote workspace
 
-A [remote workspace](/docs/remote-workspaces/) or [managed sandbox](/docs/sandboxes/) session has two filesystems. The workspace holds the project the model works on. Your own machine holds the checkout you launched Caudra from. Caudra reads instruction files from both.
+A [remote workspace](/docs/remote-workspaces/) session has two filesystems. The workspace holds the project the model works on. Your own machine holds the checkout you launched Caudra from. Caudra reads instruction files from both.
 
 The workspace goes first, walked with the same table and the same one-per-directory rule as above. Your machine goes second, walked the same way again. `~/.config/caudra/AGENTS.md` comes last, and it always comes from your machine, because a workspace has no copy of it.
 

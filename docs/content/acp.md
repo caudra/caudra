@@ -73,7 +73,7 @@ When no provider is signed in and neither `-m` nor `default_model` names a model
 
 ## Sessions
 
-ACP session ids are Caudra session ids, the same ones the TUI's session picker and `caudra --resume <id>` use. One `caudra acp` process serves every session the editor opens, and a slow session start never holds up the others. Each session runs its own tools, so sessions in different projects or sandboxes run side by side. One Caudra process can own a session at a time, as [Active sessions](/docs/sessions/#active-sessions) describes, so close a session in the editor before you resume it in a terminal, or fork it.
+ACP session ids are Caudra session ids, the same ones the TUI's session picker and `caudra --resume <id>` use. One `caudra acp` process serves every session the editor opens, and a slow session start never holds up the others. Each session runs its own tools, so sessions in different projects or remote workspaces run side by side. One Caudra process can own a session at a time, as [Active sessions](/docs/sessions/#active-sessions) describes, so close a session in the editor before you resume it in a terminal, or fork it.
 
 The table describes sessions ACP starts. An ACP host can also share a [native session](#native-session-controls-experimental) without starting another agent or taking ownership from it.
 

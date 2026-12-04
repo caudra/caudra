@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{id::SandboxId, sessions::SessionError};
+use crate::sessions::SessionError;
 use caudra_workspace::{
     AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
     SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor, WorkspaceCursor,
@@ -32,7 +32,6 @@ pub struct StoredWorkspaceBinding {
     cwd_handle: CwdHandle,
     cursor_label: Option<String>,
     cursor: Option<WorkspaceCursor>,
-    sandbox_record: Option<SandboxId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,8 +43,6 @@ struct StoredWorkspaceBindingWire {
     cursor_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cursor: Option<WorkspaceCursor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sandbox_record: Option<SandboxId>,
 }
 
 impl StoredWorkspaceBinding {
@@ -91,7 +88,6 @@ impl StoredWorkspaceBinding {
             cwd_handle,
             cursor_label,
             cursor: None,
-            sandbox_record: None,
         })
     }
 
@@ -109,7 +105,6 @@ impl StoredWorkspaceBinding {
             binding,
             cursor_label,
             cursor: Some(cursor),
-            sandbox_record: None,
         })
     }
 
@@ -143,7 +138,6 @@ impl StoredWorkspaceBinding {
                 .expect("hashed local cursor"),
             cursor_label: None,
             cursor: None,
-            sandbox_record: None,
         }
     }
 
@@ -164,22 +158,7 @@ impl StoredWorkspaceBinding {
     }
 
     pub fn with_cursor(&self, cursor: WorkspaceCursor) -> Result<Self, WorkspaceBindingError> {
-        let mut binding =
-            Self::new_with_cursor(self.binding.clone(), cursor, self.cursor_label.clone())?;
-        binding.sandbox_record = self.sandbox_record;
-        Ok(binding)
-    }
-
-    pub fn sandbox_record(&self) -> Option<SandboxId> {
-        self.sandbox_record
-    }
-
-    pub fn with_sandbox_record(mut self, record: SandboxId) -> Result<Self, WorkspaceBindingError> {
-        if self.is_local() || self.sandbox_record.is_some_and(|current| current != record) {
-            return Err(WorkspaceBindingError::IdentityMismatch);
-        }
-        self.sandbox_record = Some(record);
-        Ok(self)
+        Self::new_with_cursor(self.binding.clone(), cursor, self.cursor_label.clone())
     }
 
     pub fn trust_anchor(&self) -> &SourceTrustAnchor {
@@ -288,7 +267,6 @@ impl From<StoredWorkspaceBinding> for StoredWorkspaceBindingWire {
             cwd_handle: binding.cwd_handle,
             cursor_label: binding.cursor_label,
             cursor: binding.cursor,
-            sandbox_record: binding.sandbox_record,
         }
     }
 }
@@ -307,7 +285,7 @@ impl<'de> Deserialize<'de> for StoredWorkspaceBinding {
                 WorkspaceBindingError::UnsupportedVersion(wire.version),
             ));
         }
-        let binding = match wire.cursor {
+        match wire.cursor {
             Some(cursor) if cursor.cwd_handle() != &wire.cwd_handle => Err(
                 serde::de::Error::custom(WorkspaceBindingError::IdentityMismatch),
             ),
@@ -315,12 +293,6 @@ impl<'de> Deserialize<'de> for StoredWorkspaceBinding {
                 .map_err(serde::de::Error::custom),
             None => Self::new(wire.binding, wire.cwd_handle, wire.cursor_label)
                 .map_err(serde::de::Error::custom),
-        }?;
-        match wire.sandbox_record {
-            Some(record) => binding
-                .with_sandbox_record(record)
-                .map_err(serde::de::Error::custom),
-            None => Ok(binding),
         }
     }
 }
@@ -366,6 +338,7 @@ mod tests {
     const PROJECT: &str = "project";
     const CURSOR: &str = "remote-cwd";
     const OTHER: &str = "other";
+    const OLD_SANDBOX_RECORD: &str = "sbx_7Kq2mN4pR8sT1vW3xY5zA6";
 
     /// `cursor` names both the binding and its cwd, which a reconnect and a
     /// remote cd move without leaving the workspace.
@@ -548,27 +521,15 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_provenance_survives_cursor_and_wire_roundtrip_without_changing_authority() {
-        let original = resume_binding("remote").unwrap();
-        let id = SandboxId::generate();
-        let tagged = original.clone().with_sandbox_record(id).unwrap();
-        let cursor = WorkspaceCursor::new(
-            tagged.binding(),
-            ResourceScope::root(ResourceId::new("sandbox-root").unwrap()),
-            0,
-            tagged.cwd_handle().clone(),
-        );
-        let tagged = tagged.with_cursor(cursor).unwrap();
-        let restored: StoredWorkspaceBinding =
-            serde_json::from_slice(&serde_json::to_vec(&tagged).unwrap()).unwrap();
-        assert_eq!(restored.sandbox_record(), Some(id));
-        assert!(restored.same_workspace_identity(&original));
-        assert!(restored.with_sandbox_record(SandboxId::generate()).is_err());
-        assert!(
-            StoredWorkspaceBinding::local_from_cwd(MISSING_CWD)
-                .with_sandbox_record(id)
-                .is_err()
-        );
+    fn a_binding_saved_with_a_sandbox_record_still_loads_as_remote() {
+        let remote = resume_binding("remote").unwrap();
+        let mut value = serde_json::to_value(&remote).unwrap();
+        value["sandbox_record"] = serde_json::json!(OLD_SANDBOX_RECORD);
+
+        let restored: StoredWorkspaceBinding = serde_json::from_value(value).unwrap();
+
+        assert!(!restored.is_local());
+        assert!(restored.exact_scope_eq(&remote));
     }
 
     #[test]

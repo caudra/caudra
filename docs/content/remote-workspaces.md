@@ -5,11 +5,11 @@ description: "Connect to Workcell with explicit workspace identity and remote ex
 
 Connect Caudra to a Workcell server when the repository and execution environment live on another host. Caudra keeps its terminal UI, model connections, and session state on the client. Workspace operations run at the selected endpoint.
 
-Use compatible client and server builds. Release versions may differ if the server satisfies the client's protocol and capability requirements. A matching version label alone does not establish compatibility. Reviewed-transfer contracts do not work with older remote contracts. Incompatible persisted state fails without migration. See [compatibility and release status](/docs/sandboxes/#compatibility-and-release-status) for the release policy and supported state formats.
+Use compatible client and server builds. Caudra and the first-party Workcell crates share one release version, which the standalone `workcell-mcp` binary also carries. Release versions may differ if the server satisfies the client's protocol and capability requirements. A matching version label alone does not establish compatibility. During previews, use client and server builds from the same source release, and test any other pair before you rely on it. A newer server is not automatically compatible with an older client. Reviewed-transfer contracts do not work with older remote contracts. Incompatible persisted state fails without migration. Pin deployed Workcell binaries by digest and keep their source revision in your build records.
 
-This guide covers direct Workcell connections, where you provision the host and manage its process, credentials, TLS and storage. For optional e2b-libvirt lifecycle management, profiles, the template catalog and reviewed file transfers, use [Managed sandboxes](/docs/sandboxes/). A failed remote connection never switches execution to the local checkout.
+This guide covers direct Workcell connections, where you provision the host and manage its process, credentials, TLS and storage. A failed remote connection never switches execution to the local checkout.
 
-Direct Workcell connections are experimental and off by default. Turn them on with `remote_workcell = true` under `[experimental]` in the global `caudra.toml`, then restart Caudra. See [Experimental features](/docs/configuration/#experimental-features). The switch covers the `--workcell-*` selectors, `caudra auth workcell`, and `caudra remote` or `/remote` in a direct session. Managed sandboxes have their own switch and work without this one.
+Direct Workcell connections are experimental and off by default. Turn them on with `remote_workcell = true` under `[experimental]` in the global `caudra.toml`, then restart Caudra. See [Experimental features](/docs/configuration/#experimental-features). The switch covers the `--workcell-*` selectors, `caudra auth workcell`, and `caudra remote` or `/remote` in a direct session.
 
 ## Prepare the server
 
@@ -27,14 +27,14 @@ Live discovery must advertise these capabilities. Capability contracts use versi
 | `watch` | `open`, `poll`, `close`, and `recursive` |
 | `projectAssets` | `discover` and `read` |
 | `scm` | `discover`, `status`, `log`, `diff`, `readSide`, `stage`, `unstage`, `discard`, and `preparedMutations` |
-| `changes` | `beginRecord`, `finishRecord`, `abandonRecord`, `openRecords`, `abandonOpenRecords`, `records`, `holders`, `hold`, `release`, `prepareRevert`, `prepareUnrevert`, `acknowledge`, `status`, `prepareCleanup`, and a bounded `maxPageSize`. Optional for a direct host, required to attach a sandbox. See [File revert](#file-revert) |
+| `changes` | `beginRecord`, `finishRecord`, `abandonRecord`, `openRecords`, `abandonOpenRecords`, `records`, `holders`, `hold`, `release`, `prepareRevert`, `prepareUnrevert`, `acknowledge`, `status`, `prepareCleanup`, and a bounded `maxPageSize`. Optional. See [File revert](#file-revert) |
 | `reviewedTransfer` | `privateStaging`, `sealedPublication`, `conditionalDownload`, `singleRange`, `durableOutcomes`, `createsDirectories`, and `safeInventory` |
 
 Reviewed transfer also requires positive file, staging, I/O, lifetime, buffer and journal limits, with `maxJournalStorageBytes >= maxJournalBytes`. Binary reads use reviewed downloads. The old raw upload and download tools cannot replace these capabilities.
 
 Missing capabilities fail startup, even if you disable the corresponding model tools. Keep execution-environment disclosure enabled. Do not pass `--no-expose-execution-environment`.
 
-Shell commands on the server receive the server's fixed variable list, taken from its own environment. Caudra forwards nothing from the client, and `[agent.shell_env]` applies only to [local sessions](/docs/cli/#forwarding-more-variables). Set what commands need in the server's environment. A server's `shellEnvironment` capability is used only by [sandboxes](/docs/sandboxes/#shell-environment).
+Shell commands on the server receive the server's fixed variable list, taken from its own environment. Caudra forwards nothing from the client, and `[agent.shell_env]` applies only to [local sessions](/docs/cli/#forwarding-more-variables). Set what commands need in the server's environment. Caudra does not use a server's `shellEnvironment` capability.
 
 On the server, create private change record and transfer directories outside the exposed workspace. The paths below are examples to replace with your deployment paths. The token file must contain a bearer token of at least 32 bytes, supplied through your secret-management process.
 
@@ -113,13 +113,13 @@ There is no `[profiles.NAME]` shorthand. Caudra rejects unknown fields and unsup
 
 Endpoints must use HTTPS, except HTTP on numeric loopback addresses such as `127.0.0.1` or `[::1]`. Caudra rejects `http://localhost`, user information, query strings, and fragments. Non-loopback endpoints require a saved `credential:NAME` reference. Raw tokens, `env:` references, and file references do not work as selectors.
 
-## Tokens that live and die with a sandbox
+## Tokens that live and die with a server
 
-When a local sandbox manager creates a new bearer token for each sandbox, there is nothing worth saving. Set `CAUDRA_WORKCELL_TOKEN` in the environment of the Caudra process instead:
+When a local manager starts each Workcell server with a new bearer token, there is nothing worth saving. Set `CAUDRA_WORKCELL_TOKEN` in the environment of the Caudra process instead:
 
 ```bash
 CAUDRA_WORKCELL_TOKEN="$token" caudra \
-  --workcell-endpoint http://127.0.0.1:49983/sandboxes/"$id"/mcp \
+  --workcell-endpoint http://127.0.0.1:49983/workspaces/"$id"/mcp \
   --workcell-cwd projects/app \
   acp
 ```
@@ -161,7 +161,7 @@ Skill and command directories follow the order above, and Caudra uses the highes
 
 Trust for permission allow rules binds to the remote authority, authenticated principal, project, resource identity, revision, and source digest. Editing the asset invalidates its prior approval. A local checkout's trust does not authorize an identically named remote file. Invalid or stale assets fail closed. Caudra approvals cannot override server policy.
 
-An asset Caudra does not recognise and a path the host cannot read are both skipped, and the session warns you with their paths. `.caudra/permissions.toml` fails the session instead when it is unreadable or invalid. [Context](/docs/context/#in-a-sandbox) describes how workspace and client instruction files combine.
+An asset Caudra does not recognise and a path the host cannot read are both skipped, and the session warns you with their paths. `.caudra/permissions.toml` fails the session instead when it is unreadable or invalid. [Context](/docs/context/#in-a-remote-workspace) describes how workspace and client instruction files combine.
 
 Only global client MCP configuration is loaded. Local stdio extensions require explicit trust and run with an isolated launch context, rather than inheriting the client checkout's cwd and environment. Treat global Lua plugins and approved local processes as trusted client code. Remote mode is not a sandbox for extensions.
 
@@ -207,7 +207,7 @@ A remote session records its [file changes](/docs/sessions/#file-revert) on the 
 - Record limits above what the host advertises are lowered to it.
 - Deleting, trimming, or forgetting a session leaves its records on the host. They stay until newer records push them out of the store's size budget.
 
-A host that does not offer `changes`, such as one started without `--snapshot-root`, still connects. Its tool calls run without records, Caudra says so once, and file revert is unavailable. A [managed sandbox](/docs/sandboxes/) refuses to attach to a Workcell without change records.
+A host that does not offer `changes`, such as one started without `--snapshot-root`, still connects. Its tool calls run without records, Caudra says so once, and file revert is unavailable.
 
 ## Interrupted operations
 
@@ -215,7 +215,7 @@ Caudra journals remote mutations before dispatch. When a reply is lost, it queri
 
 On connection and recovery, confirmed terminal outcomes can clear pending records. Forgotten server state, unavailable status, or an unconfirmed dispatched operation remains **indeterminate**.
 
-The journal only records operations. A pending or indeterminate operation does not hold back later tool calls or workbench saves, in this Caudra process or in another one. Sandbox lifecycle actions, reviewed transfers, and attaching a session to a sandbox still refuse to start until the pending operations of the current workspace generation are reconciled or acknowledged.
+The journal only records operations. A pending or indeterminate operation does not hold back later tool calls or workbench saves, in this Caudra process or in another one.
 
 Within one session, remote tool calls follow the local concurrency rules. Two writes to one file wait for each other and both apply, because the second is prepared only after the first has published. A write waiting at its permission prompt holds back later writes to the same file. Writes to different files run in parallel. Shell calls take no file locks, so they never wait for a write and no write waits for them. Any remote call can still wait for a free operation slot when the host is at capacity.
 
@@ -234,7 +234,7 @@ Use the recovery controller without asking the model to repeat the command:
 
 ### Recovery commands
 
-`/remote` and `caudra remote` are available when `experimental.sandboxes` or `experimental.remote_workcell` is on. Each checks the session's actual source, so a direct session needs `remote_workcell` and a sandbox session needs `sandboxes`.
+`/remote` and `caudra remote` need `experimental.remote_workcell`.
 
 | TUI command | Effect |
 |-------------|--------|

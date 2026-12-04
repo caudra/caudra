@@ -6,20 +6,16 @@ import http.client
 import http.server
 import json
 import os
-import pty
-import re
 import secrets
-import select
 import signal
 import socket
 import ssl
 import subprocess
 import tempfile
-import termios
 import threading
 import time
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import ClassVar
 
 
 @contextlib.contextmanager
@@ -81,7 +77,6 @@ def initialize_fixture_root(root, home):
 def main():
     binary = Path(os.environ["WORKCELL_TEST_BINARY"]).resolve(strict=True)
     fault_mode = os.environ.get("WORKCELL_TEST_FAULT_MODE", "disconnect")
-    sandbox_only = os.environ.get("CAUDRA_TEST_SANDBOX") == "only"
     assert fault_mode in ("disconnect", "http503"), fault_mode
     repo = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(
@@ -178,8 +173,6 @@ def main():
             execute_requests: ClassVar[list[tuple[object, object, object]]] = []
             provider_requests: ClassVar[list[dict[str, object]]] = []
             fault_lock = threading.Lock()
-            lifecycle: ClassVar[dict] = {}
-            lifecycle_calls: ClassVar[list[str]] = []
             mcp_methods: ClassVar[list[str]] = []
             rpc_active: ClassVar[dict] = {}
             operation_states: ClassVar[dict] = {}
@@ -204,51 +197,6 @@ def main():
                         if k.lower() not in ("host", "connection", "transfer-encoding")
                     }
                     request_body = self.rfile.read(length)
-                    if self.path.startswith("/daemon/v1/") and self.lifecycle:
-                        assert self.headers.get("X-API-Key") == self.lifecycle["key"]
-                        assert not self.headers.get("Authorization")
-                        self.lifecycle_calls.append(self.path)
-                        route = self.path.removeprefix("/daemon/v1/")
-                        if route == "discover":
-                            value = self.lifecycle["discovery"]
-                        elif route.startswith("templates/"):
-                            value = self.lifecycle["template"]
-                        elif route == "templates":
-                            value = {
-                                "items": [self.lifecycle["template"]],
-                                "nextAfter": "",
-                            }
-                        elif route.endswith("/credentials"):
-                            value = {
-                                "instance": self.lifecycle["instance"],
-                                "trafficAccessToken": token.read_text(),
-                                "mcpPath": "/sandboxes/fixture/mcp",
-                                "filesPath": "/files",
-                                "credentialScope": "sandbox_lifetime",
-                            }
-                        elif route == "instances":
-                            value = {
-                                "items": [self.lifecycle["instance"]],
-                                "nextAfter": "",
-                            }
-                        else:
-                            assert route == "instances/fixture", route
-                            value = self.lifecycle["instance"]
-                        body = json.dumps(value).encode()
-                        self.send_response(200)
-                        self.send_header("Cache-Control", "no-store")
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
-                        return
-                    if self.path.startswith("/sandboxes/fixture/"):
-                        assert (
-                            self.headers.get("Authorization")
-                            == "Bearer " + token.read_text()
-                        )
-                        assert not self.headers.get("X-API-Key")
-                        self.path = self.path.removeprefix("/sandboxes/fixture")
                     if self.path.startswith("/files"):
                         assert self.path.startswith("/files?reviewed=v1&"), self.path
                     if self.path == "/v1/messages":
@@ -771,85 +719,80 @@ def main():
                     "--test",
                     "authenticated_local",
                 ]
-                if not sandbox_only:
-                    with child(
-                        [*command, "unsupported_server", "--", "--nocapture"],
-                        cwd=repo,
-                        env={**env, "WORKCELL_TEST_UNSUPPORTED": "1"},
-                    ) as tests:
-                        assert tests.wait(timeout=600) == 0, (
-                            "unsupported server was accepted"
-                        )
-                    assert Proxy.mcp_methods == ["server/discover"], Proxy.mcp_methods
+                with child(
+                    [*command, "unsupported_server", "--", "--nocapture"],
+                    cwd=repo,
+                    env={**env, "WORKCELL_TEST_UNSUPPORTED": "1"},
+                ) as tests:
+                    assert tests.wait(timeout=600) == 0, (
+                        "unsupported server was accepted"
+                    )
+                assert Proxy.mcp_methods == ["server/discover"], Proxy.mcp_methods
                 args += [
                     "--tool-group",
                     "transfer",
                     "--transfer-root",
                     str(temp / "transfers"),
                 ]
-                if not sandbox_only:
-                    change_root = args.index("--snapshot-root")
-                    change_args = args[change_root : change_root + 2]
-                    del args[change_root : change_root + 2]
-                    restart_server()
-                    with child(
-                        [*command, "unrecorded_server", "--", "--nocapture"],
-                        cwd=repo,
-                        env={**env, "WORKCELL_TEST_UNRECORDED": "1"},
-                    ) as tests:
-                        assert tests.wait(timeout=600) == 0, (
-                            "a host without change records was refused"
-                        )
-                    args[change_root:change_root] = change_args
+                change_root = args.index("--snapshot-root")
+                change_args = args[change_root : change_root + 2]
+                del args[change_root : change_root + 2]
                 restart_server()
-                if not sandbox_only:
-                    metadata_root = temp / "metadata-root"
-                    metadata_root.mkdir(mode=0o700)
-                    args[1] = str(metadata_root)
-                    restart_server()
-                    with child(
-                        [
-                            *command,
-                            os.environ.get(
-                                "WORKCELL_TEST_METADATA_FILTER", "metadata_"
-                            ),
-                            "--",
-                            "--nocapture",
-                            "--test-threads=1",
-                        ],
-                        cwd=repo,
-                        env={**env, "WORKCELL_TEST_METADATA_ROOT": str(metadata_root)},
-                    ) as tests:
-                        metadata_status = tests.wait(timeout=600)
-                    args[1] = str(root)
-                    restart_server()
-                    test_filter = os.environ.get("WORKCELL_TEST_FILTER")
-                    selected = [test_filter] if test_filter else []
-                    with child(
-                        [
-                            *command,
-                            *selected,
-                            "--",
-                            "--nocapture",
-                            "--test-threads=1",
-                            "--skip",
-                            "unsupported_server",
-                            "--skip",
-                            "unrecorded_server",
-                            "--skip",
-                            "metadata_",
-                        ],
-                        cwd=repo,
-                        env=env,
-                    ) as tests:
-                        if tests.wait(timeout=600) != 0:
-                            print(
-                                "Fault execute requests:",
-                                Proxy.execute_requests,
-                                flush=True,
-                            )
-                            raise RuntimeError("authenticated local integration failed")
-                    assert metadata_status == 0, "metadata/Workbench integration failed"
+                with child(
+                    [*command, "unrecorded_server", "--", "--nocapture"],
+                    cwd=repo,
+                    env={**env, "WORKCELL_TEST_UNRECORDED": "1"},
+                ) as tests:
+                    assert tests.wait(timeout=600) == 0, (
+                        "a host without change records was refused"
+                    )
+                args[change_root:change_root] = change_args
+                restart_server()
+                metadata_root = temp / "metadata-root"
+                metadata_root.mkdir(mode=0o700)
+                args[1] = str(metadata_root)
+                restart_server()
+                with child(
+                    [
+                        *command,
+                        os.environ.get("WORKCELL_TEST_METADATA_FILTER", "metadata_"),
+                        "--",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ],
+                    cwd=repo,
+                    env={**env, "WORKCELL_TEST_METADATA_ROOT": str(metadata_root)},
+                ) as tests:
+                    metadata_status = tests.wait(timeout=600)
+                args[1] = str(root)
+                restart_server()
+                test_filter = os.environ.get("WORKCELL_TEST_FILTER")
+                selected = [test_filter] if test_filter else []
+                with child(
+                    [
+                        *command,
+                        *selected,
+                        "--",
+                        "--nocapture",
+                        "--test-threads=1",
+                        "--skip",
+                        "unsupported_server",
+                        "--skip",
+                        "unrecorded_server",
+                        "--skip",
+                        "metadata_",
+                    ],
+                    cwd=repo,
+                    env=env,
+                ) as tests:
+                    if tests.wait(timeout=600) != 0:
+                        print(
+                            "Fault execute requests:",
+                            Proxy.execute_requests,
+                            flush=True,
+                        )
+                        raise RuntimeError("authenticated local integration failed")
+                assert metadata_status == 0, "metadata/Workbench integration failed"
                 if os.environ.get("CAUDRA_TEST_BINARY"):
                     root = temp / "entrypoint-root"
                     root.mkdir(mode=0o700)
@@ -884,7 +827,7 @@ def main():
                             'default = "allow"\n[file_index]\nallow = ["*"]\n'
                         )
                         (config / "caudra.toml").write_text(
-                            "[experimental]\nsandboxes = true\nremote_workcell = true\n"
+                            "[experimental]\nremote_workcell = true\n"
                         )
 
                     def run_cli(arguments, stdin=""):
@@ -907,19 +850,6 @@ def main():
                         token.read_text(),
                     )
                     assert code == 0, error
-                    if sandbox_only:
-                        sandbox_runtime_checks(
-                            run_cli,
-                            caudra,
-                            isolated,
-                            local,
-                            temp,
-                            proxy,
-                            Proxy,
-                            args,
-                            restart_server,
-                        )
-                        return
                     remote = [
                         "--no-plugins",
                         "--model",
@@ -1158,18 +1088,6 @@ def main():
                     assert len(Proxy.provider_requests) == before + 1
                     assert '"num_turns":1' in output
                     print("PASS print synthetic one-turn provider", flush=True)
-                    if os.environ.get("CAUDRA_TEST_SANDBOX") == "1":
-                        sandbox_runtime_checks(
-                            run_cli,
-                            caudra,
-                            isolated,
-                            local,
-                            temp,
-                            proxy,
-                            Proxy,
-                            args,
-                            restart_server,
-                        )
                     if failures:
                         raise RuntimeError(
                             "entrypoint checks failed: " + ", ".join(failures)
@@ -1181,326 +1099,6 @@ def main():
             proxy.shutdown()
             proxy.server_close()
             thread.join(timeout=5)
-
-
-def sandbox_runtime_checks(
-    run_cli, caudra, isolated, local, temp, proxy, handler, server_args, restart_server
-):
-    for flag in ("server-id", "workspace-id", "root-project-id"):
-        server_args[server_args.index("--remote-" + flag) + 1] = "fixture"
-    server_args[server_args.index("--remote-principal-id") + 1] = "fixture-owner"
-    restart_server()
-    digest = "sha256:" + "a" * 64
-    topology = "slirp-unrestricted"
-    lifecycle: dict[str, Any] = {
-        "key": secrets.token_hex(32),
-        "discovery": {
-            "apiVersion": "1",
-            "ownerID": "fixture-owner",
-            "serverTime": "2026-09-20T12:00:00Z",
-            "authentication": "api_key_namespace",
-            "templateID": "base",
-            "networkTopology": topology,
-            "capabilities": {
-                "idempotentCreate": True,
-                "operationLookup": True,
-                "conditionalMutations": True,
-                "explicitCredentials": True,
-                "persistentDisk": True,
-                "memoryPause": False,
-                "egressPolicy": False,
-                "cancelCreate": True,
-                "templateCatalog": True,
-                "conditionalTemplateCreate": True,
-                "warmStart": False,
-                "localTemplateAdmin": True,
-                "httpTemplateAdmin": False,
-            },
-            "limits": {
-                "maxLeaseSeconds": 3600,
-                "runtimeAdmission": 4,
-                "operationJournalEntries": 4096,
-                "listPageSize": 100,
-                "resources": {"cpuCount": 4, "memoryMB": 4096, "diskSizeMB": 8192},
-                "newKeyMaxAgeSeconds": 300,
-                "newKeyFutureSkewSeconds": 30,
-            },
-            "retention": {
-                "pausedDiskMaxAgeSeconds": 0,
-                "operationHistorySeconds": 86400,
-                "historyStartsAfter": "instance_removed",
-            },
-            "idempotencyKey": "uuidv7",
-            "recovery": "query_operation_never_replay_unknown",
-            "credentialScope": "sandbox_lifetime",
-            "proxyOrigin": "client_configured",
-        },
-        "template": {
-            "schemaVersion": 1,
-            "id": "base",
-            "architecture": "x86_64",
-            "machine": "q35",
-            "minimum": {"cpuCount": 1, "memoryMB": 512, "diskSizeMB": 1024},
-            "defaults": {"cpuCount": 2, "memoryMB": 1024, "diskSizeMB": 1024},
-            "networkTopology": topology,
-            "workcell": {
-                "version": "fixture",
-                "sha256": "",
-                "protocolVersion": "2026-07-28",
-                "transferProtocol": "workcell-reviewed-v1",
-                "remoteWorkspace": True,
-                "workspaceSnapshots": True,
-                "reviewedTransfer": True,
-            },
-            "build": {"recipe": "import", "recipeSHA256": "", "sourceRevision": ""},
-            "revision": digest,
-            "imageSHA256": digest,
-            "warmStart": False,
-            "image": {
-                "format": "qcow2",
-                "fileSizeBytes": 1024,
-                "virtualSizeBytes": 1073741824,
-                "clusterSize": 65536,
-                "backingPolicy": "standalone",
-            },
-        },
-        "instance": {
-            "ownerID": "fixture-owner",
-            "sandboxID": "fixture",
-            "executionID": "execution",
-            "revision": 1,
-            "state": "running",
-            "workspaceGeneration": "integration-workspace-generation",
-            "expectedWorkcell": {
-                "serverID": "fixture",
-                "workspaceID": "fixture",
-                "workspaceGeneration": "integration-workspace-generation",
-                "projectID": "fixture",
-                "principalID": "fixture-owner",
-            },
-            "template": {"id": "base", "revision": digest, "imageIdentity": digest},
-            "resources": {"cpuCount": 2, "memoryMB": 1024, "diskSizeMB": 1024},
-            "networkTopology": topology,
-            "persistent": True,
-            "pauseUnclean": False,
-            "leaseDeadline": "2026-09-20T13:00:00Z",
-            "retention": {"pausedDiskMaxAgeSeconds": 0, "deadline": None},
-            "egress": {
-                "enforced": False,
-                "revision": "unrestricted",
-                "effectiveRevision": "unrestricted",
-                "policy": None,
-            },
-        },
-    }
-    handler.lifecycle = lifecycle
-    origin = f"https://127.0.0.1:{proxy.server_port}"
-    for app in ("caudra", "caudra-debug"):
-        config = temp / "config" / app / "sandboxes.toml"
-        config.write_text(
-            f'version = 1\n[sandbox.providers.fixture]\nkind = "e2b-libvirt"\napi_endpoint = "{origin}"\nproxy_endpoint = "{origin}"\ncredential_ref = "sandbox-api:fixture"\n'
-        )
-        config.chmod(0o600)
-
-    def checked(args, stdin=""):
-        code, output, error = run_cli(args, stdin)
-        assert code == 0, (
-            args,
-            code,
-            handler.lifecycle_calls[-8:],
-            (output + error)[-4000:],
-        )
-        return output
-
-    checked(["auth", "sandbox", "set", "fixture", "--stdin"], handler.lifecycle["key"])
-    checked(
-        [
-            "sandbox",
-            "attach",
-            "managed",
-            "--provider",
-            "fixture",
-            "--instance",
-            "fixture",
-        ]
-    )
-    sdk = [
-        "--no-plugins",
-        "--model",
-        "anthropic/claude-sonnet-4-6",
-        "--print",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--max-turns",
-        "0",
-    ]
-    output = checked(
-        [*sdk, "--sandbox", "managed"],
-        json.dumps(
-            {"type": "user", "message": {"role": "user", "content": "fixture history"}}
-        )
-        + "\n",
-    )
-    source = next(
-        json.loads(line)["session_id"]
-        for line in output.splitlines()
-        if line.startswith("{") and "session_id" in json.loads(line)
-    )
-    instance = cast("dict[str, Any]", lifecycle["instance"])
-    instance.update(state="paused", revision=2, leaseDeadline=None)
-    checked(["sandbox", "inspect", "managed"])
-    before = len(handler.lifecycle_calls)
-    for target in (
-        [],
-        [
-            "--workcell-endpoint",
-            origin + "/mcp",
-            "--workcell-cwd",
-            ".",
-            "--workcell-credential-ref",
-            "credential:integration",
-        ],
-    ):
-        output = checked([*sdk, "--session", source, "--fork-session", *target])
-        assert source not in [
-            item.get("session_id")
-            for item in (
-                json.loads(line) for line in output.splitlines() if line.startswith("{")
-            )
-        ]
-        assert len(handler.lifecycle_calls) == before, (
-            "history fork looked up paused source"
-        )
-    print(
-        "PASS SDK paused-source forks: default local and explicit remote, no source lookup",
-        flush=True,
-    )
-    handler.lifecycle["instance"].update(
-        state="running", revision=3, leaseDeadline="2026-09-20T13:00:00Z"
-    )
-    checked(["sandbox", "inspect", "managed"])
-
-    with child(
-        [caudra, "--no-plugins", "--model", "anthropic/claude-sonnet-4-6", "acp"],
-        cwd=local,
-        env=isolated,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=0,
-    ) as process:
-
-        def rpc(request_id, method, params):
-            process.stdin.write(
-                (
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "method": method,
-                            "params": params,
-                        }
-                    )
-                    + "\n"
-                ).encode()
-            )
-            process.stdin.flush()
-            deadline = time.monotonic() + 45
-            while time.monotonic() < deadline:
-                assert select.select(
-                    [process.stdout], [], [], max(0, deadline - time.monotonic())
-                )[0], "ACP response timeout"
-                line = process.stdout.readline()
-                assert line, "ACP exited before response"
-                value = json.loads(line)
-                if value.get("id") == request_id:
-                    assert "error" not in value, value
-                    return value["result"]
-            raise TimeoutError(method)
-
-        rpc(
-            1,
-            "initialize",
-            {
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {"name": "fixture", "version": "1"},
-            },
-        )
-        rpc(
-            2,
-            "session/load",
-            {"sessionId": source, "cwd": str(local), "mcpServers": []},
-        )
-        code, _, error = run_cli(["sandbox", "detach", "managed"])
-        assert code != 0 and "local runtime" in error, error
-        rpc(3, "session/new", {"cwd": str(local), "mcpServers": []})
-        checked(["sandbox", "detach", "managed"])
-        process.stdin.close()
-        assert process.wait(timeout=45) == 0
-    print(
-        "PASS ACP fresh-server sandbox restore, other-holder busy, per-session release to local",
-        flush=True,
-    )
-
-    master, slave = pty.openpty()
-    termios.tcsetwinsize(slave, (48, 160))
-    try:
-        terminal_env = {
-            **isolated,
-            "TERM": "xterm-256color",
-            "COLUMNS": "160",
-            "LINES": "48",
-        }
-        with child(
-            [
-                caudra,
-                "--no-plugins",
-                "--model",
-                "anthropic/claude-sonnet-4-6",
-                "--sandbox",
-                "managed",
-            ],
-            cwd=local,
-            env=terminal_env,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-        ) as process:
-
-            def wait_text(expected):
-                transcript = ""
-                deadline = time.monotonic() + 45
-                while expected not in transcript:
-                    assert select.select(
-                        [master], [], [], max(0, deadline - time.monotonic())
-                    )[0], (expected, transcript[-4000:])
-                    transcript += re.sub(
-                        r"\x1b\[[0-?]*[ -/]*[@-~]",
-                        "",
-                        os.read(master, 65536).decode(errors="replace"),
-                    )
-                    assert time.monotonic() < deadline, (expected, transcript[-4000:])
-                return transcript
-
-            wait_text("claude-sonnet-4-6")
-            os.write(master, b"/sandbox\r")
-            wait_text("managed")
-            os.write(master, b"d\x1b[13;5us")
-            wait_text("No reconnect or local fallback")
-            assert process.wait(timeout=45) == 0
-        record = json.loads(checked(["sandbox", "list"]))[0]
-        assert record["detached"] is True
-        assert handler.lifecycle["instance"]["state"] == "running"
-        print(
-            "PASS live idle TUI current-runtime exclusive detach; VM untouched",
-            flush=True,
-        )
-    finally:
-        os.close(master)
-        os.close(slave)
 
 
 if __name__ == "__main__":

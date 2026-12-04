@@ -224,7 +224,7 @@ The rest of a modern coding agent ships in the same binary, designed and release
 - **[Models and setup](https://caudra.ai/features/models/).** 17 providers, local models, and the instruction files, skills, and MCP servers you already have.
 - **[Accounts and quota](https://caudra.ai/features/accounts/).** Several subscriptions and keys per provider, and a conversation that moves before the quota runs out.
 - **[Privacy](https://caudra.ai/features/privacy/).** Your history stays on your machine, and telemetry is off unless you run a collector.
-- **[Experimental lab](https://caudra.ai/features/experimental/).** Try VM sandboxes and other features that are off by default.
+- **[Experimental lab](https://caudra.ai/features/experimental/).** Try remote workspaces and other features that are off by default.
 
 [Every feature, page by page](https://caudra.ai/features/)
 
@@ -361,7 +361,6 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Patterns suggested from history](https://caudra.ai/docs/permissions/#suggested-patterns)
 - [Plan mode](https://caudra.ai/docs/permissions/#plan-mode)
 - [No tracking, opt-in telemetry](https://caudra.ai/docs/telemetry/)
-- [Managed VM sandboxes](https://caudra.ai/docs/sandboxes/) (experimental)
 - [Auto mode with decision screening](https://caudra.ai/docs/permissions/#auto-mode)
 - [Content screening that can withhold a result](https://caudra.ai/docs/permissions/#decision-engine-advice)
 - [Every request through your proxy](https://caudra.ai/docs/cli/#network-proxies)

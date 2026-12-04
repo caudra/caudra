@@ -1259,14 +1259,8 @@ pub fn models(cli: &Cli, jobs: bool, refresh: bool) -> Result<()> {
     }
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let storage = StateDir::resolve().context("resolve data directory")?;
-    let local = crate::cli::WorkcellSelectorArgs::default();
-    let selection = if cli.workcell.sandbox.is_some() {
-        &local
-    } else {
-        &cli.workcell
-    };
     let runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        selection,
+        &cli.workcell,
         &cwd,
         &storage,
         ToolRegistry::global(),
@@ -1351,8 +1345,7 @@ pub fn remote_control(cli: &Cli, args: &[String]) -> Result<()> {
     let workspace =
         super::workcell_runtime::connect_control(&cli.workcell, &storage, cli.startup.features)?;
     let output = smol::block_on(caudra_workspace::execute_workspace_control(
-        &workspace.workspace,
-        &args,
+        &workspace, &args,
     ))
     .map_err(color_eyre::eyre::Error::msg)?;
     println!("{output}");

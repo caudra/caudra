@@ -1240,8 +1240,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "staged_files_keep_exact_permission_bits",
             "metadata_descriptors_refuse_unsupported_platforms",
             "directory_ancestry_respects_sticky_permissions",
-            "cargo clippy --locked -p caudra-sandbox --tests -- -D warnings",
-            "cargo test --locked -p caudra-sandbox local_admin::image",
             "make check ARGS=--locked",
         ):
             self.assertIn(command, rust["macos"])

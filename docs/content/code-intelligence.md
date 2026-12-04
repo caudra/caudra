@@ -93,4 +93,4 @@ Caudra builds one index per project or worktree, the first time the editor or an
 
 Code intelligence runs inside the Caudra process on your machine and contacts no service. What it adds to a tool result reaches the model like any other tool output. The web editor sends the drafts of open files to your `caudra serve`, which keeps them in memory for that browser connection and never writes them to disk. Agent feedback and the `code_intel` tool read the files on disk, never a browser's draft.
 
-Sessions in a [remote workspace](/docs/remote-workspaces/) or a [sandbox](/docs/sandboxes/) get neither edit feedback nor the `code_intel` tool.
+Sessions in a [remote workspace](/docs/remote-workspaces/) get neither edit feedback nor the `code_intel` tool.

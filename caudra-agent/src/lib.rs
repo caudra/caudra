@@ -98,7 +98,6 @@ pub use tools::ToolFilter;
 pub mod automation;
 pub mod autopilot;
 pub mod types;
-pub mod workspace_transfer;
 pub mod worktree;
 pub use stored_session::{
     OpenTurn, StoredSession, latest_stored_session, load_stored_session,

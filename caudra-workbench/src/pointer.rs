@@ -113,13 +113,6 @@ impl Workbench {
     /// Asked in the order [`Workbench::handle_mouse`] routes a press.
     fn shape_at(&self, at: (u16, u16)) -> PointerShape {
         let position = Position::from(at);
-        if self.transfer_input_active() {
-            let switches = self
-                .switcher
-                .iter()
-                .any(|(rect, _)| rect.contains(position));
-            return PointerShape::pointer_if(switches || self.hint_at(at).is_some());
-        }
         if self.menu.is_some() || self.confirm.is_some() {
             return PointerShape::pointer_if(self.hint_at(at).is_some() || self.answers(at));
         }
@@ -184,7 +177,7 @@ impl Workbench {
                 let row = self.search.scroll() + usize::from(at.1 - self.panes.rows.y);
                 Some(PointerShape::pointer_if(row < self.search.rows().len()))
             }
-            SidebarView::Search | SidebarView::Transfer => None,
+            SidebarView::Search => None,
         };
         if let Some(shape) = sidebar {
             return shape;

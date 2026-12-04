@@ -142,8 +142,7 @@ fn remote_identity(binding: &SessionWorkspaceBinding) -> Vec<u8> {
 /// A phrase rather than a digest, because this path is quoted back to a model
 /// on every mention and a base58 digest costs several times what three words
 /// do. It carries no name the remote host supplied: that value is declared by
-/// the far side, reaches the creating command unquoted, and for a sandbox is an
-/// instance id no reader recognizes anyway. Lowercase words and hyphens leave
+/// the far side and reaches the creating command unquoted. Lowercase words and hyphens leave
 /// nothing in the name that command can read as an option, a path separator or
 /// a shell metacharacter.
 pub fn remote_scratch_id(binding: &SessionWorkspaceBinding) -> String {

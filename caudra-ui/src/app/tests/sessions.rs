@@ -3693,30 +3693,6 @@ const FINISHED_TASK_ID: &str = "task-finished";
 
 const UNFINISHED_TASK_ID: &str = "task-unfinished";
 
-#[cfg(unix)]
-#[test_case(false, PaneState::Working; "reconciling")]
-#[test_case(true, PaneState::Blocked(Some(BlockKind::Permission)); "permission_during_reconciliation")]
-fn pane_status_network_reconciliation(permission: bool, expected: PaneState) {
-    let (_directory, store, _manager) = sandbox_manager_fixture();
-    let mut app = test_app();
-    let (_sender, receiver) = flume::bounded(1);
-    app.sandbox_live.network_reply =
-        Some((store.load().unwrap().saved().revision().clone(), receiver));
-    if permission {
-        app.permission_prompt.open(
-            PREVIEW_PERMISSION_ID.into(),
-            ToolKey::Wildcard,
-            Vec::new(),
-            None,
-        );
-    }
-    assert_eq!(
-        app.pane_status().state,
-        expected,
-        "{PROGRAM_STATUS_DECISION}"
-    );
-}
-
 fn tool_text(id: &str) -> String {
     format!("output of {id}")
 }

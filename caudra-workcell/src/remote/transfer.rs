@@ -210,43 +210,6 @@ fn validate_http(response: &Response, url: &Url) -> Result<(), WorkspaceError> {
 }
 
 impl RemoteWorkcellClient {
-    pub(crate) async fn transfer_inventory(
-        &self,
-        binding: &SessionWorkspaceBinding,
-        cursor: &WorkspaceCursor,
-        inspect: Option<&WorkspacePath>,
-        policy: &contract::TransferInventoryPolicy,
-    ) -> Result<contract::TransferInventoryResponse, WorkspaceError> {
-        if !self.transfer_capability()?.safe_inventory {
-            return Err(WorkspaceError::Unavailable);
-        }
-        let cancellation = self.0.cancellation.child_token();
-        let _cancel_on_drop = cancellation.clone().drop_guard();
-        let response: contract::TransferInventoryResponse = self
-            .call(
-                contract::TRANSFER_INVENTORY_METHOD,
-                &contract::TransferInventoryRequest {
-                    version: contract::ContractVersion::V1,
-                    binding: self.bind_workspace_request(binding, cursor)?,
-                    inspect: inspect.map(contract_path).transpose()?,
-                    policy: policy.clone(),
-                },
-                &cancellation,
-            )
-            .await?;
-        validate_v1(response.version)?;
-        if response.entries.len() > contract::MAX_TRANSFER_INVENTORY_ENTRIES
-            || serde_json::to_vec(&response)
-                .map_err(|_| invalid_response())?
-                .len()
-                > contract::MAX_TRANSFER_INVENTORY_BYTES
-            || response.inspection.as_ref().map(|i| i.path.as_str())
-                != inspect.map(WorkspacePath::as_str)
-        {
-            return Err(invalid_response());
-        }
-        Ok(response)
-    }
     /// A reviewed transfer stat carries two revisions for one file. Its
     /// `revision` covers identity, mode and timestamps as well as content, and
     /// exists so a transfer can refuse a metadata-level race; nothing outside

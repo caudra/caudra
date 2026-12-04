@@ -12,8 +12,6 @@ use crate::app::permission_editor::tests::workbench_workspace;
 
 use crate::app::questions::NOTE_DRAFT_SEPARATOR;
 
-use crate::app::sandbox::attached_sandbox_instance;
-
 use crate::app::tasks::{MAIN_TASK_ID, TaskStatus};
 
 use crate::app::tooltip::ChordTopic;
@@ -66,12 +64,6 @@ use crate::components::queue_panel::{QueueAction, QueueHit, QueueHitTarget};
 
 use crate::components::rewind_picker::RewindEntry;
 
-#[cfg(unix)]
-use crate::components::sandbox_manager::SandboxAction;
-
-#[cfg(unix)]
-use crate::components::sandbox_manager::tests::fixture as sandbox_manager_fixture;
-
 use crate::components::side_transcript::SideTranscript;
 
 use crate::components::status_bar::StatusBarHitTarget;
@@ -90,8 +82,6 @@ use crate::components::{
 };
 
 use crate::repaint::expect::{OWED, QUIET};
-
-use crate::sandbox::NETWORK_PENDING;
 
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 
@@ -118,7 +108,7 @@ use caudra_agent::context::{
 
 use caudra_agent::decisions::Decisions;
 
-use caudra_agent::headless::{InteractiveRun, Submitting};
+use caudra_agent::headless::InteractiveRun;
 
 use caudra_agent::mcp::config::{McpConfigSource, McpReviewSummary};
 
@@ -181,8 +171,6 @@ use caudra_agent::{
 
 use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol, DecisionsConfig};
 
-use caudra_config::sandbox::SandboxName;
-
 use caudra_config::{
     Effect, FeatureFlags, InboundPolicy, PermissionReviewCandidate, PermissionReviewKind,
     PermissionRule, PermissionSource, PermissionsConfig, SkillPacks, ToolKey, UiConfig,
@@ -210,7 +198,7 @@ use caudra_storage::changelog;
 
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 
-use caudra_storage::id::{ControllerId, ItemId, MessageId, SandboxId};
+use caudra_storage::id::{ControllerId, ItemId, MessageId};
 
 use caudra_storage::local_documents::LocalDocumentStore;
 
@@ -1377,19 +1365,14 @@ fn linked_app() -> App {
     app
 }
 
-pub(crate) fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
+pub(crate) fn remote_binding() -> StoredWorkspaceBinding {
     let workspace = remote_workspace_session();
-    let binding = StoredWorkspaceBinding::new_with_cursor(
+    StoredWorkspaceBinding::new_with_cursor(
         workspace.binding().clone(),
         workspace.cursor().clone(),
         None,
     )
-    .unwrap();
-    if sandbox {
-        binding.with_sandbox_record(SandboxId::generate()).unwrap()
-    } else {
-        binding
-    }
+    .unwrap()
 }
 
 fn with_custom_command(app: &mut App, name: &str, content: &str) {
@@ -1951,30 +1934,6 @@ fn bypassing_app() -> App {
     let app = test_app();
     app.permissions.set_session_mode(Some(PermissionMode::Yolo));
     app
-}
-
-/// A session bound to a sandbox, `connected` saying whether this runtime's own
-/// authenticated connection is up. Both halves are the ones the sandbox manager
-/// reads, so the footer cannot call a session attached on weaker evidence.
-fn sandboxed_app(connected: bool) -> App {
-    let mut app = test_app();
-    let workspace = remote_workspace_session();
-    let binding = StoredWorkspaceBinding::new_with_cursor(
-        workspace.binding().clone(),
-        workspace.cursor().clone(),
-        None,
-    )
-    .unwrap()
-    .with_sandbox_record(SandboxId::generate())
-    .unwrap();
-    app.state.session = Arc::new(AppSession::new_with_workspace("test", ".", binding));
-    app.workspace_session = Some(workspace);
-    app.sandbox_live.readiness = Some(Arc::new(move || connected));
-    app
-}
-
-fn footer_sandbox(app: &App) -> Option<&str> {
-    attached_sandbox_instance(&app.state.session, &app.sandbox_live)
 }
 
 /// A task whose subagent resolved a level and a fast flag of its own, neither

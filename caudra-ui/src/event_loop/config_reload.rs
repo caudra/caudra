@@ -63,20 +63,18 @@ const WEBSEARCH_REMOTE: &str =
 const KEY_PATH_SEPARATOR: char = '.';
 const INIT_LUA_CHANGED: &str = "init.lua changed; /reload runs it again";
 const WORKCELL_CHANGED: &str = "workcell.toml changed; /reload to apply it";
-const SANDBOXES_CHANGED: &str = "sandboxes.toml changed; /reload to apply it";
 const GLOBAL_ENV_CHANGED: &str = "the global .env changed: {env:NAME} references in config files and websearch backend variables follow it, but shell commands and other keys read from the environment keep their startup values until Caudra restarts";
 const PROJECT_ENV_CHANGED: &str = "the project .env changed; restart Caudra to apply it";
 const REMOTE_PROJECT: &str = "project files of a remote workspace apply after /reload";
 /// Sources read from files, as opposed to directories, so their bytes tell
 /// an edit from a save that changed nothing.
-const FILE_SOURCES: [ConfigSource; 9] = [
+const FILE_SOURCES: [ConfigSource; 8] = [
     ConfigSource::Settings,
     ConfigSource::Permissions,
     ConfigSource::Mcp,
     ConfigSource::Providers,
     ConfigSource::DecisionQuestions,
     ConfigSource::Workcell,
-    ConfigSource::Sandboxes,
     ConfigSource::GlobalEnv,
     ConfigSource::ProjectEnv,
 ];
@@ -633,7 +631,6 @@ impl EventLoop<'_> {
             }
             ConfigSource::Automations => {}
             ConfigSource::Workcell => report.note(WORKCELL_CHANGED),
-            ConfigSource::Sandboxes => report.note(SANDBOXES_CHANGED),
             ConfigSource::InitLua => report.note(INIT_LUA_CHANGED),
             ConfigSource::GlobalEnv => {
                 report.note(GLOBAL_ENV_CHANGED);

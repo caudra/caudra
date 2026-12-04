@@ -233,11 +233,6 @@ impl Workbench {
         if let Some(separator) = panes.separator {
             chrome::vertical_rule(buf, separator, self.styles.border);
         }
-        if self.sidebar == SidebarView::Transfer {
-            self.render_transfer(buf, panes.editor);
-            self.render_transfer_status(buf, panes.status);
-            return;
-        }
         self.render_editor(buf, panes.editor);
         self.render_status(buf, panes.status);
         self.render_menu(buf, area);
@@ -314,10 +309,7 @@ impl Workbench {
         self.panes.header = header;
         let focused = self.focus == Focus::Sidebar;
         let context = self.header_context();
-        let mut entries = SidebarView::ALL.to_vec();
-        if self.transfer.available() {
-            entries.push(SidebarView::Transfer);
-        }
+        let entries = SidebarView::ALL;
         let compact = entries
             .iter()
             .map(|view| view.title().width() + TAB_GAP.width())
@@ -332,7 +324,6 @@ impl Workbench {
                         SidebarView::Explorer => "1:F",
                         SidebarView::SourceControl => "2:G",
                         SidebarView::Search => "3:?",
-                        SidebarView::Transfer => "4:T",
                     }
                 } else {
                     view.title()
@@ -361,9 +352,7 @@ impl Workbench {
             })
             .collect();
         let mut right = Vec::new();
-        if !self.transfer.available()
-            && let Some(label) = self.header_button()
-        {
+        if let Some(label) = self.header_button() {
             let pointed = self
                 .hovering(header)
                 .is_some_and(|at| button_at(at.0, header, context.width(), label));
@@ -373,9 +362,7 @@ impl Workbench {
             ));
             right.push(Span::styled(TAB_GAP, self.styles.background));
         }
-        if !self.transfer.available() {
-            right.push(Span::styled(context, self.styles.dim));
-        }
+        right.push(Span::styled(context, self.styles.dim));
         chrome::render_line(
             buf,
             header,
@@ -391,7 +378,6 @@ impl Workbench {
             SidebarView::Explorer => self.render_explorer(buf, body),
             SidebarView::SourceControl => self.render_scm(buf, body),
             SidebarView::Search => self.render_search(buf, body, focused),
-            SidebarView::Transfer => self.render_transfer_sidebar(buf, body),
         }
     }
 
@@ -424,7 +410,7 @@ impl Workbench {
                 true => FLAT_LABEL,
                 false => TREE_LABEL,
             }),
-            SidebarView::Search | SidebarView::Transfer => None,
+            SidebarView::Search => None,
         }
     }
 
@@ -1249,14 +1235,6 @@ impl Workbench {
         );
     }
 
-    /// What the status row offers, whichever view is drawing it.
-    pub(crate) fn offered_hints(&self) -> Vec<Hint> {
-        match self.sidebar {
-            SidebarView::Transfer => self.transfer.hints(),
-            _ => self.status_hints(),
-        }
-    }
-
     /// The key that switches a diff tab between its change summary and the
     /// raw diff, when it has both.
     fn summary_hint(&self) -> Option<Hint> {
@@ -1272,7 +1250,7 @@ impl Workbench {
     /// Anything standing over the panes answers first, in the order
     /// [`Workbench::handle_key`] offers it a key, since that is what the next
     /// key, or a click on one of these, will reach.
-    fn status_hints(&self) -> Vec<Hint> {
+    pub(crate) fn status_hints(&self) -> Vec<Hint> {
         let standing = match self.focused_field() {
             Some(FocusedField::Name) => Some(NAME_HINTS),
             _ if self.confirm.is_some() => Some(CONFIRM_HINTS),

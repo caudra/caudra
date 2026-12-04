@@ -7,7 +7,6 @@ use test_case::test_case;
 
 use super::automation::parse_automations_command;
 use super::autopilot::{AutopilotCommand, parse_autopilot_command};
-use super::sandbox::parse_sandbox_command;
 use super::tasks::parse_task_command;
 use super::{is_goal_clear, search_tab};
 use crate::components::command::grammar::{ArgKind, Subcommand};
@@ -106,13 +105,6 @@ fn every_automations_subcommand_parses() {
 fn every_tasks_subcommand_parses() {
     for (_, line) in lines("/tasks") {
         assert!(parse_task_command(&line).is_some(), "{line}");
-    }
-}
-
-#[test]
-fn every_sandbox_subcommand_parses() {
-    for (_, line) in lines("/sandbox") {
-        assert!(parse_sandbox_command(&line).is_some(), "{line}");
     }
 }
 

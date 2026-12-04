@@ -442,14 +442,7 @@ impl App {
         let Some(request_id) = self.permission_prompt.take_deciding() else {
             return false;
         };
-        let manager = self
-            .sandbox_live
-            .transfer
-            .as_ref()
-            .map(|worker| &worker.permissions)
-            .filter(|manager| manager.pending_request(&request_id).is_some())
-            .unwrap_or(&self.permissions);
-        manager.claim(&request_id);
+        self.permissions.claim(&request_id);
         true
     }
 

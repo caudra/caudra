@@ -107,19 +107,6 @@ const CLICKABLE_MODEL_FLOOR: usize = 3;
 const PLAIN_MODEL_FLOOR: usize = 1;
 const CHAT_NAME_MAX_WIDTH: usize = 24;
 const CHAT_NAME_WIDTH_DIVISOR: usize = 4;
-const SANDBOX_PREFIX: &str = "[sandbox: ";
-const SANDBOX_BARE_PREFIX: &str = "[";
-const SANDBOX_SUFFIX: &str = "]";
-/// The chip's rungs, widest first: `[sandbox: name]`, then `[name]`, then the
-/// nothing a bar too narrow for either gets. The word goes before the name
-/// because it reads the same in every session, while the name is the half that
-/// says which sandbox this one is on; below the bare name all that is left to
-/// draw is a stub naming no instance at all.
-const SANDBOX_TIERS: [&str; 2] = [SANDBOX_PREFIX, SANDBOX_BARE_PREFIX];
-/// Columns the instance name keeps at either rung, the slot the chat name gets:
-/// a name is bounded at 64 bytes, and one left-side name taking the bar would
-/// leave the other with nothing.
-const SANDBOX_NAME_MAX_WIDTH: usize = CHAT_NAME_MAX_WIDTH;
 const MARQUEE_STEP: Duration = Duration::from_millis(120);
 const MARQUEE_PAUSE: Duration = Duration::from_millis(600);
 const SESSION_SUM_MARK: &str = "\u{03a3}";
@@ -146,7 +133,6 @@ const TIP_RESUME: &str = "Click to follow new output again";
 const TIP_YOLO: &str = "YOLO: tool calls run without asking. Deny rules still apply";
 const TIP_AUTO: &str = "Auto: the decision engine approves calls no rule covers";
 const TIP_FAST: &str = "Fast mode is on";
-const TIP_SANDBOX: &str = "Attached sandbox: ";
 const TIP_DECISIONS: &str = "Decision endpoint: ";
 const TIP_DECISIONS_OFFLINE: &str = "\nUnreachable on the last attempt";
 const TIP_ACCOUNT: &str = "Requests go to account ";
@@ -169,7 +155,6 @@ const CLICK_USAGE: &str = "Click for usage and limits";
 const CLICK_RETRY: &str = "Click to retry now";
 const CLICK_ASK: &str = "Click to go back to Ask";
 const CLICK_FAST: &str = "Click to turn it off";
-const CLICK_SANDBOX: &str = "Click to manage it";
 const CLICK_DETAILS: &str = "Click for details";
 const CLICK_ACCOUNT: &str = "Click to choose another account";
 const CLICK_TRUST_REVIEW: &str = "Click to review it";
@@ -311,7 +296,6 @@ pub enum StatusBarHitTarget {
     Yolo,
     Auto,
     Fast,
-    Sandbox,
     Decisions,
     Account,
     ConfigProblems,
@@ -356,7 +340,6 @@ impl StatusBarHitTarget {
             | Self::Auto
             | Self::Tasks
             | Self::Shells
-            | Self::Sandbox
             | Self::Decisions
             | Self::ConfigProblems
             | Self::TrustReview
@@ -453,11 +436,6 @@ pub struct StatusBarContext<'a> {
     pub stats: UsageStats,
     pub auto_scroll: bool,
     pub chat_name: Option<&'a str>,
-    /// The sandbox instance the runtime is attached to, named as the manager
-    /// names it, or identified by id when nothing on this side has read the
-    /// name yet. `None` unless this runtime's own authenticated connection is
-    /// up, so the chip cannot claim a sandbox that is merely running.
-    pub sandbox: Option<&'a str>,
     pub main_chat: bool,
     pub retry_info: Option<&'a RetryInfo>,
     /// The effective level alone (`off`, `xhigh`, `8192`), drawn directly as a
@@ -1446,7 +1424,7 @@ impl StatusBar {
         Span::styled(format!("{GAP}{}", self.spinner()), style)
     }
 
-    /// The mode, the way back from a task, the sandbox and the chat name, in
+    /// The mode, the way back from a task and the chat name, in
     /// the order both layouts draw them.
     fn push_settings(&mut self, left: &mut Strip<'_>, ctx: &StatusBarContext<'_>, width: u16) {
         left.chip(
@@ -1465,21 +1443,6 @@ impl StatusBar {
             );
         }
         let width = usize::from(width);
-        if let Some(name) = ctx.sandbox {
-            let budget = width
-                .saturating_sub(left.width() + GAP.width())
-                .saturating_sub(critical_right(ctx));
-            if let Some(label) = sandbox_label(name, budget) {
-                left.chip(
-                    ctx,
-                    StatusBarHitTarget::Sandbox,
-                    [Span::styled(
-                        label,
-                        control_style(ctx, StatusBarHitTarget::Sandbox),
-                    )],
-                );
-            }
-        }
         if let Some(name) = ctx.chat_name {
             self.push_chat_name(left, ctx, name, width);
         }
@@ -2055,7 +2018,6 @@ fn chip_body(
         StatusBarHitTarget::Yolo => TIP_YOLO.to_owned(),
         StatusBarHitTarget::Auto => TIP_AUTO.to_owned(),
         StatusBarHitTarget::Fast => TIP_FAST.to_owned(),
-        StatusBarHitTarget::Sandbox => format!("{TIP_SANDBOX}{}", ctx.sandbox?),
         StatusBarHitTarget::Decisions => {
             let chip = ctx.decisions.as_ref()?;
             match chip.offline {
@@ -2097,7 +2059,6 @@ fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
         StatusBarHitTarget::Retry => CLICK_RETRY,
         StatusBarHitTarget::Yolo | StatusBarHitTarget::Auto => CLICK_ASK,
         StatusBarHitTarget::Fast => CLICK_FAST,
-        StatusBarHitTarget::Sandbox => CLICK_SANDBOX,
         StatusBarHitTarget::Decisions | StatusBarHitTarget::ConfigProblems => CLICK_DETAILS,
         StatusBarHitTarget::Account => CLICK_ACCOUNT,
         StatusBarHitTarget::TrustReview => CLICK_TRUST_REVIEW,
@@ -2569,17 +2530,6 @@ fn critical_right(ctx: &StatusBarContext<'_>) -> usize {
             .map_or(0, UnicodeWidthStr::width)
 }
 
-/// The widest rung the columns hold, with the name cut into its own slot first
-/// so a long one narrows the chip rather than the rest of the bar. The head is
-/// kept because an instance name separates on its prefix.
-fn sandbox_label(name: &str, budget: usize) -> Option<String> {
-    let name = truncate_head(name, SANDBOX_NAME_MAX_WIDTH);
-    SANDBOX_TIERS.into_iter().find_map(|prefix| {
-        (prefix.width() + name.width() + SANDBOX_SUFFIX.width() <= budget)
-            .then(|| format!("{prefix}{name}{SANDBOX_SUFFIX}"))
-    })
-}
-
 fn model_floor(ctx: &StatusBarContext<'_>) -> usize {
     if clickable(ctx, StatusBarHitTarget::Model) {
         CLICKABLE_MODEL_FLOOR
@@ -3004,16 +2954,6 @@ mod tests {
     const UNCLICKABLE_YOLO_MSG: &str = "the bar drew the yolo chip without a hit to click it";
     const TASK_LEVEL_MISSING: &str = "a task footer must name the level that task runs at";
     const TASK_LEVEL_INERT: &str = "a task footer's level must change the task's own";
-    const SANDBOX_NAME: &str = "prowlix-instance";
-    const SANDBOX_CHIP: &str = "[sandbox: prowlix-instance]";
-    const SANDBOX_BARE_CHIP: &str = "[prowlix-instance]";
-    /// Longer than the name's slot, so the chip has to cut it rather than take
-    /// the columns the rest of the left side is drawn in.
-    const LONG_SANDBOX_NAME: &str = "prowlix-instance-with-a-very-long-name";
-    const LONG_SANDBOX_CHIP: &str = "[sandbox: prowlix-instance-with-..]";
-    const LONG_SANDBOX_BARE_CHIP: &str = "[prowlix-instance-with-..]";
-    const MISSING_SANDBOX_HIT_MSG: &str =
-        "an attached session must reach its sandbox from the footer";
     const MISSING_DECISIONS_HIT_MSG: &str =
         "an active decision endpoint must be inspectable from the footer";
     const DECISION_ENDPOINT: &str = "tunnel";
@@ -3026,11 +2966,9 @@ mod tests {
             offline,
         })
     }
-    const SANDBOX_CLIPPED_MSG: &str =
-        "the bar drew part of the sandbox chip with no hit to click it";
-    const SANDBOX_CROWDED_MSG: &str = "the sandbox chip pushed a footer control off the bar";
-    const SANDBOX_GREW_MSG: &str = "narrowing the bar widened the sandbox chip";
-    const NO_SHORT_MODE_MSG: &str = "no width drew the short mode label beside the sandbox chip";
+    const NO_SHORT_MODE_MSG: &str = "no width drew the short mode label beside the activity chips";
+    /// Longer than the chat name's slot, so the bar has to cut it.
+    const LONG_CHAT_NAME: &str = "prowlix-instance-with-a-very-long-name";
 
     /// The glyphs a hit claims, read back out of the bar it was measured on.
     fn bar_glyphs(text: &str, hit: &StatusBarHit) -> String {
@@ -3077,7 +3015,6 @@ mod tests {
         model_id: &'a str,
         pending_model: Option<&'a str>,
         chat_name: Option<&'a str>,
-        sandbox: Option<&'a str>,
         auto_scroll: bool,
     }
 
@@ -3112,7 +3049,6 @@ mod tests {
                 model_id: MODEL_ID,
                 pending_model: None,
                 chat_name: None,
-                sandbox: None,
                 auto_scroll: true,
             }
         }
@@ -3141,7 +3077,6 @@ mod tests {
                 },
                 auto_scroll: self.auto_scroll,
                 chat_name: self.chat_name,
-                sandbox: self.sandbox,
                 main_chat: self.main_chat,
                 retry_info: self.retry_info,
                 thinking: Some(THINKING_LEVEL.into()),
@@ -3390,7 +3325,6 @@ mod tests {
             },
             auto_scroll: true,
             chat_name: None,
-            sandbox: None,
             main_chat: true,
             retry_info: None,
             thinking: Some(LADDER_THINKING.into()),
@@ -3881,8 +3815,8 @@ mod tests {
         );
     }
 
-    /// A long sandbox and chat name squeeze the settings row down to the
-    /// model's floor, and the live row keeps every meter it had.
+    /// A long chat name and the way back from a task squeeze the settings
+    /// row down to the model's floor, and the live row keeps every meter it had.
     #[test]
     fn settings_pressure_never_compacts_a_meter() {
         let quiet = render_rows(Fixture {
@@ -3892,8 +3826,8 @@ mod tests {
         let crowded = render_rows(Fixture {
             width: SPLIT_BAR_WIDTH,
             model_id: LADDER_MODEL_ID,
-            sandbox: Some(LONG_SANDBOX_NAME),
-            chat_name: Some(LONG_SANDBOX_NAME),
+            chat_name: Some(LONG_CHAT_NAME),
+            main_chat: false,
             fast: true,
             permission_mode: PermissionMode::Yolo,
             ..Default::default()
@@ -4081,7 +4015,6 @@ mod tests {
         for width in 1..=BAR_WIDTH {
             let ctx = Fixture {
                 width,
-                sandbox: Some(SANDBOX_NAME),
                 active_tasks: 1,
                 active_shells: 1,
                 permission_mode: PermissionMode::Yolo,
@@ -4744,7 +4677,7 @@ mod tests {
     }
 
     #[test_case(false; "plain")]
-    #[test_case(true; "goal_retry_sandbox")]
+    #[test_case(true; "goal_retry")]
     fn activity_hits_follow_mode_shortening_and_never_claim_clipped_chips(crowded: bool) {
         let goal = active_goal();
         let retry = RetryInfo {
@@ -4760,7 +4693,6 @@ mod tests {
                 active_shells: 2,
                 goal: crowded.then_some(&goal),
                 retry_info: crowded.then_some(&retry),
-                sandbox: crowded.then_some(SANDBOX_NAME),
                 ..Default::default()
             });
             for (target, label, count) in [
@@ -4787,7 +4719,6 @@ mod tests {
                     StatusBarHitTarget::Tasks,
                     StatusBarHitTarget::Shells,
                     StatusBarHitTarget::Retry,
-                    StatusBarHitTarget::Sandbox,
                 ] {
                     assert!(hits.iter().any(|hit| hit.target == target), "{target:?}");
                 }
@@ -5314,213 +5245,6 @@ mod tests {
                 ),
             }
         });
-    }
-
-    /// The chip is the whole control: the space ahead of it separates it from
-    /// whatever the bar drew last and must not answer the pointer.
-    #[test]
-    fn an_attached_session_names_its_sandbox() {
-        let (text, hits, _) = render_at(Fixture {
-            sandbox: Some(SANDBOX_NAME),
-            ..Default::default()
-        });
-        let hit = hits
-            .iter()
-            .find(|hit| hit.target == StatusBarHitTarget::Sandbox)
-            .expect(MISSING_SANDBOX_HIT_MSG);
-
-        assert_eq!(bar_glyphs(&text, hit), SANDBOX_CHIP);
-        assert_eq!(text.chars().nth(usize::from(hit.area.x) - 1), Some(' '));
-        assert!(hit.target.accepts_click());
-    }
-
-    /// A local runtime, a remote one with no sandbox and one whose connection
-    /// has not finished authenticating all arrive here as `None`, so a bar that
-    /// was told nothing can never say the session is on a sandbox.
-    #[test]
-    fn a_detached_session_has_no_sandbox_control() {
-        let (text, hits, _) = render_at(Fixture::default());
-
-        assert!(!text.contains(SANDBOX_PREFIX.trim()));
-        assert!(
-            hits.iter()
-                .all(|hit| hit.target != StatusBarHitTarget::Sandbox)
-        );
-    }
-
-    #[test]
-    fn hovering_the_sandbox_control_highlights_its_chip_alone() {
-        let (_, hits, styles) = render_at(Fixture {
-            sandbox: Some(SANDBOX_NAME),
-            hovered: Some(StatusBarHitTarget::Sandbox),
-            ..Default::default()
-        });
-        let hit = hits
-            .iter()
-            .find(|hit| hit.target == StatusBarHitTarget::Sandbox)
-            .expect(MISSING_SANDBOX_HIT_MSG);
-        let start = usize::from(hit.area.x);
-        let end = usize::from(hit.area.right());
-
-        assert!(!styles[start - 1].add_modifier.contains(Modifier::REVERSED));
-        assert!(
-            styles[start..end]
-                .iter()
-                .all(|style| style.add_modifier.contains(Modifier::REVERSED))
-        );
-    }
-
-    #[test]
-    fn the_sandbox_chip_is_plain_without_the_pointer() {
-        let (_, hits, styles) = render_at(Fixture {
-            sandbox: Some(SANDBOX_NAME),
-            ..Default::default()
-        });
-        let hit = hits
-            .iter()
-            .find(|hit| hit.target == StatusBarHitTarget::Sandbox)
-            .expect(MISSING_SANDBOX_HIT_MSG);
-
-        assert!(
-            styles[usize::from(hit.area.x)..usize::from(hit.area.right())]
-                .iter()
-                .all(|style| !style.add_modifier.contains(Modifier::REVERSED))
-        );
-    }
-
-    /// The runtime is the session's, not one transcript's, so a task footer
-    /// names the same sandbox and opens the same manager.
-    #[test]
-    fn a_subagent_footer_names_the_sandbox() {
-        let (_, hits, _) = render_at(Fixture {
-            sandbox: Some(SANDBOX_NAME),
-            main_chat: false,
-            ..Default::default()
-        });
-
-        assert_eq!(StatusBarHitTarget::Sandbox.scope(), ChatScope::Any);
-        assert!(
-            hits.iter()
-                .any(|hit| hit.target == StatusBarHitTarget::Sandbox)
-        );
-    }
-
-    /// The chip gives up its word before its name and its name before the bar,
-    /// and whatever survives keeps a hit that covers exactly what was drawn. A
-    /// bar too narrow drops it rather than crowding the mode and model controls
-    /// the rest of the footer is built around.
-    #[test_case(12,        None                    ; "no_room_beside_the_model")]
-    #[test_case(30,        None                    ; "too_narrow_for_the_bare_name")]
-    #[test_case(31,        Some(SANDBOX_BARE_CHIP) ; "bare_name_exactly_fits")]
-    #[test_case(39,        Some(SANDBOX_BARE_CHIP) ; "word_dropped_for_the_name")]
-    #[test_case(40,        Some(SANDBOX_CHIP)      ; "named_in_full_exactly_fits")]
-    #[test_case(BAR_WIDTH, Some(SANDBOX_CHIP)      ; "wide")]
-    fn a_narrow_bar_squeezes_the_sandbox_chip_before_dropping_it(
-        width: u16,
-        expected: Option<&str>,
-    ) {
-        let (text, hits, _) = render_at(Fixture {
-            width,
-            sandbox: Some(SANDBOX_NAME),
-            ..Default::default()
-        });
-        let drawn = hits
-            .iter()
-            .find(|hit| hit.target == StatusBarHitTarget::Sandbox)
-            .map(|hit| bar_glyphs(&text, hit));
-
-        assert_eq!(drawn.as_deref(), expected, "{STALE_HIT_MSG}");
-        if expected.is_none() {
-            assert!(
-                !text.contains(SANDBOX_PREFIX.trim()),
-                "{SANDBOX_CLIPPED_MSG}"
-            );
-            assert!(!text.contains(SANDBOX_NAME), "{SANDBOX_CLIPPED_MSG}");
-        }
-        for target in [StatusBarHitTarget::Mode, StatusBarHitTarget::Model] {
-            assert!(
-                hits.iter().any(|hit| hit.target == target),
-                "{SANDBOX_CROWDED_MSG}: {target:?}"
-            );
-        }
-    }
-
-    /// Shortening the mode label moves every left-hand control that follows it,
-    /// so the chip's hit has to travel with its glyphs rather than stay on the
-    /// columns another control now draws.
-    #[test]
-    fn the_sandbox_hit_follows_a_shortened_mode_label() {
-        let short_mode = format!(" {MODE_SHORT_LABEL}");
-        let mut checked = 0;
-        for width in 1..=BAR_WIDTH {
-            let (text, hits, _) = render_at(Fixture {
-                width,
-                sandbox: Some(SANDBOX_NAME),
-                ..Default::default()
-            });
-            let Some(hit) = hits
-                .iter()
-                .find(|hit| hit.target == StatusBarHitTarget::Sandbox)
-                .filter(|_| text.starts_with(&short_mode))
-            else {
-                continue;
-            };
-            let glyphs = bar_glyphs(&text, hit);
-
-            assert!(
-                [SANDBOX_CHIP, SANDBOX_BARE_CHIP].contains(&glyphs.as_str()),
-                "{STALE_HIT_MSG}: {glyphs:?}"
-            );
-            checked += 1;
-        }
-
-        assert!(checked > 0, "{NO_SHORT_MODE_MSG}");
-    }
-
-    /// Taking columns away can only cost the chip glyphs, never buy it any. A
-    /// rung that came back on a narrower bar would mean something other than
-    /// the width was deciding what fits.
-    #[test]
-    fn narrowing_the_bar_never_widens_the_sandbox_chip() {
-        let mut widest = usize::MAX;
-        for width in (1..=BAR_WIDTH).rev() {
-            let (_, hits, _) = render_at(Fixture {
-                width,
-                sandbox: Some(SANDBOX_NAME),
-                ..Default::default()
-            });
-            let drawn = hits
-                .iter()
-                .find(|hit| hit.target == StatusBarHitTarget::Sandbox)
-                .map_or(0, |hit| usize::from(hit.area.width));
-
-            assert!(drawn <= widest, "{SANDBOX_GREW_MSG}: {width} holds {drawn}");
-            widest = drawn;
-        }
-    }
-
-    #[test_case(48, Some(SANDBOX_CHIP)      ; "named_in_full")]
-    #[test_case(27, Some(SANDBOX_CHIP)      ; "named_exactly_fits")]
-    #[test_case(26, Some(SANDBOX_BARE_CHIP) ; "word_dropped_for_the_name")]
-    #[test_case(18, Some(SANDBOX_BARE_CHIP) ; "bare_name_exactly_fits")]
-    #[test_case(17, None                    ; "below_the_bare_name")]
-    #[test_case(0,  None                    ; "no_columns")]
-    fn sandbox_label_cases(budget: usize, expected: Option<&str>) {
-        assert_eq!(sandbox_label(SANDBOX_NAME, budget).as_deref(), expected);
-    }
-
-    /// A name past its slot is cut before any rung is measured, so the chip
-    /// stays a chip however long the instance was called: the columns beyond
-    /// the slot belong to the rest of the bar, not to one more syllable.
-    #[test_case(48, Some(LONG_SANDBOX_CHIP)      ; "named_in_full")]
-    #[test_case(35, Some(LONG_SANDBOX_CHIP)      ; "named_exactly_fits")]
-    #[test_case(34, Some(LONG_SANDBOX_BARE_CHIP) ; "word_dropped_for_the_name")]
-    #[test_case(25, None                         ; "below_the_bare_name")]
-    fn a_long_instance_name_is_cut_into_the_chips_slot(budget: usize, expected: Option<&str>) {
-        assert_eq!(
-            sandbox_label(LONG_SANDBOX_NAME, budget).as_deref(),
-            expected
-        );
     }
 
     #[test]

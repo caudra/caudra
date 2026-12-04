@@ -670,7 +670,7 @@ pub(crate) mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
 
-    use caudra_storage::id::{ItemId, SandboxId, SessionRef};
+    use caudra_storage::id::{ItemId, SessionRef};
     use caudra_storage::sessions::{Session, SessionLease, TitleSource};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use http::Method;
@@ -704,7 +704,7 @@ pub(crate) mod tests {
     const MATCH_START: usize = 6;
     const MATCH_END: usize = 12;
     const INSIDE_A_CHAR: usize = 4;
-    const SANDBOX_ANCHOR: &str = "https://sandbox.test";
+    const REMOTE_ANCHOR: &str = "https://workcell.test";
     /// A remote workspace's own logical directory.
     const REMOTE_CWD: &str = ".";
     /// One more session than an ACP `session/list` page holds.
@@ -1130,10 +1130,8 @@ pub(crate) mod tests {
         let remote = serde_json::from_str::<StoredWorkspaceBinding>(
             &serde_json::to_string(&local)
                 .unwrap()
-                .replace(local.trust_anchor().as_str(), SANDBOX_ANCHOR),
+                .replace(local.trust_anchor().as_str(), REMOTE_ANCHOR),
         )
-        .unwrap()
-        .with_sandbox_record(SandboxId::generate())
         .unwrap();
         Session::new_with_workspace(MODEL, REMOTE_CWD, remote)
     }

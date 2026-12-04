@@ -2481,8 +2481,8 @@ pub struct InteractiveParams {
     pub remote_environment: Option<RemoteEnvironment>,
     pub workspace_session: Option<WorkspaceSession>,
     pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    /// The directory Caudra itself runs in. Set only in a sandbox session,
-    /// where `{cwd}` names a path inside the VM and this one does not.
+    /// The directory Caudra itself runs in. Set only in a remote Workcell
+    /// session, where `{cwd}` names a path on the remote host and this one does not.
     pub host_cwd: Option<PathBuf>,
     pub local_documents: Option<Arc<LocalDocumentStore>>,
     /// `Some` serves the session's automations while `experimental.automations` is on.
@@ -4567,11 +4567,7 @@ impl AutomationLaunch {
             params: automation,
             features: params.config.features,
             profile: params.system_prompt_profile.clone(),
-            remote: params.workspace_session.is_some()
-                || params
-                    .workspace_binding
-                    .as_ref()
-                    .is_some_and(|binding| binding.sandbox_record().is_some()),
+            remote: params.workspace_session.is_some(),
         }
     }
 

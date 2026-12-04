@@ -71,8 +71,6 @@ pub(crate) struct BackgroundWait {
     ready: bool,
     awaiting_input: bool,
     holds_recovery_text: bool,
-    sandbox_blocked: bool,
-    transfer_active: bool,
     retry_pending: bool,
     last_run_start: Option<u64>,
 }
@@ -810,8 +808,6 @@ impl App {
             && !self.awaiting_input()
             && !self.automatic_wakes_suppressed
             && !self.holds_recovery_text()
-            && self.sandbox_network_dispatch_blocker().is_none()
-            && !crate::sandbox::transfer::active()
             && !self.background_delivery.retry_pending(now)
     }
 
@@ -837,8 +833,6 @@ impl App {
             ready: self.automatic_runs_ready(now),
             awaiting_input: self.awaiting_input(),
             holds_recovery_text: self.holds_recovery_text(),
-            sandbox_blocked: self.sandbox_network_dispatch_blocker().is_some(),
-            transfer_active: crate::sandbox::transfer::active(),
             retry_pending: self.background_delivery.retry_pending(now),
             last_run_start: self.last_run_start,
         });
@@ -852,8 +846,6 @@ impl App {
                 ready = wait.ready,
                 awaiting_input = wait.awaiting_input,
                 holds_recovery_text = wait.holds_recovery_text,
-                sandbox_blocked = wait.sandbox_blocked,
-                transfer_active = wait.transfer_active,
                 retry_pending = wait.retry_pending,
                 last_run_start = ?wait.last_run_start,
                 "{WAITING_FOR_BACKGROUND}"

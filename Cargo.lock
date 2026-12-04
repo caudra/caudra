@@ -1060,7 +1060,6 @@ name = "caudra"
 version = "0.2.0-preview.17"
 dependencies = [
  "async-lock",
- "async-trait",
  "caudra-acp",
  "caudra-agent",
  "caudra-automation",
@@ -1073,7 +1072,6 @@ dependencies = [
  "caudra-otel",
  "caudra-pdf",
  "caudra-providers",
- "caudra-sandbox",
  "caudra-serve",
  "caudra-storage",
  "caudra-terminal-holder",
@@ -1973,31 +1971,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "caudra-sandbox"
-version = "0.2.0-preview.17"
-dependencies = [
- "caudra-config",
- "caudra-storage",
- "caudra-workspace",
- "futures-lite",
- "getrandom 0.4.3",
- "http",
- "jiff 0.2.38",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "smol",
- "tempfile",
- "test-case",
- "thiserror 2.0.21",
- "url",
- "uuid",
- "wait-timeout",
- "workspace-hack",
-]
-
-[[package]]
 name = "caudra-serve"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -2214,7 +2187,6 @@ dependencies = [
  "caudra-markdown",
  "caudra-otel",
  "caudra-providers",
- "caudra-sandbox",
  "caudra-storage",
  "caudra-terminal-host",
  "caudra-workbench",

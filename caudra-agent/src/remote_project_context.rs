@@ -1484,7 +1484,7 @@ pub(crate) mod tests {
     }
 
     /// Precedence is shared with the local walk, so a project cannot be governed
-    /// by one file on the host and a different one inside a sandbox.
+    /// by one file on the host and a different one in the remote workspace.
     #[test]
     fn ranked_precedence_follows_the_shared_list() {
         for (better, worse) in INSTRUCTION_FILES

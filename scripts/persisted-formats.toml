@@ -230,12 +230,6 @@ const = "WORKCELL_CREDENTIAL_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "sandbox-credential"
-path = "caudra-storage/src/sandbox_auth.rs"
-const = "CREDENTIAL_VERSION"
-kind = "record"
-
-[[tracked]]
 name = "permission-patterns"
 path = "caudra-storage/src/permission_patterns.rs"
 const = "PATTERN_SCHEMA_VERSION"
@@ -278,12 +272,6 @@ const = "AUTHORITY_IDENTITY_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "sandbox-store"
-path = "caudra-sandbox/src/store.rs"
-const = "STORE_VERSION"
-kind = "record"
-
-[[tracked]]
 name = "snapshot-store-meta"
 path = "workcell/crates/snapshot-store/src/meta.rs"
 const = "META_VERSION"
@@ -294,24 +282,6 @@ name = "pstack-stored-roles"
 path = "caudra-pstack/src/roles.rs"
 const = "STORED_ROLES_VERSION"
 kind = "record"
-
-[[tracked]]
-name = "workspace-transfer-journal"
-path = "caudra-agent/src/workspace_transfer/journal.rs"
-const = "JOURNAL_VERSION"
-kind = "journal"
-
-[[tracked]]
-name = "workspace-transfer-file-journal"
-path = "caudra-agent/src/workspace_transfer/journal.rs"
-const = "FILE_JOURNAL_VERSION"
-kind = "journal"
-
-[[tracked]]
-name = "workcell-directory-journal"
-path = "caudra-workcell/src/transfer/directory.rs"
-const = "DIRECTORY_JOURNAL_VERSION"
-kind = "journal"
 
 [[tracked]]
 name = "config"
@@ -335,12 +305,6 @@ kind = "config"
 name = "providers-config"
 path = "caudra-config/src/providers.rs"
 const = "PROVIDERS_VERSION"
-kind = "config"
-
-[[tracked]]
-name = "sandbox-config"
-path = "caudra-config/src/sandbox.rs"
-const = "SANDBOX_VERSION"
 kind = "config"
 
 [[tracked]]

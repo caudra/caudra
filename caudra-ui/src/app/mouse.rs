@@ -111,14 +111,6 @@ impl App {
             let action = self.update_prompt.handle_mouse(event);
             return self.handle_update_prompt(action);
         }
-        if self.sandbox_manager.is_open() {
-            self.clear_control_hovers();
-            self.autoscroll = None;
-            self.selection_state = None;
-            let action = self.sandbox_manager.handle_mouse(event);
-            self.handle_sandbox_action(action);
-            return Vec::new();
-        }
         #[cfg(debug_assertions)]
         if let Some(actions) = self.handle_grab_mouse(event) {
             return actions;
@@ -1065,11 +1057,6 @@ impl App {
             self.image_viewer.scroll(column, row, delta);
             return;
         }
-        if self.sandbox_manager.is_open() {
-            self.sandbox_manager
-                .scroll_at(Position::new(column, row), delta);
-            return;
-        }
         if self.permissions_picker.is_open() {
             self.permissions_picker
                 .scroll_at(Position::new(column, row), delta);
@@ -1427,11 +1414,6 @@ impl App {
             StatusBarHitTarget::Link => {
                 self.clear_control_hovers();
                 self.open_link_modal();
-                Vec::new()
-            }
-            StatusBarHitTarget::Sandbox => {
-                self.clear_control_hovers();
-                self.open_sandbox("");
                 Vec::new()
             }
             StatusBarHitTarget::Decisions => {

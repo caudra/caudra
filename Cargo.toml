@@ -34,7 +34,6 @@ path = "src/main.rs"
 web-ui = ["caudra-serve/web-ui"]
 
 [dependencies]
-async-trait = { workspace = true }
 caudra-ui = { workspace = true }
 mimalloc = { workspace = true }
 caudra-agent = { workspace = true }
@@ -43,7 +42,6 @@ caudra-acp = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-config = { workspace = true }
 caudra-files = { workspace = true }
-caudra-sandbox = { workspace = true }
 caudra-providers = { workspace = true }
 caudra-serve = { workspace = true }
 caudra-storage = { workspace = true }
@@ -111,7 +109,6 @@ members = [
   "caudra-config",
   "caudra-connect",
   "caudra-decision",
-  "caudra-sandbox",
   "caudra-diff",
   "caudra-docgen",
   "caudra-docs",
@@ -206,7 +203,6 @@ caudra-config = { path = "caudra-config" }
 caudra-connect = { path = "caudra-connect" }
 caudra-relay = { path = "caudra-relay" }
 caudra-decision = { path = "caudra-decision" }
-caudra-sandbox = { path = "caudra-sandbox" }
 caudra-diff = { path = "caudra-diff" }
 caudra-docs = { path = "caudra-docs" }
 caudra-providers = { path = "caudra-providers" }

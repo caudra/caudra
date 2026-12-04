@@ -500,8 +500,8 @@ pub struct AgentParams {
     pub cache_key: Option<CacheKey>,
     pub workspace_session: Option<WorkspaceSession>,
     pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    /// The directory Caudra itself runs in. Set only in a sandbox session,
-    /// where `{cwd}` names a path inside the VM and this one does not.
+    /// The directory Caudra itself runs in. Set only in a remote Workcell
+    /// session, where `{cwd}` names a path on the remote host and this one does not.
     pub host_cwd: Option<PathBuf>,
     pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub task_environment: Vars,
@@ -4980,7 +4980,7 @@ impl<'h> Agent<'h> {
 
     /// Local tools resolve relative paths against the canonical project, so a
     /// `{cwd}` naming it any other way, even through a symlink, gets no hints.
-    /// Remote and sandbox roots may confine tools, so hints stay inside them.
+    /// Remote roots may confine tools, so hints stay inside them.
     fn path_base(&self) -> Option<PathBase> {
         let min_saved_chars = steering::lock(&self.steering).path_hint_threshold()?;
         let cwd = self.task_environment.apply(CWD_VAR);

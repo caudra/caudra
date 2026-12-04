@@ -22,7 +22,6 @@ mod scm;
 pub mod scroll;
 mod search;
 mod style;
-pub mod transfer;
 mod view;
 
 pub use action::WorkbenchAction;
@@ -156,7 +155,6 @@ pub enum SidebarView {
     Explorer,
     SourceControl,
     Search,
-    Transfer,
 }
 
 impl SidebarView {
@@ -167,7 +165,6 @@ impl SidebarView {
             Self::Explorer => "FILES",
             Self::SourceControl => "GIT",
             Self::Search => "FIND",
-            Self::Transfer => "TRANSFER",
         }
     }
 
@@ -667,7 +664,6 @@ pub struct Workbench {
     /// tabs behind it.
     closing: Vec<WorkbenchPath>,
     flash: Option<String>,
-    transfer: transfer::TransferState,
     switcher: Vec<(Rect, SidebarView)>,
     /// Where the status row's hints landed in the last frame, and the key a
     /// press on each one stands in for.
@@ -732,7 +728,6 @@ impl Workbench {
             input: None,
             closing: Vec::new(),
             flash: None,
-            transfer: transfer::TransferState::default(),
             switcher: Vec::new(),
             hint_hits: Vec::new(),
             cut_rows: Vec::new(),
@@ -785,13 +780,6 @@ impl Workbench {
     }
 
     pub fn close(&mut self) {
-        if self.transfer.connection_active() {
-            return;
-        }
-        if self.sidebar == SidebarView::Transfer {
-            self.transfer.close();
-            self.sidebar = SidebarView::Explorer;
-        }
         self.open = false;
         self.drag = Drag::None;
         self.cancel_pending_opens();
@@ -1185,7 +1173,6 @@ impl Workbench {
         self.styles = styles;
         self.theme_generation += 1;
         self.editor.set_theme_generation(self.theme_generation);
-        self.transfer.set_theme_generation(self.theme_generation);
     }
 
     pub fn set_scrollbars(&mut self, scrollbars: bool) {
@@ -1210,9 +1197,7 @@ impl Workbench {
     /// Whether a background worker owes an answer, so the host knows to look
     /// again rather than sleeping until the next key.
     pub fn is_busy(&self) -> bool {
-        self.transfer.connection_active()
-            || self.backend_busy()
-            || self.remote_ops.running().is_some()
+        self.backend_busy() || self.remote_ops.running().is_some()
     }
 
     /// Whether a diff on screen still waits for its syntax rows. Apart from
@@ -1243,35 +1228,6 @@ impl Workbench {
 
     pub fn blocks_workspace_change(&self) -> bool {
         self.editor.tabs().iter().any(Tab::is_dirty) || self.is_busy()
-    }
-
-    pub fn blocks_transfer_start(&self) -> bool {
-        self.editor.tabs().iter().any(Tab::is_dirty)
-            || self.backend_busy()
-            || self.transfer.lease_active()
-    }
-
-    pub fn refresh_after_transfer(&mut self) {
-        if self.remote_backend.is_some() {
-            self.invalidate_remote(None);
-            self.refresh_remote_tree();
-            self.refresh_remote_scm();
-            self.reload_remote_targets();
-        } else {
-            self.tree.reload();
-            self.scm.refresh();
-        }
-        for tab in self.editor.tabs_mut() {
-            if tab.path.local().is_some()
-                && tab.is_file()
-                && tab.is_editable()
-                && tab.reload_from_disk().is_err()
-            {
-                tab.conflict = true;
-            }
-        }
-        self.palette.invalidate();
-        self.apply_marks();
     }
 
     /// Drains whatever the background workers have produced. Reports whether
@@ -2060,11 +2016,7 @@ impl Workbench {
     /// rather than flashed: reopening is a convenience, and the reader did not
     /// ask for them now.
     pub fn restore(&mut self, layout: Layout) {
-        self.sidebar = if layout.sidebar == SidebarView::Transfer {
-            SidebarView::Explorer
-        } else {
-            layout.sidebar
-        };
+        self.sidebar = layout.sidebar;
         self.sidebar_collapsed = layout.sidebar_collapsed;
         self.set_sidebar_width(layout.sidebar_width);
         self.show_hidden = layout.show_hidden;
@@ -2093,9 +2045,6 @@ impl Workbench {
     }
 
     pub fn text_input_active(&self) -> bool {
-        if self.transfer_input_active() {
-            return self.open && self.transfer.text_input_active();
-        }
         if !self.open {
             return false;
         }
@@ -2121,10 +2070,6 @@ impl Workbench {
     }
 
     pub fn handle_text(&mut self, text: &str, paste: bool) -> bool {
-        if self.transfer_input_active() {
-            self.transfer.handle_text(text, paste);
-            return true;
-        }
         if let Some(field) = self.focused_field() {
             let text = match field {
                 FocusedField::Goto => {
@@ -2182,18 +2127,6 @@ impl Workbench {
     pub fn handle_mouse(&mut self, event: MouseEvent) -> WorkbenchAction {
         if event.kind == MouseEventKind::Down(MouseButton::Left) {
             self.drag = Drag::None;
-        }
-        if self.transfer_input_active()
-            && event.kind == MouseEventKind::Down(MouseButton::Left)
-            && let Some((_, view)) = self
-                .switcher
-                .iter()
-                .find(|(rect, _)| rect.contains((event.column, event.row).into()))
-        {
-            return self.transfer_switch(*view);
-        }
-        if self.transfer_input_active() {
-            return self.transfer_mouse(event);
         }
         let at = (event.column, event.row);
         // The panel is anchored to a cell, so what could move the cell out from
@@ -2341,10 +2274,6 @@ impl Workbench {
     /// configured scroll size, so this is its own entry point rather than a
     /// [`MouseEvent`] the caller has to build.
     pub fn scroll(&mut self, column: u16, row: u16, delta: isize) {
-        if self.transfer_input_active() {
-            self.transfer.scroll(delta);
-            return;
-        }
         if self.menu.is_none()
             && self.confirm.is_none()
             && self.focused_field().is_none()
@@ -2390,7 +2319,7 @@ impl Workbench {
                     }
                 }
                 SidebarView::Search => self.search.scroll_by(delta, self.sidebar_rows()),
-                SidebarView::SourceControl | SidebarView::Transfer => {}
+                SidebarView::SourceControl => {}
             }
         } else if self.panes.text.contains(at.into()) {
             let text = self.panes.text;
@@ -2469,7 +2398,7 @@ impl Workbench {
                 .iter()
                 .find(|(rect, _)| rect.contains(position))
             {
-                return self.transfer_switch(*view);
+                return self.switch_view(*view);
             } else if self.header_button().is_some_and(|label| {
                 view::button_at(
                     at.0,
@@ -2528,7 +2457,7 @@ impl Workbench {
     /// prompt that key opened.
     fn press_hint(&mut self, bind: keys::Bind) -> WorkbenchAction {
         if !self
-            .offered_hints()
+            .status_hints()
             .iter()
             .any(|(offered, _)| *offered == bind)
         {
@@ -3339,11 +3268,15 @@ impl Workbench {
         self.hovering(rect).map(|at| (at.1 - rect.y) as usize)
     }
 
+    fn switch_view(&mut self, view: SidebarView) -> WorkbenchAction {
+        self.sidebar = view;
+        self.focus = Focus::Sidebar;
+        self.sidebar_collapsed = false;
+        WorkbenchAction::Consumed
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> WorkbenchAction {
         self.drag = Drag::None;
-        if self.transfer_input_active() {
-            return self.transfer_key(key);
-        }
         // Everything else here consumes, because a full-screen takeover that
         // leaked keys to the hidden composer would type into it. Copy is one
         // exception: with nothing selected there is nothing to take, and the
@@ -3477,13 +3410,12 @@ impl Workbench {
             (keys::VIEW_EXPLORER, SidebarView::Explorer),
             (keys::VIEW_SOURCE_CONTROL, SidebarView::SourceControl),
             (keys::VIEW_SEARCH, SidebarView::Search),
-            (keys::VIEW_TRANSFER, SidebarView::Transfer),
         ] {
             if bind.matches(key) {
                 if view != SidebarView::Search {
                     self.cancel_remote_search();
                 }
-                return self.transfer_switch(view);
+                return self.switch_view(view);
             }
         }
         for (bind, step) in [
@@ -3500,9 +3432,6 @@ impl Workbench {
             if self.sidebar_collapsed {
                 self.focus = Focus::Editor;
             }
-            return WorkbenchAction::Consumed;
-        }
-        if self.transfer_input_active() {
             return WorkbenchAction::Consumed;
         }
         if keys::SEND_TO_COMPOSER.matches(key) {
@@ -3546,7 +3475,6 @@ impl Workbench {
                 SidebarView::SourceControl => self.scm_leader(key),
                 SidebarView::Search => self.search_leader(key),
                 SidebarView::Explorer => self.explorer_leader(key),
-                SidebarView::Transfer => false,
             };
         match claimed {
             true => WorkbenchAction::Consumed,
@@ -3962,7 +3890,6 @@ impl Workbench {
             SidebarView::Explorer => return self.explorer_key(key),
             SidebarView::SourceControl => self.source_control_key(key),
             SidebarView::Search => return self.search_key(key),
-            SidebarView::Transfer => return self.transfer.key(key),
         }
         WorkbenchAction::Consumed
     }
@@ -4564,7 +4491,7 @@ impl Workbench {
     }
 
     /// Hands each landed syntax diff to the tab still waiting for it, in the
-    /// editor or the transfer panel. A tab that was closed or now shows
+    /// editor. A tab that was closed or now shows
     /// something else waits for none, and the rows are dropped.
     fn land_syntax_diffs(&mut self) -> bool {
         let mut changed = false;
@@ -4573,7 +4500,6 @@ impl Workbench {
                 .editor
                 .tabs_mut()
                 .iter_mut()
-                .chain(self.transfer.diff_tab_mut())
                 .find(|tab| tab.awaits_diff(landed.token))
             {
                 match landed.rows {
@@ -5278,7 +5204,7 @@ impl Workbench {
         match self.sidebar {
             SidebarView::Explorer => self.section_tree_mut(self.explorer.active()).collapse_all(),
             SidebarView::SourceControl => self.scm.toggle_flat(),
-            SidebarView::Search | SidebarView::Transfer => {}
+            SidebarView::Search => {}
         }
     }
 
@@ -6548,7 +6474,7 @@ mod tests {
                 });
                 workbench.scm.set_collapsed(Section::Graph, false);
             }
-            SidebarView::Explorer | SidebarView::Transfer => {}
+            SidebarView::Explorer => {}
         }
         workbench.focus = Focus::Editor;
         (dir, workbench)
@@ -6558,7 +6484,7 @@ mod tests {
         match workbench.sidebar {
             SidebarView::Explorer => (workbench.tree.selected_index(), workbench.tree.scroll()),
             SidebarView::Search => (workbench.search.selected_index(), workbench.search.scroll()),
-            SidebarView::SourceControl | SidebarView::Transfer => unreachable!(),
+            SidebarView::SourceControl => unreachable!(),
         }
     }
 
@@ -13138,7 +13064,7 @@ mod tests {
 
         open(&mut workbench);
 
-        assert_eq!(workbench.offered_hints(), expected, "{WRONG_HINT}");
+        assert_eq!(workbench.status_hints(), expected, "{WRONG_HINT}");
     }
 
     #[test]

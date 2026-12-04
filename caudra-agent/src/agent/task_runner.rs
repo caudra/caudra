@@ -654,8 +654,8 @@ pub struct TaskHostContext {
     pub secrets: Option<SessionSecrets>,
     pub workspace_session: Option<WorkspaceSession>,
     pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
-    /// The directory Caudra itself runs in. Set only in a sandbox session,
-    /// where `{cwd}` names a path inside the VM and this one does not.
+    /// The directory Caudra itself runs in. Set only in a remote Workcell
+    /// session, where `{cwd}` names a path on the remote host and this one does not.
     pub host_cwd: Option<PathBuf>,
     pub local_documents: Option<Arc<LocalDocumentStore>>,
     pub task_environment: Vars,

@@ -908,7 +908,6 @@ mod tests {
     use caudra_storage::background::{
         BackgroundLookup, JobOwner, StoredTranscript, TaskRecord, TranscriptWrite,
     };
-    use caudra_storage::id::SandboxId;
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::sessions::{
         RuntimeRetry, SessionDatabase, StoredMode, StoredPlanTarget, StoredSubagent,
@@ -954,7 +953,7 @@ mod tests {
     const NESTED_ARTIFACT: &str = "nested artifact";
     const OUTPUT_ID: &str = "calm-blue-wren";
     const PROFILE: &str = "review";
-    const SANDBOX_ANCHOR: &str = "https://sandbox.test";
+    const REMOTE_ANCHOR: &str = "https://workcell.test";
 
     fn storage(temp: &TempDir) -> StateDir {
         StateDir::from_path(temp.path().join("state"))
@@ -1646,25 +1645,21 @@ mod tests {
     }
 
     #[test_case(false; "fork_to_local")]
-    #[test_case(true; "fork_to_explicit_sandbox")]
+    #[test_case(true; "fork_to_explicit_remote")]
     fn fork_rebinds_without_source_grants_or_plan(remote_target: bool) {
         let directory = TempDir::new().unwrap();
         let storage = storage(&directory);
-        let local = StoredWorkspaceBinding::local_from_cwd("/source");
-        let remote = serde_json::from_str::<StoredWorkspaceBinding>(
-            &serde_json::to_string(&local)
-                .unwrap()
-                .replace(local.trust_anchor().as_str(), SANDBOX_ANCHOR),
-        )
-        .unwrap();
-        let mut source = StoredSession::new_with_workspace(
-            MODEL_SPEC,
-            "/source",
-            remote
-                .clone()
-                .with_sandbox_record(SandboxId::generate())
-                .unwrap(),
-        );
+        let remote_at = |cwd: &str| {
+            let local = StoredWorkspaceBinding::local_from_cwd(cwd);
+            serde_json::from_str::<StoredWorkspaceBinding>(
+                &serde_json::to_string(&local)
+                    .unwrap()
+                    .replace(local.trust_anchor().as_str(), REMOTE_ANCHOR),
+            )
+            .unwrap()
+        };
+        let mut source =
+            StoredSession::new_with_workspace(MODEL_SPEC, "/source", remote_at("/source"));
         source.meta.structured_permission_rules = vec![stored_structured_rule()];
         source.meta.permission_mode = Some(PermissionMode::Yolo);
         source.meta.mode = Some(StoredMode::Plan);
@@ -1678,8 +1673,7 @@ mod tests {
         });
         source
             .replace_messages(History::new(vec![Message::user(FORK_HISTORY.into())]).into_items());
-        let binding =
-            remote_target.then(|| remote.with_sandbox_record(SandboxId::generate()).unwrap());
+        let binding = remote_target.then(|| remote_at("/target"));
         let target_id = SessionRef::generate();
         let cwd = if remote_target {
             "."

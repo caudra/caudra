@@ -1923,8 +1923,9 @@ mod tests {
         undrawn_terminal,
     };
     use crate::event_loop::{
-        CWD_BUSY_ERR, EventLoop, GeneratedTitle, Handoff, PendingRelocation, RemovalProgress,
-        SessionRuntime, SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake, canonical_cwd,
+        CWD_BUSY_ERR, EventLoop, GeneratedTitle, Handoff, Landing, PendingRelocation,
+        RemovalProgress, SessionRuntime, SessionTransition, SpawnCtx, WORKSPACE_UNSETTLED, Wake,
+        canonical_cwd,
     };
     use crate::loading_screen::LoadProgress;
     #[cfg(unix)]
@@ -4031,54 +4032,21 @@ mod tests {
         event_loop.sessions.remove(0).handles.cancel();
     }
 
-    #[test]
-    fn a_sandbox_transition_saves_a_tab_through_the_runtime_writing_it() {
-        let (runtime, ctx, _, _) = tripwired_tab();
-        let (stored, watchdog) = release_after(ctx.storage_writer.pause());
-        let reload = tab_roots_only(Path::new(&runtime.app.state.session.cwd));
-        let mut terminal = undrawn_terminal();
-        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
-
-        let refused = sandbox_refusal(&mut event_loop);
-        let _ = stored.send(());
-
-        assert!(!watchdog.join().unwrap(), "{TAB_SAVED_ITSELF}");
-        assert_eq!(refused, None);
-        event_loop.sessions.remove(0).handles.cancel();
-    }
-
-    /// Why the loop refused a sandbox transition, once the saves it waits on landed.
-    fn sandbox_refusal(event_loop: &mut EventLoop<'_>) -> Option<String> {
-        let deadline = Instant::now() + REPLY_DEADLINE;
-        loop {
-            match event_loop.sandbox_gate(true) {
-                Ok(None) => assert!(Instant::now() < deadline, "{TAB_SAVES_NEVER_LANDED}"),
-                gated => return gated.err(),
-            }
-            if let Some(wake) = event_loop.next_wake(SAVE_POLL) {
-                event_loop.handle_wake(wake).unwrap();
-            }
-        }
-    }
-
     /// What a tab asks that waits on the tab's save first.
     #[cfg(unix)]
     #[derive(Debug, Clone, Copy)]
     enum SavedFirst {
         Relocation,
-        Sandbox,
         LocalCd,
         Exit,
     }
 
     /// R-6SAVE: only the tab that opened a session saves its client state, so a joined tab
-    /// answers its own save at once, and a relocation, a sandbox change, a local cd and an
+    /// answers its own save at once, and a relocation, a local cd and an
     /// exit each go through on it as on a tab that holds the session's slot.
     #[cfg(unix)]
     #[test_case(SavedFirst::Relocation, false ; "relocation_in_place")]
     #[test_case(SavedFirst::Relocation, true ; "relocation_joined")]
-    #[test_case(SavedFirst::Sandbox, false ; "sandbox_in_place")]
-    #[test_case(SavedFirst::Sandbox, true ; "sandbox_joined")]
     #[test_case(SavedFirst::LocalCd, false ; "local_cd_in_place")]
     #[test_case(SavedFirst::LocalCd, true ; "local_cd_joined")]
     #[test_case(SavedFirst::Exit, false ; "exit_in_place")]
@@ -4105,7 +4073,6 @@ mod tests {
                 assert!(event_loop.relocation.is_some(), "{flashed:?}");
                 event_loop.relocation = None;
             }
-            SavedFirst::Sandbox => assert_eq!(sandbox_refusal(&mut event_loop), None),
             SavedFirst::LocalCd => {
                 let cwd = canonical_cwd(destination.path()).unwrap();
                 assert!(event_loop.change_working_directory_now(0, cwd.clone()));
@@ -4242,8 +4209,7 @@ mod tests {
         let mut terminal = undrawn_terminal();
         let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
 
-        let gated = event_loop.sandbox_gate(true);
-        let waited = matches!(gated, Ok(None));
+        let waited = matches!(event_loop.tabs_stored(), Landing::Waiting);
         for _ in 0..2 {
             let _ = event_loop.tick();
         }

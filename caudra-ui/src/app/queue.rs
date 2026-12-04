@@ -38,7 +38,6 @@ use crate::components::queue_actions::QueueLanes;
 use crate::components::queue_panel::{QueueEntry, set_movement_flags};
 use crate::components::{DisplayMessage, DisplayRole};
 use crate::input_document::InputDraft;
-use crate::sandbox::NetworkGate;
 use crate::theme;
 
 pub(crate) use crate::agent::shared_queue::QueuedMessage;
@@ -1707,20 +1706,12 @@ impl App {
     /// refuses only a goal: a controller's prompt queues behind the choice.
     pub(crate) fn submission_refusal(&self) -> SubmissionRefusal {
         let choosing = Arc::clone(&self.plan_choice_pending);
-        let sandbox = self
-            .state
-            .session
-            .workspace_binding()
-            .and_then(|binding| binding.sandbox_record());
-        let gate = Arc::clone(&self.sandbox_live.network_gate);
         let stop_latch = Arc::clone(&self.background_delivery.stop_latch);
         Arc::new(move |submitting| {
             if submitting == Submitting::Goal && choosing.load(Ordering::Relaxed) {
                 return Some(MODE_DECISION_PENDING);
             }
-            stop_latch
-                .refusal()
-                .or_else(|| sandbox.and_then(|id| NetworkGate::shared_blocker(&gate, id)))
+            stop_latch.refusal()
         })
     }
 
@@ -1752,9 +1743,6 @@ impl App {
         }
         if let Some(error) = self.background_delivery.stop_latch.refusal() {
             return Some(error);
-        }
-        if let Some(reason) = self.sandbox_network_dispatch_blocker() {
-            return Some(reason);
         }
         if input.is_blank() && !input.resume {
             return Some(EMPTY_PROMPT_ERR);
@@ -2619,9 +2607,6 @@ impl App {
     pub(crate) fn check_run_admission(&self) -> Result<(), String> {
         if self.being_removed {
             return Err(BEING_REMOVED.into());
-        }
-        if let Some(reason) = self.sandbox_network_dispatch_blocker() {
-            return Err(reason.into());
         }
         if self.cancelling_run.is_some() {
             return Err(super::REVERT_BUSY_MSG.into());

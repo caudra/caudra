@@ -21,20 +21,12 @@ const MASK_EDGE_CHARS: usize = 4;
 const MASK_SHORT_CHARS: usize = 8;
 const VIA_PREFIX: &str = "via ";
 
-/// How turning a forwarded row off rewrites the pass list.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Unforward {
-    /// Drops the row's own exact entry.
-    Exact,
-    /// Replaces `*` with every other forwarded name.
-    Everything,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RowAction {
     None,
     Forward,
-    Unforward(Unforward),
+    /// Drops the row's own exact pass entry.
+    Unforward,
     SetEntry,
     Pattern(String),
     /// A secret by name; its value never reaches a row.
@@ -121,7 +113,7 @@ impl EnvRow {
     }
 
     pub(super) fn toggleable(&self) -> bool {
-        matches!(self.action, RowAction::Forward | RowAction::Unforward(_))
+        matches!(self.action, RowAction::Forward | RowAction::Unforward)
     }
 
     pub(super) fn revealable(&self) -> bool {

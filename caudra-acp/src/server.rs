@@ -438,8 +438,8 @@ pub enum Open {
     },
     /// The tab's own `session`, stored or not yet, working in `cwd` under the `lease` the tab
     /// holds. The session starts from what the tab holds, prepared for its runtime with its
-    /// workspace resumed, never from what storage holds; a tab with a sandbox hands over the
-    /// workspace it resumed it in. The host runs it in a slot its clients see only while the
+    /// workspace resumed, never from what storage holds; a tab with a remote workspace hands
+    /// over the workspace it resumed it in. The host runs it in a slot its clients see only while the
     /// tab publishes it, and a host that serves no tabs refuses it. The session plans in the
     /// tab's `plan`, and the host never looks for a stored one.
     Attach {
@@ -502,7 +502,7 @@ impl Default for TabAutomations {
     }
 }
 
-/// The sandbox workspace a tab's session works in, in place of whatever the host resolves for
+/// The remote workspace a tab's session works in, in place of whatever the host resolves for
 /// its directory. Its parts come as one, so a session never runs with some of them from the tab
 /// and the rest from the host.
 #[derive(Clone)]
@@ -511,7 +511,7 @@ pub struct TabWorkspace {
     pub project_context: Arc<RemoteProjectContext>,
     /// What the session is stored against, naming `session`'s workspace and cursor.
     pub binding: StoredWorkspaceBinding,
-    /// The directory and platform inside the sandbox, which the session's `{cwd}` names.
+    /// The directory and platform inside the remote workspace, which the session's `{cwd}` names.
     pub environment: RemoteEnvironment,
     /// The directory Caudra itself runs in, whose instruction files the session also reads.
     pub host_cwd: PathBuf,

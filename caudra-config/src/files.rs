@@ -11,7 +11,6 @@ use crate::experimental::Feature;
 use crate::mcp::{MCP_FILE, MCP_FORMAT};
 use crate::migration::ConfigFormat;
 use crate::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
-use crate::sandbox::{SANDBOX_FILE, SANDBOX_FORMAT};
 use crate::workcell::{WORKCELL_FORMAT, WORKCELL_PROFILE_FILE};
 use crate::{ENV_FILE, PERMISSIONS_FILE, PERMISSIONS_FORMAT, PROJECT_DIR};
 
@@ -117,17 +116,6 @@ pub const WORKCELL: ConfigFile = ConfigFile {
     format: Some(&WORKCELL_FORMAT),
 };
 
-pub const SANDBOXES: ConfigFile = ConfigFile {
-    name: SANDBOX_FILE,
-    scopes: GLOBAL,
-    holds: "managed sandbox providers, networks, transfers, and profiles",
-    separate_because: "The `/sandbox` manager writes it, and it has to be a private file",
-    feature: Some(Feature::Sandboxes),
-    docs: "/docs/sandboxes/#configuration-schema",
-    example: Some(example::sandboxes::document),
-    format: Some(&SANDBOX_FORMAT),
-};
-
 pub const INIT_LUA: ConfigFile = ConfigFile {
     name: INIT_LUA_FILE,
     scopes: GLOBAL_AND_PROJECT,
@@ -167,7 +155,6 @@ pub const CONFIG_FILES: &[ConfigFile] = &[
     MCP,
     PROVIDERS,
     WORKCELL,
-    SANDBOXES,
     INIT_LUA,
     ENV,
     COMMANDS,

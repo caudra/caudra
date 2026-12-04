@@ -83,6 +83,6 @@ While the terminal UI runs, a saved edit to `[websearch]` applies at once, in ev
 
 `caudra prompt` and other headless runs, and ACP sessions, read the settings once, at startup. Restart an ACP session for an edit to apply there. See [Hot reload](/docs/configuration/#hot-reload).
 
-These settings drive the Workcell embedded in Caudra. A [remote workspace](/docs/remote-workspaces/) or [sandbox](/docs/sandboxes/) runs its own Workcell, which reads `WORKCELL_WEBSEARCH_BACKEND` and the other variables from its own environment.
+These settings drive the Workcell embedded in Caudra. A [remote workspace](/docs/remote-workspaces/) runs its own Workcell, which reads `WORKCELL_WEBSEARCH_BACKEND` and the other variables from its own environment.
 
 Every result passes through content screening like any other web output, whichever backend returned it. See [the decision engine](/docs/permissions/#decision-engine-advice).

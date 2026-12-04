@@ -1437,7 +1437,7 @@ mod tests {
         assert_eq!(journal.list_pending(&exact).unwrap().len(), 1);
     }
 
-    /// A recreated sandbox keeps its workspace identity under a new
+    /// A recreated workspace keeps its identity under a new
     /// generation. What the old one left unresolved is still reported, with
     /// the generation that recorded it, and never stands in the new one's way.
     #[test]
