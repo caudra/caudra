@@ -10,9 +10,10 @@
 //! again once it is saved. What a server is sent goes one way: a write takes
 //! it, and no answer or log carries it back.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -26,31 +27,31 @@ use caudra_agent::mcp::McpCommand;
 use caudra_agent::mcp::config::{
     McpConfigSource, McpServerStatus, OauthClientConfig, RawHttpFields, RawServerConfig,
     RawStdioFields, RawTransport, parse_server, read_config, requires_project_trust,
-    resolve_url_addresses, safe_review_command, safe_review_url, security_digest, transport_kind,
+    resolve_url_addresses, safe_review_url, security_digest, transport_kind,
 };
 use caudra_agent::mcp::file::{
     McpFile, McpFileError, OauthEdit, Secret, ServerEdit, TransportEdit,
 };
 use caudra_agent::mcp::oauth::{
-    AuthTarget, FinishError, PendingAuth, RedirectError, begin, paste_redirect_uri,
+    AuthTarget, FinishError, PendingAuth, RedirectError, begin, paste_redirect_uri, shown_issuer,
 };
 use caudra_config::PROJECT_DIR;
 use caudra_config::atomic_file::AtomicFileError;
 use caudra_config::interpolation::{holds_reference, is_whole_reference};
 use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE};
 use caudra_config::migration::MigrationError;
-use caudra_config::named_endpoint::needs_allow_http;
 use caudra_config::settings::Applies;
 use caudra_link::identity::random_id;
-use caudra_storage::StateDir;
-use caudra_storage::auth::{delete_mcp_auth, load_mcp_auth};
+use caudra_storage::auth::{McpServerName, delete_mcp_auth, load_mcp_auth};
 use caudra_storage::mcp_trust::is_project_trusted;
+use caudra_storage::{StateDir, StorageError};
 use futures_lite::future;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::runtime::Handle;
 use tokio::task;
 use tokio::time;
+use url::{Host, Url};
 
 use super::logins::Owner;
 use super::settings::{INVALID_BODY_KIND, INVALID_KIND, KEYS_HEADER, KEYS_SEPARATOR, etag};
@@ -97,8 +98,16 @@ const MAX_VALUE_BYTES: usize = 8 * 1024;
 const MAX_URL_BYTES: usize = 2 * 1024;
 /// The projects whose servers one read lists, so a node with many stays quick.
 const MAX_PROJECTS: usize = 64;
-/// The sign-ins one node holds at once.
+/// The sign-ins one node holds or begins at once.
 const MAX_SIGN_INS: usize = 8;
+/// The longest command argument a read shows.
+const MAX_SHOWN_ARGUMENT_BYTES: usize = 256;
+/// Stands in for a command argument a read does not show.
+const OMITTED: &str = "…";
+/// What a shown program or path holds besides ASCII letters and digits.
+const PLAIN_PUNCTUATION: &[u8] = b"/._-@~+";
+const HTTP_SCHEME: &str = "http";
+const HTTPS_SCHEME: &str = "https";
 /// How often held sign-ins are swept, with or without requests.
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
 const CONNECTED: &str = "connected";
@@ -128,6 +137,9 @@ const INVALID_NAME: &str =
     "Environment variable and header names must be plain names, and header values one line";
 const TOO_LARGE: &str = "This server is larger than a node takes from the web: at most 64 variables, headers or command parts, 8 KiB per value and 2 KiB per URL";
 const TOO_LARGE_KIND: &str = "too_large";
+const INVALID_URL: &str = "Send an http or https address with a host, and without a user name, password, query or fragment. A secret the address must carry goes in a reference the node writes";
+const COMMAND_REQUIRED: &str =
+    "Enter the command again. Only a server that runs one keeps its saved command";
 const REFERENCE_REFUSED: &str = "An {env:} or {file:} reference reads the node's environment or files, so only the node writes a new one. Enter the value itself, or edit mcp.toml on the node";
 const REFERENCE_REFUSED_KIND: &str = "reference_refused";
 const SECRET_REQUIRED_KIND: &str = "secret_required";
@@ -152,11 +164,23 @@ const REFERENCE_KIND: &str = "reference";
 const BEGIN_FAILED: &str = "The server's sign-in could not begin. Check its address, or sign in on the node with caudra mcp auth";
 const FINISH_FAILED: &str = "The authorization server did not accept the sign-in. Begin it again";
 const SIGN_IN_FAILED_KIND: &str = "sign_in_failed";
+const URL_HAS_CREDENTIALS: &str = "This server's address carries a user name, password or query, which a sign-in sends on to the authorization server. Sign in on the node with caudra mcp auth";
+const URL_HAS_CREDENTIALS_KIND: &str = "url_has_credentials";
+const BEGINNING: &str = "A sign-in to this server is beginning. Wait for it, then try again";
+const BEGINNING_KIND: &str = "sign_in_beginning";
+const SIGN_IN_BUSY: &str = "This server's sign-in is being renewed or saved. Try again";
+const REMOVED_SIGN_IN_BUSY: &str =
+    "The server was removed, but its sign-in is in use. Remove it again to sign it out";
+const RETRY_KIND: &str = "retry";
+const REMOVED_SIGN_IN_STAYS: &str =
+    "The server was removed, but its sign-in was not. Remove it again to sign it out";
+const PARTLY_REMOVED_KIND: &str = "partly_removed";
 const TOO_MANY: &str = "Too many MCP sign-ins are open on this node. Finish one first";
 const TOO_MANY_KIND: &str = "too_many_sign_ins";
 const UNKNOWN_SIGN_IN: &str = "No sign-in with this id is waiting here";
 const UNKNOWN_SIGN_IN_KIND: &str = "unknown_sign_in";
-const SERVER_CHANGED: &str = "The server changed since its sign-in began. Begin it again";
+const SERVER_CHANGED: &str =
+    "The server or its sign-in changed since this sign-in began. Begin it again";
 const SERVER_CHANGED_KIND: &str = "server_changed";
 const EXPIRED: &str = "The sign-in expired. Begin it again";
 const EXPIRED_KIND: &str = "expired";
@@ -179,6 +203,16 @@ struct McpReply {
     projects: Vec<ProjectListed>,
     /// Projects past [`MAX_PROJECTS`], whose servers are not listed.
     projects_omitted: usize,
+    #[serde(flatten)]
+    running: Reached,
+}
+
+/// The running sessions, and the sets of servers they hold, that a command
+/// reached or a read found.
+#[derive(Serialize, Default)]
+struct Reached {
+    sessions: usize,
+    server_sets: usize,
 }
 
 /// A server of the global file as written. A value it sends is shown only
@@ -271,20 +305,24 @@ enum Trust {
     NotRequired,
     Trusted,
     Untrusted,
+    /// Whether it is needed turns on where the server's host name resolves
+    /// when a session starts.
+    Unknown,
 }
 
 /// A server as a form sends it. Never printed: it may hold secrets. A value
 /// sent as `null` or blank keeps the one saved, only while the command or
-/// URL it goes to stays.
+/// URL it goes to stays, and a command sent as `null` keeps the saved one.
+/// `enabled` and `timeout` left out keep what is saved.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Draft {
-    #[serde(default = "enabled_by_default")]
-    enabled: bool,
+    #[serde(default)]
+    enabled: Option<bool>,
     #[serde(default)]
     timeout: Option<u64>,
-    #[serde(default)]
-    command: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    command: Option<Option<Vec<String>>>,
     #[serde(default)]
     environment: BTreeMap<String, Option<String>>,
     #[serde(default)]
@@ -313,12 +351,10 @@ struct OauthDraft {
     callback_hostname: Option<String>,
 }
 
-const fn enabled_by_default() -> bool {
-    true
-}
-
 /// A field that was sent, as `null` when it is `None`.
-fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(deserializer).map(Some)
 }
 
@@ -339,8 +375,9 @@ struct Saved {
     revision: String,
     added: bool,
     applies: Applies,
-    /// The sets of servers running sessions hold that were told to reread.
-    sessions: usize,
+    /// The running sessions told to read the file again.
+    #[serde(flatten)]
+    told: Reached,
 }
 
 #[derive(Serialize)]
@@ -348,7 +385,8 @@ struct Toggled {
     revision: String,
     enabled: bool,
     applies: Applies,
-    sessions: usize,
+    #[serde(flatten)]
+    told: Reached,
 }
 
 #[derive(Serialize)]
@@ -356,12 +394,8 @@ struct Removed {
     revision: String,
     signed_out: bool,
     applies: Applies,
-    sessions: usize,
-}
-
-#[derive(Serialize)]
-struct Told {
-    sessions: usize,
+    #[serde(flatten)]
+    told: Reached,
 }
 
 #[derive(Serialize)]
@@ -374,13 +408,15 @@ struct Begun {
 #[derive(Serialize)]
 struct SignedIn {
     sign_in: SignInState,
-    sessions: usize,
+    #[serde(flatten)]
+    told: Reached,
 }
 
 #[derive(Serialize)]
 struct SignedOut {
     signed_out: bool,
-    sessions: usize,
+    #[serde(flatten)]
+    told: Reached,
 }
 
 /// Why a request changed nothing.
@@ -389,17 +425,29 @@ enum Refusal {
     Unknown,
     NoConfigDirectory,
     Invalid(String),
+    CommandRequired,
     TooLarge,
     ReferenceRefused,
-    SecretRequired { field: &'static str, name: String },
+    SecretRequired {
+        field: &'static str,
+        name: String,
+    },
     PlainHttp,
     NotHttp,
     StaticAuthorization,
     Reference,
     BeginFailed,
+    UrlHasCredentials,
+    Beginning,
     TooMany,
     UnknownSignIn,
     ServerChanged,
+    SignInBusy,
+    /// The server left the file, but its tokens stayed: `busy` while
+    /// another holder had them.
+    RemovedSignedIn {
+        busy: bool,
+    },
     Finish(FinishError),
     File(Box<McpFileError>),
     Managing(Box<ManageRefusal>),
@@ -420,11 +468,13 @@ impl From<McpFileError> for Refusal {
 }
 
 /// One sign-in begun from a browser, waiting for its redirect. It answers
-/// only whoever began it, and only for the server and URL it began for.
+/// only whoever began it, and only for the server, URL and client it began
+/// for.
 struct SignIn {
     owner: Owner,
     server: String,
     url: String,
+    client: Option<OauthClientConfig>,
     storage: StateDir,
     pending: PendingAuth,
 }
@@ -432,6 +482,8 @@ struct SignIn {
 #[derive(Default)]
 struct Held {
     sign_ins: HashMap<String, Arc<SignIn>>,
+    /// The servers whose sign-in is beginning, each holding a place.
+    beginning: HashSet<String>,
     /// Whether a timer sweeps them, as it does while any is held.
     sweeping: bool,
 }
@@ -445,10 +497,22 @@ impl Held {
 }
 
 /// The MCP sign-ins a node holds, by an id only their owner learns, one per
-/// server at most.
+/// server at most. The one held last for a server is its current one.
 #[derive(Default)]
 pub(crate) struct McpSignIns {
     held: Arc<Mutex<Held>>,
+}
+
+/// A place held for a sign-in while it begins, given back when dropped.
+struct Beginning {
+    held: Arc<Mutex<Held>>,
+    server: String,
+}
+
+impl Drop for Beginning {
+    fn drop(&mut self) {
+        locked(&self.held).beginning.remove(&self.server);
+    }
 }
 
 fn locked(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
@@ -456,19 +520,38 @@ fn locked(held: &Mutex<Held>) -> MutexGuard<'_, Held> {
 }
 
 impl McpSignIns {
-    /// Holds `sign_in` in place of any other for its server, and sweeps on a
-    /// timer from then on while any is held.
-    fn hold(&self, sign_in: SignIn) -> Result<String, Refusal> {
+    /// Holds a place for a sign-in to `server` before it does any work: one
+    /// per server, and [`MAX_SIGN_INS`] on the node, counting those held.
+    fn begin(&self, server: &str) -> Result<Beginning, Refusal> {
         let mut held = locked(&self.held);
         held.sweep();
-        held.sign_ins
-            .retain(|_, other| other.server != sign_in.server);
-        if held.sign_ins.len() >= MAX_SIGN_INS {
+        if held.beginning.contains(server) {
+            return Err(Refusal::Beginning);
+        }
+        let others = held
+            .sign_ins
+            .values()
+            .filter(|sign_in| sign_in.server != server)
+            .count();
+        if others + held.beginning.len() >= MAX_SIGN_INS {
             return Err(Refusal::TooMany);
         }
+        held.beginning.insert(server.to_owned());
+        Ok(Beginning {
+            held: Arc::clone(&self.held),
+            server: server.to_owned(),
+        })
+    }
+
+    /// Holds `sign_in` in the place `_beginning` kept, in place of any other
+    /// for its server, and sweeps on a timer from then on while any is held.
+    fn hold(&self, _beginning: Beginning, sign_in: SignIn) -> Result<String, Refusal> {
         let id = random_id()
             .map_err(|error| Refusal::Failed(error.to_string()))?
             .to_string();
+        let mut held = locked(&self.held);
+        held.sign_ins
+            .retain(|_, other| other.server != sign_in.server);
         held.sign_ins.insert(id.clone(), Arc::new(sign_in));
         if !held.sweeping
             && let Ok(runtime) = Handle::try_current()
@@ -490,6 +573,14 @@ impl McpSignIns {
             .cloned();
         held.sweep();
         owned
+    }
+
+    /// Whether `id` is still the sign-in `server` waits for.
+    fn current(&self, id: &str, server: &str) -> bool {
+        locked(&self.held)
+            .sign_ins
+            .get(id)
+            .is_some_and(|sign_in| sign_in.server == server)
     }
 
     fn end(&self, id: &str) {
@@ -538,13 +629,16 @@ fn global_file(state: &NodeState) -> Result<PathBuf, Refusal> {
 }
 
 /// Tells every set of servers the running sessions hold `command`, and
-/// answers how many it told.
-async fn tell(state: &NodeState, command: impl Fn() -> McpCommand) -> usize {
-    let servers = state.host.mcp_servers().await;
-    for server in &servers {
-        server.send(command());
+/// answers how many sessions and sets took it.
+async fn tell(state: &NodeState, command: impl Fn() -> McpCommand) -> Reached {
+    let mut told = Reached::default();
+    for set in state.host.mcp_servers().await {
+        if set.handle.send(command()) {
+            told.sessions += set.sessions;
+            told.server_sets += 1;
+        }
     }
-    servers.len()
+    told
 }
 
 async fn read(State(state): State<Arc<NodeState>>) -> Response {
@@ -552,7 +646,7 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
         Ok(path) => path,
         Err(refusal) => return refusal.into(),
     };
-    let live = live(&state).await;
+    let (live, running) = live(&state).await;
     let (storage, projects) = (state.state_dir.clone(), Arc::clone(&state.projects));
     blocking(move || {
         let file = McpFile::load(&path)?;
@@ -581,17 +675,22 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
                 servers,
                 projects,
                 projects_omitted,
+                running,
             }),
         ))
     })
     .await
 }
 
-/// Where the running sessions stand with each server of the global file.
-async fn live(state: &NodeState) -> HashMap<String, Live> {
+/// Where the running sessions stand with each server of the global file,
+/// and how many run.
+async fn live(state: &NodeState) -> (HashMap<String, Live>, Reached) {
     let mut live: HashMap<String, Live> = HashMap::new();
-    for servers in state.host.mcp_servers().await {
-        for info in &servers.reader().load().infos {
+    let mut running = Reached::default();
+    for set in state.host.mcp_servers().await {
+        running.sessions += set.sessions;
+        running.server_sets += 1;
+        for info in &set.handle.reader().load().infos {
             if info.review.config_source != McpConfigSource::Global {
                 continue;
             }
@@ -599,10 +698,10 @@ async fn live(state: &NodeState) -> HashMap<String, Live> {
                 .entry(info.name.clone())
                 .or_default()
                 .entry(live_state(&info.status))
-                .or_default() += 1;
+                .or_default() += set.sessions;
         }
     }
-    live
+    (live, running)
 }
 
 const fn live_state(status: &McpServerStatus) -> &'static str {
@@ -639,7 +738,7 @@ fn listed(
     };
     match &server.transport {
         RawTransport::Stdio(stdio) => {
-            listed.command = Some(safe_review_command(&stdio.command));
+            listed.command = Some(command_summary(&stdio.command));
             listed.environment = entries(&stdio.environment);
         }
         RawTransport::Http(http) => {
@@ -660,6 +759,50 @@ fn listed(
         }
     }
     listed
+}
+
+/// `command` as a page shows it: the program's file name, then each argument
+/// that is plainly a flag or a path, and [`OMITTED`] for any other, which
+/// could carry a secret. Only for display: a save never takes it back.
+fn command_summary(command: &[String]) -> Vec<String> {
+    let Some((program, arguments)) = command.split_first() else {
+        return Vec::new();
+    };
+    let program = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| plain(name));
+    iter::once(program)
+        .chain(arguments.iter().map(|argument| {
+            Some(argument.as_str()).filter(|argument| flag(argument) || path(argument))
+        }))
+        .map(|shown| shown.unwrap_or(OMITTED).to_owned())
+        .collect()
+}
+
+fn plain(text: &str) -> bool {
+    text.len() <= MAX_SHOWN_ARGUMENT_BYTES
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || PLAIN_PUNCTUATION.contains(&byte))
+}
+
+/// A flag with no value, such as `-y` or `--stdio`.
+fn flag(argument: &str) -> bool {
+    argument
+        .strip_prefix("--")
+        .or_else(|| argument.strip_prefix('-'))
+        .is_some_and(|name| {
+            name.starts_with(|first: char| first.is_ascii_alphabetic())
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+/// A path or package name, such as `./server.js` or `@scope/server`.
+fn path(argument: &str) -> bool {
+    argument.contains('/') && plain(argument)
 }
 
 /// A URL as written when it is one reference, else with what could carry a
@@ -691,11 +834,16 @@ fn entries(values: &HashMap<String, String>) -> Vec<Entry> {
 }
 
 fn sign_in_state(storage: &StateDir, name: &str, url: &str) -> SignInState {
-    let stored = load_mcp_auth(storage, name, url);
+    let stored = McpServerName::new(name)
+        .ok()
+        .and_then(|name| load_mcp_auth(storage, &name, url));
     let tokens = stored.as_ref().and_then(|data| data.tokens.as_ref());
     SignInState {
         signed_in: tokens.is_some(),
-        issuer: stored.as_ref().and_then(|data| data.issuer.clone()),
+        issuer: stored
+            .as_ref()
+            .and_then(|data| data.issuer.as_deref())
+            .and_then(shown_issuer),
         expires_at_ms: tokens.map(|tokens| tokens.expires),
     }
 }
@@ -754,18 +902,27 @@ fn project_server(
     storage: &StateDir,
     root: Option<&Path>,
 ) -> ProjectServer {
-    let trust = if !requires_project_trust(&server.transport) {
+    let trusted = || {
+        root.is_some_and(|root| {
+            is_project_trusted(storage, root, name, &security_digest(server)).unwrap_or(false)
+        })
+    };
+    let trust = if requires_project_trust(&server.transport) {
+        if trusted() {
+            Trust::Trusted
+        } else {
+            Trust::Untrusted
+        }
+    } else if names_an_address(&server.transport) {
         Trust::NotRequired
-    } else if root.is_some_and(|root| {
-        is_project_trusted(storage, root, name, &security_digest(server)).unwrap_or(false)
-    }) {
+    } else if trusted() {
         Trust::Trusted
     } else {
-        Trust::Untrusted
+        Trust::Unknown
     };
     let (command, url, environment, headers) = match &server.transport {
         RawTransport::Stdio(stdio) => (
-            Some(safe_review_command(&stdio.command)),
+            Some(command_summary(&stdio.command)),
             None,
             sorted_names(&stdio.environment),
             Vec::new(),
@@ -787,6 +944,15 @@ fn project_server(
         headers,
         trust,
     }
+}
+
+/// Whether `transport` reaches a server at an IP address it names, so a
+/// session finds the trust it needs without resolving a host name.
+fn names_an_address(transport: &RawTransport) -> bool {
+    let RawTransport::Http(http) = transport else {
+        return false;
+    };
+    Url::parse(&http.url).is_ok_and(|url| matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_))))
 }
 
 fn sorted_names(values: &HashMap<String, String>) -> Vec<String> {
@@ -820,7 +986,8 @@ async fn save(
         if etag(file.revision()) != expected {
             return Err(Refusal::Stale);
         }
-        let edit = resolve(&saving, draft, file.servers()?.get(&saving))?;
+        let saved_url = || expanded_url(&path, &saving);
+        let edit = resolve(&saving, draft, file.servers()?.get(&saving), saved_url)?;
         guarded(&guard, || {
             Ok(McpFile::put(&path, file.revision(), &saving, &edit)?)
         })
@@ -830,7 +997,7 @@ async fn save(
         Ok((added, revision)) => {
             tracing::info!(server = %name, added, fields = %named.join(KEYS_SEPARATOR), "saved an MCP server for the hub");
             let revision = etag(&revision);
-            let sessions = tell(&state, || McpCommand::Reread).await;
+            let told = tell(&state, || McpCommand::Reread).await;
             let status = if added {
                 StatusCode::CREATED
             } else {
@@ -844,7 +1011,7 @@ async fn save(
                         revision,
                         added,
                         applies: Applies::Now,
-                        sessions,
+                        told,
                     }),
                 ),
             )
@@ -858,7 +1025,7 @@ impl Draft {
     /// The fields the draft names, for the audit.
     fn fields(&self) -> Vec<&'static str> {
         let named = [
-            (ENABLED_FIELD, true),
+            (ENABLED_FIELD, self.enabled.is_some()),
             (TIMEOUT_FIELD, self.timeout.is_some()),
             (COMMAND_FIELD, self.command.is_some()),
             (ENVIRONMENT_FIELD, !self.environment.is_empty()),
@@ -880,7 +1047,7 @@ impl Draft {
                     .iter()
                     .any(|(name, value)| long(name) || value.as_deref().is_some_and(long))
         };
-        self.command.as_ref().is_some_and(|command| {
+        self.command.iter().flatten().any(|command| {
             command.len() > MAX_COMMAND_PARTS || command.iter().any(|part| long(part))
         }) || self
             .url
@@ -901,13 +1068,14 @@ impl Draft {
     }
 }
 
-/// The edit `draft` asks of `name`, whose saved definition is `existing`:
-/// a value kept goes only where it went before, and only the node writes a
-/// new reference.
+/// The edit `draft` asks of `name`, whose saved definition is `existing`
+/// and whose saved URL expands as `saved_url` answers: a value kept goes
+/// only where it went before, and only the node writes a new reference.
 fn resolve(
     name: &str,
     draft: Draft,
     existing: Option<&RawServerConfig>,
+    saved_url: impl FnOnce() -> Option<String>,
 ) -> Result<ServerEdit, Refusal> {
     if draft.too_large() {
         return Err(Refusal::TooLarge);
@@ -927,10 +1095,15 @@ fn resolve(
             if !headers.is_empty() || oauth.is_some() {
                 return Err(Refusal::Invalid(HEADERS_FOR_HTTP.to_owned()));
             }
-            let saved = existing.and_then(|server| match &server.transport {
-                RawTransport::Stdio(stdio) => Some(stdio).filter(|stdio| stdio.command == command),
+            let saved_stdio = existing.and_then(|server| match &server.transport {
+                RawTransport::Stdio(stdio) => Some(stdio),
                 RawTransport::Http(_) => None,
             });
+            let command = match command {
+                Some(command) => command,
+                None => saved_stdio.ok_or(Refusal::CommandRequired)?.command.clone(),
+            };
+            let saved = saved_stdio.filter(|stdio| stdio.command == command);
             if saved.is_none() && command.iter().any(|part| holds_reference(part)) {
                 return Err(Refusal::ReferenceRefused);
             }
@@ -958,11 +1131,12 @@ fn resolve(
                 RawTransport::Http(http) => Some(http).filter(|http| http.url == url),
                 RawTransport::Stdio(_) => None,
             });
-            if saved.is_none() && holds_reference(&url) {
-                return Err(Refusal::ReferenceRefused);
-            }
-            if needs_allow_http(&url) && !allow_http {
-                return Err(Refusal::PlainHttp);
+            match (holds_reference(&url), saved) {
+                (true, None) => return Err(Refusal::ReferenceRefused),
+                (true, Some(_)) => {
+                    destination(&saved_url().ok_or(Refusal::Reference)?, allow_http, false)?;
+                }
+                (false, _) => destination(&url, allow_http, true)?,
             }
             if headers.iter().any(|(name, value)| {
                 HeaderName::from_bytes(name.as_bytes()).is_err()
@@ -983,13 +1157,57 @@ fn resolve(
         _ => return Err(Refusal::Invalid(COMMAND_OR_URL.to_owned())),
     };
     let edit = ServerEdit {
-        enabled,
-        timeout,
+        enabled: enabled
+            .or(existing.map(|server| server.enabled))
+            .unwrap_or(true),
+        timeout: timeout.or_else(|| {
+            existing
+                .map(|server| server.timeout)
+                .filter(|&timeout| timeout != DEFAULT_TIMEOUT_MS)
+        }),
         transport,
     };
     parse_server(name.to_owned(), checked(&edit))
         .map_err(|error| Refusal::Invalid(error.to_string()))?;
     Ok(edit)
+}
+
+/// Checks where a server's requests go before a save names it: an http or
+/// https URL with a host, and plain HTTP to a host past loopback only with
+/// `allow_http`. One `from_web` also carries no user info, query or
+/// fragment, which would put a secret in the file unseen.
+fn destination(url: &str, allow_http: bool, from_web: bool) -> Result<(), Refusal> {
+    let invalid = || Refusal::Invalid(INVALID_URL.to_owned());
+    let parsed = Url::parse(url).map_err(|_| invalid())?;
+    let carries = !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some();
+    if !matches!(parsed.scheme(), HTTP_SCHEME | HTTPS_SCHEME)
+        || parsed.host().is_none()
+        || (from_web && carries)
+    {
+        return Err(invalid());
+    }
+    let loopback = match parsed.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        _ => false,
+    };
+    if parsed.scheme() == HTTP_SCHEME && !loopback && !allow_http {
+        return Err(Refusal::PlainHttp);
+    }
+    Ok(())
+}
+
+/// The URL of the server `name` of the global file at `path`, its
+/// references expanded.
+fn expanded_url(path: &Path, name: &str) -> Option<String> {
+    let mut config = read_config(path, McpConfigSource::Global).ok().flatten()?;
+    match config.mcp.remove(name)?.transport {
+        RawTransport::Http(http) => Some(http.url),
+        RawTransport::Stdio(_) => None,
+    }
 }
 
 /// `drafted` as the file writes it: a value sent replaces the saved one, and
@@ -1145,14 +1363,14 @@ async fn toggle(
         Ok(revision) => {
             tracing::info!(server = %name, enabled, "turned an MCP server on or off for the hub");
             let revision = etag(&revision);
-            let sessions = tell(&state, || McpCommand::Reread).await;
+            let told = tell(&state, || McpCommand::Reread).await;
             with_etag(
                 &revision.clone(),
                 Json(Toggled {
                     revision,
                     enabled,
                     applies: Applies::Now,
-                    sessions,
+                    told,
                 }),
             )
         }
@@ -1161,7 +1379,8 @@ async fn toggle(
     with_keys(response, &[ENABLED_FIELD])
 }
 
-/// Removes the server, and the tokens it signed in with.
+/// Removes the server, and the tokens it signed in with. Once the server
+/// is gone, removing it again removes tokens that stayed.
 async fn remove(
     State(state): State<Arc<NodeState>>,
     Extension(guard): Extension<ManageGuard>,
@@ -1176,39 +1395,64 @@ async fn remove(
         Ok(path) => path,
         Err(refusal) => return refusal.into(),
     };
-    let (removing, storage) = (name.clone(), state.state_dir.clone());
+    let (removing, removing_state) = (name.clone(), Arc::clone(&state));
     let removed = task::spawn_blocking(move || {
         let file = McpFile::load(&path)?;
         if etag(file.revision()) != expected {
             return Err(Refusal::Stale);
         }
+        let stored = McpServerName::new(&removing).map_err(|_| Refusal::Unknown)?;
+        let configured = file.servers()?.contains_key(&removing);
         guarded(&guard, || {
-            let revision = McpFile::remove(&path, file.revision(), &removing)?;
-            let signed_out = delete_mcp_auth(&storage, &removing).unwrap_or_else(|error| {
-                tracing::warn!(server = %removing, %error, "a removed MCP server's tokens stay");
-                false
-            });
-            Ok((revision, signed_out))
+            let revision = if configured {
+                etag(&McpFile::remove(&path, file.revision(), &removing)?)
+            } else {
+                etag(file.revision())
+            };
+            removing_state.mcp_sign_ins.end_server(&removing);
+            let signed_out = delete_mcp_auth(&removing_state.state_dir, &stored);
+            Ok((configured, revision, signed_out))
         })
     })
     .await;
-    match settled(removed) {
-        Ok((revision, signed_out)) => {
-            state.mcp_sign_ins.end_server(&name);
-            tracing::info!(server = %name, signed_out, "removed an MCP server for the hub");
-            let revision = etag(&revision);
-            let sessions = tell(&state, || McpCommand::Reread).await;
-            with_etag(
-                &revision.clone(),
-                Json(Removed {
-                    revision,
-                    signed_out,
-                    applies: Applies::Now,
-                    sessions,
-                }),
-            )
+    let (configured, revision, signed_out) = match settled(removed) {
+        Ok(removed) => removed,
+        Err(refusal) => return refusal.into(),
+    };
+    let told = if configured {
+        tell(&state, || McpCommand::Reread).await
+    } else {
+        Reached::default()
+    };
+    let signed_out = match signed_out {
+        Ok(signed_out) => signed_out,
+        Err(error) if configured => {
+            tracing::warn!(server = %name, %error, "a removed MCP server's tokens stay");
+            let busy = matches!(error, StorageError::McpAuthBusy);
+            return with_etag(&revision, Response::from(Refusal::RemovedSignedIn { busy }));
         }
-        Err(refusal) => refusal.into(),
+        Err(error) => return token_refusal(error).into(),
+    };
+    if !configured && !signed_out {
+        return Refusal::Unknown.into();
+    }
+    tracing::info!(server = %name, configured, signed_out, "removed an MCP server for the hub");
+    with_etag(
+        &revision.clone(),
+        Json(Removed {
+            revision,
+            signed_out,
+            applies: Applies::Now,
+            told,
+        }),
+    )
+}
+
+/// Why tokens stayed: another holder had them, or they did not go.
+fn token_refusal(error: StorageError) -> Refusal {
+    match error {
+        StorageError::McpAuthBusy => Refusal::SignInBusy,
+        error => Refusal::Failed(error.to_string()),
     }
 }
 
@@ -1234,12 +1478,12 @@ async fn reconnect(
     if let Err(refusal) = settled(known) {
         return refusal.into();
     }
-    let sessions = tell(&state, || McpCommand::Reconnect {
+    let told = tell(&state, || McpCommand::Reconnect {
         server: name.clone(),
     })
     .await;
-    tracing::info!(server = %name, sessions, "reconnected an MCP server for the hub");
-    Json(Told { sessions }).into_response()
+    tracing::info!(server = %name, sessions = told.sessions, "reconnected an MCP server for the hub");
+    Json(told).into_response()
 }
 
 /// The server `name` of the global file at `path` with its references
@@ -1279,23 +1523,33 @@ async fn begin_sign_in(
         Ok(path) => path,
         Err(refusal) => return refusal.into(),
     };
+    let beginning = match state.mcp_sign_ins.begin(&name) {
+        Ok(beginning) => beginning,
+        Err(refusal) => return refusal.into(),
+    };
     let storage = state.state_dir.clone();
     let server = name.clone();
     let begun = task::spawn_blocking(move || {
-        let (url, static_client) = sign_in_target(&path, &server)?;
-        let redirect_uri = paste_redirect_uri(static_client.as_ref());
+        let (url, client) = sign_in_target(&path, &server)?;
+        if Url::parse(&url).is_ok_and(|url| {
+            !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+        }) {
+            return Err(Refusal::UrlHasCredentials);
+        }
         let target = AuthTarget {
             name: server.clone(),
             addresses: resolve_url_addresses(&url).ok(),
             url: url.clone(),
-            static_client,
+            static_client: client.clone(),
         };
+        let redirect_uri = paste_redirect_uri(client.as_ref());
         let pending = future::block_on(begin(target, None, redirect_uri, &storage))
             .map_err(|_| Refusal::BeginFailed)?;
         Ok(SignIn {
             owner: Owner::of(&principal),
             server,
             url,
+            client,
             storage,
             pending,
         })
@@ -1312,7 +1566,7 @@ async fn begin_sign_in(
     };
     let authorize_url = sign_in.pending.authorize_url().to_owned();
     let redirect_uri = sign_in.pending.redirect_uri().to_owned();
-    match state.mcp_sign_ins.hold(sign_in) {
+    match state.mcp_sign_ins.hold(beginning, sign_in) {
         Ok(flow) => {
             tracing::info!(server = %name, "an MCP sign-in began");
             let begun = Begun {
@@ -1326,9 +1580,10 @@ async fn begin_sign_in(
     }
 }
 
-/// Finishes the sign-in with the redirect the person pasted, once the server
-/// still has the URL it began for, and has the running sessions connect
-/// with the tokens.
+/// Finishes the sign-in with the redirect the person pasted, and has the
+/// running sessions connect with the tokens. They are stored only while
+/// the sign-in is still the server's current one and the server keeps the
+/// URL and client it began for, checked under the server's token lock.
 async fn finish_sign_in(
     State(state): State<Arc<NodeState>>,
     Extension(principal): Extension<Principal>,
@@ -1349,16 +1604,27 @@ async fn finish_sign_in(
         Ok(path) => path,
         Err(refusal) => return refusal.into(),
     };
-    let finishing = Arc::clone(&sign_in);
+    let (finishing, finishing_state, finishing_flow) =
+        (Arc::clone(&sign_in), Arc::clone(&state), flow.clone());
     let finished = task::spawn_blocking(move || {
-        let current = sign_in_target(&path, &finishing.server).map(|(url, _)| url);
-        if current.ok().as_deref() != Some(finishing.url.as_str()) {
+        let current = || {
+            finishing_state
+                .mcp_sign_ins
+                .current(&finishing_flow, &finishing.server)
+                && sign_in_target(&path, &finishing.server)
+                    .is_ok_and(|(url, client)| url == finishing.url && client == finishing.client)
+        };
+        if !current() {
             return Err(Refusal::ServerChanged);
         }
         guarded(&guard, || {
-            future::block_on(finishing.pending.finish(&redirect_url, &finishing.storage))
-                .map(drop)
-                .map_err(Refusal::Finish)
+            future::block_on(
+                finishing
+                    .pending
+                    .finish(&redirect_url, &finishing.storage, &current),
+            )
+            .map(drop)
+            .map_err(Refusal::Finish)
         })?;
         Ok(sign_in_state(
             &finishing.storage,
@@ -1371,18 +1637,21 @@ async fn finish_sign_in(
         Ok(signed_in) => {
             state.mcp_sign_ins.end(&flow);
             tracing::info!(server = %name, "an MCP sign-in finished");
-            let sessions = tell(&state, || McpCommand::Reconnect {
+            let told = tell(&state, || McpCommand::Reconnect {
                 server: name.clone(),
             })
             .await;
             Json(SignedIn {
                 sign_in: signed_in,
-                sessions,
+                told,
             })
             .into_response()
         }
         Err(refusal) => {
-            if matches!(refusal, Refusal::Finish(FinishError::Expired)) {
+            if matches!(
+                refusal,
+                Refusal::Finish(FinishError::Expired | FinishError::Superseded)
+            ) {
                 state.mcp_sign_ins.end(&flow);
             }
             tracing::info!(server = %name, kind = refusal.kind(), "an MCP sign-in did not finish");
@@ -1391,33 +1660,38 @@ async fn finish_sign_in(
     }
 }
 
-/// Removes the tokens the node holds for the server, and has the running
-/// sessions connect without them.
+/// Removes the tokens the node holds for a server of its global file, and
+/// has the running sessions connect without them. A sign-in still waiting
+/// for the server ends first, so none stores tokens after.
 async fn sign_out(
     State(state): State<Arc<NodeState>>,
     Extension(guard): Extension<ManageGuard>,
     Segments(name): Segments<String>,
 ) -> Response {
-    let (storage, server) = (state.state_dir.clone(), name.clone());
+    let path = match global_file(&state) {
+        Ok(path) => path,
+        Err(refusal) => return refusal.into(),
+    };
+    let (server, signing_out) = (name.clone(), Arc::clone(&state));
     let signed_out = task::spawn_blocking(move || {
+        let stored = McpServerName::new(&server).map_err(|_| Refusal::Unknown)?;
+        if !McpFile::load(&path)?.servers()?.contains_key(&server) {
+            return Err(Refusal::Unknown);
+        }
         guarded(&guard, || {
-            delete_mcp_auth(&storage, &server).map_err(|error| Refusal::Failed(error.to_string()))
+            signing_out.mcp_sign_ins.end_server(&server);
+            delete_mcp_auth(&signing_out.state_dir, &stored).map_err(token_refusal)
         })
     })
     .await;
     match settled(signed_out) {
         Ok(signed_out) => {
-            state.mcp_sign_ins.end_server(&name);
             tracing::info!(server = %name, signed_out, "signed an MCP server out for the hub");
-            let sessions = tell(&state, || McpCommand::Reconnect {
+            let told = tell(&state, || McpCommand::Reconnect {
                 server: name.clone(),
             })
             .await;
-            Json(SignedOut {
-                signed_out,
-                sessions,
-            })
-            .into_response()
+            Json(SignedOut { signed_out, told }).into_response()
         }
         Err(refusal) => refusal.into(),
     }
@@ -1477,6 +1751,11 @@ impl Refusal {
                 INVALID_KIND,
                 message.clone(),
             ),
+            Self::CommandRequired => fixed(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                SECRET_REQUIRED_KIND,
+                COMMAND_REQUIRED,
+            ),
             Self::TooLarge => fixed(StatusCode::UNPROCESSABLE_ENTITY, TOO_LARGE_KIND, TOO_LARGE),
             Self::ReferenceRefused => fixed(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1503,11 +1782,28 @@ impl Refusal {
             ),
             Self::Reference => fixed(StatusCode::UNPROCESSABLE_ENTITY, REFERENCE_KIND, REFERENCE),
             Self::BeginFailed => fixed(StatusCode::BAD_GATEWAY, SIGN_IN_FAILED_KIND, BEGIN_FAILED),
+            Self::UrlHasCredentials => fixed(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                URL_HAS_CREDENTIALS_KIND,
+                URL_HAS_CREDENTIALS,
+            ),
+            Self::Beginning => fixed(StatusCode::CONFLICT, BEGINNING_KIND, BEGINNING),
             Self::TooMany => fixed(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_KIND, TOO_MANY),
             Self::UnknownSignIn => {
                 fixed(StatusCode::NOT_FOUND, UNKNOWN_SIGN_IN_KIND, UNKNOWN_SIGN_IN)
             }
             Self::ServerChanged => fixed(StatusCode::CONFLICT, SERVER_CHANGED_KIND, SERVER_CHANGED),
+            Self::SignInBusy => fixed(StatusCode::SERVICE_UNAVAILABLE, RETRY_KIND, SIGN_IN_BUSY),
+            Self::RemovedSignedIn { busy: true } => fixed(
+                StatusCode::SERVICE_UNAVAILABLE,
+                RETRY_KIND,
+                REMOVED_SIGN_IN_BUSY,
+            ),
+            Self::RemovedSignedIn { busy: false } => fixed(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PARTLY_REMOVED_KIND,
+                REMOVED_SIGN_IN_STAYS,
+            ),
             Self::Finish(error) => finish_answer(error),
             Self::File(error) => file_answer(error),
             Self::Managing(refusal) => (StatusCode::FORBIDDEN, refusal.kind(), refusal.to_string()),
@@ -1534,6 +1830,11 @@ fn finish_answer(error: &FinishError) -> (StatusCode, &'static str, String) {
         ),
         FinishError::Expired => (StatusCode::GONE, EXPIRED_KIND, EXPIRED.to_owned()),
         FinishError::Spent => (StatusCode::CONFLICT, SPENT_KIND, SPENT.to_owned()),
+        FinishError::Superseded => (
+            StatusCode::CONFLICT,
+            SERVER_CHANGED_KIND,
+            SERVER_CHANGED.to_owned(),
+        ),
         FinishError::Failed(_) => (
             StatusCode::BAD_GATEWAY,
             SIGN_IN_FAILED_KIND,
@@ -1586,22 +1887,27 @@ impl From<Refusal> for Response {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{Ipv4Addr, TcpListener};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::thread;
 
+    use caudra_agent::mcp::config::{RawHttpFields, RawServerConfig, RawTransport};
     use caudra_agent::mcp::oauth::FinishError;
-    use caudra_agent::mcp::{McpCommand, McpHandle, listening_handle};
+    use caudra_agent::mcp::{McpCommand, McpServerSet, listening_handle};
     use caudra_config::PROJECT_DIR;
     use caudra_config::config_file::CONFIG_FILE;
-    use caudra_config::mcp::{MCP_FILE, MCP_VERSION};
-    use caudra_storage::auth::load_mcp_auth;
+    use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE, MCP_VERSION};
+    use caudra_storage::StateDir;
+    use caudra_storage::auth::{
+        McpAuthData, McpServerName, OAuthTokens, load_mcp_auth, save_mcp_auth,
+    };
     use caudra_storage::id::SessionId;
-    use caudra_storage::sessions::OpenSession;
-    use flume::Receiver;
+    use caudra_storage::sessions::{OpenSession, SESSIONS_DB_FILE};
+    use flume::{Receiver, Sender};
     use futures_util::future::BoxFuture;
     use http::header::{ETAG, IF_MATCH};
     use http::{Method, StatusCode};
@@ -1611,11 +1917,14 @@ mod tests {
     use url::Url;
 
     use super::{
-        AUTH_PATH, DENIED_KIND, FINISH_PATH, MCP_PATH, PLAIN_HTTP_KIND, RECONNECT_PATH,
-        REDIRECT_KIND, REFERENCE_REFUSED_KIND, Refusal, SECRET_REQUIRED_KIND, SERVER_PATH,
-        SIGN_IN_FAILED_KIND, SPENT_KIND, STATIC_AUTHORIZATION_KIND, UNKNOWN_SERVER_KIND,
-        UNKNOWN_SIGN_IN_KIND, WRITE_OPERATION,
+        AUTH_PATH, BEGINNING_KIND, Beginning, DENIED_KIND, FINISH_PATH, MAX_SIGN_INS, MCP_PATH,
+        McpSignIns, OMITTED, PARTLY_REMOVED_KIND, PLAIN_HTTP_KIND, RECONNECT_PATH, REDIRECT_KIND,
+        REFERENCE_REFUSED_KIND, RETRY_KIND, Refusal, SECRET_REQUIRED_KIND, SERVER_CHANGED_KIND,
+        SERVER_PATH, SIGN_IN_FAILED_KIND, SPENT_KIND, STATIC_AUTHORIZATION_KIND, TOO_MANY_KIND,
+        UNKNOWN_SERVER_KIND, UNKNOWN_SIGN_IN_KIND, URL_HAS_CREDENTIALS_KIND, WRITE_OPERATION,
+        command_summary, project_server,
     };
+    use crate::manage::settings::INVALID_KIND;
     use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
     use crate::projects::PROJECTS_PATH;
     use crate::test_logs::capture_logs;
@@ -1646,12 +1955,19 @@ mod tests {
     const REVISION_FIELD: &str = "revision";
     const SESSIONS_FIELD: &str = "sessions";
     const STALE_REVISION: &str = "\"stale\"";
-    const LIVE_SESSIONS: usize = 2;
+    const SERVER_SETS: usize = 2;
+    const SESSIONS_PER_SET: usize = 3;
+    const SERVER_SETS_FIELD: &str = "server_sets";
+    const TOKEN_FILE: &str = "mcp-remote.json";
+    const LOOPBACK_URL: &str = "http://127.0.0.1:9/mcp";
+    const PUBLIC_ADDRESS_URL: &str = "https://1.1.1.1/mcp";
+    const OTHER_CLIENT_ID: &str = "other-client";
+    const SHOWN_ISSUER: &str = "https://issuer.example.com/tenant";
     const NAME_SEGMENT: &str = "{name}";
     const FLOW_SEGMENT: &str = "{flow}";
 
     /// An ACP host whose running sessions hold `0`.
-    struct Live(Vec<McpHandle>);
+    struct Live(Vec<McpServerSet>);
 
     impl HostSessions for Live {
         fn open_sessions(&self) -> Option<Vec<OpenSession>> {
@@ -1676,9 +1992,16 @@ mod tests {
             Ok(())
         }
 
-        fn mcp_servers(&self) -> BoxFuture<'static, Vec<McpHandle>> {
-            let handles = self.0.clone();
-            Box::pin(async move { handles })
+        fn mcp_servers(&self) -> BoxFuture<'static, Vec<McpServerSet>> {
+            let sets = self
+                .0
+                .iter()
+                .map(|set| McpServerSet {
+                    handle: set.handle.clone(),
+                    sessions: set.sessions,
+                })
+                .collect();
+            Box::pin(async move { sets })
         }
     }
 
@@ -1697,9 +2020,18 @@ mod tests {
             let directory = TempDir::new().unwrap();
             let path = directory.path().join(MCP_FILE);
             fs::write(&path, format!("version = {MCP_VERSION}\n{contents}")).unwrap();
-            let (handles, commands) = (0..LIVE_SESSIONS).map(|_| listening_handle()).unzip();
+            let (sets, commands) = (0..SERVER_SETS)
+                .map(|_| {
+                    let (handle, commands) = listening_handle();
+                    let set = McpServerSet {
+                        handle,
+                        sessions: SESSIONS_PER_SET,
+                    };
+                    (set, commands)
+                })
+                .unzip();
             let server = TestServer::start_hosting_with_access(
-                Arc::new(Live(handles)),
+                Arc::new(Live(sets)),
                 Access {
                     config_path: Some(directory.path().join(CONFIG_FILE)),
                     ..Access::default()
@@ -1758,6 +2090,42 @@ mod tests {
 
         fn file(&self) -> String {
             fs::read_to_string(&self.path).unwrap()
+        }
+
+        fn storage(&self) -> &StateDir {
+            &self.server.state_dir
+        }
+
+        fn token_file(&self) -> PathBuf {
+            self.storage()
+                .persistent_path()
+                .join("auth")
+                .join(TOKEN_FILE)
+        }
+
+        /// Every file under the node's state and config directories but its
+        /// session database, which each request writes, with what it holds.
+        fn on_disk(&self) -> Vec<(PathBuf, Vec<u8>)> {
+            let mut files = Vec::new();
+            for root in [self.storage().persistent_path(), self.directory.path()] {
+                let mut pending = vec![root.to_path_buf()];
+                while let Some(directory) = pending.pop() {
+                    for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            pending.push(path);
+                        } else if !entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(SESSIONS_DB_FILE)
+                        {
+                            files.push((path.clone(), fs::read(&path).unwrap_or_default()));
+                        }
+                    }
+                }
+            }
+            files.sort();
+            files
         }
 
         /// Whether every running session was told exactly what `told` matches.
@@ -1865,10 +2233,9 @@ mod tests {
             assert!(written.contains(kept), "{written}");
         }
         assert!(!reply.body.contains(CANARY), "{}", reply.body);
-        assert_eq!(
-            serde_json::from_str::<Value>(&reply.body).unwrap()[SESSIONS_FIELD],
-            LIVE_SESSIONS
-        );
+        let saved: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(saved[SESSIONS_FIELD], SERVER_SETS * SESSIONS_PER_SET);
+        assert_eq!(saved[SERVER_SETS_FIELD], SERVER_SETS);
         assert!(node.told(|command| matches!(command, McpCommand::Reread)));
     }
 
@@ -2005,72 +2372,102 @@ mod tests {
         )
     }
 
+    /// Where a paused token endpoint says a request arrived, and waits to be
+    /// let go.
+    struct Paused {
+        arrived: Sender<()>,
+        release: Receiver<()>,
+    }
+
     /// An MCP origin that is its own authorization server, answering
-    /// discovery and its token endpoint with `token`.
-    fn auth_server(token: (&'static str, String)) -> String {
+    /// discovery and its token endpoint with `token`, once `paused` lets it.
+    fn auth_server(token: (&'static str, String), paused: Option<Paused>) -> String {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let serving = origin.clone();
+        let paused = Arc::new(paused);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let path = line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_owned();
-                let mut length = 0;
-                loop {
-                    let mut header = String::new();
-                    reader.read_line(&mut header).unwrap();
-                    if header.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((name, value)) = header.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-                reader.read_exact(&mut vec![0; length]).unwrap();
-                let (status, answer) = if path.contains("oauth-protected-resource") {
-                    (
-                        OK,
-                        format!(
-                            r#"{{"authorization_servers":["{serving}"],"resource":"{serving}/mcp"}}"#
-                        ),
-                    )
-                } else if path.contains("oauth-authorization-server") {
-                    (
-                        OK,
-                        format!(
-                            r#"{{"issuer":"{serving}","authorization_endpoint":"{serving}/authorize","token_endpoint":"{serving}{TOKEN_PATH}","code_challenge_methods_supported":["S256"]}}"#
-                        ),
-                    )
-                } else if path == TOKEN_PATH {
-                    (token.0, token.1.clone())
-                } else {
-                    ("404 Not Found", String::new())
-                };
-                let _ = write!(
-                    &stream,
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
-                    answer.len()
-                );
+                let (token, serving, paused) =
+                    (token.clone(), serving.clone(), Arc::clone(&paused));
+                thread::spawn(move || {
+                    answer_auth(&stream, &token, &serving, paused.as_ref().as_ref())
+                });
             }
         });
         format!("{origin}/mcp")
     }
 
-    fn signing_in(token: (&'static str, String)) -> (Node, String) {
-        let url = auth_server(token);
-        let node = Node::serving(&format!(
+    fn answer_auth(
+        stream: &TcpStream,
+        token: &(&'static str, String),
+        serving: &str,
+        paused: Option<&Paused>,
+    ) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let path = line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        let (status, answer) = if path.contains("oauth-protected-resource") {
+            (
+                OK,
+                format!(r#"{{"authorization_servers":["{serving}"],"resource":"{serving}/mcp"}}"#),
+            )
+        } else if path.contains("oauth-authorization-server") {
+            (
+                OK,
+                format!(
+                    r#"{{"issuer":"{serving}","authorization_endpoint":"{serving}/authorize","token_endpoint":"{serving}{TOKEN_PATH}","code_challenge_methods_supported":["S256"]}}"#
+                ),
+            )
+        } else if path == TOKEN_PATH {
+            if let Some(paused) = paused {
+                paused.arrived.send(()).unwrap();
+                paused.release.recv().unwrap();
+            }
+            (token.0, token.1.clone())
+        } else {
+            ("404 Not Found", String::new())
+        };
+        let _ = write!(
+            &*stream,
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+            answer.len()
+        );
+    }
+
+    fn serving_sign_in(url: &str) -> Node {
+        Node::serving(&format!(
             "[mcp.{HTTP}]\nurl = \"{url}\"\n[mcp.{HTTP}.oauth]\nclient_id = \"{CLIENT_ID}\"\n"
-        ));
-        (node, url)
+        ))
+    }
+
+    fn signing_in(token: (&'static str, String)) -> (Node, String) {
+        let url = auth_server(token, None);
+        (serving_sign_in(&url), url)
+    }
+
+    fn stored(node: &Node, url: &str) -> Option<McpAuthData> {
+        load_mcp_auth(node.storage(), &McpServerName::new(HTTP).unwrap(), url)
     }
 
     /// The flow a sign-in began under, and the redirect that finishes it.
@@ -2132,8 +2529,8 @@ mod tests {
         );
         assert_eq!(kind(&strayed), REDIRECT_KIND);
         assert_eq!(finished.status, StatusCode::OK, "{}", finished.body);
-        let stored = load_mcp_auth(&node.server.state_dir, HTTP, &url).unwrap();
-        assert_eq!(stored.tokens.unwrap().access, ACCESS_CANARY);
+        let saved = stored(&node, &url).unwrap();
+        assert_eq!(saved.tokens.unwrap().access, ACCESS_CANARY);
         assert!(
             node.told(
                 |command| matches!(command, McpCommand::Reconnect { server } if server == HTTP)
@@ -2153,7 +2550,7 @@ mod tests {
         );
 
         assert_eq!(signed_out.status, StatusCode::OK, "{}", signed_out.body);
-        assert!(load_mcp_auth(&node.server.state_dir, HTTP, &url).is_none());
+        assert!(stored(&node, &url).is_none());
         assert!(
             node.told(
                 |command| matches!(command, McpCommand::Reconnect { server } if server == HTTP)
@@ -2272,9 +2669,425 @@ mod tests {
             .lines()
             .find(|line| line.contains(MANAGED_A_NODE) && line.contains(WRITE_OPERATION))
             .unwrap_or_default();
-        assert!(audited.contains("keys=\"enabled,url,headers\""), "{logs}");
+        assert!(audited.contains("keys=\"url,headers\""), "{logs}");
         for shown in [saved.body, replaced.body, node.read().body, logs] {
             assert!(!shown.contains(CANARY), "{shown}");
         }
+    }
+
+    /// Tokens the node holds for `name` at `url`, from `issuer`.
+    fn store_tokens(node: &Node, name: &str, url: &str, issuer: &str) {
+        let data = McpAuthData {
+            server_url: url.to_owned(),
+            tokens: Some(OAuthTokens {
+                access: ACCESS_CANARY.to_owned(),
+                refresh: CANARY.to_owned(),
+                expires: u64::MAX,
+                account_id: None,
+            }),
+            client_id: CLIENT_ID.to_owned(),
+            client_secret: None,
+            client_secret_expires_at: None,
+            redirect_uri: None,
+            token_endpoint: None,
+            issuer: Some(issuer.to_owned()),
+        };
+        save_mcp_auth(node.storage(), &McpServerName::new(name).unwrap(), &data).unwrap();
+    }
+
+    fn sign_out(node: &Node) -> Reply {
+        node.send(
+            Method::DELETE,
+            &AUTH_PATH.replace(NAME_SEGMENT, HTTP),
+            None,
+            Value::Null,
+        )
+    }
+
+    fn remove(node: &Node, name: &str) -> Reply {
+        node.send(
+            Method::DELETE,
+            &server_path(name),
+            Some(&node.revision()),
+            Value::Null,
+        )
+    }
+
+    /// A name no server could have reaches no file, so it cannot name one
+    /// outside the node's token directory.
+    #[test_case("..%2F..%2Fescape" ; "parent")]
+    #[test_case("a%2Fb" ; "slash")]
+    #[test_case("a%5Cb" ; "backslash")]
+    #[test_case("a%00b" ; "nul")]
+    fn a_name_no_server_could_have_changes_nothing_on_disk(name: &str) {
+        let node = Node::serving(&http_server());
+        store_tokens(&node, HTTP, REMOTE_URL, REMOTE_URL);
+        let before = node.on_disk();
+
+        let signed_out = node.send(
+            Method::DELETE,
+            &AUTH_PATH.replace(NAME_SEGMENT, name),
+            None,
+            Value::Null,
+        );
+        let removed = remove(&node, name);
+
+        for reply in [&signed_out, &removed] {
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
+            assert_eq!(kind(reply), UNKNOWN_SERVER_KIND);
+        }
+        assert!(node.on_disk() == before);
+        assert!(node.commands.iter().all(Receiver::is_empty));
+    }
+
+    /// Tokens that stayed when their server was removed are removed by
+    /// removing it again, and never by signing a server out that is gone.
+    #[test]
+    fn removing_again_removes_the_tokens_that_stayed() {
+        let node = Node::serving(&http_server());
+        let token_file = node.token_file();
+        fs::create_dir_all(&token_file).unwrap();
+
+        let partly = remove(&node, HTTP);
+
+        assert_eq!(
+            partly.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            partly.body
+        );
+        assert_eq!(kind(&partly), PARTLY_REMOVED_KIND);
+        assert_eq!(partly.headers[ETAG], node.revision());
+        assert!(!node.file().contains(HTTP), "{}", node.file());
+        assert!(node.told(|command| matches!(command, McpCommand::Reread)));
+        fs::remove_dir(&token_file).unwrap();
+        store_tokens(&node, HTTP, REMOTE_URL, REMOTE_URL);
+
+        let signed_out = sign_out(&node);
+        let removed = remove(&node, HTTP);
+        let gone = remove(&node, HTTP);
+
+        assert_eq!(
+            signed_out.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            signed_out.body
+        );
+        assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+        let removed: Value = serde_json::from_str(&removed.body).unwrap();
+        assert_eq!(removed["signed_out"], true);
+        assert_eq!(removed[SERVER_SETS_FIELD], 0);
+        assert!(!token_file.exists());
+        assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
+        assert!(node.commands.iter().all(Receiver::is_empty));
+    }
+
+    #[test]
+    fn a_removal_whose_tokens_are_held_asks_for_a_retry() {
+        let (status, kind, _) = Refusal::RemovedSignedIn { busy: true }.answer();
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(kind, RETRY_KIND);
+    }
+
+    fn begun_again(node: &Node, _url: &str) -> Reply {
+        node.send(
+            Method::POST,
+            &AUTH_PATH.replace(NAME_SEGMENT, HTTP),
+            None,
+            Value::Null,
+        )
+    }
+
+    fn signed_out(node: &Node, _url: &str) -> Reply {
+        sign_out(node)
+    }
+
+    fn removed(node: &Node, _url: &str) -> Reply {
+        remove(node, HTTP)
+    }
+
+    fn given_another_client(node: &Node, url: &str) -> Reply {
+        node.put(
+            HTTP,
+            json!({ "url": url, "oauth": { "client_id": OTHER_CLIENT_ID } }),
+        )
+    }
+
+    /// A sign-in whose code was being traded when the server's sign-in
+    /// moved on stores nothing once the trade returns.
+    #[test_case(begun_again ; "begun_again")]
+    #[test_case(signed_out ; "signed_out")]
+    #[test_case(removed ; "removed")]
+    #[test_case(given_another_client ; "given_another_client")]
+    fn a_sign_in_the_server_moved_past_stores_nothing(change: fn(&Node, &str) -> Reply) {
+        let (arrived, arriving) = flume::unbounded();
+        let (release, releasing) = flume::unbounded();
+        let paused = Paused {
+            arrived,
+            release: releasing,
+        };
+        let url = auth_server(minted(), Some(paused));
+        let node = serving_sign_in(&url);
+        let (flow, redirect) = begin(&node);
+
+        let (changed, finished) = thread::scope(|scope| {
+            let finishing = scope.spawn(|| finish(&node, &flow, redirect.as_str()));
+            arriving.recv().unwrap();
+            let changed = change(&node, &url);
+            release.send(()).unwrap();
+            (changed, finishing.join().unwrap())
+        });
+
+        assert!(changed.status.is_success(), "{}", changed.body);
+        assert_eq!(finished.status, StatusCode::CONFLICT, "{}", finished.body);
+        assert_eq!(kind(&finished), SERVER_CHANGED_KIND);
+        assert!(stored(&node, &url).is_none());
+        assert!(!node.token_file().exists());
+    }
+
+    fn with_query(url: &str) -> String {
+        format!("{url}?key={CANARY}")
+    }
+
+    fn with_user_info(url: &str) -> String {
+        url.replacen("http://", &format!("http://user:{CANARY}@"), 1)
+    }
+
+    /// A sign-in would send the server's URL to the authorization server,
+    /// so one that could carry a secret never begins.
+    #[test_case(with_query ; "in_a_query")]
+    #[test_case(with_user_info ; "in_user_info")]
+    fn a_sign_in_never_begins_at_a_url_that_could_carry_a_secret(carrying: fn(&str) -> String) {
+        let logs = capture_logs();
+        let node = serving_sign_in(&carrying(&auth_server(minted(), None)));
+
+        let reply = begun_again(&node, "");
+
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        assert_eq!(kind(&reply), URL_HAS_CREDENTIALS_KIND);
+        for shown in [reply.body, logs.text()] {
+            assert!(!shown.contains(CANARY), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_read_shows_the_issuer_without_what_could_be_secret() {
+        let node = Node::serving(&format!("[mcp.{HTTP}]\nurl = \"{REMOTE_URL}\"\n"));
+        store_tokens(
+            &node,
+            HTTP,
+            REMOTE_URL,
+            &format!("https://user:{CANARY}@issuer.example.com/tenant?key={CANARY}#{CANARY}"),
+        );
+
+        let listed = node.listed();
+
+        assert_eq!(
+            listed["servers"][0]["sign_in"]["issuer"], SHOWN_ISSUER,
+            "{listed}"
+        );
+        assert!(!listed.to_string().contains(CANARY), "{listed}");
+    }
+
+    #[test_case(&format!("https://user:{CANARY}@mcp.example.com/mcp"), false, Some(INVALID_KIND) ; "with_user_info")]
+    #[test_case(&format!("{REMOTE_URL}?key={CANARY}"), false, Some(INVALID_KIND) ; "with_a_query")]
+    #[test_case(&format!("{REMOTE_URL}#{CANARY}"), false, Some(INVALID_KIND) ; "with_a_fragment")]
+    #[test_case("ftp://mcp.example.com/mcp", false, Some(INVALID_KIND) ; "another_scheme")]
+    #[test_case("mcp.example.com/mcp", false, Some(INVALID_KIND) ; "no_scheme")]
+    #[test_case("http://localhost:9/mcp", false, Some(PLAIN_HTTP_KIND) ; "plain_to_a_named_host")]
+    #[test_case("http://10.0.0.1/mcp", false, Some(PLAIN_HTTP_KIND) ; "plain_to_a_private_address")]
+    #[test_case(LOOPBACK_URL, false, None ; "plain_to_loopback")]
+    #[test_case("http://[::1]:9/mcp", false, None ; "plain_to_ipv6_loopback")]
+    fn a_url_is_saved_only_where_it_plainly_goes(
+        url: &str,
+        allow_http: bool,
+        refused: Option<&str>,
+    ) {
+        let node = Node::serving("");
+
+        let reply = node.put(HTTP, json!({ "url": url, "allow_http": allow_http }));
+
+        match refused {
+            Some(expected) => {
+                assert_eq!(
+                    reply.status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{}",
+                    reply.body
+                );
+                assert_eq!(kind(&reply), expected);
+                assert!(!node.file().contains("mcp."), "{}", node.file());
+            }
+            None => assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body),
+        }
+        assert!(!reply.body.contains(CANARY), "{}", reply.body);
+    }
+
+    /// A saved URL kept as a reference is checked where it expands to.
+    #[test_case(false, StatusCode::UNPROCESSABLE_ENTITY ; "without_consent")]
+    #[test_case(true, StatusCode::OK ; "with_consent")]
+    fn a_kept_reference_url_needs_consent_for_plain_http(allow_http: bool, status: StatusCode) {
+        let referenced = format!("http://{REFERENCE}/mcp");
+        let node = Node::serving(&format!("[mcp.{HTTP}]\nurl = \"{referenced}\"\n"));
+
+        let reply = node.put(HTTP, json!({ "url": referenced, "allow_http": allow_http }));
+
+        assert_eq!(reply.status, status, "{}", reply.body);
+        if !allow_http {
+            assert_eq!(kind(&reply), PLAIN_HTTP_KIND);
+        }
+    }
+
+    #[test]
+    fn a_command_shows_only_its_flags_and_paths() {
+        let command = [
+            "/usr/local/bin/npx".to_owned(),
+            "-y".to_owned(),
+            "@scope/server".to_owned(),
+            "./server.js".to_owned(),
+            "--stdio".to_owned(),
+            format!("--token={CANARY}"),
+            "--key".to_owned(),
+            CANARY.to_owned(),
+            format!("./config={CANARY}"),
+        ];
+
+        let shown = command_summary(&command);
+
+        assert_eq!(
+            shown,
+            [
+                "npx",
+                "-y",
+                "@scope/server",
+                "./server.js",
+                "--stdio",
+                OMITTED,
+                "--key",
+                OMITTED,
+                OMITTED
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_sent_as_null_keeps_the_saved_one() {
+        let node = Node::serving(
+            &stdio_server().replace("\"--stdio\"]", &format!("\"--stdio\", \"{CANARY}\"]")),
+        );
+
+        let listed = node.listed();
+        let kept = node.put(
+            STDIO,
+            json!({ "command": null, "environment": { "TOKEN": null, "HOME_DIR": null } }),
+        );
+        let fresh = node.put(HTTP, json!({ "command": null }));
+
+        assert_eq!(
+            listed["servers"][0]["command"],
+            json!([COMMAND, "--stdio", OMITTED])
+        );
+        assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+        assert!(
+            node.file()
+                .contains(&format!("[\"{COMMAND}\", \"--stdio\", \"{CANARY}\"]")),
+            "{}",
+            node.file()
+        );
+        assert_eq!(
+            fresh.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            fresh.body
+        );
+        assert_eq!(kind(&fresh), SECRET_REQUIRED_KIND);
+    }
+
+    #[test]
+    fn an_edit_that_leaves_out_enabled_and_timeout_keeps_them() {
+        let node = Node::serving(
+            &stdio_server().replace("command =", "enabled = false\ntimeout = 5000\ncommand ="),
+        );
+
+        let reply = node.put(
+            STDIO,
+            json!({ "command": [COMMAND, "--stdio"], "environment": { "TOKEN": null, "HOME_DIR": null } }),
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let listed = node.listed();
+        assert_eq!(listed["servers"][0]["enabled"], false, "{listed}");
+        assert_eq!(listed["servers"][0]["timeout"], 5000, "{listed}");
+    }
+
+    #[test]
+    fn only_the_sessions_a_command_reached_are_counted() {
+        let mut node = Node::serving(&stdio_server());
+        drop(node.commands.pop());
+
+        let toggled = node.send(
+            Method::PATCH,
+            &server_path(STDIO),
+            Some(&node.revision()),
+            json!({ "enabled": false }),
+        );
+
+        assert_eq!(toggled.status, StatusCode::OK, "{}", toggled.body);
+        let toggled: Value = serde_json::from_str(&toggled.body).unwrap();
+        assert_eq!(toggled[SERVER_SETS_FIELD], SERVER_SETS - 1);
+        assert_eq!(
+            toggled[SESSIONS_FIELD],
+            (SERVER_SETS - 1) * SESSIONS_PER_SET
+        );
+        let listed = node.listed();
+        assert_eq!(listed[SERVER_SETS_FIELD], SERVER_SETS);
+        assert_eq!(listed[SESSIONS_FIELD], SERVER_SETS * SESSIONS_PER_SET);
+    }
+
+    #[test_case(REMOTE_URL, "unknown" ; "named_host")]
+    #[test_case(PUBLIC_ADDRESS_URL, "not_required" ; "public_address")]
+    #[test_case(LOOPBACK_URL, "untrusted" ; "loopback")]
+    fn a_project_server_shows_the_trust_a_session_would_need(url: &str, trust: &str) {
+        let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let server = RawServerConfig {
+            enabled: true,
+            timeout: DEFAULT_TIMEOUT_MS,
+            transport: RawTransport::Http(RawHttpFields {
+                url: url.to_owned(),
+                headers: HashMap::new(),
+                oauth: None,
+            }),
+        };
+
+        let listed = project_server(HTTP, &server, &storage, None);
+
+        assert_eq!(serde_json::to_value(listed.trust).unwrap(), trust);
+    }
+
+    fn refused_kind(begun: Result<Beginning, Refusal>) -> Option<&'static str> {
+        begun.err().map(|refusal| refusal.kind())
+    }
+
+    #[test]
+    fn a_sign_in_holds_its_place_before_it_begins() {
+        let sign_ins = McpSignIns::default();
+
+        let first = sign_ins.begin(HTTP).ok();
+        assert_eq!(refused_kind(sign_ins.begin(HTTP)), Some(BEGINNING_KIND));
+        drop(first);
+        let others: Vec<Beginning> = (0..MAX_SIGN_INS)
+            .filter_map(|index| sign_ins.begin(&format!("server-{index}")).ok())
+            .collect();
+        assert_eq!(others.len(), MAX_SIGN_INS);
+        assert_eq!(refused_kind(sign_ins.begin(HTTP)), Some(TOO_MANY_KIND));
+        drop(others);
+        assert!(sign_ins.begin(HTTP).is_ok());
     }
 }

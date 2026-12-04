@@ -262,7 +262,7 @@ pub struct ServerConfig {
 }
 
 /// Static OAuth client used when the server has no registration endpoint.
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct OauthClientConfig {
     pub client_id: String,

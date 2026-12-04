@@ -12,8 +12,8 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
-use caudra_agent::mcp::McpHandle;
 use caudra_agent::mcp::transport::BoxFuture;
+use caudra_agent::mcp::{McpHandle, McpServerSet};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::session::anchor::HistoryAnchor;
@@ -202,7 +202,7 @@ pub(crate) enum Incoming {
     /// Asks which sessions the host has open or is starting.
     Sessions(Sender<Vec<OpenSession>>),
     /// Asks for the MCP servers the running sessions hold, each set once.
-    McpServers(Sender<Vec<McpHandle>>),
+    McpServers(Sender<Vec<McpServerSet>>),
     /// Asks what each of `sessions` the host has open is doing.
     Activity {
         sessions: Vec<SessionId>,
@@ -994,10 +994,10 @@ impl AcpHost {
         async move { answer.recv_async().await.unwrap_or_default() }
     }
 
-    /// The MCP servers the running sessions hold, each set once, so a writer
-    /// of the files they started from can have them read the files again.
-    /// Empty once the host stopped.
-    pub fn mcp_servers(&self) -> impl Future<Output = Vec<McpHandle>> + Send + 'static {
+    /// The MCP servers the running sessions hold, each set once with the
+    /// sessions that share it, so a writer of the files they started from
+    /// can have them read the files again. Empty once the host stopped.
+    pub fn mcp_servers(&self) -> impl Future<Output = Vec<McpServerSet>> + Send + 'static {
         let (reply, answer) = flume::bounded(1);
         let _ = self.events.send(Incoming::McpServers(reply));
         async move { answer.recv_async().await.unwrap_or_default() }
@@ -2314,20 +2314,25 @@ impl Server {
     }
 
     /// The MCP servers of every running session, each set its sessions share
-    /// once.
-    fn mcp_servers(&self) -> Vec<McpHandle> {
-        let mut servers: Vec<McpHandle> = Vec::new();
+    /// once, with how many share it.
+    fn mcp_servers(&self) -> Vec<McpServerSet> {
+        let mut sets: Vec<McpServerSet> = Vec::new();
         for slot in self.sessions.values() {
             let SessionSlot::Active(state) = slot else {
                 continue;
             };
-            if let Some(handle) = state.owner.handle().mcp.current()
-                && !servers.iter().any(|held| held.same_servers(&handle))
-            {
-                servers.push(handle);
+            let Some(handle) = state.owner.handle().mcp.current() else {
+                continue;
+            };
+            match sets.iter_mut().find(|set| set.handle.same_servers(&handle)) {
+                Some(set) => set.sessions += 1,
+                None => sets.push(McpServerSet {
+                    handle,
+                    sessions: 1,
+                }),
             }
         }
-        servers
+        sets
     }
 
     /// What each of `sessions` the host has open is doing, leaving out

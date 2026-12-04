@@ -46,9 +46,9 @@ use caudra_providers::{copilot_auth, dynamic};
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{AccountName, StoredSecret, list_accounts};
 use caudra_storage::auth::{
-    MAX_WORKCELL_BEARER_TOKEN_BYTES, McpAuthData, WorkcellCredential, WorkcellCredentialName,
-    delete_workcell_credential, list_workcell_credentials, load_decision_credentials,
-    load_mcp_auth, save_workcell_credential, validate_name,
+    MAX_WORKCELL_BEARER_TOKEN_BYTES, McpAuthData, McpServerName, WorkcellCredential,
+    WorkcellCredentialName, delete_mcp_auth, delete_workcell_credential, list_workcell_credentials,
+    load_decision_credentials, load_mcp_auth, save_workcell_credential, validate_name,
 };
 use caudra_storage::decisions::read_active_decision_endpoint;
 use caudra_storage::model::persist_model_for_every_mode;
@@ -1425,8 +1425,10 @@ pub fn mcp_auth(server: &str, storage: &StateDir, global_only: bool) -> Result<(
             }
             None => false,
         };
-        let held_tokens =
-            load_mcp_auth(storage, server, &url).is_some_and(|data| data.tokens.is_some());
+        let held_tokens = McpServerName::new(server)
+            .ok()
+            .and_then(|name| load_mcp_auth(storage, &name, &url))
+            .is_some_and(|data| data.tokens.is_some());
         let data = authenticate().await?;
         if refused(&data).await {
             if !held_tokens {
@@ -1446,7 +1448,7 @@ pub fn mcp_auth(server: &str, storage: &StateDir, global_only: bool) -> Result<(
 }
 
 pub fn mcp_logout(server: &str, storage: &StateDir) -> Result<()> {
-    let deleted = caudra_storage::auth::delete_mcp_auth(storage, server)?;
+    let deleted = delete_mcp_auth(storage, &McpServerName::new(server)?)?;
     if deleted {
         eprintln!("Removed OAuth credentials for MCP server '{server}'");
     } else {

@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use caudra_config::client;
 use caudra_storage::StateDir;
-use caudra_storage::auth::{McpAuthData, hold_mcp_auth, load_mcp_auth, save_mcp_auth};
+use caudra_storage::auth::{
+    McpAuthData, McpServerName, hold_mcp_auth, load_mcp_auth, save_mcp_auth,
+};
 use futures_lite::future;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
@@ -81,7 +83,8 @@ pub async fn authenticate(
         server: server_name.into(),
         reason: e.to_string(),
     };
-    if let Some(existing) = load_mcp_auth(storage, server_name, server_url)
+    let stored_name = stored_name(server_name).map_err(wrap)?;
+    if let Some(existing) = load_mcp_auth(storage, &stored_name, server_url)
         && let Some(ref tokens) = existing.tokens
         && !tokens.is_expired()
     {
@@ -168,7 +171,7 @@ pub async fn authenticate(
     .map_err(|e| wrap(OAuthError::Other(e)))?;
 
     pending
-        .exchange(result, storage)
+        .exchange(result, storage, || true)
         .await
         .map_err(|error| match error {
             FinishError::Failed(error) => error,
@@ -193,11 +196,12 @@ pub async fn silent_refresh(
     server_addresses: Option<&[IpAddr]>,
     rejected: Option<&str>,
 ) -> Result<Option<McpAuthData>, OAuthError> {
-    if load_mcp_auth(storage, server_name, server_url).is_none_or(|data| data.tokens.is_none()) {
+    let server_name = stored_name(server_name)?;
+    if load_mcp_auth(storage, &server_name, server_url).is_none_or(|data| data.tokens.is_none()) {
         return Ok(None);
     }
-    let lock = lock_tokens(storage, server_name).await?;
-    let Some(existing) = load_mcp_auth(storage, server_name, server_url) else {
+    let lock = lock_tokens(storage, &server_name).await?;
+    let Some(existing) = load_mcp_auth(storage, &server_name, server_url) else {
         return Ok(None);
     };
 
@@ -234,7 +238,7 @@ pub async fn silent_refresh(
     let renewal = Renewal {
         _lock: lock,
         storage: storage.clone(),
-        server_name: server_name.to_owned(),
+        server_name,
         client,
         token_endpoint,
         refresh_token: tokens.refresh.clone(),
@@ -256,7 +260,7 @@ pub async fn silent_refresh(
 struct Renewal {
     _lock: File,
     storage: StateDir,
-    server_name: String,
+    server_name: McpServerName,
     client: Client,
     token_endpoint: String,
     refresh_token: String,
@@ -301,8 +305,9 @@ pub async fn forget_refused_tokens(
     server_url: &str,
     rejected: &str,
 ) -> Result<(), OAuthError> {
-    let _lock = lock_tokens(storage, server_name).await?;
-    let Some(data) = load_mcp_auth(storage, server_name, server_url) else {
+    let server_name = stored_name(server_name)?;
+    let _lock = lock_tokens(storage, &server_name).await?;
+    let Some(data) = load_mcp_auth(storage, &server_name, server_url) else {
         return Ok(());
     };
     if data
@@ -314,7 +319,7 @@ pub async fn forget_refused_tokens(
     }
     save_mcp_auth(
         storage,
-        server_name,
+        &server_name,
         &McpAuthData {
             tokens: None,
             ..data
@@ -323,9 +328,26 @@ pub async fn forget_refused_tokens(
     .map_err(|e| OAuthError::Other(e.to_string()))
 }
 
+/// `issuer` as logs and screens show it: its scheme, host, port and path,
+/// never what its query, fragment or user info could carry. `None` when it
+/// is no URL.
+pub fn shown_issuer(issuer: &str) -> Option<String> {
+    let mut url = Url::parse(issuer).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some(url.into())
+}
+
+/// `server_name` as the files its tokens and lock live in are keyed by.
+fn stored_name(server_name: &str) -> Result<McpServerName, OAuthError> {
+    McpServerName::new(server_name).map_err(|error| OAuthError::Other(error.to_string()))
+}
+
 /// Takes `server_name`'s token lock, waiting off the async runtime.
-async fn lock_tokens(storage: &StateDir, server_name: &str) -> Result<File, OAuthError> {
-    let (storage, server_name) = (storage.clone(), server_name.to_owned());
+async fn lock_tokens(storage: &StateDir, server_name: &McpServerName) -> Result<File, OAuthError> {
+    let (storage, server_name) = (storage.clone(), server_name.clone());
     smol::unblock(move || hold_mcp_auth(&storage, &server_name))
         .await
         .map_err(|error| OAuthError::Other(error.to_string()))
@@ -395,7 +417,8 @@ fn choose_client(
     match &auth_server.registration_endpoint {
         Some(endpoint) => Ok(ClientChoice::Register(endpoint.clone())),
         None => Err(OAuthError::Other(format!(
-            "authorization server {issuer} offers neither client ID metadata documents nor dynamic client registration; register a client with it and set `oauth = {{ client_id = \"...\" }}` for this server (see {OAUTH_DOCS_URL})"
+            "authorization server {} offers neither client ID metadata documents nor dynamic client registration; register a client with it and set `oauth = {{ client_id = \"...\" }}` for this server (see {OAUTH_DOCS_URL})",
+            shown_issuer(issuer).unwrap_or_default()
         ))),
     }
 }
@@ -655,8 +678,8 @@ mod tests {
 
     use caudra_storage::StateDir;
     use caudra_storage::auth::{
-        McpAuthData, OAuthTokens, delete_mcp_auth, hold_mcp_auth, load_mcp_auth, lock_mcp_auth,
-        save_mcp_auth,
+        McpAuthData, McpServerName, OAuthTokens, delete_mcp_auth, hold_mcp_auth, load_mcp_auth,
+        lock_mcp_auth, save_mcp_auth,
     };
     use futures_lite::future;
     use test_case::test_case;
@@ -667,7 +690,8 @@ mod tests {
     use super::discovery::AuthServerMetadata;
     use super::{
         CLIENT_METADATA_URL, ClientChoice, OAuthError, build_authorization_url, build_http_client,
-        check_response_issuer, choose_client, require_pkce, silent_refresh, token_refused,
+        check_response_issuer, choose_client, require_pkce, shown_issuer, silent_refresh,
+        token_refused,
     };
     use crate::mcp::config::OauthClientConfig;
 
@@ -695,6 +719,10 @@ mod tests {
     static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     static CAPTURING: Mutex<()> = Mutex::new(());
     static INSTALLED: Once = Once::new();
+
+    fn stored_server() -> McpServerName {
+        McpServerName::new(SERVER_NAME).unwrap()
+    }
 
     /// What the process logged, from any thread, while it lives. Captures
     /// run one at a time.
@@ -833,6 +861,13 @@ mod tests {
             check_response_issuer(ISSUER, advertised, received).is_ok(),
             should_pass
         );
+    }
+
+    #[test_case("https://user:pass@auth.example.com/tenant?key=k#frag", Some("https://auth.example.com/tenant") ; "credentials_dropped")]
+    #[test_case(ISSUER, Some("https://auth.example.com/") ; "plain")]
+    #[test_case("not a url", None ; "unparsable")]
+    fn issuers_show_without_what_could_be_secret(issuer: &str, shown: Option<&str>) {
+        assert_eq!(shown_issuer(issuer).as_deref(), shown);
     }
 
     fn query_pairs(url: &str) -> Vec<(String, String)> {
@@ -1012,7 +1047,7 @@ mod tests {
             token_endpoint: Some(format!("{base}/token")),
             issuer: None,
         };
-        save_mcp_auth(storage, SERVER_NAME, &data).unwrap();
+        save_mcp_auth(storage, &stored_server(), &data).unwrap();
         url
     }
 
@@ -1038,20 +1073,20 @@ mod tests {
         };
         arrived.recv().unwrap();
         assert!(
-            lock_mcp_auth(&storage, SERVER_NAME, Duration::ZERO)
+            lock_mcp_auth(&storage, &stored_server(), Duration::ZERO)
                 .unwrap()
                 .is_none()
         );
 
         let signing_out = {
             let storage = storage.clone();
-            thread::spawn(move || delete_mcp_auth(&storage, SERVER_NAME))
+            thread::spawn(move || delete_mcp_auth(&storage, &stored_server()))
         };
         release.send(()).unwrap();
 
         refreshing.join().unwrap().unwrap();
         assert!(signing_out.join().unwrap().unwrap());
-        assert!(load_mcp_auth(&storage, SERVER_NAME, &url).is_none());
+        assert!(load_mcp_auth(&storage, &stored_server(), &url).is_none());
     }
 
     /// A caller that stops waiting once the refresh went out does not lose
@@ -1072,8 +1107,8 @@ mod tests {
         ));
         release.send(()).unwrap();
 
-        let _stored = hold_mcp_auth(&storage, SERVER_NAME).unwrap();
-        let tokens = load_mcp_auth(&storage, SERVER_NAME, &url)
+        let _stored = hold_mcp_auth(&storage, &stored_server()).unwrap();
+        let tokens = load_mcp_auth(&storage, &stored_server(), &url)
             .unwrap()
             .tokens
             .unwrap();
