@@ -19,12 +19,13 @@ use caudra_storage::atomic_write_permissions;
 use caudra_workspace::RecordScope;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::drawing::{self, field, locate, required, tool_error};
 use super::typst::{self, WhenUnsettled, canonical, filesystem_intent, partly_written};
 use crate::code::drawing::{DrawingAction, Scene, read_drawing};
 use crate::code::editors;
-use crate::permissions::{PermissionResourceAccess, PermissionResourceKind};
+use crate::permissions::{PermissionResourceAccess, PermissionResourceKind, hex_encode};
 use crate::scratch;
 use crate::tools::native::browser;
 use crate::tools::registry::{
@@ -48,6 +49,8 @@ pub(super) const THEME_FIELD: &str = "theme";
 pub const MAX_RENDERED: usize = 20;
 const RENDERS_DIRECTORY: &str = "renders";
 const RENDER_FILE_MODE: u32 = 0o600;
+/// The bytes of the path digest in a render's name.
+const PATH_DIGEST_BYTES: usize = 4;
 const PDF_EXTENSION: &str = "pdf";
 const PNG_EXTENSION: &str = "png";
 /// What `format` takes, which also names each format's file extension.
@@ -70,6 +73,7 @@ const WRITE_REFUSED: &str = "writing the export was refused";
 const RENDER_FAILED: &str = "saving a slide's PNG failed";
 const NO_SLIDES: &str = "has no slides to export";
 const RENDERS_NOT_A_FOLDER: &str = "it is a link or a file rather than a folder";
+const CANCELLED: &str = "the export was cancelled";
 
 /// Where an export goes: the one file `to` names, or a folder that takes a PNG per page, named as
 /// [`ExportedPage::png_name`] names it.
@@ -248,9 +252,13 @@ impl DeckCall {
                     Destination::Folder(_) => Some(self.claim(ctx, &outputs).await?),
                     Destination::File(_) => None,
                 };
-                let writing_from = cwd.clone();
-                let (written, pages) =
-                    smol::unblock(move || write_export(&exported, &outputs, &writing_from)).await?;
+                let (writing_from, cancel) = (cwd.clone(), ctx.cancel.clone());
+                let (written, pages) = smol::unblock(move || {
+                    write_export(&exported, &outputs, &writing_from, &|| {
+                        cancel.is_cancelled()
+                    })
+                })
+                .await?;
                 let named: Vec<String> = written
                     .iter()
                     .map(|file| relative_path(file, &cwd))
@@ -389,11 +397,13 @@ fn outputs(to: &Destination, exported: &Exported) -> Result<Vec<PathBuf>, ToolEr
 }
 
 /// Writes each of `exported`'s files to `outputs`, rechecking each path, and answers with the
-/// files written and the pages without their images.
+/// files written and the pages without their images. Once `stop` answers true, the call was
+/// cancelled and its path locks may be gone, so it writes no further file.
 fn write_export(
     exported: &Exported,
     outputs: &[PathBuf],
     cwd: &Path,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(Vec<String>, Vec<ExportedPage>), ToolError> {
     let images: Vec<&Option<String>> = match &exported.pdf {
         Some(_) => vec![&exported.pdf],
@@ -402,6 +412,9 @@ fn write_export(
     let mut written = Vec::new();
     for (path, encoded) in outputs.iter().zip(images) {
         let failed = |error: ToolError| partly_written(error, &written, cwd);
+        if stop() {
+            return Err(failed(ToolError::new(ToolFailure::Cancelled, CANCELLED)));
+        }
         let bytes = decoded(encoded.as_deref()).map_err(failed)?;
         typst::write(path, &bytes).map_err(failed)?;
         written.push(path.display().to_string());
@@ -418,7 +431,8 @@ fn write_export(
 }
 
 /// Saves each page's PNG in the renders folder of `scratch` as the drawing at `drawing` and
-/// `theme` name it, so drawing the same slide again replaces its file.
+/// `theme` name it, so drawing the same slide again replaces its file. A digest of the drawing's
+/// path keeps two drawings of the same name in different folders apart.
 fn save_renders(
     exported: &Exported,
     scratch: &Path,
@@ -432,11 +446,17 @@ fn save_renders(
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let digest = Sha256::digest(drawing.as_os_str().as_encoded_bytes());
+    let drawn_from = hex_encode(&digest[..PATH_DIGEST_BYTES]);
     exported
         .pages
         .iter()
         .map(|page| {
-            let path = folder.join(format!("{stem}-{}-{}", theme.name(), page.png_name()));
+            let path = folder.join(format!(
+                "{stem}-{drawn_from}-{}-{}",
+                theme.name(),
+                page.png_name()
+            ));
             let png = decoded(page.png.as_deref())?;
             own_folder(&folder)
                 .map_err(|error| failed(format!("{}: {error}", folder.display())))?;
@@ -619,6 +639,7 @@ mod tests {
     use crate::types::ToolDoneEvent;
 
     const DRAWING: &str = "/project/deck.excalidraw";
+    const OTHER_DRAWING: &str = "/project/talks/deck.excalidraw";
     /// As many slides as `drawing.slides` lists.
     const LISTED_SLIDES: u32 = 100;
     const DECK: &str = "deck.excalidraw";
@@ -877,14 +898,39 @@ mod tests {
             pages: vec![page(1, None), page(2, None)],
             pdf: Some(STANDARD.encode(b"%PDF-1.7")),
         };
-        let (written, pages) = write_export(&exported, from_ref(&pdf), folder.path()).unwrap();
+        let (written, pages) =
+            write_export(&exported, from_ref(&pdf), folder.path(), &|| false).unwrap();
         assert_eq!(written, [pdf.display().to_string()]);
         assert_eq!(fs::read(&pdf).unwrap(), b"%PDF-1.7");
         assert_eq!(pages, exported.pages);
     }
 
     #[test]
-    fn renders_land_in_files_named_by_drawing_theme_and_slide() {
+    fn a_cancelled_export_writes_no_further_png() {
+        let folder = TempDir::new().unwrap();
+        let png = STANDARD.encode(PNG_BYTES);
+        let exported = Exported {
+            pages: vec![page(1, Some(&png)), page(2, Some(&png))],
+            pdf: None,
+        };
+        let outputs = [
+            folder.path().join("first.png"),
+            folder.path().join("second.png"),
+        ];
+        let first_written = || outputs[0].exists();
+
+        let refused = write_export(&exported, &outputs, folder.path(), &first_written)
+            .err()
+            .unwrap();
+
+        assert_eq!(refused.failure, ToolFailure::Cancelled);
+        assert!(refused.message.contains(CANCELLED), "{}", refused.message);
+        assert!(refused.message.contains("first.png"), "{}", refused.message);
+        assert!(!outputs[1].exists());
+    }
+
+    #[test]
+    fn renders_land_in_files_named_by_drawing_path_theme_and_slide() {
         let folder = TempDir::new().unwrap();
         let exported = Exported {
             pages: vec![page(3, Some(&STANDARD.encode(b"png")))],
@@ -892,12 +938,25 @@ mod tests {
         };
         let rendered =
             save_renders(&exported, folder.path(), Path::new(DRAWING), Theme::Light).unwrap();
-        let path = folder
-            .path()
-            .join(RENDERS_DIRECTORY)
-            .join("deck-light-03-slide-3.png");
-        assert_eq!(rendered[0].path, path);
-        assert_eq!(fs::read(&path).unwrap(), b"png");
+        let elsewhere = save_renders(
+            &exported,
+            folder.path(),
+            Path::new(OTHER_DRAWING),
+            Theme::Light,
+        )
+        .unwrap();
+        let path = &rendered[0].path;
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert_eq!(
+            path.parent(),
+            Some(folder.path().join(RENDERS_DIRECTORY).as_path())
+        );
+        assert!(
+            name.starts_with("deck-") && name.ends_with("-light-03-slide-3.png"),
+            "{name}"
+        );
+        assert_ne!(elsewhere[0].path, *path);
+        assert_eq!(fs::read(path).unwrap(), b"png");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
