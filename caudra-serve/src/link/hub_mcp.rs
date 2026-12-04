@@ -22,7 +22,8 @@ use caudra_config::interpolation::holds_reference;
 use caudra_config::mcp::{MAX_TIMEOUT_MS, MCP_FILE};
 use caudra_link::Acting;
 use caudra_link::control::{
-    HUB_MCP_VERSION, HubMcpAuth, HubMcpServer, LeaseOutcome, REFUSED_DEFINITION,
+    HUB_MCP_VERSION, HubMcpAuth, HubMcpServer, LeaseOutcome, MAX_HUB_MCP_TIMEOUT_MS,
+    REFUSED_DEFINITION,
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::{McpServerName, load_mcp_auth};
@@ -48,6 +49,8 @@ const SIGNS_IN: &str = "It signs in with headers or OAuth, which the hub does no
 const REFERENCE: &str = "Its URL reads a variable or a file, which never leaves the hub. Write the URL out in mcp.toml to lend it";
 const DEFINITION: &str = "Its timeout is not one a node takes";
 const UNSAFE: &str = "Its name or URL is not one a node takes: the URL must be http or https with no user name, password, query, or fragment";
+
+const _: () = assert!(MAX_HUB_MCP_TIMEOUT_MS == MAX_TIMEOUT_MS);
 
 #[cfg(test)]
 pub(crate) static HUB_MCP_FILE: OnceLock<PathBuf> = OnceLock::new();
@@ -179,8 +182,6 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
     };
     let definition = if [name, http.url.as_str()].into_iter().any(holds_reference) {
         Err(REFERENCE_KIND)
-    } else if server.timeout == 0 || server.timeout > MAX_TIMEOUT_MS {
-        Err(REFUSED_DEFINITION)
     } else {
         let server = HubMcpServer {
             version: HUB_MCP_VERSION,
@@ -189,6 +190,7 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
             timeout: server.timeout,
             auth,
             allow_private: http.allow_private,
+            unknown: BTreeMap::new(),
         };
         match server.problem() {
             Some(code) => Err(code),

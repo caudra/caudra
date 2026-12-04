@@ -13,7 +13,9 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use caudra_link::control::{RefusedEndpoint, RefusedMcpServer, RefusedProvider};
+use caudra_link::control::{
+    MAX_HUB_MCP_SERVERS, RefusedEndpoint, RefusedMcpServer, RefusedProvider,
+};
 use caudra_link::{Acting, LinkError};
 use caudra_providers::accounts::hub::vault;
 use http::{HeaderMap, StatusCode};
@@ -579,12 +581,14 @@ fn add(
         });
     }
     resource.give(holding, known.by.as_ref());
-    if !fits(
-        &holding.accounts,
-        known.exports,
-        known.endpoints.lendable_all(&holding.endpoints),
-        known.mcp.lendable_all(&holding.mcp),
-    ) {
+    if holding.mcp.len() > MAX_HUB_MCP_SERVERS
+        || !fits(
+            &holding.accounts,
+            known.exports,
+            known.endpoints.lendable_all(&holding.endpoints),
+            known.mcp.lendable_all(&holding.mcp),
+        )
+    {
         resource.take(holding);
         return Err(Refusal::of(TOO_MANY_KIND));
     }

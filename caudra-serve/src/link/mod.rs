@@ -54,8 +54,8 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, LeaseOutcome, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS,
-    MCP_LEASE_PROVIDER, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey,
+    Inventory, InventorySession, LeaseOutcome, LeaseResource, MAX_DIRECT_CANDIDATES,
+    MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey,
     QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
@@ -1549,6 +1549,7 @@ impl LinkHub {
                 }
                 Ok(Message::LeaseRequest {
                     request,
+                    resource,
                     provider,
                     account,
                     rejected,
@@ -1570,7 +1571,7 @@ impl LinkHub {
                     tokio::spawn(async move {
                         let _in_flight = in_flight;
                         let outcome = blocking(move || {
-                            if provider == MCP_LEASE_PROVIDER {
+                            if resource == LeaseResource::McpServer {
                                 return hub_mcp::lend(&node, &account);
                             }
                             hub_accounts::lend(
@@ -2118,7 +2119,11 @@ fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
     });
     accounts
         .chain(endpoints)
-        .map(|(provider, account)| Message::LeaseRevoked { provider, account })
+        .map(|(provider, account)| Message::LeaseRevoked {
+            resource: LeaseResource::Account,
+            provider,
+            account,
+        })
         .chain(
             (before.accounts != after.accounts
                 || before.tenure != after.tenure

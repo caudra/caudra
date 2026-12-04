@@ -11,8 +11,8 @@ use caudra_agent::mcp::file::McpFile;
 use caudra_config::global_config_dir;
 use caudra_config::mcp::MCP_FILE;
 use caudra_link::control::{
-    HubMcpAuth, HubMcpServer, MAX_HUB_MCP_SERVERS, Message, REFUSED_NAME_TAKEN, REFUSED_TOO_MANY,
-    RefusedMcpServer,
+    HubMcpAuth, HubMcpServer, MAX_HUB_MCP_SERVERS, Message, REFUSED_DEFINITION, REFUSED_NAME_TAKEN,
+    REFUSED_TOO_MANY, RefusedMcpServer,
 };
 use caudra_link::identity::Locator;
 use caudra_providers::accounts::hub::{LentMcp, LentMcpAuth, LentMcpServer, RefusedMcp};
@@ -168,7 +168,15 @@ impl HubLeases {
             .filter(|mcp| tenure.as_ref() == Some(&mcp.tenure))
             .map(|mcp| LentMcp {
                 hub: hub.clone(),
-                servers: mcp.screen.servers.clone(),
+                servers: mcp
+                    .screen
+                    .servers
+                    .iter()
+                    .map(|server| LentMcpServer {
+                        definition: format!("{}/{}", mcp.tenure, server.definition),
+                        ..server.clone()
+                    })
+                    .collect(),
                 refused: mcp
                     .screen
                     .refused
@@ -184,8 +192,9 @@ impl HubLeases {
 }
 
 /// The servers among `told` this node takes from its managing hub, and why
-/// it refuses each other: over the bounds, out of shape, or under a name a
-/// server of its own global `mcp.toml` already answers to.
+/// it refuses each other: over the bounds, out of shape, signing in, which
+/// no hub lends yet, or under a name a server of its own global `mcp.toml`
+/// already answers to.
 fn screen_mcp(told: &[HubMcpServer]) -> (Vec<LentMcpServer>, Vec<RefusedMcpServer>) {
     let own = if told.is_empty() {
         Some(HashSet::new())
@@ -199,6 +208,8 @@ fn screen_mcp(told: &[HubMcpServer]) -> (Vec<LentMcpServer>, Vec<RefusedMcpServe
             Some(REFUSED_TOO_MANY)
         } else if let Some(code) = server.problem() {
             Some(code)
+        } else if server.auth != HubMcpAuth::None {
+            Some(REFUSED_DEFINITION)
         } else if own.as_ref().is_none_or(|own| own.contains(&server.name))
             || taken.iter().any(|kept| kept.name == server.name)
         {

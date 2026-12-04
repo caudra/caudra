@@ -22,9 +22,9 @@ use caudra_config::providers::{PROVIDERS_FILE, Protocol, ProvidersFile};
 use caudra_link::LinkError;
 use caudra_link::control::{
     Control, HubAccount, HubAccountKind as WireKind, HubEndpoint, HubMcpServer, HubProvider,
-    LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_ENDPOINTS, MAX_HUB_PROVIDERS, Message,
-    ModelClass, QuotaWindowReading, REFUSED_DEFINITION, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL,
-    REFUSED_TAKEN, REFUSED_TOO_MANY, RefusedEndpoint, RefusedProvider,
+    LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret, MAX_HUB_ENDPOINTS, MAX_HUB_PROVIDERS,
+    Message, ModelClass, QuotaWindowReading, REFUSED_DEFINITION, REFUSED_NAME_TAKEN,
+    REFUSED_PROTOCOL, REFUSED_TAKEN, REFUSED_TOO_MANY, RefusedEndpoint, RefusedProvider,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
@@ -412,6 +412,8 @@ impl HubLeases {
 
     /// Drops what `hub` lent once the link `token` names ended, unless
     /// another link took its place, and fails every request still waiting.
+    /// Its MCP servers go too, as they run only while its link is up: the
+    /// hub tells them again when it links again.
     fn unlinked(&self, hub: &str, token: u64) {
         let providers = {
             let mut leasing = self.leasing();
@@ -423,6 +425,12 @@ impl HubLeases {
                 return;
             }
             leasing.links.remove(hub);
+            if leasing.mcp_by(hub).is_some() {
+                let before = leasing.mcp_servers().to_vec();
+                leasing.mcp = None;
+                tracing::info!(%hub, "dropped the hub's MCP servers as its link ended");
+                self.note_mcp(&before, &leasing);
+            }
             leasing.withdraw(hub, |_, _| true)
         };
         refresh_pools(providers);
@@ -993,6 +1001,7 @@ impl HubLeases {
         };
         let sent = control.send(Message::LeaseRequest {
             request,
+            resource: LeaseResource::Account,
             provider: provider.to_owned(),
             account: account.to_owned(),
             rejected: rejected.map(LeasedSecret::new),

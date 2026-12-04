@@ -11,7 +11,7 @@ use futures::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     pin::Pin,
     sync::{
@@ -41,9 +41,9 @@ use crate::{
         Counter, HUB_ENDPOINT_VERSION, HUB_MCP_VERSION, HUB_PROVIDER_VERSION, Heartbeat, Hello,
         Holder, HubAccount, HubAccountKind, HubEndpoint, HubMcpAuth, HubMcpServer, HubProvider,
         Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant,
-        LeaseOutcome, LeasedSecret, MAX_HUB_MODEL_ID_CHARS, MAX_HUB_PROVIDER_MODELS,
-        MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, MAX_INVENTORY_ENTRIES,
-        MAX_LABEL_CHARS, MCP_LEASE_PROVIDER, Message, MessageQueue, ModelClass, MoveOutcome,
+        LeaseOutcome, LeaseResource, LeasedSecret, MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS,
+        MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
+        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome,
         MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading,
         REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME,
         REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN,
@@ -122,6 +122,7 @@ const LENT_ENDPOINT: &str = "tunnel";
 const LENT_MCP: &str = "issues";
 const LENT_MCP_URL: &str = "https://mcp.example.com/mcp";
 const LENT_MCP_TIMEOUT_MS: u64 = 30_000;
+const UNKNOWN_MCP_FIELD: &str = "headers";
 const LEASED_HEADER: &str = "X-Api-Key";
 const LENT_PROTOCOL: &str = "openai";
 /// Well inside the close deadline, which the manual clock never reaches.
@@ -1412,6 +1413,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
+                resource: LeaseResource::Account,
                 provider: ModelClass::Decisions.as_str().into(),
                 account: LENT_ENDPOINT.into(),
                 rejected: None,
@@ -1422,6 +1424,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
+                resource: LeaseResource::Account,
                 provider: LEASED_PROVIDER.into(),
                 account: LEASED_ACCOUNT.into(),
                 rejected: Some(LeasedSecret::new(LEASED_ACCESS)),
@@ -1459,7 +1462,8 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
-                provider: MCP_LEASE_PROVIDER.into(),
+                resource: LeaseResource::McpServer,
+                provider: String::new(),
                 account: LENT_MCP.into(),
                 rejected: None,
                 definition: Some(lent_mcp().digest()),
@@ -1480,6 +1484,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         ),
         (
             Message::LeaseRevoked {
+                resource: LeaseResource::Account,
                 provider: LEASED_PROVIDER.into(),
                 account: LEASED_ACCOUNT.into(),
             },
@@ -1618,6 +1623,7 @@ fn lent_mcp() -> HubMcpServer {
         timeout: LENT_MCP_TIMEOUT_MS,
         auth: HubMcpAuth::None,
         allow_private: false,
+        unknown: BTreeMap::new(),
     }
 }
 
@@ -1630,6 +1636,9 @@ fn lent_mcp() -> HubMcpServer {
 #[test_case(|lent| lent.url = format!("{LENT_MCP_URL}?key=sk"), Some(REFUSED_BASE_URL) ; "query_in_url")]
 #[test_case(|lent| lent.url = format!("{LENT_MCP_URL}#sk"), Some(REFUSED_BASE_URL) ; "fragment_in_url")]
 #[test_case(|lent| lent.url = format!("{LENT_MCP_URL}/{}", "v".repeat(MAX_HUB_PROVIDER_URL_CHARS)), Some(REFUSED_BASE_URL) ; "long_url")]
+#[test_case(|lent| lent.timeout = 0, Some(REFUSED_DEFINITION) ; "no_timeout")]
+#[test_case(|lent| lent.timeout = MAX_HUB_MCP_TIMEOUT_MS + 1, Some(REFUSED_DEFINITION) ; "long_timeout")]
+#[test_case(|lent| drop(lent.unknown.insert(UNKNOWN_MCP_FIELD.into(), Value::Bool(true))), Some(REFUSED_DEFINITION) ; "unknown_field")]
 fn a_node_takes_a_hub_mcp_server_only_within_bounds(
     change: fn(&mut HubMcpServer),
     expected: Option<&str>,
@@ -1638,6 +1647,18 @@ fn a_node_takes_a_hub_mcp_server_only_within_bounds(
     change(&mut lent);
 
     assert_eq!(lent.problem(), expected);
+}
+
+/// A field this build does not read survives decoding, so the node
+/// refuses the definition instead of running what it half read.
+#[test]
+fn a_hub_mcp_server_keeps_a_field_it_does_not_read() {
+    let mut encoded = serde_json::to_value(lent_mcp()).unwrap();
+    encoded[UNKNOWN_MCP_FIELD] = Value::Bool(true);
+
+    let decoded: HubMcpServer = serde_json::from_value(encoded).unwrap();
+
+    assert_eq!(decoded.problem(), Some(REFUSED_DEFINITION));
 }
 
 /// A lent MCP server's digest moves with each field a node sends with, so

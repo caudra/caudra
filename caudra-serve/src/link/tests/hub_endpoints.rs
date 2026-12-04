@@ -11,8 +11,9 @@ use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
 use caudra_link::Management;
 use caudra_link::control::{
-    HUB_ENDPOINT_VERSION, HubEndpoint, LeaseGrant, LeaseOutcome, Message as ControlMessage,
-    ModelClass, REFUSED_BASE_URL, REFUSED_NAME_TAKEN, REFUSED_STALE_DEFINITION,
+    HUB_ENDPOINT_VERSION, HubEndpoint, LeaseGrant, LeaseOutcome, LeaseResource,
+    Message as ControlMessage, ModelClass, REFUSED_BASE_URL, REFUSED_NAME_TAKEN,
+    REFUSED_STALE_DEFINITION,
 };
 use caudra_providers::accounts::hub::key_digest;
 use caudra_storage::auth::save_decision_credentials;
@@ -425,6 +426,7 @@ fn a_replaced_endpoint_key_revokes_the_nodes_lease() {
     assert_eq!(
         replaced,
         [ControlMessage::LeaseRevoked {
+            resource: LeaseResource::Account,
             provider: ModelClass::Decisions.as_str().to_owned(),
             account: KEYED.to_owned(),
         }]

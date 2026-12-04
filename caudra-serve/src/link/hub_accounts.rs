@@ -956,7 +956,13 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
         }
     }
     if !mcp.is_empty() {
-        lending.mcp = McpExports::read(&links.store)?.lendable_all(&mcp);
+        lending.mcp = match McpExports::read(&links.store) {
+            Ok(exports) => exports.lendable_all(&mcp),
+            Err(error) => {
+                tracing::warn!(node = %id, %error, "lent no MCP server: the hub's mcp.toml did not load");
+                Vec::new()
+            }
+        };
     }
     Ok(lending)
 }

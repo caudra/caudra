@@ -14,8 +14,8 @@ use std::time::Duration;
 use axum::body::Body;
 use caudra_agent::native::{NATIVE_PROTOCOL_VERSION, check_version};
 use caudra_link::control::{
-    ADDRESSES_FEATURE, Control, Counter, Holder, InventorySession, Message, StatusActivity,
-    StatusShell, StatusSubagent,
+    ADDRESSES_FEATURE, Control, Counter, Holder, InventorySession, LeaseResource, Message,
+    StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::random_id;
 use caudra_link::{
@@ -933,7 +933,11 @@ async fn hear(
                     linked.answered(&request.to_string(), outcome);
                 }
             }
-            Ok(Message::LeaseRevoked { provider, account }) => {
+            Ok(Message::LeaseRevoked {
+                resource: LeaseResource::Account,
+                provider,
+                account,
+            }) => {
                 if let Some(leases) = leases {
                     leases.revoked(hub, &provider, &account);
                 }
