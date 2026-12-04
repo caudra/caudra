@@ -10,11 +10,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use tracing::error;
+
 use super::ScmError;
 
 /// How often a request waiting for a read asks its `stop`.
 const STOP_POLL: Duration = Duration::from_millis(50);
 const THREAD_NAME: &str = "git-flight";
+/// What the requests of a read that panicked or never started are answered.
+const READ_STOPPED: &str = "the read stopped unexpectedly";
 
 /// The reads that took their place, for tests. Debug builds only.
 #[cfg(debug_assertions)]
@@ -131,7 +135,7 @@ impl<T: Send + Sync + 'static> Flights<T> {
     }
 
     /// Runs `read` for `flight` on a thread of its own once `after` landed, then lands it and
-    /// has the read queued after it run in its place.
+    /// has the read queued after it run in its place, whether `read` answered or panicked.
     fn fly(
         &'static self,
         key: PathBuf,
@@ -139,21 +143,25 @@ impl<T: Send + Sync + 'static> Flights<T> {
         after: Option<Arc<Flight<T>>>,
         read: Read<T>,
     ) {
-        let flown = Arc::clone(&flight);
-        let flown_key = key.clone();
+        let mut landing = Landing {
+            flights: self,
+            key,
+            flight,
+            answer: None,
+        };
         let spawned = thread::Builder::new()
             .name(THREAD_NAME.to_owned())
             .spawn(move || {
                 if let Some(after) = after {
                     after.wait_landed();
                 }
+                let flown = &landing.flight;
                 let abandoned = || flown.abandoned();
                 let begun = || flown.begin();
-                let answer = read(&abandoned, &begun).map(Arc::new);
-                self.land(&flown_key, &flown, answer);
+                landing.answer.replace(read(&abandoned, &begun).map(Arc::new));
             });
         if let Err(error) = spawned {
-            self.land(&key, &flight, Err(ScmError::Read(error.to_string())));
+            error!(%error, "failed to start a git read");
         }
     }
 
@@ -192,6 +200,26 @@ impl<T: Send + Sync + 'static> Flights<T> {
                 .map(|flight| lock(&flight.state).waiting)
                 .sum()
         })
+    }
+}
+
+/// Lands a flight when it drops: with the answer its read gave, else with an error, so a read
+/// that panics or whose thread never started still answers its requests and lets the read
+/// queued after it run.
+struct Landing<T: Send + Sync + 'static> {
+    flights: &'static Flights<T>,
+    key: PathBuf,
+    flight: Arc<Flight<T>>,
+    answer: Option<Result<Arc<T>, ScmError>>,
+}
+
+impl<T: Send + Sync + 'static> Drop for Landing<T> {
+    fn drop(&mut self) {
+        let answer = self
+            .answer
+            .take()
+            .unwrap_or_else(|| Err(ScmError::Read(READ_STOPPED.to_owned())));
+        self.flights.land(&self.key, &self.flight, answer);
     }
 }
 
@@ -277,6 +305,8 @@ mod tests {
     const FOLLOWING: usize = 5;
     const SHARED: &str = "shared";
     const LEFT: &str = "left";
+    const PANICKING: &str = "panicking";
+    const INJECTED_PANIC: &str = "a read that panics";
 
     static FLIGHTS: Flights<usize> = Flights::new();
 
@@ -313,6 +343,35 @@ mod tests {
             for answer in following {
                 assert_eq!(*answer.join().unwrap().unwrap(), 2);
             }
+        });
+        assert_eq!(FLIGHTS.waiting(&key), 0);
+    }
+
+    #[test]
+    fn a_read_that_panics_answers_its_requests_and_the_next_read_runs() {
+        let key = PathBuf::from(PANICKING);
+        let (started, has_started) = flume::bounded(1);
+        let (release, released) = flume::bounded(1);
+        let panicking = move |_: &dyn Fn() -> bool, begun: &dyn Fn()| {
+            begun();
+            started.send(()).unwrap();
+            released.recv().unwrap();
+            panic!("{INJECTED_PANIC}")
+        };
+        let following = |_: &dyn Fn() -> bool, begun: &dyn Fn()| {
+            begun();
+            Ok(FOLLOWING)
+        };
+        thread::scope(|scope| {
+            let first = scope.spawn(|| FLIGHTS.ask(key.clone(), &never, panicking));
+            has_started.recv().unwrap();
+            let next = scope.spawn(|| FLIGHTS.ask(key.clone(), &never, following));
+            while FLIGHTS.waiting(&key) < 2 {
+                thread::yield_now();
+            }
+            release.send(()).unwrap();
+            assert!(matches!(first.join().unwrap(), Err(ScmError::Read(_))));
+            assert_eq!(*next.join().unwrap().unwrap(), FOLLOWING);
         });
         assert_eq!(FLIGHTS.waiting(&key), 0);
     }
