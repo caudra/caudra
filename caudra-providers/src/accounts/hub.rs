@@ -233,6 +233,57 @@ pub trait HubCredentials: Send + Sync {
     /// endpoints, after its `providers.toml` may have changed, and tells the
     /// hub of a name now taken.
     fn rescreen(&self) {}
+
+    /// The MCP servers the managing hub lends now, and those it lends that
+    /// this node refused.
+    fn lent_mcp(&self) -> LentMcp {
+        LentMcp::default()
+    }
+}
+
+/// How a lent MCP server signs in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LentMcpAuth {
+    None,
+    Headers,
+    OAuth,
+}
+
+/// A remote MCP server the managing hub lends, as this process holds it in
+/// memory: where it sends, how long it waits, whether it may reach a
+/// private address, how it signs in, and the digest of the definition, which
+/// whatever it signs in with is leased for alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LentMcpServer {
+    pub name: String,
+    pub url: String,
+    pub timeout_ms: u64,
+    pub allow_private: bool,
+    pub auth: LentMcpAuth,
+    pub definition: String,
+}
+
+/// A server the managing hub lends that this node refused, and the code
+/// that says why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedMcp {
+    pub name: String,
+    pub code: String,
+}
+
+/// The MCP servers the hub `hub` lends now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LentMcp {
+    pub hub: String,
+    pub servers: Vec<LentMcpServer>,
+    pub refused: Vec<RefusedMcp>,
+}
+
+/// What the installed [`HubCredentials`] lends of MCP, none without one.
+pub fn lent_mcp() -> LentMcp {
+    hub_credentials()
+        .map(|hub| hub.lent_mcp())
+        .unwrap_or_default()
 }
 
 /// A decision or embedding endpoint the managing hub lends, as this process

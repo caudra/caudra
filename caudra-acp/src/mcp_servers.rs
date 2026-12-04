@@ -26,6 +26,7 @@ fn injected_servers(servers: &[McpServer]) -> Vec<(String, RawTransport)> {
                     url: http.url.clone(),
                     headers: pairs(&http.headers, |h| (&h.name, &h.value)),
                     oauth: None,
+                    allow_private: false,
                 }),
             )),
             McpServer::Stdio(stdio) => Some((

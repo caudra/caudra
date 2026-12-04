@@ -209,6 +209,7 @@ wire_unit_enum!(WireMcpConfigSource from McpConfigSource {
     Global,
     Project,
     Runtime,
+    Hub,
 });
 
 wire_unit_enum!(WireMcpKind from McpServerKind {

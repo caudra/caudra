@@ -40,6 +40,7 @@ pub mod transport;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -57,7 +58,7 @@ use serde_json::{Value, json};
 use smol::Timer;
 use tracing::{debug, info, warn};
 
-use self::auth_source::AuthSource;
+use self::auth_source::{AuthSource, NoSignIn};
 use self::call::{CallScope, Elicitor};
 use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 #[cfg(debug_assertions)]
@@ -94,6 +95,10 @@ const STARTUP_EPOCH: u64 = 0;
 const PROMPT_TOOL: &str = "mcp_prompt";
 const MCP_UNAVAILABLE: &str = "MCP not available";
 const INVALID_CONFIG: &str = "invalid server configuration";
+/// Why a server the hub lends does not start: the node sends to it only at a
+/// public address over HTTPS unless the hub allowed private addresses.
+pub const LENT_PRIVATE: &str = "the hub lends this server at a private address or over plain HTTP without allow_private, so this node does not send to it";
+const LENT_NOT_HTTP: &str = "a hub lends only HTTP servers";
 /// How long a server's list changes settle before it is listed again, so a
 /// burst of them costs one listing.
 pub const LIST_CHANGE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -2097,9 +2102,13 @@ async fn start_server(config: &ServerConfig, trusted: bool) -> Result<StartResul
             headers,
             resolved,
             config.timeout,
-            caudra_storage::StateDir::resolve()
-                .ok()
-                .map(AuthSource::Stored),
+            if config.lent {
+                Some(AuthSource::Lent(Arc::new(NoSignIn)))
+            } else {
+                caudra_storage::StateDir::resolve()
+                    .ok()
+                    .map(AuthSource::Stored)
+            },
         )?),
     };
     let discovery = era::connect(transport.as_ref(), config.timeout).await?;
@@ -2187,8 +2196,17 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
                 config_digest,
             });
         let disabled = !raw.enabled;
-        let parsed = parse_server(name.clone(), raw).map(|mut server| {
+        let lent = source == McpConfigSource::Hub;
+        let refused = lent
+            .then(|| lent_refusal(&raw.transport, resolved.as_deref().map_err(String::as_str)))
+            .flatten();
+        let parsed = match refused {
+            Some(reason) => Err(McpError::Config(reason)),
+            None => parse_server(name.clone(), raw),
+        }
+        .map(|mut server| {
             server.local_execution = local_execution;
+            server.lent = lent;
             server
         });
         let (config, status) = match parsed {
@@ -2269,6 +2287,26 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         local_execution,
         project_root,
         global_dir: global_config_dir(),
+    }
+}
+
+/// Why this node does not send to a server the hub lends: its address
+/// could not be pinned, or it is reached over plain HTTP or at an address
+/// other than a public one, which only the hub's `allow_private` lets it
+/// reach. `None` when it may.
+fn lent_refusal(transport: &RawTransport, resolved: Result<&[IpAddr], &str>) -> Option<String> {
+    let RawTransport::Http(http) = transport else {
+        return Some(LENT_NOT_HTTP.into());
+    };
+    match resolved {
+        Err(error) => Some(format!("cannot resolve MCP URL: {error}")),
+        Ok(_) if http.allow_private => None,
+        Ok(addresses)
+            if requires_project_trust(transport) || addresses.iter().copied().any(risky_ip) =>
+        {
+            Some(LENT_PRIVATE.into())
+        }
+        Ok(_) => None,
     }
 }
 
@@ -2841,6 +2879,7 @@ mod tests {
                 url: url.into(),
                 headers: HashMap::new(),
                 oauth: None,
+                allow_private: false,
             }),
         }
     }
@@ -2987,6 +3026,7 @@ mod tests {
                 args: vec![],
                 environment: HashMap::new(),
             },
+            lent: false,
         }
     }
 
