@@ -1225,6 +1225,19 @@ impl Scm {
         Ok(())
     }
 
+    /// Whether the cursor is on a folder or a section header of a status cut
+    /// short, where staging, unstaging or discarding the group would leave out
+    /// the changes the status never listed.
+    pub fn refuses_group(&self) -> bool {
+        let section = self.cursor.section;
+        self.changes_cut_short
+            && section.is_changes()
+            && !matches!(
+                self.cursor.row.and_then(|row| self.row_at(section, row)),
+                Some(Row::Change { .. })
+            )
+    }
+
     /// How many paths the cursor covers, which is what a question about
     /// throwing them all away has to say out loud before it is answered.
     pub fn scope_len(&self) -> usize {

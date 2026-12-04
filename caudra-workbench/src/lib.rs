@@ -107,6 +107,9 @@ const CONFLICT: &str = "conflict";
 const NOT_IN_WORKTREE: &str = " is not in the working tree";
 /// Why a question about discarding went away unanswered.
 const DISCARD_SCOPE_MOVED: &str = "The files to discard changed, so nothing was discarded";
+/// Why a folder or a section cannot be staged, unstaged or discarded whole.
+const PARTIAL_STATUS: &str =
+    "Status lists only some changes. Stage, unstage or discard files one at a time";
 /// Between the path a rename left and the one it made, in a diff tab's title.
 const RENAMED_TO: &str = " \u{2192} ";
 const SAVE_LABEL: &str = "Save";
@@ -4180,6 +4183,9 @@ impl Workbench {
     }
 
     fn stage_selected(&mut self) {
+        if self.refused_group() {
+            return;
+        }
         if self.remote_scm.is_some() {
             let paths = match self.scm.workspace_paths() {
                 Ok(paths) => paths,
@@ -4206,6 +4212,16 @@ impl Workbench {
         self.apply_marks();
     }
 
+    /// Says why the folder or section under the cursor is not acted on whole,
+    /// when it is not. Answers whether it said so.
+    fn refused_group(&mut self) -> bool {
+        let refused = self.scm.refuses_group();
+        if refused {
+            self.flash = Some(PARTIAL_STATUS.to_owned());
+        }
+        refused
+    }
+
     /// One file is armed on the row and confirmed there. A folder or a whole
     /// section is asked about instead, because the row says how many paths it
     /// covers but not what is in them, and git keeps no copy of what a discard
@@ -4216,6 +4232,9 @@ impl Workbench {
             return;
         }
         self.scm.disarm();
+        if self.refused_group() {
+            return;
+        }
         // Only where the row paints the control. A staged folder has an index
         // entry standing between its files and what a discard would restore,
         // so it offers unstaging instead.
@@ -5437,11 +5456,11 @@ mod tests {
         DocumentKey, Drag, EDGE_SCROLL_LINES, ExplorerSection, Focus, HOST_FILE_UNMENTIONABLE,
         Input, InputKind, LOCAL_GRAPH_SOURCE, LOCAL_REMOTE_OPS, Layout, LocalSourceError,
         MAX_SIDEBAR_WIDTH, MIN_EDITOR_WIDTH, MIN_SECTION_ROWS, MIN_SIDEBAR_WIDTH, MediaSummary,
-        MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE, PaintedMarkdown,
-        RENAMED_TO, RENDERED_READ_ONLY, RemoteOp, RemoteOps, SCROLL_COLUMNS, SCROLL_LINES,
-        ScmLayout, Section, SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel, Target, Toggle,
-        Workbench, WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections,
-        remote_change_sides, scm,
+        MenuAction, NEW_FILE_PROMPT, NO_RENDERED_VIEW, NOT_IN_WORKTREE, PARTIAL_STATUS,
+        PaintedMarkdown, RENAMED_TO, RENDERED_READ_ONLY, RemoteOp, RemoteOps, SCROLL_COLUMNS,
+        SCROLL_LINES, ScmLayout, Section, SectionRect, SidebarView, SyntaxDiffs, Tab, TabLabel,
+        Target, Toggle, Workbench, WorkbenchAction, WorkbenchPath, WorkbenchStyles, keys, layout,
+        layout_sections, remote_change_sides, scm,
     };
     use crate::chrome::ELLIPSIS;
     use crate::editor::{DiffKind, DiffStatus, VisualRow, buffer::Buffer, render};
@@ -5744,6 +5763,8 @@ mod tests {
     const NESTED_CHANGE: &str = "src/a.txt";
     const NESTED_FOLDER_FILES: [&str; 2] = [NESTED_CHANGE, "src/b.txt"];
     const NESTED_TOP: &str = "top.txt";
+    const GROUP_NOT_REFUSED: &str =
+        "a status cut short refuses to act on a folder or a section, and acts on one file";
     const STALE_QUESTION: &str =
         "a discard question acts on what it showed, and goes away once a status changes that";
     const FILE_NOT_OPENED: &str =
@@ -9377,6 +9398,69 @@ mod tests {
             nested_content(&dir, NESTED_TOP),
             NESTED_REWRITE,
             "{STALE_QUESTION}"
+        );
+    }
+
+    /// [`nested_repository`] with the status it read landed again as cut short.
+    fn cut_short_nested() -> (TempDir, Workbench) {
+        let (dir, mut workbench) = nested_repository();
+        let changes = (0..)
+            .map_while(|index| workbench.scm.change(index).cloned())
+            .collect();
+        workbench
+            .scm
+            .reads_mut()
+            .ask_status_answering(Ok(StatusRead {
+                changes,
+                truncated: true,
+                head: None,
+                remote: None,
+                operation: None,
+            }));
+        workbench.tick();
+        (dir, workbench)
+    }
+
+    #[test_case(keys::STAGE_TOGGLE, None ; "staging the section")]
+    #[test_case(keys::STAGE_TOGGLE, Some(Section::Unstaged) ; "staging a folder")]
+    #[test_case(keys::DISCARD, None ; "discarding the section")]
+    #[test_case(keys::DISCARD, Some(Section::Unstaged) ; "discarding a folder")]
+    fn a_status_cut_short_refuses_to_act_on_a_group(bind: keys::Bind, folder: Option<Section>) {
+        let (dir, mut workbench) = cut_short_nested();
+        let row = folder.map(|section| folder_row(&workbench, section));
+        workbench.scm.select(Section::Unstaged, row);
+
+        workbench.handle_key(press(bind));
+
+        assert_eq!(workbench.flash.as_deref(), Some(PARTIAL_STATUS));
+        assert!(workbench.confirm.is_none(), "{GROUP_NOT_REFUSED}");
+        assert_eq!(
+            workbench.scm.count(Section::Staged),
+            0,
+            "{GROUP_NOT_REFUSED}"
+        );
+        for name in NESTED_FOLDER_FILES.into_iter().chain([NESTED_TOP]) {
+            assert_eq!(
+                nested_content(&dir, name),
+                NESTED_REWRITE,
+                "{GROUP_NOT_REFUSED}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_status_cut_short_still_stages_one_file() {
+        let (_dir, mut workbench) = cut_short_nested();
+        select_relative(&mut workbench, Section::Unstaged, NESTED_TOP);
+
+        workbench.handle_key(press(keys::STAGE_TOGGLE));
+
+        assert_eq!(workbench.flash, None, "{GROUP_NOT_REFUSED}");
+        workbench.tick();
+        assert_eq!(
+            workbench.scm.count(Section::Staged),
+            1,
+            "{GROUP_NOT_REFUSED}"
         );
     }
 
