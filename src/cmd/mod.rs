@@ -43,7 +43,9 @@ use color_eyre::eyre::Context;
 
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::browser;
-use caudra_agent::tools::native::skill::{host_skill, install_builtin_skill};
+use caudra_agent::tools::native::skill::{
+    BuiltinSkill, host_skill, install_builtin_skill, remove_builtin_skill,
+};
 use caudra_config::config_file::{
     self, ConfigFileError, global_init_lua_path, project_init_lua_path,
 };
@@ -461,10 +463,11 @@ fn reconcile_worktrees(storage: &StateDir, cwd: &Path) -> Vec<String> {
 /// directly, so `caudra-agent` stays free of a config dependency it would
 /// otherwise need only for two numbers.
 ///
-/// Not installing a builtin skill is how its `plugins.skill` switch takes
-/// effect, and how an experiment that is off keeps its authoring skill out of
-/// sight. The `caudra-plugin-dev` skill is rendered from the live Lua API
-/// docs, so only `caudra-lua` can build it, and `caudra-docs` reads the user
+/// Installing or removing a builtin skill is how its `plugins.skill` switch
+/// takes effect, and not installing one is how an experiment that is off
+/// keeps its authoring skill out of sight. The `caudra-plugin-dev` skill is
+/// rendered from the live Lua API docs, so only `caudra-lua` can build it,
+/// and `caudra-docs` reads the user
 /// docs this binary embeds. A terminal host's skill, such as `herdr` or
 /// `orca`, exists only inside that host, the one place its CLI reaches a
 /// session. `[web]` reaches every local Workcell host's `webfetch` here too,
@@ -477,15 +480,15 @@ fn configure_native_tools(config: &Config) {
     if agent.builtin_skills.automation_dev && agent.features.enabled(Feature::Automations) {
         install_builtin_skill(caudra_agent::automation::skill::automation_dev_skill());
     }
-    if agent.builtin_skills.docs {
-        install_builtin_skill(docs::skill());
-    }
-    if agent.builtin_skills.typst {
-        install_builtin_skill(caudra_agent::code::typst::skill::typst_skill());
-    }
-    if agent.builtin_skills.slide_decks {
-        install_builtin_skill(caudra_agent::code::drawing::skill::slide_decks_skill());
-    }
+    switch_builtin_skill(agent.builtin_skills.docs, docs::skill());
+    switch_builtin_skill(
+        agent.builtin_skills.typst,
+        caudra_agent::code::typst::skill::typst_skill(),
+    );
+    switch_builtin_skill(
+        agent.builtin_skills.slide_decks,
+        caudra_agent::code::drawing::skill::slide_decks_skill(),
+    );
     caudra_agent::skill_pack::install_all(&agent.builtin_skills.packs());
     if let Some(skill) = caudra_terminal_host::detect().and_then(|host| host.skill()) {
         install_builtin_skill(host_skill(skill));
@@ -500,6 +503,15 @@ fn configure_native_tools(config: &Config) {
             agent.browser.executable.clone(),
             cache,
         ));
+    }
+}
+
+/// A switch turned off on reload removes the skill a session installed earlier.
+fn switch_builtin_skill(on: bool, skill: BuiltinSkill) {
+    if on {
+        install_builtin_skill(skill);
+    } else {
+        remove_builtin_skill(&skill.name);
     }
 }
 
@@ -909,6 +921,8 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use caudra_agent::code::drawing::skill::slide_decks_skill;
+    use caudra_agent::tools::native::skill;
     use caudra_agent::tools::{ToolFilter, ToolRegistry};
     use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
     use caudra_lua::ProjectInit;
@@ -919,9 +933,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        INIT_LUA_SKIPPED, INIT_LUA_UNTRUSTED, Result, cli_plugin_host, load_config,
-        load_recorded_settings, load_settings, permission_mode_seed, require_requested_features,
-        settings_notices,
+        INIT_LUA_SKIPPED, INIT_LUA_UNTRUSTED, Result, cli_plugin_host, configure_native_tools,
+        load_config, load_recorded_settings, load_settings, permission_mode_seed,
+        require_requested_features, settings_notices,
     };
     use crate::cli::Cli;
     use crate::startup::Startup;
@@ -1253,5 +1267,31 @@ mod tests {
         .into_config(false)
         .unwrap();
         assert_eq!(permission_mode_seed(&config), expected);
+    }
+
+    fn slide_decks_config(on: bool) -> Config {
+        let mut config = RawConfig::default().into_config(false).unwrap();
+        config.agent.builtin_skills.slide_decks = on;
+        config
+    }
+
+    /// A reload that turns the switch off removes the skill an earlier load installed, and one
+    /// that turns it back on installs it again.
+    #[test]
+    fn the_slide_decks_switch_installs_and_removes_its_skill() {
+        let registry = ToolRegistry::new();
+        caudra_agent::tools::native::register(&registry, FeatureFlags::all()).unwrap();
+        let name = slide_decks_skill().name;
+        let listed = || {
+            skill::refresh(&registry);
+            skill::inventory(&registry)
+                .iter()
+                .any(|entry| entry.name == name)
+        };
+        let listed_after = [true, false, true].map(|on| {
+            configure_native_tools(&slide_decks_config(on));
+            listed()
+        });
+        assert_eq!(listed_after, [true, false, true]);
     }
 }
