@@ -13,7 +13,7 @@ import { WorkbenchError, type FileRead } from "@/workbench/client"
 import { extensionFor } from "./language"
 import { browsable } from "@/workbench/model"
 import { errorMessage } from "@/lib/error-message"
-import type { CaudraKind } from "@/workbench/schema"
+import { READ_ONLY_KIND, type CaudraKind } from "@/workbench/schema"
 import { caudraMountsOf, keyOf, useWorkbenchClient, useWorktree, worktreeRefOf } from "./use-worktree"
 
 export const SAVE_AS_TITLE = "Save as"
@@ -126,7 +126,7 @@ export function SaveToDialog({ title, description, suggested, write, refuse, sav
     return current ? keyOf(current) : worktrees[0] ? keyOf(worktrees[0]) : null
   })
   const parent = worktrees.find(tree => keyOf(tree) === chosen) ?? null
-  const mounts = useApp(useShallow(state => parent ? caudraMountsOf(state, parent) : []))
+  const mounts = useApp(useShallow(state => parent ? caudraMountsOf(state, parent).filter(mount => mount.kind !== READ_ONLY_KIND) : []))
   const [place, setPlace] = useState<Place>(WORKTREE_PLACE)
   const target = place === WORKTREE_PLACE ? parent : mounts.find(mount => mount.kind === place) ?? parent
   const client = useWorkbenchClient(target?.id ?? "", target ? nodeOf(target) : undefined, target?.instance)

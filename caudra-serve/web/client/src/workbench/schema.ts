@@ -25,7 +25,9 @@ export const treeSchema = z.strictObject({
   })),
   truncated: z.boolean(),
 })
-export const CAUDRA_KINDS = ["config", "plans", "memories", "scratch"] as const
+export const CAUDRA_KINDS = ["config", "plans", "memories", "scratch", "downloads"] as const
+/** The Caudra folder of a project's browser downloads, which the server never writes. */
+export const READ_ONLY_KIND = "downloads"
 export const caudraMountsSchema = z.strictObject({
   mounts: z.array(z.strictObject({ kind: z.enum(CAUDRA_KINDS), id: z.string(), root: z.string() })),
 })

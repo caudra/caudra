@@ -433,6 +433,7 @@ mod tests {
                 downloads: state.path().join("downloads"),
                 uploads: state.path().join("uploads"),
                 incognito: state.path().join("incognito"),
+                shown: state.path().join("shown"),
             },
             log: state.path().join("chrome.log"),
             sandbox: Sandbox::of_this_machine(true),

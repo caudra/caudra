@@ -241,6 +241,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   }, [picking])
   const { actions: downloadActions, dialog: downloadDialog } = useDownloadActions(
     client,
+    node,
+    project,
     target
       ? (attachment) => {
           if (addAttachments(target.id, [attachment])) added(attachment.name, target)

@@ -234,7 +234,8 @@ async fn admit(
         .start()
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, STOPPING))?;
     let removals = state.projects.removals();
-    let root = spawn_blocking(move || worktree_root(&state, &id))
+    let writes = access == Access::Write;
+    let root = spawn_blocking(move || worktree_root(&state, &id, writes))
         .await
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))??;
     let claim = removals
@@ -255,9 +256,9 @@ async fn admit(
 /// The root of one of Caudra's directories by its id, else of the listed
 /// worktree or project outside git `id`, else of the directory a terminal
 /// opened a file in by that id, while the node serves terminals. Blocks.
-fn worktree_root(state: &NodeState, id: &str) -> Result<PathBuf, ApiError> {
+fn worktree_root(state: &NodeState, id: &str, writes: bool) -> Result<PathBuf, ApiError> {
     if let Some(root) = caudra::parse(id) {
-        return caudra::resolve(state, &root);
+        return caudra::resolve(state, &root, writes);
     }
     match state.projects.browsable(id) {
         Ok((root, _)) => Ok(root),

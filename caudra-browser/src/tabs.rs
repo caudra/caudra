@@ -34,6 +34,7 @@ use crate::origin::sources::{RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
 use crate::profile::ProfileLock;
+use crate::shown;
 use crate::wire::{
     BlockedRequest, ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry,
     Owner, Picker, ServerMessage, TabSummary, UploadFile,
@@ -146,6 +147,8 @@ struct Started {
     context: TabContext,
     /// Whether the agent may see it: the user did not control its tab when it started.
     agents: bool,
+    /// Its link in the project's folder of downloads, once it finished.
+    shown: Option<PathBuf>,
 }
 
 /// What a tab [`Browser::open`] creates is called.
@@ -741,6 +744,9 @@ pub struct Files {
     /// One directory per incognito context for what its pages download, removed with the
     /// context, and all of them as the browser starts.
     pub incognito: PathBuf,
+    /// One folder per project, which every profile shares, where each finished download also
+    /// appears for Caudra's viewers.
+    pub shown: PathBuf,
 }
 
 /// Chromium's process and the profile lock it runs under, which goes once the process is reaped.
@@ -830,6 +836,9 @@ impl Browser {
     async fn prepare(self: &Arc<Self>) -> Result<(), BrowserError> {
         let failed = |error: io::Error| BrowserError::Launch(error.to_string());
         remove_directory(&self.files.incognito).map_err(failed)?;
+        if let Err(error) = shown::prune(&self.files.shown) {
+            tracing::warn!(%error, "could not remove the links of downloads that are gone");
+        }
         for directory in [&self.files.downloads, &self.files.uploads] {
             fs::create_dir_all(directory).map_err(failed)?;
         }
@@ -1526,6 +1535,7 @@ impl Browser {
                             project: project.clone(),
                             context,
                             agents,
+                            shown: None,
                         },
                     );
                     project
@@ -1555,13 +1565,22 @@ impl Browser {
                             started.project.clone(),
                         )
                     });
-                if let Some((download, path, project)) = download {
-                    self.publish(ServerMessage::Download {
-                        download,
-                        path,
-                        project,
-                    });
+                let Some((download, file, project)) = download else {
+                    return;
+                };
+                let shown = file
+                    .as_ref()
+                    .and_then(|file| self.show(file, &download, &project));
+                if let Some(shown) = &shown
+                    && let Some(started) = locked(&self.registry).downloads.get_mut(guid)
+                {
+                    started.shown = Some(shown.clone());
                 }
+                self.publish(ServerMessage::Download {
+                    download,
+                    path: shown.or(file),
+                    project,
+                });
             }
             _ => {}
         }
@@ -1587,7 +1606,7 @@ impl Browser {
             .filter(|started| started.project == project)
             .map(|started| ServerMessage::Download {
                 download: started.download.clone(),
-                path: self.file_of(started),
+                path: started.shown.clone().or_else(|| self.file_of(started)),
                 project: started.project.clone(),
             })
             .collect()
@@ -1615,6 +1634,19 @@ impl Browser {
             .get(guid)
             .filter(|started| started.project == project && seen(started))
             .and_then(|started| Some((started.download.clone(), self.file_of(started)?)))
+    }
+
+    /// Links finished download `file` into the folder of project `project`, where it appears for
+    /// Caudra's viewers, and says where.
+    fn show(&self, file: &Path, download: &Download, project: &str) -> Option<PathBuf> {
+        let link = shown::link_path(&self.files.shown, project, &download.guid, &download.name)?;
+        match shown::link(file, &link) {
+            Ok(()) => Some(link),
+            Err(error) => {
+                tracing::warn!(%error, guid = download.guid, project, "a download could not appear in its project's folder");
+                None
+            }
+        }
     }
 
     /// The file a download wrote, once it finished: in the profile's downloads, or in its
@@ -1718,6 +1750,11 @@ impl Browser {
                 .collect::<Vec<_>>()
         };
         for mut started in deleted {
+            if let Some(link) = &started.shown
+                && let Err(error) = shown::unlink(link)
+            {
+                tracing::warn!(%error, context = id, "could not delete an incognito download's link");
+            }
             started.download.state = DownloadState::Deleted;
             self.publish(ServerMessage::Download {
                 download: started.download,

@@ -38,7 +38,7 @@ use http::header::{
     CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::runtime::Handle;
 use tokio::task;
 
@@ -60,7 +60,7 @@ pub use command::{
 };
 pub use reach::over_socket_reach;
 use service::ServingError;
-pub(crate) use service::{BrowserState, Browsers};
+pub(crate) use service::{BrowserState, Browsers, project_downloads};
 
 use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket};
 
@@ -78,22 +78,6 @@ const DOWNLOAD_TICKET_PATH: &str = "/browser/{project}/downloads/{guid}/ticket";
 const GUID_PARAMETER: &str = "{guid}";
 /// A download link opens a file of the server, so it gets no script and no subresource.
 const DOWNLOAD_CSP: &str = "sandbox; default-src 'none'";
-const PLAIN_TEXT: &str = "text/plain; charset=utf-8";
-/// The downloads a link may show in the tab rather than save, by extension. None of these types
-/// runs script, which is why SVG and HTML are absent.
-const VIEWABLE: &[(&str, &str)] = &[
-    ("png", "image/png"),
-    ("jpg", "image/jpeg"),
-    ("jpeg", "image/jpeg"),
-    ("gif", "image/gif"),
-    ("webp", "image/webp"),
-    ("txt", PLAIN_TEXT),
-    ("csv", PLAIN_TEXT),
-    ("json", PLAIN_TEXT),
-    ("md", PLAIN_TEXT),
-    ("log", PLAIN_TEXT),
-];
-const INLINE: &str = "inline";
 /// DevTools runs with an opaque origin wherever it is framed, so it never reaches the device
 /// token or `/api`: its own socket's ticket is all it holds.
 pub(crate) const DEVTOOLS_CSP: &str =
@@ -422,28 +406,12 @@ async fn download_ticket(
         .map_err(|status| ApiError::new(status, NO_TICKET))
 }
 
-/// Whether a download link shows its file in the tab, when its type allows, instead of saving it.
-#[derive(Deserialize)]
-struct DownloadView {
-    #[serde(default)]
-    view: bool,
-}
-
-fn viewable_type(name: &str) -> Option<&'static str> {
-    let extension = name.rsplit_once('.')?.1;
-    VIEWABLE
-        .iter()
-        .find(|(known, _)| known.eq_ignore_ascii_case(extension))
-        .map(|(_, content_type)| *content_type)
-}
-
-/// A finished download, in the ranges a link asks for, until the ticket's device signs out. It
-/// is an attachment unless the link asks to view a file whose type shows safely in a tab.
+/// A finished download as an attachment, in the ranges a link asks for, until the ticket's device
+/// signs out.
 async fn ticketed_download(
     State(state): State<Arc<NodeState>>,
     Path((project, guid)): Path<(String, String)>,
     Query(ticket): Query<TicketQuery>,
-    Query(shown): Query<DownloadView>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let closed = state
@@ -470,17 +438,10 @@ async fn ticketed_download(
     let mut response = media::ranged(file, size, None, &headers, closed.cancelled_owned())
         .await
         .map_err(|status| ApiError::new(status, NO_SUCH_DOWNLOAD))?;
-    let viewed = shown.view.then(|| viewable_type(&download.name)).flatten();
-    let (content_type, disposition) = match viewed {
-        Some(content_type) => (content_type, HeaderValue::from_static(INLINE)),
-        None => (
-            OCTET_STREAM,
-            attachment(&download.name)
-                .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?,
-        ),
-    };
+    let disposition = attachment(&download.name)
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let sent = response.headers_mut();
-    sent.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    sent.insert(CONTENT_TYPE, HeaderValue::from_static(OCTET_STREAM));
     sent.insert(CONTENT_DISPOSITION, disposition);
     sent.insert(CACHE_CONTROL, HeaderValue::from_static(PLAYBACK_CACHE));
     sent.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static(NO_SNIFF));

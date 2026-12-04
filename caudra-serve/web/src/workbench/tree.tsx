@@ -76,12 +76,13 @@ export type TreeSection = { title: string; open: boolean; toggle: () => void }
 
 /** A file to show: `center` for an explicit reveal, `auto` to follow the shown tab with the least scrolling. */
 type Reveal = { path: string; align: "center" | "auto" }
-type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: boolean; order?: TreeOrder; section?: TreeSection; lead?: ReactNode }
+type FileTreeProps = { hosted: HostedWorkbench; current: string | null; shown: boolean; order?: TreeOrder; section?: TreeSection; lead?: ReactNode; readOnly?: boolean }
 
 /** The worktree's files. A click opens a file in the preview tab, a double click keeps it open. `current` is the file the shown tab holds.
  * A reveal request, or a change of `current`, expands the folders above its file, then selects and scrolls to it once the tree is `shown`.
- * In a `section`, its header holds New and Refresh in place of the toolbar, which otherwise starts with `lead`. */
-export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order, section, lead }: FileTreeProps) {
+ * In a `section`, its header holds New and Refresh in place of the toolbar, which otherwise starts with `lead`.
+ * A `readOnly` tree offers nothing that creates, uploads, moves or deletes a file. */
+export function FileTree({ hosted: { worktree, client, workbench }, current, shown, order, section, lead, readOnly = false }: FileTreeProps) {
   const { listings, expanded, setExpanded, loadChildren, settle, refresh } = workbench
   const children = useFolders(listings)
   const openInTab = useOpenInTab()
@@ -207,7 +208,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     const { Item, Separator, Label: Note, CheckboxItem: Checkbox } = menuParts(kind)
     const parent = row === null ? "" : row.kind === "directory" ? `${row.path}/` : row.path.slice(0, row.path.lastIndexOf("/") + 1)
     const folder = row === null ? "" : row.kind === "directory" ? row.path : null
-    const creates = <>
+    const creates = !readOnly && <>
       <Item onSelect={() => create(parent, false)}><FilePlusIcon />New file…</Item>
       <Item onSelect={() => create(parent, true)}><FolderPlusIcon />New folder…</Item>
       {folder !== null && <>
@@ -218,8 +219,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     </>
     if (row === null) {
       return <>
-        {creates}
-        <Separator />
+        {creates && <>{creates}<Separator /></>}
         <Item onSelect={() => { void download("") }}><FileArchiveIcon />Download as .zip</Item>
         <Item onSelect={() => copy(worktree.root, "Path")}><CopyIcon />Copy full path</Item>
         <Separator />
@@ -241,26 +241,29 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
         {mentions !== undefined && <Item disabled={outside} onSelect={() => addToChat(...mentions.filter(mention => mention !== null))}><AtSignIcon />Add to chat</Item>}
         <Item onSelect={() => copy(targets.map(target => target.path).join("\n"), "Paths")}><CopyIcon />Copy paths</Item>
         {pair && <Item onSelect={() => openComparison(...pair)}><GitCompareArrowsIcon />{COMPARE_LABELS.selected}</Item>}
-        <Separator />
-        <Item variant="destructive" disabled={drafts} onSelect={() => remove(targets)}><Trash2Icon />Delete…</Item>
+        {!readOnly && <>
+          <Separator />
+          <Item variant="destructive" disabled={drafts} onSelect={() => remove(targets)}><Trash2Icon />Delete…</Item>
+        </>}
         {outside && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
         {drafts && <Note inset className={MENU_NOTE}>{UNSAVED_DELETE}</Note>}
       </>
     }
     const mention = sessionId && cwd && row.kind !== "directory" ? worktreeFileMention(cwd, worktree.root, row.path) : undefined
     return <>
-      {creates}
-      <Separator />
+      {creates && <>{creates}<Separator /></>}
       {mention !== undefined && <Item disabled={!mention} onSelect={() => { if (mention) addToChat(mention) }}><AtSignIcon />Add to chat</Item>}
       <Item onSelect={() => copy(row.path, "Path")}><CopyIcon />Copy path</Item>
       {row.kind !== "unknown" && <Item onSelect={() => { void download(row.path) }}>{row.kind === "directory" ? <><FileArchiveIcon />Download as .zip</> : <><DownloadIcon />Download</>}</Item>}
       <Separator />
       {row.kind !== "unknown" && <>
         <CompareItems target={compareTarget(row.path, compareKind(row.kind))} kind={kind} revision />
-        <Separator />
+        {!readOnly && <Separator />}
       </>}
-      <Item disabled={drafts} onSelect={() => rename(row.path)}><PencilIcon />Rename…</Item>
-      <Item variant="destructive" disabled={drafts} onSelect={() => remove([row])}><Trash2Icon />Delete…</Item>
+      {!readOnly && <>
+        <Item disabled={drafts} onSelect={() => rename(row.path)}><PencilIcon />Rename…</Item>
+        <Item variant="destructive" disabled={drafts} onSelect={() => remove([row])}><Trash2Icon />Delete…</Item>
+      </>}
       {mention === null && <Note inset className={MENU_NOTE}>{OUTSIDE_SESSION}</Note>}
       {drafts && <Note inset className={MENU_NOTE}>{UNSAVED}</Note>}
     </>
@@ -283,6 +286,7 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
       return true
     },
     remove: row => {
+      if (readOnly) return
       const targets = targetsOf(row)
       if (targets.some(target => hasDrafts(target.path))) toast.error(UNSAVED_DELETE)
       else remove(targets)
@@ -291,17 +295,18 @@ export function FileTree({ hosted: { worktree, client, workbench }, current, sho
     setMenu,
     menuItems,
   })
-  const newEntry = <DropdownMenu>
+  const newEntry = !readOnly && <DropdownMenu>
     <DropdownMenuTrigger asChild><Action label="New or upload"><PlusIcon /></Action></DropdownMenuTrigger>
     <DropdownMenuContent align="end" className="w-52">{menuItems(null, "dropdown")}</DropdownMenuContent>
   </DropdownMenu>
   const body = <>
     {section && workbench.error && <p role="alert" className="wb-error">{workbench.error}</p>}
     <LazyContextMenu except={OWN_MENU} content={<ContextMenuContent className="w-52">{menuItems(null, "context")}</ContextMenuContent>}>
-    <div ref={scroll} {...dropping.handlers} data-drop={dropping.target === "" ? "root" : undefined}
+    <div ref={scroll} {...(readOnly ? {} : dropping.handlers)} data-drop={dropping.target === "" ? "root" : undefined}
       className="min-h-0 flex-1 overflow-auto overscroll-contain data-[drop=root]:bg-primary/5 data-[drop=root]:outline-2 data-[drop=root]:-outline-offset-2 data-[drop=root]:outline-primary data-[drop=root]:outline-dashed" aria-label="File tree">
       {!children[""] && <p className="wb-empty">Loading files…</p>}
-      {children[""] && rows.length === 0 && <div className="wb-empty space-y-2">
+      {children[""] && rows.length === 0 && readOnly && <p className="wb-empty">No files in this folder.</p>}
+      {children[""] && rows.length === 0 && !readOnly && <div className="wb-empty space-y-2">
         <p>No files in this folder. Drop files here, or:</p>
         <div className="flex flex-wrap gap-2">
           <Button size="xs" variant="outline" onClick={() => create("", false)}>New file</Button>

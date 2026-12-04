@@ -64,6 +64,7 @@ const FILES_DIRECTORY: &str = "files";
 const DOWNLOADS_DIRECTORY: &str = "downloads";
 const UPLOADS_DIRECTORY: &str = "uploads";
 const INCOGNITO_DIRECTORY: &str = "incognito";
+const PROJECT_DOWNLOADS_DIRECTORY: &str = "project-downloads";
 const LOG_FILE: &str = "caudra-browser.log";
 const FILTERS_DIRECTORY: &str = "filters";
 const PROFILES_FIELD: &str = "profiles";
@@ -222,6 +223,16 @@ pub(crate) struct BrowserState {
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The folder where project `project`'s finished downloads appear, hard-linked under names
+/// that keep their extension, for Caudra's viewers.
+pub(crate) fn project_downloads(storage: &StateDir, project: &str) -> PathBuf {
+    storage
+        .persistent_path()
+        .join(BROWSER_DIRECTORY)
+        .join(PROJECT_DOWNLOADS_DIRECTORY)
+        .join(project)
 }
 
 impl Browsers {
@@ -771,6 +782,7 @@ impl Browsers {
                 downloads: files.join(DOWNLOADS_DIRECTORY),
                 uploads: files.join(UPLOADS_DIRECTORY),
                 incognito: files.join(INCOGNITO_DIRECTORY),
+                shown: self.root.join(PROJECT_DOWNLOADS_DIRECTORY),
             },
             sandbox: self.sandbox.clone(),
             names: self.tab_names.clone(),

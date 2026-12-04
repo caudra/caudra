@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from "react"
-import { AtSignIcon, DownloadIcon, ExternalLinkIcon, FolderInputIcon, XIcon } from "lucide-react"
+import { useContext, useState, type ReactNode } from "react"
+import { AtSignIcon, DownloadIcon, FileSearchIcon, FolderInputIcon, XIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { CopyButton } from "#web/components/surfaces/copy-value"
@@ -10,8 +10,14 @@ import { SAVE_BYTES, SAVE_TO_PROJECT } from "#web/media/artifacts-panel"
 import { downloadUrl, mediaError } from "#web/media/client"
 import { boundedBlob } from "#web/media/resource"
 import { SaveToDialog } from "#web/workbench/save-as-dialog"
-import { worktreeRefOf } from "#web/workbench/use-worktree"
-import { useApp } from "@/store"
+import { workbenchClientIn, worktreeRefOf } from "#web/workbench/use-worktree"
+import { worktreeRef } from "@/center/model"
+import { StoreContext, useApp, type AppState } from "@/store"
+import { projectsOf } from "@/store/projects"
+import { within } from "@/lib/paths"
+import type { NodeId } from "@/lib/node"
+import { browsable } from "@/workbench/model"
+import { READ_ONLY_KIND } from "@/workbench/schema"
 import { MAX_IMAGE_BYTES, MAX_TEXT_BYTES, imageRefusal, textAttachment, type Attachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { randomId } from "@/lib/random-id"
@@ -28,6 +34,7 @@ export const ADD_TO_CHAT = "Add to chat"
 export const DISMISS = "Dismiss"
 export const NOT_ATTACHABLE = "Only images and text files can be added to the chat."
 export const TOO_LARGE_TO_ATTACH = "This file is too large to add to the chat. Save it to the project instead."
+export const NOT_IN_FOLDER = "This download is not in the project's Downloads folder, so Caudra cannot open it. Download it instead."
 export const TOO_LARGE_TO_SAVE = `This file is over the ${SAVE_BYTES / 1024 / 1024} MiB a project copy can hold. Download it instead.`
 const IMAGE_TYPES: Readonly<Record<string, string>> = {
   png: "image/png",
@@ -116,7 +123,7 @@ function DownloadActionRow({ item, actions }: { item: BrowserDownload; actions: 
   return (
     <div className="flex flex-wrap items-center gap-1">
       <button className="browser-button" onClick={() => actions.open(item)}>
-        <ExternalLinkIcon />
+        <FileSearchIcon />
         {OPEN_DOWNLOAD}
       </button>
       {item.path && <CopyButton text={item.path} what="Path" label={COPY_PATH} />}
@@ -156,12 +163,29 @@ export async function attachmentOf(item: BrowserDownload, blob: Blob): Promise<A
   return { ...textAttachment(text), name: item.name }
 }
 
-/** What the user can do with the downloads of `client`'s project, and the dialog Save to project
- * opens. `attach` adds to the chat the page sends to, or says why not. */
+/** Opens finished download `item` of project `project` on `node` in Caudra's viewer for its
+ * type, from the project's Downloads folder. */
+async function openInViewer(state: AppState, node: NodeId, project: string, item: BrowserDownload) {
+  const listed = projectsOf(state, node)?.find((candidate) => candidate.id === project)
+  const tree = listed && browsable(listed)[0]
+  if (!tree || !item.path) throw new Error(NOT_IN_FOLDER)
+  const { mounts } = await workbenchClientIn(state, tree).caudraMounts()
+  const parent = worktreeRefOf(tree)
+  state.setCaudraMounts(parent, mounts)
+  const folder = mounts.find((mount) => mount.kind === READ_ONLY_KIND)
+  if (!folder || !within(folder.root, item.path)) throw new Error(NOT_IN_FOLDER)
+  state.openFile(worktreeRef({ ...parent, worktree: folder.id }), item.path.slice(folder.root.length).replace(/^\/+/, ""), { keep: true })
+}
+
+/** What the user can do with the downloads of `client`'s project, `project` on `node`, and the
+ * dialog Save to project opens. `attach` adds to the chat the page sends to, or says why not. */
 export function useDownloadActions(
   client: Client,
+  node: NodeId,
+  project: string,
   attach: ((attachment: Attachment) => void) | string
 ): { actions: DownloadActions; dialog: ReactNode } {
+  const store = useContext(StoreContext)!
   const openFile = useApp((state) => state.openFile)
   const [saving, setSaving] = useState<{ item: BrowserDownload; blob: Blob } | null>(null)
   const read = async (item: BrowserDownload, limit: number, tooLarge: string) => {
@@ -173,7 +197,7 @@ export function useDownloadActions(
     action().catch((error: unknown) => toast.error(mediaError(error)))
   }
   const actions: DownloadActions = {
-    open: (item) => run(async () => window.open(await client.downloadLink(item.guid, true), "_blank", "noopener")),
+    open: (item) => run(() => openInViewer(store.getState(), node, project, item)),
     download: (item) => run(async () => downloadUrl(await client.downloadLink(item.guid))),
     save: (item) => run(async () => setSaving({ item, blob: await read(item, SAVE_BYTES, TOO_LARGE_TO_SAVE) })),
     addToChat:

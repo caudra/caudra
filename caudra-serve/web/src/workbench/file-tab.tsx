@@ -15,6 +15,8 @@ import { fileSheet } from "@/media/sheet"
 import { resolvePath } from "@/lib/paths"
 import { CHANGED_ON_DISK, dirty, snapshot } from "@/workbench/model"
 import { useOpenInTab } from "./open"
+import { caudraKind } from "./use-worktree"
+import { READ_ONLY_KIND } from "@/workbench/schema"
 import { useFileChanges } from "./use-file-changes"
 import { isTypst, typstProblems } from "@/workbench/typst"
 import { TypstPreviewPane, typstReveal, useTypstPreview } from "./typst-preview"
@@ -61,6 +63,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const [error, setError] = useState<string | null>(null)
   const edited = document !== null && dirty(document)
   const open = useOpenInTab()
+  const readOnly = useApp(state => caudraKind(state, tab) === READ_ONLY_KIND)
   const conflicted = workbench.status?.conflicts.some(entry => entry.path === path) ?? false
   const save = useSaveFile(id, path, workbench)
   const changes = useFileChanges({ path, workbench, client, report: setError, confirm: setAction })
@@ -106,7 +109,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const preview = useTypstPreview({ client, workbench }, path, saved, previewShown && shown)
   const draft = document !== null && !dirty(document) ? document.draft : null
   const typstMarks = useMemo(() => previewShown && draft !== null ? { source: TYPST_SOURCE, items: typstProblems(preview.diagnostics, path, draft) } : undefined, [previewShown, draft, preview.diagnostics, path])
-  const editing = document?.snapshot?.kind === "text" && <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} problems={typstMarks} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>
+  const editing = document?.snapshot?.kind === "text" && <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} problems={typstMarks} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={readOnly ? undefined : draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>
   return <>
     {document?.issue && <div role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">
       <p>{document.issue === "conflict" ? "Save conflict. The file changed on disk. Your edits are safe in this tab." : document.issue === "removed" ? "The file was removed or this worktree is unavailable. Your edits are still in this tab." : streamed ? CHANGED_ON_DISK : "The file changed on disk. Your unsaved edits have been kept."}</p>

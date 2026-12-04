@@ -577,7 +577,7 @@ test("an incognito tab and another profile keep their own cookies", async ({ pag
   }
 })
 
-test("a finished download shows a notice and a toolbar count, and saves into the project", async ({ page }, info) => {
+test("a finished download shows a notice and a toolbar count, saves into the project, and opens in its viewer", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "the downloads list draws alike on every viewport")
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const app = await fixture()
@@ -598,11 +598,6 @@ test("a finished download shows a notice and a toolbar count, and saves into the
     await page.getByRole("button", { name: "1 download", exact: true }).click()
     const list = page.getByTestId("browser-downloads-list")
     await expect(list.getByTestId("browser-download")).toContainText(DOWNLOAD_NAME)
-    const opened = page.context().waitForEvent("page")
-    await list.getByRole("button", { name: "Open", exact: true }).click()
-    const shown = await opened
-    await expect(shown.locator("body")).toHaveText(DOWNLOAD_BODY)
-    await shown.close()
     const fetched = page.waitForEvent("download")
     await list.getByRole("button", { name: "Download", exact: true }).click()
     expect((await fetched).suggestedFilename()).toBe(DOWNLOAD_NAME)
@@ -613,6 +608,13 @@ test("a finished download shows a notice and a toolbar count, and saves into the
     await dialog.getByRole("button", { name: "Save", exact: true }).click()
     await expect(dialog).toHaveCount(0)
     expect(await readFile(join(runtime.project, DOWNLOAD_NAME), "utf8")).toBe(DOWNLOAD_BODY)
+
+    await page.getByRole("button", { name: "1 download", exact: true }).click()
+    await list.getByRole("button", { name: "Open", exact: true }).click()
+    const editor = page.getByRole("textbox", { name: /^Editor for [\w-]+\.txt$/ })
+    await expect(editor).toContainText(DOWNLOAD_BODY)
+    await expect(editor).toHaveAttribute("aria-readonly", "true")
+    await expect(page.getByTestId("download-banner").filter({ visible: true })).toBeVisible()
   } finally {
     await app.close()
   }

@@ -81,8 +81,7 @@ use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
     AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, BrowserState, Browsers, CONSENT_REQUIRED,
     DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH, DOWNLOAD_TICKET_PATH, NO_SUCH_DOWNLOAD, NO_TICKET,
-    NOT_A_PROJECT, PLAIN_TEXT, PROFILES_NEED_SERVE, SERVED_ELSEWHERE, browser_profiles,
-    delete_browser_profile, viewable_type,
+    NOT_A_PROJECT, PROFILES_NEED_SERVE, SERVED_ELSEWHERE, browser_profiles, delete_browser_profile,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::auth::{Principal, SocketScope};
@@ -2111,15 +2110,6 @@ fn a_download_link_needs_its_ticket() {
         (reply.status, error_of(&reply).as_str()),
         (StatusCode::UNAUTHORIZED, NO_TICKET)
     );
-}
-
-#[test_case("report.CSV", Some(PLAIN_TEXT) ; "text shows as plain text")]
-#[test_case("photo.jpeg", Some("image/jpeg") ; "an image shows as itself")]
-#[test_case("drawing.svg", None ; "svg can run script")]
-#[test_case("page.html", None ; "html can run script")]
-#[test_case("README", None ; "no extension")]
-fn a_download_shows_in_a_tab_only_when_its_type_runs_no_script(name: &str, expected: Option<&str>) {
-    assert_eq!(viewable_type(name), expected);
 }
 
 #[test]

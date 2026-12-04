@@ -162,6 +162,7 @@ const FILES: &str = "files";
 const LOCKS: &str = "locks";
 const DOWNLOADS: &str = "downloads";
 const INCOGNITO: &str = "incognito";
+const SHOWN: &str = "project-downloads";
 const FILTERS: &str = "filters";
 const STALE_CONTEXT: &str = "stale";
 const SET_COOKIE: &str = "document.cookie = 'visit=1; max-age=3600'";
@@ -557,6 +558,7 @@ fn supervisor_loading(
             downloads: files.join(DOWNLOADS),
             uploads: files.join("uploads"),
             incognito: files.join(INCOGNITO),
+            shown: state.join(SHOWN),
         },
         log: state.join(format!("{name}.log")),
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
@@ -2914,7 +2916,15 @@ async fn a_download_reaches_only_the_project_that_started_it(kind: ViewerKind) {
         unreachable!()
     };
     assert_eq!((&replayed, &replayed_path), (&download, &path));
-    assert!(path.is_some_and(|path| path.is_file()));
+    let path = path.unwrap();
+    assert!(
+        path.parent()
+            .unwrap()
+            .ends_with(Path::new(SHOWN).join(PROJECT)),
+        "{}",
+        path.display()
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), DOWNLOAD_BODY);
     let marker = browser
         .open(BLANK, Owner::User, OTHER_PROJECT, false, Naming::Words)
         .await
@@ -3176,12 +3186,12 @@ async fn an_incognito_download_stays_in_its_contexts_directory_and_goes_with_it(
         .navigate(&tab, &format!("{}{DOWNLOAD}", lab.site))
         .await
         .ok();
-    let guid = time::timeout(DEADLINE, async {
+    let (guid, link) = time::timeout(DEADLINE, async {
         loop {
-            if let ServerMessage::Download { download, .. } = &*events.recv().await.unwrap()
+            if let ServerMessage::Download { download, path, .. } = &*events.recv().await.unwrap()
                 && download.state == DownloadState::Completed
             {
-                return download.guid.clone();
+                return (download.guid.clone(), path.clone().unwrap());
             }
         }
     })
@@ -3201,6 +3211,7 @@ async fn an_incognito_download_stays_in_its_contexts_directory_and_goes_with_it(
     eventually(|| async { (!directory.exists()).then_some(()) }).await;
 
     assert!(!stale.exists());
+    assert!(!link.exists(), "{}", link.display());
     assert_eq!(directory.parent(), Some(files.join(INCOGNITO).as_path()));
     assert_eq!(downloaded, DOWNLOAD_BODY);
     assert_eq!(status["downloads"][0]["guid"], json!(guid));
