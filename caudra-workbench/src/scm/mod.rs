@@ -1235,18 +1235,20 @@ impl Scm {
             return Ok(());
         }
         let paths = self.scope();
-        let Some(repo) = &self.repo else {
+        let (Some(repo), false) = (&self.repo, paths.is_empty()) else {
             return Ok(());
         };
-        for relative in &paths {
-            match section {
-                Section::Staged => repo.unstage(relative)?,
-                _ => repo.stage(relative)?,
+        match section {
+            Section::Staged => {
+                repo.unstage_all(&paths.iter().map(String::as_str).collect::<Vec<_>>())?
+            }
+            _ => {
+                for relative in &paths {
+                    repo.stage(relative)?;
+                }
             }
         }
-        if !paths.is_empty() {
-            self.refresh();
-        }
+        self.refresh();
         Ok(())
     }
 

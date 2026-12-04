@@ -247,7 +247,11 @@ impl Repo {
         stage: StageEntry,
     ) -> Result<IndexedFile, ResolveError> {
         match self
-            .entries(&[(at, relative)], Some(MAX_FILE_BYTES))?
+            .entries(
+                &self.basis(&self.open()?, &[relative])?,
+                &[(at, relative)],
+                Some(MAX_FILE_BYTES),
+            )?
             .pop()
             .flatten()
         {

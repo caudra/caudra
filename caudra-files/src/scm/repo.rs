@@ -5,6 +5,8 @@
 //! unstaging points it back at `HEAD`, and both drop the cached tree extension
 //! so the next reader rebuilds it rather than trusting a stale one.
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::error::Error;
@@ -1214,25 +1216,7 @@ impl Repo {
         file: Option<(ObjectId, Mode, Stat)>,
     ) -> Result<(), ScmError> {
         self.edit_index(repo, |index| {
-            let name: &BStr = relative.into();
-            let Some((id, mode, stat)) = file else {
-                index.remove_entries(|_, entry, _| entry == name);
-                return Ok(());
-            };
-            index.remove_entries(|_, path, entry| {
-                path == name && entry.stage() != Stage::Unconflicted
-            });
-            match index.entry_mut_by_path_and_stage(name, Stage::Unconflicted) {
-                Some(entry) => {
-                    entry.id = id;
-                    entry.mode = mode;
-                    entry.stat = stat;
-                }
-                None => {
-                    index.dangerously_push_entry(stat, id, Flags::empty(), mode, name);
-                    index.sort_entries();
-                }
-            }
+            set_entry(index, relative, file);
             Ok(())
         })
     }
@@ -1247,6 +1231,37 @@ impl Repo {
         repo: &Repository,
         edit: impl FnOnce(&mut gix::index::File) -> Result<(), ScmError>,
     ) -> Result<(), ScmError> {
+        let mut locked = self.lock_index(repo, None)?;
+        edit(&mut locked.index)?;
+        locked.write()
+    }
+
+    /// `HEAD`'s commit and every stage the index holds of each of `paths`, read before the git
+    /// engine reads what a write starts from.
+    pub(super) fn basis(&self, repo: &Repository, paths: &[&str]) -> Result<Basis, ScmError> {
+        let index = self.open_index(repo)?;
+        Ok(Basis {
+            head: head_commit_id(repo)?,
+            entries: paths
+                .iter()
+                .map(|path| ((*path).to_owned(), staged(&index, path)))
+                .collect(),
+        })
+    }
+
+    /// Takes `index.lock` and reads the index it guards, refused as [`ScmError::Changed`] unless
+    /// `basis` still stands. Dropping the lock unwritten leaves the index as it was.
+    pub(super) fn lock_index(
+        &self,
+        repo: &Repository,
+        basis: Option<&Basis>,
+    ) -> Result<IndexLock, ScmError> {
+        #[cfg(test)]
+        if basis.is_some()
+            && let Some(meanwhile) = MEANWHILE.with_borrow_mut(Option::take)
+        {
+            meanwhile();
+        }
         let lock = LockFile::acquire_to_update_resource(
             repo.index_path(),
             Fail::AfterDurationWithBackoff(INDEX_LOCK_WAIT),
@@ -1254,17 +1269,20 @@ impl Repo {
             SharedPermissions::Umask,
         )
         .map_err(write_error)?;
-        let mut index = self.open_index(repo)?;
-        edit(&mut index)?;
-        let mut out = BufWriter::new(lock);
-        index
-            .write_to(&mut out, gix::index::write::Options::default())
-            .map_err(write_error)?;
-        out.into_inner()
-            .map_err(|error| write_error(error.error()))?
-            .commit()
-            .map_err(write_error)?;
-        Ok(())
+        let index = self.open_index(repo)?;
+        if let Some(basis) = basis {
+            if head_commit_id(repo)? != basis.head {
+                return Err(ScmError::Changed(HEAD.to_owned()));
+            }
+            if let Some((path, _)) = basis
+                .entries
+                .iter()
+                .find(|(path, entries)| staged(&index, path) != *entries)
+            {
+                return Err(ScmError::Changed(path.clone()));
+            }
+        }
+        Ok(IndexLock { lock, index })
     }
 
     pub(super) fn indexed_file(&self, relative: &str) -> Result<Option<IndexedFile>, ScmError> {
@@ -1371,27 +1389,37 @@ impl Repo {
         self.unstage_all(&[relative])
     }
 
-    /// [`Self::unstage`] for each of `paths`, their `HEAD` entries read in the git engine first,
-    /// so nothing is written when reading one fails.
+    /// [`Self::unstage`] for each of `paths`, all of them or none: their `HEAD` entries are read
+    /// in the git engine first, and the index is written once, only while `HEAD` and every entry
+    /// of `paths` are what they were before that read.
     pub fn unstage_all(&self, paths: &[&str]) -> Result<(), ScmError> {
-        let asks: Vec<_> = paths.iter().map(|path| (EntryAt::Head, *path)).collect();
-        let heads = self.entries(&asks, None)?;
         let repo = self.open()?;
+        let basis = self.basis(&repo, paths)?;
+        let asks: Vec<_> = paths.iter().map(|path| (EntryAt::Head, *path)).collect();
+        let heads = self.entries(&basis, &asks, None)?;
+        let mut locked = self.lock_index(&repo, Some(&basis))?;
         for (relative, head) in paths.iter().zip(heads) {
             let file = head.map(|head| (head.id, head.mode, Stat::default()));
-            self.update_index(&repo, relative, file)?;
+            set_entry(&mut locked.index, relative, file);
         }
-        Ok(())
+        locked.write()
     }
 
-    /// The entries `asks` names, read in the git engine, with the bytes of their blobs up to
-    /// `limit` when it is given.
+    /// The entries `asks` names, read in the git engine, `HEAD`'s at the commit `basis` names,
+    /// with the bytes of their blobs up to `limit` when it is given.
     pub(super) fn entries(
         &self,
+        basis: &Basis,
         asks: &[(EntryAt, &str)],
         limit: Option<u64>,
     ) -> Result<Vec<Option<Entry>>, ScmError> {
-        Engine::current().entries(&Checked::worktree(self)?, asks, limit, &|| false)
+        Engine::current().entries(
+            &Checked::worktree(self)?,
+            basis.head_name().as_deref(),
+            asks,
+            limit,
+            &|| false,
+        )
     }
 
     /// Hands `each` every one of `paths` with the index's own entry for it and its bytes, `None`
@@ -1406,6 +1434,7 @@ impl Repo {
         let mut paths = paths.iter();
         Engine::current().entries_each(
             &Checked::worktree(self)?,
+            None,
             &asks,
             Some(MAX_RESTORED_BYTES),
             &|| false,
@@ -1494,17 +1523,119 @@ impl Repo {
     }
 }
 
+/// One stage of a path in the index.
+type Staged = (Stage, ObjectId, Mode);
+
+/// What a write's preparation starts from: `HEAD`'s commit and every stage the index holds of
+/// each path it writes. The write goes ahead only while all of it still stands.
+pub(super) struct Basis {
+    pub(super) head: Option<ObjectId>,
+    entries: Vec<(String, Vec<Staged>)>,
+}
+
+impl Basis {
+    /// Whether the index held more than its own entry of `relative`.
+    pub(super) fn conflicted(&self, relative: &str) -> bool {
+        self.entries
+            .iter()
+            .filter(|(path, _)| path == relative)
+            .flat_map(|(_, entries)| entries)
+            .any(|(stage, ..)| *stage != Stage::Unconflicted)
+    }
+
+    /// `HEAD`'s commit as the git engine names it.
+    pub(super) fn head_name(&self) -> Option<String> {
+        self.head.map(|id| id.to_string())
+    }
+}
+
+/// `index.lock` held, and the index as it stood once it was taken.
+pub(super) struct IndexLock {
+    lock: LockFile,
+    pub(super) index: gix::index::File,
+}
+
+impl IndexLock {
+    /// Writes the index back and lets go of the lock.
+    pub(super) fn write(self) -> Result<(), ScmError> {
+        let mut out = BufWriter::new(self.lock);
+        self.index
+            .write_to(&mut out, gix::index::write::Options::default())
+            .map_err(write_error)?;
+        out.into_inner()
+            .map_err(|error| write_error(error.error()))?
+            .commit()
+            .map_err(write_error)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test makes happen once a write is prepared, just before it takes `index.lock`.
+    pub(super) static MEANWHILE: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+}
+
+fn staged(index: &gix::index::File, relative: &str) -> Vec<Staged> {
+    index
+        .entry_range(relative.into())
+        .map(|range| {
+            index.entries()[range]
+                .iter()
+                .map(|entry| (entry.stage(), entry.id, entry.mode))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Points the index's own entry of `relative` at `file`, dropping its conflict stages, or drops
+/// every entry of it without `file`.
+fn set_entry(index: &mut gix::index::File, relative: &str, file: Option<(ObjectId, Mode, Stat)>) {
+    let name: &BStr = relative.into();
+    let Some((id, mode, stat)) = file else {
+        index.remove_entries(|_, entry, _| entry == name);
+        return;
+    };
+    index.remove_entries(|_, path, entry| path == name && entry.stage() != Stage::Unconflicted);
+    match index.entry_mut_by_path_and_stage(name, Stage::Unconflicted) {
+        Some(entry) => {
+            entry.id = id;
+            entry.mode = mode;
+            entry.stat = stat;
+        }
+        None => {
+            index.dangerously_push_entry(stat, id, Flags::empty(), mode, name);
+            index.sort_entries();
+        }
+    }
+}
+
+/// The commit `HEAD` names, read from its refs alone, `None` before the first commit.
+fn head_commit_id(repo: &Repository) -> Result<Option<ObjectId>, ScmError> {
+    Ok(repo.head().map_err(read_error)?.id().map(|id| id.detach()))
+}
+
 /// The blob and mode of the file at `relative` in `HEAD` of `repo`, `None` when `HEAD` has no
 /// such file or no commit yet.
 pub(super) fn head_entry(
     repo: &Repository,
     relative: &str,
 ) -> Result<Option<(ObjectId, Mode)>, ScmError> {
-    if repo.head().map_err(read_error)?.is_unborn() {
+    let Some(head) = head_commit_id(repo)? else {
         return Ok(None);
-    }
-    let head = repo.head_commit().map_err(read_error)?;
-    let mut tree = head.tree().map_err(read_error)?;
+    };
+    commit_entry(repo, head, relative)
+}
+
+/// [`head_entry`] in the commit `commit` of `repo`.
+pub(super) fn commit_entry(
+    repo: &Repository,
+    commit: ObjectId,
+    relative: &str,
+) -> Result<Option<(ObjectId, Mode)>, ScmError> {
+    let commit = repo.find_commit(commit).map_err(read_error)?;
+    let mut tree = commit.tree().map_err(read_error)?;
     let Some(entry) = tree
         .peel_to_entry_by_path(Path::new(relative))
         .map_err(read_error)?
@@ -2798,11 +2929,11 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 mod tests {
     use super::{
         Apart, BODY_CUT, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison,
-        ConflictKind, DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, KnownApart, LINE_CUT,
+        ConflictKind, DETACHED_HEAD, GitMark, HEAD, HistorySource, ID_LENGTH, KnownApart, LINE_CUT,
         LineStats, MAX_FILE_BYTES, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_BODY_BYTES, MAX_PAGE_LINE_BYTES,
-        MAX_REMEMBERED_COMPARISONS, MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError,
-        Upstream, fitting, json_bytes, lane_name, lineage_of, mirrored, remember, remembered,
-        shorten, split_remote_branch,
+        MAX_REMEMBERED_COMPARISONS, MAX_REVISION_BYTES, MEANWHILE, Ref, RefKind, RefTarget, Repo,
+        ScmError, Upstream, fitting, json_bytes, lane_name, lineage_of, mirrored, remember,
+        remembered, shorten, split_remote_branch,
     };
     use crate::scm::engine::Engine;
     use crate::scm::graph::RowKind;
@@ -3264,6 +3395,57 @@ mod tests {
         Repo::discover(&dir).unwrap().unstage(path).unwrap();
 
         assert_eq!(git(&dir, &["ls-files", "--stage", path]), at_head);
+    }
+
+    #[test]
+    fn unstaging_paths_another_write_staged_meanwhile_unstages_none_of_them() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), "one\nchanged\n").unwrap();
+        fs::write(tmp.path().join(ADDED_FILE), BASE_TEXT).unwrap();
+        repo.stage("tracked.txt").unwrap();
+        repo.stage(ADDED_FILE).unwrap();
+        let (dir, other) = (tmp.path().to_owned(), repo.clone());
+        MEANWHILE.set(Some(Box::new(move || {
+            fs::write(dir.join(ADDED_FILE), OURS_TEXT).unwrap();
+            other.stage(ADDED_FILE).unwrap();
+        })));
+
+        let refused = repo.unstage_all(&["tracked.txt", ADDED_FILE]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == ADDED_FILE),
+            "{refused:?}"
+        );
+        assert_eq!(
+            marks(&repo),
+            vec![
+                (ADDED_FILE.to_owned(), true, GitMark::Added),
+                ("tracked.txt".to_owned(), true, GitMark::Modified),
+            ],
+            "{WRONG_SIDE}"
+        );
+        assert_eq!(
+            repo.indexed_file(ADDED_FILE).unwrap().unwrap().bytes,
+            OURS_TEXT.as_bytes()
+        );
+    }
+
+    #[test]
+    fn unstaging_after_head_moved_meanwhile_is_refused() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), "one\nchanged\n").unwrap();
+        repo.stage("tracked.txt").unwrap();
+        let dir = tmp.path().to_owned();
+        MEANWHILE.set(Some(Box::new(move || {
+            commit_at(&dir, SUBJECT, TEST_SECONDS);
+        })));
+
+        let refused = repo.unstage("tracked.txt");
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == HEAD),
+            "{refused:?}"
+        );
     }
 
     #[test]

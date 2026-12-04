@@ -44,7 +44,7 @@ use super::repo::{
     LINE_CUT, MAX_DIVERGENCE, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_LINE_BYTES,
     MAX_REMEMBERED_COMPARISONS, Mergeability, Operation, Ref, Refs, Repo, Resolved, RevisionReader,
     ScmError, SideAt, Stash, Template, TemplatePaths, Upstream, blob_within, bounded_blob,
-    detail_of, diverged_of, file_log_in, head_entry, json_bytes, log_of, object_sources_of,
+    commit_entry, detail_of, diverged_of, file_log_in, json_bytes, log_of, object_sources_of,
     read_error, remember, remembered, shorten,
 };
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
@@ -118,6 +118,9 @@ const MAX_FILES_BYTES: usize = if MAX_GRAPH_BYTES > 2 * 3 * MAX_FILE_BYTES {
 };
 /// The most bytes of one file a write restores from git: all one frame carries.
 pub const MAX_RESTORED_BYTES: u64 = MAX_FILES_BYTES as u64;
+/// The most entries one job of [`Engine::entries`] asks for, so its request stays small however
+/// many paths a write names.
+const MAX_ENTRY_ASKS: usize = 1_000;
 /// The most regions a conflicted path's merge answers with. Each takes under a hundred bytes of
 /// the head, and the page that shows them holds every one.
 pub const MAX_MERGE_REGIONS: usize = 50_000;
@@ -795,8 +798,11 @@ enum Job {
     Pending { repository: Checked },
     /// Reads the entry each of `asks` names, and with `limit`, its blob, refused past `limit`.
     /// Gives the blob of each entry found, in order, for as many entries as one frame carries.
+    /// [`EntryAt::Head`] reads the commit `head`, the one `HEAD` named when the write began, and
+    /// finds nothing without one.
     Entries {
         repository: Checked,
+        head: Option<String>,
         asks: Vec<(EntryAt, String)>,
         limit: Option<u64>,
     },
@@ -1283,12 +1289,13 @@ impl Engine {
     pub fn entries(
         &self,
         repository: &Checked,
+        head: Option<&str>,
         asks: &[(EntryAt, &str)],
         limit: Option<u64>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<Option<Entry>>, ScmError> {
         let mut entries = Vec::with_capacity(asks.len());
-        self.entries_each(repository, asks, limit, stop, |frame| {
+        self.entries_each(repository, head, asks, limit, stop, |frame| {
             entries.extend(frame);
             Ok::<_, ScmError>(())
         })?;
@@ -1296,29 +1303,34 @@ impl Engine {
     }
 
     /// [`Self::entries`], handing `each` the entries of one frame at a time, in order, so no
-    /// more than one frame of blobs is held at once.
+    /// more than one frame of blobs is held at once. Every frame's engine runs within the one
+    /// time limit of the whole read, and a job asks for at most [`MAX_ENTRY_ASKS`] entries.
     pub fn entries_each<E: From<ScmError>>(
         &self,
         repository: &Checked,
+        head: Option<&str>,
         asks: &[(EntryAt, &str)],
         limit: Option<u64>,
         stop: &dyn Fn() -> bool,
         mut each: impl FnMut(Vec<Option<Entry>>) -> Result<(), E>,
     ) -> Result<(), E> {
         let limit = limit.map(|limit| limit.min(MAX_RESTORED_BYTES));
+        let deadline = Deadline::new(self.time_limit(Class::Interactive));
         let mut answered = 0;
         while let Some(rest) = asks.get(answered..).filter(|rest| !rest.is_empty()) {
+            let asked = &rest[..rest.len().min(MAX_ENTRY_ASKS)];
             let job = Job::Entries {
                 repository: repository.clone(),
-                asks: rest
+                head: head.map(str::to_owned),
+                asks: asked
                     .iter()
                     .map(|(at, path)| (*at, (*path).to_owned()))
                     .collect(),
                 limit,
             };
-            let entries = match self.run(job, stop)? {
+            let entries = match self.run_within(job, deadline.left()?, stop, &|_| ())? {
                 (Answer::Entries(found), files) => {
-                    checked_entries(found, files, rest.len(), limit)?
+                    checked_entries(found, files, asked.len(), limit)?
                 }
                 _ => return Err(mismatched().into()),
             };
@@ -1614,6 +1626,19 @@ impl Engine {
         self.run_within(job, Duration::MAX, stop, begun)
     }
 
+    /// How long a job of `class` may run in this engine.
+    fn time_limit(&self, class: Class) -> Duration {
+        match self {
+            Self::Own => class.limits().time,
+            #[cfg(debug_assertions)]
+            Self::InProcess => Duration::MAX,
+            #[cfg(debug_assertions)]
+            Self::Binary(_, limits) => limits.time,
+            #[cfg(all(debug_assertions, target_os = "linux"))]
+            Self::Arena(_, limits) => limits.time,
+        }
+    }
+
     /// [`Self::run_begun`], its wait for a place and its run together no longer than `within`.
     fn run_within(
         &self,
@@ -1801,9 +1826,17 @@ fn checked_entries(
 
 /// What [`Engine::entries`] answers in the engine: the entry each of `asks` names, and with
 /// `limit`, its blob, for as many entries as the frame's files hold, never fewer than one.
-fn entries_of(repository: &Checked, asks: &[(EntryAt, String)], limit: Option<u64>) -> Response {
+fn entries_of(
+    repository: &Checked,
+    head: Option<&str>,
+    asks: &[(EntryAt, String)],
+    limit: Option<u64>,
+) -> Response {
     let repo = repository.open()?;
     let index = repo.index_or_empty().map_err(read_error)?;
+    let head = head
+        .map(|head| ObjectId::from_hex(head.as_bytes()).map_err(read_error))
+        .transpose()?;
     let (mut found, mut files, mut room) = (Vec::new(), Vec::new(), MAX_FILES_BYTES);
     for (at, path) in asks {
         let stage = match at {
@@ -1813,7 +1846,10 @@ fn entries_of(repository: &Checked, asks: &[(EntryAt, String)], limit: Option<u6
             EntryAt::Incoming => Some(Stage::Theirs),
         };
         let entry = match stage {
-            None => head_entry(&repo, path)?,
+            None => match head {
+                Some(head) => commit_entry(&repo, head, path)?,
+                None => None,
+            },
             Some(stage) => index
                 .entry_by_path_and_stage(path.as_str().into(), stage)
                 .map(|entry| (entry.id, entry.mode)),
@@ -1855,6 +1891,32 @@ fn listed_states(mut states: BranchStates) -> BranchStates {
     states.truncated = fitting < states.branches.len();
     states.branches.truncate(fitting);
     states
+}
+
+/// The one time limit every engine of an operation runs within together.
+struct Deadline {
+    at: Option<Instant>,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn new(limit: Duration) -> Self {
+        Self {
+            at: Instant::now().checked_add(limit),
+            limit,
+        }
+    }
+
+    /// What is left of it, refused once nothing is.
+    fn left(&self) -> Result<Duration, ScmError> {
+        let Some(at) = self.at else {
+            return Ok(Duration::MAX);
+        };
+        match at.saturating_duration_since(Instant::now()) {
+            left if left.is_zero() => Err(ScmError::TimeLimit(self.limit.as_secs())),
+            left => Ok(left),
+        }
+    }
 }
 
 /// What is left of one answer's room for listed names.
@@ -2121,9 +2183,10 @@ fn answer(job: Job) -> Response {
         }
         Job::Entries {
             repository,
+            head,
             asks,
             limit,
-        } => entries_of(&repository, &asks, limit),
+        } => entries_of(&repository, head.as_deref(), &asks, limit),
         Job::FileLog {
             repository,
             relative,
@@ -2325,6 +2388,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_operation_past_its_one_time_limit_admits_no_further_engine() {
+        let spent = Deadline::new(Duration::ZERO);
+        let unbounded = Deadline::new(Duration::MAX);
+
+        assert!(matches!(spent.left(), Err(ScmError::TimeLimit(0))));
+        assert_eq!(unbounded.left().unwrap(), Duration::MAX);
+    }
+
     #[test_case(usize::from(MAX_FILES) + 1, 1, usize::from(MAX_FILES) ; "more_files_than_a_frame_carries")]
     #[test_case(2, MAX_FILES_BYTES / 2 + 1, 1 ; "more_bytes_than_a_frame_carries")]
     fn a_frame_carries_at_most_its_files_and_the_entries_past_them_follow(
@@ -2347,7 +2419,7 @@ mod tests {
             .map(|path| (EntryAt::Index, path.clone()))
             .collect();
 
-        let (answer, files) = entries_of(&checked, &owned, Some(MAX_RESTORED_BYTES)).unwrap();
+        let (answer, files) = entries_of(&checked, None, &owned, Some(MAX_RESTORED_BYTES)).unwrap();
         let Answer::Entries(found) = answer else {
             panic!("an entries answer");
         };
@@ -2358,7 +2430,7 @@ mod tests {
             .map(|path| (EntryAt::Index, path.as_str()))
             .collect();
         let entries = Engine::current()
-            .entries(&checked, &asks, Some(MAX_RESTORED_BYTES), &never)
+            .entries(&checked, None, &asks, Some(MAX_RESTORED_BYTES), &never)
             .unwrap();
         let read: Vec<_> = entries
             .into_iter()
