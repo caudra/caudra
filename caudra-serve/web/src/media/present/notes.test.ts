@@ -1,0 +1,70 @@
+import { expect, test } from "bun:test"
+
+import { Refused } from "@/lib/api"
+import { SAVE_CONFLICTS } from "@/media/sheet"
+import { NOTES_FRAME_GONE } from "../drawing-words"
+import { fileWithNotes, MAX_NOTES_BYTES, NOTES_FONT, notesFit, notesFontStep, noteSegments, segmentState, storedNotesFont, withNotes, writeNotes } from "./notes"
+
+test.each([
+  ["Open with the goal.", ["Open with the goal."]],
+  ["Intro[step]First point[step]Second", ["Intro", "First point", "Second"]],
+  ["[step]Only on the first step", ["", "Only on the first step"]],
+  ["", [""]],
+])("%p splits into %o", (notes, segments) => {
+  expect(noteSegments(notes)).toEqual(segments)
+})
+
+test("at step 1, the part before it is past, its own part current, and the rest to come", () => {
+  expect([0, 1, 2].map((segment) => segmentState(segment, 1))).toEqual(["past", "current", "future"])
+})
+
+test("notes fit up to the bytes a drawing's text holds", () => {
+  expect([notesFit("x".repeat(MAX_NOTES_BYTES)), notesFit("é".repeat(MAX_NOTES_BYTES / 2 + 1))]).toEqual([true, false])
+})
+
+test("the notes font steps within its bounds, and an unknown stored size reads as the default", () => {
+  expect([notesFontStep(NOTES_FONT.most, 1), notesFontStep(NOTES_FONT.least, -1), notesFontStep(NOTES_FONT.initial, 1)]).toEqual([NOTES_FONT.most, NOTES_FONT.least, NOTES_FONT.initial + NOTES_FONT.by])
+  expect(storedNotesFont({ getItem: () => "huge" })).toBe(NOTES_FONT.initial)
+  expect(storedNotesFont({ getItem: () => String(NOTES_FONT.least) })).toBe(NOTES_FONT.least)
+})
+
+test("notes go into the frame's slide settings beside the others, and blank notes leave", () => {
+  const custom = { other: 1, slide: { hidden: false, notes: "old" } }
+  expect(withNotes(custom, "new")).toEqual({ other: 1, slide: { hidden: false, notes: "new" } })
+  expect(withNotes(custom, "  ")).toEqual({ other: 1, slide: { hidden: false } })
+  expect(withNotes(undefined, "new")).toEqual({ slide: { notes: "new" } })
+})
+
+test("a file with new notes holds them on its frame, at the frame's next version, and nothing else changes", () => {
+  const box = { id: "box", type: "rectangle", version: 3 }
+  const frame = { id: "f", type: "frame", version: 7, versionNonce: 1, customData: { slide: { transition: "zoom" } } }
+  const text = JSON.stringify({ type: "excalidraw", elements: [box, frame], files: {} })
+  const written = JSON.parse(fileWithNotes(text, "f", "Say hello.", 42, 9)!)
+  expect(written).toEqual({ type: "excalidraw", elements: [box, { ...frame, version: 8, versionNonce: 9, updated: 42, customData: { slide: { transition: "zoom", notes: "Say hello." } } }], files: {} })
+  expect(fileWithNotes(text, "gone", "x")).toBeNull()
+})
+
+const fileOf = (...elements: object[]) => JSON.stringify({ type: "excalidraw", elements })
+const notesIn = (text: string, frame: string) => (JSON.parse(text) as { elements: { id: string; customData?: { slide?: { notes?: string } } }[] }).elements.find(({ id }) => id === frame)?.customData?.slide?.notes
+
+test("notes save over the version the presenter read, and into the latest one when the file changed since", async () => {
+  const frame = { id: "f", type: "frame" }
+  const changed = fileOf(frame, { id: "added", type: "rectangle" })
+  const writes: { text: string; base: string }[] = []
+  const write = async (text: string, base: string) => {
+    writes.push({ text, base })
+    if (base === "old") throw new Refused("changed", SAVE_CONFLICTS.values().next().value!)
+    return "written"
+  }
+  expect(await writeNotes({ text: fileOf(frame), hash: "old" }, "f", "Hello", write, async () => ({ text: changed, hash: "new" }))).toBe("written")
+  expect(writes.map(({ base }) => base)).toEqual(["old", "new"])
+  const saved = JSON.parse(writes[1]!.text) as { elements: { id: string }[] }
+  expect([saved.elements.map(({ id }) => id), notesIn(writes[1]!.text, "f")]).toEqual([["f", "added"], "Hello"])
+})
+
+test("notes for a frame the file no longer holds are not saved, and another failure goes up as it is", async () => {
+  const never = () => Promise.reject(new Error("read"))
+  await expect(writeNotes({ text: fileOf(), hash: "h" }, "f", "x", async () => "w", never)).rejects.toThrow(NOTES_FRAME_GONE)
+  const offline = new Error("offline")
+  await expect(writeNotes({ text: fileOf({ id: "f", type: "frame" }), hash: "h" }, "f", "x", () => Promise.reject(offline), never)).rejects.toBe(offline)
+})

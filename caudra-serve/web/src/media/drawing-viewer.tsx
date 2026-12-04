@@ -7,7 +7,7 @@ import { useResolvedTheme } from "#web/components/theme"
 import { DocsLinks, docsLinkPlace } from "#web/docs/links"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useSnippetParser } from "#web/hooks/use-snippet-parser"
-import { usePanel, useReplaceSearch } from "#web/router"
+import { usePanel, useReplaceSearch, useSearchHref } from "#web/router"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
 import { useAddToChat } from "#web/workbench/open"
 import { worktreeRef } from "@/center/model"
@@ -27,10 +27,11 @@ import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
 import { drawingAttachments } from "./drawing-chat"
 import { deckOptions, downloadDeck, DrawingExportMenu, useExports, type DeckExport } from "./drawing-export-menu"
-import { deckOf, DrawingPresent } from "./drawing-present"
+import { deckOf, DrawingPresent, type Talk } from "./drawing-present"
 import type { Place } from "./present/navigation"
 import { linkedPlace, NOT_PRESENTING, presentSearch } from "./present/link"
 import { deckKey, rememberedPlace, rememberPlace } from "./present/memory"
+import { writeNotes } from "./present/notes"
 import type { Slide } from "@/drawing/slides"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
 import { DrawingSaver, keptDrawings, type SaveState, type Unsaved } from "./drawing-saver"
@@ -134,6 +135,7 @@ export default function DrawingViewer({
   const [adding, setAdding] = useState(false)
   const { sessionId, search } = usePanel()
   const replaceSearch = useReplaceSearch()
+  const searchHref = useSearchHref()
   const addToChat = useAddToChat()
   const gateKey = useId()
   const save = useSyncExternalStore(editing?.saver.subscribe ?? subscribeNone, editing?.saver.state ?? notEditing)
@@ -438,6 +440,27 @@ export default function DrawingViewer({
     if (placeKey) rememberPlace(localStorage, placeKey, place)
     if (source !== null && tab !== undefined) replaceSearch({ file: source.path, ...presentSearch(place) })
   }
+  /** A Files tab's Present runs a talk across windows, each of which its address names. */
+  const talk: Talk | undefined =
+    source !== null && tab !== undefined && placeKey !== null
+      ? {
+          role: linked ? (search.role ?? null) : null,
+          become: (role) => replaceSearch({ file: source.path, present: 1, role }),
+          audienceHref: (place) => searchHref({ file: source.path, ...presentSearch(place), role: "audience" }),
+          deck: placeKey,
+        }
+      : undefined
+  /** Writes `notes` into the frame `frame` once the file holds every edit the editor made, then
+   * reads the file anew, so Present and the editor show the notes. */
+  const saveNotes = async (frame: string, notes: string) => {
+    const shown = await savedFile()
+    if (source === null || !shown) return
+    const where = target()
+    const write = async (text: string, base: string) => (await writeFileBytes(source, where, encoded(text), base, mediaRequest)).hash
+    await writeNotes(shown, frame, notes, write, () => readDrawing(item, where, mediaRequest))
+    await readAnew()
+  }
+  const notesEditable = editable && source !== null && drawing !== null && !unopened
   useEffect(() => {
     if (linked === null) linkTaken.current = false
     else if (presenting) linkTaken.current = true
@@ -494,7 +517,7 @@ export default function DrawingViewer({
         {deck && deck.slides.length > 0 && exportDeck && <DrawingExportMenu exports={exports} exportDeck={exportDeck} />}
         {!editing && !canEdit && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
       </div>
-      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} start={presenting.start} close={closePresenting} moved={presentMoved} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} />}
+      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} start={presenting.start} close={closePresenting} moved={presentMoved} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} talk={talk} saveNotes={notesEditable ? saveNotes : undefined} />}
       {conflict && (
         <HeldEdits
           testId="drawing-conflict"

@@ -18,6 +18,7 @@ export type Command =
   | "black"
   | "white"
   | "help"
+  | "presenter"
   | Digit
 
 export type KeyPress = Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "metaKey" | "altKey">
@@ -41,6 +42,7 @@ const PLAIN: Readonly<Record<string, Command>> = {
   b: "black",
   ".": "black",
   w: "white",
+  p: "presenter",
 }
 /** Keys pressed with Shift. A layout may need Shift to type `?` or a digit, so those count either way. */
 const SHIFTED: Readonly<Record<string, Command>> = {

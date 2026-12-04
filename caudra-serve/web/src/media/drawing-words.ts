@@ -1,3 +1,5 @@
+const BYTES_PER_KIB = 1024
+
 export const LOADING_DRAWING = "Loading drawing…"
 export const EMPTY_DRAWING = "This drawing is empty."
 export const STORED_VERSION = "a stored version"
@@ -26,6 +28,44 @@ export const PRESENT_KEYS_TITLE = "Keys"
 export const FULL_SCREEN = "Full screen"
 export const LEAVE_FULL_SCREEN = "Leave full screen"
 export const CLOSE = "Close"
+export const PRESENTER = "Presenter"
+export const OPEN_AUDIENCE = "Open audience window"
+export const AUDIENCE_BLOCKED = "The browser blocked the audience window."
+export const AUDIENCE_PLACED = "Press F in the audience window to fill its screen."
+export const UP_NEXT = "Up next"
+export const END_OF_DECK = "End of deck"
+export const NOTES = "Notes"
+export const NO_NOTES = "This slide has no notes."
+export const EDIT_NOTES = "Edit"
+export const SAVE_NOTES = "Save"
+export const SAVING_NOTES = "Saving…"
+export const CANCEL_NOTES = "Cancel"
+export const LARGER_NOTES = "Larger notes"
+export const SMALLER_NOTES = "Smaller notes"
+export const NOTES_NOT_SAVED = "Could not save the notes"
+export const NOTES_FRAME_GONE = "The slide's frame is no longer in the drawing."
+export const START_TIMER = "Start timer"
+export const PAUSE_TIMER = "Pause timer"
+export const RESET_TIMER = "Reset timer"
+export const COUNTDOWN_MINUTES = "Minutes"
+export const STEP_SCRUBBER = "Step"
+export const WALL_CLOCK = "Time of day"
+export const PACE = { on: "On pace", behind: "Behind pace", late: "Over time" } as const
+
+/** Why the notes do not save: they hold more than `bytes`. */
+export function notesTooLong(bytes: number): string {
+  return `Notes hold at most ${bytes / BYTES_PER_KIB} KiB.`
+}
+
+/** The chip that starts the notes of step `step`. */
+export function stepMarker(step: number): string {
+  return `Step ${step}`
+}
+
+/** What the presenter sees while the audience's screen is blank. */
+export function audienceBlank(blank: "black" | "white"): string {
+  return `The audience sees a ${blank} screen. Press any key to show the slide.`
+}
 /** Present's keys and what each does, as its key help lists them. */
 export const PRESENT_KEYS: readonly (readonly [keys: readonly string[], action: string])[] = [
   [["→", "Space", "Page Down"], "Next step"],
@@ -39,6 +79,7 @@ export const PRESENT_KEYS: readonly (readonly [keys: readonly string[], action: 
   [["F"], "Full screen"],
   [["B", "."], "Black screen"],
   [["W"], "White screen"],
+  [["P"], "Presenter view, with the slides in a window for the audience"],
   [["?"], "This list"],
   [["Esc"], "Close what is open, then leave"],
 ]

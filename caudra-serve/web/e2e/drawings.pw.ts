@@ -11,7 +11,7 @@ import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } f
 import type { WorkPart } from "../client/src/drawing/work"
 import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
-import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, EXPORT_HANDOUT, EXPORT_PDF, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, stepPosition, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, EDIT_NOTES, EXPORT_HANDOUT, EXPORT_PDF, NOTES, PRESENT, PRESENTER, SAVE_NOTES, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, slidePosition, stepPosition, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { CALL_CHANGES } from "../src/media/summary-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
@@ -1802,6 +1802,48 @@ test("Present reveals a slide's steps by key, keeps its slide and step in the ad
   await expect.poll(() => new URL(page.url()).searchParams.has("present"), "leaving Present drops it from the address").toBe(false)
   await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
   await expect(caption, "Present opens the deck at the slide it left").toHaveText(DECK_CAPTIONS[2])
+  expect(errors).toEqual([])
+})
+
+const INTRO_NOTES = "Say hello.[step]Point at the box."
+const TALK_DECK = STEPPED_DECK.map((element) => (element === INTRO ? { ...INTRO, customData: { slide: { notes: INTRO_NOTES } } } : element))
+const NEW_NOTES = "Thank the hosts."
+
+test("Presenter opens a window for the audience that follows the presenter's keys, marks the notes for the step shown, and saves notes edited in place to the file", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "the keys need a keyboard")
+  const { root, errors } = await drawFlow(page, context, info, "drawing-presenter")
+  await writeFile(join(root, DECK_FILE), drawingFile(TALK_DECK))
+  const viewer = await openInFiles(page, DECK_FILE)
+  await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
+  const present = page.getByTestId("drawing-present")
+  const opened = context.waitForEvent("page")
+  await present.getByRole("button", { name: PRESENTER, exact: true }).click()
+  const audience = await opened
+  await expect(present).toHaveAttribute("data-role", "presenter")
+  await expect.poll(() => new URL(page.url()).searchParams.get("role")).toBe("presenter")
+  await expect.poll(() => new URL(audience.url()).searchParams.get("role")).toBe("audience")
+  const watched = audience.getByTestId("drawing-present")
+  await expect(watched).toHaveAttribute("data-role", "audience")
+  await expect(watched.getByTestId("slide-caption")).toHaveText(DECK_CAPTIONS[0])
+
+  const segments = present.getByTestId("notes-segment")
+  await expect(segments).toHaveCount(2)
+  await expect(segments.nth(0)).toHaveAttribute("data-state", "current")
+  await page.keyboard.press("ArrowRight")
+  await expect(segments.nth(0), "the notes before the step pass").toHaveAttribute("data-state", "past")
+  await expect(segments.nth(1)).toHaveAttribute("data-state", "current")
+  await page.keyboard.press("ArrowRight")
+  await expect(watched.getByTestId("slide-caption"), "the audience follows the presenter").toHaveText(DECK_CAPTIONS[1])
+  await audience.keyboard.press("ArrowLeft")
+  await expect(present.getByTestId("talk-position"), "a key in the audience's window moves the talk").toHaveText(slidePosition(0, DECK_CAPTIONS.length))
+  await expect(watched.getByTestId("slide-caption")).toHaveText(DECK_CAPTIONS[0])
+
+  await present.getByRole("button", { name: EDIT_NOTES, exact: true }).click()
+  await present.getByRole("textbox", { name: NOTES }).fill(NEW_NOTES)
+  await present.getByRole("button", { name: SAVE_NOTES, exact: true }).click()
+  await expect(present.getByRole("textbox", { name: NOTES })).toHaveCount(0)
+  await expect.poll(async () => (JSON.parse(await readFile(join(root, DECK_FILE), "utf8")) as { elements: { id: string; customData?: { slide?: { notes?: string } } }[] }).elements.find(({ id }) => id === INTRO.id)?.customData?.slide?.notes).toBe(NEW_NOTES)
+  await expect(present.getByTestId("slide-notes")).toContainText(NEW_NOTES)
   expect(errors).toEqual([])
 })
 

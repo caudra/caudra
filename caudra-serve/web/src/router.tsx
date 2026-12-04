@@ -258,6 +258,13 @@ export function useReplaceSearch(): (details: Omit<PanelSearch, "panel">) => voi
   }
 }
 
+/** The workspace's address with `details` changed, for another window to open, or null from a
+ * component rendered outside the router. */
+export function useSearchHref(): (details: Omit<PanelSearch, "panel">) => string | null {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return (details) => (router ? router.history.createHref(router.buildLocation({ to: ".", search: (previous) => ({ ...previous, ...details }) }).href) : null)
+}
+
 /** Shows `panel` for the address the router is at when called, so a
  * `setPanel` made before a navigation stays the same function after it.
  * From a fleet page the Docs panel opens beside the page, and any other panel goes back to the

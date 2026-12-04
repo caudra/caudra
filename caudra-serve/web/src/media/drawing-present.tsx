@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { AtSignIcon, ChevronLeftIcon, ChevronRightIcon, GalleryHorizontalIcon, KeyboardIcon, LayoutGridIcon, MaximizeIcon, MinimizeIcon, XIcon } from "lucide-react"
+import { AtSignIcon, ChevronLeftIcon, ChevronRightIcon, GalleryHorizontalIcon, KeyboardIcon, LayoutGridIcon, MaximizeIcon, MinimizeIcon, MonitorUpIcon, XIcon } from "lucide-react"
 
 import { NearRoot } from "#web/chat/near"
 import { useResolvedTheme } from "#web/components/theme"
@@ -9,18 +9,23 @@ import { turns } from "#web/lib/turns"
 import { isFields, type Fields } from "@/drawing/restore"
 import { MAX_SLIDE_NUMBER } from "@/drawing/slide-limits"
 import { shownOnSlide, slidesOf, stepsOf, visibleSlides, type Slide } from "@/drawing/slides"
+import { randomId } from "@/lib/random-id"
 import { downloadBlob } from "./client"
 import { DrawingExportMenu, slidePngName, type DeckExport, type Exports } from "./drawing-export-menu"
 import { slidePicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
 import {
   ADD_SLIDE,
+  AUDIENCE_BLOCKED,
+  AUDIENCE_PLACED,
   BUSY,
   FULL_SCREEN,
   LEAVE_FULL_SCREEN,
   LEAVE_PRESENTING,
   NEXT,
+  OPEN_AUDIENCE,
   OVERVIEW,
   PRESENT_KEYS_TITLE,
+  PRESENTER,
   PRESENTING,
   PREVIOUS,
   slidePosition,
@@ -29,13 +34,19 @@ import {
   stepPosition,
   typedSlide,
 } from "./drawing-words"
+import { openAudience, type AudienceOpened } from "./present/audience"
 import { GoTo } from "./present/goto"
 import { KeyHelp } from "./present/help"
 import { commandOf, isDigit, overviewMove, typedNumber, type Command } from "./present/keys"
+import { LaserDot } from "./present/laser"
+import type { PresentRole } from "./present/link"
 import { FIRST, jumpTo, locate, nextStep, placed, previousStep, slideAway, type Place, type Position } from "./present/navigation"
 import { Overview, overviewColumns } from "./present/overview"
 import { NearSlide, SlideImage } from "./present/picture"
+import { Presenter } from "./present/presenter"
 import { Stage } from "./present/stage"
+import { audienceSync, channelName, FORWARDED, presenterSync, type Blank, type PresentState, type SlidePoint } from "./present/sync"
+import { STOPPED, type TimerState } from "./present/timer"
 import { motionMs, motionOf, reducedMotion, type Motion } from "./present/transition"
 import { useWakeLock } from "./present/wake-lock"
 
@@ -58,13 +69,22 @@ const LAYER = "absolute inset-0 flex items-center justify-center"
 const AT_START: Place = { ...FIRST, id: null }
 
 type Layer = "overview" | "go-to"
-type Blank = "black" | "white"
 /** The picture a move leaves, shown under the one it reaches while `motion` runs. */
 interface Leaving {
   slide: Slide
   step: number | undefined
   motion: Motion
   key: number
+}
+
+/** What lets Present run a talk across windows: the window it is, none for Present alone, how it
+ * becomes the presenter's, the address of the audience's window at a place, and the deck the
+ * windows share. */
+export interface Talk {
+  role: PresentRole | null
+  become: (role: PresentRole) => void
+  audienceHref: (place: Place) => string | null
+  deck: string
 }
 
 /** The frames of the drawing file `text` as the slides Present shows, hidden ones left out, or
@@ -92,7 +112,12 @@ function screenPixels(): number {
  * A changed `deck` keeps the slide shown by its frame. `moved` hears where Present settles, and
  * `close` where it was left. The Export menu downloads the slide shown as a PNG, and with
  * `exportDeck` the whole deck too, one export at a time with the drawing's other menus through
- * `exports`. */
+ * `exports`.
+ *
+ * With `talk`, Presenter, or P, turns the page into the presenter's view and opens a window for the
+ * audience, which follows the presenter's slide, step, blank screen, and laser over a
+ * `BroadcastChannel`, and passes the keys that move the talk back to the presenter. The presenter's
+ * view edits the notes through `saveNotes` when given. */
 export function DrawingPresent({
   hash,
   deck,
@@ -102,6 +127,8 @@ export function DrawingPresent({
   addSlide,
   exports,
   exportDeck,
+  talk,
+  saveNotes,
 }: {
   hash: string
   deck: { file: Fields; slides: Slide[] }
@@ -111,6 +138,8 @@ export function DrawingPresent({
   addSlide?: (slide: Slide, title: string, ids: string[]) => void
   exports: Exports
   exportDeck?: (kind: DeckExport) => Promise<unknown>
+  talk?: Talk
+  saveNotes?: (frame: string, notes: string) => Promise<void>
 }) {
   const { file, slides } = deck
   const theme = useResolvedTheme()
@@ -128,8 +157,15 @@ export function DrawingPresent({
   const [blank, setBlank] = useState<Blank | null>(null)
   const [help, setHelp] = useState(false)
   const [typed, setTyped] = useState("")
+  const [timer, setTimer] = useState<TimerState>(STOPPED)
+  const [cursor, setCursor] = useState<SlidePoint | null>(null)
+  const [audience, setAudience] = useState<AudienceOpened | null>(null)
+  const [presenterId] = useState(randomId)
   const grid = useRef<HTMLElement | null>(null)
   const moves = useRef(0)
+  const toPresenter = useRef<((command: Command) => void) | null>(null)
+  const publish = useRef<((state: Omit<PresentState, "presenter" | "revision">) => void) | null>(null)
+  const role = talk?.role ?? null
   useWakeLock()
 
   const stepsAt = useMemo(() => {
@@ -168,6 +204,47 @@ export function DrawingPresent({
     setLayer(null)
     go(jumpTo(index, count))
   }
+  /** Turns the page into the presenter's view and opens the audience's window at the slide shown. */
+  const openPresenter = () => {
+    if (!talk) return
+    if (role !== "presenter") talk.become("presenter")
+    const href = talk.audienceHref(placed(slides, at))
+    if (href !== null) void openAudience(href, window).then(setAudience)
+  }
+
+  const shownState = { slide: { id: slide.id, index: at.slide }, step: at.step, blank, timer, cursor }
+  const published = useEffectEvent(() => publish.current?.(shownState))
+  const forwarded = useEffectEvent((command: Command) => {
+    if (blank === null) runCommand(command)
+    else setBlank(command !== blank && (command === "black" || command === "white") ? command : null)
+  })
+  const follow = useEffectEvent((state: PresentState) => {
+    setBlank(state.blank)
+    setCursor(state.cursor)
+    go(locate(slides, { id: state.slide.id, slide: state.slide.index, step: state.step }, stepsAt))
+  })
+  useEffect(() => {
+    if (talk === undefined || role === null) return
+    const port = new BroadcastChannel(channelName(talk.deck))
+    if (role === "presenter") {
+      const sync = presenterSync(port, presenterId, forwarded)
+      publish.current = sync.publish
+      published()
+      return () => {
+        publish.current = null
+        sync.close()
+        port.close()
+      }
+    }
+    const sync = audienceSync(port, follow)
+    toPresenter.current = sync.command
+    return () => {
+      toPresenter.current = null
+      sync.close()
+      port.close()
+    }
+  }, [talk?.deck, role])
+  useEffect(() => published(), [slide.id, at.slide, at.step, blank, timer, cursor])
 
   useEffect(() => {
     setCaptioned(true)
@@ -242,6 +319,10 @@ export function DrawingPresent({
       case "help":
         setHelp(true)
         break
+      case "presenter":
+        if (!talk) return false
+        openPresenter()
+        break
       default:
         setTyped(typedNumber(pending, command, MAX_TYPED))
     }
@@ -268,7 +349,17 @@ export function DrawingPresent({
       event.preventDefault()
       event.stopPropagation()
     }
-    if (blank !== null) {
+    const typing = target?.closest(TYPING)
+    if (role === "audience") {
+      const pressed = commandOf(event)
+      if (pressed === "fullscreen") {
+        if (document.fullscreenEnabled) toggleFullscreen()
+      } else if (pressed === "escape") leave()
+      else if (pressed !== null && FORWARDED.has(pressed)) toPresenter.current?.(pressed)
+      else return
+      return consume()
+    }
+    if (blank !== null && !(role === "presenter" && typing)) {
       if (MODIFIER_KEYS.has(event.key)) return
       setBlank(null)
       return consume()
@@ -278,7 +369,7 @@ export function DrawingPresent({
       setLayer(null)
       return consume()
     }
-    if (target?.closest(TYPING)) return
+    if (typing) return
     const pressed = commandOf(event)
     if (pressed === null) return
     if (help) {
@@ -292,66 +383,100 @@ export function DrawingPresent({
     return () => window.removeEventListener("keydown", onKey, true)
   }, [])
 
+  const audienceView = role === "audience"
+  const forward = (command: Command) => toPresenter.current?.(command)
   return createPortal(
-    <div role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white select-none" data-testid="drawing-present">
-      <div className="flex shrink-0 items-center gap-1 p-1">
-        <button type="button" className="media-action text-white" onClick={leave} aria-label={LEAVE_PRESENTING} title={LEAVE_PRESENTING}>
-          <XIcon className="size-4" />
-        </button>
-        <span className="min-w-0 flex-1 truncate px-1 text-sm" data-testid="slide-caption">
-          <span className="opacity-70">{slidePosition(at.slide, count)}</span>{" "}
-          <span className={`transition-opacity duration-500 ${captioned || typed !== "" ? "opacity-100" : "opacity-0"}`}>{typed === "" ? title : typedSlide(typed)}</span>
-        </span>
-        {steps > 0 && (
-          <span className="shrink-0 px-1 text-xs opacity-70" data-testid="slide-step">
-            {stepPosition(at.step, steps)}
+    <div role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white select-none" data-testid="drawing-present" data-role={role ?? undefined}>
+      {!(audienceView && fullscreen) && (
+        <div className="flex shrink-0 items-center gap-1 p-1">
+          <button type="button" className="media-action text-white" onClick={leave} aria-label={LEAVE_PRESENTING} title={LEAVE_PRESENTING}>
+            <XIcon className="size-4" />
+          </button>
+          <span className="min-w-0 flex-1 truncate px-1 text-sm" data-testid="slide-caption">
+            <span className="opacity-70">{slidePosition(at.slide, count)}</span>{" "}
+            <span className={`transition-opacity duration-500 ${captioned || typed !== "" ? "opacity-100" : "opacity-0"}`}>{typed === "" ? title : typedSlide(typed)}</span>
           </span>
-        )}
-        <button type="button" className="media-action text-white" aria-pressed={strip} onClick={() => setStrip(!strip)}>
-          <GalleryHorizontalIcon className="size-4" />
-          {SLIDES}
-        </button>
-        <button type="button" className="media-action text-white" aria-pressed={layer === "overview"} onClick={() => (layer === "overview" ? setLayer(null) : runCommand("overview"))} aria-label={OVERVIEW} title={OVERVIEW}>
-          <LayoutGridIcon className="size-4" />
-        </button>
-        {addSlide && (
-          <button type="button" className="media-action text-white" onClick={() => addSlide(slide, title, shownOnSlide(file.elements as Fields[], slide).flatMap(({ id }) => (typeof id === "string" ? [id] : [])))}>
-            <AtSignIcon className="size-4" />
-            {ADD_SLIDE}
-          </button>
-        )}
-        <DrawingExportMenu className="media-action text-white" exports={exports} exportDeck={exportDeck} slidePng={() => slidePicture(hash, file, slide, { theme, pixels: VIEW_PIXELS }).then((png) => downloadBlob(png, slidePngName(at.slide + 1, title)))} />
-        {fullscreen !== null && (
-          <button type="button" className="media-action text-white" aria-pressed={fullscreen} onClick={toggleFullscreen} aria-label={fullscreen ? LEAVE_FULL_SCREEN : FULL_SCREEN} title={fullscreen ? LEAVE_FULL_SCREEN : FULL_SCREEN}>
-            {fullscreen ? <MinimizeIcon className="size-4" /> : <MaximizeIcon className="size-4" />}
-          </button>
-        )}
-        <button type="button" className="media-action text-white" aria-pressed={help} onClick={() => setHelp(!help)} aria-label={PRESENT_KEYS_TITLE} title={PRESENT_KEYS_TITLE}>
-          <KeyboardIcon className="size-4" />
-        </button>
-      </div>
-      <Stage step={stepBy} slide={(by) => go(slideAway(at, by, count))} motion={motion}>
-        {leaving && (
-          <div key={`leaving-${leaving.key}`} className={`${LAYER} present-out-${leaving.motion}`}>
-            <SlideImage hash={hash} file={file} slide={leaving.slide} options={{ ...options, step: leaving.step }} alt="" testId="slide-leaving" />
-          </div>
-        )}
-        <div key={`${slide.id}@${at.step}`} className={`${LAYER} present-in-${motion}`}>
-          <SlideImage hash={hash} file={file} slide={slide} options={{ ...options, step: pictureStep(at) }} alt={title} />
+          {!audienceView && (
+            <>
+              {audience === "placed" || audience === "blocked" ? (
+                <span className="shrink-0 px-1 text-xs" role="status" data-testid="audience-status">
+                  {audience === "placed" ? AUDIENCE_PLACED : AUDIENCE_BLOCKED}
+                </span>
+              ) : null}
+              {steps > 0 && role !== "presenter" && (
+                <span className="shrink-0 px-1 text-xs opacity-70" data-testid="slide-step">
+                  {stepPosition(at.step, steps)}
+                </span>
+              )}
+              {talk && (
+                <button type="button" className="media-action text-white" onClick={openPresenter}>
+                  <MonitorUpIcon className="size-4" />
+                  {role === "presenter" ? OPEN_AUDIENCE : PRESENTER}
+                </button>
+              )}
+              <button type="button" className="media-action text-white" aria-pressed={strip} onClick={() => setStrip(!strip)}>
+                <GalleryHorizontalIcon className="size-4" />
+                {SLIDES}
+              </button>
+              <button type="button" className="media-action text-white" aria-pressed={layer === "overview"} onClick={() => (layer === "overview" ? setLayer(null) : runCommand("overview"))} aria-label={OVERVIEW} title={OVERVIEW}>
+                <LayoutGridIcon className="size-4" />
+              </button>
+              {addSlide && (
+                <button type="button" className="media-action text-white" onClick={() => addSlide(slide, title, shownOnSlide(file.elements as Fields[], slide).flatMap(({ id }) => (typeof id === "string" ? [id] : [])))}>
+                  <AtSignIcon className="size-4" />
+                  {ADD_SLIDE}
+                </button>
+              )}
+              <DrawingExportMenu className="media-action text-white" exports={exports} exportDeck={exportDeck} slidePng={() => slidePicture(hash, file, slide, { theme, pixels: VIEW_PIXELS }).then((png) => downloadBlob(png, slidePngName(at.slide + 1, title)))} />
+            </>
+          )}
+          {fullscreen !== null && (
+            <button type="button" className="media-action text-white" aria-pressed={fullscreen} onClick={toggleFullscreen} aria-label={fullscreen ? LEAVE_FULL_SCREEN : FULL_SCREEN} title={fullscreen ? LEAVE_FULL_SCREEN : FULL_SCREEN}>
+              {fullscreen ? <MinimizeIcon className="size-4" /> : <MaximizeIcon className="size-4" />}
+            </button>
+          )}
+          {!audienceView && (
+            <button type="button" className="media-action text-white" aria-pressed={help} onClick={() => setHelp(!help)} aria-label={PRESENT_KEYS_TITLE} title={PRESENT_KEYS_TITLE}>
+              <KeyboardIcon className="size-4" />
+            </button>
+          )}
         </div>
-        {upcoming.map((position) => (
-          <SlideImage key={`${position.slide}@${position.step}`} hash={hash} file={file} slide={slides[position.slide]!} options={{ ...options, step: pictureStep(position) }} alt="" hidden />
-        ))}
-      </Stage>
-      <div className="flex shrink-0 justify-center gap-2 p-1 pointer-fine:hidden">
-        <button type="button" className="media-action text-white" disabled={at.slide === 0 && at.step === 0} onClick={() => stepBy(-1)} aria-label={PREVIOUS}>
-          <ChevronLeftIcon className="size-5" />
-        </button>
-        <button type="button" className="media-action text-white" disabled={atEnd} onClick={() => stepBy(1)} aria-label={NEXT}>
-          <ChevronRightIcon className="size-5" />
-        </button>
-      </div>
-      {strip && (
+      )}
+      {role === "presenter" ? (
+        <Presenter hash={hash} file={file} slides={slides} at={at} stepsAt={stepsAt} options={options} title={title} go={go} timer={timer} setTimer={setTimer} cursor={cursor} point={setCursor} blank={blank} saveNotes={saveNotes} />
+      ) : (
+        <>
+          <Stage
+            step={audienceView ? (by) => forward(by > 0 ? "next-step" : "previous-step") : stepBy}
+            slide={audienceView ? (by) => forward(by > 0 ? "next-slide" : "previous-slide") : (by) => go(slideAway(at, by, count))}
+            motion={motion}
+          >
+            {leaving && (
+              <div key={`leaving-${leaving.key}`} className={`${LAYER} present-out-${leaving.motion}`}>
+                <SlideImage hash={hash} file={file} slide={leaving.slide} options={{ ...options, step: leaving.step }} alt="" testId="slide-leaving" />
+              </div>
+            )}
+            <div key={`${slide.id}@${at.step}`} className={`${LAYER} present-in-${motion}`}>
+              <SlideImage hash={hash} file={file} slide={slide} options={{ ...options, step: pictureStep(at) }} alt={title} />
+            </div>
+            {upcoming.map((position) => (
+              <SlideImage key={`${position.slide}@${position.step}`} hash={hash} file={file} slide={slides[position.slide]!} options={{ ...options, step: pictureStep(position) }} alt="" hidden />
+            ))}
+            {audienceView && <LaserDot cursor={cursor} />}
+          </Stage>
+          {!audienceView && (
+            <div className="flex shrink-0 justify-center gap-2 p-1 pointer-fine:hidden">
+              <button type="button" className="media-action text-white" disabled={at.slide === 0 && at.step === 0} onClick={() => stepBy(-1)} aria-label={PREVIOUS}>
+                <ChevronLeftIcon className="size-5" />
+              </button>
+              <button type="button" className="media-action text-white" disabled={atEnd} onClick={() => stepBy(1)} aria-label={NEXT}>
+                <ChevronRightIcon className="size-5" />
+              </button>
+            </div>
+          )}
+        </>
+      )}
+      {strip && !audienceView && (
         <nav ref={setStripView} aria-label={SLIDES} className="flex shrink-0 gap-2 overflow-x-auto p-2" data-testid="slide-strip">
           <NearRoot.Provider value={stripView}>
             {slides.map((each, index) => (
@@ -370,7 +495,9 @@ export function DrawingPresent({
       {layer === "overview" && <Overview hash={hash} file={file} slides={slides} options={{ theme, pixels: OVERVIEW_PIXELS }} selected={selected} turn={stripTurns.run} grid={grid} open={openSlide} />}
       {layer === "go-to" && <GoTo labels={slides.map((each, index) => `${index + 1} ${slideTitle(each.name, index)}`)} go={openSlide} close={() => setLayer(null)} />}
       {help && <KeyHelp close={() => setHelp(false)} />}
-      {blank !== null && <div className={`absolute inset-0 z-30 ${blank === "black" ? "bg-black" : "bg-white"}`} data-testid="present-blank" data-blank={blank} onClick={() => setBlank(null)} />}
+      {blank !== null && role !== "presenter" && (
+        <div className={`absolute inset-0 z-30 ${blank === "black" ? "bg-black" : "bg-white"}`} data-testid="present-blank" data-blank={blank} onClick={audienceView ? undefined : () => setBlank(null)} />
+      )}
     </div>,
     document.body
   )
