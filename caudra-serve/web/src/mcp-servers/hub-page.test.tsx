@@ -8,7 +8,7 @@ import { HubMcpPage } from "#web/mcp-servers/hub-page"
 import { SELF_NODE } from "@/lib/node"
 import { FLEET_MCP_PATH, MCP_AUTH_OPERATION, MCP_READ_OPERATION, MCP_WRITE_OPERATION, mcpPath, serverPath, type FleetMcpServer, type McpReply } from "@/mcp-servers/api"
 import { DEFAULT_TIMEOUT_MS } from "@/mcp-servers/form"
-import { assignedTo, REFUSED_DETAIL, SHARED_IDENTITY, SIGN_IN_AGAIN, turnedText, turnOffLent, UNLENDABLE_FALLBACK, unlendableText } from "@/mcp-servers/text"
+import { assignedTo, REFUSED_DETAIL, SHARED_IDENTITY, SIGN_IN_AGAIN, turnedText, turnOffLent, UNLENDABLE_FALLBACK, unlendableText, unresolvedHeaders } from "@/mcp-servers/text"
 import { NODES_PATH } from "@/nodes/api"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
@@ -21,13 +21,14 @@ const linked = (id: string, label: string) => ({
 })
 const HUB_WORDS = "A header value holds a line break or a character HTTP does not carry"
 const server = (extra: Partial<FleetMcpServer>): FleetMcpServer => ({
-  name: "manuals", transport: "http", url: "https://manuals.example.com/mcp", auth: "oauth", allow_private: false, lendable: true, headers: [], sign_in: "signed_in", nodes: [], shared_identity: false, ...extra,
+  name: "manuals", transport: "http", url: "https://manuals.example.com/mcp", auth: "oauth", allow_private: false, lendable: true, headers: [], sign_in: "signed_in", unresolved: [], nodes: [], shared_identity: false, ...extra,
 })
 const SERVERS: FleetMcpServer[] = [
   server({ nodes: [GPU, NAS], shared_identity: true }),
   server({ name: "tickets", sign_in: "refused" }),
   server({ name: "shell", transport: "stdio", url: undefined, auth: undefined, sign_in: undefined, lendable: false, unlendable: "stdio", reason: "the hub's words" }),
   server({ name: "keyed", auth: "headers", sign_in: undefined, lendable: false, unlendable: "header_values", reason: HUB_WORDS }),
+  server({ name: "tokened", auth: "headers", sign_in: undefined, headers: ["Authorization"], unresolved: ["Authorization"] }),
 ]
 
 const REVISION = "rev-1"
@@ -127,6 +128,14 @@ test("a server whose header values cannot be lent says so in the page's own word
 
   const said = testId("hub-mcp-unlendable", card("keyed"))?.textContent
   expect([said === unlendableText("header_values", undefined), said === HUB_WORDS, said === UNLENDABLE_FALLBACK]).toEqual([true, false, false])
+})
+
+test("a header whose reference reads nothing on the hub is named, and the server stays lendable", async () => {
+  await mount()
+
+  expect(testId("hub-mcp-unresolved", card("tokened"))?.textContent).toBe(unresolvedHeaders(["Authorization"]))
+  expect(testId("hub-mcp-unlendable", card("tokened"))).toBeNull()
+  expect(testId("hub-mcp-unresolved", card("manuals"))).toBeNull()
 })
 
 test("a hub server of its own carries its switch and menu beside what the hub lends of it", async () => {

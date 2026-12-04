@@ -33,6 +33,7 @@ import {
   turnOffLent,
   turnOffTitle,
   unlendableText,
+  unresolvedHeaders,
 } from "@/mcp-servers/text"
 
 const REFRESH = "Refresh"
@@ -60,6 +61,7 @@ function Lending({ server, label, signIn, offersSignIn, onChanged }: { server: F
     <>
       {(server.lendable || server.nodes.length > 0) && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-assigned">{assignedTo(server.nodes.map(label))}</p>}
       {!server.lendable && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-unlendable">{unlendableText(server.unlendable, server.reason)}</p>}
+      {server.unresolved.length > 0 && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-unresolved">{unresolvedHeaders(server.unresolved)}</p>}
       {signing && <p className="mt-1 text-xs text-muted-foreground">{SIGN_IN_DETAILS[signing]}</p>}
       {server.shared_identity && <div className="mt-1.5"><Notice tone="warning" data-testid="hub-mcp-shared">{SHARED_IDENTITY}</Notice></div>}
       <div className="mt-2 flex flex-wrap gap-2 empty:hidden">

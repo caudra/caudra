@@ -143,6 +143,7 @@ const fleetServerSchema = z.object({
   reason: z.string().optional(),
   headers: z.array(z.string()).default([]),
   sign_in: hubSignInSchema.optional(),
+  unresolved: z.array(z.string()).default([]),
   nodes: z.array(z.string()),
   shared_identity: z.boolean(),
 })

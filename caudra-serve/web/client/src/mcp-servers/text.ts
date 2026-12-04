@@ -107,10 +107,7 @@ export const nodeRefusedMcp = (code: string) => `The node refused it: ${refusal(
 const UNLENDABLE: Record<string, string> = {
   disabled: "It is turned off, so no node gets it. Turn it on to lend it again.",
   stdio: "It runs as a command on this server, and a command never leaves it. Only remote servers are lent.",
-  reference: "Its address reads a variable or a file, which never leaves this server. Write the address out in mcp.toml to lend it.",
-  header_reference: "A header value reads a variable or a file, which never leaves this server. Write the value out in mcp.toml to lend it.",
   url_unresolved: "Its address reads a variable or a file that this server cannot read now, such as a variable that is not set. Set it, or write the address out in mcp.toml, to lend it.",
-  header_unresolved: "A header value reads a variable or a file that this server cannot read now, such as a variable that is not set. Set it, or write the value out in mcp.toml, to lend it.",
   headers_and_oauth: "It sends headers and signs in with OAuth too. A server is lent with one or the other.",
   header_values: "A header value has a line break or a character HTTP cannot send, or the headers are too long to lend. Fix them in mcp.toml to lend it.",
   invalid_definition: "Its timeout or header names are not ones a node takes. A lent server cannot set a header such as Host or Content-Length, or one the MCP transport sets itself.",
@@ -132,6 +129,8 @@ export const HUB_SIGN_IN: Record<HubSignIn, { label: string; tone: PillTone }> =
 export const SIGNED_OUT_DETAIL = "This server is not signed in, so it lends the server to no node until you sign in."
 export const REFUSED_DETAIL = "The server refused to renew this server's sign-in, so no node can use it. Sign in again."
 export const SHARED_IDENTITY = "Every node it is lent to signs in as this server, with its one sign-in, so the remote server sees them as one user."
+/** The headers whose `{env:}` or `{file:}` reads nothing on the hub now, so no node gets their values. */
+export const unresolvedHeaders = (names: readonly string[]) => `No node gets ${names.join(", ")} until this server can read it: a variable it reads is not set, or a file it reads cannot be read.`
 export const sendsHeaders = (names: readonly string[]) => `Sends ${names.join(", ")}`
 export const setsVariables = (names: readonly string[]) => `Sets ${names.join(", ")}`
 export const assignedTo = (nodes: readonly string[]) => (nodes.length === 0 ? "Assigned to no node" : `Assigned to ${nodes.join(", ")}`)
