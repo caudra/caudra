@@ -795,6 +795,7 @@ impl Workbench {
         self.open = false;
         self.drag = Drag::None;
         self.cancel_pending_opens();
+        self.scm.cancel_reads();
         for tab in self.editor.tabs_mut() {
             tab.remote_reload = false;
             tab.image.clear_geometry();
@@ -5551,6 +5552,8 @@ mod tests {
     const NO_TAB: &str = "the file under the cursor must have opened as a tab";
     const DIFF_LANDED_EARLY: &str = "a change's diff must wait for its sides to land";
     const DIFF_NOT_LANDED: &str = "the diff of the change asked for last must open once it lands";
+    const CLOSED_READ_LANDED: &str =
+        "closing the workbench must stop its git reads and drop what they would answer";
     const EDITS_DROPPED: &str = "a diff that landed late must leave the edited file's tab alone";
     const TYPED: char = 'q';
     const STATUS_NOT_LANDED: &str = "the change sections must list a status once it lands";
@@ -8733,6 +8736,22 @@ mod tests {
         assert!(file.is_dirty(), "{EDITS_DROPPED}");
         assert_eq!(file.buffer.text(), edited, "{EDITS_DROPPED}");
         assert_eq!(diff_titles(&workbench).len(), 1, "{DIFF_NOT_LANDED}");
+    }
+
+    #[test]
+    fn a_diff_asked_before_the_workbench_closed_never_opens_once_it_reopens() {
+        let (dir, mut workbench) = read_by_hand();
+        workbench.open_diff();
+
+        workbench.close();
+        assert!(!workbench.is_reading_git(), "{CLOSED_READ_LANDED}");
+        workbench.open(dir.path());
+        workbench.scm.reads_mut().finish_next();
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert!(diff_titles(&workbench).is_empty(), "{CLOSED_READ_LANDED}");
+        assert!(!workbench.is_reading_git(), "{CLOSED_READ_LANDED}");
     }
 
     #[test_case(1, None ; "a whole status says nothing")]

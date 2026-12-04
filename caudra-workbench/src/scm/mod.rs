@@ -458,6 +458,11 @@ impl Scm {
         self.reads.is_pending()
     }
 
+    /// Stops the reads of the repository and drops what they would answer.
+    pub(crate) fn cancel_reads(&mut self) {
+        self.reads.cancel();
+    }
+
     #[cfg(test)]
     pub(crate) fn reads_mut(&mut self) -> &mut ScmReads {
         &mut self.reads

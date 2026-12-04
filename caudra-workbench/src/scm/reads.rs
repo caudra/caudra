@@ -127,6 +127,17 @@ impl<T: Send + 'static> Lane<T> {
         );
         Some(landed.answer)
     }
+
+    /// Stops the request that runs and forgets the one waiting and any answer, so nothing asked
+    /// before lands.
+    fn cancel(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.generation += 1;
+        self.pending = false;
+        let mut shared = lock(&self.shared);
+        shared.queued = None;
+        shared.landed = None;
+    }
 }
 
 impl<T> Drop for Lane<T> {
@@ -307,6 +318,12 @@ impl ScmReads {
         self.status.pending || self.sides.pending
     }
 
+    /// Stops every read and forgets what they would answer, without waiting for them.
+    pub(crate) fn cancel(&mut self) {
+        self.status.cancel();
+        self.sides.cancel();
+    }
+
     /// Runs the oldest read asked on the calling thread, as its thread would.
     #[cfg(test)]
     pub(crate) fn finish_next(&self) {
@@ -425,6 +442,59 @@ mod tests {
             ));
             assert!(!lane.pending);
         }
+    }
+
+    #[test]
+    fn cancelling_forgets_the_request_waiting_and_the_answer_landed() {
+        let reads = ScmReads::manual();
+        let mut lane = Lane::new(TEST_READ);
+        let (ran, has_run) = channel::unbounded();
+        ask_numbered(&mut lane, &reads.runner, FIRST, &ran);
+        reads.finish_next();
+        ask_numbered(&mut lane, &reads.runner, LAST, &ran);
+        let stop = Arc::clone(&lane.stop);
+
+        lane.cancel();
+        assert!(lock(&lane.shared).landed.is_none());
+        reads.finish_next();
+
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(has_run.try_recv(), Ok(FIRST));
+        assert!(has_run.is_empty());
+        assert!(!lane.pending);
+        assert_eq!(lane.landed(), None);
+    }
+
+    #[test]
+    fn cancelling_stops_the_read_that_runs_and_drops_its_answer() {
+        let runner = Runner::Thread;
+        let mut lane = Lane::new(TEST_READ);
+        let (started, has_started) = channel::bounded(1);
+        let (release, released) = channel::bounded::<()>(1);
+        lane.ask(&runner, move |run| {
+            started.try_send(()).unwrap();
+            released.recv_blocking().unwrap();
+            let Run::Until(stop) = run else {
+                unreachable!();
+            };
+            usize::from(stop())
+        });
+        has_started.recv_blocking().unwrap();
+
+        lane.cancel();
+        release.try_send(()).unwrap();
+        while lock(&lane.shared).landed.is_none() {
+            thread::yield_now();
+        }
+
+        assert_eq!(
+            lock(&lane.shared)
+                .landed
+                .as_ref()
+                .map(|landed| landed.answer),
+            Some(FIRST)
+        );
+        assert_eq!(lane.landed(), None);
     }
 
     #[test]
