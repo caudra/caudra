@@ -30,6 +30,27 @@ export const PASTE_REFUSED = "The editor could not read what you pasted, so it l
 export const UNFILED_IMAGE = "The pasted images came without their image files."
 export const IMAGE_TOO_HEAVY = "The editor left out this image. With it, the drawing would be too heavy to show, and you could no longer edit it here."
 export const IMAGE_UNREADABLE = "The editor left out this image. This browser or Excalidraw could not read it, so the drawing would no longer show whole, and you could no longer edit it here."
+export const EXPORT = "Export"
+export const EXPORTING = "Exporting…"
+export const EXPORT_PDF = "PDF"
+export const EXPORT_PDF_STEPS = "PDF with steps"
+export const EXPORT_HANDOUT = "Handout with notes"
+export const EXPORT_PNGS = "Slides as PNG (zip)"
+export const EXPORT_SLIDE_PNG = "This slide as PNG"
+export const NOT_EXPORTED = "Export failed"
+export const NOT_A_DRAWING = "The file is not an Excalidraw drawing."
+export const UNREADABLE_SLIDE = "Could not draw slide"
+export const PRINT_DIALOG = "The browser's print dialog opened. Choose Save as PDF there."
+
+/** Why a print names a slide Present does not show. */
+export function noSuchSlide(number: number, count: number): string {
+  return `There is no slide ${number}: Present shows ${count === 1 ? "1 slide" : `${count} slides`}.`
+}
+
+/** Why a print stops at `pages` pages. */
+export function tooManyPages(pages: number): string {
+  return `A print holds at most ${pages} pages. Pick fewer slides, or leave out the steps.`
+}
 
 /** Why the editor must not write a drawing back, from the reasons `openDrawing` gives. */
 export function readOnlyText(reasons: readonly string[]): string {

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -6,6 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use axum::body::Bytes;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Router};
+use caudra_browser::deck_export::{Asset, ENTRY, PrintAssets};
 use flate2::read::GzDecoder;
 use http::header::{
     ACCEPT_ENCODING, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
@@ -204,11 +206,7 @@ fn asset(
     } else {
         REVALIDATE
     };
-    let content_type = Path::new(relative)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .and_then(|extension| CONTENT_TYPES.iter().find(|(known, _)| *known == extension))
-        .map_or(OCTET_STREAM, |(_, content_type)| content_type);
+    let content_type = content_type(relative);
     let mut response = match (compressed && !encoded, *method == Method::HEAD) {
         (true, true) => [(CONTENT_LENGTH, inflated_length(file.contents()))].into_response(),
         (true, false) => match inflated(file) {
@@ -227,6 +225,34 @@ fn asset(
         headers.insert(CONTENT_ENCODING, HeaderValue::from_static(GZIP));
     }
     Some(response)
+}
+
+fn content_type(relative: &str) -> &'static str {
+    Path::new(relative)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(|extension| CONTENT_TYPES.iter().find(|(known, _)| *known == extension))
+        .map_or(OCTET_STREAM, |(_, content_type)| content_type)
+}
+
+/// The drawing print page and the built files it loads, inflated, for a deck export's tab; none
+/// when the embedded build has no print page.
+pub(crate) fn print_assets() -> Option<PrintAssets> {
+    WEB_UI.get_file(ENTRY)?;
+    Some(Arc::new(print_asset))
+}
+
+fn print_asset(relative: &str) -> Option<Asset> {
+    let bytes = match WEB_UI.get_file(relative) {
+        Some(file) => Cow::Borrowed(file.contents()),
+        None => {
+            Cow::Owned(inflated(WEB_UI.get_file(format!("{relative}{GZIP_SUFFIX}"))?)?.to_vec())
+        }
+    };
+    Some(Asset {
+        content_type: content_type(relative),
+        bytes,
+    })
 }
 
 /// What `file` inflates to, from [`INFLATED`].

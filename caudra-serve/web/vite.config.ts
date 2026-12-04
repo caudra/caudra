@@ -192,6 +192,8 @@ export default defineConfig({
   build: {
     manifest: true,
     rolldownOptions: {
+      // The print page drawing exports load in a browser of their own, outside the chat's bundle.
+      input: { main: resolve(import.meta.dirname, "index.html"), print: resolve(import.meta.dirname, "drawing-print.html") },
       output: {
         codeSplitting: {
           groups: [{ name: "zod-jitless", test: /[\\/]node_modules[\\/]zod[\\/]|[\\/]lib[\\/]zod-jitless\.ts$/ }]

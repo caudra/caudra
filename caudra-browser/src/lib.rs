@@ -8,6 +8,7 @@ pub mod approval;
 mod cdp;
 pub mod codrive;
 pub mod cookies;
+pub mod deck_export;
 pub mod devtools;
 pub mod discover;
 pub mod dom;

@@ -58,8 +58,10 @@ pub use command::{
     use_browser_profile,
 };
 pub use reach::over_socket_reach;
+#[cfg(all(test, not(feature = "web-ui")))]
+pub(crate) use service::NO_PRINT_PAGE;
 use service::ServingError;
-pub(crate) use service::{BrowserState, Browsers};
+pub(crate) use service::{BrowserState, Browsers, ExportError};
 
 use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket};
 

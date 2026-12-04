@@ -1,15 +1,21 @@
 use std::fs::{self, File};
 
 use caudra_agent::media_diff::{MediaKind, summarize};
+use caudra_browser::deck_export::{HANDOUT_IS_PDF, SLIDE_NUMBERS};
 use caudra_files::fs::confined::{self, MAX_DRAWING_BYTES, MAX_FILE_BYTES};
 use http::StatusCode;
 use serde_json::{Value, json};
 use test_case::test_case;
 
+#[cfg(not(feature = "web-ui"))]
+use super::super::drawing::EXPORT_UNAVAILABLE;
+use super::super::drawing::{CHANGED, NOT_TEXT};
 use super::super::files::hash;
 use super::super::git::NO_SUMMARY;
 use super::write_bytes::write_bytes;
 use super::{FILE, Fixture, git};
+#[cfg(not(feature = "web-ui"))]
+use crate::browser::NO_PRINT_PAGE;
 use crate::test_server::Reply;
 
 const DRAWING: &str = "flow.excalidraw";
@@ -19,6 +25,7 @@ const BEFORE: &str = "Sign in";
 const AFTER: &str = "Log in";
 const NEW_DRAWING: &str = "drawings/new.excalidraw";
 const HASH_HEADER: &str = "x-caudra-content-hash";
+const EXPORT: &str = "drawing/export";
 /// A character JSON writes as `\u0001`.
 const ESCAPED: &str = "\u{1}";
 /// Between the bound of other files and the bound of drawings.
@@ -175,6 +182,40 @@ fn a_summary_is_refused_for_what_it_cannot_compare(path: &str, contents: &str, s
     if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
         assert_eq!(refusal(&reply), NO_SUMMARY);
     }
+}
+
+/// Each is refused before the export reaches a browser.
+#[test_case(Some("stale"), b"{}", json!({}), StatusCode::CONFLICT, CHANGED; "a_drawing_that_changed")]
+#[test_case(None, &[0xff], json!({}), StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_TEXT; "a_drawing_that_is_not_text")]
+#[test_case(None, b"{}", json!({"notes": "handout", "format": "png"}), StatusCode::BAD_REQUEST, HANDOUT_IS_PDF; "a_png_handout")]
+#[test_case(None, b"{}", json!({"slides": [0]}), StatusCode::BAD_REQUEST, SLIDE_NUMBERS; "slide_zero")]
+fn exports_refuse_what_they_cannot_print(
+    held: Option<&str>,
+    contents: &[u8],
+    options: Value,
+    status: StatusCode,
+    message: &str,
+) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(DRAWING), contents).unwrap();
+    let reply = fixture.post(
+        EXPORT,
+        json!({"path": DRAWING, "hash": held, "options": options}),
+    );
+    assert_eq!(reply.status, status, "{}", reply.body);
+    assert_eq!(refusal(&reply), message);
+}
+
+#[cfg(not(feature = "web-ui"))]
+#[test]
+fn a_server_without_the_web_ui_cannot_export() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(DRAWING), scene(BEFORE)).unwrap();
+    let reply = fixture.post(EXPORT, json!({"path": DRAWING}));
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(body["reason"], EXPORT_UNAVAILABLE);
+    assert_eq!(body["error"], NO_PRINT_PAGE);
 }
 
 #[test]
