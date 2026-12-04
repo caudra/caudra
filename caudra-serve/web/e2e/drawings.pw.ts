@@ -11,7 +11,7 @@ import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } f
 import type { WorkPart } from "../client/src/drawing/work"
 import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
-import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, EXPORT_HANDOUT, EXPORT_PDF, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, EXPORT_HANDOUT, EXPORT_PDF, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, stepPosition, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { CALL_CHANGES } from "../src/media/summary-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
@@ -1728,6 +1728,81 @@ test("Present shows a drawing's frames as slides in number order, moved by keys,
   expect(await readFile(path, "utf8")).toBe(text)
   expect(errors).toEqual([])
   expect(external).toEqual([])
+})
+
+/** The deck with Intro's box shown from its first step. */
+const STEPPED_DECK = DECK.map((element) => (element === INTRO_BOX ? { ...INTRO_BOX, customData: { slide: { step: 1 } } } : element))
+
+test("Present reveals a slide's steps by key, keeps its slide and step in the address through a reload, opens the overview, the go-to box, a blank screen, and full screen by key, and moves at once when motion is reduced", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "the keys need a keyboard")
+  const { root, errors } = await drawFlow(page, context, info, "drawing-present-steps")
+  await writeFile(join(root, DECK_FILE), drawingFile(STEPPED_DECK))
+  const viewer = await openInFiles(page, DECK_FILE)
+  const present = page.getByTestId("drawing-present")
+  const caption = present.getByTestId("slide-caption")
+  const step = present.getByTestId("slide-step")
+  const stage = present.getByTestId("slide-stage")
+  await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
+  await expect(caption).toHaveText(DECK_CAPTIONS[0])
+  await expect(step).toHaveText(stepPosition(0, 1))
+  await expectDrawn(present.getByTestId("slide-picture"))
+
+  await page.keyboard.press("ArrowRight")
+  await expect(step).toHaveText(stepPosition(1, 1))
+  await expect(stage).toHaveAttribute("data-transition", "step")
+  await page.keyboard.press("ArrowRight")
+  await expect(caption).toHaveText(DECK_CAPTIONS[1])
+  await expect(stage).toHaveAttribute("data-transition", "fade")
+  await expect(step, "Goals has no steps").toHaveCount(0)
+  await page.keyboard.press("ArrowLeft")
+  await expect(caption, "back from a slide's start lands on the previous slide with every step").toHaveText(DECK_CAPTIONS[0])
+  await expect(step).toHaveText(stepPosition(1, 1))
+
+  await expect.poll(() => Object.fromEntries(new URL(page.url()).searchParams)).toMatchObject({ file: DECK_FILE, present: "1", slide: "1", step: "1" })
+  await page.reload()
+  await expect(caption, "a reload presents the slide and step the address names").toHaveText(DECK_CAPTIONS[0])
+  await expect(step).toHaveText(stepPosition(1, 1))
+  await expectDrawn(present.getByTestId("slide-picture"))
+
+  await page.keyboard.press("o")
+  const overview = present.getByTestId("slide-overview")
+  await expect(overview.getByRole("button")).toHaveCount(DECK_CAPTIONS.length)
+  await page.keyboard.press("ArrowRight")
+  await page.keyboard.press("ArrowRight")
+  await page.keyboard.press("Enter")
+  await expect(overview).toHaveCount(0)
+  await expect(caption).toHaveText(DECK_CAPTIONS[2])
+
+  await page.keyboard.press("g")
+  await page.keyboard.type("goals")
+  await page.keyboard.press("Enter")
+  await expect(present.getByTestId("slide-go-to")).toHaveCount(0)
+  await expect(caption).toHaveText(DECK_CAPTIONS[1])
+
+  await page.keyboard.press("b")
+  await expect(present.getByTestId("present-blank")).toHaveAttribute("data-blank", "black")
+  await page.keyboard.press("ArrowRight")
+  await expect(present.getByTestId("present-blank")).toHaveCount(0)
+  await expect(caption, "the key that lifts the blank screen moves no slide").toHaveText(DECK_CAPTIONS[1])
+
+  const filling = () => page.evaluate(() => document.fullscreenElement !== null)
+  await page.keyboard.press("f")
+  await expect.poll(filling).toBe(true)
+  await page.keyboard.press("f")
+  await expect.poll(filling).toBe(false)
+
+  await page.emulateMedia({ reducedMotion: "reduce" })
+  await page.keyboard.press("ArrowRight")
+  await expect(caption).toHaveText(DECK_CAPTIONS[2])
+  await expect(stage).toHaveAttribute("data-transition", "none")
+  await expect(present.getByTestId("slide-leaving")).toHaveCount(0)
+
+  await page.keyboard.press("Escape")
+  await expect(present).toHaveCount(0)
+  await expect.poll(() => new URL(page.url()).searchParams.has("present"), "leaving Present drops it from the address").toBe(false)
+  await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
+  await expect(caption, "Present opens the deck at the slide it left").toHaveText(DECK_CAPTIONS[2])
+  expect(errors).toEqual([])
 })
 
 /** A PDF page of a slide, in points: CSS pixels at 72 points to 96 pixels. */

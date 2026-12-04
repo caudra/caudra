@@ -1,4 +1,5 @@
 import { boxOf, containerIdOf, isFields, kindOf, numberOf, type Box, type Fields } from "./restore"
+import { MAX_SLIDE_NUMBER, MAX_STEP } from "./slide-limits"
 
 const FRAMES: ReadonlySet<string> = new Set(["frame", "magicframe"])
 /** A frame name's slide number: the digits it starts with after any `\s`, as in "1 Intro",
@@ -6,10 +7,6 @@ const FRAMES: ReadonlySet<string> = new Set(["frame", "magicframe"])
  * whitespace or one of `.):-–—`. So a leading year numbers a slide, as in "2025 Roadmap", while
  * "3D printing" is unnumbered. */
 const NUMBERED = /^\s*(\d+)(?:$|[\s.):\-–—])/
-/** The highest slide number: a name that starts with a higher one is unnumbered. */
-export const MAX_SLIDE_NUMBER = 9999
-/** The highest step an element may wait for: a higher one reads as none. */
-export const MAX_STEP = 99
 const TRANSITIONS = ["fade", "slide", "zoom", "none"] as const
 const BINDINGS = ["startBinding", "endBinding"] as const
 

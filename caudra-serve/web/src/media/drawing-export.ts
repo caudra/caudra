@@ -44,6 +44,8 @@ export interface PictureOptions {
   enlarge?: number
   camera?: DrawingCamera
   frame?: string
+  /** How many steps of the slide `frame` names the picture shows, every one when undefined. */
+  step?: number
 }
 
 /** A drawing that opened to draw. */

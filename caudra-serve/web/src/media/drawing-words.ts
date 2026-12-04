@@ -15,9 +15,34 @@ export const PRESENT = "Present"
 export const ADD_SLIDE = "Add slide to chat"
 export const SLIDES = "Slides"
 export const LEAVE_PRESENTING = "Leave"
-export const PREVIOUS_SLIDE = "Previous slide"
-export const NEXT_SLIDE = "Next slide"
+export const PREVIOUS = "Previous"
+export const NEXT = "Next"
 export const PRESENTING = "Presenting"
+export const OVERVIEW = "Overview"
+export const GO_TO_SLIDE = "Go to slide"
+export const GO_TO_HINT = "Number or title"
+export const NO_MATCHING_SLIDE = "No slide matches."
+export const PRESENT_KEYS_TITLE = "Keys"
+export const FULL_SCREEN = "Full screen"
+export const LEAVE_FULL_SCREEN = "Leave full screen"
+export const CLOSE = "Close"
+/** Present's keys and what each does, as its key help lists them. */
+export const PRESENT_KEYS: readonly (readonly [keys: readonly string[], action: string])[] = [
+  [["→", "Space", "Page Down"], "Next step"],
+  [["←", "Shift Space", "Page Up"], "Previous step"],
+  [["↓", "Shift →"], "Next slide"],
+  [["↑", "Shift ←"], "Previous slide"],
+  [["Home", "End"], "First or last slide"],
+  [["Number", "Enter"], "Go to that slide"],
+  [["G"], "Find a slide by number or title"],
+  [["O"], "Overview of every slide"],
+  [["F"], "Full screen"],
+  [["B", "."], "Black screen"],
+  [["W"], "White screen"],
+  [["?"], "This list"],
+  [["Esc"], "Close what is open, then leave"],
+]
+export const PRESENT_GESTURES = "Swipe sideways to step back or on, and up or down to change slides. Tap near the left or right edge to step. Hold to point the laser."
 export const NO_SESSION = "Open a session to add this to chat."
 export const NOTHING_SELECTED = "The selected elements are no longer in the drawing."
 export const IMAGE_REFUSED = "Only PNG, JPEG, GIF, and WebP images go into a drawing."
@@ -84,6 +109,16 @@ export function selectionName(title: string): string {
 /** Where a slide sits in the deck, as "3 / 12". */
 export function slidePosition(at: number, count: number): string {
   return `${at + 1} / ${count}`
+}
+
+/** How many of a slide's steps Present shows, as "Step 2/4". */
+export function stepPosition(step: number, steps: number): string {
+  return `Step ${step}/${steps}`
+}
+
+/** The slide number typed so far, which Enter goes to. */
+export function typedSlide(typed: string): string {
+  return `Go to ${typed}`
 }
 
 /** What a slide is called: its frame's name, or its place in the deck when the frame has none. */

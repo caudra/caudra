@@ -64,9 +64,14 @@ export async function editRefusal(text: string, theme: PictureOptions["theme"]):
 }
 
 /** The key the page keeps the picture of the drawing whose file hashes to `hash` under. */
-export function pictureKey(hash: string, { theme, pixels, side = DRAWING_LIMITS.pictureSide, enlarge = DRAWING_LIMITS.pictureScale, camera, frame }: PictureOptions): string {
+export function pictureKey(hash: string, { theme, pixels, side = DRAWING_LIMITS.pictureSide, enlarge = DRAWING_LIMITS.pictureScale, camera, frame, step }: PictureOptions): string {
   const area = camera ? `:${camera.x},${camera.y},${camera.width},${camera.height}` : ""
-  return `${KEY_PREFIX}${hash}:${theme}:${pixels}:${side}:${enlarge}${area}${frame === undefined ? "" : `#${JSON.stringify(frame)}`}`
+  return `${KEY_PREFIX}${hash}:${theme}:${pixels}:${side}:${enlarge}${area}${frame === undefined ? "" : `#${JSON.stringify(frame)}`}${step === undefined ? "" : `@${step}`}`
+}
+
+/** The key the page keeps the picture `slidePicture` draws of `slide` under. */
+export function slidePictureKey(hash: string, slide: Slide, options: PictureOptions): string {
+  return pictureKey(hash, { ...options, camera: slideCamera(slide), frame: slide.id })
 }
 
 /** A PNG of `drawing`, whose file hashes to `hash`, drawn once and kept with the page's images.
@@ -132,11 +137,11 @@ export async function draftPicture(hash: string, skeletons: readonly Skeleton[],
 }
 
 /** A PNG of `slide` of the parsed drawing file `file`, whose text hashes to `hash`: the frame alone,
- * clipped to its edge, checked against the limits with only what overlaps it. Throws `NotDrawn`
- * with why the slide does not draw. */
+ * clipped to its edge, checked against the limits with only what overlaps it, and with `step` in
+ * `options`, only what shows by that step. Throws `NotDrawn` with why the slide does not draw. */
 export async function slidePicture(hash: string, file: Fields, slide: Slide, options: PictureOptions, signal?: AbortSignal): Promise<Blob> {
   const camera = slideCamera(slide)
-  return drawingPicture(hash, gatedDrawing(slideFile(file, slide), options.pixels, camera), { ...options, camera, frame: slide.id }, signal)
+  return drawingPicture(hash, gatedDrawing(slideFile(file, slide, options.step), options.pixels, camera), { ...options, camera, frame: slide.id }, signal)
 }
 
 /** The object URL of the picture `key` names once the page holds it, kept while shown. */
