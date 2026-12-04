@@ -31,9 +31,9 @@ use caudra_agent::{AgentMode, CancelToken};
 use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::engine::{
-    Checked, Class, ConflictRead, Engine, GRAPH_PAGE_LIMIT, INTERACTIVE_LIMITS, Limits,
-    MAX_ENGINES, MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED, SidesOf,
-    WALK_LIMITS, start_from, statuses_begun, statuses_waiting,
+    Checked, Class, ConflictRead, Engine, EntryAt, GRAPH_PAGE_LIMIT, INTERACTIVE_LIMITS, Limits,
+    MAX_ENGINES, MAX_ENTRY_ASKS, MAX_MERGE_REGIONS, MERGE_LIMITS, MergePreview, REPOSITORY_CHANGED,
+    SidesOf, WALK_LIMITS, start_from, statuses_begun, statuses_waiting,
 };
 use caudra_files::scm::repo::{
     BaseState, Choice, ConflictLabels, ConflictStages, Expected, HISTORY_PAGE_LIMIT, HistorySource,
@@ -594,6 +594,24 @@ fn a_status_reads_through_the_binarys_engine() {
     assert_eq!(read.changes[0].path, dir.path().join(TEXT));
     assert!(!read.truncated);
     assert_eq!(read.operation, None);
+}
+
+/// A read of more entries than one job asks for runs its jobs within one time limit together:
+/// once the first job and what was done with its answer took all of it, no further job starts.
+#[test]
+fn entries_read_by_several_jobs_share_one_time_limit() {
+    let (_dir, checked) = untracked();
+    let asks = vec![(EntryAt::Index, TEXT); MAX_ENTRY_ASKS + 1];
+
+    let read = engine(SHORT).entries_each(&checked, None, &asks, None, &never, |_| {
+        thread::sleep(SHORT.time);
+        Ok::<_, ScmError>(())
+    });
+
+    assert!(
+        matches!(read, Err(ScmError::TimeLimit(seconds)) if seconds == SHORT.time.as_secs()),
+        "{read:?}"
+    );
 }
 
 /// Requests for one worktree's status made while every place a status may take is held all

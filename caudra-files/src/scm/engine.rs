@@ -120,7 +120,7 @@ const MAX_FILES_BYTES: usize = if MAX_GRAPH_BYTES > 2 * 3 * MAX_FILE_BYTES {
 pub const MAX_RESTORED_BYTES: u64 = MAX_FILES_BYTES as u64;
 /// The most entries one job of [`Engine::entries`] asks for, so its request stays small however
 /// many paths a write names.
-const MAX_ENTRY_ASKS: usize = 1_000;
+pub const MAX_ENTRY_ASKS: usize = 1_000;
 /// The most regions a conflicted path's merge answers with. Each takes under a hundred bytes of
 /// the head, and the page that shows them holds every one.
 pub const MAX_MERGE_REGIONS: usize = 50_000;
@@ -2438,6 +2438,23 @@ mod tests {
             .collect();
         let expected: Vec<_> = contents.into_iter().map(Some).collect();
         assert!(read == expected, "every entry reads back whole");
+    }
+
+    #[test]
+    fn entries_past_what_one_job_asks_for_are_read_by_further_jobs() {
+        let (_dir, repo, _) = repository();
+        let checked = Checked::worktree(&repo).unwrap();
+        let asks = vec![(EntryAt::Index, PLAIN); MAX_ENTRY_ASKS + 1];
+        let mut answered = Vec::new();
+
+        Engine::current()
+            .entries_each(&checked, None, &asks, None, &never, |entries| {
+                answered.push(entries.len());
+                Ok::<_, ScmError>(())
+            })
+            .unwrap();
+
+        assert_eq!(answered, [MAX_ENTRY_ASKS, 1]);
     }
 
     /// A repository that borrows objects from another store since it was checked is refused
