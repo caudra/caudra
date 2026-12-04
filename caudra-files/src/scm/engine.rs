@@ -2240,6 +2240,7 @@ mod tests {
         let pair = KnownApart {
             left: FIRST.to_owned(),
             right: SECOND.to_owned(),
+            edge: 0,
             apart: None,
         };
         vec![pair; count]

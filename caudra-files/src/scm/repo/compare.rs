@@ -29,7 +29,7 @@ use super::merge::without_external_programs;
 use super::{
     BRANCH_PREFIX, BlobSides, COMPARE_BUDGET, Commit, CommitFiles, Comparison, MAX_DIVERGENCE,
     OPTION_PREFIX, REMOTE_PREFIX, Repo, ScmError, TAG_PREFIX, commit_of, entry_id, file_mode,
-    is_repository, optional_blob, read_error, tree_files,
+    is_repository, lineage_of, optional_blob, read_error, tree_files,
 };
 use crate::fs::confined::{self, Root};
 
@@ -293,7 +293,7 @@ impl Repo {
         let (base, head) = (commit_id(&repo, base)?, commit_id(&repo, head)?);
         let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
         let Some(apart) = Comparison::new(
-            self.common_dir()?,
+            lineage_of(&repo, self.common_dir()?)?,
             repo.revision_graph(commit_graph.as_ref()),
             COMPARE_BUDGET,
         )

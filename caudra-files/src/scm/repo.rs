@@ -10,6 +10,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Display;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -797,7 +798,9 @@ impl Repo {
     /// that have not moved are remembered from an earlier call.
     /// [`Repo::refs`] stays cheap for the operations that only need names.
     pub fn branch_states(&self) -> Result<BranchStates, ScmError> {
-        states_of(self.open()?, self.common_dir()?)
+        let repo = self.open()?;
+        let lineage = lineage_of(&repo, self.common_dir()?)?;
+        states_of(repo, lineage)
     }
 
     /// [`Self::branch_states`] knowing the comparisons in `known` from an earlier call, and the
@@ -806,16 +809,15 @@ impl Repo {
         &self,
         known: Vec<KnownApart>,
     ) -> Result<(BranchStates, Vec<KnownApart>), ScmError> {
-        let key = self.common_dir()?;
-        let before: HashSet<(String, String)> = known
-            .iter()
-            .map(|pair| (pair.left.clone(), pair.right.clone()))
-            .collect();
-        remember(&key, known)?;
-        let states = states_of(self.open()?, key.clone())?;
-        let learned = remembered(&key)
+        let common_dir = self.common_dir()?;
+        let before: HashSet<KnownApart> = known.iter().cloned().collect();
+        remember(&common_dir, known)?;
+        let repo = self.open()?;
+        let lineage = lineage_of(&repo, common_dir.clone())?;
+        let states = states_of(repo, lineage)?;
+        let learned = remembered(&common_dir)
             .into_iter()
-            .filter(|pair| !before.contains(&(pair.left.clone(), pair.right.clone())))
+            .filter(|pair| !before.contains(pair))
             .collect();
         Ok((states, learned))
     }
@@ -1488,8 +1490,8 @@ pub(super) fn diverged_of(
     }))
 }
 
-/// [`Repo::branch_states`] of `repo`, its comparisons remembered under `key`.
-fn states_of(mut repo: Repository, key: PathBuf) -> Result<BranchStates, ScmError> {
+/// [`Repo::branch_states`] of `repo`, its comparisons remembered under `lineage`.
+fn states_of(mut repo: Repository, lineage: Lineage) -> Result<BranchStates, ScmError> {
     repo.object_cache_size_if_unset(STATES_OBJECT_CACHE);
     let default = default_branch(&repo);
     let remotes: Vec<String> = repo
@@ -1532,7 +1534,7 @@ fn states_of(mut repo: Repository, key: PathBuf) -> Result<BranchStates, ScmErro
         .collect();
     let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
     let mut compare = Comparison::new(
-        key,
+        lineage,
         repo.revision_graph(commit_graph.as_ref()),
         COMPARE_BUDGET,
     );
@@ -2101,7 +2103,7 @@ fn default_branch(repo: &Repository) -> Option<(String, ObjectId)> {
 
 /// What two commits each reach that the other does not, and whether they
 /// share any history.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Apart {
     left: usize,
     right: usize,
@@ -2142,46 +2144,74 @@ type PaintGraph<'find, 'cache> = Graph<'find, 'cache, GraphNode<Paint>>;
 /// A commit's place in a comparison's queue, its generation then its time,
 /// the greatest taken first.
 type Order = (u32, i64);
-type Remembered = HashMap<(PathBuf, ObjectId, ObjectId), Option<Apart>>;
+type Remembered = HashMap<(Lineage, ObjectId, ObjectId), Option<Apart>>;
 
-/// Comparisons of earlier calls, by repository and the two commits; `None`
+/// Comparisons of earlier calls, by the history they were made over and the two commits; `None`
 /// for one that ran out of budget.
 static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 
-/// A comparison of two commits, by id, as [`Repo::branch_states`] remembers it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The history a comparison was made over: the repository's common directory and a hash of where
+/// a shallow clone's history ends, 0 for a whole one. Two commits stand apart the same way in any
+/// history that ends in the same place, so a deepened clone, or one made again in the same place
+/// with another edge, is compared again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Lineage {
+    common_dir: PathBuf,
+    edge: u64,
+}
+
+/// The [`Lineage`] of `repo`, whose common directory is `common_dir`.
+fn lineage_of(repo: &Repository, common_dir: PathBuf) -> Result<Lineage, ScmError> {
+    let edge = repo
+        .shallow_commits()
+        .map_err(read_error)?
+        .map_or(0, |edge| {
+            let mut hasher = DefaultHasher::new();
+            edge.hash(&mut hasher);
+            hasher.finish()
+        });
+    Ok(Lineage { common_dir, edge })
+}
+
+/// A comparison of two commits, by id, as [`Repo::branch_states`] remembers it, with the edge
+/// of the history it was made over.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct KnownApart {
     pub(super) left: String,
     pub(super) right: String,
+    pub(super) edge: u64,
     pub(super) apart: Option<Apart>,
 }
 
-/// The comparisons remembered of the repository `key` names.
-pub(super) fn remembered(key: &Path) -> Vec<KnownApart> {
+/// The comparisons remembered of the repository whose common directory is `common_dir`, over
+/// any history it had.
+pub(super) fn remembered(common_dir: &Path) -> Vec<KnownApart> {
     REMEMBERED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .filter(|((repository, _, _), _)| repository == key)
-        .map(|((_, left, right), apart)| KnownApart {
+        .filter(|((lineage, _, _), _)| lineage.common_dir == common_dir)
+        .map(|((lineage, left, right), apart)| KnownApart {
             left: left.to_string(),
             right: right.to_string(),
+            edge: lineage.edge,
             apart: *apart,
         })
         .collect()
 }
 
-/// Remembers `known` as comparisons of the repository `key` names, all of them or, when one does
-/// not name two commits, none.
-pub(super) fn remember(key: &Path, known: Vec<KnownApart>) -> Result<(), ScmError> {
+/// Remembers `known` as comparisons of the repository whose common directory is `common_dir`,
+/// all of them or, when one does not name two commits, none.
+pub(super) fn remember(common_dir: &Path, known: Vec<KnownApart>) -> Result<(), ScmError> {
     let id = |hex: &str| ObjectId::from_hex(hex.as_bytes()).map_err(read_error);
     let pairs = known
         .into_iter()
         .map(|pair| {
-            Ok((
-                (key.to_owned(), id(&pair.left)?, id(&pair.right)?),
-                pair.apart,
-            ))
+            let lineage = Lineage {
+                common_dir: common_dir.to_owned(),
+                edge: pair.edge,
+            };
+            Ok(((lineage, id(&pair.left)?, id(&pair.right)?), pair.apart))
         })
         .collect::<Result<Vec<_>, ScmError>>()?;
     let mut remembered = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2195,16 +2225,16 @@ pub(super) fn remember(key: &Path, known: Vec<KnownApart>) -> Result<(), ScmErro
 /// Compares pairs of commits over one graph, so each commit is decoded once
 /// however many comparisons read it.
 struct Comparison<'find, 'cache> {
-    repository: PathBuf,
+    lineage: Lineage,
     graph: PaintGraph<'find, 'cache>,
     budget: usize,
     round: u32,
 }
 
 impl<'find, 'cache> Comparison<'find, 'cache> {
-    fn new(repository: PathBuf, graph: PaintGraph<'find, 'cache>, budget: usize) -> Self {
+    fn new(lineage: Lineage, graph: PaintGraph<'find, 'cache>, budget: usize) -> Self {
         Self {
-            repository,
+            lineage,
             graph,
             budget,
             round: 0,
@@ -2214,7 +2244,7 @@ impl<'find, 'cache> Comparison<'find, 'cache> {
     /// How `left` and `right` stand apart, remembered across calls. `None`
     /// when telling that takes more than the budget.
     fn of(&mut self, left: ObjectId, right: ObjectId) -> Result<Option<Apart>, ScmError> {
-        let key = (self.repository.clone(), left, right);
+        let key = (self.lineage.clone(), left, right);
         if let Some(known) = REMEMBERED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2708,8 +2738,8 @@ mod tests {
         ConflictKind, DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, KnownApart, LINE_CUT,
         LineStats, MAX_FILE_BYTES, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_BODY_BYTES, MAX_PAGE_LINE_BYTES,
         MAX_REMEMBERED_COMPARISONS, MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError,
-        Upstream, fitting, json_bytes, lane_name, mirrored, remember, remembered, shorten,
-        split_remote_branch,
+        Upstream, fitting, json_bytes, lane_name, lineage_of, mirrored, remember, remembered,
+        shorten, split_remote_branch,
     };
     use crate::scm::engine::Engine;
     use crate::scm::graph::RowKind;
@@ -3468,6 +3498,7 @@ mod tests {
         let pair = |left: &str| KnownApart {
             left: left.to_owned(),
             right: UNREADABLE_BLOB.to_owned(),
+            edge: 0,
             apart: None,
         };
         let kept = pair(UNREADABLE_BLOB);
@@ -3492,6 +3523,7 @@ mod tests {
                 .map(|index| KnownApart {
                     left: format!("{index:0width$x}", width = UNREADABLE_BLOB.len()),
                     right: UNREADABLE_BLOB.to_owned(),
+                    edge: 0,
                     apart: None,
                 })
                 .collect()
@@ -4245,6 +4277,49 @@ mod tests {
         );
     }
 
+    /// Two commits compared in a shallow clone are compared again once the clone was deepened or
+    /// made again whole in the same place, never answered from the shallow history.
+    #[test_case(&["fetch", "-q", "--unshallow"], false ; "deepened")]
+    #[test_case(&["clone", "-q", "--no-single-branch"], true ; "cloned_again")]
+    fn a_comparison_follows_where_the_history_ends(whole: &[&str], again: bool) {
+        let tmp = TempDir::new().unwrap();
+        let origin = git_repo(tmp.path(), ORIGIN);
+        let ids = commit_all(&origin, &["one", "two", "three", "four"]);
+        git(&origin, &["branch", SIDE, &ids[0]]);
+        let url = format!("file://{}", origin.display());
+        let shallow = [
+            "clone",
+            "-q",
+            "--depth",
+            "1",
+            "--no-single-branch",
+            &url,
+            CLONE,
+        ];
+        git(tmp.path(), &shallow);
+        let clone = tmp.path().join(CLONE);
+        let apart = || {
+            let range = Repo::discover(&clone)
+                .unwrap()
+                .compare_commits(&ids[0], &ids[3])
+                .unwrap();
+            (range.ahead, range.behind)
+        };
+        assert_eq!(apart(), (Some(1), Some(1)), "{WRONG_APART}");
+
+        match again {
+            true => {
+                fs::remove_dir_all(&clone).unwrap();
+                git(tmp.path(), &[whole, &[url.as_str(), CLONE]].concat());
+            }
+            false => {
+                git(&clone, whole);
+            }
+        }
+
+        assert_eq!(apart(), (Some(3), Some(0)), "{WRONG_APART}");
+    }
+
     #[test]
     fn a_commit_at_a_shallow_edge_reads_as_adding_every_file() {
         let tmp = TempDir::new().unwrap();
@@ -4463,9 +4538,13 @@ mod tests {
         let open = gix::open(&workdir).unwrap();
         let id = |hex: &str| hex.parse().unwrap();
         let compare = |key: &str, budget: usize| {
-            Comparison::new(tmp.path().join(key), open.revision_graph(None), budget)
-                .of(id(&ids[3]), id(&side))
-                .unwrap()
+            Comparison::new(
+                lineage_of(&open, tmp.path().join(key)).unwrap(),
+                open.revision_graph(None),
+                budget,
+            )
+            .of(id(&ids[3]), id(&side))
+            .unwrap()
         };
 
         let apart = Apart {
@@ -4502,7 +4581,8 @@ mod tests {
             git(&workdir, &["merge", "-q", "--no-ff", SIDE, "-m", "merge"]);
             let merge = git(&workdir, &["rev-parse", "HEAD"]).parse().unwrap();
             let open = gix::open(&workdir).unwrap();
-            let apart = Comparison::new(workdir.clone(), open.revision_graph(None), COMPARE_BUDGET)
+            let lineage = lineage_of(&open, workdir.clone()).unwrap();
+            let apart = Comparison::new(lineage, open.revision_graph(None), COMPARE_BUDGET)
                 .of(tip, merge)
                 .unwrap();
 
