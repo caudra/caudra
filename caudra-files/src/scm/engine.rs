@@ -2325,6 +2325,49 @@ mod tests {
         );
     }
 
+    #[test_case(usize::from(MAX_FILES) + 1, 1, usize::from(MAX_FILES) ; "more_files_than_a_frame_carries")]
+    #[test_case(2, MAX_FILES_BYTES / 2 + 1, 1 ; "more_bytes_than_a_frame_carries")]
+    fn a_frame_carries_at_most_its_files_and_the_entries_past_them_follow(
+        count: usize,
+        size: usize,
+        framed: usize,
+    ) {
+        let (dir, repo, _) = repository();
+        let paths: Vec<String> = (0..count).map(|index| format!("{index}.txt")).collect();
+        let contents: Vec<Vec<u8>> = (0..count)
+            .map(|index| vec![b'a' + u8::try_from(index).unwrap(); size])
+            .collect();
+        for (path, content) in paths.iter().zip(&contents) {
+            fs::write(dir.path().join(path), content).unwrap();
+            repo.stage(path).unwrap();
+        }
+        let checked = Checked::worktree(&repo).unwrap();
+        let owned: Vec<_> = paths
+            .iter()
+            .map(|path| (EntryAt::Index, path.clone()))
+            .collect();
+
+        let (answer, files) = entries_of(&checked, &owned, Some(MAX_RESTORED_BYTES)).unwrap();
+        let Answer::Entries(found) = answer else {
+            panic!("an entries answer");
+        };
+        assert_eq!((found.len(), files.len()), (framed, framed));
+
+        let asks: Vec<_> = paths
+            .iter()
+            .map(|path| (EntryAt::Index, path.as_str()))
+            .collect();
+        let entries = Engine::current()
+            .entries(&checked, &asks, Some(MAX_RESTORED_BYTES), &never)
+            .unwrap();
+        let read: Vec<_> = entries
+            .into_iter()
+            .map(|entry| entry.and_then(|entry| entry.bytes))
+            .collect();
+        let expected: Vec<_> = contents.into_iter().map(Some).collect();
+        assert!(read == expected, "every entry reads back whole");
+    }
+
     /// A repository that borrows objects from another store since it was checked is refused
     /// before any object is read.
     #[test]

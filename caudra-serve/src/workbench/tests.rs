@@ -971,7 +971,9 @@ fn git_status_mutations_diff_graph_and_refs(_: ()) {
     assert_eq!(status["unstaged"][0]["status"], "M");
     assert_eq!(status["untracked"][0]["status"], "U");
     assert_eq!(
-        fixture.post("git/stage", json!({"paths": [FILE]})).status,
+        fixture
+            .post("git/stage", json!({"paths": [FILE, "new.txt"]}))
+            .status,
         StatusCode::NO_CONTENT
     );
     assert_eq!(fixture.json("git/status")["staged"][0]["path"], FILE);
@@ -979,9 +981,12 @@ fn git_status_mutations_diff_graph_and_refs(_: ()) {
     assert_eq!(diff["old"], ORIGINAL);
     assert_eq!(diff["new"], CHANGED);
     assert_eq!(
-        fixture.post("git/unstage", json!({"paths": [FILE]})).status,
+        fixture
+            .post("git/unstage", json!({"paths": [FILE, "new.txt"]}))
+            .status,
         StatusCode::NO_CONTENT
     );
+    assert_eq!(fixture.json("git/status")["staged"], json!([]));
     assert_eq!(fixture.json("git/diff?path=hello.txt")["new"], CHANGED);
     assert_eq!(
         fixture
