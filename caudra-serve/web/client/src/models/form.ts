@@ -106,7 +106,8 @@ export function needsConsent(url: string): boolean {
   }
 }
 
-function urlProblem(url: string): string | null {
+/** Why `url` cannot be an endpoint's address, or null when it may be one. */
+export function urlProblem(url: string): string | null {
   const given = url.trim()
   if (given === "") return URL_EMPTY
   try {

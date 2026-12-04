@@ -15,6 +15,7 @@ use smol::Timer;
 use tracing::{debug, info};
 
 use super::call::{CallScope, ElicitMode, ElicitRequest, lock};
+use super::config::McpServerStatus;
 use super::elicitation::ElicitAction;
 use super::era::ProtocolEra;
 use super::kind::McpServerKind;
@@ -121,7 +122,10 @@ pub struct Inbound {
     completed: Mutex<VecDeque<String>>,
     completion: Event,
     list_changes: (flume::Sender<ListKind>, flume::Receiver<ListKind>),
-    refusals: (flume::Sender<()>, flume::Receiver<()>),
+    refusals: (
+        flume::Sender<McpServerStatus>,
+        flume::Receiver<McpServerStatus>,
+    ),
 }
 
 /// A call in flight. Dropping it ends the call for anything still serving
@@ -226,13 +230,14 @@ impl Inbound {
         self.list_changes.1.clone()
     }
 
-    /// Reports that the server refused the sign-in for good.
-    pub fn refuse(&self) {
-        let _ = self.refusals.0.try_send(());
+    /// Reports that the server refused the sign-in for good, with the
+    /// status that says why.
+    pub fn refuse(&self, status: McpServerStatus) {
+        let _ = self.refusals.0.try_send(status);
     }
 
-    /// A signal each time the server refused the sign-in for good.
-    pub fn refusals(&self) -> flume::Receiver<()> {
+    /// Each status the server's sign-in was refused for good with.
+    pub fn refusals(&self) -> flume::Receiver<McpServerStatus> {
         self.refusals.1.clone()
     }
 

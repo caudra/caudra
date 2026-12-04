@@ -24,8 +24,11 @@ pub const RESOURCES_READ_METHOD: &str = "resources/read";
 pub const COMPLETION_COMPLETE_METHOD: &str = "completion/complete";
 pub const ELICITATION_CREATE_METHOD: &str = "elicitation/create";
 pub const CANCELLED_NOTIFICATION: &str = "notifications/cancelled";
+pub const PARSE_ERROR: i64 = -32700;
+pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
+pub const INTERNAL_ERROR: i64 = -32603;
 /// What servers before 2026-07-28 answered for a resource that is not there.
 pub const LEGACY_RESOURCE_NOT_FOUND: i64 = -32002;
 pub const HEADER_MISMATCH: i64 = -32020;

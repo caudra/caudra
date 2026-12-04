@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+use crate::id::SignInId;
 use crate::{
     StateDir, StorageError, atomic_write_permissions, exclusive_state_lock,
     exclusive_state_lock_within,
@@ -359,6 +360,18 @@ pub struct McpAuthData {
     /// reused with the same issuer, since client IDs are unique per server.
     #[serde(default)]
     pub issuer: Option<String>,
+    /// Names the interactive sign-in `tokens` came from and stays through
+    /// each renewal, so a holder tells a new sign-in from a renewed one. It
+    /// holds no secret. `None` for tokens stored before Caudra named them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
+}
+
+impl McpAuthData {
+    /// A name for a new interactive sign-in, unlike any other.
+    pub fn new_sign_in() -> String {
+        SignInId::generate().to_string()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -829,6 +842,7 @@ mod tests {
             redirect_uri: None,
             token_endpoint: None,
             issuer: None,
+            sign_in: None,
         }
     }
 
