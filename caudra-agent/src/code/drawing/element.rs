@@ -124,6 +124,10 @@ impl Element {
         &self.0
     }
 
+    pub fn as_map_mut(&mut self) -> &mut Map<String, Value> {
+        &mut self.0
+    }
+
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0.get(key)
     }
@@ -599,7 +603,7 @@ pub fn size_of(points: &[Point]) -> [f64; 2] {
 }
 
 /// `randomId`: a nanoid.
-fn random_id() -> String {
+pub fn random_id() -> String {
     (0..ID_LENGTH)
         .map(|_| char::from(ID_ALPHABET[fastrand::usize(..ID_ALPHABET.len())]))
         .collect()

@@ -1767,6 +1767,11 @@ version = 9
 # Type: boolean.
 # typst = true
 
+# Offer the builtin slide-decks skill: slide decks as Excalidraw drawings, with
+# layouts, speaker notes, steps, checks and exports.
+# Type: boolean.
+# slide_decks = true
+
 # Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:`
 # commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles,
 # and its scripts as `pstack` calls in `code`.

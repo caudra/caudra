@@ -4,13 +4,22 @@ import type { DrawingScene, ImageFile } from "@/drawing/scene"
 const PNG_TYPE = "image/png"
 const ZLIB = "deflate"
 
+/** Whether each image file decodes whole, by the scene's file. */
+const checked = new WeakMap<ImageFile, boolean>()
+
 /** The ids of the images of `scene` this browser does not decode whole: a PNG whose rows do not
  * inflate to the bytes its header declares, which browsers draw blank or in part without failing,
  * and any image `createImageBitmap` refuses or decodes to more pixels than the gate priced. One
- * image decodes at a time. */
+ * image decodes at a time, and once for each file of a scene, so each step of a slide checks its
+ * images once. */
 export async function undecodedImages({ files, images }: Pick<DrawingScene, "files" | "images">): Promise<Set<string>> {
   const failed = new Set<string>()
-  for (const [id, { size }] of images) if (!(await decodes(files[id], size.width * size.height))) failed.add(id)
+  for (const [id, { size }] of images) {
+    const file = files[id]
+    const whole = (file && checked.get(file)) ?? (await decodes(file, size.width * size.height))
+    if (file) checked.set(file, whole)
+    if (!whole) failed.add(id)
+  }
   return failed
 }
 

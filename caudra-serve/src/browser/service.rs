@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use caudra_browser::agent::{self, AgentError, AgentRequest};
 use caudra_browser::codrive::Waiting;
 use caudra_browser::cookies::{self, CookieError, Cookies};
+use caudra_browser::deck_export::{self, ExportOptions, Exported, Slot};
 use caudra_browser::devtools::Assets;
 use caudra_browser::discover::{self, Places};
 use caudra_browser::dom::Capability;
@@ -49,6 +50,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::link::now_ms;
 use crate::node::{NodeChanges, SessionNames};
+use crate::print_assets;
 
 /// How long a browser nobody watches and the agent does not call keeps running.
 pub(crate) const IDLE_STOP: Duration = Duration::from_secs(5 * 60);
@@ -81,6 +83,8 @@ pub(crate) const PROFILE_OPEN: &str = "The profile's browser still shows tabs. C
 pub(crate) const PROFILE_ASSIGNED: &str =
     "A project uses this profile. Switch the project to another profile first";
 pub(crate) const OWN_FILTER_LISTS: &str = "A project's own profile filters with [browser] filter_lists. Make a named profile to pick its own lists";
+pub(crate) const NO_PRINT_PAGE: &str =
+    "This build of caudra serve has no web UI, whose print page exports drawings";
 pub(crate) const OWN_EXTENSIONS: &str = "A project's own profile loads [browser] extensions. Make a named profile to pick its own extensions";
 
 /// Why the session database was not read or written.
@@ -141,6 +145,32 @@ pub(crate) enum ServingError {
     Browser(#[from] BrowserError),
     #[error("could not read which browser profile the project uses: {0}")]
     Store(#[from] StoreError),
+}
+
+/// Why a drawing was not exported.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ExportError {
+    /// The server has no print page or no browser to export with.
+    #[error("{0}")]
+    Unavailable(String),
+    /// The drawing, the options, or the print page refused the export.
+    #[error("{0}")]
+    Failed(String),
+    /// The project exports already, or the server runs as many exports as it takes.
+    #[error("{0}")]
+    Busy(String),
+}
+
+impl From<BrowserError> for ExportError {
+    fn from(error: BrowserError) -> Self {
+        match error {
+            BrowserError::NotFound(_) | BrowserError::Sandbox(_) | BrowserError::Launch(_) => {
+                Self::Unavailable(error.to_string())
+            }
+            BrowserError::ExportBusy => Self::Busy(error.to_string()),
+            error => Self::Failed(error.to_string()),
+        }
+    }
 }
 
 /// A lock per key, made on first use.
@@ -903,6 +933,15 @@ impl Browsers {
                 .find_map(|browser| browser.agent_download(guid, project));
             return Ok(agent::downloaded(found, guid)?);
         }
+        if let AgentRequest::DrawingExport { drawing, options } = request {
+            let slot = deck_export::admit(project)?;
+            let drawing = deck_export::drawing_text(&drawing)?;
+            let exported = self
+                .export_drawing(&slot, project, &drawing, options)
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(json!(exported));
+        }
         let switch = self.switches.of(project);
         let _switching = match request {
             AgentRequest::Open { .. } => Some(switch.read().await),
@@ -954,6 +993,32 @@ impl Browsers {
             );
         }
         Ok(answer)
+    }
+
+    /// Exports the deck the drawing file `drawing` holds in a throwaway tab of project
+    /// `project`'s browser, with the print page of the embedded web UI, by the deadline of `slot`,
+    /// which starting the browser counts against.
+    pub(crate) async fn export_drawing(
+        &self,
+        slot: &Slot<'_>,
+        project: &str,
+        drawing: &str,
+        options: ExportOptions,
+    ) -> Result<Exported, ExportError> {
+        let assets =
+            print_assets().ok_or_else(|| ExportError::Unavailable(NO_PRINT_PAGE.to_owned()))?;
+        slot.within(async {
+            let supervisor = self
+                .supervisor(project)
+                .await
+                .map_err(|error| match error {
+                    ServingError::Browser(error) => ExportError::from(error),
+                    error => ExportError::Failed(error.to_string()),
+                })?;
+            let browser = supervisor.browser().await?;
+            Ok(deck_export::export(&browser, assets, drawing, options).await?)
+        })
+        .await
     }
 
     /// Profile `name` for project `project`'s `open`: its own, or one a named profile may take.
@@ -1596,6 +1661,9 @@ mod tests {
 
         let tabs = Browsers::new(&state).titled(vec![asked]);
 
-        assert_eq!(tabs[0].approval.as_ref().unwrap().title.as_deref(), Some(TITLE));
+        assert_eq!(
+            tabs[0].approval.as_ref().unwrap().title.as_deref(),
+            Some(TITLE)
+        );
     }
 }

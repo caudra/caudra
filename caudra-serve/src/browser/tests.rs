@@ -21,6 +21,7 @@ use caudra_browser::agent::{
 };
 use caudra_browser::codrive::{BLANK_STEERS, Driving, Likely, StepStatus};
 use caudra_browser::cookies::NO_DOMAINS;
+use caudra_browser::deck_export::{ExportOptions, MAX_DECK_BYTES};
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
 use caudra_browser::dom::GRAB_CHANGED;
@@ -144,6 +145,8 @@ const FIXTURE_PATH: &str = "web/src/browser/fixtures/golden.json";
 const UPDATE_FIXTURES: &str = "UPDATE_BROWSER_FIXTURES";
 const MISSING_EXECUTABLE: &str = "is not an executable file";
 const OLD_PROTOCOL: u32 = 0;
+/// A request no version of this server knows.
+const FUTURE_ACTION: &str = "teleport";
 const SKIPPED: &str = "skipped: no Chrome or Chromium on this machine";
 const CAPABILITY: &str = "c00112233445566778899aabbccddeeff";
 const DOC: &str = "d1";
@@ -678,15 +681,18 @@ async fn the_configured_filter_lists_filter_a_projects_own_profile_and_seed_new_
         FilterList::EasyPrivacy,
         FilterList::Url(Url::parse(LIST_URL).unwrap()),
     ];
-    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
-        .filtering(configured.clone());
+    let browsers =
+        Browsers::new(&StateDir::from_path(state.path().to_owned())).filtering(configured.clone());
 
     let own = browsers.status(PROJECT_ID).await.unwrap();
     let created = browsers.create_profile(WORK_PROFILE).unwrap();
     browsers
         .set_filter_lists(WORK_PROFILE, vec![FilterList::EasyList])
         .unwrap();
-    browsers.assign(PROJECT_ID, Some(WORK_PROFILE)).await.unwrap();
+    browsers
+        .assign(PROJECT_ID, Some(WORK_PROFILE))
+        .await
+        .unwrap();
     let named = browsers.status(PROJECT_ID).await.unwrap();
 
     assert_eq!(own.filter_lists, configured);
@@ -751,6 +757,38 @@ fn an_agent_call_names_the_protocol_and_the_project() {
         fixture.agent(&nowhere),
         AgentReply::Error(NOT_A_PROJECT.to_owned())
     );
+}
+
+#[test]
+fn a_caller_on_a_newer_protocol_hears_which_one_the_server_speaks() {
+    let fixture = Fixture::without_browser();
+    let mut call = serde_json::to_value(fixture.call(AgentRequest::Status)).unwrap();
+    call["version"] = json!(AGENT_PROTOCOL_VERSION + 1);
+    call["request"] = json!({ "action": FUTURE_ACTION });
+
+    let reply = fixture.cli(&self_path(AGENT_PATH), &call);
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let AgentReply::Error(version) = serde_json::from_str(&reply.body).unwrap() else {
+        panic!("a newer protocol was answered: {}", reply.body);
+    };
+    assert!(
+        version.contains(&AGENT_PROTOCOL_VERSION.to_string()),
+        "{version}"
+    );
+}
+
+#[test]
+fn an_agent_call_carries_the_largest_deck_an_export_reads() {
+    let fixture = Fixture::without_browser();
+    let call = fixture.call(AgentRequest::DrawingExport {
+        drawing: STANDARD.encode(vec![PLAIN_CHARACTER as u8; MAX_DECK_BYTES]),
+        options: ExportOptions::default(),
+    });
+
+    let reply = fixture.cli(&self_path(AGENT_PATH), &call);
+
+    assert_eq!(reply.status, StatusCode::OK);
 }
 
 #[test_case(MAX_HTML_BYTES, PLAIN_CHARACTER, StatusCode::OK ; "a_page_at_the_render_limit")]
@@ -1133,11 +1171,7 @@ fn a_named_profile_keeps_the_filter_lists_it_is_given_each_once() {
 #[test_case(WORK_PROFILE, StatusCode::NOT_FOUND, NO_SUCH_PROFILE ; "a_missing_profile")]
 #[test_case("project-p1", StatusCode::CONFLICT, OWN_FILTER_LISTS ; "a_projects_own_profile")]
 #[test_case("Work", StatusCode::BAD_REQUEST, NAME_INVALID ; "an_invalid_name")]
-fn filter_lists_go_only_to_a_named_profile_that_exists(
-    name: &str,
-    status: StatusCode,
-    why: &str,
-) {
+fn filter_lists_go_only_to_a_named_profile_that_exists(name: &str, status: StatusCode, why: &str) {
     let fixture = Fixture::without_browser();
 
     let set = fixture.set_filter_lists(name, vec![FilterList::EasyPrivacy]);
@@ -1396,7 +1430,12 @@ fn a_cookie_source_that_is_not_there_is_named() {
         Some(json!(request)),
     );
 
-    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", reply.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        reply.body
+    );
     assert!(error_of(&reply).contains(NO_BROWSER), "{}", reply.body);
 }
 
@@ -1411,7 +1450,12 @@ fn a_cookie_import_without_a_browser_says_so() {
         Some(json!(request)),
     );
 
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
 }
 
 #[test]
@@ -1428,7 +1472,10 @@ fn a_cookie_import_writes_the_confirmed_domains_into_the_profiles_browser() {
         Some(json!(request)),
     );
 
-    assert_eq!(report_of(&reply).domains, one_cookie_for(OTHER_COOKIE_DOMAIN));
+    assert_eq!(
+        report_of(&reply).domains,
+        one_cookie_for(OTHER_COOKIE_DOMAIN)
+    );
     assert!(fixture.profiles()[0].running);
 }
 
@@ -3071,11 +3118,26 @@ fn golden_wire_fixtures_match() {
         source: Source::Config,
         flavor: Flavor::Full,
     };
-    let cookie_reports = [CookieFormat::Chrome, CookieFormat::Netscape, CookieFormat::Json].map(|format| CookieReport {
+    let cookie_reports = [
+        CookieFormat::Chrome,
+        CookieFormat::Netscape,
+        CookieFormat::Json,
+    ]
+    .map(|format| CookieReport {
         format,
         domains: vec![
-            DomainCookies { domain: COOKIE_DOMAIN.to_owned(), cookies: 12, expired: 2, undecryptable: 3, unsupported: 1, refused: 1 },
-            DomainCookies { domain: OTHER_COOKIE_DOMAIN.to_owned(), ..DomainCookies::default() },
+            DomainCookies {
+                domain: COOKIE_DOMAIN.to_owned(),
+                cookies: 12,
+                expired: 2,
+                undecryptable: 3,
+                unsupported: 1,
+                refused: 1,
+            },
+            DomainCookies {
+                domain: OTHER_COOKIE_DOMAIN.to_owned(),
+                ..DomainCookies::default()
+            },
         ],
         notes: vec!["Skipped 3 encrypted cookies: the Secret Service gave no key".to_owned()],
     });

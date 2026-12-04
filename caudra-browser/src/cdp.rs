@@ -25,6 +25,7 @@ pub(crate) const BROWSER_SESSION: &str = "";
 const READ_CHUNK: usize = 64 * 1024;
 #[cfg(unix)]
 const MESSAGE_END: u8 = 0;
+const UNKNOWN_ERROR: &str = "unknown CDP error";
 
 /// One CDP event as Chromium sent it, `sessionId` included.
 pub type Event = Arc<Value>;
@@ -301,6 +302,19 @@ impl Cdp {
     }
 }
 
+#[cfg(test)]
+impl Cdp {
+    /// A connection to no browser: the test reads what it sends, and hands in its replies and
+    /// events.
+    pub(crate) fn fake() -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
+        Self::new()
+    }
+
+    pub(crate) fn receive(&self, message: &Value) {
+        self.dispatch(message.to_string().as_bytes());
+    }
+}
+
 fn message(id: u64, method: &str, params: Value, session: Option<&str>) -> String {
     let mut message = json!({ "id": id, "method": method, "params": params });
     if let Some(session) = session {
@@ -309,15 +323,22 @@ fn message(id: u64, method: &str, params: Value, session: Option<&str>) -> Strin
     message.to_string()
 }
 
+/// The result of a reply, or its error's message with the detail Chromium adds in `data`, such as
+/// which parameter it refused.
 fn reply_of(message: &mut Value) -> Result<Value, CdpError> {
     match message.get("error") {
-        Some(error) => Err(CdpError::Protocol(
-            error
+        Some(error) => {
+            let said = error
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown CDP error")
-                .to_owned(),
-        )),
+                .unwrap_or(UNKNOWN_ERROR);
+            Err(CdpError::Protocol(
+                match error.get("data").and_then(Value::as_str) {
+                    Some(detail) => format!("{said}: {detail}"),
+                    None => said.to_owned(),
+                },
+            ))
+        }
         None => Ok(message
             .get_mut("result")
             .map(Value::take)
@@ -405,9 +426,17 @@ mod tests {
                 .await
         });
         let request: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
-        cdp.dispatch(json!({"id": request["id"], "result": {}}).to_string().as_bytes());
+        cdp.dispatch(
+            json!({"id": request["id"], "result": {}})
+                .to_string()
+                .as_bytes(),
+        );
         call.await.unwrap().unwrap();
-        cdp.notify(KEY_EVENT, json!({ "type": "char", "text": SECRET }), Some(SESSION));
+        cdp.notify(
+            KEY_EVENT,
+            json!({ "type": "char", "text": SECRET }),
+            Some(SESSION),
+        );
         let (replies, _) = mpsc::unbounded_channel();
         cdp.forward(
             json!({ "id": 1, "method": INSERT_TEXT, "params": { "text": SECRET } }),
@@ -417,8 +446,16 @@ mod tests {
         let recorded: Vec<String> = locked(&cdp.recent).iter().cloned().collect();
         assert_eq!(request["params"]["text"], SECRET);
         assert_eq!(recorded.len(), 3);
-        assert!(recorded.iter().all(|recorded| !recorded.contains(SECRET)), "{recorded:?}");
-        assert!(recorded.iter().any(|recorded| recorded.ends_with(KEY_EVENT)), "{recorded:?}");
+        assert!(
+            recorded.iter().all(|recorded| !recorded.contains(SECRET)),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|recorded| recorded.ends_with(KEY_EVENT)),
+            "{recorded:?}"
+        );
     }
 
     #[tokio::test]
