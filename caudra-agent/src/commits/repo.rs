@@ -1,16 +1,16 @@
-//! Reading commits out of the project's repository, through `gix`.
+//! Reading commits out of the project's repository, in the git engine.
 //!
 //! Two questions are asked of a repository and no more: what the recent log
 //! holds, which is the window the composer searches and validates against, and
-//! what one commit of it says, which is what the model is handed. Nothing here
-//! writes, and nothing here reads a blob: a commit mention carries a message
-//! and a list of paths, never a diff.
+//! what one commit of it says, which is what the model is handed. Both walk the
+//! repository's objects, so the engine reads them under a walk's limits.
 
 use std::path::{Path, PathBuf};
 
-use caudra_workspace::ScmChangeKind;
-use gix::bstr::ByteSlice;
-use gix::object::tree::diff::{Action, Change as TreeChange};
+use caudra_files::scm::engine::Engine;
+use caudra_files::scm::repo::ScmError;
+
+pub use caudra_files::scm::repo::{COMMIT_FILES, CommitDetail, CommitFile, CommitSummary};
 
 /// How far back a commit mention can reach. One number governs the local read,
 /// the window a remote workspace is asked for, and the search send-time
@@ -21,9 +21,6 @@ pub const ID_LENGTH: usize = 7;
 /// Characters of a full hash. A run this long is not plausible prose, which is
 /// what lets one resolve before any log has been read.
 pub const FULL_ID_LENGTH: usize = 40;
-/// Paths one commit may list. A merge or a formatting sweep can touch
-/// thousands, and a list nobody will read is not worth the turn's budget.
-const COMMIT_FILES: usize = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CommitError {
@@ -35,180 +32,32 @@ pub enum CommitError {
     Read(String),
 }
 
-/// One commit of the log window, as the popup lists it and the scanner
-/// validates against it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitSummary {
-    /// The full hash. Abbreviations are resolved against this by prefix, so one
-    /// index answers for every length the grammar admits.
-    pub id: String,
-    pub subject: String,
-    pub author: String,
-    pub committed_unix_seconds: i64,
-}
-
-impl CommitSummary {
-    pub fn short(&self) -> &str {
-        &self.id[..ID_LENGTH.min(self.id.len())]
+impl From<ScmError> for CommitError {
+    fn from(error: ScmError) -> Self {
+        match error {
+            ScmError::NotARepository(path) => Self::NotARepository(path),
+            ScmError::UnknownCommit(revision) => Self::Unknown(revision),
+            error => Self::Read(error.to_string()),
+        }
     }
 }
 
-/// Everything a commit mention puts in front of the model.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitDetail {
-    pub id: String,
-    pub parents: Vec<String>,
-    pub author_name: String,
-    pub author_email: String,
-    pub committed_unix_seconds: i64,
-    pub subject: String,
-    /// The message past its subject line, already trimmed. Empty when the
-    /// commit has only a subject, which is not an error.
-    pub body: String,
-    pub files: Vec<CommitFile>,
-    /// Set when [`COMMIT_FILES`] cut the listing short.
-    pub files_truncated: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitFile {
-    pub path: String,
-    pub change: ScmChangeKind,
-}
-
-/// The most recent `limit` commits reachable from `HEAD`.
+/// The most recent `limit` commits reachable from `HEAD` of the repository
+/// holding `root`.
 ///
 /// A repository with no commits yet is empty rather than an error: a fresh
 /// project is a normal thing to be typing in.
 pub fn log(root: &Path, limit: usize) -> Result<Vec<CommitSummary>, CommitError> {
-    let repo = discover(root)?;
-    let Ok(head) = repo.head_id() else {
-        return Ok(Vec::new());
-    };
-    let walk = head.ancestors().all().map_err(read)?;
-
-    let mut log = Vec::new();
-    for info in walk.take(limit) {
-        let info = info.map_err(read)?;
-        let commit = repo.find_commit(info.id).map_err(read)?;
-        let signature = commit.author().map_err(read)?;
-        log.push(CommitSummary {
-            id: info.id.to_string(),
-            subject: subject_of(&commit)?,
-            author: signature.name.to_str_lossy().trim().to_owned(),
-            committed_unix_seconds: commit.time().map(|time| time.seconds).unwrap_or_default(),
-        });
-    }
-    Ok(log)
+    Ok(Engine::current().mention_log(root, limit, &never)?)
 }
 
 /// One commit in full, by full or abbreviated hash.
 pub fn show(root: &Path, id: &str) -> Result<CommitDetail, CommitError> {
-    let repo = discover(root)?;
-    let object = repo
-        .rev_parse_single(id)
-        .map_err(|_| CommitError::Unknown(id.to_owned()))?;
-    let commit = repo
-        .find_commit(object)
-        .map_err(|_| CommitError::Unknown(id.to_owned()))?;
-    let signature = commit.author().map_err(read)?;
-    let message = commit.message_raw().map_err(read)?.to_str_lossy();
-    let (subject, body) = split_message(&message);
-    let (files, files_truncated) = files_of(&repo, &commit)?;
-
-    Ok(CommitDetail {
-        id: commit.id().to_string(),
-        parents: commit
-            .parent_ids()
-            .map(|id| id.detach().to_string())
-            .collect(),
-        author_name: signature.name.to_str_lossy().trim().to_owned(),
-        author_email: signature.email.to_str_lossy().trim().to_owned(),
-        committed_unix_seconds: commit.time().map(|time| time.seconds).unwrap_or_default(),
-        subject,
-        body,
-        files,
-        files_truncated,
-    })
+    Ok(Engine::current().mention(root, id, &never)?)
 }
 
-/// Every path a commit changed against its first parent, and how. A root commit
-/// is read against the empty tree, so the first commit of a repository lists its
-/// files rather than failing.
-fn files_of(
-    repo: &gix::Repository,
-    commit: &gix::Commit<'_>,
-) -> Result<(Vec<CommitFile>, bool), CommitError> {
-    let tree = commit.tree().map_err(read)?;
-    let parent = match commit.parent_ids().next() {
-        Some(parent) => repo
-            .find_commit(parent)
-            .map_err(read)?
-            .tree()
-            .map_err(read)?,
-        None => repo.empty_tree(),
-    };
-
-    let mut files = Vec::new();
-    let mut truncated = false;
-    parent
-        .changes()
-        .map_err(read)?
-        .options(|options| {
-            options.track_rewrites(None);
-        })
-        .for_each_to_obtain_tree(&tree, |change| {
-            if files.len() >= COMMIT_FILES {
-                truncated = true;
-                return Ok(Action::Break(()));
-            }
-            let kind = match change {
-                TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob() => {
-                    ScmChangeKind::Added
-                }
-                TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob() => {
-                    ScmChangeKind::Deleted
-                }
-                TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob() => {
-                    ScmChangeKind::Modified
-                }
-                _ => return Ok(Action::Continue(())),
-            };
-            files.push(CommitFile {
-                path: change.location().to_str_lossy().into_owned(),
-                change: kind,
-            });
-            Ok(Action::Continue(()))
-        })
-        .map_err(read)?;
-
-    Ok((files, truncated))
-}
-
-/// Walks up from `root`, so a session opened in a subdirectory still finds the
-/// repository it is inside.
-fn discover(root: &Path) -> Result<gix::Repository, CommitError> {
-    workcell_git::discover(root).map_err(|_| CommitError::NotARepository(root.to_path_buf()))
-}
-
-fn subject_of(commit: &gix::Commit<'_>) -> Result<String, CommitError> {
-    let message = commit.message_raw().map_err(read)?.to_str_lossy();
-    Ok(split_message(&message).0)
-}
-
-/// Splits a raw commit message into its subject line and the rest.
-///
-/// The first line alone is the subject, which is what git's own abbreviation
-/// does and what the remote workspace reports, so local and remote mentions
-/// read the same however the commit was wrapped.
-fn split_message(message: &str) -> (String, String) {
-    let message = message.trim_end();
-    let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
-    (subject.trim().to_owned(), body.trim().to_owned())
-}
-
-fn read(error: impl std::fmt::Display) -> CommitError {
-    CommitError::Read(error.to_string())
+fn never() -> bool {
+    false
 }
 
 /// The abbreviation the composer inserts for a full hash.
@@ -219,6 +68,7 @@ pub fn abbreviate(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use caudra_workspace::ScmChangeKind;
     use gix::ObjectId;
     use gix::actor::SignatureRef;
     use gix::bstr::BString;
@@ -245,6 +95,7 @@ mod tests {
     /// A repository built through `gix` rather than the `git` binary, so the
     /// tests do not depend on what is installed.
     fn fixture() -> Fixture {
+        crate::engine::run_in_process();
         let dir = tempfile::tempdir().expect("a temporary directory");
         gix::init(dir.path()).expect("a repository");
         Fixture {
@@ -313,6 +164,7 @@ mod tests {
 
     #[test]
     fn a_path_outside_a_repository_is_named_as_such() {
+        crate::engine::run_in_process();
         let dir = tempfile::tempdir().expect("a temporary directory");
         assert!(matches!(
             log(dir.path(), LOG_WINDOW),
