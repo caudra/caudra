@@ -84,7 +84,8 @@ export type McpProject = z.infer<typeof projectSchema>
 
 const lentSchema = z.object({
   hub: z.string(),
-  servers: z.array(z.object({ name: z.string(), url: z.string(), timeout: z.number(), live: liveSchema })),
+  /** `url` is left out when the hub's mcp.toml reads the address from a variable or a file, which the node never shows. */
+  servers: z.array(z.object({ name: z.string(), url: z.string().optional(), timeout: z.number(), live: liveSchema })),
   refused: z.array(z.object({ name: z.string(), code: z.string() })).default([]),
 })
 export type Lent = z.infer<typeof lentSchema>

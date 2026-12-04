@@ -19,8 +19,9 @@ export type McpView =
 export type SaveOutcome = { saved: true } | { saved: false; message: string; plainHttp: boolean; stale: boolean }
 
 /** The MCP servers of `node`. Every write goes against the revision the page read, the page says which running
- * sessions it reached, and the list is read again after it, so the page never shows what it guessed. */
-export function useNodeMcp(node: NodeId) {
+ * sessions it reached, and the list is read again after it, so the page never shows what it guessed. `onChanged`
+ * runs after each write and sign-in too, for a page that shows more of what the change touched. */
+export function useNodeMcp(node: NodeId, onChanged?: () => void) {
   const client = useApp((state) => state.mcpClient)
   const capabilities = useApp((state) => state.settingsClient)
   const [view, setView] = useState<McpView>({ state: "loading" })
@@ -47,7 +48,10 @@ export function useNodeMcp(node: NodeId) {
     return () => cancel.abort()
   }, [load, generation])
 
-  const reread = useCallback(() => setGeneration((current) => current + 1), [])
+  const reread = useCallback(() => {
+    setGeneration((current) => current + 1)
+    onChanged?.()
+  }, [onChanged])
   const revision = view.state === "ready" ? view.reply.revision : null
 
   /** Reads the list now and shows it, answering what the read found, or null when it failed. */

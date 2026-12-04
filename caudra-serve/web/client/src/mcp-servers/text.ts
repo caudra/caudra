@@ -7,13 +7,14 @@ export const STDIO_RUNS_HERE = "A command runs on this node as the user Caudra r
 export const TRANSPORT_LABELS: Record<Transport, string> = { stdio: "Command", http: "Remote" }
 export const OFF = "Off"
 export const FROM_HUB = "From hub"
+export const URL_HIDDEN_BY_HUB = "Address hidden by the hub"
 export const SIGNED_IN = "Signed in"
 export const SIGNED_OUT = "Signed out"
 export const NOT_RUNNING = "No session runs it now"
-export const ADD = "Add"
+export const ADD_SERVER = "Add server"
 export const EDIT = "Edit"
-export const TURN_ON = "Turn on"
 export const TURN_OFF = "Turn off"
+export const switchLabel = (name: string) => `${name} on`
 export const RECONNECT = "Reconnect"
 export const SIGN_IN = "Sign in"
 export const SIGN_IN_AGAIN = "Sign in again"
@@ -86,6 +87,8 @@ export const replacedByHub = (name: string) => `The hub lends a server named ${n
 export const LENT_SERVERS = "From the hub"
 export const LENT_DETAIL = "The hub that manages this node lends these servers. The node keeps them in memory only, while its link to the hub is up, and only the hub changes them."
 export const MANAGE_ON_HUB = "Choose which servers the node gets on the server's MCP page."
+export const LEND_ON_HUB = "Lend them to the nodes this server manages on its MCP page."
+export const READ_ONLY_MCP = "This node runs an older Caudra, which shows its MCP servers here but takes no changes from this page. Update it to add servers, turn them on or off, and sign in to them here."
 /** Why a node refused one of the hub's MCP servers. */
 const LENT_REFUSALS: Record<string, string> = {
   name_taken: "the node has a server of its own by this name. Rename one of them to lend it",
@@ -102,9 +105,12 @@ export const nodeRefusedMcp = (code: string) => `The node refused it: ${refusal(
 
 /** Why the hub keeps a server to itself, from the code it gives. */
 const UNLENDABLE: Record<string, string> = {
+  disabled: "It is turned off, so no node gets it. Turn it on to lend it again.",
   stdio: "It runs as a command on this server, and a command never leaves it. Only remote servers are lent.",
   reference: "Its address reads a variable or a file, which never leaves this server. Write the address out in mcp.toml to lend it.",
   header_reference: "A header value reads a variable or a file, which never leaves this server. Write the value out in mcp.toml to lend it.",
+  url_unresolved: "Its address reads a variable or a file that this server cannot read now, such as a variable that is not set. Set it, or write the address out in mcp.toml, to lend it.",
+  header_unresolved: "A header value reads a variable or a file that this server cannot read now, such as a variable that is not set. Set it, or write the value out in mcp.toml, to lend it.",
   headers_and_oauth: "It sends headers and signs in with OAuth too. A server is lent with one or the other.",
   header_values: "A header value has a line break or a character HTTP cannot send, or the headers are too long to lend. Fix them in mcp.toml to lend it.",
   invalid_definition: "Its timeout or header names are not ones a node takes. A lent server cannot set a header such as Host or Content-Length, or one the MCP transport sets itself.",
@@ -112,10 +118,11 @@ const UNLENDABLE: Record<string, string> = {
 export const UNLENDABLE_FALLBACK = "Its name or address is not one a node takes: the address must be http or https with no user name, password, query, or fragment."
 export const unlendableText = (code: string | undefined, reason: string | undefined) => (code !== undefined && UNLENDABLE[code]) || reason || UNLENDABLE_FALLBACK
 
-export const HUB_MCP_DETAIL = "Remote MCP servers of this server's own mcp.toml, which it can lend to the nodes it manages. A node holds a lent server in memory only and signs in with what this server lends it. Add or change servers on"
-export const OWN_MCP = "this server's MCP tab"
-export const NO_HUB_MCP = "This server has no MCP servers yet. Add a remote one on its MCP tab to lend it."
-export const LOADING_HUB_MCP = "Loading MCP servers…"
+export const HUB_MCP_DETAIL = "The MCP servers of this server's global mcp.toml. Its sessions use the ones turned on, and it can lend the remote ones to the nodes it manages, which hold them in memory only and sign in with what this server lends. Values it sends a server never come back to this page."
+export const NO_HUB_MCP = "This server has no MCP servers yet. Add a remote one by its URL to lend it to nodes, or a command that only this server runs."
+export const HUB_REMOVE_DETAIL = "This server deletes it from its global mcp.toml and signs it out. Its running sessions stop it, and the nodes it is lent to lose it."
+export const turnOffTitle = (name: string) => `Turn ${name} off?`
+export const turnOffLent = (nodes: readonly string[]) => `This server's sessions stop using it, and the nodes it is lent to lose it too: ${nodes.join(", ")}. Turn it on again to give it back.`
 export const AUTH_LABELS = { none: "No sign-in", headers: "Headers", oauth: "OAuth" } as const
 export const HUB_SIGN_IN: Record<HubSignIn, { label: string; tone: PillTone }> = {
   signed_in: { label: SIGNED_IN, tone: "ok" },

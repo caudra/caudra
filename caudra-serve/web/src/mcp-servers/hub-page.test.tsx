@@ -5,10 +5,13 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubMcpPage } from "#web/mcp-servers/hub-page"
-import { FLEET_MCP_PATH, type FleetMcpServer } from "@/mcp-servers/api"
-import { assignedTo, REFUSED_DETAIL, SHARED_IDENTITY, SIGN_IN_AGAIN, UNLENDABLE_FALLBACK, unlendableText } from "@/mcp-servers/text"
+import { SELF_NODE } from "@/lib/node"
+import { FLEET_MCP_PATH, MCP_AUTH_OPERATION, MCP_READ_OPERATION, MCP_WRITE_OPERATION, mcpPath, serverPath, type FleetMcpServer, type McpReply } from "@/mcp-servers/api"
+import { DEFAULT_TIMEOUT_MS } from "@/mcp-servers/form"
+import { assignedTo, REFUSED_DETAIL, SHARED_IDENTITY, SIGN_IN_AGAIN, turnedText, turnOffLent, UNLENDABLE_FALLBACK, unlendableText } from "@/mcp-servers/text"
 import { NODES_PATH } from "@/nodes/api"
 import { appRouter } from "#web/router"
+import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 
 const GPU = "g".repeat(43)
@@ -27,6 +30,28 @@ const SERVERS: FleetMcpServer[] = [
   server({ name: "keyed", auth: "headers", sign_in: undefined, lendable: false, unlendable: "header_values", reason: HUB_WORDS }),
 ]
 
+const REVISION = "rev-1"
+const REACHED = { sessions: 1, server_sets: 1 }
+const OWN: McpReply = {
+  revision: REVISION,
+  applies: "now",
+  sessions: 1,
+  server_sets: 1,
+  servers: [
+    { name: "manuals", enabled: true, timeout: DEFAULT_TIMEOUT_MS, transport: "http", url: "https://manuals.example.com/mcp", environment: [], headers: [], sign_in: { signed_in: true }, live: { connected: 1 } },
+    { name: "shell", enabled: true, timeout: DEFAULT_TIMEOUT_MS, transport: "stdio", command: ["shell-mcp"], environment: [], headers: [], live: {} },
+  ],
+  projects: [],
+  projects_omitted: 0,
+}
+const EMPTY: McpReply = { ...OWN, servers: [] }
+
+interface Sent {
+  path: string
+  method: string
+  body: unknown
+}
+
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
 
@@ -39,12 +64,18 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 const card = (name: string) => document.querySelector<HTMLElement>(`[data-testid="hub-mcp-server"][data-server="${name}"]`)!
 const testId = (id: string, within: ParentNode) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 
-async function mount() {
+async function mount(own = OWN, fleet = SERVERS) {
+  const sent: Sent[] = []
   const store = createAppStore({
-    fetch: async (requested) => {
+    fetch: async (requested, init) => {
       const path = String(requested)
-      if (path === FLEET_MCP_PATH) return Response.json({ servers: SERVERS })
+      const method = init?.method ?? "GET"
+      if (method !== "GET") sent.push({ path, method, body: init?.body ? JSON.parse(String(init.body)) as unknown : null })
+      if (path === FLEET_MCP_PATH) return Response.json({ servers: fleet })
       if (path === NODES_PATH) return Response.json([linked(GPU, "gpu"), linked(NAS, "nas")])
+      if (path === capabilitiesPath(SELF_NODE)) return Response.json({ version: 1, operations: [MCP_READ_OPERATION, MCP_WRITE_OPERATION, MCP_AUTH_OPERATION] })
+      if (path === mcpPath(SELF_NODE)) return Response.json(own)
+      if (path === serverPath(SELF_NODE, "manuals") && method === "PATCH") return Response.json({ revision: "rev-2", applies: "now", ...REACHED })
       return new Promise<Response>(() => undefined)
     },
     storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
@@ -65,6 +96,12 @@ async function mount() {
       </StoreContext.Provider>
     </RouterContextProvider>,
   ))
+  await settled()
+  return sent
+}
+
+async function click(element: HTMLElement | null) {
+  await act(async () => element!.click())
   await settled()
 }
 
@@ -90,4 +127,36 @@ test("a server whose header values cannot be lent says so in the page's own word
 
   const said = testId("hub-mcp-unlendable", card("keyed"))?.textContent
   expect([said === unlendableText("header_values", undefined), said === HUB_WORDS, said === UNLENDABLE_FALLBACK]).toEqual([true, false, false])
+})
+
+test("a hub server of its own carries its switch and menu beside what the hub lends of it", async () => {
+  await mount()
+
+  expect(testId("mcp-switch", card("manuals"))?.getAttribute("aria-checked")).toBe("true")
+  expect(testId("mcp-menu", card("manuals"))).not.toBeNull()
+  expect(testId("manage-nodes", card("manuals"))).not.toBeNull()
+  expect(testId("mcp-switch", card("shell"))).not.toBeNull()
+  expect(testId("hub-mcp-unlendable", card("shell"))?.textContent).toBe(unlendableText("stdio", undefined))
+  expect(testId("mcp-switch", card("tickets"))).toBeNull()
+})
+
+test("turning off a server lent to nodes names them first, and turns it off once confirmed", async () => {
+  const sent = await mount()
+
+  await click(testId("mcp-switch", card("manuals")))
+  expect(sent).toEqual([])
+  expect(testId("hub-mcp-turn-off-confirm", document)?.closest("[role=alertdialog]")?.textContent).toContain(turnOffLent(["gpu", "nas"]))
+  await click(testId("hub-mcp-turn-off-confirm", document))
+
+  expect(sent).toEqual([{ path: serverPath(SELF_NODE, "manuals"), method: "PATCH", body: { enabled: false } }])
+  expect(testId("mcp-notice", document)?.textContent).toBe(turnedText("manuals", false, REACHED))
+})
+
+test("a hub with no servers offers to add one where it says so", async () => {
+  await mount(EMPTY, [])
+
+  expect(testId("hub-mcp-empty", document)).not.toBeNull()
+  await click(testId("mcp-add-empty", document))
+  expect(testId("mcp-form", document)).not.toBeNull()
+  expect((testId("mcp-add", document) as HTMLButtonElement).disabled).toBe(true)
 })
