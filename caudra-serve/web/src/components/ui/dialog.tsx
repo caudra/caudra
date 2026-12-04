@@ -2,6 +2,7 @@ import type { ComponentProps } from "react"
 import { cn } from "cn"
 import { Dialog as DialogPrimitive } from "radix-ui"
 
+import { StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { useEscapeFallback } from "#web/components/ui/escape"
 import { keepKeyboardDown } from "#web/lib/soft-keyboard"
@@ -108,13 +109,15 @@ function DialogHeader({ className, ...props }: ComponentProps<"div">) {
   )
 }
 
-function DialogBody({ className, ...props }: ComponentProps<"div">) {
+function DialogBody({ className, children, ...props }: ComponentProps<"div">) {
   return (
     <div
       data-slot="dialog-body"
-      className={cn("-mx-4 -my-1 min-h-0 flex-1 overflow-y-auto px-4 py-1", className)}
+      className={cn("-mx-4 -my-1 min-h-0 flex-1 overflow-y-auto px-4 py-1 [--sticky-surface:var(--popover)]", className)}
       {...props}
-    />
+    >
+      <StickyScope>{children}</StickyScope>
+    </div>
   )
 }
 

@@ -7,6 +7,7 @@ import { BulkApply } from "#web/bulk/bulk-apply"
 import { APPLY_TO_OTHERS, applyKeyLabel } from "@/bulk/words"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
+import { Sticky, useStickyTop } from "#web/components/surfaces/sticky"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "#web/components/ui/card"
@@ -91,6 +92,7 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
     setSeed({ source: node, field, envelope, previous: Object.hasOwn(form.previous, field.key) ? form.previous[field.key] : undefined })
     setApplying(true)
   } : undefined
+  const stickyTop = useStickyTop()
   const first = view.state === "ready" ? view.schema.sections[0]?.id : undefined
   useEffect(() => {
     if (section === undefined && first !== undefined) void navigate({ to: "/nodes/$node/settings/$section", params: { node, section: first }, replace: true })
@@ -113,7 +115,7 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
       return (
         <section aria-label="Settings" className="@container" data-testid="node-settings">
           <div className="flex flex-col gap-4 @2xl:flex-row @2xl:items-start @2xl:gap-6">
-            <nav aria-label={SECTIONS} className="flex flex-col gap-0.5 @max-2xl:hidden @2xl:sticky @2xl:top-0 @2xl:w-40 @2xl:shrink-0">
+            <nav aria-label={SECTIONS} style={{ top: stickyTop }} className="flex flex-col gap-0.5 @max-2xl:hidden @2xl:sticky @2xl:w-40 @2xl:shrink-0">
               {sections.map((listed) => (
                 <Link key={listed.id} to="/nodes/$node/settings/$section" params={{ node, section: listed.id }} className={SECTION_LINK} data-testid={`settings-section-${listed.id}`}>
                   {listed.title}
@@ -121,11 +123,11 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
               ))}
             </nav>
             <div className="flex min-w-0 flex-1 flex-col gap-4">
-              <div className="flex flex-wrap items-center gap-2">
+              <Sticky className="-mx-1 -my-2 flex flex-wrap items-center gap-2 px-1 py-2" data-testid="settings-section-bar">
                 <SectionPicker node={node} sections={sections} current={shown?.id} />
                 <h2 className="text-base font-semibold @max-2xl:sr-only">{shown?.title}</h2>
                 <ProjectPicker node={node} form={form} />
-              </div>
+              </Sticky>
               <p className="text-sm text-muted-foreground">{form.project ? PROJECT_ONLY_ANNOTATES : SETTINGS_DETAIL}</p>
               {form.project?.state === "failed" && <Notice tone="danger" data-testid="settings-project-failed">{form.project.message}</Notice>}
               {shown ? (
