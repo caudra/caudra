@@ -138,6 +138,8 @@ pub enum Row {
     },
     /// One line an expanded commit has to say for itself instead of a path.
     Note(&'static str),
+    /// The line under the changes of a status cut short, and how many it listed.
+    CutShort(usize),
     /// The incoming or outgoing row of the graph, by its index among the
     /// graph's rows.
     Marker(usize),
@@ -237,6 +239,8 @@ pub struct Scm {
     workspace_repo: Option<ScmRepository>,
     workspace_status: Vec<ScmStatusEntry>,
     changes: Vec<Change>,
+    /// Whether the status listed more changes than `changes` holds.
+    changes_cut_short: bool,
     history: History,
     view: GraphView,
     sections: [SectionState; Section::COUNT],
@@ -430,10 +434,12 @@ impl Scm {
             Ok(read) => {
                 self.head = read.head;
                 self.changes = read.changes;
+                self.changes_cut_short = read.truncated;
             }
             Err(ScmError::Busy) => return false,
             Err(error) => {
                 self.changes.clear();
+                self.changes_cut_short = false;
                 self.error = Some(error.to_string());
             }
         }
@@ -1583,7 +1589,7 @@ impl Scm {
             | Row::RangeFile { depth, .. } => depth,
             Row::Directory(index) => self.dir(section, index)?.depth,
             Row::Note(_) => 1,
-            Row::Commit(_) | Row::Marker(_) => return None,
+            Row::Commit(_) | Row::Marker(_) | Row::CutShort(_) => return None,
         };
         (0..row).rev().find(|candidate| {
             let holds_it = self
@@ -1624,6 +1630,15 @@ impl Scm {
                 })
                 .collect();
             state.dirs = dirs;
+        }
+        if self.changes_cut_short {
+            let last = [Section::Unstaged, Section::Staged]
+                .into_iter()
+                .find(|section| self.sections[section.index()].count > 0)
+                .unwrap_or(Section::Unstaged);
+            self.sections[last.index()]
+                .rows
+                .push(Row::CutShort(self.changes.len()));
         }
         let (rows, dirs) = self.graph_rows();
         let graph = &mut self.sections[Section::Graph.index()];
@@ -1869,7 +1884,7 @@ impl Scm {
                     file.relative
                 ))
             }
-            Row::Note(_) | Row::Marker(_) => None,
+            Row::Note(_) | Row::CutShort(_) | Row::Marker(_) => None,
         }
     }
 

@@ -44,6 +44,8 @@ const EMPTY_EDITOR_HINT: &str = "No file open";
 /// neither.
 pub(crate) const RENDERED_STATUS: &str = "Rendered";
 const NO_CHANGES: &str = "No changes";
+const DIGIT_GROUP: usize = 3;
+const DIGIT_SEPARATOR: char = ',';
 pub(crate) const NOT_A_REPOSITORY: &str = "Not a Git repository";
 const SEARCH_PROMPT: &str = "Search  ";
 const INCLUDE_PROMPT: &str = "Files   ";
@@ -2004,6 +2006,7 @@ fn scm_row(
             width,
         ),
         ScmRow::Note(text) => (note_row(text, styles, width), None),
+        ScmRow::CutShort(listed) => (note_row(&cut_short(listed), styles, width), None),
     }
 }
 
@@ -2383,13 +2386,31 @@ fn commit_file_row(
 }
 
 /// What an expanded commit says instead of a path, when it has none to list.
-fn note_row(text: &'static str, styles: &WorkbenchStyles, width: u16) -> Line<'static> {
+fn note_row(text: &str, styles: &WorkbenchStyles, width: u16) -> Line<'static> {
     let label = format!("{LEAF_INDENT}{text}");
     Line::from(Span::styled(
         chrome::fit(&label, width as usize),
         styles.dim,
     ))
     .style(styles.background)
+}
+
+/// What the change sections say under a status cut short after `listed` changes.
+pub(crate) fn cut_short(listed: usize) -> String {
+    format!("First {} changes shown", grouped_digits(listed))
+}
+
+/// `value` with its digits grouped in threes, as `10,000`.
+fn grouped_digits(value: usize) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / DIGIT_GROUP);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(DIGIT_GROUP) {
+            grouped.push(DIGIT_SEPARATOR);
+        }
+        grouped.push(digit);
+    }
+    grouped
 }
 
 fn field_row(

@@ -177,6 +177,12 @@ impl ScmReads {
         });
     }
 
+    /// Asks for a status that answers `answer`, as if the engine had read it.
+    #[cfg(test)]
+    pub(crate) fn ask_status_answering(&mut self, answer: StatusAnswer) {
+        self.status.ask(&self.runner, move |_| answer);
+    }
+
     /// Asks for both sides of `change` as bytes.
     pub(crate) fn ask_sides(&mut self, repo: &Repo, change: Change) {
         let repo = repo.clone();

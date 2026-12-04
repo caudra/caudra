@@ -5403,18 +5403,19 @@ mod tests {
     use crate::scm::backend::{DiffResult, Snapshot};
     use crate::scm::reads::ScmReads;
     use crate::scm::remote::STILL_RUNNING;
-    use crate::scm::repo::{Commit, Repo};
+    use crate::scm::repo::{Change, Commit, Repo};
     use crate::scroll::SCROLLBAR_THUMB;
     use crate::search;
     use crate::view::{
         Control, FIND_HINTS, GOTO_HINTS, Hint, LINE_DIFF, MENU_HINTS, MENU_MARK, MORE_LEFT,
         MORE_RIGHT, NAME_HINTS, NOT_A_REPOSITORY, OPEN_MARK, PALETTE_HINTS, RENDERED_STATUS,
         REVERT_MARK, STAGE_MARK, SYNTAX_PENDING, TabHit, TabPart, UNSTAGE_MARK, button_at,
-        confirm_at, header_at, on_menu_mark, tab_at, toggle_at, visible_range,
+        confirm_at, cut_short, header_at, on_menu_mark, tab_at, toggle_at, visible_range,
     };
     use crate::{ResourceEntry, SearchMatch, SearchResult};
     use crate::{STAGED, WORKING};
     use caudra_diff::FallbackReason;
+    use caudra_files::scm::engine::{MAX_STATUS_CHANGES, StatusRead};
     use caudra_files::scm::ops::{NOT_SHALLOW, Ran, Runner};
     use caudra_workspace::{
         ResourceId, ResourceKind, ScmChangeKind, ScmCommit, ScmDiffTarget, ScmRepository,
@@ -5637,6 +5638,10 @@ mod tests {
     /// Wide and tall enough to keep the sidebar and every section on screen.
     const TERMINAL_WIDTH: u16 = 80;
     const TERMINAL_HEIGHT: u16 = 24;
+    /// Fewer changes than the cap, as a status cut by its answer's size lists.
+    const BYTE_CUT_LISTED: usize = 4_321;
+    const CAP_NOTICE: &str = "First 10,000 changes shown";
+    const BYTE_CUT_NOTICE: &str = "First 4,321 changes shown";
     const NOT_PANNED: &str = "the sideways wheel did not pan the text pane";
     const PANNED_OFF: &str = "the pan ran past the widest line the pane is showing";
     const PANNED_ELSEWHERE: &str = "a sideways wheel outside the text pane still panned it";
@@ -8628,6 +8633,46 @@ mod tests {
             panic!("{DIFF_NOT_LANDED}");
         };
         assert!(title.contains(STAGED), "{DIFF_NOT_LANDED}");
+    }
+
+    #[test_case(1, None ; "a whole status says nothing")]
+    #[test_case(MAX_STATUS_CHANGES, Some(CAP_NOTICE) ; "a status cut at its cap says so")]
+    #[test_case(BYTE_CUT_LISTED, Some(BYTE_CUT_NOTICE) ; "a status cut at its byte cap counts what it listed")]
+    fn a_status_cut_short_says_how_many_changes_it_lists(listed: usize, notice: Option<&str>) {
+        let truncated = notice.is_some();
+        let (dir, mut workbench) = scoped_change();
+        workbench.handle_leader(press(keys::VIEW_SOURCE_CONTROL));
+        let changes = (0..listed)
+            .map(|index| {
+                let relative = format!("{index}.txt");
+                Change {
+                    path: dir.path().join(&relative),
+                    relative,
+                    from: None,
+                    staged: false,
+                    mark: GitMark::Modified,
+                    repository: false,
+                }
+            })
+            .collect();
+        workbench
+            .scm
+            .reads_mut()
+            .ask_status_answering(Ok(StatusRead {
+                changes,
+                truncated,
+                head: None,
+                remote: None,
+                operation: None,
+            }));
+        workbench.tick();
+        let last = workbench.scm.rows(Section::Unstaged).len() - 1;
+        workbench.scm.select(Section::Unstaged, Some(last));
+
+        assert_eq!(workbench.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+        let screen = draw(&mut workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT);
+        let shown = notice.map_or_else(|| cut_short(listed), str::to_owned);
+        assert_eq!(screen.contains(&shown), truncated, "{screen}");
     }
 
     /// The time from a key on the Source Control pane to the diff it opens. The engine is the
