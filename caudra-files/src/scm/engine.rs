@@ -35,12 +35,13 @@ pub use caudra_engine::Limits;
 
 use super::remote::WebRemote;
 use super::repo::{
-    BlobSides, BranchStates, Change, Commit, CommitDetail, CommitFiles, CommitSummary,
-    CompareRequest, Compared, ConflictKind, ConflictLabels, ConflictSides, ConflictStages,
-    Diverged, FileLog, GraphPage, HISTORY_WALK_LIMIT, HistorySource, KnownApart,
-    MAX_GRAPH_PAGE_BYTES, Mergeability, Operation, Ref, Refs, Repo, Resolved, RevisionReader,
-    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream, bounded_blob, detail_of,
-    diverged_of, file_log_in, log_of, object_sources_of, read_error, remember, remembered,
+    BaseState, BlobSides, BranchStates, COMMIT_FILES, Change, Commit, CommitDetail, CommitFiles,
+    CommitSummary, CompareRequest, Compared, ConflictKind, ConflictLabels, ConflictSides,
+    ConflictStages, Diverged, FileLog, GraphPage, HISTORY_WALK_LIMIT, HistorySource, KnownApart,
+    LINE_CUT, MAX_DIVERGENCE, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_LINE_BYTES, Mergeability, Operation,
+    Ref, Refs, Repo, Resolved, RevisionReader, ScmError, SideAt, Stash, Template, TemplatePaths,
+    Upstream, bounded_blob, detail_of, diverged_of, file_log_in, json_bytes, log_of,
+    object_sources_of, read_error, remember, remembered, shorten,
 };
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use flights::Flights;
@@ -62,6 +63,13 @@ pub const GRAPH_PAGE_LIMIT: usize = 200;
 /// The most lanes a graph page lays out side by side: each runs to a commit, and a walk finds no
 /// more than [`HISTORY_WALK_LIMIT`].
 const MAX_GRAPH_LANES: usize = HISTORY_WALK_LIMIT;
+/// The most branches, remote branches and tags one answer lists, or branches it compares; a
+/// repository with more lists the first and says it left some out.
+pub const MAX_LISTED_REFS: usize = 10_000;
+/// The most bytes of JSON those names take in one answer.
+const MAX_REFS_BYTES: usize = 4 * MEBIBYTE as usize;
+/// The most stash entries one answer lists, the newest.
+pub const MAX_LISTED_STASHES: usize = 1_000;
 /// The rows a graph lays out besides its commits: one for what is incoming, one for what is
 /// outgoing.
 const MARKER_ROWS: usize = 2;
@@ -808,13 +816,13 @@ impl Job {
             | Self::Compare { .. }
             | Self::Resolve { .. }
             | Self::Templates { .. }
-            | Self::Conflict { .. }
-            | Self::Refs { .. }
-            | Self::Stashes { .. } => Class::Interactive,
+            | Self::Conflict { .. } => Class::Interactive,
             Self::Status { .. } => Class::Status,
             Self::Mergeability { .. } | Self::MergePreview { .. } => Class::Merge,
             Self::FileLog { .. }
             | Self::Graph { .. }
+            | Self::Refs { .. }
+            | Self::Stashes { .. }
             | Self::Upstream { .. }
             | Self::Branches { .. }
             | Self::Logs { .. }
@@ -1197,7 +1205,7 @@ impl Engine {
             repository: repository.clone(),
         };
         match self.run(job, stop)? {
-            (Answer::Refs(refs), files) if files.is_empty() => Ok(refs),
+            (Answer::Refs(refs), files) if files.is_empty() => checked_refs(refs),
             _ => Err(mismatched()),
         }
     }
@@ -1233,6 +1241,7 @@ impl Engine {
         };
         match self.run(job, stop)? {
             (Answer::Branches { read, learned }, files) if files.is_empty() => {
+                let read = checked_branches(read)?;
                 remember(&repository.common_dir, learned)?;
                 Ok(read)
             }
@@ -1250,7 +1259,7 @@ impl Engine {
             repository: repository.clone(),
         };
         match self.run(job, stop)? {
-            (Answer::Stashes(stashes), files) if files.is_empty() => Ok(stashes),
+            (Answer::Stashes(stashes), files) if files.is_empty() => checked_stashes(stashes),
             _ => Err(mismatched()),
         }
     }
@@ -1292,7 +1301,9 @@ impl Engine {
             cap,
         };
         match self.run_within(job, within, stop, &|| ())? {
-            (Answer::Diverged(diverged), files) if files.is_empty() => Ok(diverged),
+            (Answer::Diverged(diverged), files) if files.is_empty() => {
+                checked_diverged(diverged, cap)
+            }
             _ => Err(mismatched()),
         }
     }
@@ -1310,7 +1321,7 @@ impl Engine {
             limit,
         };
         match self.run(job, stop)? {
-            (Answer::MentionLog(log), files) if files.is_empty() => Ok(log),
+            (Answer::MentionLog(log), files) if files.is_empty() => checked_log(log, limit),
             _ => Err(mismatched()),
         }
     }
@@ -1328,7 +1339,7 @@ impl Engine {
             revision: revision.to_owned(),
         };
         match self.run(job, stop)? {
-            (Answer::Mention(detail), files) if files.is_empty() => Ok(detail),
+            (Answer::Mention(detail), files) if files.is_empty() => checked_mention(detail),
             _ => Err(mismatched()),
         }
     }
@@ -1456,6 +1467,121 @@ fn mismatched() -> ScmError {
 
 fn malformed() -> ScmError {
     ScmError::Read(MALFORMED.to_owned())
+}
+
+/// `answer` when it `holds` together, else refused as malformed.
+fn held<T>(answer: T, holds: bool) -> Result<T, ScmError> {
+    holds.then_some(answer).ok_or_else(malformed)
+}
+
+/// `stashes` once they are no more than one answer lists, each at its place in the stash.
+fn checked_stashes(stashes: Vec<Stash>) -> Result<Vec<Stash>, ScmError> {
+    let holds = stashes.len() <= MAX_LISTED_STASHES
+        && stashes
+            .iter()
+            .enumerate()
+            .all(|(at, stash)| stash.index == at);
+    held(stashes, holds)
+}
+
+/// `diverged` once neither of its counts goes past `cap`.
+fn checked_diverged(diverged: Option<Diverged>, cap: usize) -> Result<Option<Diverged>, ScmError> {
+    let holds = diverged
+        .as_ref()
+        .is_none_or(|apart| apart.ahead <= cap && apart.behind <= cap);
+    held(diverged, holds)
+}
+
+/// `detail` once it lists no more files than a mention shows.
+fn checked_mention(detail: CommitDetail) -> Result<CommitDetail, ScmError> {
+    let holds = detail.files.len() <= COMMIT_FILES;
+    held(detail, holds)
+}
+
+/// `log` once it holds no more than the `limit` commits asked for.
+fn checked_log(log: Vec<CommitSummary>, limit: usize) -> Result<Vec<CommitSummary>, ScmError> {
+    let holds = log.len() <= limit;
+    held(log, holds)
+}
+
+/// `refs` once they list no more names than one answer holds.
+fn checked_refs(refs: Refs) -> Result<Refs, ScmError> {
+    let listed = refs.branches.len() + refs.remotes.len() + refs.tags.len();
+    held(refs, listed <= MAX_LISTED_REFS)
+}
+
+/// `read` once its refs and branches are no more than one answer holds, and each count of
+/// commits apart stops where [`MAX_DIVERGENCE`] says.
+fn checked_branches(read: BranchesRead) -> Result<BranchesRead, ScmError> {
+    let counted = |ahead: usize| ahead <= MAX_DIVERGENCE + 1;
+    let holds = read.states.branches.len() <= MAX_LISTED_REFS
+        && read.states.branches.iter().all(|state| {
+            state
+                .upstream
+                .as_ref()
+                .is_none_or(|apart| counted(apart.ahead) && counted(apart.behind))
+                && match state.base {
+                    Some(BaseState::Unmerged { ahead }) => counted(ahead),
+                    _ => true,
+                }
+        });
+    let read = held(read, holds)?;
+    Ok(BranchesRead {
+        refs: checked_refs(read.refs)?,
+        ..read
+    })
+}
+
+/// `refs` cut to [`MAX_LISTED_REFS`] names that take at most [`MAX_REFS_BYTES`] of JSON:
+/// branches first, then remote branches, then tags.
+fn listed_refs(mut refs: Refs) -> Refs {
+    let mut room = Room::new();
+    for list in [&mut refs.branches, &mut refs.remotes, &mut refs.tags] {
+        let fitting = room.take(list);
+        refs.truncated |= fitting < list.len();
+        list.truncate(fitting);
+    }
+    refs
+}
+
+/// `states` with their branches cut as [`listed_refs`] cuts names.
+fn listed_states(mut states: BranchStates) -> BranchStates {
+    let fitting = Room::new().take(&states.branches);
+    states.truncated = fitting < states.branches.len();
+    states.branches.truncate(fitting);
+    states
+}
+
+/// What is left of one answer's room for listed names.
+struct Room {
+    names: usize,
+    bytes: usize,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            names: MAX_LISTED_REFS,
+            bytes: MAX_REFS_BYTES,
+        }
+    }
+
+    /// How many of `listed`, from the first, fit what is left, which they then take. Once one
+    /// does not fit, nothing later does.
+    fn take<T: Serialize>(&mut self, listed: &[T]) -> usize {
+        listed
+            .iter()
+            .take_while(|item| {
+                let bytes = json_bytes(*item);
+                let fits = self.names > 0 && bytes <= self.bytes;
+                match fits {
+                    true => (self.names, self.bytes) = (self.names - 1, self.bytes - bytes),
+                    false => self.names = 0,
+                }
+                fits
+            })
+            .count()
+    }
 }
 
 /// `page` once it holds at most `limit` commits from `offset`, goes on past them when it says it
@@ -1637,7 +1763,10 @@ fn answer(job: Job) -> Response {
             Answer::Graph(repository.repo()?.graph(&source, offset, limit)?),
             Vec::new(),
         )),
-        Job::Refs { repository } => Ok((Answer::Refs(repository.repo()?.refs()?), Vec::new())),
+        Job::Refs { repository } => Ok((
+            Answer::Refs(listed_refs(repository.repo()?.refs()?)),
+            Vec::new(),
+        )),
         Job::Upstream { repository } => {
             Ok((Answer::Upstream(repository.repo()?.upstream()?), Vec::new()))
         }
@@ -1645,14 +1774,19 @@ fn answer(job: Job) -> Response {
             let repo = repository.repo()?;
             let (states, learned) = repo.branch_states_knowing(known)?;
             let read = BranchesRead {
-                refs: repo.refs()?,
+                refs: listed_refs(repo.refs()?),
                 upstream: repo.upstream()?,
-                states,
+                states: listed_states(states),
             };
             Ok((Answer::Branches { read, learned }, Vec::new()))
         }
         Job::Stashes { repository } => {
-            Ok((Answer::Stashes(repository.repo()?.stashes()?), Vec::new()))
+            let mut stashes = repository.repo()?.stashes()?;
+            stashes.truncate(MAX_LISTED_STASHES);
+            for stash in &mut stashes {
+                shorten(&mut stash.message, MAX_PAGE_LINE_BYTES, LINE_CUT);
+            }
+            Ok((Answer::Stashes(stashes), Vec::new()))
         }
         Job::Logs {
             repositories,
@@ -1765,7 +1899,10 @@ mod tests {
     use super::*;
     use crate::fs::tree::GitMark;
     use crate::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
-    use crate::scm::repo::{HistoryCommit, HistoryPage};
+    use crate::scm::repo::{
+        BranchState, CommitFile, Divergence, HistoryCommit, HistoryPage, RefKind, RefTarget,
+    };
+    use caudra_workspace::ScmChangeKind;
 
     const TIP: &[u8] = b"tip";
     const SMALL_BASE: u64 = 1024;
@@ -1934,6 +2071,7 @@ mod tests {
     #[test_case(|page| page.layout.rows[0].column = 1, GRAPH_PAGE_LIMIT ; "a_node_past_the_widest_row")]
     #[test_case(|page| { page.layout.max_lanes = MAX_GRAPH_LANES + 1 }, GRAPH_PAGE_LIMIT ; "more_lanes_than_a_walk_reaches")]
     #[test_case(|page| page.layout.rows[1].output.push(lane(OTHER)), GRAPH_PAGE_LIMIT ; "a_row_wider_than_the_page_says")]
+    #[test_case(|page| page.layout.rows[1].input.push(lane(OTHER)), GRAPH_PAGE_LIMIT ; "a_row_coming_in_wider_than_the_page_says")]
     #[test_case(|page| page.layout.rows[1].id = Some(OTHER.to_owned()), GRAPH_PAGE_LIMIT ; "a_row_for_another_commit")]
     #[test_case(|page| { page.layout.rows.pop(); }, GRAPH_PAGE_LIMIT ; "a_commit_without_a_row")]
     #[test_case(|page| page.layout.rows.extend((0..=MARKER_ROWS).map(|_| GraphRow { id: None, kind: RowKind::Incoming, ..row(FIRST, SECOND) })), GRAPH_PAGE_LIMIT ; "more_rows_than_commits_and_markers")]
@@ -1944,5 +2082,186 @@ mod tests {
             checked_page(page, OFFSET, limit),
             Err(ScmError::Read(why)) if why == MALFORMED
         ));
+    }
+
+    fn target(name: String) -> RefTarget {
+        RefTarget {
+            name,
+            target: FIRST.to_owned(),
+        }
+    }
+
+    fn names(count: usize) -> Vec<RefTarget> {
+        (0..count).map(|index| target(index.to_string())).collect()
+    }
+
+    fn state(upstream: usize, ahead: usize) -> BranchState {
+        BranchState {
+            name: String::new(),
+            kind: RefKind::Branch,
+            upstream: Some(Divergence {
+                name: String::new(),
+                ahead: upstream,
+                behind: upstream,
+            }),
+            base: Some(BaseState::Unmerged { ahead }),
+        }
+    }
+
+    fn branches(states: Vec<BranchState>, refs: usize) -> BranchesRead {
+        BranchesRead {
+            refs: Refs {
+                branches: names(refs),
+                ..Refs::default()
+            },
+            upstream: None,
+            states: BranchStates {
+                default: None,
+                branches: states,
+                truncated: false,
+            },
+        }
+    }
+
+    fn stash(index: usize) -> Stash {
+        Stash {
+            index,
+            id: FIRST.to_owned(),
+            message: String::new(),
+            branch: None,
+            committed: 0,
+        }
+    }
+
+    /// Once the remote branches fill the answer, no tag is listed after them.
+    #[test]
+    fn refs_past_the_most_one_answer_lists_are_cut_in_order() {
+        let refs = listed_refs(Refs {
+            branches: names(2),
+            remotes: names(MAX_LISTED_REFS),
+            tags: names(1),
+            ..Refs::default()
+        });
+        assert!(refs.truncated);
+        assert_eq!(
+            (refs.branches.len(), refs.remotes.len(), refs.tags.len()),
+            (2, MAX_LISTED_REFS - 2, 0)
+        );
+    }
+
+    /// Once a name does not fit, no shorter one after it is listed in its place.
+    #[test]
+    fn refs_past_the_bytes_one_answer_holds_are_cut() {
+        let long = target("r".repeat(MAX_REFS_BYTES / 2));
+        let refs = listed_refs(Refs {
+            branches: vec![long.clone(), long],
+            tags: names(1),
+            ..Refs::default()
+        });
+        assert!(refs.truncated);
+        assert_eq!((refs.branches.len(), refs.tags.len()), (1, 0));
+    }
+
+    #[test]
+    fn refs_that_fit_are_listed_whole() {
+        let refs = listed_refs(Refs {
+            branches: names(3),
+            tags: names(3),
+            ..Refs::default()
+        });
+        assert!(!refs.truncated);
+        assert_eq!(refs.tags.len(), 3);
+    }
+
+    #[test]
+    fn branches_past_the_most_one_answer_lists_are_cut() {
+        let states = listed_states(BranchStates {
+            branches: vec![state(0, 0); MAX_LISTED_REFS + 1],
+            ..BranchStates::default()
+        });
+        assert!(states.truncated);
+        assert_eq!(states.branches.len(), MAX_LISTED_REFS);
+    }
+
+    #[test]
+    fn answers_within_their_bounds_are_taken() {
+        let counted = MAX_DIVERGENCE + 1;
+        assert!(
+            checked_refs(Refs {
+                branches: names(MAX_LISTED_REFS),
+                ..Refs::default()
+            })
+            .is_ok()
+        );
+        assert!(checked_branches(branches(vec![state(counted, counted)], MAX_LISTED_REFS)).is_ok());
+        assert!(checked_stashes((0..MAX_LISTED_STASHES).map(stash).collect()).is_ok());
+        assert!(checked_diverged(Some(apart(ASKED)), ASKED).is_ok());
+        assert!(checked_mention(detail_listing(COMMIT_FILES)).is_ok());
+        assert!(checked_log(logged(ASKED), ASKED).is_ok());
+    }
+
+    fn logged(count: usize) -> Vec<CommitSummary> {
+        let summary = CommitSummary {
+            id: FIRST.to_owned(),
+            subject: String::new(),
+            author: String::new(),
+            committed_unix_seconds: 0,
+        };
+        vec![summary; count]
+    }
+
+    const ASKED: usize = 10;
+
+    fn detail_listing(files: usize) -> CommitDetail {
+        CommitDetail {
+            id: FIRST.to_owned(),
+            parents: Vec::new(),
+            author_name: String::new(),
+            author_email: String::new(),
+            committed_unix_seconds: 0,
+            subject: String::new(),
+            body: String::new(),
+            files: vec![
+                CommitFile {
+                    path: String::new(),
+                    change: ScmChangeKind::Modified,
+                };
+                files
+            ],
+            files_truncated: false,
+        }
+    }
+
+    fn apart(count: usize) -> Diverged {
+        Diverged {
+            head: FIRST.to_owned(),
+            base: SECOND.to_owned(),
+            ahead: count,
+            behind: 0,
+        }
+    }
+
+    #[test_case(|| checked_refs(Refs { tags: names(MAX_LISTED_REFS + 1), ..Refs::default() }).map(drop) ; "more_refs_than_one_answer_lists")]
+    #[test_case(|| checked_branches(branches(Vec::new(), MAX_LISTED_REFS + 1)).map(drop) ; "branches_listing_more_refs_than_one_answer_lists")]
+    #[test_case(|| checked_branches(branches(vec![state(0, 0); MAX_LISTED_REFS + 1], 0)).map(drop) ; "more_branch_states_than_one_answer_lists")]
+    #[test_case(|| checked_branches(branches(vec![state(MAX_DIVERGENCE + 2, 0)], 0)).map(drop) ; "a_branch_further_from_its_upstream_than_counted")]
+    #[test_case(|| checked_branches(branches(vec![state(0, MAX_DIVERGENCE + 2)], 0)).map(drop) ; "a_branch_further_from_the_default_than_counted")]
+    #[test_case(|| checked_branches(branches(vec![BranchState { upstream: Some(Divergence { name: String::new(), ahead: 0, behind: MAX_DIVERGENCE + 2 }), ..state(0, 0) }], 0)).map(drop) ; "a_branch_further_behind_its_upstream_than_counted")]
+    #[test_case(|| checked_stashes((0..=MAX_LISTED_STASHES).map(stash).collect()).map(drop) ; "more_stashes_than_one_answer_lists")]
+    #[test_case(|| checked_stashes(vec![stash(0), stash(2)]).map(drop) ; "a_stash_out_of_its_place")]
+    #[test_case(|| checked_diverged(Some(apart(ASKED + 1)), ASKED).map(drop) ; "a_divergence_counted_past_its_cap")]
+    #[test_case(|| checked_mention(detail_listing(COMMIT_FILES + 1)).map(drop) ; "a_mention_listing_more_files_than_it_shows")]
+    #[test_case(|| checked_log(logged(ASKED + 1), ASKED).map(drop) ; "a_mention_log_longer_than_asked")]
+    fn an_answer_past_its_bounds_is_refused(checked: fn() -> Result<(), ScmError>) {
+        assert!(matches!(checked(), Err(ScmError::Read(why)) if why == MALFORMED));
+    }
+
+    /// Listing every ref or stash entry walks files a repository can hold without bound, so it
+    /// waits for a place past the one kept for reads a person waits on.
+    #[test_case(|repository| Job::Refs { repository } ; "refs")]
+    #[test_case(|repository| Job::Stashes { repository } ; "stashes")]
+    fn a_listing_never_takes_the_place_kept_for_a_person(job: fn(Checked) -> Job) {
+        let (_dir, repo, _) = repository();
+        assert_eq!(job(Checked::worktree(&repo).unwrap()).class(), Class::Walk);
     }
 }

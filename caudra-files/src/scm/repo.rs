@@ -98,7 +98,7 @@ pub const HISTORY_PAGE_LIMIT: usize = 500;
 /// many lanes still fits the git engine's answer. The next page goes on where it stopped.
 pub(in crate::scm) const MAX_GRAPH_PAGE_BYTES: usize = 12 * MIB;
 /// The most bytes of a commit's subject, author or email a history page carries.
-const MAX_PAGE_LINE_BYTES: usize = 4 * 1024;
+pub(in crate::scm) const MAX_PAGE_LINE_BYTES: usize = 4 * 1024;
 /// The most bytes of a commit's body a history page carries.
 const MAX_PAGE_BODY_BYTES: usize = 64 * 1024;
 /// What ends a subject, author or email a history page cut short.
@@ -420,6 +420,9 @@ pub struct Refs {
     /// The checked-out branch, also before its first commit; `None` when
     /// `HEAD` is detached.
     pub current: Option<String>,
+    /// Set when the lists leave names out, as a repository with more refs than one answer holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// Every branch and remote branch beside the branch it tracks and beside the
@@ -430,6 +433,9 @@ pub struct BranchStates {
     /// nothing names one and neither `main` nor `master` exists.
     pub default: Option<RefTarget>,
     pub branches: Vec<BranchState>,
+    /// Set when `branches` leaves some out, as a repository with more than one answer holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1559,6 +1565,7 @@ fn states_of(mut repo: Repository, key: PathBuf) -> Result<BranchStates, ScmErro
             target: id.to_string(),
         }),
         branches,
+        truncated: false,
     })
 }
 
@@ -1728,7 +1735,7 @@ fn shortened(mut commit: Commit) -> Commit {
 }
 
 /// Cuts `text` to at most `max` bytes at a character boundary, `marker` taking the last of them.
-fn shorten(text: &mut String, max: usize, marker: &str) {
+pub(in crate::scm) fn shorten(text: &mut String, max: usize, marker: &str) {
     if text.len() > max {
         text.truncate(text.floor_char_boundary(max - marker.len()));
         text.push_str(marker);
@@ -2695,8 +2702,8 @@ mod tests {
         Apart, BODY_CUT, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison,
         ConflictKind, DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, LINE_CUT, LineStats,
         MAX_FILE_BYTES, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_BODY_BYTES, MAX_PAGE_LINE_BYTES,
-        MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, json_bytes,
-        lane_name, mirrored, split_remote_branch,
+        MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, fitting, json_bytes,
+        lane_name, mirrored, shorten, split_remote_branch,
     };
     use crate::scm::engine::Engine;
     use crate::scm::graph::RowKind;
@@ -3432,6 +3439,28 @@ mod tests {
         assert_eq!(first.history.next, Some(shown));
         assert_eq!(shown + rest.history.commits.len(), made + 1);
         assert!(json_bytes(&first.history.commits) <= MAX_GRAPH_PAGE_BYTES);
+    }
+
+    #[test_case(0, 1 ; "a_commit_past_the_budget_still_shows")]
+    #[test_case(2, 2 ; "as_many_as_fit")]
+    #[test_case(3, 3 ; "all_that_fit")]
+    fn a_page_holds_the_commits_its_budget_fits(budget_commits: usize, fit: usize) {
+        let (_tmp, repo) = repository();
+        let page = repo.graph(&HistorySource::Auto, 0, PAGE).unwrap();
+        let commits = vec![page.history.commits[0].clone(); 3];
+        let budget = budget_commits * json_bytes(&commits[0]);
+
+        assert_eq!(fitting(&commits, &[], budget), fit);
+    }
+
+    #[test]
+    fn a_message_is_cut_between_characters() {
+        let mut text = "é".repeat(MAX_PAGE_LINE_BYTES);
+
+        shorten(&mut text, MAX_PAGE_LINE_BYTES, LINE_CUT);
+
+        assert!(text.len() <= MAX_PAGE_LINE_BYTES, "{}", text.len());
+        assert!(text.ends_with(LINE_CUT));
     }
 
     #[test]
