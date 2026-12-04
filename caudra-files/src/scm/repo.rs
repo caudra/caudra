@@ -139,7 +139,7 @@ pub const MAX_DIVERGENCE: usize = 1_000;
 /// so an unrelated or long-diverged branch costs a bounded walk.
 const COMPARE_BUDGET: usize = 20_000;
 /// How many compared pairs of commits stay remembered across calls.
-const MAX_REMEMBERED_COMPARISONS: usize = 4_096;
+pub(super) const MAX_REMEMBERED_COMPARISONS: usize = 4_096;
 /// The folder of the common git directory that holds each linked worktree's.
 const LINKED_WORKTREES: &str = "worktrees";
 /// The commits [`Repo::branch_states`] keeps decoded while it walks from one
@@ -2102,7 +2102,7 @@ fn default_branch(repo: &Repository) -> Option<(String, ObjectId)> {
 /// What two commits each reach that the other does not, and whether they
 /// share any history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Apart {
+pub(super) struct Apart {
     left: usize,
     right: usize,
     shared: bool,
@@ -2151,9 +2151,9 @@ static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
 /// A comparison of two commits, by id, as [`Repo::branch_states`] remembers it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct KnownApart {
-    left: String,
-    right: String,
-    apart: Option<Apart>,
+    pub(super) left: String,
+    pub(super) right: String,
+    pub(super) apart: Option<Apart>,
 }
 
 /// The comparisons remembered of the repository `key` names.
@@ -2171,19 +2171,24 @@ pub(super) fn remembered(key: &Path) -> Vec<KnownApart> {
         .collect()
 }
 
-/// Remembers `known` as comparisons of the repository `key` names.
+/// Remembers `known` as comparisons of the repository `key` names, all of them or, when one does
+/// not name two commits, none.
 pub(super) fn remember(key: &Path, known: Vec<KnownApart>) -> Result<(), ScmError> {
+    let id = |hex: &str| ObjectId::from_hex(hex.as_bytes()).map_err(read_error);
+    let pairs = known
+        .into_iter()
+        .map(|pair| {
+            Ok((
+                (key.to_owned(), id(&pair.left)?, id(&pair.right)?),
+                pair.apart,
+            ))
+        })
+        .collect::<Result<Vec<_>, ScmError>>()?;
     let mut remembered = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
-    for pair in known {
-        if remembered.len() >= MAX_REMEMBERED_COMPARISONS {
-            remembered.clear();
-        }
-        let id = |hex: &str| ObjectId::from_hex(hex.as_bytes()).map_err(read_error);
-        remembered.insert(
-            (key.to_owned(), id(&pair.left)?, id(&pair.right)?),
-            pair.apart,
-        );
+    if remembered.len().saturating_add(pairs.len()) > MAX_REMEMBERED_COMPARISONS {
+        remembered.clear();
     }
+    remembered.extend(pairs);
     Ok(())
 }
 
@@ -2700,10 +2705,11 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 mod tests {
     use super::{
         Apart, BODY_CUT, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison,
-        ConflictKind, DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, LINE_CUT, LineStats,
-        MAX_FILE_BYTES, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_BODY_BYTES, MAX_PAGE_LINE_BYTES,
-        MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, fitting, json_bytes,
-        lane_name, mirrored, shorten, split_remote_branch,
+        ConflictKind, DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, KnownApart, LINE_CUT,
+        LineStats, MAX_FILE_BYTES, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_BODY_BYTES, MAX_PAGE_LINE_BYTES,
+        MAX_REMEMBERED_COMPARISONS, MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError,
+        Upstream, fitting, json_bytes, lane_name, mirrored, remember, remembered, shorten,
+        split_remote_branch,
     };
     use crate::scm::engine::Engine;
     use crate::scm::graph::RowKind;
@@ -2726,6 +2732,7 @@ mod tests {
     /// reading it whole fails while its header still reads.
     const UNREADABLE_BLOB: &str = "0123456789abcdef0123456789abcdef01234567";
     const NOT_LISTED: &str = "the change the test made is not in the status";
+    const REMEMBERING: &str = "remembering";
     const ADDED_FILE: &str = "added.txt";
     const MOVED_FROM: &str = "original.txt";
     const MOVED_TO: &str = "a-moved.txt";
@@ -3451,6 +3458,51 @@ mod tests {
         let budget = budget_commits * json_bytes(&commits[0]);
 
         assert_eq!(fitting(&commits, &[], budget), fit);
+    }
+
+    /// Comparisons handed back with one that names no commit are none of them remembered, and
+    /// what was remembered before stays.
+    #[test]
+    fn comparisons_naming_no_commit_are_not_remembered() {
+        let key = Path::new(REMEMBERING);
+        let pair = |left: &str| KnownApart {
+            left: left.to_owned(),
+            right: UNREADABLE_BLOB.to_owned(),
+            apart: None,
+        };
+        let kept = pair(UNREADABLE_BLOB);
+        remember(key, vec![kept.clone()]).unwrap();
+
+        let refused = remember(
+            key,
+            vec![pair(&"a".repeat(UNREADABLE_BLOB.len())), pair(NOT_LISTED)],
+        );
+
+        assert!(refused.is_err());
+        assert_eq!(remembered(key), [kept]);
+    }
+
+    /// A comparison that would take what is remembered past its most replaces all of it, and one
+    /// that fits joins it.
+    #[test_case(MAX_REMEMBERED_COMPARISONS - 1, MAX_REMEMBERED_COMPARISONS - 1 ; "one_that_fits")]
+    #[test_case(MAX_REMEMBERED_COMPARISONS, 0 ; "one_past_the_most")]
+    fn remembering_past_the_most_starts_over(held: usize, kept: usize) {
+        let pairs = |count: usize| -> Vec<KnownApart> {
+            (0..count)
+                .map(|index| KnownApart {
+                    left: format!("{index:0width$x}", width = UNREADABLE_BLOB.len()),
+                    right: UNREADABLE_BLOB.to_owned(),
+                    apart: None,
+                })
+                .collect()
+        };
+        let (full, other) = (Path::new(REMEMBERING), Path::new(NOT_LISTED));
+        remember(full, pairs(held)).unwrap();
+
+        remember(other, pairs(1)).unwrap();
+
+        assert_eq!(remembered(full).len(), kept);
+        assert_eq!(remembered(other).len(), 1);
     }
 
     #[test]

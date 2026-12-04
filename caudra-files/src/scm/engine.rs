@@ -38,10 +38,11 @@ use super::repo::{
     BaseState, BlobSides, BranchStates, COMMIT_FILES, Change, Commit, CommitDetail, CommitFiles,
     CommitSummary, CompareRequest, Compared, ConflictKind, ConflictLabels, ConflictSides,
     ConflictStages, Diverged, FileLog, GraphPage, HISTORY_WALK_LIMIT, HistorySource, KnownApart,
-    LINE_CUT, MAX_DIVERGENCE, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_LINE_BYTES, Mergeability, Operation,
-    Ref, Refs, Repo, Resolved, RevisionReader, ScmError, SideAt, Stash, Template, TemplatePaths,
-    Upstream, bounded_blob, detail_of, diverged_of, file_log_in, json_bytes, log_of,
-    object_sources_of, read_error, remember, remembered, shorten,
+    LINE_CUT, MAX_DIVERGENCE, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_LINE_BYTES,
+    MAX_REMEMBERED_COMPARISONS, Mergeability, Operation, Ref, Refs, Repo, Resolved, RevisionReader,
+    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream, bounded_blob, detail_of,
+    diverged_of, file_log_in, json_bytes, log_of, object_sources_of, read_error, remember,
+    remembered, shorten,
 };
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use flights::Flights;
@@ -1142,7 +1143,7 @@ impl Engine {
             move |stop, begun| match engine.run_begun(
                 Job::Status { repository: asked },
                 stop,
-                begun,
+                &|_| begun(),
             )? {
                 (Answer::Status(read), files) if files.is_empty() => Ok(read),
                 _ => Err(mismatched()),
@@ -1228,8 +1229,8 @@ impl Engine {
 
     /// The refs of `repository`, the branch the checked-out one tracks, and where each branch
     /// stands, as [`Repo::branch_states`] reads them, under a walk's limits. The comparisons of
-    /// earlier calls for any worktree of the same repository are handed to the engine, and those it makes
-    /// remembered here.
+    /// earlier calls for any worktree of the same repository are handed to the engine once the
+    /// job holds its place, and those it makes remembered here.
     pub fn branches(
         &self,
         repository: &Checked,
@@ -1237,12 +1238,17 @@ impl Engine {
     ) -> Result<BranchesRead, ScmError> {
         let job = Job::Branches {
             repository: repository.clone(),
-            known: remembered(&repository.common_dir),
+            known: Vec::new(),
         };
-        match self.run(job, stop)? {
+        let handed = |job: &mut Job| {
+            if let Job::Branches { known, .. } = job {
+                *known = remembered(&repository.common_dir);
+            }
+        };
+        match self.run_begun(job, stop, &handed)? {
             (Answer::Branches { read, learned }, files) if files.is_empty() => {
                 let read = checked_branches(read)?;
-                remember(&repository.common_dir, learned)?;
+                remember(&repository.common_dir, checked_learned(learned)?)?;
                 Ok(read)
             }
             _ => Err(mismatched()),
@@ -1300,7 +1306,7 @@ impl Engine {
             reference: reference.to_owned(),
             cap,
         };
-        match self.run_within(job, within, stop, &|| ())? {
+        match self.run_within(job, within, stop, &|_| ())? {
             (Answer::Diverged(diverged), files) if files.is_empty() => {
                 checked_diverged(diverged, cap)
             }
@@ -1360,7 +1366,7 @@ impl Engine {
         within: Duration,
         stop: &dyn Fn() -> bool,
     ) -> Result<(), ScmError> {
-        self.run_within(Job::Spin(class), within, stop, &|| ())
+        self.run_within(Job::Spin(class), within, stop, &|_| ())
             .map(|_| ())
     }
 
@@ -1402,21 +1408,22 @@ impl Engine {
     /// Runs `job` once a place for its class is free, ending a child process that runs it once
     /// `stop` answers true.
     fn run(&self, job: Job, stop: &dyn Fn() -> bool) -> Response {
-        self.run_begun(job, stop, &|| ())
+        self.run_begun(job, stop, &|_| ())
     }
 
-    /// [`Self::run`], calling `begun` once the job took its place, just before it starts.
-    fn run_begun(&self, job: Job, stop: &dyn Fn() -> bool, begun: &dyn Fn()) -> Response {
+    /// [`Self::run`], handing the job to `begun` once it took its place, just before it starts,
+    /// so what it carries is read while it holds the place.
+    fn run_begun(&self, job: Job, stop: &dyn Fn() -> bool, begun: &dyn Fn(&mut Job)) -> Response {
         self.run_within(job, Duration::MAX, stop, begun)
     }
 
     /// [`Self::run_begun`], its wait for a place and its run together no longer than `within`.
     fn run_within(
         &self,
-        job: Job,
+        mut job: Job,
         within: Duration,
         stop: &dyn Fn() -> bool,
-        begun: &dyn Fn(),
+        begun: &dyn Fn(&mut Job),
     ) -> Response {
         let deadline = Instant::now().checked_add(within);
         let class = job.class();
@@ -1424,7 +1431,7 @@ impl Engine {
             Self::Own => (lifted(process::own_command::<Git>()?), class.limits()),
             #[cfg(debug_assertions)]
             Self::InProcess => {
-                begun();
+                begun(&mut job);
                 return answer(job);
             }
             #[cfg(debug_assertions)]
@@ -1451,7 +1458,7 @@ impl Engine {
             }),
             ..limits
         };
-        begun();
+        begun(&mut job);
         process::held_with::<Git>(at_root(command), &limits, job, &[], stop)
     }
 }
@@ -1518,6 +1525,12 @@ fn checked_diverged(diverged: Option<Diverged>, cap: usize) -> Result<Option<Div
 fn checked_mention(detail: CommitDetail) -> Result<CommitDetail, ScmError> {
     let holds = detail.files.len() <= COMMIT_FILES;
     held(detail, holds)
+}
+
+/// `learned` once it holds no more comparisons than are remembered at once.
+fn checked_learned(learned: Vec<KnownApart>) -> Result<Vec<KnownApart>, ScmError> {
+    let holds = learned.len() <= MAX_REMEMBERED_COMPARISONS;
+    held(learned, holds)
 }
 
 /// `log` once it holds no more than the `limit` commits asked for.
@@ -2220,6 +2233,16 @@ mod tests {
         assert!(checked_diverged(Some(apart(ASKED)), ASKED).is_ok());
         assert!(checked_mention(detail_listing(COMMIT_FILES)).is_ok());
         assert!(checked_log(logged(ASKED), ASKED).is_ok());
+        assert!(checked_learned(learned(MAX_REMEMBERED_COMPARISONS)).is_ok());
+    }
+
+    fn learned(count: usize) -> Vec<KnownApart> {
+        let pair = KnownApart {
+            left: FIRST.to_owned(),
+            right: SECOND.to_owned(),
+            apart: None,
+        };
+        vec![pair; count]
     }
 
     fn logged(count: usize) -> Vec<CommitSummary> {
@@ -2274,6 +2297,7 @@ mod tests {
     #[test_case(|| checked_diverged(Some(apart(ASKED + 1)), ASKED).map(drop) ; "a_divergence_counted_past_its_cap")]
     #[test_case(|| checked_mention(detail_listing(COMMIT_FILES + 1)).map(drop) ; "a_mention_listing_more_files_than_it_shows")]
     #[test_case(|| checked_log(logged(ASKED + 1), ASKED).map(drop) ; "a_mention_log_longer_than_asked")]
+    #[test_case(|| checked_learned(learned(MAX_REMEMBERED_COMPARISONS + 1)).map(drop) ; "more_comparisons_learned_than_are_remembered")]
     fn an_answer_past_its_bounds_is_refused(checked: fn() -> Result<(), ScmError>) {
         assert!(matches!(checked(), Err(ScmError::Read(why)) if why == MALFORMED));
     }
