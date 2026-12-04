@@ -145,6 +145,17 @@ const OURS_TEXT: &str = "x\nb\n";
 const THEIRS_TEXT: &str = "y\nb\n";
 const OUR_LINE: &str = "o\n";
 const THEIR_LINE: &str = "t\n";
+/// The `caudra` binary whose engine [`measure_the_engine_latency`] times.
+const MEASURED_BINARY: &str = "CAUDRA_MEASURED_BINARY";
+/// The repository whose status [`measure_the_engine_latency`] times.
+const MEASURED_REPOSITORY: &str = "CAUDRA_MEASURED_REPOSITORY";
+const NOOP_RUNS: usize = 200;
+const STATUS_RUNS: usize = 100;
+const MEASURE_WARMUP: usize = 5;
+const MILLIS_PER_SECOND: f64 = 1000.0;
+const PERCENT: usize = 100;
+const MEDIAN: usize = 50;
+const P95: usize = 95;
 const SIGNATURES: &str =
     "author A <a@caudra.invalid> 0 +0000\ncommitter A <a@caudra.invalid> 0 +0000";
 
@@ -585,6 +596,69 @@ fn a_status_flood_never_keeps_a_diff_waiting() {
     for status in statuses {
         assert!(matches!(status, Err(ScmError::Busy)), "{status:?}");
     }
+}
+
+/// The milliseconds `runs` calls of `run` each took, after [`MEASURE_WARMUP`] untimed ones.
+fn timed(runs: usize, mut run: impl FnMut()) -> Vec<f64> {
+    for _ in 0..MEASURE_WARMUP {
+        run();
+    }
+    (0..runs)
+        .map(|_| {
+            let started = Instant::now();
+            run();
+            started.elapsed().as_secs_f64() * MILLIS_PER_SECOND
+        })
+        .collect()
+}
+
+/// Prints the median, the 95th percentile and the extremes of `ms`.
+fn report(label: &str, mut ms: Vec<f64>) {
+    ms.sort_by(f64::total_cmp);
+    let at = |percent: usize| ms[(ms.len() * percent / PERCENT).min(ms.len() - 1)];
+    println!(
+        "| {label} | {} | {:.1} | {:.1} | {:.1} | {:.1} |",
+        ms.len(),
+        at(MEDIAN),
+        at(P95),
+        ms[0],
+        ms[ms.len() - 1]
+    );
+}
+
+/// Times a job that does nothing, and the workbench's status of a repository read in the
+/// engine against the same reads in this process. The engine is the `caudra` binary
+/// [`MEASURED_BINARY`] names, else this build's; the repository is the one
+/// [`MEASURED_REPOSITORY`] names, else this checkout. Run it with
+/// `CAUDRA_MEASURED_BINARY=$PWD/target/release/caudra cargo nextest run -p caudra --test git_engine --run-ignored only --no-capture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_the_engine_latency() {
+    let binary = env::var(MEASURED_BINARY).unwrap_or_else(|_| BINARY.to_owned());
+    let root = env::var(MEASURED_REPOSITORY).unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").into());
+    let engine = Engine::Binary(PathBuf::from(binary), INTERACTIVE_LIMITS);
+    let repo = Repo::discover(Path::new(&root)).unwrap();
+    let checked = Checked::worktree(&repo).unwrap();
+    println!(
+        "{} changes | runs | p50 ms | p95 ms | min ms | max ms |",
+        repo.status().unwrap().len()
+    );
+    report("no-op job", timed(NOOP_RUNS, || engine.noop().unwrap()));
+    report(
+        "status in the engine",
+        timed(STATUS_RUNS, || {
+            drop(engine.status(&checked, &never).unwrap())
+        }),
+    );
+    report(
+        "status in this process",
+        timed(STATUS_RUNS, || {
+            repo.status().unwrap();
+            repo.head_label();
+            repo.web_remote().unwrap();
+            repo.operation().unwrap();
+        }),
+    );
 }
 
 /// A repository whose `HEAD` is a commit of an empty tree, and that commit's id.

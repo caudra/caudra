@@ -8630,6 +8630,91 @@ mod tests {
         assert!(title.contains(STAGED), "{DIFF_NOT_LANDED}");
     }
 
+    /// The time from a key on the Source Control pane to the diff it opens. The engine is the
+    /// `caudra` binary a test names, which only debug builds can.
+    #[cfg(debug_assertions)]
+    mod measure {
+        use std::env;
+
+        use caudra_files::scm::engine::{INTERACTIVE_LIMITS, start_from};
+
+        use super::*;
+
+        const MEASURED_BINARY: &str = "CAUDRA_MEASURED_BINARY";
+        const MEASURED_REPOSITORY: &str = "CAUDRA_MEASURED_REPOSITORY";
+        const MEASURED_CHANGES: &str = "the measured worktree needs at least two unstaged changes";
+        const MEASURED_MOVES: usize = 120;
+        const MEASURE_WARMUP: usize = 5;
+        const MILLIS_PER_SECOND: f64 = 1000.0;
+        const PERCENT: usize = 100;
+        const MEDIAN: usize = 50;
+        const P95: usize = 95;
+
+        /// Moves the cursor [`MEASURED_MOVES`] times along the changes of `workbench`'s worktree,
+        /// opening each change's diff, and prints how many milliseconds each took from the key to
+        /// the diff's tab.
+        fn measure_cursor_to_diff(workbench: &mut Workbench, label: &str) {
+            let count = workbench.scm.count(Section::Unstaged);
+            assert!(count > 1, "{MEASURED_CHANGES}");
+            workbench.scm.select(Section::Unstaged, Some(0));
+            let (mut row, mut down) = (0, true);
+            let mut ms = Vec::new();
+            for step in 0..MEASURE_WARMUP + MEASURED_MOVES {
+                if (down && row + 1 == count) || (!down && row == 0) {
+                    down = !down;
+                }
+                let started = Instant::now();
+                workbench.handle_key(key(if down { KeyCode::Down } else { KeyCode::Up }));
+                workbench.handle_key(key(KeyCode::Enter));
+                while workbench.is_reading_git() {
+                    workbench.tick();
+                    thread::yield_now();
+                }
+                let elapsed = started.elapsed().as_secs_f64() * MILLIS_PER_SECOND;
+                row = if down { row + 1 } else { row - 1 };
+                assert!(
+                    workbench.editor.active().and_then(Tab::diff_rows).is_some(),
+                    "{:?}",
+                    workbench.flash
+                );
+                if step >= MEASURE_WARMUP {
+                    ms.push(elapsed);
+                }
+                workbench.handle_leader(press(keys::VIEW_SOURCE_CONTROL));
+            }
+            ms.sort_by(f64::total_cmp);
+            let at = |percent: usize| ms[(ms.len() * percent / PERCENT).min(ms.len() - 1)];
+            println!(
+                "| {label} | {count} changes | {} moves | p50 {:.1} ms | p95 {:.1} ms | max {:.1} ms |",
+                ms.len(),
+                at(MEDIAN),
+                at(P95),
+                ms[ms.len() - 1]
+            );
+        }
+
+        /// Times a key on the Source Control pane to the open diff of the change it lands on, read
+        /// first on this thread in this process as before the engine, then in the engine of the
+        /// `caudra` binary [`MEASURED_BINARY`] names. [`MEASURED_REPOSITORY`] names a worktree with
+        /// unstaged changes. Run it with
+        /// `CAUDRA_MEASURED_BINARY=$PWD/target/release/caudra CAUDRA_MEASURED_REPOSITORY=<worktree> cargo nextest run -p caudra-workbench -E 'test(/measure_cursor/)' --run-ignored only --no-capture`.
+        #[test]
+        #[ignore = "a measurement, not a check"]
+        fn measure_cursor_to_diff_latency() {
+            let binary = env::var(MEASURED_BINARY).expect(MEASURED_BINARY);
+            let root = env::var(MEASURED_REPOSITORY).expect(MEASURED_REPOSITORY);
+            let mut workbench = Workbench::new(WorkbenchStyles::default());
+            workbench.open(Path::new(&root));
+            workbench.handle_leader(press(keys::VIEW_SOURCE_CONTROL));
+            workbench.scm.toggle_flat();
+            draw(&mut workbench, TERMINAL_WIDTH, TERMINAL_HEIGHT);
+            measure_cursor_to_diff(&mut workbench, "in this process, on the UI thread");
+            start_from(PathBuf::from(binary), INTERACTIVE_LIMITS);
+            *workbench.scm.reads_mut() = ScmReads::threaded();
+            measure_cursor_to_diff(&mut workbench, "in the engine, off the UI thread");
+        }
+    }
+
     fn shows_scope(workbench: &Workbench) -> bool {
         workbench
             .editor
