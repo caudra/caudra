@@ -1067,26 +1067,7 @@ async fn mutate(
                 }
             }
             Mutation::Unstage => repo.unstage_all(&paths)?,
-            Mutation::Discard => repo.each_indexed_file(&paths, |path, indexed| {
-                let restored = match indexed {
-                    Some(file) => match file.kind {
-                        IndexKind::Symlink => root.restore_symlink(
-                            path,
-                            str::from_utf8(&file.bytes).map_err(ApiError::bad)?,
-                        ),
-                        kind => root.restore(path, &file.bytes).and_then(|()| {
-                            root.executable(path, matches!(kind, IndexKind::Executable))
-                        }),
-                    },
-                    None => match root.delete(path) {
-                        Err(confined::Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                            Ok(())
-                        }
-                        deleted => deleted,
-                    },
-                };
-                Ok::<_, ApiError>(restored?)
-            })?,
+            Mutation::Discard => repo.discard(&paths)?,
         }
         Ok(StatusCode::NO_CONTENT)
     })

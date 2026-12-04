@@ -28,10 +28,10 @@ const INVALID_PATH: &str =
 const TOO_LARGE: &str = "File exceeds the 8 MiB limit";
 const DRAWING_TOO_LARGE: &str = "Drawing exceeds the 16 MiB limit";
 const UPLOAD_TOO_LARGE: &str = "File exceeds the 1 GiB upload limit";
-const NOT_A_FILE: &str =
+pub(crate) const NOT_A_FILE: &str =
     "A folder or special file is already there, and only files can be replaced";
 const PARENT_IS_FILE: &str = "A file is already there where the path needs a folder";
-const TEMPORARY_PREFIX: &str = ".caudra-tmp-";
+pub(crate) const TEMPORARY_PREFIX: &str = ".caudra-tmp-";
 const BINARY: &str = "Binary files cannot be edited as text";
 const GIT_DIR: &str = ".git";
 /// How many folders deep [`Root::delete_tree`] goes, so a hostile tree cannot

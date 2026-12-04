@@ -108,6 +108,8 @@ const CLOSED_SOCKET: &str = "The workbench socket did not close";
 const REFUSED_SOCKET: &str = "The workbench socket was not refused";
 const LINK: &str = "linked.txt";
 const NESTED_FILE: &str = "new-directory/nested.txt";
+/// One more path than one frame of the git engine carries the blobs of.
+const DISCARD_PATHS: usize = 5;
 const NEW_FILE: &str = "new.txt";
 const NESTED_NEW_FILE: &str = "fresh/deeper/new.txt";
 const SOURCE_DIR: &str = "web";
@@ -1411,6 +1413,47 @@ fn discard_restores_binary_contents_and_file_modes(executable: bool) {
         executable
     );
     assert_eq!(fixture.json("git/status")["unstaged"], json!([]));
+}
+
+#[test]
+fn a_discard_refused_partway_through_its_reads_restores_no_file() {
+    let fixture = Fixture::new();
+    let paths: Vec<String> = (0..DISCARD_PATHS)
+        .map(|index| format!("{index}.txt"))
+        .collect();
+    for path in &paths {
+        fs::write(fixture.root.path().join(path), path).unwrap();
+    }
+    let reply = fixture.post("git/stage", json!({ "paths": paths }));
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    let last = git(
+        fixture.root.path(),
+        &["rev-parse", &format!(":{}", paths[DISCARD_PATHS - 1])],
+    );
+    let (folder, file) = last.trim().split_at(2);
+    fs::remove_file(
+        fixture
+            .root
+            .path()
+            .join(".git/objects")
+            .join(folder)
+            .join(file),
+    )
+    .unwrap();
+    for path in &paths {
+        fs::write(fixture.root.path().join(path), CHANGED).unwrap();
+    }
+
+    let reply = fixture.post("git/discard", json!({ "paths": paths }));
+
+    assert_ne!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    for path in &paths {
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join(path)).unwrap(),
+            CHANGED,
+            "{path}"
+        );
+    }
 }
 
 #[cfg(unix)]

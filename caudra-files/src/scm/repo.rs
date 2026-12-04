@@ -51,10 +51,13 @@ use gix::traverse::commit::simple::CommitTimeOrder;
 use gix::url::Scheme;
 use gix::worktree::stack::state::attributes::Source as AttributeSource;
 use serde::{Deserialize, Serialize};
+use tempfile::Builder;
 use tracing::{debug, warn};
 use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
-use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
+use crate::fs::confined::{self, MAX_FILE_BYTES, MAX_GRAPH_BYTES, Root};
+use crate::fs::read::SaveError;
+use crate::fs::swap::{Replacement, Swap};
 use crate::fs::tree::GitMark;
 use crate::scm::engine::{Checked, Engine, Entry, EntryAt, MAX_RESTORED_BYTES};
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout, GraphRow};
@@ -92,9 +95,12 @@ pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 pub const NOT_UTF8_SOURCE: &str = "is not a UTF-8 path, so a permission check cannot name it";
 pub const SEPARATE_REPOSITORY: &str =
     "is a separate git repository. Open it on its own to see or commit its changes";
+pub const UNMERGED: &str = "has a merge conflict. Resolve it before discarding it";
 pub const FOLDER_IN_HEAD: &str = "is a folder in HEAD. Unstage the files inside it instead";
 pub const CHANGED_WHILE_WRITING: &str =
     "changed while this change was being written, so nothing was written. Refresh and try again";
+/// What a discard's folder of blobs read from git is named after, in the git directory.
+const DISCARD_PREFIX: &str = "caudra-discard-";
 const LOG_LIMIT: usize = 200;
 const GRAPH_EXTENSION: &str = "cgraph";
 pub(crate) const ID_LENGTH: usize = 7;
@@ -193,6 +199,8 @@ pub enum ScmError {
     NestedRepository(String),
     #[error("{0} {FOLDER_IN_HEAD}")]
     FolderInHead(String),
+    #[error("{0} {UNMERGED}")]
+    Unmerged(String),
     #[error("{0} {CHANGED_WHILE_WRITING}")]
     Changed(String),
     #[error("{0} {INVALID_REVISION}")]
@@ -1422,16 +1430,39 @@ impl Repo {
         )
     }
 
-    /// Hands `each` every one of `paths` with the index's own entry for it and its bytes, `None`
-    /// for a path the index has no entry of its own for. They are read in the git engine, a frame
-    /// at a time, so that what a discard writes never makes this process read an object.
-    pub fn each_indexed_file<E: From<ScmError>>(
-        &self,
-        paths: &[&str],
-        mut each: impl FnMut(&str, Option<IndexedFile>) -> Result<(), E>,
-    ) -> Result<(), E> {
+    /// Refuses a path that is another repository: reading, staging or
+    /// discarding it as a file would fail, or delete a whole clone.
+    pub fn refuse_repository(&self, relative: &str) -> Result<(), ScmError> {
+        nested_repository(&self.workdir, relative)
+    }
+
+    /// Puts the index's content of each of `paths` back on disk, which is what makes a discarded
+    /// change disappear from both listings at once, and removes a file the index has no entry
+    /// of. All of them or none: every blob is read in the git engine into a folder of the git
+    /// directory first, and the files are replaced while `index.lock` is held, only while the
+    /// index holds what it held before that read and each file on disk is what was there then.
+    /// Refuses a path with a merge conflict, which the index holds no content of its own for.
+    pub fn discard(&self, paths: &[&str]) -> Result<(), ScmError> {
+        for path in paths {
+            self.refuse_repository(path)?;
+        }
+        let root = Root::new(&self.workdir).map_err(write_error)?;
+        let repo = self.open()?;
+        let basis = self.basis(&repo, paths)?;
+        if let Some(path) = paths.iter().find(|path| basis.conflicted(path)) {
+            return Err(ScmError::Unmerged((*path).to_owned()));
+        }
+        let expected = paths
+            .iter()
+            .map(|path| root.present(path))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| self.file_error(error))?;
+        let prepared = Builder::new()
+            .prefix(DISCARD_PREFIX)
+            .tempdir_in(&self.git_dir)
+            .map_err(write_error)?;
         let asks: Vec<_> = paths.iter().map(|path| (EntryAt::Index, *path)).collect();
-        let mut paths = paths.iter();
+        let mut blobs = Vec::with_capacity(paths.len());
         Engine::current().entries_each(
             &Checked::worktree(self)?,
             None,
@@ -1439,46 +1470,56 @@ impl Repo {
             Some(MAX_RESTORED_BYTES),
             &|| false,
             |entries| {
-                for (entry, path) in entries.into_iter().zip(paths.by_ref()) {
-                    let file = entry.map(|entry| IndexedFile {
-                        kind: index_kind(entry.mode),
-                        bytes: entry.bytes.unwrap_or_default(),
+                for entry in entries {
+                    blobs.push(match entry {
+                        None => None,
+                        Some(entry) => {
+                            let blob = prepared.path().join(blobs.len().to_string());
+                            fs::write(&blob, entry.bytes.unwrap_or_default())
+                                .map_err(write_error)?;
+                            Some((blob, entry.mode))
+                        }
                     });
-                    each(path, file)?;
                 }
-                Ok(())
+                Ok::<_, ScmError>(())
             },
-        )
-    }
-
-    /// Puts the indexed content back on disk, which is what makes a discarded
-    /// change disappear from both listings at once. An untracked file has
-    /// nothing to restore and is removed instead.
-    /// Refuses a path that is another repository: reading, staging or
-    /// discarding it as a file would fail, or delete a whole clone.
-    pub fn refuse_repository(&self, relative: &str) -> Result<(), ScmError> {
-        nested_repository(&self.workdir, relative)
-    }
-
-    pub fn discard(&self, relative: &str) -> Result<(), ScmError> {
-        self.refuse_repository(relative)?;
-        self.each_indexed_file(&[relative], |relative, indexed| {
-            let path = self.workdir.join(relative);
-            match indexed.map(|file| file.bytes) {
-                Some(bytes) => {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|error| ScmError::Write(error.to_string()))?;
-                    }
-                    fs::write(&path, bytes).map_err(|error| ScmError::Write(error.to_string()))
+        )?;
+        let mut swaps = Vec::with_capacity(paths.len());
+        for ((path, expected), blob) in paths.iter().zip(expected).zip(blobs) {
+            let replacement = match blob {
+                None => Replacement::Missing,
+                Some((blob, Mode::SYMLINK)) => {
+                    Replacement::Symlink(fs::read(blob).map_err(write_error)?)
                 }
-                None => match fs::remove_file(&path) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(error) => Err(ScmError::Write(error.to_string())),
+                Some((blob, mode)) => Replacement::File {
+                    contents: Box::new(fs::File::open(blob).map_err(write_error)?),
+                    executable: mode == Mode::FILE_EXECUTABLE,
                 },
-            }
-        })
+            };
+            swaps.push(Swap {
+                relative: (*path).to_owned(),
+                expected,
+                replacement,
+            });
+        }
+        let _locked = self.lock_index(&repo, Some(&basis))?;
+        root.swap(swaps)
+            .map_err(|error| self.file_error(error))?
+            .keep();
+        Ok(())
+    }
+
+    /// [`ScmError::Changed`] for a file a write found changed, else [`ScmError::Write`].
+    fn file_error(&self, error: confined::Error) -> ScmError {
+        match error {
+            confined::Error::Save(SaveError::Stale(path)) => ScmError::Changed(
+                path.strip_prefix(&self.workdir)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string(),
+            ),
+            error => write_error(error),
+        }
     }
 
     fn open_index(&self, repo: &Repository) -> Result<gix::index::File, ScmError> {
@@ -3269,7 +3310,7 @@ mod tests {
 
     #[test_case(|repo| repo.sides(NESTED_REPOSITORY, None, false).map(drop) ; "read")]
     #[test_case(|repo| repo.stage(NESTED_REPOSITORY) ; "staged")]
-    #[test_case(|repo| repo.discard(NESTED_REPOSITORY) ; "discarded")]
+    #[test_case(|repo| repo.discard(&[NESTED_REPOSITORY]) ; "discarded")]
     fn a_nested_repository_is_refused_when(action: fn(&Repo) -> Result<(), ScmError>) {
         let (tmp, repo) = nested_repository();
 
@@ -3483,7 +3524,7 @@ mod tests {
         let path = tmp.path().join("tracked.txt");
         fs::write(&path, "ruined\n").unwrap();
 
-        repo.discard("tracked.txt").unwrap();
+        repo.discard(&["tracked.txt"]).unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "one\ntwo\n");
         assert!(marks(&repo).is_empty(), "{NOT_LISTED}");
@@ -3495,9 +3536,123 @@ mod tests {
         let path = tmp.path().join("new.txt");
         fs::write(&path, "hello\n").unwrap();
 
-        repo.discard("new.txt").unwrap();
+        repo.discard(&["new.txt"]).unwrap();
 
         assert!(!path.exists(), "{NOT_LISTED}");
+    }
+
+    #[test]
+    fn discarding_paths_one_of_which_was_edited_meanwhile_discards_none_of_them() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join(ADDED_FILE), BASE_TEXT).unwrap();
+        repo.stage(ADDED_FILE).unwrap();
+        fs::write(tmp.path().join("tracked.txt"), OURS_TEXT).unwrap();
+        fs::write(tmp.path().join(ADDED_FILE), OURS_TEXT).unwrap();
+        let dir = tmp.path().to_owned();
+        MEANWHILE.set(Some(Box::new(move || {
+            fs::write(dir.join(ADDED_FILE), THEIRS_TEXT).unwrap();
+        })));
+
+        let refused = repo.discard(&["tracked.txt", ADDED_FILE]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == ADDED_FILE),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("tracked.txt")).unwrap(),
+            OURS_TEXT
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(ADDED_FILE)).unwrap(),
+            THEIRS_TEXT
+        );
+        assert_eq!(leftovers(tmp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn discarding_paths_another_write_staged_meanwhile_discards_none_of_them() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join("tracked.txt"), OURS_TEXT).unwrap();
+        let other = repo.clone();
+        MEANWHILE.set(Some(Box::new(move || {
+            other.stage("tracked.txt").unwrap();
+        })));
+
+        let refused = repo.discard(&["tracked.txt"]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == "tracked.txt"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("tracked.txt")).unwrap(),
+            OURS_TEXT
+        );
+    }
+
+    #[test]
+    fn discarding_a_conflicted_path_is_refused_and_keeps_the_file() {
+        let (tmp, repo) = repository();
+        repo.record_conflict("tracked.txt", ALL_STAGES).unwrap();
+        fs::write(tmp.path().join("tracked.txt"), MARKED_TEXT).unwrap();
+
+        let refused = repo.discard(&["tracked.txt"]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Unmerged(path)) if path == "tracked.txt"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("tracked.txt")).unwrap(),
+            MARKED_TEXT
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_a_file_turned_into_a_link_leaves_what_the_link_points_at_alone() {
+        let (tmp, repo) = repository();
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join(MOVED_FROM);
+        fs::write(&target, THEIRS_TEXT).unwrap();
+        fs::remove_file(tmp.path().join("tracked.txt")).unwrap();
+        symlink(&target, tmp.path().join("tracked.txt")).unwrap();
+
+        repo.discard(&["tracked.txt"]).unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), THEIRS_TEXT);
+        let restored = tmp.path().join("tracked.txt");
+        assert!(!fs::symlink_metadata(&restored).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(restored).unwrap(), "one\ntwo\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_a_link_turned_into_a_file_puts_the_link_back() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        linked(&dir, LINK_COMMITTED);
+        commit_at(&dir, SUBJECT, TEST_SECONDS);
+        fs::remove_file(dir.join(LINK)).unwrap();
+        fs::write(dir.join(LINK), BASE_TEXT).unwrap();
+
+        Repo::discover(&dir).unwrap().discard(&[LINK]).unwrap();
+
+        assert_eq!(
+            fs::read_link(dir.join(LINK)).unwrap(),
+            Path::new(LINK_COMMITTED)
+        );
+    }
+
+    /// What a write left in `dir` or its git directory that only it should have made.
+    fn leftovers(dir: &Path) -> Vec<String> {
+        [dir.to_owned(), dir.join(".git")]
+            .iter()
+            .flat_map(|folder| fs::read_dir(folder).unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".caudra-tmp-") || name.starts_with("caudra-discard-"))
+            .collect()
     }
 
     #[test]

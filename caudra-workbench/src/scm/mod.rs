@@ -1285,10 +1285,9 @@ impl Scm {
         let Some(repo) = &self.repo else {
             return Ok(Discard::Nothing);
         };
-        repo.discard(&relative)?;
-        if let Some(from) = moved_from {
-            repo.discard(&from)?;
-        }
+        let mut paths = vec![relative.as_str()];
+        paths.extend(moved_from.as_deref());
+        repo.discard(&paths)?;
         self.refresh();
         Ok(Discard::Done(relative))
     }
@@ -1304,10 +1303,8 @@ impl Scm {
         let Some(repo) = &self.repo else {
             return Ok(());
         };
-        for relative in paths {
-            repo.discard(relative)?;
-        }
         if !paths.is_empty() {
+            repo.discard(&paths.iter().map(String::as_str).collect::<Vec<_>>())?;
             self.refresh();
         }
         Ok(())

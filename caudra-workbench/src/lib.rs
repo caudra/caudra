@@ -5746,6 +5746,9 @@ mod tests {
     /// What [`repository`] commits, and so what a discard has to bring back.
     const INDEXED_TEXT: &str = "one\ntwo\nthree\n";
     const REWRITTEN_TEXT: &str = "ruined\n";
+    const MOVED_TO: &str = "b.txt";
+    const MOVED_TEXT: &str = "one\ntwo\nthree\nfour\n";
+    const HALF_DISCARDED: &str = "a rename discard threw away one path and kept the other";
     const SHAPE_FILE: &str = "shape.rs";
     const SCOPED_TEXT: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
     /// The row only the syntax engine draws: the definition the hunk sits in.
@@ -8377,6 +8380,42 @@ mod tests {
             fs::read_to_string(&path).expect("the file"),
             REWRITTEN_TEXT,
             "{DISCARD_UNARMED}"
+        );
+    }
+
+    #[test]
+    fn a_rename_discard_that_cannot_restore_its_old_path_keeps_the_new_one() {
+        let (dir, mut workbench) = repository();
+        workbench.handle_key(key(KeyCode::Char(' ')));
+        let staged = gix::open(dir.path())
+            .expect("the repository")
+            .index()
+            .expect("the index")
+            .entry_by_path("a.txt".into())
+            .expect("the staged file")
+            .id
+            .to_hex()
+            .to_string();
+        fs::remove_file(dir.path().join("a.txt")).expect("the old path");
+        fs::write(dir.path().join(MOVED_TO), MOVED_TEXT).expect("the new path");
+        workbench.handle_key(key(KeyCode::F(5)));
+        workbench.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            selected_change(&workbench),
+            Some((MOVED_TO.to_owned(), false, GitMark::Renamed)),
+            "{CHANGE_MISSING}"
+        );
+        let (folder, file) = staged.split_at(2);
+        fs::remove_file(dir.path().join(".git/objects").join(folder).join(file))
+            .expect("the staged blob");
+
+        workbench.handle_key(key(KeyCode::Char('x')));
+        workbench.handle_key(key(KeyCode::Char('x')));
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join(MOVED_TO)).expect("the new path"),
+            MOVED_TEXT,
+            "{HALF_DISCARDED}"
         );
     }
 

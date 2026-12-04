@@ -1483,7 +1483,7 @@ impl Written {
         let repo = Repo::discover(self.dir.path()).unwrap();
         let root = Root::new(self.dir.path()).unwrap();
         let refused = match write {
-            GitWrite::Discard => repo.discard(TEXT).map_err(|error| error.to_string()),
+            GitWrite::Discard => repo.discard(&[TEXT]).map_err(|error| error.to_string()),
             GitWrite::Unstage => repo.unstage(TEXT).map_err(|error| error.to_string()),
             GitWrite::StageHunk => {
                 let edit = HunkEdit {
