@@ -256,6 +256,9 @@ pub const DEFAULT_SKILL_DOCS: bool = true;
 /// On by default: the `typst` module of `code` is always there, and the skill
 /// is how the model learns Typst rather than writing LaTeX habits into it.
 pub const DEFAULT_SKILL_TYPST: bool = true;
+/// On by default: the `drawing` module of `code` is always there, and the skill
+/// is how the model learns to lay out, check and export a slide deck.
+pub const DEFAULT_SKILL_SLIDE_DECKS: bool = true;
 /// Off for now: pstack is an opinionated third-party workflow, and turning it
 /// on also adds its `/pstack:` commands, task profiles and `code` calls.
 pub const DEFAULT_SKILL_PSTACK: bool = false;
@@ -273,15 +276,17 @@ const SKILL_PLUGIN_DEV_FIELD: &str = "plugin_dev";
 const SKILL_AUTOMATION_DEV_FIELD: &str = "automation_dev";
 const SKILL_DOCS_FIELD: &str = "docs";
 const SKILL_TYPST_FIELD: &str = "typst";
+const SKILL_SLIDE_DECKS_FIELD: &str = "slide_decks";
 const SKILL_PSTACK_FIELD: &str = "pstack";
 const SKILL_MATTPOCOCK_FIELD: &str = "mattpocock";
 const SKILL_EMIL_FIELD: &str = "emil";
 const SKILL_KNOWLEDGE_WORK_FIELD: &str = "knowledge_work";
-const SKILL_FIELDS: [&str; 8] = [
+const SKILL_FIELDS: [&str; 9] = [
     SKILL_PLUGIN_DEV_FIELD,
     SKILL_AUTOMATION_DEV_FIELD,
     SKILL_DOCS_FIELD,
     SKILL_TYPST_FIELD,
+    SKILL_SLIDE_DECKS_FIELD,
     SKILL_PSTACK_FIELD,
     SKILL_MATTPOCOCK_FIELD,
     SKILL_EMIL_FIELD,
@@ -405,6 +410,17 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the builtin typst skill: Typst syntax, fixes for common errors, and templates for reports, letters, invoices, CVs, slides, papers and math.",
+        ..ConfigField::SHARED
+    },
+    ConfigField {
+        name: SKILL_SLIDE_DECKS_FIELD,
+        ty: "boolean",
+        default: ConfigValue::Bool(DEFAULT_SKILL_SLIDE_DECKS),
+        min: None,
+        max: None,
+        env: None,
+        choices: &[],
+        description: "Offer the builtin slide-decks skill: slide decks as Excalidraw drawings, with layouts, speaker notes, steps, checks and exports.",
         ..ConfigField::SHARED
     },
     ConfigField {
@@ -1487,6 +1503,7 @@ impl RawConfig {
                 .skill_flag(SKILL_AUTOMATION_DEV_FIELD, DEFAULT_SKILL_AUTOMATION_DEV)?,
             docs: self.skill_flag(SKILL_DOCS_FIELD, DEFAULT_SKILL_DOCS)?,
             typst: self.skill_flag(SKILL_TYPST_FIELD, DEFAULT_SKILL_TYPST)?,
+            slide_decks: self.skill_flag(SKILL_SLIDE_DECKS_FIELD, DEFAULT_SKILL_SLIDE_DECKS)?,
             pstack: self.skill_flag(SKILL_PSTACK_FIELD, DEFAULT_SKILL_PSTACK)?,
             mattpocock: self.skill_flag(SKILL_MATTPOCOCK_FIELD, DEFAULT_SKILL_MATTPOCOCK)?,
             emil: self.skill_flag(SKILL_EMIL_FIELD, DEFAULT_SKILL_EMIL)?,
@@ -3606,6 +3623,7 @@ pub struct BuiltinSkills {
     pub automation_dev: bool,
     pub docs: bool,
     pub typst: bool,
+    pub slide_decks: bool,
     pub pstack: bool,
     pub mattpocock: bool,
     pub emil: bool,
@@ -3619,6 +3637,7 @@ impl Default for BuiltinSkills {
             automation_dev: DEFAULT_SKILL_AUTOMATION_DEV,
             docs: DEFAULT_SKILL_DOCS,
             typst: DEFAULT_SKILL_TYPST,
+            slide_decks: DEFAULT_SKILL_SLIDE_DECKS,
             pstack: DEFAULT_SKILL_PSTACK,
             mattpocock: DEFAULT_SKILL_MATTPOCOCK,
             emil: DEFAULT_SKILL_EMIL,
@@ -8836,13 +8855,14 @@ allow = [\"list_issues\"]
     #[test_case("automation_dev = false", BuiltinSkills { automation_dev: false, ..BuiltinSkills::default() } ; "automation_dev_alone")]
     #[test_case("docs = false", BuiltinSkills { docs: false, ..BuiltinSkills::default() } ; "docs_alone")]
     #[test_case("typst = false", BuiltinSkills { typst: false, ..BuiltinSkills::default() } ; "typst_alone")]
+    #[test_case("slide_decks = false", BuiltinSkills { slide_decks: false, ..BuiltinSkills::default() } ; "slide_decks_alone")]
     #[test_case("pstack = true", BuiltinSkills { pstack: true, ..BuiltinSkills::default() } ; "pstack_alone")]
     #[test_case("mattpocock = true", BuiltinSkills { mattpocock: true, ..BuiltinSkills::default() } ; "mattpocock_alone")]
     #[test_case("emil = true", BuiltinSkills { emil: true, ..BuiltinSkills::default() } ; "emil_alone")]
     #[test_case("knowledge_work = false", BuiltinSkills { knowledge_work: false, ..BuiltinSkills::default() } ; "knowledge_work_alone")]
     #[test_case(
-        "plugin_dev = true\nautomation_dev = false\ndocs = false\ntypst = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = false",
-        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, typst: false, pstack: true, mattpocock: true, emil: true, knowledge_work: false } ;
+        "plugin_dev = true\nautomation_dev = false\ndocs = false\ntypst = false\nslide_decks = false\npstack = true\nmattpocock = true\nemil = true\nknowledge_work = false",
+        BuiltinSkills { plugin_dev: true, automation_dev: false, docs: false, typst: false, slide_decks: false, pstack: true, mattpocock: true, emil: true, knowledge_work: false } ;
         "all"
     )]
     fn skill_flags_are_read_independently(options: &str, expected: BuiltinSkills) {
@@ -8864,10 +8884,11 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn automation_dev_and_typst_skills_are_offered_by_default() {
+    fn automation_dev_typst_and_slide_decks_skills_are_offered_by_default() {
         let config = RawConfig::default().into_config(false).unwrap();
         assert!(config.agent.builtin_skills.automation_dev);
         assert!(config.agent.builtin_skills.typst);
+        assert!(config.agent.builtin_skills.slide_decks);
     }
 
     #[test_case("automation_dev = \"no\"", "expected a boolean" ; "wrong_type")]

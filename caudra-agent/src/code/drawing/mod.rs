@@ -17,6 +17,7 @@ mod outline;
 pub mod output;
 pub mod scene;
 mod skeleton;
+pub mod skill;
 mod slides;
 mod text;
 mod wrap;

@@ -483,6 +483,9 @@ fn configure_native_tools(config: &Config) {
     if agent.builtin_skills.typst {
         install_builtin_skill(caudra_agent::code::typst::skill::typst_skill());
     }
+    if agent.builtin_skills.slide_decks {
+        install_builtin_skill(caudra_agent::code::drawing::skill::slide_decks_skill());
+    }
     caudra_agent::skill_pack::install_all(&agent.builtin_skills.packs());
     if let Some(skill) = caudra_terminal_host::detect().and_then(|host| host.skill()) {
         install_builtin_skill(host_skill(skill));

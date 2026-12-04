@@ -34,6 +34,10 @@ const NOT_FOUND: &str = "skill not found: ";
 const NO_SKILLS: &str = "No skills available.";
 pub(crate) const SKILLS_SUBDIR: &str = "skills";
 const ADDRESS_SEPARATORS: [char; 2] = ['/', '?'];
+/// What separates a builtin skill's name from one of its pages in the page's address.
+pub(crate) const PAGE_PREFIX: char = ADDRESS_SEPARATORS[0];
+const NAME_FIELD: &str = "name";
+const DESCRIPTION_FIELD: &str = "description";
 
 /// Tier lists, highest priority first. The first directory that exists is the
 /// only one read, so a Caudra directory shuts out the compatibility ones.
@@ -107,6 +111,45 @@ pub struct BuiltinSkill {
     /// Addresses such as `<name>/<page>` or `<name>?<terms>`. They stay out of
     /// the catalog, so they cost nothing until the skill body names them.
     pub pages: Option<PageLoader>,
+}
+
+impl BuiltinSkill {
+    /// The skill `text` holds, named and described by its frontmatter, with `pages` loading as
+    /// `<name>/<page>`. `fallback_name` names it when the frontmatter does not.
+    pub(crate) fn paged(
+        text: &str,
+        fallback_name: &str,
+        pages: Vec<(&'static str, &'static str)>,
+    ) -> Self {
+        let (frontmatter, body) = parse_frontmatter(text);
+        let name = frontmatter
+            .get(NAME_FIELD)
+            .cloned()
+            .unwrap_or_else(|| fallback_name.to_owned());
+        let addresses = pages
+            .iter()
+            .map(|(page, _)| format!("`{name}{PAGE_PREFIX}{page}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let skill_name = name.clone();
+        Self {
+            description: frontmatter
+                .get(DESCRIPTION_FIELD)
+                .cloned()
+                .unwrap_or_default(),
+            resolve: Box::new(move |_| (body.clone(), None)),
+            pages: Some(Box::new(move |address, _| {
+                address
+                    .strip_prefix(PAGE_PREFIX)
+                    .and_then(|wanted| pages.iter().find(|(page, _)| *page == wanted))
+                    .map(|(_, text)| (*text).to_owned())
+                    .ok_or_else(|| {
+                        format!("`{skill_name}{address}` is not a page of this skill. Its pages are {addresses}.")
+                    })
+            })),
+            name,
+        }
+    }
 }
 
 /// Empty until something installs one, which is exactly how

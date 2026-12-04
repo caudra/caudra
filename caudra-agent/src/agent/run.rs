@@ -6632,7 +6632,9 @@ mod tests {
     use crate::agent::mention_preamble::test_support::{pdf_bytes, register_text_read};
     use crate::background_reminder::{RuntimeHealth, RuntimeSnapshot, render};
     use crate::cancel::CancelTrigger;
-    use crate::code::names::BOARD_MODULE;
+    use crate::code::drawing::skill::slide_decks_skill;
+    use crate::code::names::{BOARD_MODULE, DOCS_MODULE, DRAWING_MODULE};
+    use crate::code::typst::skill::typst_skill;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::{DecisionNote, DecisionState};
     use crate::mcp::tool_names;
@@ -6646,6 +6648,7 @@ mod tests {
     use crate::restart::{StopCause, nudge};
     use crate::session_fork::before_prompt;
     use crate::tools::native::batch::BatchTool;
+    use crate::tools::native::skill::BuiltinSkill;
     use crate::tools::native::tests::tempdir;
     use crate::tools::native::todo_write::TodoWrite;
     use crate::tools::registry::ToolSource;
@@ -6675,6 +6678,7 @@ mod tests {
         "the run that was busy when a goal arrived must end without judging it";
     const DECISION_VERDICT: &str = "not yet verified";
     const DECISION_SKILL: &str = "test-helper";
+    const SLIDES_TASK: &str = "make me slides about our Q3 roadmap";
     const DECISION_SKILL_TASK: &str = "effect-suggestion-regression";
     const DECISION_NOTE_SUMMARY: &str = "named 1 note";
     const DECISION_NOTE_ROUNDS: usize = 2;
@@ -8094,6 +8098,73 @@ mod tests {
         assert_eq!(
             candidates.map(|candidates| candidates[0].name.clone()),
             expected.map(str::to_owned)
+        );
+    }
+
+    fn shortlisted_modules(task: &str) -> Vec<String> {
+        module_shortlist(
+            task,
+            all_module_docs().map(|doc| (doc, doc.members)),
+            &BTreeSet::new(),
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(|candidate| candidate.name)
+        .collect()
+    }
+
+    #[test_case(SLIDES_TASK; "slides")]
+    #[test_case("create a presentation for the kickoff"; "presentation")]
+    #[test_case("turn the README into a pitch deck"; "pitch_deck")]
+    #[test_case("add speaker notes to talk.excalidraw"; "speaker_notes")]
+    #[test_case("export my slides to pdf"; "export_slides")]
+    #[test_case("a 10 minute keynote on caching"; "keynote")]
+    #[test_case("build a slideshow for the workshop"; "slideshow")]
+    fn slide_requests_shortlist_drawing(task: &str) {
+        let shortlisted = shortlisted_modules(task);
+        assert!(
+            shortlisted.iter().any(|name| name == DRAWING_MODULE),
+            "{shortlisted:?}"
+        );
+    }
+
+    #[test]
+    fn slides_without_powerpoint_leave_docs_out() {
+        let shortlisted = shortlisted_modules(SLIDES_TASK);
+        assert!(
+            shortlisted.iter().all(|name| name != DOCS_MODULE),
+            "{shortlisted:?}"
+        );
+    }
+
+    fn builtin_candidate(skill: BuiltinSkill) -> SuggestionCandidate {
+        SuggestionCandidate {
+            name: skill.name,
+            description: skill.description,
+            example: None,
+        }
+    }
+
+    /// Slide requests offer the `slide-decks` skill and never `typst`. Only its whole name names it.
+    #[test_case(SLIDES_TASK, Ok(true); "slides_about_a_topic")]
+    #[test_case("make me slides", Ok(true); "slides")]
+    #[test_case("create a presentation", Ok(true); "presentation")]
+    #[test_case("pitch deck", Ok(true); "pitch_deck")]
+    #[test_case("a slide deck for the all-hands", Ok(true); "slide_deck")]
+    #[test_case("load slide-decks and start the talk", Err(Skip::Named); "named")]
+    fn slide_requests_offer_the_slide_decks_skill_and_not_typst(
+        task: &str,
+        expected: Result<bool, Skip>,
+    ) {
+        let slides = slide_decks_skill().name;
+        let inventory = vec![
+            builtin_candidate(slide_decks_skill()),
+            builtin_candidate(typst_skill()),
+        ];
+        assert_eq!(
+            skill_shortlist(task, inventory, &BTreeSet::new())
+                .map(|offered| offered.len() == 1 && offered[0].name == slides),
+            expected
         );
     }
 
