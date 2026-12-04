@@ -78,7 +78,7 @@ impl Revocation {
 
     /// Runs `request` until it ends or the lend is taken back, whichever
     /// comes first, and refuses it when that already happened.
-    async fn guard<T>(
+    pub(super) async fn guard<T>(
         &self,
         server: &str,
         request: impl Future<Output = Result<T, McpError>>,

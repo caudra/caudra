@@ -9,6 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::time::Duration;
 
 use caudra_agent::mcp::file::McpFile;
 use caudra_config::global_config_dir;
@@ -16,6 +17,7 @@ use caudra_config::mcp::MCP_FILE;
 use caudra_link::control::{
     HubMcpAuth, HubMcpServer, LeaseGrant, LeaseOutcome, LeaseResource, LeasedSecret,
     MAX_HUB_MCP_SERVERS, Message, REFUSED_NAME_TAKEN, REFUSED_TOO_MANY, RefusedMcpServer,
+    header_value_takes,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_providers::accounts::hub::{
@@ -33,6 +35,10 @@ const NOT_LENT: &str = "the hub no longer lends this server as the node holds it
 const HUB_UNREACHABLE: &str = "the hub that lends this server is unreachable";
 const HUB_REFUSED: &str = "the hub refused to lend what this server signs in with";
 const MISMATCHED: &str = "the hub lent something this server does not sign in with";
+const EXPIRED: &str = "the hub lent a token that expires before the node could use it";
+/// How long before a lent token expires the node stops sending it, as its
+/// clock and the server's may differ.
+const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
 
 /// The servers a hub lends, screened against `mcp.toml` as `stamp` found
 /// it: all it told, those the node took, and those it refused.
@@ -152,7 +158,10 @@ impl McpFrom {
                 expires_ms,
             )),
             (HubMcpAuth::Headers, LeaseGrant::Headers { headers })
-                if headers.keys().eq(sorted(&server.headers)) =>
+                if headers.keys().eq(sorted(&server.headers))
+                    && headers
+                        .values()
+                        .all(|value| header_value_takes(value.expose())) =>
             {
                 let values = headers
                     .into_iter()
@@ -166,6 +175,12 @@ impl McpFrom {
             _ => None,
         }
     }
+}
+
+/// Whether what is held until `until_ms` may still be sent at `now_ms`,
+/// short of [`EXPIRY_MARGIN`] before it expires.
+fn usable(until_ms: u64, now_ms: u64) -> bool {
+    until_ms > now_ms.saturating_add(millis(EXPIRY_MARGIN))
 }
 
 /// `headers` in the order a map of them iterates.
@@ -322,7 +337,7 @@ impl HubLeases {
             let definition = mcp.signing_in(server, lend).ok_or_else(not_lent)?;
             if let Some(held) = mcp.credentials.get(server).filter(|held| {
                 held.definition == definition
-                    && held.until_ms > now_millis()
+                    && usable(held.until_ms, now_millis())
                     && Some(&held.credential) != rejected
             }) {
                 return Ok(held.credential.clone());
@@ -400,6 +415,10 @@ impl HubLeases {
                 tenure: lent_in,
             } if current && lent_in == mcp.tenure => {
                 match mcp.credential(&asked.server, &asked.definition, grant, now_ms) {
+                    Some((_, until_ms)) if !usable(until_ms, now_ms) => {
+                        tracing::warn!(%hub, server = %asked.server, "refused a lent MCP token that expires too soon");
+                        Err(LentMcpRefusal::Refused(EXPIRED.into()))
+                    }
                     Some((credential, until_ms)) => {
                         mcp.credentials.insert(
                             asked.server.clone(),
@@ -558,7 +577,8 @@ mod tests {
     use caudra_providers::accounts::hub::LentMcpCredential;
     use test_case::test_case;
 
-    use super::{LEND_SEPARATOR, McpFrom, McpScreen, lent};
+    use super::super::millis;
+    use super::{EXPIRY_MARGIN, LEND_SEPARATOR, McpFrom, McpScreen, lent, usable};
 
     const NAME: &str = "manuals";
     const URL: &str = "https://manuals.example.com/mcp";
@@ -582,6 +602,7 @@ mod tests {
                 HubMcpAuth::Headers => vec![AUTHORIZATION.to_owned()],
                 HubMcpAuth::None | HubMcpAuth::Oauth => Vec::new(),
             },
+            sign_in: None,
             unknown: BTreeMap::new(),
         }
     }
@@ -607,6 +628,12 @@ mod tests {
                 .iter()
                 .map(|name| ((*name).to_owned(), LeasedSecret::new(SECRET)))
                 .collect(),
+        }
+    }
+
+    fn header_valued(value: &str) -> LeaseGrant {
+        LeaseGrant::Headers {
+            headers: [(AUTHORIZATION.to_owned(), LeasedSecret::new(value))].into(),
         }
     }
 
@@ -657,6 +684,7 @@ mod tests {
     #[test_case(HubMcpAuth::Headers, access() ; "a_token_for_headers")]
     #[test_case(HubMcpAuth::Oauth, headers(&[AUTHORIZATION]) ; "headers_for_oauth")]
     #[test_case(HubMcpAuth::Oauth, key() ; "a_key")]
+    #[test_case(HubMcpAuth::Headers, header_valued("sk\r\nHost: elsewhere") ; "a_value_with_a_line_break")]
     fn a_grant_the_server_does_not_sign_in_with_is_refused(auth: HubMcpAuth, grant: LeaseGrant) {
         let from = lending(server(auth));
         let digest = told_digest(&from);
@@ -699,6 +727,15 @@ mod tests {
         let lend = format!("{tenure}{LEND_SEPARATOR}{digest}");
 
         assert_eq!(from.signing_in(NAME, &lend), None);
+    }
+
+    /// A token is sent only while it is good for longer than the margin
+    /// the clocks of the node and the server may differ by.
+    #[test_case(NOW_MS + 1, false ; "about_to_expire")]
+    #[test_case(NOW_MS + millis(EXPIRY_MARGIN), false ; "within_the_margin")]
+    #[test_case(NOW_MS + millis(EXPIRY_MARGIN) + 1, true ; "past_the_margin")]
+    fn a_lent_token_is_sent_only_short_of_its_expiry(until_ms: u64, sent: bool) {
+        assert_eq!(usable(until_ms, NOW_MS), sent);
     }
 
     fn told_digest(from: &McpFrom) -> String {

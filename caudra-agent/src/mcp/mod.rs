@@ -62,7 +62,7 @@ use smol::Timer;
 use tracing::{debug, info, warn};
 use url::Url;
 
-use self::auth_source::{AuthSource, HubLender, NoSignIn};
+use self::auth_source::AuthSource;
 use self::call::{CallScope, Elicitor};
 use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 #[cfg(debug_assertions)]
@@ -2198,12 +2198,7 @@ async fn start_server(config: &ServerConfig, trusted: bool) -> Result<StartResul
             resolved,
             config.timeout,
             match &config.lent {
-                Some(lend) => Some(AuthSource::Lent(match lend.auth() {
-                    LentMcpAuth::None => Arc::new(NoSignIn),
-                    LentMcpAuth::Headers | LentMcpAuth::OAuth => {
-                        Arc::new(HubLender::new(&config.name, lend.binding()))
-                    }
-                })),
+                Some(lend) => Some(AuthSource::lent(&config.name, lend)),
                 None => caudra_storage::StateDir::resolve()
                     .ok()
                     .map(AuthSource::Stored),

@@ -41,14 +41,15 @@ use crate::{
         Counter, HUB_ENDPOINT_VERSION, HUB_MCP_VERSION, HUB_PROVIDER_VERSION, Heartbeat, Hello,
         Holder, HubAccount, HubAccountKind, HubEndpoint, HubMcpAuth, HubMcpServer, HubProvider,
         Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant,
-        LeaseOutcome, LeaseResource, LeasedSecret, MAX_HUB_MCP_HEADERS, MAX_HUB_MCP_TIMEOUT_MS,
-        MAX_HUB_MODEL_ID_CHARS, MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS,
-        MAX_HUB_PROVIDER_URL_CHARS, MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue,
-        ModelClass, MoveOutcome, MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind,
-        QuotaWindowReading, REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME,
-        REFUSED_MCP_NAME, REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG,
-        REFUSED_TAKEN, REFUSED_VERSION, RefusedEndpoint, RefusedMcpServer, RefusedProvider,
-        StatusActivity, StatusShell, StatusSubagent, read_json, write_json,
+        LeaseOutcome, LeaseResource, LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_MCP_HEADERS,
+        MAX_HUB_MCP_SIGN_IN_CHARS, MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS,
+        MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
+        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome,
+        MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading,
+        REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME,
+        REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN,
+        REFUSED_VERSION, RefusedEndpoint, RefusedMcpServer, RefusedProvider, StatusActivity,
+        StatusShell, StatusSubagent, header_value_takes, read_json, write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
@@ -124,6 +125,7 @@ const LENT_MCP_URL: &str = "https://mcp.example.com/mcp";
 const LENT_MCP_TIMEOUT_MS: u64 = 30_000;
 const UNKNOWN_MCP_FIELD: &str = "scopes";
 const LEASED_HEADER: &str = "X-Api-Key";
+const LENT_SIGN_IN: &str = "sgn_01jcz6vq8hf3t9xw2y5kbn4m7a";
 const LENT_PROTOCOL: &str = "openai";
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
@@ -1624,8 +1626,14 @@ fn lent_mcp() -> HubMcpServer {
         auth: HubMcpAuth::None,
         allow_private: false,
         headers: Vec::new(),
+        sign_in: None,
         unknown: BTreeMap::new(),
     }
+}
+
+fn signed_in_mcp(lent: &mut HubMcpServer) {
+    lent.auth = HubMcpAuth::Oauth;
+    lent.sign_in = Some(LENT_SIGN_IN.to_owned());
 }
 
 fn keyed_mcp(headers: &[&str]) -> impl Fn(&mut HubMcpServer) {
@@ -1655,6 +1663,17 @@ fn keyed_mcp(headers: &[&str]) -> impl Fn(&mut HubMcpServer) {
 #[test_case(|lent| keyed_mcp(&[])(lent), Some(REFUSED_DEFINITION) ; "headers_auth_without_headers")]
 #[test_case(|lent| lent.headers = vec![LEASED_HEADER.into()], Some(REFUSED_DEFINITION) ; "headers_without_headers_auth")]
 #[test_case(|lent| { lent.auth = HubMcpAuth::Headers; lent.headers = (0..=MAX_HUB_MCP_HEADERS).map(|index| format!("x-{index:02}")).collect() }, Some(REFUSED_DEFINITION) ; "too_many_headers")]
+#[test_case(|lent| keyed_mcp(&["Authorization", "Cookie"])(lent), None ; "authorization_and_cookie")]
+#[test_case(|lent| keyed_mcp(&["Host"])(lent), Some(REFUSED_DEFINITION) ; "host")]
+#[test_case(|lent| keyed_mcp(&["content-length"])(lent), Some(REFUSED_DEFINITION) ; "content_length")]
+#[test_case(|lent| keyed_mcp(&["Transfer-Encoding"])(lent), Some(REFUSED_DEFINITION) ; "transfer_encoding")]
+#[test_case(|lent| keyed_mcp(&["Connection"])(lent), Some(REFUSED_DEFINITION) ; "connection")]
+#[test_case(|lent| keyed_mcp(&["Proxy-Authorization"])(lent), Some(REFUSED_DEFINITION) ; "proxy_authorization")]
+#[test_case(|lent| keyed_mcp(&["Mcp-Session-Id"])(lent), Some(REFUSED_DEFINITION) ; "the_transports_own")]
+#[test_case(signed_in_mcp, None ; "a_named_sign_in")]
+#[test_case(|lent| { signed_in_mcp(lent); lent.auth = HubMcpAuth::None }, Some(REFUSED_DEFINITION) ; "a_sign_in_without_oauth")]
+#[test_case(|lent| { signed_in_mcp(lent); lent.sign_in = Some("a b".into()) }, Some(REFUSED_DEFINITION) ; "a_sign_in_out_of_shape")]
+#[test_case(|lent| { signed_in_mcp(lent); lent.sign_in = Some("a".repeat(MAX_HUB_MCP_SIGN_IN_CHARS + 1)) }, Some(REFUSED_DEFINITION) ; "a_long_sign_in")]
 fn a_node_takes_a_hub_mcp_server_only_within_bounds(
     change: fn(&mut HubMcpServer),
     expected: Option<&str>,
@@ -1684,12 +1703,34 @@ fn a_hub_mcp_server_keeps_a_field_it_does_not_read() {
 #[test_case(|lent| lent.auth = HubMcpAuth::Oauth ; "auth")]
 #[test_case(|lent| lent.allow_private = true ; "allow_private")]
 #[test_case(|lent| keyed_mcp(&[LEASED_HEADER])(lent) ; "headers")]
+#[test_case(signed_in_mcp ; "sign_in")]
 fn a_hub_mcp_server_digest_moves_with_its_definition(change: fn(&mut HubMcpServer)) {
     let mut changed = lent_mcp();
     change(&mut changed);
 
     assert_eq!(lent_mcp().digest(), lent_mcp().digest());
     assert_ne!(changed.digest(), lent_mcp().digest());
+}
+
+#[test_case("Bearer sk-1", true ; "a_token")]
+#[test_case("a\tb c", true ; "spaces_and_tabs")]
+#[test_case("a\r\nHost: b", false ; "a_line_break")]
+#[test_case("", false ; "empty")]
+#[test_case("caf\u{e9}", false ; "not_ascii")]
+fn a_lent_header_value_is_one_http_carries_as_sent(value: &str, takes: bool) {
+    assert_eq!(header_value_takes(value), takes);
+}
+
+#[test_case(1, true ; "a_short_token")]
+#[test_case(MAX_CONTROL_MESSAGE, false ; "a_token_as_long_as_a_message")]
+fn a_lease_grant_fits_only_within_one_control_message(length: usize, fits: bool) {
+    let grant = LeaseGrant::Access {
+        access: LeasedSecret::new("a".repeat(length)),
+        expires_ms: 0,
+        account_id: None,
+    };
+
+    assert_eq!(grant.fits(), fits);
 }
 
 #[test]

@@ -89,6 +89,9 @@ pub enum McpError {
     #[error("server {server} was taken back by the hub that lent it")]
     Withdrawn { server: String },
 
+    #[error("server {server}: the hub lent nothing to sign in with: {reason}")]
+    HubUnlent { server: String, reason: String },
+
     #[error("OAuth failed for server {server}: {reason}")]
     OAuthFailed { server: String, reason: String },
 }
@@ -142,6 +145,7 @@ impl McpError {
             Self::OAuthRequired { .. }
             | Self::Refused { .. }
             | Self::HubSignedOut { .. }
+            | Self::HubUnlent { .. }
             | Self::Withdrawn { .. }
             | Self::HttpError {
                 status: HTTP_UNAUTHORIZED | HTTP_FORBIDDEN,

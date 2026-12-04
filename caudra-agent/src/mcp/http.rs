@@ -5,12 +5,12 @@ use std::sync::Mutex as SyncMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use async_lock::{Mutex, OnceCell};
+use async_lock::Mutex;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use caudra_config::ProxyRoute;
 use caudra_config::client::{self, Body, HttpClient, Response as HttpResponse, TransportError};
-use caudra_providers::accounts::hub::{LentMcpCredential, LentMcpRefusal};
+use caudra_providers::accounts::hub::{LentMcpAuth, LentMcpCredential, LentMcpRefusal};
 use caudra_storage::auth::{McpServerName, load_mcp_auth};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, future};
@@ -33,10 +33,13 @@ use super::listen::{self, backoff};
 use super::message::{self, Message, Request as ServerRequest, Response, ResponseBody};
 use super::oauth;
 use super::protocol::{
-    INITIALIZE_METHOD, INITIALIZED_NOTIFICATION, JsonRpcNotification, JsonRpcRequest,
-    LISTEN_METHOD, PROMPTS_GET_METHOD, RESOURCES_READ_METHOD, ServerCapabilities,
-    TOOLS_CALL_METHOD, TOOLS_LIST_METHOD, initialize_params, is_modern_error,
+    HEADER_MISMATCH, INITIALIZE_METHOD, INITIALIZED_NOTIFICATION, INTERNAL_ERROR, INVALID_PARAMS,
+    INVALID_REQUEST, JsonRpcNotification, JsonRpcRequest, LEGACY_RESOURCE_NOT_FOUND, LISTEN_METHOD,
+    METHOD_NOT_FOUND, MISSING_REQUIRED_CLIENT_CAPABILITY, PARSE_ERROR, PROMPTS_GET_METHOD,
+    RESOURCES_READ_METHOD, ServerCapabilities, TOOLS_CALL_METHOD, TOOLS_LIST_METHOD,
+    UNSUPPORTED_PROTOCOL_VERSION, URL_ELICITATION_REQUIRED, initialize_params, is_modern_error,
 };
+use super::revocation::Revocation;
 use super::transport::{BoxFuture, McpTransport};
 
 const SESSION_HEADER: &str = "mcp-session-id";
@@ -77,6 +80,24 @@ const LISTEN_REFUSED: &str = "server refused the GET stream";
 const LENT_WITH_AUTHORIZATION: &str =
     "a server that uses a lent token cannot also set an Authorization header";
 const LENT_HEADER_INVALID: &str = "a header the hub lent is not one HTTP takes";
+/// What a server that signs in with what the hub lends is shown to have
+/// said in an error, as its words could echo what it was sent.
+const LENT_ERROR_HIDDEN: &str =
+    "the server's own words are not shown, as it signs in with what the hub lends";
+/// The JSON-RPC codes a lent server's error keeps: those of JSON-RPC and
+/// MCP. Any other reads as an internal error.
+const SHOWN_RPC_CODES: [i64; 10] = [
+    PARSE_ERROR,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    INVALID_PARAMS,
+    INTERNAL_ERROR,
+    LEGACY_RESOURCE_NOT_FOUND,
+    HEADER_MISMATCH,
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
+    UNSUPPORTED_PROTOCOL_VERSION,
+    URL_ELICITATION_REQUIRED,
+];
 
 pub struct HttpTransport {
     shared: Arc<Shared>,
@@ -91,9 +112,9 @@ struct Shared {
     client: HttpClient,
     headers: HashMap<String, String>,
     resolved: Vec<IpAddr>,
+    /// The `Authorization` header this process holds; a lent credential is
+    /// asked of its lender before each request instead.
     auth: Mutex<Option<Credential>>,
-    /// Set once a lender was asked for its first credential.
-    lent_primed: OnceCell<()>,
     source: Option<AuthSource>,
     negotiated: Mutex<Negotiated>,
     /// Held while a lost session is replaced, so concurrent calls that all
@@ -212,10 +233,10 @@ impl HttpTransport {
             .cloned()
             .and_then(|k| headers.remove(&k));
         let auth = match &source {
-            Some(AuthSource::Lent(_)) if configured.is_some() => {
+            Some(AuthSource::Lent(..)) if configured.is_some() => {
                 return Err(start_failed(LENT_WITH_AUTHORIZATION.into()));
             }
-            Some(AuthSource::Lent(_)) => None,
+            Some(AuthSource::Lent(..)) => None,
             Some(AuthSource::Stored(storage)) => configured.or_else(|| {
                 let name = McpServerName::new(name).ok()?;
                 let tokens = load_mcp_auth(storage, &name, url)?.tokens?;
@@ -256,7 +277,6 @@ impl HttpTransport {
                 headers,
                 resolved: resolved.to_vec(),
                 auth: Mutex::new(auth),
-                lent_primed: OnceCell::new(),
                 source,
                 negotiated: Mutex::new(Negotiated::default()),
                 reinitializing: Mutex::new(()),
@@ -297,6 +317,102 @@ impl Shared {
         self.inbound
             .refuse(McpServerStatus::Failed(error.to_string()));
         error
+    }
+
+    /// Why the lender lent nothing, refusing the server for good once the
+    /// hub is signed out of it.
+    fn unlent(&self, refusal: LentMcpRefusal) -> McpError {
+        match refusal {
+            LentMcpRefusal::SignedOut => self.signed_out(),
+            LentMcpRefusal::Refused(reason) => McpError::HubUnlent {
+                server: self.server(),
+                reason,
+            },
+        }
+    }
+
+    /// The lend of a server the hub lends, which every send checks.
+    fn revocation(&self) -> Option<&Revocation> {
+        match &self.source {
+            Some(AuthSource::Lent(_, revocation)) => Some(revocation),
+            _ => None,
+        }
+    }
+
+    /// Sends `request`, unless the lend of the server was taken back, and
+    /// drops it in flight once it is.
+    async fn send(&self, request: Request<Vec<u8>>) -> Result<HttpResponse, McpError> {
+        self.guarded(async {
+            self.client
+                .send(request)
+                .await
+                .map_err(|e| self.write_failed(e))
+        })
+        .await
+    }
+
+    /// Runs `work` until it ends or the lend of the server is taken back.
+    async fn guarded<T>(
+        &self,
+        work: impl Future<Output = Result<T, McpError>>,
+    ) -> Result<T, McpError> {
+        match self.revocation() {
+            Some(revocation) => revocation.guard(&self.name, work).await,
+            None => work.await,
+        }
+    }
+
+    /// What `error` may show of what the server said: for a server that
+    /// signs in with what the hub lends, its status and a known JSON-RPC
+    /// code, and only the data a client acts on, never its words, which
+    /// could echo what it was sent.
+    fn shown(&self, error: McpError) -> McpError {
+        if self
+            .revocation()
+            .is_none_or(|revocation| revocation.auth() == LentMcpAuth::None)
+        {
+            return error;
+        }
+        match error {
+            McpError::RpcError {
+                server, code, data, ..
+            } => McpError::RpcError {
+                server,
+                code: if SHOWN_RPC_CODES.contains(&code) {
+                    code
+                } else {
+                    INTERNAL_ERROR
+                },
+                message: LENT_ERROR_HIDDEN.into(),
+                data: data.filter(|_| {
+                    [UNSUPPORTED_PROTOCOL_VERSION, URL_ELICITATION_REQUIRED].contains(&code)
+                }),
+            },
+            McpError::MissingCapability { server, .. } => McpError::RpcError {
+                server,
+                code: MISSING_REQUIRED_CLIENT_CAPABILITY,
+                message: LENT_ERROR_HIDDEN.into(),
+                data: None,
+            },
+            McpError::HttpError { server, status, .. } => McpError::HttpError {
+                server,
+                status,
+                reason: StatusCode::from_u16(status)
+                    .ok()
+                    .and_then(|status| status.canonical_reason())
+                    .unwrap_or(LENT_ERROR_HIDDEN)
+                    .into(),
+            },
+            McpError::InvalidResponse { server, .. } => McpError::InvalidResponse {
+                server,
+                reason: LENT_ERROR_HIDDEN.into(),
+            },
+            McpError::Elicitation { server, .. } => McpError::Elicitation {
+                server,
+                reason: LENT_ERROR_HIDDEN.into(),
+            },
+            error => error,
+        }
     }
 
     fn write_failed(&self, error: TransportError) -> McpError {
@@ -384,7 +500,8 @@ impl Shared {
                     self.timeout,
                     self.exchange(method, id, body, &mirrored, tracked.route()),
                 )
-                .await;
+                .await
+                .map_err(|error| self.shown(error));
             if let Some(cancel) = &mut cancel {
                 cancel.settle(&result);
             }
@@ -631,9 +748,13 @@ impl Shared {
     fn answer(self: &Arc<Self>, request: ServerRequest, route: Option<Route>) {
         let shared = Arc::clone(self);
         smol::spawn(async move {
-            if let Some(reply) = shared.inbound.answer(request, route).await
-                && let Err(error) = shared.post(reply.to_string().into_bytes()).await
-            {
+            let answered = shared.guarded(async {
+                match shared.inbound.answer(request, route).await {
+                    Some(reply) => shared.post(reply.to_string().into_bytes()).await,
+                    None => Ok(()),
+                }
+            });
+            if let Err(error) = answered.await {
                 warn!(server = %shared.name, %error, "MCP reply to a server request failed");
             }
         })
@@ -702,38 +823,32 @@ impl Shared {
             .await
     }
 
-    /// What to sign in with. A lender is asked for its first credential
-    /// off the async runtime, before the first request.
-    async fn current_auth(&self) -> Option<Credential> {
-        self.lent_primed
-            .get_or_init(|| async {
-                if let Some(AuthSource::Lent(lender)) = &self.source {
-                    let lender = Arc::clone(lender);
-                    if let Some(lent) = smol::unblock(move || lender.current()).await {
-                        *self.auth.lock().await = Some(Credential::Lent(lent));
-                    }
-                }
-            })
-            .await;
-        self.auth.lock().await.clone()
+    /// What to sign in with: the `Authorization` header this process
+    /// holds, or what the lender lends now, asked off the async runtime
+    /// before every request. A lender that lends nothing sends nothing.
+    async fn credential(&self) -> Result<Option<Credential>, McpError> {
+        let Some(AuthSource::Lent(lender, _)) = &self.source else {
+            return Ok(self.auth.lock().await.clone());
+        };
+        let lender = Arc::clone(lender);
+        smol::unblock(move || lender.lend(None))
+            .await
+            .map(|lent| lent.map(Credential::Lent))
+            .map_err(|refusal| self.unlent(refusal))
     }
 
-    /// Sends what `build` makes with the bearer token. A 401 renews the
-    /// token once for all the sends that share `renewed`: a second 401, or
-    /// a renewal the source refuses, refuses the server for good. A 401
-    /// with nothing to renew is the answer.
+    /// Sends what `build` makes with the credential. A 401 renews it once
+    /// for all the sends that share `renewed`: a second 401, or a renewal
+    /// the source refuses, refuses the server for good. A 401 with nothing
+    /// to renew is the answer.
     async fn send_authorized(
         &self,
         renewed: &mut bool,
         build: impl Fn(Option<&Credential>) -> Result<Request<Vec<u8>>, McpError>,
     ) -> Result<HttpResponse, McpError> {
-        let mut auth = self.current_auth().await;
+        let mut auth = self.credential().await?;
         loop {
-            let response = self
-                .client
-                .send(build(auth.as_ref())?)
-                .await
-                .map_err(|e| self.write_failed(e))?;
+            let response = self.send(build(auth.as_ref())?).await?;
             if response.status() != StatusCode::UNAUTHORIZED {
                 return Ok(response);
             }
@@ -752,13 +867,33 @@ impl Shared {
         }
     }
 
-    /// Single-flight renewal after a 401. Holds the `auth` lock across the
-    /// renewal so concurrent callers park instead of racing the (rotating)
-    /// refresh token. If the held value no longer matches the one the failed
-    /// request used, another caller already renewed it: reuse it.
+    /// Renewal after a 401. A lender renews what it lent in place of
+    /// `used`. A stored token renews single-flight: the `auth` lock is held
+    /// across the renewal so concurrent callers park instead of racing the
+    /// (rotating) refresh token, and one that finds the held value no
+    /// longer the one its request used reuses the renewal another made.
     async fn renewed_auth(&self, used: Option<&Credential>) -> Renewal {
-        let Some(source) = &self.source else {
-            return Renewal::Unchanged;
+        let storage = match &self.source {
+            None => return Renewal::Unchanged,
+            Some(AuthSource::Lent(lender, _)) => {
+                let lender = Arc::clone(lender);
+                let rejected = match used {
+                    Some(Credential::Lent(lent)) => Some(lent.clone()),
+                    _ => None,
+                };
+                return match smol::unblock(move || lender.lend(rejected.as_ref())).await {
+                    Ok(Some(lent)) => {
+                        info!(server = %self.name, "lent MCP credential renewed after 401");
+                        Renewal::Renewed(Credential::Lent(lent))
+                    }
+                    Ok(None) => Renewal::Unchanged,
+                    Err(refusal) => {
+                        warn!(server = %self.name, %refusal, "lent MCP credential was not renewed");
+                        Renewal::Refused(refusal)
+                    }
+                };
+            }
+            Some(AuthSource::Stored(storage)) => storage,
         };
         let mut guard = self.auth.lock().await;
 
@@ -766,37 +901,21 @@ impl Shared {
             return guard.clone().map_or(Renewal::Unchanged, Renewal::Renewed);
         }
 
-        let renewed = match source {
-            AuthSource::Stored(storage) => match oauth::silent_refresh(
-                storage,
-                &self.name,
-                &self.url,
-                Some(&self.resolved),
-                own_token(used),
-            )
-            .await
-            {
-                Ok(data) => data
-                    .and_then(|data| data.tokens)
-                    .map(|tokens| Credential::Own(bearer(&tokens.access))),
-                Err(e) => {
-                    warn!(server = %self.name, error = %e, "MCP OAuth token refresh failed");
-                    None
-                }
-            },
-            AuthSource::Lent(lender) => {
-                let lender = Arc::clone(lender);
-                let rejected = match used {
-                    Some(Credential::Lent(lent)) => Some(lent.clone()),
-                    _ => None,
-                };
-                match smol::unblock(move || lender.renew(rejected.as_ref())).await {
-                    Ok(lent) => Some(Credential::Lent(lent)),
-                    Err(refusal) => {
-                        warn!(server = %self.name, %refusal, "lent MCP credential was not renewed");
-                        return Renewal::Refused(refusal);
-                    }
-                }
+        let renewed = match oauth::silent_refresh(
+            storage,
+            &self.name,
+            &self.url,
+            Some(&self.resolved),
+            own_token(used),
+        )
+        .await
+        {
+            Ok(data) => data
+                .and_then(|data| data.tokens)
+                .map(|tokens| Credential::Own(bearer(&tokens.access))),
+            Err(e) => {
+                warn!(server = %self.name, error = %e, "MCP OAuth token refresh failed");
+                None
             }
         };
         let Some(renewed) = renewed else {
@@ -823,7 +942,12 @@ impl Shared {
                     debug!(server = %self.name, "MCP server offers no GET stream");
                     return;
                 }
-                Err(McpError::Refused { .. } | McpError::HubSignedOut { .. }) => {
+                Err(
+                    McpError::Refused { .. }
+                    | McpError::HubSignedOut { .. }
+                    | McpError::HubUnlent { .. }
+                    | McpError::Withdrawn { .. },
+                ) => {
                     debug!(server = %self.name, "MCP GET stream refused");
                     return;
                 }
@@ -915,20 +1039,25 @@ impl McpTransport for HttpTransport {
             lock(&self.listener).take();
             let shared = &self.shared;
             let negotiated = shared.negotiated.lock().await.clone();
-            if negotiated.session_id.is_none() {
+            if negotiated.session_id.is_none()
+                || shared.revocation().is_some_and(Revocation::is_revoked)
+            {
                 return;
             }
 
-            let auth = shared.auth.lock().await.clone();
-            let Ok(req) =
-                shared.build_request(Method::DELETE, Vec::new(), &negotiated, auth.as_ref(), &[])
-            else {
-                return;
-            };
-
             future::or(
                 async {
-                    let _ = shared.client.send(req).await;
+                    if let Ok(auth) = shared.credential().await
+                        && let Ok(request) = shared.build_request(
+                            Method::DELETE,
+                            Vec::new(),
+                            &negotiated,
+                            auth.as_ref(),
+                            &[],
+                        )
+                    {
+                        let _ = shared.send(request).await;
+                    }
                 },
                 async {
                     Timer::after(shared.timeout).await;
@@ -957,7 +1086,15 @@ impl McpTransport for HttpTransport {
         }
         let shared = Arc::clone(&self.shared);
         if shared.inbound.era().modern().is_none() {
-            *listener = Some(smol::spawn(shared.listen()));
+            *listener = Some(smol::spawn(async move {
+                let listened = Arc::clone(&shared).listen();
+                let _ = shared
+                    .guarded(async {
+                        listened.await;
+                        Ok(())
+                    })
+                    .await;
+            }));
             return;
         }
         let server = Arc::clone(&shared.name);
@@ -968,7 +1105,9 @@ impl McpTransport for HttpTransport {
                 let shared = Arc::clone(&shared);
                 Box::pin(async move {
                     let scope = CallScope::standing();
-                    shared.request(LISTEN_METHOD, Some(params), &scope).await
+                    shared
+                        .guarded(shared.request(LISTEN_METHOD, Some(params), &scope))
+                        .await
                 })
             },
         )));
@@ -1193,12 +1332,21 @@ mod tests {
     const RENEWED_TOKEN: &str = "renewed-token";
     const LENDER_REFUSED: &str = "the hub ended the lease";
     const LENT_HEADER: &str = "x-lent-key";
+    const LENT_BINDING: &str = "srv/lent-definition";
+    const SENT_UNLENT: &str = "a request went out for a lend that does not stand";
+    const SHOWN_LENT_SECRET: &str = "a lent server's error showed what it was sent";
+    const ECHO: &str = "{echo}";
+    const ECHO_ID: &str = "{id}";
+    const LENT_ECHO_RPC_ERROR: &str = r#"{"jsonrpc":"2.0","id":{id},"error":{"code":-31999,"message":"{echo}","data":{"sent":"{echo}"}}}"#;
+    const LENT_ECHO_BODY: &str = "the server was sent {echo}";
     const SESSION: &str = "s1";
     const RENEWED_SESSION: &str = "s2";
     const EVENT_ID: &str = "42";
     const RETRY_MS: u64 = 10;
     const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
     const GET: &str = "GET";
+    const POST: &str = "POST";
+    const DELETE: &str = "DELETE";
     /// A name no resolver answers, so only a pin can connect it.
     const UNRESOLVABLE_HOST: &str = "mcp.pinned.invalid";
     /// How long the fake server waits for the client to do its part, so a
@@ -1359,6 +1507,7 @@ mod tests {
             redirect_uri: None,
             token_endpoint: None,
             issuer: None,
+            sign_in: None,
         }
     }
 
@@ -1750,22 +1899,22 @@ mod tests {
     }
 
     struct FakeLender {
-        current: LentMcpCredential,
+        current: SyncMutex<Result<LentMcpCredential, LentMcpRefusal>>,
         renewed: Result<LentMcpCredential, LentMcpRefusal>,
-        rejected: SyncMutex<Vec<Option<LentMcpCredential>>>,
+        rejected: SyncMutex<Vec<LentMcpCredential>>,
+        revocation: Revocation,
     }
 
     impl TokenLender for FakeLender {
-        fn current(&self) -> Option<LentMcpCredential> {
-            Some(self.current.clone())
-        }
-
-        fn renew(
+        fn lend(
             &self,
             rejected: Option<&LentMcpCredential>,
-        ) -> Result<LentMcpCredential, LentMcpRefusal> {
-            lock(&self.rejected).push(rejected.cloned());
-            self.renewed.clone()
+        ) -> Result<Option<LentMcpCredential>, LentMcpRefusal> {
+            let Some(rejected) = rejected else {
+                return lock(&self.current).clone().map(Some);
+            };
+            lock(&self.rejected).push(rejected.clone());
+            self.renewed.clone().map(Some)
         }
     }
 
@@ -1785,7 +1934,7 @@ mod tests {
         lending(
             url,
             headers,
-            lent_bearer(LENT_TOKEN),
+            Ok(lent_bearer(LENT_TOKEN)),
             renewed
                 .map(lent_bearer)
                 .ok_or_else(|| LentMcpRefusal::Refused(LENDER_REFUSED.into())),
@@ -1795,15 +1944,19 @@ mod tests {
     fn lending(
         url: &str,
         headers: HashMap<String, String>,
-        current: LentMcpCredential,
+        current: Result<LentMcpCredential, LentMcpRefusal>,
         renewed: Result<LentMcpCredential, LentMcpRefusal>,
     ) -> (Result<HttpTransport, McpError>, Arc<FakeLender>) {
         let lender = Arc::new(FakeLender {
-            current,
+            current: SyncMutex::new(current),
             renewed,
             rejected: SyncMutex::default(),
+            revocation: Revocation::new(LENT_BINDING, LentMcpAuth::OAuth),
         });
-        let source = AuthSource::Lent(Arc::clone(&lender) as Arc<dyn TokenLender>);
+        let source = AuthSource::Lent(
+            Arc::clone(&lender) as Arc<dyn TokenLender>,
+            lender.revocation.clone(),
+        );
         let transport = HttpTransport::new("srv", url, &headers, &[], CLIENT_WAIT, Some(source));
         (transport, lender)
     }
@@ -1846,7 +1999,7 @@ mod tests {
             }
         }
         assert_eq!(hits.load(Ordering::SeqCst), requests);
-        assert_eq!(*lock(&lender.rejected), [Some(lent_bearer(LENT_TOKEN))]);
+        assert_eq!(*lock(&lender.rejected), [lent_bearer(LENT_TOKEN)]);
     }
 
     /// Lent header values go out as the server's own headers, marked
@@ -1869,7 +2022,7 @@ mod tests {
         let (transport, lender) = lending(
             &format!("{base}/mcp"),
             HashMap::new(),
-            lent_headers(LENT_TOKEN),
+            Ok(lent_headers(LENT_TOKEN)),
             Ok(lent_headers(RENEWED_TOKEN)),
         );
         let transport = transport.unwrap();
@@ -1893,7 +2046,7 @@ mod tests {
             *lock(&seen),
             [Some(LENT_TOKEN.to_owned()), Some(RENEWED_TOKEN.to_owned())]
         );
-        assert_eq!(*lock(&lender.rejected), [Some(lent_headers(LENT_TOKEN))]);
+        assert_eq!(*lock(&lender.rejected), [lent_headers(LENT_TOKEN)]);
     }
 
     /// A lender whose hub is signed out of the server refuses it for good
@@ -1905,7 +2058,7 @@ mod tests {
         let (transport, _) = lending(
             &format!("{base}/mcp"),
             HashMap::new(),
-            lent_bearer(LENT_TOKEN),
+            Ok(lent_bearer(LENT_TOKEN)),
             Err(LentMcpRefusal::SignedOut),
         );
         let transport = transport.unwrap();
@@ -1931,6 +2084,153 @@ mod tests {
             panic!("a lent server with its own Authorization header started");
         };
         assert_eq!(reason, LENT_WITH_AUTHORIZATION);
+    }
+
+    enum Lend {
+        Refused,
+        SignedOut,
+        Withdrawn,
+    }
+
+    /// Nothing goes out for a lend the hub refuses or took back, even to a
+    /// server that answers anyone.
+    #[test_case(Lend::Refused ; "refused")]
+    #[test_case(Lend::SignedOut ; "signed_out")]
+    #[test_case(Lend::Withdrawn ; "withdrawn")]
+    fn a_lend_that_does_not_stand_sends_nothing(lend: Lend) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let base = spawn_server(move |_| {
+            move |req: &Req| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                (200, rpc_ok(req.id()))
+            }
+        });
+        let current = match lend {
+            Lend::Refused => Err(LentMcpRefusal::Refused(LENDER_REFUSED.into())),
+            Lend::SignedOut => Err(LentMcpRefusal::SignedOut),
+            Lend::Withdrawn => Ok(lent_bearer(LENT_TOKEN)),
+        };
+        let (transport, lender) = lending(
+            &format!("{base}/mcp"),
+            HashMap::new(),
+            current,
+            Ok(lent_bearer(RENEWED_TOKEN)),
+        );
+        if let Lend::Withdrawn = lend {
+            lender.revocation.revoke();
+        }
+
+        let result = send(&transport.unwrap(), TOOLS_LIST_METHOD);
+
+        let refused = match lend {
+            Lend::Refused => matches!(result, Err(McpError::HubUnlent { .. })),
+            Lend::SignedOut => matches!(result, Err(McpError::HubSignedOut { .. })),
+            Lend::Withdrawn => matches!(result, Err(McpError::Withdrawn { .. })),
+        };
+        assert!(refused, "{result:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "{SENT_UNLENT}");
+    }
+
+    /// The lender is asked before every request, so a request carries what
+    /// the hub lends now rather than what it lent when the transport began.
+    #[test]
+    fn a_lent_credential_is_asked_for_before_every_request() {
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
+        let saw = Arc::clone(&seen);
+        let base = spawn_server(move |_| {
+            move |req: &Req| {
+                lock(&saw).push(req.auth.clone());
+                (200, rpc_ok(req.id()))
+            }
+        });
+        let (transport, lender) = lending(
+            &format!("{base}/mcp"),
+            HashMap::new(),
+            Ok(lent_bearer(LENT_TOKEN)),
+            Err(LentMcpRefusal::Refused(LENDER_REFUSED.into())),
+        );
+        let transport = transport.unwrap();
+
+        send(&transport, TOOLS_LIST_METHOD).unwrap();
+        *lock(&lender.current) = Ok(lent_bearer(RENEWED_TOKEN));
+        send(&transport, TOOLS_LIST_METHOD).unwrap();
+
+        assert_eq!(
+            *lock(&seen),
+            [
+                Some(format!("Bearer {LENT_TOKEN}")),
+                Some(format!("Bearer {RENEWED_TOKEN}"))
+            ]
+        );
+    }
+
+    /// Ending a lent server's session sends a DELETE with what the hub
+    /// lends, unless the lend was taken back: then the session ends here
+    /// alone.
+    #[test_case(false, &[POST, DELETE] ; "standing_lend_deletes_the_session")]
+    #[test_case(true,  &[POST]         ; "withdrawn_lend_sends_no_delete")]
+    fn a_withdrawn_lend_ends_its_session_without_a_request(withdrawn: bool, sent: &[&str]) {
+        let seen = Arc::new(SyncMutex::new(Vec::new()));
+        let saw = Arc::clone(&seen);
+        let base = spawn_raw(move |_| {
+            move |req: Req, stream: TcpStream| {
+                lock(&saw).push(req.method.clone());
+                respond(stream, 200, &[(SESSION_HEADER, SESSION)], &rpc_ok(req.id()));
+            }
+        });
+        let (transport, lender) = lending(
+            &format!("{base}/mcp"),
+            HashMap::new(),
+            Ok(lent_bearer(LENT_TOKEN)),
+            Err(LentMcpRefusal::Refused(LENDER_REFUSED.into())),
+        );
+        let transport = transport.unwrap();
+        send(&transport, INITIALIZE_METHOD).unwrap();
+        if withdrawn {
+            lender.revocation.revoke();
+        }
+
+        smol::block_on(transport.shutdown());
+
+        assert_eq!(*lock(&seen), sent, "{SENT_UNLENT}");
+    }
+
+    /// A server lent with a sign-in can echo what it was sent: its error
+    /// keeps the status and a known code, never its words.
+    #[test_case(200, LENT_ECHO_RPC_ERROR, Some(INTERNAL_ERROR) ; "rpc_error")]
+    #[test_case(500, LENT_ECHO_BODY,      None                 ; "http_error")]
+    #[test_case(200, LENT_ECHO_BODY,      None                 ; "invalid_response")]
+    fn a_lent_server_error_shows_nothing_it_was_sent(
+        status: u16,
+        answer: &'static str,
+        shown_code: Option<i64>,
+    ) {
+        let base = spawn_server(move |_| {
+            move |req: &Req| {
+                let auth = req.auth.clone().unwrap_or_default();
+                let body = answer
+                    .replace(ECHO_ID, &req.id().to_string())
+                    .replace(ECHO, &auth);
+                (status, body)
+            }
+        });
+        let (transport, _) = lending(
+            &format!("{base}/mcp"),
+            HashMap::new(),
+            Ok(lent_bearer(LENT_TOKEN)),
+            Err(LentMcpRefusal::Refused(LENDER_REFUSED.into())),
+        );
+
+        let error = send(&transport.unwrap(), TOOLS_LIST_METHOD).unwrap_err();
+
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(LENT_TOKEN), "{SHOWN_LENT_SECRET}");
+        let code = match error {
+            McpError::RpcError { code, .. } => Some(code),
+            _ => None,
+        };
+        assert_eq!(code, shown_code);
     }
 
     enum LentSend {
@@ -1973,7 +2273,7 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 2);
-        assert_eq!(*lock(&lender.rejected), [Some(lent_bearer(LENT_TOKEN))]);
+        assert_eq!(*lock(&lender.rejected), [lent_bearer(LENT_TOKEN)]);
         assert!(refusals.try_recv().is_ok());
     }
 

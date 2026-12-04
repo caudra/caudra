@@ -25,7 +25,10 @@ use caudra_link::control::{
 use caudra_providers::accounts::hub::{
     HubCredentials, LentMcpRefusal, install_hub_credentials, lent_mcp, lent_mcp_credential,
 };
-use caudra_storage::auth::{McpAuthData, McpServerName, OAuthTokens, now_millis, save_mcp_auth};
+use caudra_storage::auth::{
+    McpAuthData, McpServerName, OAuthTokens, delete_mcp_auth, load_mcp_auth, now_millis,
+    save_mcp_auth,
+};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
 use flume::{Receiver, Sender};
@@ -46,8 +49,9 @@ use super::hub_assignments::{
     outcomes,
 };
 use super::{Linked, TestNode, WAIT, eventually};
+use crate::link::LinkHub;
 use crate::link::headless::reread_lent_mcp;
-use crate::link::hub_accounts::{Pause, lent_to, tenures};
+use crate::link::hub_accounts::{LEASE_SIGNED_OUT, Pause, lent_to, tenures};
 use crate::link::hub_mcp::{
     HEADER_REFERENCE_KIND, HUB_MCP_FILE, SIGNS_IN_TWICE_KIND, STDIO_KIND, UNKNOWN_MCP_KIND, lend,
 };
@@ -109,6 +113,14 @@ const NEVER_REFUSED: &str = "the hub never heard the node refuse its server";
 const NEVER_LENT: &str = "the node never took the hub's server";
 const NEVER_RAN: &str = "the session never ran the lent server's tools";
 const NEVER_DROPPED: &str = "the session kept the server the hub took off";
+const NEVER_GRANTED: &str = "the hub never lent its sign-in for the definition it holds";
+const NEVER_RENEWING: &str = "the hub never began to renew its sign-in";
+const SHOWN_SECRET: &str = "a lent secret reached";
+const LOGS: &str = "the logs";
+const HUB_REPLY: &str = "a reply of the hub";
+const SESSION_ERRORS: &str = "the session's errors";
+const SESSION_STATUS: &str = "the session's server status";
+const MOVED_PATH: &str = "/moved";
 
 fn mcp(name: &str, keyless: bool) -> Value {
     json!({ "kind": "mcp", "name": name, "keyless": keyless })
@@ -283,8 +295,13 @@ fn a_hub_lends_a_keyless_or_header_remote_server_and_its_node_refuses_its_own_na
             .all(|line| line.contains(OPEN) || line.contains(KEYED)),
         "{text}"
     );
-    for shown in [&text, &given.body, &taken.body, &page.body] {
-        assert!(!shown.contains(HEADER_SECRET), "the header in {shown}");
+    for (surface, shown) in [
+        (LOGS, &text),
+        (HUB_REPLY, &given.body),
+        (HUB_REPLY, &taken.body),
+        (HUB_REPLY, &page.body),
+    ] {
+        assert!(!shown.contains(HEADER_SECRET), "{SHOWN_SECRET}: {surface}");
     }
     println!("{OWN_CONFIG_DONE}");
 }
@@ -393,9 +410,13 @@ fn a_session_signs_in_to_a_lent_server_with_the_hubs_headers() {
         panic!("{renewed:?}");
     };
     assert!(headers.keys().eq([AUTHORIZATION, EXTRA_HEADER]));
-    let text = logs.text();
-    for shown in [&text, &page.body, &lent.errors.to_string()] {
-        assert!(!shown.contains(HEADER_SECRET), "the header in {shown}");
+    let (text, errors) = (logs.text(), lent.errors.to_string());
+    for (surface, shown) in [
+        (LOGS, &text),
+        (HUB_REPLY, &page.body),
+        (SESSION_ERRORS, &errors),
+    ] {
+        assert!(!shown.contains(HEADER_SECRET), "{SHOWN_SECRET}: {surface}");
     }
     assert_eq!(
         files_holding(lent.linked.node.root(), HEADER_SECRET),
@@ -431,10 +452,14 @@ fn a_session_renews_the_hubs_token_once_the_server_turns_it_away() {
     let page = lent.linked.rig.send(Method::GET, HUB_MCP_PATH, None);
     let listing: Value = serde_json::from_str(&page.body).unwrap();
     assert_eq!(listed(&listing, OPEN)["sign_in"], SIGNED_IN);
-    let text = logs.text();
+    let (text, errors) = (logs.text(), lent.errors.to_string());
     for secret in [ACCESS_SECRET, RENEWED_SECRET, REFRESH_SECRET] {
-        for shown in [&text, &page.body, &lent.errors.to_string()] {
-            assert!(!shown.contains(secret), "{secret} in {shown}");
+        for (surface, shown) in [
+            (LOGS, &text),
+            (HUB_REPLY, &page.body),
+            (SESSION_ERRORS, &errors),
+        ] {
+            assert!(!shown.contains(secret), "{SHOWN_SECRET}: {surface}");
         }
         assert_eq!(
             files_holding(lent.linked.node.root(), secret),
@@ -447,13 +472,15 @@ fn a_session_renews_the_hubs_token_once_the_server_turns_it_away() {
 /// The server refuses to renew the hub's expired sign-in: the session
 /// shows the hub signed out of the server, the hub's list shows its
 /// sign-in refused, and the hub never spends that refresh token again,
-/// answering the next lease signed out at once.
+/// answering the next lease signed out at once. The refusal repeats the
+/// refresh token, which reaches no log, reply, or status.
 #[test]
 fn a_renewal_the_server_refuses_shows_the_server_signed_out_and_is_never_asked_again() {
     if env::var_os(OWN_CONFIG_ENV).is_none() {
         in_own_config(REFUSED_RENEWAL_TEST, &[]);
         return;
     }
+    let logs = capture_logs();
     let project = TempDir::new().unwrap();
     let lent = LentSession::lending(project.path(), Lending::OAuth { expired: true });
 
@@ -476,6 +503,153 @@ fn a_renewal_the_server_refuses_shows_the_server_signed_out_and_is_never_asked_a
     let page = lent.linked.rig.send(Method::GET, HUB_MCP_PATH, None);
     let listing: Value = serde_json::from_str(&page.body).unwrap();
     assert_eq!(listed(&listing, OPEN)["sign_in"], SIGN_IN_REFUSED);
+    let (text, status) = (logs.text(), format!("{:?}", lent.status()));
+    for (surface, shown) in [
+        (LOGS, &text),
+        (HUB_REPLY, &page.body),
+        (SESSION_STATUS, &status),
+    ] {
+        assert!(!shown.contains(REFRESH_SECRET), "{SHOWN_SECRET}: {surface}");
+    }
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// The hub assigns `OPEN`, served at `url` and signed in to with OAuth, to
+/// a node it manages, and answers the digest of the definition it lends.
+fn lending_signed_in(url: &str, hub_file: &Path) -> (Linked, Arc<LinkHub>, String) {
+    write_mcp(
+        hub_file,
+        &format!("[mcp.{OPEN}]\nurl = \"{url}\"\nallow_private = true\n"),
+    );
+    HUB_MCP_FILE.set(hub_file.to_path_buf()).unwrap();
+    let linked = managed(TestNode::local(Arc::default()).with_store());
+    sign_hub_in(&linked, url, true);
+    let given = change_now(
+        &linked.rig,
+        json!([{ "resource": mcp(OPEN, false), "add": nodes(&[&linked.id]) }]),
+    );
+    assert_eq!(outcomes(&given), [outcome(&linked.id, ASSIGNED, None)]);
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let digest = lent_digest(&links, &linked.id);
+    (linked, links, digest)
+}
+
+/// The digest of the one MCP server the hub lends node `id`.
+fn lent_digest(links: &LinkHub, id: &str) -> String {
+    lent_to(links, id).ok().unwrap().mcp.remove(0).digest()
+}
+
+fn refused(code: &str) -> LeaseOutcome {
+    LeaseOutcome::Refused {
+        code: code.to_owned(),
+    }
+}
+
+/// A grant goes with the hub's sign-in its definition names: once someone
+/// signs in on the hub again, or signs it out, the hub refuses to lend for
+/// the definition the node held. The hub notes the node holding a lease of
+/// the server until it takes the server off the node.
+#[test]
+fn a_hub_sign_in_lends_only_for_the_definition_that_names_it() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(thread::current().name().unwrap(), &[]);
+        return;
+    }
+    let served = serve_mcp(Gate {
+        takes: Mutex::new(None),
+        renews_to: Some(RENEWED_SECRET),
+        held: None,
+    });
+    let hub_config = TempDir::new().unwrap();
+    let (linked, links, first) = lending_signed_in(&served.url, &hub_config.path().join(MCP_FILE));
+    let server = McpServerName::new(OPEN).unwrap();
+
+    let granted = lend(&links, &linked.id, OPEN, None, Some(&first));
+    let leased = links
+        .hub_accounts
+        .lent_mcp_servers(&linked.id, now_millis());
+    let mut again = load_mcp_auth(&links.store, &server, &served.url).unwrap();
+    again.sign_in = Some(McpAuthData::new_sign_in());
+    save_mcp_auth(&links.store, &server, &again).unwrap();
+    let second = lent_digest(&links, &linked.id);
+    let after_sign_in = lend(&links, &linked.id, OPEN, None, Some(&first));
+    delete_mcp_auth(&links.store, &server).unwrap();
+    let after_sign_out = lend(&links, &linked.id, OPEN, None, Some(&second));
+
+    assert!(
+        matches!(granted, LeaseOutcome::Granted { .. }),
+        "{NEVER_GRANTED}"
+    );
+    assert_eq!(leased, [OPEN]);
+    assert_ne!(first, second);
+    assert_eq!(
+        [after_sign_in, after_sign_out],
+        [
+            refused(REFUSED_STALE_DEFINITION),
+            refused(REFUSED_STALE_DEFINITION)
+        ]
+    );
+    assert!(lent_to(&links, &linked.id).ok().unwrap().mcp.is_empty());
+    change_now(
+        &linked.rig,
+        json!([{ "resource": mcp(OPEN, false), "remove": nodes(&[&linked.id]) }]),
+    );
+    assert_eq!(
+        links
+            .hub_accounts
+            .lent_mcp_servers(&linked.id, now_millis()),
+        Vec::<String>::new()
+    );
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// The hub renews its sign-in to lend `OPEN` while its definition moves to
+/// another URL: a lease for the new definition never waits for or takes
+/// the token renewed for the old one, and the renewal, once done, lends
+/// nothing for a definition the hub no longer holds.
+#[test]
+fn a_renewal_for_a_definition_the_hub_replaced_lends_no_token() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(thread::current().name().unwrap(), &[]);
+        return;
+    }
+    let ((arrived, renewing), (release, released)) = (flume::unbounded(), flume::unbounded());
+    let served = serve_mcp(Gate {
+        takes: Mutex::new(None),
+        renews_to: Some(RENEWED_SECRET),
+        held: Some(Held { arrived, released }),
+    });
+    let hub_config = TempDir::new().unwrap();
+    let hub_file = hub_config.path().join(MCP_FILE);
+    let (linked, links, before) = lending_signed_in(&served.url, &hub_file);
+
+    let (renewed, moved) = thread::scope(|scope| {
+        let renewing_before = scope.spawn(|| lend(&links, &linked.id, OPEN, None, Some(&before)));
+        renewing.recv_timeout(WAIT).expect(NEVER_RENEWING);
+        write_mcp(
+            &hub_file,
+            &format!(
+                "[mcp.{OPEN}]\nurl = \"{}{MOVED_PATH}\"\nallow_private = true\noauth = {{ client_id = \"{CLIENT_ID}\" }}\n",
+                served.url
+            ),
+        );
+        let after = lent_digest(&links, &linked.id);
+        let moved = lend(&links, &linked.id, OPEN, None, Some(&after));
+        release.send(()).unwrap();
+        (renewing_before.join().unwrap(), moved)
+    });
+
+    assert_eq!(
+        [renewed, moved],
+        [refused(REFUSED_STALE_DEFINITION), refused(LEASE_SIGNED_OUT)]
+    );
+    assert_eq!(served.renewals.try_iter().count(), 1);
+    assert_eq!(
+        links
+            .hub_accounts
+            .lent_mcp_servers(&linked.id, now_millis()),
+        Vec::<String>::new()
+    );
     println!("{OWN_CONFIG_DONE}");
 }
 
@@ -616,6 +790,7 @@ impl LentSession {
                 Lending::OAuth { .. } => Some(format!("{BEARER}{RENEWED_SECRET}")),
             }),
             renews_to: (lending == Lending::OAuth { expired: false }).then_some(RENEWED_SECRET),
+            held: None,
         });
         let hub_config = TempDir::new().unwrap();
         let hub_file = hub_config.path().join(MCP_FILE);
@@ -781,6 +956,7 @@ fn sign_hub_in(linked: &Linked, url: &str, expired: bool) {
         redirect_uri: None,
         token_endpoint: Some(format!("{origin}{TOKEN_PATH}")),
         issuer: None,
+        sign_in: None,
     };
     save_mcp_auth(&links.store, &McpServerName::new(OPEN).unwrap(), &data).unwrap();
 }
@@ -788,10 +964,19 @@ fn sign_hub_in(linked: &Linked, url: &str, expired: bool) {
 /// What the test server takes: the `Authorization` value every MCP request
 /// must carry, any while `None`, and the access token its token endpoint
 /// renews to, which then is the one it takes, refusing every renewal while
-/// `None`.
+/// `None` with a description that repeats what it was sent. A renewal waits
+/// for `held` to release it, when there is one.
 struct Gate {
     takes: Mutex<Option<String>>,
     renews_to: Option<&'static str>,
+    held: Option<Held>,
+}
+
+/// Where the token endpoint tells a renewal arrived, and waits to answer
+/// it.
+struct Held {
+    arrived: Sender<()>,
+    released: Receiver<()>,
 }
 
 /// Where the test server answers, and what it saw: each tool call, the
@@ -846,9 +1031,12 @@ fn answer(stream: TcpStream, gate: &Gate, seeing: &Seeing) {
         return;
     };
     if request.path == TOKEN_PATH {
-        let _ = seeing
-            .renewed
-            .send(String::from_utf8_lossy(&request.body).into_owned());
+        let asked = String::from_utf8_lossy(&request.body).into_owned();
+        let _ = seeing.renewed.send(asked.clone());
+        if let Some(held) = &gate.held {
+            let _ = held.arrived.send(());
+            let _ = held.released.recv_timeout(WAIT);
+        }
         let (status, reply) = match gate.renews_to {
             Some(token) => {
                 *gate.takes.lock().unwrap() = Some(format!("{BEARER}{token}"));
@@ -857,7 +1045,10 @@ fn answer(stream: TcpStream, gate: &Gate, seeing: &Seeing) {
                     json!({ "access_token": token, "token_type": "Bearer", "expires_in": TOKEN_LIFETIME_MS / 1000 }),
                 )
             }
-            None => (400, json!({ "error": INVALID_GRANT })),
+            None => (
+                400,
+                json!({ "error": INVALID_GRANT, "error_description": asked }),
+            ),
         };
         return respond(stream, status, &reply);
     }

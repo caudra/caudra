@@ -2760,6 +2760,7 @@ mod tests {
             redirect_uri: None,
             token_endpoint: None,
             issuer: Some(issuer.to_owned()),
+            sign_in: None,
         };
         save_mcp_auth(node.storage(), &McpServerName::new(name).unwrap(), &data).unwrap();
     }

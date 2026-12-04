@@ -29,7 +29,7 @@ use url::Url;
 
 use crate::{
     CloseCode, HubAddress, LinkError, Management, PublicIdentity, PublicKey, Result, WIRE_VERSION,
-    identity::{Locator, random_id},
+    identity::{Encoded, Locator, random_id},
     todos::TodoSummary,
 };
 
@@ -103,6 +103,32 @@ pub const MAX_HUB_MCP_HEADERS: usize = 16;
 pub const MAX_HUB_MCP_HEADER_NAME_CHARS: usize = 128;
 /// What an HTTP header name holds beside letters and digits.
 const HEADER_TOKEN_MARKS: &[u8] = b"!#$%&'*+-.^_`|~";
+/// The headers a lent server may not sign in with, in lowercase: those
+/// that frame the request or its connection, speak to a proxy, or that the
+/// MCP transport sets itself.
+const RESERVED_MCP_HEADERS: [&str; 15] = [
+    "accept",
+    "connection",
+    "content-length",
+    "content-type",
+    "expect",
+    "host",
+    "keep-alive",
+    "last-event-id",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+/// The prefix of the headers the MCP transport sets itself, in lowercase.
+const RESERVED_MCP_HEADER_PREFIX: &str = "mcp-";
+/// The longest [`HubMcpServer::sign_in`].
+pub const MAX_HUB_MCP_SIGN_IN_CHARS: usize = 64;
+/// A locator as long as any other, which measures a message.
+const MEASURED_LOCATOR: Locator = Encoded([0; 16]);
 /// The codes a node refuses a [`HubMcpServer`] with, beside
 /// [`REFUSED_VERSION`], [`REFUSED_BASE_URL`], [`REFUSED_DEFINITION`],
 /// [`REFUSED_NAME_TAKEN`] and [`REFUSED_TOO_MANY`].
@@ -722,8 +748,11 @@ pub enum HubMcpAuth {
 /// `timeout` is in milliseconds, and `allow_private` lets the node reach it
 /// at a loopback, private, or link-local address, or over plain HTTP.
 /// `headers` names, in order, the headers whose values the hub leases for a
-/// server that signs in with [`HubMcpAuth::Headers`]. `unknown` holds each
-/// field this build does not read, which refuses it.
+/// server that signs in with [`HubMcpAuth::Headers`]. `sign_in` names the
+/// hub's OAuth sign-in a server that signs in with [`HubMcpAuth::Oauth`]
+/// lends now, and moves with each new sign-in or sign-out, so the node
+/// drops what it was lent of the one before. It holds no secret. `unknown`
+/// holds each field this build does not read, which refuses it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubMcpServer {
     pub version: u32,
@@ -735,6 +764,8 @@ pub struct HubMcpServer {
     pub allow_private: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unknown: BTreeMap<String, Value>,
 }
@@ -743,14 +774,17 @@ impl HubMcpServer {
     /// The code a node refuses this definition with on its face, `None`
     /// when it is one this build reads: its own shape with no other field,
     /// an MCP server name, a timeout `mcp.toml` takes, header names only for
-    /// a server that signs in with them, each a token named once in order,
-    /// and an `http` or `https` URL with no credentials, query, or fragment.
+    /// a server that signs in with them, each a token named once in order
+    /// and none that frames the request or the transport sets, a sign-in
+    /// named only for one that signs in with OAuth, and an `http` or
+    /// `https` URL with no credentials, query, or fragment.
     pub fn problem(&self) -> Option<&'static str> {
         if self.version != HUB_MCP_VERSION {
             Some(REFUSED_VERSION)
         } else if !self.unknown.is_empty()
             || !(1..=MAX_HUB_MCP_TIMEOUT_MS).contains(&self.timeout)
             || !self.headers_take()
+            || !self.sign_in_takes()
         {
             Some(REFUSED_DEFINITION)
         } else if McpServerName::new(&self.name).is_err() {
@@ -765,23 +799,29 @@ impl HubMcpServer {
     }
 
     /// Whether `headers` are named for a server that signs in with them
-    /// alone, within bounds, each an HTTP token, ordered by its lowercase
-    /// form with none named twice.
+    /// alone, within bounds, each an HTTP token no request reserves,
+    /// ordered by its lowercase form with none named twice.
     fn headers_take(&self) -> bool {
-        let token = |name: &String| {
-            (1..=MAX_HUB_MCP_HEADER_NAME_CHARS).contains(&name.len())
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || HEADER_TOKEN_MARKS.contains(&byte))
-        };
         let signs_in_with_headers = self.auth == HubMcpAuth::Headers;
         signs_in_with_headers != self.headers.is_empty()
             && self.headers.len() <= MAX_HUB_MCP_HEADERS
-            && self.headers.iter().all(token)
+            && self.headers.iter().all(|name| lendable_header(name))
             && self
                 .headers
                 .windows(2)
                 .all(|pair| pair[0].to_ascii_lowercase() < pair[1].to_ascii_lowercase())
+    }
+
+    /// Whether `sign_in` is named only for a server that signs in with
+    /// OAuth, within bounds, in letters, digits, hyphens, and underscores.
+    fn sign_in_takes(&self) -> bool {
+        self.sign_in.as_ref().is_none_or(|sign_in| {
+            self.auth == HubMcpAuth::Oauth
+                && (1..=MAX_HUB_MCP_SIGN_IN_CHARS).contains(&sign_in.len())
+                && sign_in
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
     }
 
     /// A digest of every field, which both ends compute alike, so a lease
@@ -798,6 +838,27 @@ impl HubMcpServer {
 pub struct RefusedMcpServer {
     pub name: String,
     pub code: String,
+}
+
+/// Whether a lent MCP server may sign in with header `name`: an HTTP token
+/// within bounds that neither frames the request nor is the transport's.
+pub fn lendable_header(name: &str) -> bool {
+    let lowercase = name.to_ascii_lowercase();
+    (1..=MAX_HUB_MCP_HEADER_NAME_CHARS).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || HEADER_TOKEN_MARKS.contains(&byte))
+        && !RESERVED_MCP_HEADERS.contains(&lowercase.as_str())
+        && !lowercase.starts_with(RESERVED_MCP_HEADER_PREFIX)
+}
+
+/// Whether `value` is one an HTTP header carries as sent: visible ASCII,
+/// spaces, and tabs, with no line break.
+pub fn header_value_takes(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte == b'\t' || (b' '..=b'~').contains(&byte))
 }
 
 /// Whether `base_url` is an `http` or `https` URL with a host and no
@@ -834,6 +895,21 @@ pub enum LeaseGrant {
     Headers {
         headers: BTreeMap<String, LeasedSecret>,
     },
+}
+
+impl LeaseGrant {
+    /// Whether the answer that grants it fits in one control message.
+    pub fn fits(&self) -> bool {
+        Message::Lease {
+            request: MEASURED_LOCATOR,
+            outcome: LeaseOutcome::Granted {
+                grant: self.clone(),
+                tenure: MEASURED_LOCATOR,
+            },
+        }
+        .encode()
+        .is_ok()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

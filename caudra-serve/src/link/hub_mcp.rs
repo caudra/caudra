@@ -9,11 +9,11 @@
 //! server never leaves the hub.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ops::Range;
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -21,27 +21,30 @@ use axum::routing::get;
 use axum::{Json, Router};
 use caudra_agent::mcp::config::{RawServerConfig, RawTransport};
 use caudra_agent::mcp::file::{McpFile, McpFileError};
-use caudra_agent::mcp::oauth::{OAuthError, silent_refresh};
+use caudra_agent::mcp::oauth::silent_refresh;
 use caudra_config::global_config_dir;
 use caudra_config::interpolation::holds_reference;
 use caudra_config::mcp::{MAX_TIMEOUT_MS, MCP_FILE};
 use caudra_link::Acting;
 use caudra_link::control::{
     HUB_MCP_VERSION, HubMcpAuth, HubMcpServer, LeaseGrant, LeaseOutcome, LeasedSecret,
-    MAX_HUB_MCP_TIMEOUT_MS, REFUSED_DEFINITION, REFUSED_STALE_DEFINITION,
+    MAX_HUB_MCP_TIMEOUT_MS, REFUSED_DEFINITION, REFUSED_STALE_DEFINITION, header_value_takes,
 };
 use caudra_link::identity::Locator;
 use caudra_providers::accounts::hub::Lease;
 use caudra_storage::StateDir;
-use caudra_storage::auth::{McpServerName, OAuthTokens, load_mcp_auth};
+use caudra_storage::auth::{
+    McpAuthData, McpServerName, OAuthTokens, hold_mcp_auth, load_mcp_auth, now_millis,
+};
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::hub_accounts::{
-    Failure, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING,
-    LEASE_SIGNED_OUT, managed_in, tenures, unreadable,
+    Failure, Granted, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING,
+    LEASE_SIGNED_OUT, LEASE_TOO_LARGE, managed_in, tenures, unreadable,
 };
+use super::hub_leases::LEASE_TERM;
 use super::hub_providers::REFERENCE_KIND;
 use super::lease_work::Lent;
 use super::{LinkHub, blocking};
@@ -59,20 +62,30 @@ pub(crate) const HEADER_REFERENCE_KIND: &str = "header_reference";
 /// Why a server may not leave the hub: it sends headers and signs in with
 /// OAuth too, where a node is lent one or the other.
 pub(crate) const SIGNS_IN_TWICE_KIND: &str = "headers_and_oauth";
+/// Why a server may not leave the hub: a header value is not one HTTP
+/// carries, or its headers do not fit in one link message.
+pub(crate) const HEADER_VALUES_KIND: &str = "header_values";
 const STDIO: &str =
     "It runs as a process on the hub, which never leaves it. A hub lends only remote HTTP servers";
 const REFERENCE: &str = "Its URL reads a variable or a file, which never leaves the hub. Write the URL out in mcp.toml to lend it";
 const HEADER_REFERENCE: &str = "A header value reads a variable or a file, which never leaves the hub. Write the value out in mcp.toml to lend it";
 const SIGNS_IN_TWICE: &str =
     "It sends headers and signs in with OAuth too. A hub lends a server that signs in one way only";
-const DEFINITION: &str = "Its timeout or header names are not ones a node takes";
+const HEADER_VALUES: &str = "A header value holds a line break or a character HTTP does not carry, or the headers are too long to lend";
+const DEFINITION: &str = "Its timeout or header names are not ones a node takes. A lent server may not set a header such as Host or Content-Length, or one the MCP transport sets itself";
 const UNSAFE: &str = "Its name or URL is not one a node takes: the URL must be http or https with no user name, password, query, or fragment";
 /// Keys the hub's renewals of its MCP sign-ins apart from its accounts'
 /// in the lends its lease work shares, as no provider is named so.
 const MCP_LEND: &str = "mcp:";
-/// The statuses with which a token endpoint refuses a renewal for good, as
-/// a spent or revoked refresh token or a client it no longer knows.
-const CLIENT_ERRORS: Range<u16> = 400..500;
+/// Parts the server's name from its definition's digest in what a renewal
+/// is shared by.
+const LEND_SEPARATOR: char = '/';
+/// What [`HubMcpServer::sign_in`] names a sign-in stored before Caudra
+/// named them, so signing it out still moves it.
+const UNNAMED_SIGN_IN: &str = "unnamed";
+/// How long the hub leaves a sign-in be after its server refused to renew
+/// it for now, as busy or failing, before it asks again.
+const RENEWAL_BACKOFF: Duration = Duration::from_secs(30);
 
 const _: () = assert!(MAX_HUB_MCP_TIMEOUT_MS == MAX_TIMEOUT_MS);
 
@@ -123,42 +136,100 @@ impl Exported {
 }
 
 /// What the hub knows of its own OAuth sign-ins to the servers it lends,
-/// in memory only: the digest of each refresh token a server refused, so
-/// the hub never spends it again and answers signed out until someone
-/// signs in on the hub again.
+/// in memory only: the last refusal of each server to renew one. A sign-in
+/// refused for good is never spent again, and the hub answers signed out
+/// until someone signs in on the hub again. One refused for now is left be
+/// for [`RENEWAL_BACKOFF`].
 #[derive(Default)]
-pub(super) struct McpSignIns(Mutex<HashMap<String, [u8; 32]>>);
+pub(super) struct McpSignIns(Mutex<HashMap<String, Refusal>>);
+
+/// How a server last refused to renew one of the hub's sign-ins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refusal {
+    ForGood(Fingerprint),
+    Until(Fingerprint, Instant),
+}
+
+/// Tells one stored sign-in from another without its secret: its name and
+/// a digest of its refresh token, which a renewal may rotate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fingerprint {
+    sign_in: Option<String>,
+    refresh: [u8; 32],
+}
+
+impl Fingerprint {
+    fn of(stored: &McpAuthData) -> Option<Self> {
+        let tokens = stored.tokens.as_ref()?;
+        Some(Self {
+            sign_in: stored.sign_in.clone(),
+            refresh: Sha256::digest(tokens.refresh.as_bytes()).into(),
+        })
+    }
+}
 
 impl McpSignIns {
-    fn refused(&self) -> MutexGuard<'_, HashMap<String, [u8; 32]>> {
+    fn refusals(&self) -> MutexGuard<'_, HashMap<String, Refusal>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the server `name` refused `tokens`' refresh token.
-    fn refuses(&self, name: &str, tokens: &OAuthTokens) -> bool {
-        self.refused().get(name) == Some(&refresh_digest(tokens))
+    /// Whether server `name` refused the sign-in `print` for good.
+    fn refuses(&self, name: &str, print: &Fingerprint) -> bool {
+        matches!(self.refusals().get(name), Some(Refusal::ForGood(refused)) if refused == print)
     }
 
-    fn note_refused(&self, name: &str, tokens: &OAuthTokens) {
-        self.refused()
-            .insert(name.to_owned(), refresh_digest(tokens));
+    /// Whether server `name` refused the sign-in `print` for now, until
+    /// after `now`.
+    fn waits(&self, name: &str, print: &Fingerprint, now: Instant) -> bool {
+        matches!(self.refusals().get(name), Some(Refusal::Until(refused, until)) if refused == print && now < *until)
     }
 
-    /// Where the hub's sign-in to server `name` at `url` stands now.
+    fn note(&self, name: &str, refusal: Refusal) {
+        self.refusals().insert(name.to_owned(), refusal);
+    }
+
+    fn renewed(&self, name: &str) {
+        self.refusals().remove(name);
+    }
+
+    /// Where the hub's sign-in to server `name` at `url` stands now: signed
+    /// out once its access token expired with nothing to renew it.
     fn state(&self, store: &StateDir, name: &str, url: &str) -> SignIn {
         let stored = McpServerName::new(name)
             .ok()
             .and_then(|server| load_mcp_auth(store, &server, url));
-        match stored.and_then(|data| data.tokens) {
-            Some(tokens) if self.refuses(name, &tokens) => SignIn::Refused,
-            Some(_) => SignIn::SignedIn,
-            None => SignIn::SignedOut,
+        let Some((print, tokens)) = stored
+            .as_ref()
+            .and_then(|stored| Some((Fingerprint::of(stored)?, stored.tokens.as_ref()?)))
+        else {
+            return SignIn::SignedOut;
+        };
+        if self.refuses(name, &print) {
+            SignIn::Refused
+        } else if tokens.refresh.is_empty() && tokens.is_hard_expired() {
+            SignIn::SignedOut
+        } else {
+            SignIn::SignedIn
         }
     }
 }
 
-fn refresh_digest(tokens: &OAuthTokens) -> [u8; 32] {
-    Sha256::digest(tokens.refresh.as_bytes()).into()
+/// What [`HubMcpServer::sign_in`] names `stored`'s sign-in.
+fn named(stored: &McpAuthData) -> String {
+    stored
+        .sign_in
+        .clone()
+        .unwrap_or_else(|| UNNAMED_SIGN_IN.to_owned())
+}
+
+/// The grant that lends the values `headers`.
+fn headers_grant(headers: &BTreeMap<String, String>) -> LeaseGrant {
+    LeaseGrant::Headers {
+        headers: headers
+            .iter()
+            .map(|(header, value)| (header.clone(), LeasedSecret::new(value.as_str())))
+            .collect(),
+    }
 }
 
 /// Where the hub's own OAuth sign-in to a server it lends stands.
@@ -241,11 +312,12 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
             header_values: BTreeMap::new(),
         };
     };
-    let signs_in_with_oauth = http.oauth.is_some()
-        || McpServerName::new(name)
-            .ok()
-            .and_then(|server| load_mcp_auth(state_dir, &server, &http.url))
-            .is_some_and(|auth| auth.tokens.is_some());
+    let sign_in = McpServerName::new(name)
+        .ok()
+        .and_then(|server| load_mcp_auth(state_dir, &server, &http.url))
+        .filter(|stored| stored.tokens.is_some())
+        .map(|stored| named(&stored));
+    let signs_in_with_oauth = http.oauth.is_some() || sign_in.is_some();
     let auth = if !http.headers.is_empty() {
         HubMcpAuth::Headers
     } else if signs_in_with_oauth {
@@ -260,6 +332,12 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
         Err(HEADER_REFERENCE_KIND)
     } else if auth == HubMcpAuth::Headers && signs_in_with_oauth {
         Err(SIGNS_IN_TWICE_KIND)
+    } else if !header_values
+        .values()
+        .all(|value| header_value_takes(value))
+        || !headers_grant(&header_values).fits()
+    {
+        Err(HEADER_VALUES_KIND)
     } else {
         let mut headers: Vec<String> = header_values.keys().cloned().collect();
         headers.sort_by_key(|header| header.to_ascii_lowercase());
@@ -271,6 +349,7 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
             auth,
             allow_private: http.allow_private,
             headers,
+            sign_in: sign_in.filter(|_| auth == HubMcpAuth::Oauth),
             unknown: BTreeMap::new(),
         };
         match server.problem() {
@@ -293,22 +372,37 @@ pub(super) fn unlendable_message(reason: &str) -> &'static str {
         REFERENCE_KIND => REFERENCE,
         HEADER_REFERENCE_KIND => HEADER_REFERENCE,
         SIGNS_IN_TWICE_KIND => SIGNS_IN_TWICE,
+        HEADER_VALUES_KIND => HEADER_VALUES,
         REFUSED_DEFINITION => DEFINITION,
         _ => UNSAFE,
     }
 }
 
 /// What server `name` signs in with, as the hub lends it.
+#[derive(PartialEq, Eq)]
 enum SignsIn {
     Headers(BTreeMap<String, String>),
-    OAuth { url: String },
+    OAuth {
+        url: String,
+        sign_in: Option<String>,
+    },
+}
+
+/// What node `id` may be lent of server `name` now: what it signs in
+/// with, the tenure of this hub's management it is lent in, and the digest
+/// of its definition.
+struct Lending {
+    signs_in: SignsIn,
+    tenure: Locator,
+    digest: String,
 }
 
 /// What the hub lends node `id` for its MCP server `name`, whose
 /// definition the node holds by its digest `definition`: the values of its
 /// headers, or an access token of the hub's own sign-in, renewed while it
 /// is `rejected`, the one the server just turned away. Refused unless the
-/// node may use the server now, signed in, with that definition.
+/// node may use the server now, signed in, with that definition, both when
+/// asked and once what it lends is ready.
 pub(super) fn lend(
     links: &LinkHub,
     id: &str,
@@ -323,50 +417,71 @@ pub(super) fn lend(
         }
     };
     let mut generation = links.hub_accounts.generation(id);
-    let (signs_in, tenure) = match may_lend(links, id, name, definition) {
-        Ok(lendable) => lendable,
+    let lending = match may_lend(links, id, name, definition) {
+        Ok(lending) => lending,
         Err(code) => return refused(code),
     };
-    let grant = match signs_in {
-        SignsIn::Headers(headers) => LeaseGrant::Headers {
-            headers: headers
-                .into_iter()
-                .map(|(header, value)| (header, LeasedSecret::new(value)))
-                .collect(),
-        },
-        SignsIn::OAuth { url } => match lend_token(links, name, &url, rejected) {
-            Lent::Lease(Lease::Access(tokens)) => LeaseGrant::Access {
-                access: LeasedSecret::new(tokens.access),
-                expires_ms: tokens.expires,
-                account_id: None,
-            },
-            Lent::SignedOut => return refused(LEASE_SIGNED_OUT),
-            Lent::Lease(Lease::ApiKey { .. }) | Lent::Failed => return refused(LEASE_FAILED),
-        },
+    let (grant, until_ms) = match &lending.signs_in {
+        SignsIn::Headers(headers) => (
+            headers_grant(headers),
+            now_millis().saturating_add(LEASE_TERM.as_millis() as u64),
+        ),
+        SignsIn::OAuth { url, sign_in } => {
+            match lend_token(
+                links,
+                name,
+                url,
+                &lending.digest,
+                sign_in.as_deref(),
+                rejected,
+            ) {
+                Lent::Lease(Lease::Access(tokens)) => (
+                    LeaseGrant::Access {
+                        access: LeasedSecret::new(tokens.access),
+                        expires_ms: tokens.expires,
+                        account_id: None,
+                    },
+                    tokens.expires,
+                ),
+                Lent::SignedOut => return refused(LEASE_SIGNED_OUT),
+                Lent::Lease(Lease::ApiKey { .. }) | Lent::Failed => return refused(LEASE_FAILED),
+            }
+        }
     };
+    if !grant.fits() {
+        return refused(LEASE_TOO_LARGE);
+    }
     loop {
-        if links.hub_accounts.unmoved(id, generation) {
-            return LeaseOutcome::Granted { grant, tenure };
+        match may_lend(links, id, name, definition) {
+            Ok(still) if still.tenure != lending.tenure => return refused(LEASE_NOT_MANAGING),
+            Ok(still) if still.signs_in != lending.signs_in => return refused(LEASE_FAILED),
+            Ok(_) => {}
+            Err(code) => return refused(code),
+        }
+        if links.hub_accounts.note_grant(
+            id,
+            generation,
+            Granted::McpServer(name.to_owned()),
+            lending.tenure.clone(),
+            until_ms,
+        ) {
+            return LeaseOutcome::Granted {
+                grant,
+                tenure: lending.tenure,
+            };
         }
         generation = links.hub_accounts.generation(id);
-        let code = match may_lend(links, id, name, definition) {
-            Ok((_, still)) if still == tenure => continue,
-            Ok(_) => LEASE_NOT_MANAGING,
-            Err(code) => code,
-        };
-        return refused(code);
     }
 }
 
-/// What server `name` signs in with when node `id` may be lent it now,
-/// with the tenure of this hub's management it is lent in, or the code
-/// that refuses it. It is lent only with the definition the node holds.
+/// What node `id` may be lent of server `name` now, or the code that
+/// refuses it. It is lent only with the definition the node holds.
 fn may_lend(
     links: &LinkHub,
     id: &str,
     name: &str,
     definition: Option<&str>,
-) -> Result<(SignsIn, Locator), &'static str> {
+) -> Result<Lending, &'static str> {
     let Some(tenure) = managed_in(links, id).ok().flatten() else {
         return Err(LEASE_NOT_MANAGING);
     };
@@ -378,48 +493,86 @@ fn may_lend(
         return Err(LEASE_NOT_LEASABLE);
     };
     let server = exported.definition.map_err(|_| LEASE_NOT_LEASABLE)?;
-    if definition != Some(server.digest().as_str()) {
+    let digest = server.digest();
+    if definition != Some(digest.as_str()) {
         return Err(REFUSED_STALE_DEFINITION);
     }
-    match server.auth {
-        HubMcpAuth::None => Err(LEASE_NOT_LEASABLE),
-        HubMcpAuth::Headers => Ok((SignsIn::Headers(exported.header_values), tenure)),
-        HubMcpAuth::Oauth => Ok((SignsIn::OAuth { url: server.url }, tenure)),
-    }
+    let signs_in = match server.auth {
+        HubMcpAuth::None => return Err(LEASE_NOT_LEASABLE),
+        HubMcpAuth::Headers => SignsIn::Headers(exported.header_values),
+        HubMcpAuth::Oauth => SignsIn::OAuth {
+            url: server.url,
+            sign_in: server.sign_in,
+        },
+    };
+    Ok(Lending {
+        signs_in,
+        tenure,
+        digest,
+    })
 }
 
-/// An access token of the hub's own sign-in to server `name` at `url`,
-/// renewed under the sign-in's lock while it expires or is `rejected`, and
-/// one renewal for every request that asks the same at once. Once the
-/// server refuses a renewal, the hub answers signed out without asking it
-/// again until someone signs in on the hub again.
-fn lend_token(links: &LinkHub, name: &str, url: &str, rejected: Option<&LeasedSecret>) -> Lent {
+/// An access token of the hub's sign-in `sign_in` to server `name` at
+/// `url`, renewed under the sign-in's lock while it expires or is
+/// `rejected`, and one renewal for every request that asks the same of the
+/// definition `digest` at once. Once the server refuses a renewal for good,
+/// the hub answers signed out without asking it again until someone signs
+/// in on the hub again. One it refuses for now is not asked again for
+/// [`RENEWAL_BACKOFF`].
+fn lend_token(
+    links: &LinkHub,
+    name: &str,
+    url: &str,
+    digest: &str,
+    sign_in: Option<&str>,
+    rejected: Option<&LeasedSecret>,
+) -> Lent {
     let rejected = rejected.map(LeasedSecret::expose);
-    links.lease_work.lend(MCP_LEND, name, rejected, || {
+    let shared = format!("{name}{LEND_SEPARATOR}{digest}");
+    links.lease_work.lend(MCP_LEND, &shared, rejected, || {
         let Ok(server) = McpServerName::new(name) else {
             return Lent::Failed;
         };
-        let stored = || load_mcp_auth(&links.store, &server, url).and_then(|data| data.tokens);
-        if stored().is_some_and(|tokens| links.mcp_sign_ins.refuses(name, &tokens)) {
+        let stored = || load_mcp_auth(&links.store, &server, url).filter(|data| data.tokens.is_some());
+        let Some(before) = stored() else {
+            return Lent::SignedOut;
+        };
+        let Some(print) = Fingerprint::of(&before).filter(|_| sign_in == Some(named(&before).as_str())) else {
+            return Lent::Failed;
+        };
+        let sign_ins = &links.mcp_sign_ins;
+        if sign_ins.refuses(name, &print) {
             return Lent::SignedOut;
         }
+        if sign_ins.waits(name, &print, Instant::now()) {
+            return Lent::Failed;
+        }
         match future::block_on(silent_refresh(&links.store, name, url, None, rejected)) {
-            Ok(Some(data)) => data.tokens.map_or(Lent::SignedOut, |tokens| {
-                Lent::Lease(Lease::Access(OAuthTokens {
-                    refresh: String::new(),
-                    ..tokens
-                }))
-            }),
+            Ok(Some(data)) if sign_in == Some(named(&data).as_str()) => {
+                data.tokens.map_or(Lent::SignedOut, |tokens| {
+                    sign_ins.renewed(name);
+                    Lent::Lease(Lease::Access(OAuthTokens {
+                        refresh: String::new(),
+                        ..tokens
+                    }))
+                })
+            }
+            Ok(Some(_)) => Lent::Failed,
             Ok(None) => Lent::SignedOut,
-            Err(OAuthError::ServerRejected { status, .. }) if CLIENT_ERRORS.contains(&status) => {
-                if let Some(tokens) = stored() {
-                    links.mcp_sign_ins.note_refused(name, &tokens);
+            Err(error) if error.refused_for_good() => {
+                let tried = hold_mcp_auth(&links.store, &server).is_ok_and(|_lock| {
+                    stored().and_then(|after| Fingerprint::of(&after)).as_ref() == Some(&print)
+                });
+                if !tried {
+                    return Lent::Failed;
                 }
-                tracing::warn!(server = %name, status, "the server refused to renew the hub's MCP sign-in");
+                sign_ins.note(name, Refusal::ForGood(print));
+                tracing::warn!(server = %name, kind = error.kind(), "the server refused for good to renew the hub's MCP sign-in");
                 Lent::SignedOut
             }
             Err(error) => {
-                tracing::warn!(server = %name, %error, "could not renew the hub's MCP sign-in to lend it");
+                sign_ins.note(name, Refusal::Until(print, Instant::now() + RENEWAL_BACKOFF));
+                tracing::warn!(server = %name, kind = error.kind(), "could not renew the hub's MCP sign-in to lend it");
                 Lent::Failed
             }
         }
@@ -544,6 +697,7 @@ fn listed(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Instant;
 
     use caudra_agent::mcp::config::HTTP_TRANSPORT;
     use caudra_link::control::{HUB_MCP_VERSION, HubMcpAuth, HubMcpServer};
@@ -552,7 +706,9 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{Exported, McpHeld, McpSignIns, SignIn, listed};
+    use super::{
+        Exported, Fingerprint, McpHeld, McpSignIns, RENEWAL_BACKOFF, Refusal, SignIn, listed,
+    };
 
     const NAME: &str = "manuals";
     const URL: &str = "https://manuals.example.com/mcp";
@@ -564,6 +720,8 @@ mod tests {
     const ACCESS: &str = "access-canary";
     const REFUSED_REFRESH: &str = "refresh-canary-refused";
     const NEW_REFRESH: &str = "refresh-canary-new";
+    const FIRST_SIGN_IN: &str = "first-sign-in";
+    const SECOND_SIGN_IN: &str = "second-sign-in";
 
     fn exported(auth: HubMcpAuth) -> Exported {
         Exported {
@@ -580,6 +738,7 @@ mod tests {
                     HubMcpAuth::Headers => vec![AUTHORIZATION.to_owned()],
                     HubMcpAuth::None | HubMcpAuth::Oauth => Vec::new(),
                 },
+                sign_in: None,
                 unknown: BTreeMap::new(),
             }),
             header_values: BTreeMap::new(),
@@ -623,42 +782,93 @@ mod tests {
         assert_eq!(listed.nodes, nodes);
     }
 
-    #[test]
-    fn a_sign_in_whose_renewal_the_server_refused_stays_refused_until_another() {
+    fn signed_in(
+        store: &StateDir,
+        refresh: &str,
+        sign_in: Option<&str>,
+        expires: u64,
+    ) -> McpAuthData {
+        let data = McpAuthData {
+            server_url: URL.to_owned(),
+            tokens: Some(OAuthTokens {
+                access: ACCESS.to_owned(),
+                refresh: refresh.to_owned(),
+                expires,
+                account_id: None,
+            }),
+            client_id: CLIENT_ID.to_owned(),
+            client_secret: None,
+            client_secret_expires_at: None,
+            redirect_uri: None,
+            token_endpoint: None,
+            issuer: None,
+            sign_in: sign_in.map(str::to_owned),
+        };
+        save_mcp_auth(store, &McpServerName::new(NAME).unwrap(), &data).unwrap();
+        data
+    }
+
+    /// A sign-in the server refused to renew for good stays refused until
+    /// another replaces it, even one that the server gave the same refresh
+    /// token.
+    #[test_case(NEW_REFRESH, Some(FIRST_SIGN_IN) ; "a_new_refresh_token")]
+    #[test_case(REFUSED_REFRESH, Some(SECOND_SIGN_IN) ; "the_same_refresh_token")]
+    fn a_sign_in_whose_renewal_the_server_refused_stays_refused_until_another(
+        refresh: &str,
+        sign_in: Option<&str>,
+    ) {
         let state = TempDir::new().unwrap();
         let store = StateDir::from_path(state.path().to_path_buf());
         let sign_ins = McpSignIns::default();
-        let sign_in = |refresh: &str| {
-            let tokens = OAuthTokens {
-                access: ACCESS.to_owned(),
-                refresh: refresh.to_owned(),
-                expires: 0,
-                account_id: None,
-            };
-            let data = McpAuthData {
-                server_url: URL.to_owned(),
-                tokens: Some(tokens.clone()),
-                client_id: CLIENT_ID.to_owned(),
-                client_secret: None,
-                client_secret_expires_at: None,
-                redirect_uri: None,
-                token_endpoint: None,
-                issuer: None,
-            };
-            save_mcp_auth(&store, &McpServerName::new(NAME).unwrap(), &data).unwrap();
-            tokens
-        };
         let before = sign_ins.state(&store, NAME, URL);
-        let refused = sign_in(REFUSED_REFRESH);
-        sign_ins.note_refused(NAME, &refused);
+        let refused = signed_in(&store, REFUSED_REFRESH, Some(FIRST_SIGN_IN), u64::MAX);
+        sign_ins.note(NAME, Refusal::ForGood(Fingerprint::of(&refused).unwrap()));
 
         let after_refusal = sign_ins.state(&store, NAME, URL);
-        sign_in(NEW_REFRESH);
+        signed_in(&store, refresh, sign_in, u64::MAX);
         let after_new_sign_in = sign_ins.state(&store, NAME, URL);
 
         assert_eq!(
             [before, after_refusal, after_new_sign_in],
             [SignIn::SignedOut, SignIn::Refused, SignIn::SignedIn]
+        );
+    }
+
+    /// An access token that expired with no refresh token to renew it
+    /// leaves the hub signed out.
+    #[test_case("", 0, SignIn::SignedOut ; "expired_with_nothing_to_renew_it")]
+    #[test_case("", u64::MAX, SignIn::SignedIn ; "unexpired_with_nothing_to_renew_it")]
+    #[test_case(NEW_REFRESH, 0, SignIn::SignedIn ; "expired_and_renewable")]
+    fn a_sign_in_stands_while_it_can_lend_a_token(refresh: &str, expires: u64, stands: SignIn) {
+        let state = TempDir::new().unwrap();
+        let store = StateDir::from_path(state.path().to_path_buf());
+        signed_in(&store, refresh, Some(FIRST_SIGN_IN), expires);
+
+        assert_eq!(McpSignIns::default().state(&store, NAME, URL), stands);
+    }
+
+    /// A sign-in a server refused for now is left be until the back-off
+    /// ends, and another sign-in is asked at once.
+    #[test]
+    fn a_sign_in_refused_for_now_waits_out_the_backoff() {
+        let state = TempDir::new().unwrap();
+        let store = StateDir::from_path(state.path().to_path_buf());
+        let sign_ins = McpSignIns::default();
+        let print =
+            Fingerprint::of(&signed_in(&store, REFUSED_REFRESH, Some(FIRST_SIGN_IN), 0)).unwrap();
+        let other =
+            Fingerprint::of(&signed_in(&store, REFUSED_REFRESH, Some(SECOND_SIGN_IN), 0)).unwrap();
+        let now = Instant::now();
+        sign_ins.note(NAME, Refusal::Until(print.clone(), now + RENEWAL_BACKOFF));
+
+        assert_eq!(
+            [
+                sign_ins.waits(NAME, &print, now),
+                sign_ins.waits(NAME, &print, now + RENEWAL_BACKOFF),
+                sign_ins.waits(NAME, &other, now),
+                sign_ins.refuses(NAME, &print),
+            ],
+            [true, false, false, false]
         );
     }
 }

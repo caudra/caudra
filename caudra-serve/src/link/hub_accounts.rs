@@ -97,6 +97,8 @@ pub(crate) const LEASE_SIGNED_OUT: &str = "signed_out";
 pub(crate) const LEASE_FAILED: &str = "failed";
 /// The hub works on as many lease requests as it takes now: ask again.
 pub(crate) const LEASE_BUSY: &str = "busy";
+/// What the hub would lend does not fit in one link message.
+pub(crate) const LEASE_TOO_LARGE: &str = "too_large";
 /// A tenure, each as long as any other, which measures a list's message.
 const MEASURED_TENURE: Locator = Encoded([0; 16]);
 /// How many nodes a refresh asks at once to read their quota again.
@@ -263,8 +265,8 @@ pub(crate) struct HubAccountsStore {
     /// The hub's custom providers and model endpoints each node last
     /// refused.
     refusals: Mutex<HashMap<String, Refusals>>,
-    /// The leases of accounts the hub granted each node, in memory only.
-    grants: Mutex<BTreeMap<(String, Assignment), Grant>>,
+    /// The leases the hub granted each node, in memory only.
+    grants: Mutex<BTreeMap<(String, Granted), Grant>>,
     /// The nodes the latest refresh asked that have yet to report.
     awaited: Mutex<Awaited>,
     #[cfg(test)]
@@ -293,6 +295,14 @@ struct Awaited {
     nodes: BTreeSet<String>,
     /// When the refresh stops waiting for them.
     until: Option<Instant>,
+}
+
+/// What a lease the hub granted lends: one of its accounts, or what its MCP
+/// server by that name signs in with.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Granted {
+    Account(Assignment),
+    McpServer(String),
 }
 
 /// A lease the hub granted a node, held while the tenure it was granted in
@@ -391,33 +401,42 @@ impl HubAccountsStore {
         !awaited.nodes.is_empty() && awaited.until.is_some_and(|until| now < until)
     }
 
-    fn grants(&self) -> MutexGuard<'_, BTreeMap<(String, Assignment), Grant>> {
+    fn grants(&self) -> MutexGuard<'_, BTreeMap<(String, Granted), Grant>> {
         self.grants.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes that node `id` was lent `assignment` in `tenure` at `now_ms`,
-    /// unless its accounts moved on from `generation`: answers whether it
-    /// noted it.
-    fn note_grant(
+    /// Notes that node `id` was lent `granted` in `tenure` until `until_ms`,
+    /// unless its assignments moved on from `generation`: answers whether
+    /// it noted it.
+    pub(super) fn note_grant(
         &self,
         id: &str,
         generation: u64,
-        assignment: Assignment,
+        granted: Granted,
         tenure: Locator,
-        now_ms: u64,
+        until_ms: u64,
     ) -> bool {
         let _writing = self.writing();
         if self.generation(id) != generation {
             return false;
         }
-        self.grants().insert(
-            (id.to_owned(), assignment),
-            Grant {
-                tenure,
-                until_ms: now_ms.saturating_add(LEASE_TERM.as_millis() as u64),
-            },
-        );
+        self.grants()
+            .insert((id.to_owned(), granted), Grant { tenure, until_ms });
         true
+    }
+
+    /// The MCP servers node `id` holds a lease of at `now_ms`.
+    #[cfg(test)]
+    pub(crate) fn lent_mcp_servers(&self, id: &str, now_ms: u64) -> Vec<String> {
+        self.grants()
+            .iter()
+            .filter_map(|((node, granted), grant)| match granted {
+                Granted::McpServer(name) if node == id && grant.until_ms > now_ms => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// The accounts each node holds a lease of at `now_ms`, of those lent
@@ -430,8 +449,10 @@ impl HubAccountsStore {
         let mut grants = self.grants();
         grants.retain(|_, grant| grant.until_ms > now_ms);
         let mut borrowed: BTreeMap<String, Vec<Assignment>> = BTreeMap::new();
-        for ((node, assignment), grant) in grants.iter() {
-            if tenures.get(node) == Some(&grant.tenure) {
+        for ((node, granted), grant) in grants.iter() {
+            if let Granted::Account(assignment) = granted
+                && tenures.get(node) == Some(&grant.tenure)
+            {
                 borrowed
                     .entry(node.clone())
                     .or_default()
@@ -516,13 +537,6 @@ impl HubAccountsStore {
     pub(crate) fn allows_mcp(&self, id: &str, tenure: &Locator, name: &str) -> bool {
         self.mcp(id, Some(tenure))
             .is_ok_and(|held| held.iter().any(|held| !held.keyless && held.name == name))
-    }
-
-    /// Whether node `id`'s assignments are still where they stood at
-    /// `generation`, as a save holds the lock this checks under.
-    pub(super) fn unmoved(&self, id: &str, generation: u64) -> bool {
-        let _writing = self.writing();
-        self.generation(id) == generation
     }
 
     /// Whether node `id` may be lent `provider`'s `account` in `tenure`,
@@ -698,33 +712,43 @@ impl HubAccountsStore {
     ) -> Result<Option<u64>, StoreError> {
         assigned.sort();
         assigned.dedup();
+        let mut mcp = Vec::new();
         let writing = self.writing();
         let saved = self.save(&writing, |stored| {
             if stored.revision != expected {
                 return None;
             }
             give(stored, id, tenure, |given| {
-                given.assigned = assigned.clone()
+                given.assigned = assigned.clone();
+                mcp.clone_from(&given.mcp);
             });
             Some(())
         })?;
         if saved.is_some() {
-            self.settle(id, &assigned);
+            self.settle(id, &assigned, &mcp);
         }
         self.announce(saved);
         Ok(saved)
     }
 
-    /// Moves node `id` on after its accounts became `assigned`, dropping
-    /// the readings and leases of those it lost. Runs under `writing`.
-    fn settle(&self, id: &str, assigned: &[Assignment]) {
+    /// Moves node `id` on after its accounts became `assigned` and its MCP
+    /// servers `mcp`, dropping the readings and leases of those it lost.
+    /// Runs under `writing`.
+    fn settle(&self, id: &str, assigned: &[Assignment], mcp: &[McpHeld]) {
         self.moved_on(id);
         self.readings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|(node, held), _| node != id || assigned.contains(held));
-        self.grants()
-            .retain(|(node, held), _| node != id || assigned.contains(held));
+        self.grants().retain(|(node, granted), _| {
+            node != id
+                || match granted {
+                    Granted::Account(held) => assigned.contains(held),
+                    Granted::McpServer(name) => {
+                        mcp.iter().any(|held| !held.keyless && held.name == *name)
+                    }
+                }
+        });
     }
 
     /// The store's revision and what each node `tenures` names holds now.
@@ -767,7 +791,7 @@ impl HubAccountsStore {
                         given.endpoints = held.endpoints.clone();
                         given.mcp = held.mcp.clone();
                     });
-                    moved.insert(id, held.accounts);
+                    moved.insert(id, held);
                 }
             }
             (!moved.is_empty()).then_some(())
@@ -775,8 +799,8 @@ impl HubAccountsStore {
         if stale {
             return Ok(None);
         }
-        for (id, accounts) in &moved {
-            self.settle(id, accounts);
+        for (id, held) in &moved {
+            self.settle(id, &held.accounts, &held.mcp);
         }
         self.announce(saved);
         Ok(Some(saved.unwrap_or(expected)))
@@ -1168,10 +1192,14 @@ pub(super) fn lend(
     loop {
         #[cfg(test)]
         links.hub_accounts.paused(Pause::Granting);
-        if links
-            .hub_accounts
-            .note_grant(id, generation, lent.clone(), tenure.clone(), now_millis())
-        {
+        let until_ms = now_millis().saturating_add(LEASE_TERM.as_millis() as u64);
+        if links.hub_accounts.note_grant(
+            id,
+            generation,
+            Granted::Account(lent.clone()),
+            tenure.clone(),
+            until_ms,
+        ) {
             return LeaseOutcome::Granted { grant, tenure };
         }
         generation = links.hub_accounts.generation(id);
