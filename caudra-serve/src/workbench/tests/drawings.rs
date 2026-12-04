@@ -1,21 +1,22 @@
 use std::fs::{self, File};
 
 use caudra_agent::media_diff::{MediaKind, summarize};
-use caudra_browser::deck_export::{HANDOUT_IS_PDF, SLIDE_NUMBERS};
+use caudra_browser::deck_export::{self, HANDOUT_IS_PDF, SLIDE_NUMBERS};
+use caudra_config::BrowserConfig;
 use caudra_files::fs::confined::{self, MAX_DRAWING_BYTES, MAX_FILE_BYTES};
 use http::StatusCode;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_case::test_case;
 
-#[cfg(not(feature = "web-ui"))]
-use super::super::drawing::EXPORT_UNAVAILABLE;
-use super::super::drawing::{CHANGED, NOT_TEXT};
+use super::super::drawing::{CHANGED, EXPORT_BUSY, EXPORT_UNAVAILABLE, NOT_TEXT};
 use super::super::files::hash;
 use super::super::git::NO_SUMMARY;
 use super::write_bytes::write_bytes;
 use super::{FILE, Fixture, git};
 #[cfg(not(feature = "web-ui"))]
 use crate::browser::NO_PRINT_PAGE;
+use crate::projects::project_id;
 use crate::test_server::Reply;
 
 const DRAWING: &str = "flow.excalidraw";
@@ -26,6 +27,8 @@ const AFTER: &str = "Log in";
 const NEW_DRAWING: &str = "drawings/new.excalidraw";
 const HASH_HEADER: &str = "x-caudra-content-hash";
 const EXPORT: &str = "drawing/export";
+/// A browser executable that is not there.
+const NO_BROWSER: &str = "missing-chrome";
 /// A character JSON writes as `\u0001`.
 const ESCAPED: &str = "\u{1}";
 /// Between the bound of other files and the bound of drawings.
@@ -206,16 +209,53 @@ fn exports_refuse_what_they_cannot_print(
     assert_eq!(refusal(&reply), message);
 }
 
-#[cfg(not(feature = "web-ui"))]
+/// Without the web UI's print page, or with it but no browser to print in, the server tells the
+/// page to print the deck itself.
 #[test]
-fn a_server_without_the_web_ui_cannot_export() {
-    let fixture = Fixture::new();
+fn a_server_with_nothing_to_print_in_leaves_the_print_to_the_page() {
+    let cache = TempDir::new().unwrap();
+    let browsing = BrowserConfig {
+        executable: Some(cache.path().join(NO_BROWSER)),
+        allow_unsandboxed: true,
+        ..BrowserConfig::default()
+    };
+    let held = cache.path().to_owned();
+    let fixture = Fixture::configured(move |projects| projects.browsing(browsing, held));
     fs::write(fixture.root.path().join(DRAWING), scene(BEFORE)).unwrap();
+
     let reply = fixture.post(EXPORT, json!({"path": DRAWING}));
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
     let body: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(body["reason"], EXPORT_UNAVAILABLE);
+    #[cfg(not(feature = "web-ui"))]
     assert_eq!(body["error"], NO_PRINT_PAGE);
+}
+
+#[test]
+fn an_export_while_the_project_exports_is_refused_at_once_without_reading_the_drawing() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(DRAWING), [0xff]).unwrap();
+    let _running = deck_export::admit(&project_id(fixture.root.path()).unwrap()).unwrap();
+
+    let reply = fixture.post(EXPORT, json!({"path": DRAWING}));
+
+    assert_eq!(
+        reply.status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "{}",
+        reply.body
+    );
+    let body: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        (body["reason"].as_str(), body["error"].as_str()),
+        (Some(EXPORT_BUSY), Some(deck_export::EXPORT_BUSY))
+    );
 }
 
 #[test]

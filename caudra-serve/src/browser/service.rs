@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use caudra_browser::agent::{self, AgentError, AgentRequest};
 use caudra_browser::codrive::Waiting;
 use caudra_browser::cookies::{self, CookieError, Cookies};
-use caudra_browser::deck_export::{self, ExportOptions, Exported};
+use caudra_browser::deck_export::{self, ExportOptions, Exported, Slot};
 use caudra_browser::devtools::Assets;
 use caudra_browser::discover::{self, Places};
 use caudra_browser::dom::Capability;
@@ -155,14 +155,18 @@ pub(crate) enum ExportError {
     /// The drawing, the options, or the print page refused the export.
     #[error("{0}")]
     Failed(String),
+    /// The project exports already, or the server runs as many exports as it takes.
+    #[error("{0}")]
+    Busy(String),
 }
 
-impl ExportError {
-    fn browser(error: BrowserError) -> Self {
+impl From<BrowserError> for ExportError {
+    fn from(error: BrowserError) -> Self {
         match error {
             BrowserError::NotFound(_) | BrowserError::Sandbox(_) | BrowserError::Launch(_) => {
                 Self::Unavailable(error.to_string())
             }
+            BrowserError::ExportBusy => Self::Busy(error.to_string()),
             error => Self::Failed(error.to_string()),
         }
     }
@@ -918,9 +922,10 @@ impl Browsers {
             return Ok(agent::downloaded(found, guid)?);
         }
         if let AgentRequest::DrawingExport { drawing, options } = request {
+            let slot = deck_export::admit(project)?;
             let drawing = deck_export::drawing_text(&drawing)?;
             let exported = self
-                .export_drawing(project, &drawing, options)
+                .export_drawing(&slot, project, &drawing, options)
                 .await
                 .map_err(|error| error.to_string())?;
             return Ok(json!(exported));
@@ -979,26 +984,29 @@ impl Browsers {
     }
 
     /// Exports the deck the drawing file `drawing` holds in a throwaway tab of project
-    /// `project`'s browser, with the print page of the embedded web UI.
+    /// `project`'s browser, with the print page of the embedded web UI, by the deadline of `slot`,
+    /// which starting the browser counts against.
     pub(crate) async fn export_drawing(
         &self,
+        slot: &Slot<'_>,
         project: &str,
         drawing: &str,
         options: ExportOptions,
     ) -> Result<Exported, ExportError> {
         let assets =
             print_assets().ok_or_else(|| ExportError::Unavailable(NO_PRINT_PAGE.to_owned()))?;
-        let supervisor = self
-            .supervisor(project)
-            .await
-            .map_err(|error| match error {
-                ServingError::Browser(error) => ExportError::browser(error),
-                error => ExportError::Failed(error.to_string()),
-            })?;
-        let browser = supervisor.browser().await.map_err(ExportError::browser)?;
-        deck_export::export(&browser, assets, drawing, options)
-            .await
-            .map_err(ExportError::browser)
+        slot.within(async {
+            let supervisor = self
+                .supervisor(project)
+                .await
+                .map_err(|error| match error {
+                    ServingError::Browser(error) => ExportError::from(error),
+                    error => ExportError::Failed(error.to_string()),
+                })?;
+            let browser = supervisor.browser().await?;
+            Ok(deck_export::export(&browser, assets, drawing, options).await?)
+        })
+        .await
     }
 
     /// Profile `name` for project `project`'s `open`: its own, or one a named profile may take.
