@@ -1,3 +1,5 @@
+import type { InkColor } from "./present/ink"
+
 const BYTES_PER_KIB = 1024
 
 export const LOADING_DRAWING = "Loading drawing…"
@@ -43,7 +45,7 @@ export const CANCEL_NOTES = "Cancel"
 export const LARGER_NOTES = "Larger notes"
 export const SMALLER_NOTES = "Smaller notes"
 export const NOTES_NOT_SAVED = "Could not save the notes"
-export const NOTES_FRAME_GONE = "The slide's frame is no longer in the drawing."
+export const FRAME_GONE = "The slide's frame is no longer in the drawing."
 export const START_TIMER = "Start timer"
 export const PAUSE_TIMER = "Pause timer"
 export const RESET_TIMER = "Reset timer"
@@ -51,6 +53,30 @@ export const COUNTDOWN_MINUTES = "Minutes"
 export const STEP_SCRUBBER = "Step"
 export const WALL_CLOCK = "Time of day"
 export const PACE = { on: "On pace", behind: "Behind pace", late: "Over time" } as const
+export const DRAW = "Draw"
+export const INK_TOOLBAR = "Ink"
+export const INK_TOOL_NAMES = { pen: "Pen", highlighter: "Highlighter", eraser: "Eraser" } as const
+export const UNDO_INK = "Undo"
+export const REDO_INK = "Redo"
+export const CLEAR_INK = "Clear slide"
+export const STYLUS_DRAWS = "Stylus draws"
+export const STYLUS_DRAWS_HINT = "A stylus draws even when Draw is off."
+export const KEEP_INK = "Keep on slide"
+export const KEEPING_INK = "Keeping…"
+export const INK_NOT_KEPT = "Could not keep the ink"
+
+const INK_COLOR_NAMES = { red: "Red", blue: "Blue", green: "Green", yellow: "Yellow" } as const
+const INK_NAMES = { light: "Black", dark: "White" } as const
+
+/** Why a stroke is not drawn: the slide holds `strokes` already. */
+export function inkFull(strokes: number): string {
+  return `A slide holds at most ${strokes} strokes. Erase some to draw more.`
+}
+
+/** The name of the ink colour `color` on a slide of `theme`. */
+export function inkColorName(color: InkColor, theme: keyof typeof INK_NAMES): string {
+  return color === "ink" ? INK_NAMES[theme] : INK_COLOR_NAMES[color]
+}
 
 /** Why the notes do not save: they hold more than `bytes`. */
 export function notesTooLong(bytes: number): string {
@@ -80,10 +106,16 @@ export const PRESENT_KEYS: readonly (readonly [keys: readonly string[], action: 
   [["B", "."], "Black screen"],
   [["W"], "White screen"],
   [["P"], "Presenter view, with the slides in a window for the audience"],
+  [["D"], "Draw on the slide"],
+  [["E"], "Eraser"],
+  [["Z"], "Undo ink"],
+  [["Shift Z"], "Redo ink"],
+  [["Ctrl Z", "Ctrl Y"], "Undo or redo ink while drawing"],
+  [["C"], "Clear the slide's ink"],
   [["?"], "This list"],
-  [["Esc"], "Close what is open, then leave"],
+  [["Esc"], "Close what is open, stop drawing, then leave"],
 ]
-export const PRESENT_GESTURES = "Swipe sideways to step back or on, and up or down to change slides. Tap near the left or right edge to step. Hold to point the laser."
+export const PRESENT_GESTURES = "Swipe sideways to step back or on, and up or down to change slides. Tap near the left or right edge to step. Hold to point the laser. A stylus draws."
 export const NO_SESSION = "Open a session to add this to chat."
 export const NOTHING_SELECTED = "The selected elements are no longer in the drawing."
 export const IMAGE_REFUSED = "Only PNG, JPEG, GIF, and WebP images go into a drawing."

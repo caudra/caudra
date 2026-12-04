@@ -19,6 +19,11 @@ export type Command =
   | "white"
   | "help"
   | "presenter"
+  | "draw"
+  | "eraser"
+  | "undo"
+  | "redo"
+  | "clear-ink"
   | Digit
 
 export type KeyPress = Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "metaKey" | "altKey">
@@ -43,6 +48,10 @@ const PLAIN: Readonly<Record<string, Command>> = {
   ".": "black",
   w: "white",
   p: "presenter",
+  d: "draw",
+  e: "eraser",
+  z: "undo",
+  c: "clear-ink",
 }
 /** Keys pressed with Shift. A layout may need Shift to type `?` or a digit, so those count either way. */
 const SHIFTED: Readonly<Record<string, Command>> = {
@@ -50,7 +59,11 @@ const SHIFTED: Readonly<Record<string, Command>> = {
   ArrowRight: "next-slide",
   ArrowLeft: "previous-slide",
   Escape: "escape",
+  Z: "redo",
 }
+/** Keys pressed with Ctrl or, on a Mac, Meta, which Present takes only in ink mode. */
+const CONTROL: Readonly<Record<string, Command>> = { z: "undo", y: "redo" }
+const CONTROL_SHIFTED: Readonly<Record<string, Command>> = { Z: "redo", z: "redo" }
 const ANY_SHIFT: Readonly<Record<string, Command>> = { "?": "help", ...Object.fromEntries(DIGITS.map((digit) => [digit, digit])) }
 const OVERVIEW_MOVES: Partial<Record<Command, { across: number; down: number }>> = {
   "next-step": { across: 1, down: 0 },
@@ -59,9 +72,11 @@ const OVERVIEW_MOVES: Partial<Record<Command, { across: number; down: number }>>
   "previous-slide": { across: 0, down: -1 },
 }
 
-/** The command `press` gives, or null for a key Present leaves alone, as any with Ctrl, Alt, or Meta. */
-export function commandOf(press: KeyPress): Command | null {
-  if (press.ctrlKey || press.metaKey || press.altKey) return null
+/** The command `press` gives, or null for a key Present leaves alone, as any with Alt, and any with
+ * Ctrl or Meta but undo and redo while `inking`. */
+export function commandOf(press: KeyPress, inking = false): Command | null {
+  if (press.altKey) return null
+  if (press.ctrlKey || press.metaKey) return inking ? ((press.shiftKey ? CONTROL_SHIFTED : CONTROL)[press.key] ?? null) : null
   return ANY_SHIFT[press.key] ?? (press.shiftKey ? SHIFTED : PLAIN)[press.key] ?? null
 }
 

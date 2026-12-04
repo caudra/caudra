@@ -31,7 +31,7 @@ import { deckOf, DrawingPresent, type Talk } from "./drawing-present"
 import type { Place } from "./present/navigation"
 import { linkedPlace, NOT_PRESENTING, presentSearch } from "./present/link"
 import { deckKey, rememberedPlace, rememberPlace } from "./present/memory"
-import { writeNotes } from "./present/notes"
+import { writeChange, type DeckChange } from "./present/notes"
 import type { Slide } from "@/drawing/slides"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
 import { DrawingSaver, keptDrawings, type SaveState, type Unsaved } from "./drawing-saver"
@@ -450,17 +450,17 @@ export default function DrawingViewer({
           deck: placeKey,
         }
       : undefined
-  /** Writes `notes` into the frame `frame` once the file holds every edit the editor made, then
-   * reads the file anew, so Present and the editor show the notes. */
-  const saveNotes = async (frame: string, notes: string) => {
+  /** Writes `change` of the file once it holds every edit the editor made, then reads the file anew,
+   * so Present and the editor show the change. */
+  const changeDeck = async (change: DeckChange) => {
     const shown = await savedFile()
     if (source === null || !shown) return
     const where = target()
     const write = async (text: string, base: string) => (await writeFileBytes(source, where, encoded(text), base, mediaRequest)).hash
-    await writeNotes(shown, frame, notes, write, () => readDrawing(item, where, mediaRequest))
+    await writeChange(shown, change, write, () => readDrawing(item, where, mediaRequest))
     await readAnew()
   }
-  const notesEditable = editable && source !== null && drawing !== null && !unopened
+  const deckEditable = editable && source !== null && drawing !== null && !unopened
   useEffect(() => {
     if (linked === null) linkTaken.current = false
     else if (presenting) linkTaken.current = true
@@ -517,7 +517,7 @@ export default function DrawingViewer({
         {deck && deck.slides.length > 0 && exportDeck && <DrawingExportMenu exports={exports} exportDeck={exportDeck} />}
         {!editing && !canEdit && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
       </div>
-      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} start={presenting.start} close={closePresenting} moved={presentMoved} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} talk={talk} saveNotes={notesEditable ? saveNotes : undefined} />}
+      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} start={presenting.start} close={closePresenting} moved={presentMoved} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} talk={talk} changeDeck={deckEditable ? changeDeck : undefined} />}
       {conflict && (
         <HeldEdits
           testId="drawing-conflict"

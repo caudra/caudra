@@ -11,7 +11,7 @@ import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } f
 import type { WorkPart } from "../client/src/drawing/work"
 import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
-import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, EDIT_NOTES, EXPORT_HANDOUT, EXPORT_PDF, NOTES, PRESENT, PRESENTER, SAVE_NOTES, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, slidePosition, stepPosition, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DRAW, DROP_REFUSED, EDIT_NOTES, KEEP_INK, EXPORT_HANDOUT, EXPORT_PDF, NOTES, PRESENT, PRESENTER, SAVE_NOTES, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, slidePosition, stepPosition, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { CALL_CHANGES } from "../src/media/summary-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
@@ -1847,6 +1847,52 @@ test("Presenter opens a window for the audience that follows the presenter's key
   expect(errors).toEqual([])
 })
 
+/** Drags the mouse across `picture` from and to the shares of its size given. */
+async function strokeOver(page: Page, picture: Locator, from: [number, number], to: [number, number]) {
+  const { x, y, width, height } = (await picture.boundingBox())!
+  await page.mouse.move(x + width * from[0], y + height * from[1])
+  await page.mouse.down()
+  await page.mouse.move(x + width * to[0], y + height * to[1], { steps: 8 })
+  await page.mouse.up()
+}
+
+test("Draw inks over the slide without changing the file, the audience's window shows the ink, and Keep on slide saves it into the slide's frame", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "the drag draws with a mouse")
+  const { root, errors } = await drawFlow(page, context, info, "drawing-ink")
+  const path = join(root, DECK_FILE)
+  const text = drawingFile(TALK_DECK)
+  await writeFile(path, text)
+  const viewer = await openInFiles(page, DECK_FILE)
+  await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
+  const present = page.getByTestId("drawing-present")
+  await expectDrawn(present.getByTestId("slide-picture"))
+  await present.getByRole("button", { name: DRAW, exact: true }).click()
+  await expect(present.getByTestId("ink-layer")).toHaveAttribute("data-drawing", "pen")
+  await strokeOver(page, present.getByTestId("slide-picture"), [0.2, 0.2], [0.7, 0.6])
+  await expect(present.getByTestId("ink-stroke")).toHaveCount(1)
+  await expect(present.getByTestId("slide-caption"), "a drag in ink mode moves no slide").toHaveText(DECK_CAPTIONS[0])
+  expect(await readFile(path, "utf8"), "ink stays off the file until it is kept").toBe(text)
+
+  const opened = context.waitForEvent("page")
+  await present.getByRole("button", { name: PRESENTER, exact: true }).click()
+  const audience = await opened
+  const watched = audience.getByTestId("drawing-present")
+  await expect(watched).toHaveAttribute("data-role", "audience")
+  await expectDrawn(present.getByTestId("slide-picture"))
+  await expect(present.getByTestId("ink-stroke"), "the ink stays with the slide in the presenter's view").toHaveCount(1)
+  await expect(watched.getByTestId("ink-stroke"), "the audience sees the presenter's ink").toHaveCount(1)
+  await strokeOver(page, present.getByTestId("slide-picture"), [0.3, 0.8], [0.8, 0.8])
+  await expect(watched.getByTestId("ink-stroke")).toHaveCount(2)
+
+  await present.getByRole("button", { name: KEEP_INK, exact: true }).click()
+  await expect
+    .poll(async () => (JSON.parse(await readFile(path, "utf8")) as { elements: { type: string; frameId?: string }[] }).elements.filter(({ type }) => type === "freedraw").map(({ frameId }) => frameId), "the kept strokes join the slide's frame")
+    .toEqual([INTRO.id, INTRO.id])
+  await expect(present.getByTestId("ink-stroke"), "the slide's picture shows the kept ink in place of the layer").toHaveCount(0)
+  await expect(watched.getByTestId("ink-stroke")).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
 /** A PDF page of a slide, in points: CSS pixels at 72 points to 96 pixels. */
 const SLIDE_POINTS = (SLIDE_SIDE * 72) / 96
 const PDF_PAGE = /\/Type\s*\/Page(?!s)/g
@@ -1867,6 +1913,46 @@ const EXPORT_UNAVAILABLE = "export_unavailable"
  * `eval` of its font subsetter, after which it embeds the whole font, and the style attribute
  * `white-space: pre;` (this hash) of each text, which stays in the markup the slide's image reads. */
 const IN_PAGE_SVG_REFUSALS = [/^Skipped glyph subsetting EvalError/, /^CSP violation script-src eval/, /^Applying inline style violates.*'sha256-z8KTzswc4v8taSUJ\/JTguDMagJvum9ej3m3yXld36bE='/, /^CSP violation style-src-attr inline/]
+
+test.beforeEach(async ({ page }, info) => {
+  if (!info.title.startsWith("Export")) return
+  const start = Date.now()
+  const out: string[] = []
+  ;(info as unknown as { dbg: string[] }).dbg = out
+  page.on("request", (r) => { if (r.url().includes("/drawing/export")) out.push(`${Date.now() - start} REQ ${r.method()} ${r.url()}`) })
+  page.on("response", (r) => { if (r.url().includes("/drawing/export")) out.push(`${Date.now() - start} RES ${r.status()} ${r.url()}`) })
+  page.on("requestfailed", (r) => out.push(`${Date.now() - start} FAIL ${r.url()} ${r.failure()?.errorText}`))
+  page.on("download", (d) => out.push(`${Date.now() - start} DOWNLOAD ${d.suggestedFilename()} ${d.url().slice(0, 60)}`))
+  page.on("console", (m) => out.push(`${Date.now() - start} CONSOLE ${m.type()} ${m.text().slice(0, 200)}`))
+  await page.addInitScript(() => {
+    const log: string[] = ((window as unknown as { __dbg: string[] }).__dbg = [])
+    const t = () => Math.round(performance.now())
+    const desc = (n: EventTarget | null) => (n instanceof Element ? `${n.tagName}#${n.id}[${n.getAttribute("data-testid") ?? ""}][${n.getAttribute("role") ?? ""}].${String(n.className).slice(0, 30)}` : String(n))
+    document.addEventListener("focusin", (e) => log.push(`${t()} focusin ${desc(e.target)}`), true)
+    document.addEventListener("focusout", (e) => log.push(`${t()} focusout ${desc(e.target)} -> ${desc(e.relatedTarget)}`), true)
+    document.addEventListener("pointerdown", (e) => log.push(`${t()} pointerdown ${desc(e.target)}`), true)
+    document.addEventListener("click", (e) => log.push(`${t()} click ${desc(e.target)}`), true)
+    const watch = (n: Node, what: string) => {
+      if (!(n instanceof Element)) return
+      if (n.matches("[role=menu]") || n.querySelector("[role=menu]")) log.push(`${t()} menu ${what}`)
+      if (n.matches("[data-testid=drawing-editor]") || n.querySelector("[data-testid=drawing-editor]")) log.push(`${t()} editor ${what}`)
+      if (n.matches("[data-testid=drawing-viewer]") || n.querySelector("[data-testid=drawing-viewer]")) log.push(`${t()} viewer ${what}`)
+    }
+    new MutationObserver((records) => {
+      for (const record of records) {
+        for (const n of record.addedNodes) watch(n, "added")
+        for (const n of record.removedNodes) watch(n, "removed")
+      }
+    }).observe(document, { childList: true, subtree: true })
+  })
+})
+
+test.afterEach(async ({ page }, info) => {
+  const out = (info as unknown as { dbg?: string[] }).dbg
+  if (!out) return
+  const inPage = await page.evaluate(() => (window as unknown as { __dbg?: string[] }).__dbg ?? []).catch(() => ["(page gone)"])
+  console.log(`=== DBG ${info.title.slice(0, 40)} ${info.status}\n${out.filter((l) => !l.includes("CONSOLE") || /export|error/i.test(l)).join("\n")}\n--- page\n${inPage.join("\n")}`)
+})
 
 test("Export saves a deck as a PDF the server prints, a page of its frame's size per slide, with an outline", async ({ page, context }, info) => {
   test.skip(info.project.name !== "desktop", "the toolbar's menu is the same on a phone")

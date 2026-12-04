@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import { AtSignIcon, ChevronLeftIcon, ChevronRightIcon, GalleryHorizontalIcon, KeyboardIcon, LayoutGridIcon, MaximizeIcon, MinimizeIcon, MonitorUpIcon, XIcon } from "lucide-react"
+import { AtSignIcon, ChevronLeftIcon, ChevronRightIcon, GalleryHorizontalIcon, KeyboardIcon, LayoutGridIcon, MaximizeIcon, MinimizeIcon, MonitorUpIcon, PencilLineIcon, XIcon } from "lucide-react"
+import { toast } from "sonner"
 
 import { NearRoot } from "#web/chat/near"
 import { useResolvedTheme } from "#web/components/theme"
@@ -10,7 +11,7 @@ import { isFields, type Fields } from "@/drawing/restore"
 import { MAX_SLIDE_NUMBER } from "@/drawing/slide-limits"
 import { shownOnSlide, slidesOf, stepsOf, visibleSlides, type Slide } from "@/drawing/slides"
 import { randomId } from "@/lib/random-id"
-import { downloadBlob } from "./client"
+import { downloadBlob, mediaError } from "./client"
 import { DrawingExportMenu, slidePngName, type DeckExport, type Exports } from "./drawing-export-menu"
 import { slidePicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
 import {
@@ -18,7 +19,9 @@ import {
   AUDIENCE_BLOCKED,
   AUDIENCE_PLACED,
   BUSY,
+  DRAW,
   FULL_SCREEN,
+  INK_NOT_KEPT,
   LEAVE_FULL_SCREEN,
   LEAVE_PRESENTING,
   NEXT,
@@ -37,15 +40,19 @@ import {
 import { openAudience, type AudienceOpened } from "./present/audience"
 import { GoTo } from "./present/goto"
 import { KeyHelp } from "./present/help"
+import { fileWithInk, inkKey } from "./present/ink"
+import { InkLayer } from "./present/ink-layer"
+import { InkBar, useInk } from "./present/ink-tools"
 import { commandOf, isDigit, overviewMove, typedNumber, type Command } from "./present/keys"
 import { LaserDot } from "./present/laser"
 import type { PresentRole } from "./present/link"
 import { FIRST, jumpTo, locate, nextStep, placed, previousStep, slideAway, type Place, type Position } from "./present/navigation"
+import { fileWithNotes, type DeckChange } from "./present/notes"
 import { Overview, overviewColumns } from "./present/overview"
 import { NearSlide, SlideImage } from "./present/picture"
 import { Presenter } from "./present/presenter"
 import { Stage } from "./present/stage"
-import { audienceSync, channelName, FORWARDED, presenterSync, type Blank, type PresentState, type SlidePoint } from "./present/sync"
+import { audienceSync, channelName, FORWARDED, presenterSync, type Blank, type LiveInk, type PageInk, type PresentState, type SlidePoint } from "./present/sync"
 import { STOPPED, type TimerState } from "./present/timer"
 import { motionMs, motionOf, reducedMotion, type Motion } from "./present/transition"
 import { useWakeLock } from "./present/wake-lock"
@@ -114,10 +121,14 @@ function screenPixels(): number {
  * `exportDeck` the whole deck too, one export at a time with the drawing's other menus through
  * `exports`.
  *
+ * Draw, or D, turns on ink mode, in which a drag draws over the slide, and a stylus draws without
+ * it. The ink stays with its slide and step while Present runs, and Keep on slide puts it into the
+ * drawing through `changeDeck`, which also saves the notes the presenter's view edits; without it
+ * neither changes the file.
+ *
  * With `talk`, Presenter, or P, turns the page into the presenter's view and opens a window for the
- * audience, which follows the presenter's slide, step, blank screen, and laser over a
- * `BroadcastChannel`, and passes the keys that move the talk back to the presenter. The presenter's
- * view edits the notes through `saveNotes` when given. */
+ * audience, which follows the presenter's slide, step, blank screen, laser, and ink over a
+ * `BroadcastChannel`, and passes the keys that move the talk back to the presenter. */
 export function DrawingPresent({
   hash,
   deck,
@@ -128,7 +139,7 @@ export function DrawingPresent({
   exports,
   exportDeck,
   talk,
-  saveNotes,
+  changeDeck,
 }: {
   hash: string
   deck: { file: Fields; slides: Slide[] }
@@ -139,7 +150,7 @@ export function DrawingPresent({
   exports: Exports
   exportDeck?: (kind: DeckExport) => Promise<unknown>
   talk?: Talk
-  saveNotes?: (frame: string, notes: string) => Promise<void>
+  changeDeck?: (change: DeckChange) => Promise<void>
 }) {
   const { file, slides } = deck
   const theme = useResolvedTheme()
@@ -161,10 +172,13 @@ export function DrawingPresent({
   const [cursor, setCursor] = useState<SlidePoint | null>(null)
   const [audience, setAudience] = useState<AudienceOpened | null>(null)
   const [presenterId] = useState(randomId)
+  const [heardInk, setHeardInk] = useState<PageInk | null>(null)
+  const [heardLive, setHeardLive] = useState<LiveInk | null>(null)
+  const [keeping, setKeeping] = useState(false)
   const grid = useRef<HTMLElement | null>(null)
   const moves = useRef(0)
   const toPresenter = useRef<((command: Command) => void) | null>(null)
-  const publish = useRef<((state: Omit<PresentState, "presenter" | "revision">) => void) | null>(null)
+  const publish = useRef<ReturnType<typeof presenterSync> | null>(null)
   const role = talk?.role ?? null
   useWakeLock()
 
@@ -189,6 +203,9 @@ export function DrawingPresent({
    * shares the picture of the whole slide. */
   const pictureStep = ({ slide, step }: Position) => (step < stepsAt(slide) ? step : undefined)
   const options: PictureOptions = { theme, pixels }
+  const inkPlace = inkKey(slide.id, at.step)
+  const ink = useInk(inkPlace, (stroke) => publish.current?.publishLive({ slide: slide.id, step: at.step, stroke }))
+  const aspect = slide.box.width / slide.box.height
   const upcoming = [...(at.step < steps ? [{ slide: at.slide, step: at.step + 1 }] : []), ...(at.slide < count - 1 ? [{ slide: at.slide + 1, step: 0 }] : [])]
 
   const go = (to: Position) => {
@@ -213,7 +230,8 @@ export function DrawingPresent({
   }
 
   const shownState = { slide: { id: slide.id, index: at.slide }, step: at.step, blank, timer, cursor }
-  const published = useEffectEvent(() => publish.current?.(shownState))
+  const published = useEffectEvent(() => publish.current?.publish(shownState))
+  const publishedInk = useEffectEvent(() => publish.current?.publishInk({ slide: slide.id, step: at.step, strokes: ink.page.strokes }))
   const forwarded = useEffectEvent((command: Command) => {
     if (blank === null) runCommand(command)
     else setBlank(command !== blank && (command === "black" || command === "white") ? command : null)
@@ -228,15 +246,16 @@ export function DrawingPresent({
     const port = new BroadcastChannel(channelName(talk.deck))
     if (role === "presenter") {
       const sync = presenterSync(port, presenterId, forwarded)
-      publish.current = sync.publish
+      publish.current = sync
       published()
+      publishedInk()
       return () => {
         publish.current = null
         sync.close()
         port.close()
       }
     }
-    const sync = audienceSync(port, follow)
+    const sync = audienceSync(port, follow, { ink: setHeardInk, live: setHeardLive })
     toPresenter.current = sync.command
     return () => {
       toPresenter.current = null
@@ -245,6 +264,7 @@ export function DrawingPresent({
     }
   }, [talk?.deck, role])
   useEffect(() => published(), [slide.id, at.slide, at.step, blank, timer, cursor])
+  useEffect(() => publishedInk(), [inkPlace, ink.page.strokes])
 
   useEffect(() => {
     setCaptioned(true)
@@ -300,7 +320,8 @@ export function DrawingPresent({
         setTyped(pending.slice(0, -1))
         break
       case "escape":
-        if (pending === "") leave()
+        if (ink.pen.active) ink.stop()
+        else if (pending === "") leave()
         break
       case "fullscreen":
         if (document.fullscreenEnabled) toggleFullscreen()
@@ -322,6 +343,21 @@ export function DrawingPresent({
       case "presenter":
         if (!talk) return false
         openPresenter()
+        break
+      case "draw":
+        ink.toggle()
+        break
+      case "eraser":
+        ink.toggleEraser()
+        break
+      case "undo":
+        ink.undo()
+        break
+      case "redo":
+        ink.redo()
+        break
+      case "clear-ink":
+        ink.clear()
         break
       default:
         setTyped(typedNumber(pending, command, MAX_TYPED))
@@ -370,7 +406,7 @@ export function DrawingPresent({
       return consume()
     }
     if (typing) return
-    const pressed = commandOf(event)
+    const pressed = commandOf(event, ink.pen.active)
     if (pressed === null) return
     if (help) {
       if (pressed === "escape" || pressed === "help") setHelp(false)
@@ -385,6 +421,23 @@ export function DrawingPresent({
 
   const audienceView = role === "audience"
   const forward = (command: Command) => toPresenter.current?.(command)
+  const saveNotes = changeDeck && ((frame: string, notes: string) => changeDeck((text) => fileWithNotes(text, frame, notes)))
+  /** Puts the ink over the slide and step shown into the drawing, and drops it from the ink layer
+   * once it is there, as the slide's picture then shows it. */
+  const keepInk =
+    changeDeck &&
+    (() => {
+      const strokes = ink.page.strokes
+      const [frame, step, place] = [slide.id, at.step, inkPlace]
+      setKeeping(true)
+      changeDeck((text) => fileWithInk(text, frame, strokes, step))
+        .then(() => ink.forget(place, new Set(strokes.map(({ id }) => id))))
+        .catch((error: unknown) => toast.error(INK_NOT_KEPT, { description: mediaError(error) }))
+        .finally(() => setKeeping(false))
+    })
+  const heard = heardInk?.slide === slide.id && heardInk.step === at.step ? heardInk.strokes : []
+  const heardStroke = heardLive?.slide === slide.id && heardLive.step === at.step ? heardLive.stroke : null
+  const inkLayer = audienceView ? <InkLayer strokes={heard} live={heardStroke} aspect={aspect} theme={theme} /> : <InkLayer strokes={ink.page.strokes} aspect={aspect} theme={theme} pen={ink.pen} />
   return createPortal(
     <div role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white select-none" data-testid="drawing-present" data-role={role ?? undefined}>
       {!(audienceView && fullscreen) && (
@@ -421,6 +474,10 @@ export function DrawingPresent({
               <button type="button" className="media-action text-white" aria-pressed={layer === "overview"} onClick={() => (layer === "overview" ? setLayer(null) : runCommand("overview"))} aria-label={OVERVIEW} title={OVERVIEW}>
                 <LayoutGridIcon className="size-4" />
               </button>
+              <button type="button" className="media-action text-white" aria-pressed={ink.pen.active} onClick={ink.toggle}>
+                <PencilLineIcon className="size-4" />
+                {DRAW}
+              </button>
               {addSlide && (
                 <button type="button" className="media-action text-white" onClick={() => addSlide(slide, title, shownOnSlide(file.elements as Fields[], slide).flatMap(({ id }) => (typeof id === "string" ? [id] : [])))}>
                   <AtSignIcon className="size-4" />
@@ -442,8 +499,9 @@ export function DrawingPresent({
           )}
         </div>
       )}
+      {ink.pen.active && !audienceView && <InkBar ink={ink} theme={theme} keep={keepInk} keeping={keeping} />}
       {role === "presenter" ? (
-        <Presenter hash={hash} file={file} slides={slides} at={at} stepsAt={stepsAt} options={options} title={title} go={go} timer={timer} setTimer={setTimer} cursor={cursor} point={setCursor} blank={blank} saveNotes={saveNotes} />
+        <Presenter hash={hash} file={file} slides={slides} at={at} stepsAt={stepsAt} options={options} title={title} go={go} timer={timer} setTimer={setTimer} cursor={cursor} point={setCursor} blank={blank} ink={inkLayer} saveNotes={saveNotes} />
       ) : (
         <>
           <Stage
@@ -462,6 +520,7 @@ export function DrawingPresent({
             {upcoming.map((position) => (
               <SlideImage key={`${position.slide}@${position.step}`} hash={hash} file={file} slide={slides[position.slide]!} options={{ ...options, step: pictureStep(position) }} alt="" hidden />
             ))}
+            {inkLayer}
             {audienceView && <LaserDot cursor={cursor} />}
           </Stage>
           {!audienceView && (

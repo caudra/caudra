@@ -4,10 +4,11 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { resetShownDrawings } from "#web/test/excalidraw"
 import { deckOf, DrawingPresent, type Talk } from "../drawing-present"
-import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, PRESENTER, SAVE_NOTES, stepMarker, stepPosition } from "../drawing-words"
+import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, KEEP_INK, PRESENTER, SAVE_NOTES, stepMarker, stepPosition, STYLUS_DRAWS } from "../drawing-words"
 import { images } from "../image-store"
-import { NOTES_FONT_KEY } from "./notes"
-import { channelName, type PresentState, type SyncMessage } from "./sync"
+import { NOTES_FONT_KEY, type DeckChange } from "./notes"
+import type { Stroke } from "./ink"
+import { channelName, type PageInk, type PresentState, type SyncMessage } from "./sync"
 import { STOPPED } from "./timer"
 
 const HASH = "deck"
@@ -62,7 +63,8 @@ afterEach(async () => {
 const frame = (index: number, notes?: string) => ({ id: `s${index}`, type: "frame", name: `${index + 1}`, x: 2 * SIDE * index, y: 0, width: SIDE, height: SIDE, ...(notes && { customData: { slide: { notes } } }) })
 const stepped = (id: string, step: number) => ({ id, type: "rectangle", x: 10, y: 10 * step, width: 10, height: 5, frameId: "s0", customData: { slide: { step } } })
 const ELEMENTS = [frame(0, NOTES), frame(1), stepped("first", 1), stepped("second", 2)]
-const deck = deckOf(JSON.stringify({ type: "excalidraw", version: 2, elements: ELEMENTS, appState: {}, files: {} }))!
+const FILE_TEXT = JSON.stringify({ type: "excalidraw", version: 2, elements: ELEMENTS, appState: {}, files: {} })
+const deck = deckOf(FILE_TEXT)!
 
 function talkAs(role: Talk["role"], become: Talk["become"] = () => {}): Talk {
   return { role, become, audienceHref: () => AUDIENCE_HREF, deck: DECK }
@@ -166,9 +168,12 @@ test("the audience follows the presenter, points its laser, and passes on only t
   expect(closed.count).toBe(1)
 })
 
-test("notes edit in place and save through saveNotes, and Escape leaves the edit without leaving Present", async () => {
-  const saved: [string, string][] = []
-  const closed = await show({ talk: talkAs("presenter"), saveNotes: async (frame, notes) => void saved.push([frame, notes]) })
+/** The notes of each frame of the file once `change` changed it. */
+const notesAfter = (change: DeckChange) => (JSON.parse(change(FILE_TEXT)!) as { elements: { id: string; customData?: { slide?: { notes?: string } } }[] }).elements.flatMap(({ id, customData }) => (customData?.slide?.notes ? [[id, customData.slide.notes]] : []))
+
+test("notes edit in place and save through changeDeck, and Escape leaves the edit without leaving Present", async () => {
+  const saved: string[][][] = []
+  const closed = await show({ talk: talkAs("presenter"), changeDeck: async (change) => void saved.push(notesAfter(change)) })
   await act(async () => button(EDIT_NOTES)!.click())
   const text = document.querySelector("textarea")!
   await act(async () => {
@@ -177,7 +182,7 @@ test("notes edit in place and save through saveNotes, and Escape leaves the edit
   })
   await act(async () => button(SAVE_NOTES)!.click())
   await settle()
-  expect([saved, document.querySelector("textarea")]).toEqual([[["s0", "Say hello."]], null])
+  expect([saved, document.querySelector("textarea")]).toEqual([[[["s0", "Say hello."]]], null])
 
   await act(async () => button(EDIT_NOTES)!.click())
   await press("ArrowRight", document.querySelector("textarea")!)
@@ -188,4 +193,134 @@ test("notes edit in place and save through saveNotes, and Escape leaves the edit
 test("notes do not edit where Present cannot save them", async () => {
   await show({ talk: talkAs("presenter") })
   expect(button(EDIT_NOTES)).toBeUndefined()
+})
+
+/** Where every element lies once laid out, as happy-dom lays out none: a square at the page's corner. */
+const LAID_OUT = { left: 0, top: 0, right: SIDE, bottom: SIDE, width: SIDE, height: SIDE, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+const STROKE: Stroke = { id: "drawn", tool: "pen", color: "blue", points: [0.1, 0.1, 0.5, 0.5] }
+
+const strokes = () => document.querySelectorAll('[data-testid="ink-stroke"]').length
+const drawing = () => testId("ink-layer")!.getAttribute("data-drawing")
+
+function layOut() {
+  spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue(LAID_OUT)
+  spyOn(Element.prototype, "setPointerCapture").mockImplementation(() => {})
+}
+
+async function pointer(type: string, [clientX, clientY]: [number, number], init: PointerEventInit = {}) {
+  await act(async () => {
+    testId("ink-layer")!.dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, pointerType: "mouse", clientX, clientY, bubbles: true, cancelable: true, ...init }))
+  })
+}
+
+async function drag(init: PointerEventInit, ...points: [number, number][]) {
+  await pointer("pointerdown", points[0]!, init)
+  for (const point of points.slice(1)) await pointer("pointermove", point, init)
+  await pointer("pointerup", points.at(-1)!, init)
+}
+
+async function pressWith(key: string, init: KeyboardEventInit) {
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }))
+  })
+}
+
+test("D turns on ink mode and its tools, E erases and draws again, and Escape stops drawing before it leaves Present", async () => {
+  const closed = await show({})
+  expect([drawing(), testId("ink-bar")]).toEqual([null, null])
+  await press("d")
+  expect([drawing(), testId("ink-bar") !== null]).toEqual(["pen", true])
+  await press("e")
+  expect(drawing()).toBe("eraser")
+  await press("e")
+  expect(drawing()).toBe("pen")
+  await press("Escape")
+  expect([drawing(), testId("ink-bar"), closed.count]).toEqual([null, null, 0])
+  await press("Escape")
+  expect(closed.count).toBe(1)
+})
+
+test("a drag in ink mode draws over the slide and step, which the audience sees as it grows and once drawn, and Z, Shift Z, Ctrl Z and C undo, redo and clear it", async () => {
+  layOut()
+  const audience = onChannel()
+  await show({ talk: talkAs("presenter") })
+  await press("d")
+  await drag({}, [10, 10], [50, 50], [90, 20])
+  const inks = () => audience.heard.flatMap((message) => (message.type === "ink" ? [message.ink] : []))
+  const lastInk = () => inks().at(-1)!
+  expect([strokes(), lastInk().strokes.length, lastInk().slide, audience.heard.some((message) => message.type === "live" && message.live.stroke !== null)]).toEqual([1, 1, "s0", true])
+  expect(lastInk().strokes[0]!.points).toEqual([0.1, 0.1, 0.5, 0.5, 0.9, 0.2])
+
+  await press("ArrowRight")
+  expect([strokes(), lastInk().step, lastInk().strokes]).toEqual([0, 1, []])
+  await press("ArrowLeft")
+  expect([strokes(), lastInk().strokes.length]).toEqual([1, 1])
+
+  await press("z")
+  expect([strokes(), lastInk().strokes.length]).toEqual([0, 0])
+  await pressWith("Z", { shiftKey: true })
+  expect(strokes()).toBe(1)
+  await press("c")
+  expect(strokes()).toBe(0)
+  await pressWith("z", { ctrlKey: true })
+  expect(strokes()).toBe(1)
+})
+
+test("the eraser takes away each stroke a drag touches, in one change undo takes back", async () => {
+  layOut()
+  await show({})
+  await press("d")
+  await drag({}, [10, 10], [90, 10])
+  await drag({}, [10, 90], [90, 90])
+  await press("e")
+  await drag({}, [50, 0], [50, 100])
+  expect(strokes()).toBe(0)
+  await press("z")
+  expect(strokes()).toBe(2)
+})
+
+test("a stylus draws while ink mode is off until Stylus draws is turned off, and a mouse moves the slides", async () => {
+  layOut()
+  await show({})
+  await drag({ pointerType: "pen" }, [10, 10], [40, 40])
+  expect([strokes(), testId("slide-caption")!.textContent]).toEqual([1, "1 / 2 1"])
+  await press("d")
+  await act(async () => button(STYLUS_DRAWS)!.click())
+  await press("d")
+  await drag({ pointerType: "pen" }, [95, 50], [95, 50])
+  expect(strokes()).toBe(0)
+  await drag({}, [95, 50], [95, 50])
+  expect(testId("slide-step")?.textContent).toBe(stepPosition(2, 2))
+})
+
+test("the audience shows the presenter's ink over the slide and step it was drawn on, and the stroke being drawn until it is drawn", async () => {
+  const presenter = onChannel()
+  await show({ talk: talkAs("audience") })
+  const ink: PageInk = { presenter: "p", revision: 1, slide: "s0", step: 0, strokes: [] }
+  await presenter.send({ type: "live", live: { presenter: "p", revision: 2, slide: "s0", step: 0, stroke: STROKE } })
+  expect([strokes(), testId("ink-live") !== null]).toEqual([0, true])
+  await presenter.send({ type: "ink", ink: { ...ink, revision: 3, strokes: [STROKE] } })
+  expect([strokes(), testId("ink-live")]).toEqual([1, null])
+  await presenter.send({ type: "ink", ink: { ...ink, revision: 4, step: 1, strokes: [STROKE] } })
+  expect(strokes(), "ink drawn on another step").toBe(0)
+  expect(testId("ink-layer")!.className).toContain("pointer-events-none")
+  await press("d")
+  expect([drawing(), testId("ink-bar")]).toEqual([null, null])
+})
+
+test("Keep on slide puts the slide's ink into its frame through changeDeck and takes it off the layer, and is not offered where Present cannot save", async () => {
+  layOut()
+  const kept: { type: unknown; frameId: unknown }[][] = []
+  await show({ changeDeck: async (change) => void kept.push((JSON.parse(change(FILE_TEXT)!) as { elements: { type: unknown; frameId: unknown }[] }).elements.slice(ELEMENTS.length)) })
+  await press("d")
+  await drag({}, [10, 10], [50, 50])
+  await act(async () => button(KEEP_INK)!.click())
+  await settle()
+  expect(kept.map((added) => added.map(({ type, frameId }) => [type, frameId]))).toEqual([[["freedraw", "s0"]]])
+  expect(strokes()).toBe(0)
+
+  act(() => root?.unmount())
+  await show({})
+  await press("d")
+  expect(button(KEEP_INK)).toBeUndefined()
 })

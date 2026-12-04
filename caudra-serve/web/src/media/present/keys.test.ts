@@ -34,8 +34,26 @@ test.each<[KeyPress, Command | null]>([
   [press("ArrowRight", { metaKey: true }), null],
   [press("f", { altKey: true }), null],
   [press("x"), null],
+  [press("d"), "draw"],
+  [press("e"), "eraser"],
+  [press("z"), "undo"],
+  [press("Z", SHIFT), "redo"],
+  [press("c"), "clear-ink"],
+  [press("z", { ctrlKey: true }), null],
 ])("%o gives %p", (pressed, command) => {
   expect(commandOf(pressed)).toBe(command)
+})
+
+test.each<[KeyPress, Command | null]>([
+  [press("z", { ctrlKey: true }), "undo"],
+  [press("z", { metaKey: true }), "undo"],
+  [press("Z", { ctrlKey: true, shiftKey: true }), "redo"],
+  [press("y", { ctrlKey: true }), "redo"],
+  [press("ArrowRight", { ctrlKey: true }), null],
+  [press("z", { ctrlKey: true, altKey: true }), null],
+  [press("d"), "draw"],
+])("in ink mode %o gives %p", (pressed, command) => {
+  expect(commandOf(pressed, true)).toBe(command)
 })
 
 test.each([

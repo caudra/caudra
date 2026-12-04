@@ -4,7 +4,7 @@ import { isFields, type Fields } from "@/drawing/restore"
 import { saveConflict } from "@/media/sheet"
 import { STEP_MARKER } from "../drawing-print"
 import type { WriteDrawing } from "../drawing-saver"
-import { NOTES_FRAME_GONE } from "../drawing-words"
+import { FRAME_GONE } from "../drawing-words"
 
 /** Where a notes segment stands against the step Present shows: it belongs to a step already passed,
  * to the step shown, or to one still to come. */
@@ -71,13 +71,17 @@ export interface FileVersion {
   hash: string
 }
 
-/** Writes the notes `notes` into the frame `frame` of the drawing file `file` holds, over that
- * version. When the file changed since, writes them once more into the version `latest` reads, so
- * the notes join whatever else changed. Answers the hash of the file written. */
-export async function writeNotes(file: FileVersion, frame: string, notes: string, write: WriteDrawing, latest: () => Promise<FileVersion>): Promise<string> {
+/** A change to the text of a drawing file, or null when the file no longer holds the slide it
+ * changes. */
+export type DeckChange = (text: string) => string | null
+
+/** Writes `change` of the version of the drawing file `file` holds over that version. When the file
+ * changed since, makes the change once more to the version `latest` reads, so it joins whatever else
+ * changed. Answers the hash of the file written. */
+export async function writeChange(file: FileVersion, change: DeckChange, write: WriteDrawing, latest: () => Promise<FileVersion>): Promise<string> {
   const written = (version: FileVersion) => {
-    const text = fileWithNotes(version.text, frame, notes)
-    return text === null ? Promise.reject(new Error(NOTES_FRAME_GONE)) : write(text, version.hash)
+    const text = change(version.text)
+    return text === null ? Promise.reject(new Error(FRAME_GONE)) : write(text, version.hash)
   }
   try {
     return await written(file)

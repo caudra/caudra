@@ -1,0 +1,119 @@
+import { useState } from "react"
+import { EraserIcon, HighlighterIcon, PenIcon, PenToolIcon, PinIcon, Redo2Icon, Trash2Icon, Undo2Icon } from "lucide-react"
+import { toast } from "sonner"
+
+import { CLEAR_INK, INK_TOOL_NAMES, INK_TOOLBAR, inkColorName, inkFull, KEEP_INK, KEEPING_INK, REDO_INK, STYLUS_DRAWS, STYLUS_DRAWS_HINT, UNDO_INK } from "../drawing-words"
+import { cleared, EMPTY_PAGE, erased, forgotten, INK_COLORS, inkColor, MAX_PAGE_STROKES, redone, undone, withStroke, type InkColor, type InkMode, type InkPage, type InkTool, type Stroke } from "./ink"
+import type { InkPen } from "./ink-layer"
+
+const ACTION = "media-action text-white"
+const INITIAL_COLOR: InkColor = "red"
+const TOOL_ICONS = { pen: PenIcon, highlighter: HighlighterIcon, eraser: EraserIcon } as const
+const MODES: readonly InkMode[] = ["pen", "highlighter", "eraser"]
+
+export type Ink = ReturnType<typeof useInk>
+
+/** The ink of a talk, kept for each slide and step while Present runs, the ink over the slide and
+ * step `key` names, and the tools that draw it. `live` hears each stroke as it grows, and null for
+ * one that goes without being added. */
+export function useInk(key: string, live: (stroke: Stroke | null) => void) {
+  const [pages, setPages] = useState<ReadonlyMap<string, InkPage>>(() => new Map())
+  const [active, setActive] = useState(false)
+  const [tool, setTool] = useState<InkTool>("pen")
+  const [erasing, setErasing] = useState(false)
+  const [color, setColor] = useState(INITIAL_COLOR)
+  const [stylus, setStylus] = useState(true)
+  const page = pages.get(key) ?? EMPTY_PAGE
+  const change = (next: (page: InkPage) => InkPage, at = key) =>
+    setPages((current) => {
+      const was = current.get(at) ?? EMPTY_PAGE
+      const now = next(was)
+      return now === was ? current : new Map(current).set(at, now)
+    })
+  const pen: InkPen = {
+    active,
+    tool,
+    erasing,
+    color,
+    stylus,
+    add: (stroke) => {
+      if (page.strokes.length >= MAX_PAGE_STROKES) {
+        toast.info(inkFull(MAX_PAGE_STROKES))
+        return live(null)
+      }
+      change((was) => withStroke(was, stroke))
+    },
+    erase: (ids) => change((was) => erased(was, ids)),
+    live,
+  }
+  return {
+    page,
+    pen,
+    toggle: () => setActive(!active),
+    stop: () => setActive(false),
+    /** Draws with `mode`, or erases, from now on. */
+    pick: (mode: InkMode) => {
+      setActive(true)
+      setErasing(mode === "eraser")
+      if (mode !== "eraser") setTool(mode)
+    },
+    /** Erases, or draws again when erasing already. */
+    toggleEraser: () => {
+      setErasing(!(active && erasing))
+      setActive(true)
+    },
+    paint: (color: InkColor) => {
+      setColor(color)
+      setErasing(false)
+    },
+    setStylus,
+    undo: () => change(undone),
+    redo: () => change(redone),
+    clear: () => change(cleared),
+    /** Drops the strokes `ids` names from the ink over the slide and step `at`, once the slide shows them. */
+    forget: (at: string, ids: ReadonlySet<string>) => change((was) => forgotten(was, ids), at),
+  }
+}
+
+/** The ink tools: pen, highlighter and eraser, the colours, undo, redo and clear, whether a stylus
+ * draws while ink mode is off, and with `keep` the action that puts the slide's ink into the drawing. */
+export function InkBar({ ink, theme, keep, keeping }: { ink: Ink; theme: "light" | "dark"; keep?: () => void; keeping: boolean }) {
+  const { page, pen } = ink
+  const mode: InkMode = pen.erasing ? "eraser" : pen.tool
+  return (
+    <div role="toolbar" aria-label={INK_TOOLBAR} className="flex shrink-0 flex-wrap items-center justify-center gap-1 p-1" data-testid="ink-bar">
+      {MODES.map((each) => {
+        const Icon = TOOL_ICONS[each]
+        return (
+          <button key={each} type="button" className={ACTION} aria-pressed={mode === each} onClick={() => ink.pick(each)} aria-label={INK_TOOL_NAMES[each]} title={INK_TOOL_NAMES[each]}>
+            <Icon className="size-4" />
+          </button>
+        )
+      })}
+      {INK_COLORS.map((each) => (
+        <button key={each} type="button" className={ACTION} aria-pressed={!pen.erasing && pen.color === each} onClick={() => ink.paint(each)} aria-label={inkColorName(each, theme)} title={inkColorName(each, theme)}>
+          <span className="size-4 rounded-full border border-white/50" style={{ backgroundColor: inkColor(each, theme) }} />
+        </button>
+      ))}
+      <button type="button" className={ACTION} disabled={page.past.length === 0} onClick={ink.undo} aria-label={UNDO_INK} title={UNDO_INK}>
+        <Undo2Icon className="size-4" />
+      </button>
+      <button type="button" className={ACTION} disabled={page.future.length === 0} onClick={ink.redo} aria-label={REDO_INK} title={REDO_INK}>
+        <Redo2Icon className="size-4" />
+      </button>
+      <button type="button" className={ACTION} disabled={page.strokes.length === 0} onClick={ink.clear} aria-label={CLEAR_INK} title={CLEAR_INK}>
+        <Trash2Icon className="size-4" />
+      </button>
+      <button type="button" className={ACTION} aria-pressed={pen.stylus} onClick={() => ink.setStylus(!pen.stylus)} title={STYLUS_DRAWS_HINT}>
+        <PenToolIcon className="size-4" />
+        {STYLUS_DRAWS}
+      </button>
+      {keep && (
+        <button type="button" className={ACTION} disabled={keeping || page.strokes.length === 0} onClick={keep}>
+          <PinIcon className="size-4" />
+          {keeping ? KEEPING_INK : KEEP_INK}
+        </button>
+      )}
+    </div>
+  )
+}

@@ -55,8 +55,9 @@ const PACE_STYLE: Record<Pace, string> = { on: "bg-green-500", behind: "bg-amber
 const CLOCK: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" }
 
 /** The presenter's view of a talk: the slide at `at` with the laser the presenter points through
- * `point`, what comes next, the slide's notes with the part for the step shown marked, the timer, the
- * time of day, and a scrubber over the slide's steps. With `saveNotes` the notes edit in place. */
+ * `point` and the `ink` layer over it, what comes next, the slide's notes with the part for the step
+ * shown marked, the timer, the time of day, and a scrubber over the slide's steps. With `saveNotes`
+ * the notes edit in place. */
 export function Presenter({
   hash,
   file,
@@ -71,6 +72,7 @@ export function Presenter({
   cursor,
   point,
   blank,
+  ink,
   saveNotes,
 }: {
   hash: string
@@ -86,6 +88,7 @@ export function Presenter({
   cursor: SlidePoint | null
   point: (cursor: SlidePoint | null) => void
   blank: Blank | null
+  ink: ReactNode
   saveNotes?: (frame: string, notes: string) => Promise<void>
 }) {
   const slide = slides[at.slide]!
@@ -127,6 +130,7 @@ export function Presenter({
             onPointerCancel={stopAiming}
           >
             <SlideImage hash={hash} file={file} slide={slide} options={{ ...options, step: pictureStep(at) }} alt={title} />
+            {ink}
             <LaserDot cursor={cursor} />
           </div>
           <div className="flex min-h-0 flex-1 flex-col items-center gap-1">

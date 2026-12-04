@@ -2,8 +2,8 @@ import { expect, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
 import { SAVE_CONFLICTS } from "@/media/sheet"
-import { NOTES_FRAME_GONE } from "../drawing-words"
-import { fileWithNotes, MAX_NOTES_BYTES, NOTES_FONT, notesFit, notesFontStep, noteSegments, segmentState, storedNotesFont, withNotes, writeNotes } from "./notes"
+import { FRAME_GONE } from "../drawing-words"
+import { fileWithNotes, MAX_NOTES_BYTES, NOTES_FONT, notesFit, notesFontStep, noteSegments, segmentState, storedNotesFont, withNotes, writeChange } from "./notes"
 
 test.each([
   ["Open with the goal.", ["Open with the goal."]],
@@ -56,7 +56,7 @@ test("notes save over the version the presenter read, and into the latest one wh
     if (base === "old") throw new Refused("changed", SAVE_CONFLICTS.values().next().value!)
     return "written"
   }
-  expect(await writeNotes({ text: fileOf(frame), hash: "old" }, "f", "Hello", write, async () => ({ text: changed, hash: "new" }))).toBe("written")
+  expect(await writeChange({ text: fileOf(frame), hash: "old" }, (text) => fileWithNotes(text, "f", "Hello"), write, async () => ({ text: changed, hash: "new" }))).toBe("written")
   expect(writes.map(({ base }) => base)).toEqual(["old", "new"])
   const saved = JSON.parse(writes[1]!.text) as { elements: { id: string }[] }
   expect([saved.elements.map(({ id }) => id), notesIn(writes[1]!.text, "f")]).toEqual([["f", "added"], "Hello"])
@@ -64,7 +64,7 @@ test("notes save over the version the presenter read, and into the latest one wh
 
 test("notes for a frame the file no longer holds are not saved, and another failure goes up as it is", async () => {
   const never = () => Promise.reject(new Error("read"))
-  await expect(writeNotes({ text: fileOf(), hash: "h" }, "f", "x", async () => "w", never)).rejects.toThrow(NOTES_FRAME_GONE)
+  await expect(writeChange({ text: fileOf(), hash: "h" }, (text) => fileWithNotes(text, "f", "x"), async () => "w", never)).rejects.toThrow(FRAME_GONE)
   const offline = new Error("offline")
-  await expect(writeNotes({ text: fileOf({ id: "f", type: "frame" }), hash: "h" }, "f", "x", () => Promise.reject(offline), never)).rejects.toBe(offline)
+  await expect(writeChange({ text: fileOf({ id: "f", type: "frame" }), hash: "h" }, (text) => fileWithNotes(text, "f", "x"), () => Promise.reject(offline), never)).rejects.toBe(offline)
 })
