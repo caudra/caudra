@@ -10,7 +10,6 @@ import { NO_MATCHING_SLIDE, OVERVIEW, SLIDES, stepPosition, typedSlide } from ".
 import { images } from "./image-store"
 import type { Place } from "./present/navigation"
 
-const HASH = "deck"
 /** More slides than drawings wait to be drawn at once. */
 const SLIDE_COUNT = 12
 const SLIDE_SIDE = 100
@@ -69,7 +68,7 @@ function show(elements: object[] = frames, props: Shown = {}) {
   document.body.append(container)
   root = createRoot(container)
   const closed = { count: 0 }
-  const render = (shown: object[], more: Shown = props) => act(() => root!.render(<DrawingPresent hash={HASH} deck={deckWith(shown)} close={() => closed.count++} exports={{ busy: false, run: () => {} }} {...more} />))
+  const render = (shown: object[], more: Shown = props) => act(() => root!.render(<DrawingPresent deck={deckWith(shown)} close={() => closed.count++} exports={{ busy: false, run: () => {} }} {...more} />))
   render(elements)
   return { closed, render }
 }
@@ -258,4 +257,16 @@ test("a changed deck keeps the slide shown by its frame, and goes to the nearest
   await press("End")
   render(frames.slice(0, 2))
   expect(caption()).toBe("2 / 2 2")
+})
+
+test("a change to another slide or to a slide's notes keeps the pictures drawn, and a changed slide shows its last picture until the new one is drawn", async () => {
+  const shown = [{ ...frames[0]!, customData: { slide: { notes: "Open." } } }, frames[1]!]
+  const { render } = show(shown)
+  await settled(() => drawnFrames().length === 2)
+  render([{ ...shown[0], version: 2, customData: { slide: { notes: "Say hello." } } }, { ...shown[1], x: shown[1].x + SLIDE_SIDE }])
+  await settled(() => drawnFrames().length === 3)
+  expect([drawnFrames(), pictures("slide-stage").length]).toEqual([["s0", "s1", "s1"], 1])
+  render([{ ...shown[0], width: SLIDE_SIDE / 2 }, shown[1]])
+  expect(pictures("slide-stage").length, "the last picture while the new one draws").toBe(1)
+  await settled(() => drawnFrames().length === 4)
 })

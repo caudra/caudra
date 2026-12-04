@@ -34,7 +34,7 @@ import {
   WALL_CLOCK,
 } from "../drawing-words"
 import { LaserDot, SHOWN_PICTURE } from "./laser"
-import type { Position } from "./navigation"
+import { following, pictureStep, type Position } from "./navigation"
 import { MAX_NOTES_BYTES, NOTES_FONT_KEY, notesFit, notesFontStep, noteSegments, segmentState, storedNotesFont, type SegmentState } from "./notes"
 import { SlideImage } from "./picture"
 import { slidePoint, type Blank, type SlidePoint } from "./sync"
@@ -59,7 +59,6 @@ const CLOCK: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" }
  * shown marked, the timer, the time of day, and a scrubber over the slide's steps. With `saveNotes`
  * the notes edit in place. */
 export function Presenter({
-  hash,
   file,
   slides,
   at,
@@ -75,7 +74,6 @@ export function Presenter({
   ink,
   saveNotes,
 }: {
-  hash: string
   file: Fields
   slides: Slide[]
   at: Position
@@ -93,8 +91,7 @@ export function Presenter({
 }) {
   const slide = slides[at.slide]!
   const steps = stepsAt(at.slide)
-  const pictureStep = ({ slide, step }: Position) => (step < stepsAt(slide) ? step : undefined)
-  const next = at.step < steps ? { slide: at.slide, step: at.step + 1 } : at.slide < slides.length - 1 ? { slide: at.slide + 1, step: 0 } : null
+  const next = following(at, slides.length, stepsAt)
   const pointing = useRef(false)
 
   const aim = (event: PointerEvent<HTMLElement>) => {
@@ -129,14 +126,14 @@ export function Presenter({
             onPointerUp={stopAiming}
             onPointerCancel={stopAiming}
           >
-            <SlideImage hash={hash} file={file} slide={slide} options={{ ...options, step: pictureStep(at) }} alt={title} />
+            <SlideImage file={file} slide={slide} options={{ ...options, step: pictureStep(at, stepsAt) }} alt={title} />
             {ink}
             <LaserDot cursor={cursor} />
           </div>
           <div className="flex min-h-0 flex-1 flex-col items-center gap-1">
             <span className="text-xs opacity-70">{UP_NEXT}</span>
             {next ? (
-              <SlideImage hash={hash} file={file} slide={slides[next.slide]!} options={{ ...options, step: pictureStep(next) }} alt="" testId="next-slide-picture" className="min-h-0 max-w-full flex-1 object-contain" />
+              <SlideImage file={file} slide={slides[next.slide]!} options={{ ...options, step: pictureStep(next, stepsAt) }} alt="" testId="next-slide-picture" className="min-h-0 max-w-full flex-1 object-contain" />
             ) : (
               <p className="text-sm" data-testid="end-of-deck">
                 {END_OF_DECK}

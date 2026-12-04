@@ -24,6 +24,18 @@ export function nextStep(at: Position, count: number, stepsAt: StepsAt): Positio
   return at.slide < count - 1 ? { slide: at.slide + 1, step: 0 } : at
 }
 
+/** The next step or slide, or null at the end of the deck. */
+export function following(at: Position, count: number, stepsAt: StepsAt): Position | null {
+  const next = nextStep(at, count, stepsAt)
+  return next === at ? null : next
+}
+
+/** The step a picture of `at` names, none when it shows every step, so the last step shares the
+ * picture of the whole slide. */
+export function pictureStep({ slide, step }: Position, stepsAt: StepsAt): number | undefined {
+  return step < stepsAt(slide) ? step : undefined
+}
+
 /** The previous step, or the previous slide with every step shown once the slide shows none. */
 export function previousStep(at: Position, stepsAt: StepsAt): Position {
   if (at.step > 0) return { slide: at.slide, step: at.step - 1 }

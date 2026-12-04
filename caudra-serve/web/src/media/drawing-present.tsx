@@ -13,7 +13,7 @@ import { shownOnSlide, slidesOf, stepsOf, visibleSlides, type Slide } from "@/dr
 import { randomId } from "@/lib/random-id"
 import { downloadBlob, mediaError } from "./client"
 import { DrawingExportMenu, slidePngName, type DeckExport, type Exports } from "./drawing-export-menu"
-import { slidePicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
+import { slidePicture, slidePictureKey, usePicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
 import {
   ADD_SLIDE,
   AUDIENCE_BLOCKED,
@@ -48,7 +48,7 @@ import { InkBar, useInk } from "./present/ink-tools"
 import { activatesControl, commandOf, isDigit, overviewMove, releaseClicked, typedNumber, typesText, type Command } from "./present/keys"
 import { LaserDot } from "./present/laser"
 import type { PresentRole } from "./present/link"
-import { FIRST, jumpTo, locate, nextStep, placed, previousStep, slideAway, type Place, type Position } from "./present/navigation"
+import { FIRST, jumpTo, locate, nextStep, pictureStep, placed, previousStep, slideAway, type Place, type Position } from "./present/navigation"
 import { fileWithNotes, type DeckChange } from "./present/notes"
 import { Overview, overviewColumns } from "./present/overview"
 import { NearSlide, SlideImage } from "./present/picture"
@@ -75,6 +75,9 @@ const MENU = '[role="menu"]'
 const MODIFIER_KEYS: ReadonlySet<string> = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"])
 const LAYER = "absolute inset-0 flex items-center justify-center"
 const AT_START: Place = { ...FIRST, id: null }
+/** The key of the slide's picture while moves do not animate, so it shows the picture it left until
+ * the one it reached is drawn. */
+const SHOWN_LAYER = "shown"
 
 type Layer = "overview" | "go-to"
 /** The picture a move leaves, shown under the one it reaches while `motion` runs. */
@@ -114,7 +117,7 @@ function screenPixels(): number {
   return pixels > 0 ? Math.min(VIEW_PIXELS, pixels) : VIEW_PIXELS
 }
 
-/** Shows `deck`, the drawing file that hashes to `hash`, a slide at a time over the whole page,
+/** Shows `deck`, a drawing file, a slide at a time over the whole page,
  * from `start`: keys, swipes and taps move by a step or a slide, a held pointer draws a fading laser
  * trail that only the screen shows, and `addSlide`, when given, adds the slide shown to the chat.
  * The overview, a box to find a slide, a blank screen, and the key help open over the slide.
@@ -132,7 +135,6 @@ function screenPixels(): number {
  * audience, which follows the presenter's slide, step, blank screen, laser, and ink over a
  * `BroadcastChannel`, and passes the keys that move the talk back to the presenter. */
 export function DrawingPresent({
-  hash,
   deck,
   start,
   close,
@@ -143,7 +145,6 @@ export function DrawingPresent({
   talk,
   changeDeck,
 }: {
-  hash: string
   deck: { file: Fields; slides: Slide[] }
   start?: Place | null
   close: (place: Place) => void
@@ -180,6 +181,7 @@ export function DrawingPresent({
   const [heardInk, setHeardInk] = useState<PageInk | null>(null)
   const [heardLive, setHeardLive] = useState<LiveInk | null>(null)
   const [keeping, setKeeping] = useState(false)
+  const [keptInk, setKeptInk] = useState<{ file: Fields; frame: string; ids: ReadonlySet<string> } | null>(null)
   const grid = useRef<HTMLElement | null>(null)
   const moves = useRef(0)
   const toPresenter = useRef<((command: Command) => void) | null>(null)
@@ -206,19 +208,25 @@ export function DrawingPresent({
   const slide = slides[at.slide]!
   const title = slideTitle(slide.name, at.slide)
   const atEnd = at.slide === count - 1 && at.step === steps
-  /** The step a picture of `position` names, none when it shows every step, so the last step
-   * shares the picture of the whole slide. */
-  const pictureStep = ({ slide, step }: Position) => (step < stepsAt(slide) ? step : undefined)
   const options: PictureOptions = { theme, pixels }
+  const shownOptions = { ...options, step: pictureStep(at, stepsAt) }
   const ink = useInk(slide.id, at.step, (stroke) => publish.current?.publishLive({ slide: slide.id, stroke }))
   const aspect = slide.box.width / slide.box.height
   const upcoming = [...(at.step < steps ? [{ slide: at.slide, step: at.step + 1 }] : []), ...(at.slide < count - 1 ? [{ slide: at.slide + 1, step: 0 }] : [])]
+
+  const keptPicture = usePicture(keptInk !== null && keptInk.file !== file ? slidePictureKey(file, slide, shownOptions) : null)
+  useEffect(() => {
+    if (keptInk === null || keptPicture === undefined) return
+    ink.forget(keptInk.frame, keptInk.ids)
+    setKeptInk(null)
+    setKeeping(false)
+  }, [keptInk, keptPicture])
 
   const go = (to: Position) => {
     if (to.slide === at.slide && to.step === at.step) return
     const next = motionOf(at, to, (index) => slides[index]?.transition ?? null, reducedMotion())
     setMotion(next)
-    setLeaving(next === "none" ? null : { slide, step: pictureStep(at), motion: next, key: ++moves.current })
+    setLeaving(next === "none" ? null : { slide, step: pictureStep(at, stepsAt), motion: next, key: ++moves.current })
     setPlace(placed(slides, to))
   }
   const stepBy = (by: number) => go(by > 0 ? nextStep(at, count, stepsAt) : previousStep(at, stepsAt))
@@ -456,17 +464,20 @@ export function DrawingPresent({
   const forward = (command: Command) => toPresenter.current?.(command)
   const saveNotes = changeDeck && ((frame: string, notes: string) => changeDeck((text) => fileWithNotes(text, frame, notes)))
   /** Puts the ink over the slide shown into the drawing, each stroke from the step it was drawn at,
-   * and drops it from the ink layer once it is there, as the slide's picture then shows it. */
+   * and drops it from the ink layer once the picture of the changed drawing shows. */
   const keepInk =
     changeDeck &&
     (() => {
       const strokes = ink.page.strokes
-      const frame = slide.id
+      const kept = { file, frame: slide.id, ids: new Set(strokes.map(({ id }) => id)) }
       setKeeping(true)
-      changeDeck((text) => fileWithInk(text, frame, strokes, ink.stepOf))
-        .then(() => ink.forget(frame, new Set(strokes.map(({ id }) => id))))
-        .catch((error: unknown) => toast.error(INK_NOT_KEPT, { description: mediaError(error) }))
-        .finally(() => setKeeping(false))
+      changeDeck((text) => fileWithInk(text, kept.frame, strokes, ink.stepOf)).then(
+        () => setKeptInk(kept),
+        (error: unknown) => {
+          toast.error(INK_NOT_KEPT, { description: mediaError(error) })
+          setKeeping(false)
+        }
+      )
     })
   const heard = heardInk?.slide === slide.id ? heardInk.strokes : []
   const heardStroke = heardLive?.slide === slide.id ? heardLive.stroke : null
@@ -532,7 +543,7 @@ export function DrawingPresent({
               {ADD_SLIDE}
             </button>
           )}
-          <DrawingExportMenu className="media-action text-white" exports={exports} exportDeck={exportDeck} slidePng={() => slidePicture(hash, file, slide, { theme, pixels: VIEW_PIXELS }).then((png) => downloadBlob(png, slidePngName(at.slide + 1, title)))} />
+          <DrawingExportMenu className="media-action text-white" exports={exports} exportDeck={exportDeck} slidePng={() => slidePicture(file, slide, { theme, pixels: VIEW_PIXELS }).then((png) => downloadBlob(png, slidePngName(at.slide + 1, title)))} />
           {fullscreenButton}
           <button type="button" className="media-action text-white" aria-pressed={help} onClick={() => setHelp(!help)} aria-label={PRESENT_KEYS_TITLE} title={PRESENT_KEYS_TITLE}>
             <KeyboardIcon className="size-4" />
@@ -541,7 +552,7 @@ export function DrawingPresent({
       )}
       {ink.pen.active && !audienceView && <InkBar ink={ink} theme={theme} keep={keepInk} keeping={keeping} />}
       {role === "presenter" ? (
-        <Presenter hash={hash} file={file} slides={slides} at={at} stepsAt={stepsAt} options={options} title={title} go={go} timer={timer} setTimer={setTimer} cursor={cursor} point={setCursor} blank={blank} ink={inkLayer} saveNotes={saveNotes} />
+        <Presenter file={file} slides={slides} at={at} stepsAt={stepsAt} options={options} title={title} go={go} timer={timer} setTimer={setTimer} cursor={cursor} point={setCursor} blank={blank} ink={inkLayer} saveNotes={saveNotes} />
       ) : (
         <>
           <Stage
@@ -551,14 +562,14 @@ export function DrawingPresent({
           >
             {leaving && (
               <div key={`leaving-${leaving.key}`} className={`${LAYER} present-out-${leaving.motion}`}>
-                <SlideImage hash={hash} file={file} slide={leaving.slide} options={{ ...options, step: leaving.step }} alt="" testId="slide-leaving" />
+                <SlideImage file={file} slide={leaving.slide} options={{ ...options, step: leaving.step }} alt="" testId="slide-leaving" />
               </div>
             )}
-            <div key={`${slide.id}@${at.step}`} className={`${LAYER} present-in-${motion}`}>
-              <SlideImage hash={hash} file={file} slide={slide} options={{ ...options, step: pictureStep(at) }} alt={title} />
+            <div key={motion === "none" ? SHOWN_LAYER : `${slide.id}@${at.step}`} className={`${LAYER} present-in-${motion}`}>
+              <SlideImage file={file} slide={slide} options={shownOptions} alt={title} />
             </div>
             {upcoming.map((position) => (
-              <SlideImage key={`${position.slide}@${position.step}`} hash={hash} file={file} slide={slides[position.slide]!} options={{ ...options, step: pictureStep(position) }} alt="" hidden />
+              <SlideImage key={`${position.slide}@${position.step}`} file={file} slide={slides[position.slide]!} options={{ ...options, step: pictureStep(position, stepsAt) }} alt="" hidden />
             ))}
             {inkLayer}
             {audienceView && <LaserDot cursor={cursor} />}
@@ -582,7 +593,7 @@ export function DrawingPresent({
               <NearSlide key={each.id} current={index === at.slide} className="flex h-20 shrink-0 flex-col items-center rounded border border-white/30 p-1 text-xs aria-[current=true]:border-white" go={() => go(jumpTo(index, count))}>
                 {(near) => (
                   <>
-                    <SlideImage hash={hash} file={file} slide={each} options={{ theme, pixels: STRIP_PIXELS }} alt="" className="min-h-0 flex-1 object-contain" deferred={!near} turn={stripTurns.run} />
+                    <SlideImage file={file} slide={each} options={{ theme, pixels: STRIP_PIXELS }} alt="" className="min-h-0 flex-1 object-contain" deferred={!near} turn={stripTurns.run} />
                     {slidePosition(index, count)}
                   </>
                 )}
@@ -591,7 +602,7 @@ export function DrawingPresent({
           </NearRoot.Provider>
         </nav>
       )}
-      {layer === "overview" && <Overview hash={hash} file={file} slides={slides} options={{ theme, pixels: OVERVIEW_PIXELS }} selected={selected} turn={stripTurns.run} grid={grid} open={openSlide} />}
+      {layer === "overview" && <Overview file={file} slides={slides} options={{ theme, pixels: OVERVIEW_PIXELS }} selected={selected} turn={stripTurns.run} grid={grid} open={openSlide} />}
       {layer === "go-to" && <GoTo labels={slides.map((each, index) => `${index + 1} ${slideTitle(each.name, index)}`)} go={openSlide} close={() => setLayer(null)} />}
       {help && <KeyHelp close={() => setHelp(false)} />}
       {blank !== null && role !== "presenter" && (

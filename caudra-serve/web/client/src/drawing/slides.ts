@@ -119,16 +119,21 @@ export function stepShownFrom(elements: readonly Fields[]): (element: Fields) =>
   return (element) => shownFrom(element, byId)
 }
 
-/** The text of a drawing file that holds what `slide` shows of the parsed drawing file `file`, with
- * its background and only the images those elements show, so a slide passes the limits on its own.
- * With `step`, it leaves out the elements whose step comes later. */
-export function slideFile(file: Fields, slide: Slide, step = Number.POSITIVE_INFINITY): string {
+/** The parsed drawing file that holds what `slide` shows of the parsed drawing file `file`, with its
+ * background and only the images those elements show, so a slide passes the limits on its own. With
+ * `step`, it leaves out the elements whose step comes later. */
+export function slideScene(file: Fields, slide: Slide, step = Number.POSITIVE_INFINITY): Fields {
   const all = Array.isArray(file.elements) ? file.elements.filter(isFields) : []
   const byId = firstById(all)
   const elements = slideElements(all, slide).filter((element) => shownFrom(element, byId) <= step)
   const shown = new Set(elements.map(({ fileId }) => fileId))
   const files = isFields(file.files) ? Object.fromEntries(Object.entries(file.files).filter(([id]) => shown.has(id))) : {}
-  return JSON.stringify({ ...file, elements, files })
+  return { ...file, elements, files }
+}
+
+/** The text of `slideScene`. */
+export function slideFile(file: Fields, slide: Slide, step?: number): string {
+  return JSON.stringify(slideScene(file, slide, step))
 }
 
 /** The upright area that holds `element`'s box turned by its angle about the box's centre, as the

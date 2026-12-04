@@ -4,19 +4,19 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { resetShownDrawings } from "#web/test/excalidraw"
 import { deckOf, DrawingPresent, type Talk } from "../drawing-present"
-import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, GO_TO_SLIDE, KEEP_INK, PRESENTER, SAVE_NOTES, SLIDES, STEP_SCRUBBER, stepMarker, stepPosition, STYLUS_DRAWS } from "../drawing-words"
+import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, GO_TO_SLIDE, KEEP_INK, KEEPING_INK, PRESENTER, SAVE_NOTES, SLIDES, STEP_SCRUBBER, stepMarker, stepPosition, STYLUS_DRAWS } from "../drawing-words"
 import { images } from "../image-store"
 import { NOTES_FONT_KEY, type DeckChange } from "./notes"
 import type { Stroke } from "./ink"
 import { channelName, type PageInk, type PresentState, type SyncMessage } from "./sync"
 import { STOPPED } from "./timer"
 
-const HASH = "deck"
 const DECK = "talk"
 const SIDE = 100
 const NOTES = "Open with the goal.[step]First point[step]Second point"
 const AUDIENCE_HREF = "/audience"
 const TALK = "t1"
+const SETTLE_ROUNDS = 50
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -77,7 +77,7 @@ async function show(props: Partial<ComponentProps<typeof DrawingPresent>>) {
   document.body.append(container)
   root = createRoot(container)
   const closed = { count: 0 }
-  await act(async () => root!.render(<DrawingPresent hash={HASH} deck={deck} close={() => closed.count++} exports={{ busy: false, run: () => {} }} {...props} />))
+  await act(async () => root!.render(<DrawingPresent deck={deck} close={() => closed.count++} exports={{ busy: false, run: () => {} }} {...props} />))
   return closed
 }
 
@@ -364,15 +364,20 @@ test("the audience shows the presenter's ink over the slide it was drawn on, and
   expect([drawing(), testId("ink-bar")]).toEqual([null, null])
 })
 
-test("Keep on slide puts the slide's ink into its frame through changeDeck and takes it off the layer, and is not offered where Present cannot save", async () => {
+test("Keep on slide puts the slide's ink into its frame through changeDeck and takes it off the layer once the slide's picture shows it, and is not offered where Present cannot save", async () => {
   layOut()
-  const kept: { type: unknown; frameId: unknown }[][] = []
-  await show({ changeDeck: async (change) => void kept.push((JSON.parse(change(FILE_TEXT)!) as { elements: { type: unknown; frameId: unknown }[] }).elements.slice(ELEMENTS.length)) })
+  const changed: string[] = []
+  const props = { changeDeck: async (change: DeckChange) => void changed.push(change(FILE_TEXT)!) }
+  await show(props)
   await press("d")
   await drag({}, [10, 10], [50, 50])
   await act(async () => button(KEEP_INK)!.click())
   await settle()
-  expect(kept.map((added) => added.map(({ type, frameId }) => [type, frameId]))).toEqual([[["freedraw", "s0"]]])
+  const added = (JSON.parse(changed[0]!) as { elements: { type: unknown; frameId: unknown }[] }).elements.slice(ELEMENTS.length)
+  expect(added.map(({ type, frameId }) => [type, frameId])).toEqual([["freedraw", "s0"]])
+  expect([strokes(), button(KEEPING_INK)?.disabled], "the ink stays until the drawing changes").toEqual([1, true])
+  await act(async () => root!.render(<DrawingPresent deck={deckOf(changed[0]!)!} close={() => {}} exports={{ busy: false, run: () => {} }} {...props} />))
+  for (let round = 0; round < SETTLE_ROUNDS && strokes() > 0; round++) await settle()
   expect(strokes()).toBe(0)
 
   act(() => root?.unmount())

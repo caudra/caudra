@@ -6,7 +6,8 @@ import type { Fields } from "@/drawing/restore"
 import { byteLength } from "@/composer/draft"
 import { drawingFileOf, omissions, openDrawing, overBudget, readOnlyReasons, type LeftOutCounts } from "@/drawing/scene"
 import type { Skeleton } from "@/sheet/draft"
-import { slideFile, type Slide } from "@/drawing/slides"
+import { slideFile, slideScene, type Slide } from "@/drawing/slides"
+import { cyrb53 } from "@/lib/hash"
 import { turns } from "#web/lib/turns"
 import type { DrawingMedia } from "@/media/model"
 import { mediaRequest } from "./client"
@@ -30,6 +31,9 @@ const MAX_WAITING = 8
 const KEY_PREFIX = "drawing:"
 const NO_UNSUBSCRIBE = () => {}
 const NOTHING_LEFT_OUT: LeftOutCounts = new Map()
+/** The fields of a drawing file that change no picture of it: an element's version and when it
+ * changed, and a slide's notes. */
+const UNDRAWN_FIELDS: ReadonlySet<string> = new Set(["version", "versionNonce", "updated", "notes"])
 
 /** A picture of a drawing, and what it draws in place of what it leaves out. */
 interface Picture {
@@ -40,6 +44,8 @@ interface Picture {
 const drawings = turns(MAX_WAITING, BUSY)
 /** What each picture draws in place of what it leaves out, kept as long as the page keeps the picture. */
 const leftOuts = new WeakMap<Blob, LeftOutCounts>()
+/** The hash of what each slide of a parsed drawing file shows at each step, kept as long as the file. */
+const slideHashes = new WeakMap<Fields, Map<string, string>>()
 
 /** A PNG of `drawing` as the package's export draws it, and what it draws in place of what it leaves
  * out, as `exported` frames and checks it. */
@@ -69,9 +75,23 @@ export function pictureKey(hash: string, { theme, pixels, side = DRAWING_LIMITS.
   return `${KEY_PREFIX}${hash}:${theme}:${pixels}:${side}:${enlarge}${area}${frame === undefined ? "" : `#${JSON.stringify(frame)}`}${step === undefined ? "" : `@${step}`}`
 }
 
-/** The key the page keeps the picture `slidePicture` draws of `slide` under. */
-export function slidePictureKey(hash: string, slide: Slide, options: PictureOptions): string {
-  return pictureKey(hash, { ...options, camera: slideCamera(slide), frame: slide.id })
+/** The key the page keeps the picture `slidePicture` draws of `slide` of the parsed drawing file
+ * `file` under: what the slide shows by the step `options` names, so a change elsewhere in the file
+ * keeps the picture. */
+export function slidePictureKey(file: Fields, slide: Slide, options: PictureOptions): string {
+  return pictureKey(slideHash(file, slide, options.step), { ...options, camera: slideCamera(slide), frame: slide.id })
+}
+
+function slideHash(file: Fields, slide: Slide, step: number | undefined): string {
+  let hashes = slideHashes.get(file)
+  if (!hashes) slideHashes.set(file, (hashes = new Map()))
+  const key = `${slide.id}@${step ?? ""}`
+  let hash = hashes.get(key)
+  if (hash === undefined) {
+    hash = cyrb53(JSON.stringify(slideScene(file, slide, step), (field, value: unknown) => (UNDRAWN_FIELDS.has(field) ? undefined : value)))
+    hashes.set(key, hash)
+  }
+  return hash
 }
 
 /** A PNG of `drawing`, whose file hashes to `hash`, drawn once and kept with the page's images.
@@ -136,12 +156,12 @@ export async function draftPicture(hash: string, skeletons: readonly Skeleton[],
   return drawingPicture(hash, gatedDrawing(drawingFileOf(elements), options.pixels), options, signal)
 }
 
-/** A PNG of `slide` of the parsed drawing file `file`, whose text hashes to `hash`: the frame alone,
+/** A PNG of `slide` of the parsed drawing file `file`, kept under `slidePictureKey`: the frame alone,
  * clipped to its edge, checked against the limits with only what overlaps it, and with `step` in
  * `options`, only what shows by that step. Throws `NotDrawn` with why the slide does not draw. */
-export async function slidePicture(hash: string, file: Fields, slide: Slide, options: PictureOptions, signal?: AbortSignal): Promise<Blob> {
+export async function slidePicture(file: Fields, slide: Slide, options: PictureOptions, signal?: AbortSignal): Promise<Blob> {
   const camera = slideCamera(slide)
-  return drawingPicture(hash, gatedDrawing(slideFile(file, slide, options.step), options.pixels, camera), { ...options, camera, frame: slide.id }, signal)
+  return drawingPicture(slideHash(file, slide, options.step), gatedDrawing(slideFile(file, slide, options.step), options.pixels, camera), { ...options, camera, frame: slide.id }, signal)
 }
 
 /** The object URL of the picture `key` names once the page holds it, kept while shown. */

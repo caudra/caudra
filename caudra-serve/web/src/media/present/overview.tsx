@@ -18,7 +18,6 @@ export function overviewColumns(grid: HTMLElement | null): number {
  * which keys move and Enter opens, holding the focus while open, and a click opens the slide clicked. Pictures draw as they come
  * near the grid's visible part, one at a time through `turn`. */
 export function Overview({
-  hash,
   file,
   slides,
   options,
@@ -27,7 +26,6 @@ export function Overview({
   grid,
   open,
 }: {
-  hash: string
   file: Fields
   slides: readonly Slide[]
   options: PictureOptions
@@ -60,7 +58,7 @@ export function Overview({
               {(near) => (
                 <>
                   <span className="flex min-h-0 w-full flex-1 items-center justify-center">
-                    <SlideImage hash={hash} file={file} slide={slide} options={options} alt="" className="max-h-full max-w-full object-contain" deferred={!near} turn={turn} />
+                    <SlideImage file={file} slide={slide} options={options} alt="" className="max-h-full max-w-full object-contain" deferred={!near} turn={turn} />
                   </span>
                   <span className="w-full truncate text-center">{title}</span>
                 </>
