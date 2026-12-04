@@ -16,12 +16,13 @@ use tracing::debug;
 
 use crate::scm::engine::{Checked, Engine, Pending};
 use crate::scm::repo::{
-    Commit, ID_LENGTH, Operation, RefTarget, Refs, Repo, ScmError, configured_globally,
+    Commit, ID_LENGTH, Operation, RefTarget, Refs, Repo, ScmError, Upstream, configured_globally,
     split_remote_branch, valid_branch_name, valid_tag_name,
 };
 
 /// How long one git command may run.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+const HEAD: &str = "HEAD";
 const MAX_MESSAGE: usize = 64 * 1024;
 const MIN_ID: usize = 4;
 const MAX_ID: usize = 64;
@@ -645,13 +646,17 @@ pub fn commit(
 
 /// Takes the last commit back, keeping its changes staged.
 pub fn undo_commit(repo: &Repo, runner: &dyn Runner) -> Result<Undone, OpsError> {
-    let commit = repo.head_commit()?.ok_or(OpsError::NothingToUndo)?;
+    if repo.head_id()?.is_none() {
+        return Err(OpsError::NothingToUndo);
+    }
+    let commit = Engine::current()
+        .commit(&Checked::worktree(repo)?, HEAD, &|| false)?
+        .commit;
     if commit.parents.is_empty() {
         return Err(OpsError::RootCommit);
     }
-    let pushed = repo
-        .upstream()?
-        .is_some_and(|upstream| upstream.tip.is_some() && upstream.ahead == 0);
+    let pushed =
+        upstream(repo)?.is_some_and(|upstream| upstream.tip.is_some() && upstream.ahead == 0);
     let output = git(repo, runner, &args(&["reset", "--soft", "HEAD~1"]))?;
     Ok(Undone {
         output,
@@ -870,7 +875,7 @@ pub fn pull(repo: &Repo, runner: &dyn Runner, request: PullRequest) -> Result<Gi
             "--ff-only"
         },
     ]);
-    if request.remote.is_some() || repo.upstream()?.is_none() {
+    if request.remote.is_some() || upstream(repo)?.is_none() {
         command.extend([remote_for(repo, request.remote.as_deref())?, branch]);
     }
     git(repo, runner, &command)
@@ -981,7 +986,7 @@ fn start_point(repo: &Repo, refs: &Refs, from: String) -> Result<String, OpsErro
     if checked_id(&from).is_err() {
         return Err(ScmError::UnknownRef(from).into());
     }
-    Ok(repo.commit(&from)?.id)
+    Ok(commit_id(repo, &from)?)
 }
 
 /// Deletes a local branch other than the checked-out one, refusing one whose
@@ -1005,7 +1010,9 @@ pub fn delete_branch(
     if refs.current.as_deref() == Some(&request.name) {
         return Err(OpsError::CurrentBranch);
     }
-    if !request.force && !repo.branch_merged(&request.name)? {
+    if !request.force
+        && !Engine::current().merged(&Checked::worktree(repo)?, &request.name, &|| false)?
+    {
         return Err(OpsError::Unmerged(request.name));
     }
     let flag = if request.force { "-D" } else { "-d" };
@@ -1073,7 +1080,7 @@ pub fn checkout_detached(
     request: RevisionRequest,
 ) -> Result<GitOutput, OpsError> {
     checked_id(&request.id)?;
-    let id = repo.commit(&request.id)?.id;
+    let id = commit_id(repo, &request.id)?;
     git(repo, runner, &args(&["switch", "--detach", &id]))
 }
 
@@ -1087,7 +1094,7 @@ pub fn tag(repo: &Repo, runner: &dyn Runner, request: TagRequest) -> Result<GitO
     if repo.refs()?.tags.iter().any(|tag| tag.name == request.name) {
         return Err(OpsError::TagExists(request.name));
     }
-    let target = repo.commit(&request.id)?.id;
+    let target = commit_id(repo, &request.id)?;
     let mut command = args(&["tag"]);
     if let Some(message) = message {
         command.extend(["-m".to_owned(), message]);
@@ -1102,7 +1109,7 @@ pub fn cherry_pick(
     request: RevisionRequest,
 ) -> Result<GitOutput, OpsError> {
     checked_id(&request.id)?;
-    let id = repo.commit(&request.id)?.id;
+    let id = commit_id(repo, &request.id)?;
     git(repo, runner, &args(&["cherry-pick", &id]))
 }
 
@@ -1133,7 +1140,7 @@ pub fn merge(
     {
         return Err(OpsError::StaleHead);
     }
-    let revision = repo.commit(&request.revision)?.id;
+    let revision = commit_id(repo, &request.revision)?;
     let merged = name.unwrap_or_else(|| revision[..ID_LENGTH].to_owned());
     let mut command = args(&["merge", "--no-edit"]);
     command.extend(request.strategy.flag().map(str::to_owned));
@@ -1170,6 +1177,17 @@ fn conflicted(repo: &Repo) -> Result<bool, OpsError> {
 /// What the whole status of `repo` holds, read in the git engine.
 fn pending(repo: &Repo) -> Result<Pending, ScmError> {
     Engine::current().pending(&Checked::worktree(repo)?, &|| false)
+}
+
+/// The branch the checked-out branch of `repo` tracks, read in the git engine.
+pub fn upstream(repo: &Repo) -> Result<Option<Upstream>, ScmError> {
+    Engine::current().upstream(&Checked::worktree(repo)?, &|| false)
+}
+
+/// The full id of the commit `id` names, read in the git engine.
+fn commit_id(repo: &Repo, id: &str) -> Result<String, ScmError> {
+    let [resolved] = Engine::current().resolve(&Checked::worktree(repo)?, [id], &|| false)?;
+    Ok(resolved.id)
 }
 
 /// Aborts the merge, cherry-pick, revert or rebase under way, which puts
@@ -1531,6 +1549,19 @@ mod tests {
         let chosen = remote_for(&repo, asked);
 
         assert_eq!(chosen.as_deref().map_err(OpsError::refusal), expected,);
+    }
+
+    #[test]
+    fn undoing_before_the_first_commit_finds_nothing_to_undo() {
+        let tmp = TempDir::new().unwrap();
+        run_git(tmp.path(), &["init", "-q", "-b", "main"]);
+        let repo = Repo::discover(tmp.path()).unwrap();
+        let git = Recording::default();
+
+        let undone = undo_commit(&repo, &git);
+
+        assert!(matches!(undone, Err(OpsError::NothingToUndo)));
+        assert!(git.ran.borrow().is_empty());
     }
 
     /// Untracked files past [`MAX_STATUS_CHANGES`], each listed before [`FILE`].

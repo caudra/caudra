@@ -820,6 +820,8 @@ enum Job {
     Refs { repository: Checked },
     /// Reads the branch the checked-out one tracks, and how far the two moved apart.
     Upstream { repository: Checked },
+    /// Tells whether every commit of the local branch `branch` is in its upstream, or in `HEAD`.
+    Merged { repository: Checked, branch: String },
     /// Reads the refs, the upstream, and where each branch stands, knowing the comparisons in
     /// `known`. Gives the comparisons it made that `known` lacked.
     Branches {
@@ -891,6 +893,7 @@ enum Answer {
     Graph(GraphPage),
     Refs(Refs),
     Upstream(Option<Upstream>),
+    Merged(bool),
     Branches {
         read: BranchesRead,
         learned: Vec<KnownApart>,
@@ -930,6 +933,7 @@ impl Job {
             | Self::Refs { .. }
             | Self::Stashes { .. }
             | Self::Upstream { .. }
+            | Self::Merged { .. }
             | Self::Branches { .. }
             | Self::Logs { .. }
             | Self::Diverged { .. }
@@ -1396,6 +1400,24 @@ impl Engine {
         };
         match self.run(job, stop)? {
             (Answer::Upstream(upstream), files) if files.is_empty() => Ok(upstream),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// Whether `git branch -d` would delete the local branch `branch` of `repository`, as
+    /// [`Repo::branch_merged`] tells, under a walk's limits.
+    pub fn merged(
+        &self,
+        repository: &Checked,
+        branch: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<bool, ScmError> {
+        let job = Job::Merged {
+            repository: repository.clone(),
+            branch: branch.to_owned(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Merged(merged), files) if files.is_empty() => Ok(merged),
             _ => Err(mismatched()),
         }
     }
@@ -2127,6 +2149,10 @@ fn answer(job: Job) -> Response {
         Job::Upstream { repository } => {
             Ok((Answer::Upstream(repository.repo()?.upstream()?), Vec::new()))
         }
+        Job::Merged { repository, branch } => Ok((
+            Answer::Merged(repository.repo()?.branch_merged(&branch)?),
+            Vec::new(),
+        )),
         Job::Branches { repository, known } => {
             let repo = repository.repo()?;
             let (states, learned) = repo.branch_states_knowing(known)?;
