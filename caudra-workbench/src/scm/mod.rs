@@ -33,16 +33,16 @@ use caudra_workspace::{
     WorkspacePath,
 };
 
+use crate::fs::backend::WorkbenchPath;
 use crate::fs::confined::Root;
 use crate::fs::tree::GitMark;
-use conflict::Resolver;
-use diff::DiffSides;
 use graph::{History, Range};
 use hunk::ChangeDiff;
-use reads::{GRAPH_PAGE, GraphAnswer, ScmReads, SidesAnswer};
+pub(crate) use reads::{ConflictAnswer, Conflicting, Opening, SidesAnswer};
+use reads::{FilesOf, GRAPH_PAGE, GraphAnswer, ScmReads};
 use repo::{
-    BlobSides, Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource,
-    HunkEdit, HunkError, Ref, RefKind, Repo, Resolution, ResolveError, ScmError, Upstream,
+    Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource, HunkEdit,
+    HunkError, Ref, RefKind, Repo, Resolution, ResolveError, ScmError, Upstream,
 };
 use tree::{Dir, Layout, Node, SEPARATOR};
 
@@ -1341,43 +1341,79 @@ impl Scm {
         let Some(change) = self.selected_change().cloned() else {
             return false;
         };
+        self.ask_sides(Opening::Change(change))
+    }
+
+    /// Asks for the two sides of the path under a commit the cursor is on, read against the
+    /// commit's first parent, which [`Self::landed_sides`] answers. Answers whether it asked.
+    pub fn ask_selected_commit_file(&mut self) -> bool {
+        let Some((commit, file)) = self.selected_commit_file() else {
+            return false;
+        };
+        let opening = Opening::CommitFile(commit.clone(), file.clone());
+        self.ask_sides(opening)
+    }
+
+    /// Asks for the two sides of the path under an incoming or outgoing row the cursor is on, at
+    /// the range's two ends, which [`Self::landed_sides`] answers. Answers whether it asked.
+    pub fn ask_selected_range_file(&mut self) -> bool {
+        let Some((range, file)) = self.selected_range_file() else {
+            return false;
+        };
+        let opening = Opening::RangeFile(range, file.clone());
+        self.ask_sides(opening)
+    }
+
+    /// Asks for the two sides the diff tab filed at `tab` compares again, once a hunk moved,
+    /// which [`Self::landed_sides`] answers.
+    pub fn ask_reread(&mut self, tab: WorkbenchPath, diff: ChangeDiff, near: usize) {
+        self.ask_sides(Opening::Reread { tab, diff, near });
+    }
+
+    pub(crate) fn ask_sides(&mut self, opening: Opening) -> bool {
         let Some(repo) = &self.repo else {
             return false;
         };
-        self.reads.ask_sides(repo, change);
+        self.reads.ask_sides(repo, opening);
         true
     }
 
-    /// The sides asked for last, once they landed, with the change they
-    /// belong to.
+    /// The sides asked for last, once they landed, with what they open.
     pub fn landed_sides(&mut self) -> Option<SidesAnswer> {
         self.reads.landed_sides()
     }
 
-    /// The selected change when git left it conflicted, read as a merge.
-    pub fn selected_conflict(&self) -> Result<Option<(Change, Resolver)>, ResolveError> {
+    /// Asks for the selected change as a merge when git left it conflicted, which
+    /// [`Self::landed_conflict`] answers. Answers whether it asked.
+    pub fn ask_selected_conflict(&mut self) -> bool {
         let Some(change) = self
             .selected_change()
             .filter(|change| change.mark == GitMark::Conflicted)
+            .cloned()
         else {
-            return Ok(None);
+            return false;
         };
-        Ok(self
-            .conflict(&change.relative)?
-            .map(|resolver| (change.clone(), resolver)))
+        self.ask_conflict(Conflicting::Open(change))
     }
 
-    /// The merge stages of `relative` and the file on disk a resolution
-    /// replaces, or `None` once nothing is conflicted there.
-    pub fn conflict(&self, relative: &str) -> Result<Option<Resolver>, ResolveError> {
+    /// Asks for the merge stages of `relative`, which the merge tab filed at `tab` shows, and the
+    /// file on disk a resolution replaces, which [`Self::landed_conflict`] answers.
+    pub fn ask_conflict_reread(&mut self, tab: WorkbenchPath, relative: String) {
+        self.ask_conflict(Conflicting::Reread { tab, relative });
+    }
+
+    fn ask_conflict(&mut self, conflicting: Conflicting) -> bool {
         let Some(repo) = &self.repo else {
-            return Ok(None);
+            return false;
         };
-        let Some(sides) = repo.conflict_sides(relative)? else {
-            return Ok(None);
-        };
-        let on_disk = repo.working_result(&Root::new(repo.workdir())?, relative)?;
-        Ok(Some(Resolver::new(relative.to_owned(), sides, on_disk)))
+        self.reads.ask_conflict(repo, conflicting);
+        true
+    }
+
+    /// The conflict asked for last, once it landed, with what it opens: `None` once nothing is
+    /// conflicted there.
+    pub fn landed_conflict(&mut self) -> Option<ConflictAnswer> {
+        self.reads.landed_conflict()
     }
 
     /// Writes `resolution` to `relative` and stages it, which ends the
@@ -1400,62 +1436,6 @@ impl Scm {
         )?;
         self.refresh();
         Ok(())
-    }
-
-    /// The bytes of the two sides of a change in the working tree or the
-    /// index, `None` for a side without the file, read as
-    /// [`Self::selected_sides`] reads them.
-    pub fn change_bytes(
-        &self,
-        relative: &str,
-        from: Option<&str>,
-        staged: bool,
-    ) -> Result<Option<BlobSides>, ScmError> {
-        self.repo
-            .as_ref()
-            .map(|repo| repo.side_bytes(relative, from, staged))
-            .transpose()
-    }
-
-    /// The bytes of one path's two sides in a commit, read against its first
-    /// parent.
-    pub fn commit_file_bytes(
-        &self,
-        commit: &str,
-        file: &CommitPath,
-    ) -> Result<Option<BlobSides>, ScmError> {
-        self.repo
-            .as_ref()
-            .map(|repo| repo.commit_bytes(commit, &file.relative, file.from.as_deref()))
-            .transpose()
-    }
-
-    /// The bytes of one path's two sides at a range's two ends.
-    pub fn range_file_bytes(
-        &self,
-        range: &Range,
-        file: &CommitPath,
-    ) -> Result<Option<BlobSides>, ScmError> {
-        self.repo
-            .as_ref()
-            .map(|repo| {
-                repo.range_sides(
-                    &range.base,
-                    &range.head,
-                    &file.relative,
-                    file.from.as_deref(),
-                )
-            })
-            .transpose()
-    }
-
-    /// The two sides `diff` compares, read again.
-    pub fn change_sides(&self, diff: &ChangeDiff) -> Result<Option<DiffSides>, ScmError> {
-        let Some(repo) = &self.repo else {
-            return Ok(None);
-        };
-        let (old, new) = repo.sides(diff.relative(), diff.from(), diff.staged())?;
-        Ok(Some(DiffSides { old, new }))
     }
 
     /// Moves one hunk between `HEAD`, the index and the working tree, unless
@@ -1505,41 +1485,6 @@ impl Scm {
                 self.selected_range_file()
                     .map(|(_, file)| file.relative.as_str())
             })
-    }
-
-    /// The two sides of that one path, read against the commit's first parent.
-    /// Only this path's blobs are fetched.
-    pub fn selected_commit_file_sides(
-        &self,
-    ) -> Result<Option<(Commit, CommitPath, String, String)>, ScmError> {
-        let Some((repo, (commit, file))) = self.repo.as_ref().zip(self.selected_commit_file())
-        else {
-            return Ok(None);
-        };
-        let (old, new) = repo.commit_sides(&commit.id, &file.relative, file.from.as_deref())?;
-        Ok(Some((commit.clone(), file.clone(), old, new)))
-    }
-
-    /// The two sides of one path under an incoming or outgoing row, read at
-    /// the range's two ends.
-    pub fn selected_range_file_sides(
-        &self,
-    ) -> Result<Option<(Range, CommitPath, String, String)>, ScmError> {
-        let Some((repo, (range, file))) = self.repo.as_ref().zip(self.selected_range_file()) else {
-            return Ok(None);
-        };
-        let (old, new) = repo.range_sides(
-            &range.base,
-            &range.head,
-            &file.relative,
-            file.from.as_deref(),
-        )?;
-        Ok(Some((
-            range,
-            file.clone(),
-            String::from_utf8_lossy(&old.unwrap_or_default()).into_owned(),
-            String::from_utf8_lossy(&new.unwrap_or_default()).into_owned(),
-        )))
     }
 
     /// The marks the explorer paints at the end of its rows. A path changed in
@@ -1863,9 +1808,7 @@ impl Scm {
                 let Some(range) = self.history.range(marker) else {
                     return false;
                 };
-                self.fold_files(range.key(), fold, |repo, _| {
-                    repo.range_files(&range.base, &range.head)
-                })
+                self.fold_files(range.key(), fold, FilesOf::Range(range))
             }
             _ => false,
         }
@@ -1875,18 +1818,13 @@ impl Scm {
         let Some(id) = self.commit(commit).map(|entry| entry.id.clone()) else {
             return false;
         };
-        self.fold_files(id, fold, Repo::commit_files)
+        self.fold_files(id.clone(), fold, FilesOf::Commit(id))
     }
 
-    /// Reads what a commit or range changed and opens it under `key`, or
-    /// closes one already open. Answers whether the graph changed, which is
-    /// what tells `Right` on an open row from `Right` on a closed one.
-    fn fold_files(
-        &mut self,
-        key: String,
-        fold: bool,
-        read: impl FnOnce(&Repo, &str) -> Result<CommitFiles, ScmError>,
-    ) -> bool {
+    /// Asks for what a commit or range changed, which [`Self::land_files`] opens under `key`, or
+    /// closes one already open. Answers whether the graph changed or will once the read lands,
+    /// which is what tells `Right` on an open row from `Right` on a closed one.
+    fn fold_files(&mut self, key: String, fold: bool, of: FilesOf) -> bool {
         if self.cursor.section == Section::Graph {
             self.follow_cursor();
         }
@@ -1908,16 +1846,24 @@ impl Scm {
         let Some(repo) = &self.repo else {
             return false;
         };
-        match read(repo, &key) {
-            Ok(files) => drop(self.opened.insert(key, files)),
-            Err(error) => {
-                self.error = Some(error.to_string());
-                return false;
-            }
-        }
-        let previous = self.anchor();
-        self.rebuild(previous);
+        self.reads.ask_files(repo, key, of);
+        self.land_files();
         true
+    }
+
+    /// Opens what a commit or range changed once its read landed, under the key it was asked
+    /// for, and answers that key.
+    pub fn land_files(&mut self) -> Option<String> {
+        let (key, read) = self.reads.landed_files()?;
+        match read {
+            Ok(files) => {
+                self.opened.insert(key.clone(), files);
+                let previous = self.anchor();
+                self.rebuild(previous);
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        Some(key)
     }
 
     /// Opens a commit by id rather than by row, so the detail tab and the
@@ -2157,8 +2103,8 @@ mod tests {
 
     use super::{
         CUT_SHORT, Change, Commit, CommitFiles, CommitPath, Cursor, EMPTY_COMMIT, GRAPH_PAGE,
-        GitMark, History, HistoryCommit, HistorySource, MIN_ID_PREFIX, NO_MATCH, Row, SHALLOW, Scm,
-        Section, Upstream,
+        GitMark, History, HistoryCommit, HistorySource, MIN_ID_PREFIX, NO_MATCH, Opening, Row,
+        SHALLOW, Scm, Section, Upstream,
     };
     use crate::scm::reads::ScmReads;
 
@@ -3810,13 +3756,15 @@ mod tests {
         assert!(scm.unfold(), "{WRONG_RANGE}");
         scm.select(Section::Graph, Some(at + 1));
 
-        let (_, file, old, new) = scm
-            .selected_range_file_sides()
-            .expect("a read")
-            .expect("a path");
+        assert!(scm.ask_selected_range_file(), "{WRONG_RANGE}");
+        let (opening, read) = scm.landed_sides().expect("a landed read");
+        let Opening::RangeFile(_, file) = opening else {
+            panic!("{WRONG_RANGE}");
+        };
+        let (old, new) = read.expect("a read");
         assert_eq!(
-            (file.relative.as_str(), old.as_str(), new.as_bytes()),
-            (THEIRS_FILE, "", THEIRS_TEXT),
+            (file.relative.as_str(), old, new.as_deref()),
+            (THEIRS_FILE, None, Some(THEIRS_TEXT)),
             "{WRONG_RANGE}"
         );
     }

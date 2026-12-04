@@ -1,15 +1,19 @@
 //! What a change's diff tab does with its keys: stage or discard the working
 //! tree's hunk under the caret, or unstage the index's. Discarding asks first.
 //!
-//! Each runs on the UI thread, the way staging a whole file does. A hunk read
-//! from a diff that no longer matches the file is refused, and the tab reads
-//! the diff again rather than splicing it into text that moved.
+//! Each writes on the UI thread, the way staging a whole file does, and the tab
+//! reads its diff again on the source control's read thread. A hunk read from a
+//! diff that no longer matches the file is refused, and the tab reads the diff
+//! again rather than splicing it into text that moved.
 
 use crossterm::event::KeyEvent;
 
 use crate::editor::{Tab, TabKind};
-use crate::scm::repo::{HunkAction, HunkEdit, HunkError};
-use crate::{Ask, Choice, Confirm, Discarding, Workbench, WorkbenchAction, keys};
+use crate::scm::hunk::ChangeDiff;
+use crate::scm::repo::{BlobSides, HunkAction, HunkEdit, HunkError};
+use crate::{
+    Ask, Choice, Confirm, Discarding, Workbench, WorkbenchAction, WorkbenchPath, change_text, keys,
+};
 
 const HUNK_KEYS: [(keys::Bind, HunkAction); 3] = [
     (keys::STAGE_HUNK, HunkAction::Stage),
@@ -90,9 +94,13 @@ impl Workbench {
     /// Does `edit`, then reads the diff of the tab at `index` again with the
     /// caret on the hunk that took the place of hunk `near`.
     fn apply_hunk(&mut self, index: Option<usize>, edit: &HunkEdit, near: usize) {
+        let shown = index
+            .and_then(|index| self.editor.tabs().get(index))
+            .and_then(|tab| Some((tab.path.clone(), tab.change_diff()?.clone())));
         let reread = |workbench: &mut Self| {
-            if let Some(index) = index {
-                workbench.reread_change(index, near);
+            if let Some((tab, diff)) = shown.clone() {
+                workbench.scm.ask_reread(tab, diff, near);
+                workbench.land_sides();
             }
         };
         match self.scm.apply_hunk(edit) {
@@ -111,32 +119,26 @@ impl Workbench {
         }
     }
 
-    /// Reads the change the tab at `index` shows again, and queues its syntax
-    /// diff the way opening it did.
-    fn reread_change(&mut self, index: usize, near: usize) {
-        let Some(change) = self
-            .editor
-            .tabs()
-            .get(index)
-            .and_then(Tab::change_diff)
-            .cloned()
-        else {
+    /// Shows `bytes`, the sides of `change` read again, in the diff tab filed at `tab` while it
+    /// is still a diff of a change, and queues its syntax diff the way opening it did. Opening
+    /// another diff asks the same lane, which drops this read, so a diff tab still filed there
+    /// shows `change`.
+    pub(crate) fn reread_change(
+        &mut self,
+        tab: &WorkbenchPath,
+        change: &ChangeDiff,
+        near: usize,
+        bytes: BlobSides,
+    ) {
+        let shows = |open: &Tab| open.path == *tab && open.change_diff().is_some();
+        let Some(index) = self.editor.tabs().iter().position(shows) else {
             return;
         };
-        let sides = match self.scm.change_sides(&change) {
-            Ok(Some(sides)) => sides,
-            Ok(None) => return,
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                return;
-            }
-        };
+        let sides = change_text(change.staged(), &bytes);
         let rendered = sides.line_unified(change.relative());
         let title = rendered.titled(change.title().to_owned());
         let reread = change.reread(&sides);
-        let media = self.media_job(change.relative(), |scm| {
-            scm.change_bytes(change.relative(), change.from(), change.staged())
-        });
+        let media = self.media_job(change.relative(), bytes);
         let token =
             self.syntax_diffs
                 .send(change.relative(), change.title().to_owned(), sides, media);
@@ -160,11 +162,14 @@ mod tests {
     use super::{HUNK_REREAD, OUTSIDE_HUNK, STAGED_DIFF, WORKING_DIFF};
     use crate::merge::tests::git;
     use crate::scm::Section;
+    use crate::scm::reads::ScmReads;
     use crate::scm::syntax_diffs::SyntaxDiffs;
     use crate::tests::{click, paint, press};
-    use crate::{Ask, PointerShape, Workbench, WorkbenchStyles, keys};
+    use crate::{Ask, Focus, PointerShape, Workbench, WorkbenchStyles, keys};
 
     const FILE: &str = "file.txt";
+    /// A second change, listed after `FILE`.
+    const OTHER: &str = "other.txt";
     const BASE: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n";
     const EDITED: &str =
         "1\ntwo\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\nnineteen\n20\n";
@@ -188,6 +193,10 @@ mod tests {
     const NOT_REREAD: &str = "a hunk from a diff that moved is refused, and the diff read again";
     const NOT_REFUSED: &str = "a key the diff's side does not allow changes nothing and says why";
     const NOT_CLICKABLE: &str = "a hunk hint is a control, and a click on it acts";
+    const REREAD_EARLY: &str = "a diff read again after a hunk moved must wait for it to land";
+    const REREAD_ELSEWHERE: &str = "a diff read again lands only in the tab it was read for";
+    /// Writing a hunk asks for the status and the graph, then for the diff again.
+    const REFRESH_AND_REREAD: usize = 3;
 
     /// A repository whose `FILE` went from `BASE` to `EDITED` in two hunks,
     /// staged or not, with that side's diff open in a tab.
@@ -275,6 +284,72 @@ mod tests {
             "{NOT_UNSTAGED}"
         );
         assert!(caret_on_second_hunk(&workbench), "{NOT_NEXT}");
+    }
+
+    /// What became of the diff tab a hunk was written from by the time its
+    /// diff read again lands.
+    enum Meanwhile {
+        Kept,
+        ReopenedAsFile,
+        ClosedBesideAnotherDiff,
+    }
+
+    #[test_case(Meanwhile::Kept ; "into its tab")]
+    #[test_case(Meanwhile::ReopenedAsFile ; "not into the file opened where its tab was")]
+    #[test_case(Meanwhile::ClosedBesideAnotherDiff ; "not into another diff")]
+    fn a_diff_read_again_after_a_hunk_moved_lands(meanwhile: Meanwhile) {
+        let (tmp, mut workbench) = changed(false);
+        if let Meanwhile::ClosedBesideAnotherDiff = meanwhile {
+            fs::write(tmp.path().join(OTHER), OTHER).expect("another file");
+            workbench.scm.refresh();
+            workbench.tick();
+            workbench.scm.select(Section::Unstaged, Some(1));
+            assert_eq!(workbench.scm.selected_relative(), Some(OTHER));
+            workbench.focus = Focus::Sidebar;
+            workbench.handle_key(press(keys::OPEN_DIFF));
+            workbench.editor.select(0);
+        }
+        let other_diff = |workbench: &Workbench| {
+            let tabs = workbench.editor.tabs();
+            tabs.iter()
+                .filter_map(|tab| Some((tab.title.clone(), tab.diff_rows()?.len())))
+                .find(|(title, _)| title.starts_with(OTHER))
+        };
+        let other = other_diff(&workbench);
+        *workbench.scm.reads_mut() = ScmReads::manual();
+
+        workbench.handle_key(press(keys::STAGE_HUNK));
+        assert_eq!(index(tmp.path()), FIRST_ONLY, "{NOT_STAGED}");
+        assert!(!caret_on_second_hunk(&workbench), "{REREAD_EARLY}");
+        match meanwhile {
+            Meanwhile::Kept => {}
+            Meanwhile::ReopenedAsFile => {
+                workbench.editor.close_active();
+                workbench.open_file(&tmp.path().join(FILE).into(), None);
+            }
+            Meanwhile::ClosedBesideAnotherDiff => _ = workbench.editor.close_active(),
+        }
+        for _ in 0..REFRESH_AND_REREAD {
+            workbench.scm.reads_mut().finish_next();
+        }
+        workbench.tick();
+
+        match meanwhile {
+            Meanwhile::Kept => assert!(caret_on_second_hunk(&workbench), "{NOT_NEXT}"),
+            Meanwhile::ReopenedAsFile => assert!(
+                workbench
+                    .editor
+                    .tabs()
+                    .iter()
+                    .all(|tab| tab.diff_rows().is_none()),
+                "{REREAD_ELSEWHERE}"
+            ),
+            Meanwhile::ClosedBesideAnotherDiff => {
+                assert!(other.is_some(), "{REREAD_ELSEWHERE}");
+                assert_eq!(other_diff(&workbench), other, "{REREAD_ELSEWHERE}");
+                assert_eq!(workbench.editor.tabs().len(), 1, "{REREAD_ELSEWHERE}");
+            }
+        }
     }
 
     #[test_case(DISCARD_ANSWER, SECOND_ONLY ; "discard")]

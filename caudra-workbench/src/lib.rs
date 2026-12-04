@@ -76,9 +76,9 @@ use scm::graph::Range;
 use scm::hunk::ChangeDiff;
 use scm::media::MediaJob;
 use scm::remote::{RemoteOp, RemoteOps};
-use scm::repo::{BlobSides, Change, Commit, HunkEdit, ScmError};
+use scm::repo::{BlobSides, Change, Commit, CommitPath, HunkEdit};
 use scm::syntax_diffs::SyntaxDiffs;
-use scm::{MIN_SECTION_ROWS, Scm, Section};
+use scm::{Conflicting, MIN_SECTION_ROWS, Opening, Scm, Section};
 use scroll::{Scrollbar, ScrollbarMouse};
 use search::Search;
 use view::{Control, TabHit, TabPart, Toggle};
@@ -1322,15 +1322,28 @@ impl Workbench {
         self.discarding = None;
     }
 
-    /// Lists a status, lays out the graph and opens a change's diff once
-    /// their reads landed.
+    /// Lists a status, lays out the graph, opens what a commit changed and
+    /// opens a diff or a conflict once their reads landed.
     fn land_scm_reads(&mut self) -> bool {
         let listed = self.scm.land_status();
         if listed {
             self.apply_marks();
         }
         let graphed = self.scm.land_graph();
-        self.land_change_diff() || listed || graphed
+        let filed = self.land_files();
+        let opened = self.land_sides();
+        let conflicted = self.land_conflict();
+        listed || graphed || filed || opened || conflicted
+    }
+
+    /// Opens what a commit or range changed once its read landed, and draws again a commit's
+    /// detail tab that waited for it.
+    fn land_files(&mut self) -> bool {
+        let Some(key) = self.scm.land_files() else {
+            return false;
+        };
+        self.redraw_pending_commit_detail(&key);
+        true
     }
 
     /// Reports a fetch, pull or push that finished, and reads what it moved.
@@ -4310,25 +4323,43 @@ impl Workbench {
             self.open_remote_change_diff();
             return;
         }
-        match self.scm.selected_conflict() {
-            Ok(Some((change, resolver))) => {
-                self.open_conflict(&change, resolver);
-                return;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                return;
-            }
+        if self.scm.ask_selected_conflict() {
+            self.land_conflict();
+            return;
         }
         if self.scm.ask_selected_sides() {
-            self.land_change_diff();
+            self.land_sides();
         }
     }
 
-    /// Opens the diff of the change whose sides landed, if they did.
-    fn land_change_diff(&mut self) -> bool {
-        let Some((change, read)) = self.scm.landed_sides() else {
+    /// Opens the conflict whose read landed, or reads it into the merge tab it was read again
+    /// for, if it did. A change no longer conflicted opens as a diff instead.
+    fn land_conflict(&mut self) -> bool {
+        let Some((conflicting, read)) = self.scm.landed_conflict() else {
+            return false;
+        };
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => {
+                self.flash = Some(error.to_string());
+                return true;
+            }
+        };
+        match (conflicting, read) {
+            (Conflicting::Open(change), Some(resolver)) => self.open_conflict(&change, resolver),
+            (Conflicting::Open(change), None) => {
+                if self.scm.ask_sides(Opening::Change(change)) {
+                    self.land_sides();
+                }
+            }
+            (Conflicting::Reread { tab, .. }, read) => self.land_conflict_reread(&tab, read),
+        }
+        true
+    }
+
+    /// Opens or reads again what the sides whose read landed are for, if they did.
+    fn land_sides(&mut self) -> bool {
+        let Some((opening, read)) = self.scm.landed_sides() else {
             return false;
         };
         let bytes = match read {
@@ -4338,21 +4369,25 @@ impl Workbench {
                 return true;
             }
         };
-        let sides = change_text(&change, &bytes);
+        match opening {
+            Opening::Change(change) => self.open_change_diff(&change, bytes),
+            Opening::CommitFile(commit, file) => self.push_commit_file_diff(&commit, &file, bytes),
+            Opening::RangeFile(range, file) => self.push_range_file_diff(&range, &file, bytes),
+            Opening::Reread { tab, diff, near } => self.reread_change(&tab, &diff, near, bytes),
+        }
+        true
+    }
+
+    /// Opens the diff of `change`, whose sides are `bytes`.
+    fn open_change_diff(&mut self, change: &Change, bytes: BlobSides) {
+        let sides = change_text(change.staged, &bytes);
         let side = match change.staged {
             true => STAGED,
             false => WORKING,
         };
-        let title = self.change_title(&change, side);
-        let diff = ChangeDiff::new(&change, title.clone(), &sides);
-        let media = self
-            .media_summary
-            .clone()
-            .filter(|summary| summary.summarizes(&change.relative))
-            .map(|summary| MediaJob {
-                summary,
-                sides: bytes,
-            });
+        let title = self.change_title(change, side);
+        let diff = ChangeDiff::new(change, title.clone(), &sides);
+        let media = self.media_job(&change.relative, bytes);
         self.push_diff_tab(
             &change.path,
             &change.relative,
@@ -4365,7 +4400,6 @@ impl Workbench {
         // A diff names a real file, so the explorer has somewhere to go even
         // though the pane it was opened from is the one already in place.
         self.reveal_active();
-        true
     }
 
     /// What a tab over `change` is called: its name, and the `side` it is
@@ -4388,16 +4422,17 @@ impl Workbench {
             return;
         };
         // Listing what a commit changed is what opening it means here, so the
-        // detail tab and the graph read it once between them. A local
-        // repository answers in this breath; a workspace session draws the tab
-        // now and again when the walk lands.
+        // detail tab and the graph read it once between them. The tab is drawn
+        // now and again when the read lands.
         if self.scm.commit_files(&commit.id).is_none() {
+            self.pending_commit_detail = Some(commit.id.clone());
             match self.remote_scm.is_some() {
-                true => {
-                    self.pending_commit_detail = Some(commit.id.clone());
-                    self.expand_remote_files();
-                }
+                true => _ = self.expand_remote_files(),
                 false => self.scm.expand_commit(&commit.id),
+            }
+            // The read can land before the ask returns, and then nothing is left to wait for.
+            if self.scm.commit_files(&commit.id).is_some() {
+                self.pending_commit_detail = None;
             }
         }
         self.push_commit_detail(&commit);
@@ -4437,82 +4472,64 @@ impl Workbench {
         }
     }
 
-    /// Opens one path of a commit as a read-only diff tab.
-    ///
-    /// The tab is filed under the commit's own hash rather than the worktree
-    /// path, so a commit's view of a file and the working tree's are two tabs:
-    /// [`Editor::push`] keeps one tab per path. The name still ends in the real
-    /// one, which is what the highlighter reads the language from.
+    /// Opens one path of a commit as a read-only diff tab, once its sides land.
     fn open_commit_file(&mut self) {
         if self.remote_scm.is_some() {
             self.open_remote_commit_diff();
             return;
         }
-        if self.scm.selected_range_file().is_some() {
-            self.open_range_file();
-            return;
+        let asked = match self.scm.selected_range_file().is_some() {
+            true => self.scm.ask_selected_range_file(),
+            false => self.scm.ask_selected_commit_file(),
+        };
+        if asked {
+            self.land_sides();
         }
-        let (commit, file, old, new) = match self.scm.selected_commit_file_sides() {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return,
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                return;
-            }
-        };
-        let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
-            return;
-        };
+    }
+
+    /// Opens one path of `commit`, whose sides are `bytes`, as a read-only diff tab.
+    ///
+    /// The tab is filed under the commit's own hash rather than the worktree
+    /// path, so a commit's view of a file and the working tree's are two tabs:
+    /// [`Editor::push`] keeps one tab per path. The name still ends in the real
+    /// one, which is what the highlighter reads the language from.
+    fn push_commit_file_diff(&mut self, commit: &Commit, file: &CommitPath, bytes: BlobSides) {
         let title = format!(
             "{} \u{2194} {}",
             diff_name(file.relative.clone(), file.from.as_deref()),
             commit.id
         );
-        let path = workdir.join(&commit.id).join(&file.relative);
-        let media = self.media_job(&file.relative, |scm| {
-            scm.commit_file_bytes(&commit.id, &file)
-        });
-        self.push_diff_tab(
-            &path,
-            &file.relative,
-            title,
-            DiffSides { old, new },
-            None,
-            media,
-        );
-        self.focus = Focus::Editor;
+        self.push_file_diff(&commit.id, file, title, bytes);
     }
 
-    /// Opens one path under an incoming or outgoing row as a read-only diff
-    /// tab, filed under the range the way a commit's paths are filed under
-    /// its hash.
-    fn open_range_file(&mut self) {
-        let (range, file, old, new) = match self.scm.selected_range_file_sides() {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return,
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                return;
-            }
-        };
-        let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
-            return;
-        };
+    /// Opens one path under an incoming or outgoing row, whose sides at the range's two ends are
+    /// `bytes`, as a read-only diff tab, filed under the range the way a commit's paths are filed
+    /// under its hash.
+    fn push_range_file_diff(&mut self, range: &Range, file: &CommitPath, bytes: BlobSides) {
         let key = range.key();
         let title = format!(
             "{} \u{2194} {key}",
             diff_name(file.relative.clone(), file.from.as_deref()),
         );
-        let path = workdir.join(&key).join(&file.relative);
-        let media = self.media_job(&file.relative, |scm| scm.range_file_bytes(&range, &file));
-        self.push_diff_tab(
-            &path,
-            &file.relative,
-            title,
-            DiffSides { old, new },
-            None,
-            media,
-        );
+        self.push_file_diff(&key, file, title, bytes);
+    }
+
+    /// Opens `file`, whose sides are `bytes`, as a read-only diff tab titled `title` and filed
+    /// under `key`.
+    fn push_file_diff(&mut self, key: &str, file: &CommitPath, title: String, bytes: BlobSides) {
+        let Some(workdir) = self.scm.workdir().map(Path::to_path_buf) else {
+            return;
+        };
+        let lossy = |side: &Option<Vec<u8>>| {
+            String::from_utf8_lossy(side.as_deref().unwrap_or_default()).into_owned()
+        };
+        let sides = DiffSides {
+            old: lossy(&bytes.0),
+            new: lossy(&bytes.1),
+        };
+        let path = workdir.join(key).join(&file.relative);
+        let media = self.media_job(&file.relative, bytes);
+        self.push_diff_tab(&path, &file.relative, title, sides, None, media);
         self.focus = Focus::Editor;
     }
 
@@ -4545,23 +4562,13 @@ impl Workbench {
     }
 
     /// The summary to work out for a diff of `file`, when the host tells what
-    /// changed in such files, with the sides `read` reads as bytes.
-    fn media_job(
-        &mut self,
-        file: &str,
-        read: impl FnOnce(&Scm) -> Result<Option<BlobSides>, ScmError>,
-    ) -> Option<MediaJob> {
+    /// changed in such files, over `sides`.
+    fn media_job(&self, file: &str, sides: BlobSides) -> Option<MediaJob> {
         let summary = self
             .media_summary
             .clone()
             .filter(|summary| summary.summarizes(file))?;
-        match read(&self.scm) {
-            Ok(sides) => sides.map(|sides| MediaJob { summary, sides }),
-            Err(error) => {
-                self.flash = Some(error.to_string());
-                None
-            }
-        }
+        Some(MediaJob { summary, sides })
     }
 
     /// Hands each landed syntax diff to the tab still waiting for it, in the
@@ -5329,14 +5336,14 @@ fn diff_name(name: String, from: Option<&str>) -> String {
 /// The text of a change's two sides: a side read from git with any invalid
 /// UTF-8 replaced, and a file on disk that is not UTF-8 as empty, as a text
 /// editor would refuse it.
-fn change_text(change: &Change, (old, new): &BlobSides) -> DiffSides {
+fn change_text(staged: bool, (old, new): &BlobSides) -> DiffSides {
     let lossy = |bytes: &Option<Vec<u8>>| {
         bytes
             .as_deref()
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
             .unwrap_or_default()
     };
-    let new = match change.staged {
+    let new = match staged {
         true => lossy(new),
         false => new
             .as_deref()
@@ -5667,6 +5674,8 @@ mod tests {
     const SUBJECT: &str = "rewrite the scheduler";
     const BODY: &str = "The old one woke every tick.";
     const COMMIT_NOT_LISTED: &str = "the graph does not list what the commit changed";
+    const COMMIT_LISTED_EARLY: &str = "what a commit changed must wait for its read to land";
+    const MESSAGE_REOPENED: &str = "listing a commit again opened its message again";
     const DIFF_DISPLACED: &str = "a commit's diff replaced the working tree's diff of that path";
     const DISCARD_UNARMED: &str = "a discard must take exactly two goes at the same row";
     const NO_HITS: &str = "the search did not find what the fixture put there";
@@ -9879,6 +9888,47 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_and_its_path_open_once_their_reads_land() {
+        let (_dir, mut workbench) = repository();
+        workbench.handle_key(key(keys::STAGE_TOGGLE.code));
+        commit_message(&mut workbench, SUBJECT);
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.scm.select(Section::Graph, Some(0));
+        let detail = |workbench: &Workbench| {
+            let tab = workbench.editor.active().expect("a commit detail tab");
+            tab.buffer.lines().join("\n")
+        };
+
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        assert!(workbench.is_reading_git(), "{COMMIT_LISTED_EARLY}");
+        assert!(detail(&workbench).contains(SUBJECT), "{MESSAGE_NOT_SHOWN}");
+        assert!(
+            !detail(&workbench).contains(OPENED_FILE),
+            "{COMMIT_LISTED_EARLY}"
+        );
+        workbench.scm.reads_mut().finish_next();
+        assert!(workbench.tick().0);
+        assert!(
+            detail(&workbench).contains(OPENED_FILE),
+            "{COMMIT_NOT_LISTED}"
+        );
+
+        workbench.focus = Focus::Sidebar;
+        workbench.scm.select(Section::Graph, Some(1));
+        let file_diffs = |workbench: &Workbench| {
+            diff_titles(workbench)
+                .iter()
+                .filter(|title| title.starts_with(OPENED_FILE))
+                .count()
+        };
+        workbench.handle_key(key(KeyCode::Enter));
+        assert_eq!(file_diffs(&workbench), 0, "{DIFF_LANDED_EARLY}");
+        workbench.scm.reads_mut().finish_next();
+        assert!(workbench.tick().0);
+        assert_eq!(file_diffs(&workbench), 1, "{DIFF_NOT_LANDED}");
+    }
+
+    #[test]
     fn a_commit_folds_away_the_paths_it_listed() {
         let (_dir, mut workbench) = repository();
         workbench.handle_key(key(keys::STAGE_TOGGLE.code));
@@ -9912,6 +9962,43 @@ mod tests {
         assert!(text.contains(SUBJECT), "{MESSAGE_NOT_SHOWN}");
         assert!(text.contains(BODY), "{MESSAGE_NOT_SHOWN}");
         assert!(text.contains(OPENED_FILE), "{MESSAGE_NOT_SHOWN}");
+    }
+
+    #[test]
+    fn a_commit_listing_asked_before_the_workbench_closed_owes_nothing() {
+        let (_dir, mut workbench) = repository();
+        workbench.handle_key(key(keys::STAGE_TOGGLE.code));
+        commit_all(&mut workbench);
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.scm.select(Section::Graph, Some(0));
+        workbench.handle_key(key(KeyCode::Enter));
+        assert!(workbench.is_reading_git(), "{COMMIT_LISTED_EARLY}");
+
+        workbench.close();
+
+        assert!(!workbench.is_reading_git(), "{CLOSED_READ_LANDED}");
+    }
+
+    #[test]
+    fn a_commit_message_opened_with_its_paths_listed_at_once_waits_for_no_read() {
+        let (_dir, mut workbench) = repository();
+        workbench.handle_key(key(keys::STAGE_TOGGLE.code));
+        commit_all(&mut workbench);
+        workbench.scm.select(Section::Graph, Some(0));
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.focus = Focus::Sidebar;
+
+        workbench.handle_key(key(KeyCode::Enter));
+        workbench.handle_key(key(KeyCode::Enter));
+        workbench.scm.reads_mut().finish_next();
+        assert!(workbench.tick().0);
+
+        assert!(workbench.scm.is_expanded(0), "{COMMIT_NOT_LISTED}");
+        assert!(
+            matches!(workbench.focus, Focus::Sidebar),
+            "{MESSAGE_REOPENED}"
+        );
     }
 
     /// `Enter` folds and `D` shows. Overloading one key with both would leave
