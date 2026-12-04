@@ -17,7 +17,7 @@ use std::thread;
 
 use caudra_agent::worktree::Backend;
 use caudra_config::LinkService;
-use caudra_link::{AddressKind, HubAddress, HubTrust};
+use caudra_link::{AddressKind, HubAddress, HubTrust, NodeIdentity};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{OpenSession, PermissionMode};
@@ -816,6 +816,33 @@ fn a_new_key_waits_for_the_node_to_stop_then_forgets_every_hub() {
     let backups: Vec<_> = fs::read_dir(node.at(LINK_BACKUPS)).unwrap().collect();
     assert_eq!(backups.len(), 1);
     pair_hub(&store, &node.rig.invite(), Some(HUB_LABEL), true).unwrap();
+    assert!(hub_lines(&store).unwrap().contains(HUB_LABEL));
+}
+
+/// A reset that cannot keep a copy of the hubs fails before it writes the
+/// new key, so the old key and its hubs stay. No process opens the key, nor
+/// resets it, while a reset holds it.
+#[test]
+fn a_key_reset_that_cannot_back_up_the_hubs_changes_nothing() {
+    let node = RunningNode::start(LinkService::ALL.into());
+    let storage = state_dir(&node.state);
+    node.stop.0.cancel();
+    assert!(node.ended().is_ok(), "{NEVER_STOPPED}");
+    fs::create_dir_all(node.at(LINK_BACKUPS).parent().unwrap()).unwrap();
+    fs::write(node.at(LINK_BACKUPS), []).unwrap();
+
+    let failed = reset_key(&storage);
+    let held =
+        NodeIdentity::hold_for_replacement(&node.state.path().canonicalize().unwrap()).unwrap();
+    let opened = LinkStore::open(node.state.path()).err();
+    let reset = reset_key(&storage);
+    drop(held);
+
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(opened.is_some());
+    assert!(matches!(reset, Err(NodeError::KeyInUse)), "{reset:?}");
+    let store = node.store();
+    assert_eq!(node_id(store.identity().public()), node.id);
     assert!(hub_lines(&store).unwrap().contains(HUB_LABEL));
 }
 

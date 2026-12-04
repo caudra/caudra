@@ -20,11 +20,12 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::hub_accounts::{
-    ACCESS, DEFINED, DEFINED_URL, KEY, KEY_PROVIDER, KEYLESS_ACCOUNT, REFRESH, SPARE,
+    ACCESS, DEFINED, DEFINED_URL, HUB_FILE, KEY, KEY_PROVIDER, KEYLESS_ACCOUNT, REFRESH, SPARE,
     SUBSCRIPTION_PROVIDER, WORK, add_provider, etag, hub_id, key, leased, leases, manage, managed,
     put, read, store, vault, work, work_name,
 };
-use super::{KIND_FIELD, Rig, TestNode, eventually, now_ms};
+use super::{KIND_FIELD, Rig, TestNode, eventually, link_hub, now_ms};
+use crate::instance::SERVE_DIRECTORY;
 use crate::link::LinkHub;
 use crate::link::hub_accounts::{LEASE_NOT_ASSIGNED, Pause, lend, tenures};
 use crate::link::hub_assignments::{MAX_NAME_BYTES, MAX_TARGETS, TOO_LONG, TOO_MANY_TARGETS};
@@ -66,6 +67,7 @@ const KEYLESS_FIELD: &str = "keyless";
 const KEYLESS_AUDITED: &str = "keyless=true";
 const REMOVAL_TEST: &str = "link::tests::hub_assignments::a_removal_reads_nothing_the_hub_offers";
 const UNREADABLE_PROVIDERS: &str = "[providers.broken\n";
+const UNREADABLE_STORE: &str = "{";
 
 fn assignments(rig: &Rig) -> Reply {
     let reply = rig.send(Method::GET, PATH, None);
@@ -175,7 +177,7 @@ fn take_work(rig: &Rig, node: &str) -> Reply {
 
 /// Holds the next save or lease at `at` until the test passes the barrier
 /// twice: once to know it is held, once to let it go.
-fn hold(links: &LinkHub, at: Pause) -> Arc<Barrier> {
+pub(super) fn hold(links: &LinkHub, at: Pause) -> Arc<Barrier> {
     let barrier = Arc::new(Barrier::new(2));
     let held = Arc::clone(&barrier);
     links.hub_accounts.pause_once(at, move || {
@@ -237,6 +239,77 @@ fn a_lease_made_while_its_account_is_taken_off_is_withheld() {
     });
 
     assert!(borrowers(&links).is_empty());
+}
+
+/// A change that found the node paired before a removal took its turn
+/// saves first, and the removal takes it back, so the node, paired again,
+/// holds nothing it held before.
+#[test]
+fn an_assignment_checked_before_a_removal_is_gone_once_the_node_pairs_again() {
+    let linked = managed(TestNode::local(Arc::default()));
+    vault(&linked.rig);
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let tenure = tenures(&links).unwrap()[&linked.id].clone();
+    let checked = hold(&links, Pause::Checked);
+    let removing = hold(&links, Pause::Removing);
+
+    let removed = thread::scope(|scope| {
+        let giving = scope.spawn(|| give_work(&linked.rig, &linked.id));
+        checked.wait();
+        let removal = scope.spawn(|| linked.rig.remove(&linked.id));
+        removing.wait();
+        removing.wait();
+        checked.wait();
+        giving.join().unwrap();
+        removal.join().unwrap()
+    });
+    linked.node.ended(linked.open);
+    let _open = linked.node.pair(&linked.rig.invite()).unwrap();
+
+    assert_eq!(removed, StatusCode::NO_CONTENT);
+    let (_, assigned) = links
+        .hub_accounts
+        .assigned(&linked.id, Some(&tenure))
+        .unwrap();
+    assert!(assigned.is_empty(), "{assigned:?}");
+}
+
+/// A removal that cannot take back what the node was lent answers so and
+/// stays pending on disk: no invitation pairs the node until the hub, here
+/// on its next start, took it back.
+#[test]
+fn a_removal_that_cannot_take_back_the_accounts_pairs_nobody_until_it_can() {
+    let linked = managed(TestNode::local(Arc::default()));
+    vault(&linked.rig);
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    give_work(&linked.rig, &linked.id);
+    let tenure = tenures(&links).unwrap()[&linked.id].clone();
+    let state = linked
+        .rig
+        .hub
+        .state_dir
+        .persistent_path()
+        .canonicalize()
+        .unwrap();
+    let file = state.join(SERVE_DIRECTORY).join(HUB_FILE);
+    let kept = fs::read(&file).unwrap();
+    fs::write(&file, UNREADABLE_STORE).unwrap();
+
+    let failed = linked.rig.remove(&linked.id);
+    linked.node.ended(linked.open);
+    let refused = linked.node.pair(&linked.rig.invite()).err();
+    fs::write(&file, kept).unwrap();
+    drop(link_hub(&state));
+    let paired = linked.node.pair(&linked.rig.invite());
+
+    assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(refused.is_some());
+    assert!(paired.is_ok(), "{:?}", paired.err());
+    let (_, assigned) = links
+        .hub_accounts
+        .assigned(&linked.id, Some(&tenure))
+        .unwrap();
+    assert!(assigned.is_empty(), "{assigned:?}");
 }
 
 /// One change gives two nodes an account in one save, beside what one of

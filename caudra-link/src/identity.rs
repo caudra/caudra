@@ -18,6 +18,7 @@ use crate::{LinkError, Result};
 pub const IDENTITY_VERSION: u32 = 1;
 const IDENTITY_LIMIT: usize = 4096;
 const IDENTITY_FILE: &str = "link/node-key.json";
+const REPLACEMENT_FILE: &str = "link/node-key.replacing";
 const BINDING_DOMAIN: &[u8] = b"caudra-link-v1/noise-static";
 pub(crate) const PAIR_PATTERN: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
 
@@ -185,8 +186,9 @@ impl NodeIdentity {
     }
 
     /// The key of the state at `state_dir`, made when missing, held in use
-    /// until dropped. Fails `Busy` while [`Self::replace`] writes a new one.
+    /// until dropped. Fails `Busy` while a [`KeyReplacement`] holds it.
     pub fn load_or_create(state_dir: &Path) -> Result<Self> {
+        let _opening = replacement_file(state_dir)?.try_lease(false)?;
         let file = key_file(state_dir)?;
         loop {
             let snapshot = file.load()?;
@@ -214,29 +216,19 @@ impl NodeIdentity {
         }
     }
 
-    /// Replaces the key of the state at `state_dir` with a new one, which
-    /// processes load from then on, and answers the public half of the key
-    /// it replaced, if it could read one. The old key is not kept. Fails
-    /// `Busy` while a process uses the key.
-    pub fn replace(state_dir: &Path) -> Result<Option<PublicIdentity>> {
-        let file = key_file(state_dir)?;
-        loop {
-            let snapshot = file.load()?;
-            let identity = Self::generate()?;
-            match file.compare_exchange(
-                &snapshot.revision,
-                Some(&serde_json::to_vec(&identity.stored)?),
-            ) {
-                Ok(_) => {
-                    return Ok(snapshot
-                        .data
-                        .and_then(|bytes| Self::decode(&bytes).ok())
-                        .map(|old| old.public));
-                }
-                Err(PrivateFileError::Conflict) => continue,
-                Err(error) => return Err(error.into()),
-            }
+    /// Holds the key of the state at `state_dir` for its replacement: no
+    /// process opens the key until the hold drops, so what the replacement
+    /// changes beside the key changes with it. Fails `Busy` while a process
+    /// uses or opens the key, or another replacement holds it.
+    pub fn hold_for_replacement(state_dir: &Path) -> Result<KeyReplacement> {
+        let held = replacement_file(state_dir)?.try_lease(true)?;
+        if Self::in_use(state_dir)? {
+            return Err(PrivateFileError::Busy.into());
         }
+        Ok(KeyReplacement {
+            file: key_file(state_dir)?,
+            _held: held,
+        })
     }
 
     /// Whether a process uses the key of the state at `state_dir` now.
@@ -307,9 +299,49 @@ impl NodeIdentity {
     }
 }
 
+/// A key held for its replacement, which no process opens until it drops.
+pub struct KeyReplacement {
+    file: PrivateFile,
+    _held: File,
+}
+
+impl KeyReplacement {
+    /// Writes a new key, which processes load once the hold drops, and
+    /// answers the public half of the key it replaced, if it could read
+    /// one. The old key is not kept.
+    pub fn replace(&self) -> Result<Option<PublicIdentity>> {
+        loop {
+            let snapshot = self.file.load()?;
+            let identity = NodeIdentity::generate()?;
+            match self.file.compare_exchange(
+                &snapshot.revision,
+                Some(&serde_json::to_vec(&identity.stored)?),
+            ) {
+                Ok(_) => {
+                    return Ok(snapshot
+                        .data
+                        .and_then(|bytes| NodeIdentity::decode(&bytes).ok())
+                        .map(|old| old.public));
+                }
+                Err(PrivateFileError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
 fn key_file(state_dir: &Path) -> Result<PrivateFile> {
     Ok(PrivateFile::new(
         state_dir.join(IDENTITY_FILE),
+        IDENTITY_LIMIT,
+    )?)
+}
+
+/// Never written: its lease, shared by each process opening the key and
+/// taken alone by a [`KeyReplacement`], keeps the two apart.
+fn replacement_file(state_dir: &Path) -> Result<PrivateFile> {
+    Ok(PrivateFile::new(
+        state_dir.join(REPLACEMENT_FILE),
         IDENTITY_LIMIT,
     )?)
 }
@@ -343,14 +375,14 @@ mod tests {
     }
 
     #[test]
-    fn a_key_in_use_is_never_replaced() {
+    fn a_key_in_use_is_never_held_for_replacement() {
         let directory = private_directory();
         let used = NodeIdentity::load_or_create(directory.path()).unwrap();
 
-        let refused = NodeIdentity::replace(directory.path()).unwrap_err();
+        let refused = NodeIdentity::hold_for_replacement(directory.path()).err();
 
         assert!(
-            matches!(refused, LinkError::Storage(PrivateFileError::Busy)),
+            matches!(refused, Some(LinkError::Storage(PrivateFileError::Busy))),
             "{refused:?}"
         );
         assert!(NodeIdentity::in_use(directory.path()).unwrap());
@@ -362,20 +394,30 @@ mod tests {
         );
     }
 
+    /// No process opens the key while it is held for its replacement, so
+    /// none uses the new key before what changes with it did.
     #[test]
-    fn a_replaced_key_is_the_one_loaded_from_then_on() {
+    fn a_key_held_for_replacement_opens_only_once_the_hold_drops() {
         let directory = private_directory();
         let old = NodeIdentity::load_or_create(directory.path())
             .unwrap()
             .public()
             .clone();
 
-        let in_use = NodeIdentity::in_use(directory.path()).unwrap();
-        let replaced = NodeIdentity::replace(directory.path()).unwrap();
+        let held = NodeIdentity::hold_for_replacement(directory.path()).unwrap();
+        let replaced = held.replace().unwrap();
+        let opened = NodeIdentity::load_or_create(directory.path()).err();
+        let second = NodeIdentity::hold_for_replacement(directory.path()).err();
+        drop(held);
         let loaded = NodeIdentity::load_or_create(directory.path()).unwrap();
 
-        assert!(!in_use);
         assert_eq!(replaced.as_ref(), Some(&old));
+        for refused in [opened, second] {
+            assert!(
+                matches!(refused, Some(LinkError::Storage(PrivateFileError::Busy))),
+                "{refused:?}"
+            );
+        }
         assert_ne!(loaded.public(), &old);
     }
 }

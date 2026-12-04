@@ -90,11 +90,17 @@ impl NodeRecord {
     }
 }
 
-/// What the hub keeps of a node it removed: enough to tell the node so.
+/// What the hub keeps of a node it removed: enough to tell the node so,
+/// whether it has yet to take back what it lent the node, and a revocation
+/// that came as it was removed, which bans the node's key for good.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RemovedNode {
     id: String,
     removed_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    taking_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -109,6 +115,8 @@ struct Registry {
 /// What [`NodeRegistry::remove`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Removal {
+    /// The node is removed, and the hub has yet to take back what it lent
+    /// it, then call [`NodeRegistry::taken_back`].
     Removed,
     /// No node has that id.
     Unknown,
@@ -128,6 +136,9 @@ pub(crate) struct NodeRegistry {
     /// Runs before every read of the file, as a slow disk would stall it.
     #[cfg(test)]
     pub(super) stall: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Runs once a revocation found its node, before it saves the ban.
+    #[cfg(test)]
+    revoking: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl NodeRegistry {
@@ -138,16 +149,19 @@ impl NodeRegistry {
             writing: Mutex::default(),
             #[cfg(test)]
             stall: OnceLock::new(),
+            #[cfg(test)]
+            revoking: OnceLock::new(),
         })
     }
 
     pub(crate) fn list(&self) -> Result<Vec<NodeRecord>, LinkError> {
-        Ok(decode(self.load()?.data.as_deref())?.nodes)
+        Ok(self.read()?.nodes)
     }
 
     /// Trusts the node `identity` proved at pairing, once saved, and answers
     /// its record. A node paired before keeps its record; a revoked one
-    /// stays revoked; a removed one starts a new record.
+    /// stays revoked; a removed one starts a new record, once the hub took
+    /// back what it lent it, and fails `Busy` until then.
     pub(crate) fn trust(
         &self,
         identity: &PublicIdentity,
@@ -157,6 +171,14 @@ impl NodeRegistry {
         self.save_revocations(now_ms)?;
         let id = node_id(identity);
         self.update(|registry| {
+            if let Some(removed) = registry.removed.iter().find(|removed| removed.id == id) {
+                if removed.revoked_at.is_some() {
+                    return Err(LinkError::Closed(CloseCode::Revoked));
+                }
+                if removed.taking_back {
+                    return Err(PrivateFileError::Busy.into());
+                }
+            }
             registry.removed.retain(|removed| removed.id != id);
             let nodes = &mut registry.nodes;
             if let Some(known) = nodes.iter_mut().find(|node| node.id == id) {
@@ -184,7 +206,8 @@ impl NodeRegistry {
 
     /// The record of the node `identity` names while it may link: the very
     /// keys it paired with, neither revoked nor expired, and no revocation
-    /// left unsaved. A node removed is told so.
+    /// left unsaved. A node removed is told so, or that it was revoked once
+    /// it was since.
     pub(crate) fn authorize(
         &self,
         identity: &PublicIdentity,
@@ -192,9 +215,12 @@ impl NodeRegistry {
     ) -> Result<NodeRecord, LinkError> {
         self.save_revocations(now_ms)?;
         let id = node_id(identity);
-        let registry = decode(self.load()?.data.as_deref())?;
-        if registry.removed.iter().any(|removed| removed.id == id) {
-            return Err(LinkError::Closed(CloseCode::Removed));
+        let registry = self.read()?;
+        if let Some(removed) = registry.removed.iter().find(|removed| removed.id == id) {
+            return Err(LinkError::Closed(match removed.revoked_at {
+                Some(_) => CloseCode::Revoked,
+                None => CloseCode::Removed,
+            }));
         }
         let record = registry
             .nodes
@@ -266,9 +292,15 @@ impl NodeRegistry {
 
     /// Revokes node `id`: denied at once, and for good once saved. Until a
     /// revocation is saved, no node links. False when no node has that id.
+    /// A removal saved between the two keeps the revocation, so the node's
+    /// key never pairs again.
     pub(crate) fn revoke(&self, id: &str, now_ms: u64) -> Result<bool, LinkError> {
         if !self.list()?.iter().any(|node| node.id == id) {
             return Ok(false);
+        }
+        #[cfg(test)]
+        if let Some(checked) = self.revoking.get() {
+            checked();
         }
         self.unsaved().insert(id.to_owned());
         self.save_revocations(now_ms)?;
@@ -277,13 +309,26 @@ impl NodeRegistry {
 
     /// Removes node `id`: forgets its record, keeping only that it was
     /// removed, so it is told so until a new invitation pairs it again. A
-    /// revoked node stays revoked.
+    /// revoked node stays revoked. A node removed whose lends the hub has
+    /// yet to take back is answered `Removed` again, so the hub tries again.
     pub(crate) fn remove(&self, id: &str, now_ms: u64) -> Result<Removal, LinkError> {
         self.save_revocations(now_ms)?;
         if self.unsaved().contains(id) {
             return Ok(Removal::Revoked);
         }
         self.update(|registry| {
+            if let Some(removed) = registry.removed.iter().find(|removed| removed.id == id) {
+                return Ok(match removed {
+                    RemovedNode {
+                        revoked_at: Some(_),
+                        ..
+                    } => Removal::Revoked,
+                    RemovedNode {
+                        taking_back: true, ..
+                    } => Removal::Removed,
+                    _ => Removal::Unknown,
+                });
+            }
             let Some(index) = registry.nodes.iter().position(|node| node.id == id) else {
                 return Ok(Removal::Unknown);
             };
@@ -294,18 +339,47 @@ impl NodeRegistry {
             registry.removed.push(RemovedNode {
                 id: id.to_owned(),
                 removed_at: now_ms,
+                taking_back: true,
+                revoked_at: None,
             });
             Ok(Removal::Removed)
         })
     }
 
+    /// Notes that the hub took back all it lent node `id`, which it removed,
+    /// so a new invitation may pair it again.
+    pub(crate) fn taken_back(&self, id: &str) -> Result<(), LinkError> {
+        self.update(|Registry { removed, .. }| {
+            for node in removed.iter_mut().filter(|node| node.id == id) {
+                node.taking_back = false;
+            }
+            Ok(())
+        })
+    }
+
+    /// The nodes removed whose lends the hub has yet to take back.
+    pub(crate) fn taking_back(&self) -> Result<Vec<String>, LinkError> {
+        Ok(self
+            .read()?
+            .removed
+            .into_iter()
+            .filter(|node| node.taking_back)
+            .map(|node| node.id)
+            .collect())
+    }
+
     /// Whether node `id` was revoked, saved or not.
     pub(crate) fn revoked(&self, id: &str) -> bool {
         self.unsaved().contains(id)
-            || self.list().map_or(true, |nodes| {
-                nodes
+            || self.read().map_or(true, |registry| {
+                registry
+                    .nodes
                     .iter()
                     .any(|node| node.id == id && node.revoked_at.is_some())
+                    || registry
+                        .removed
+                        .iter()
+                        .any(|node| node.id == id && node.revoked_at.is_some())
             })
     }
 
@@ -314,16 +388,23 @@ impl NodeRegistry {
         if unsaved.is_empty() {
             return Ok(());
         }
-        self.update(|Registry { nodes, .. }| {
+        self.update(|Registry { nodes, removed, .. }| {
             for node in nodes.iter_mut().filter(|node| unsaved.contains(&node.id)) {
                 node.revoked_at.get_or_insert(now_ms);
                 node.management = Management::Operational;
                 node.tenure = None;
             }
+            for node in removed.iter_mut().filter(|node| unsaved.contains(&node.id)) {
+                node.revoked_at.get_or_insert(now_ms);
+            }
             Ok(())
         })?;
         unsaved.clear();
         Ok(())
+    }
+
+    fn read(&self) -> Result<Registry, LinkError> {
+        decode(self.load()?.data.as_deref())
     }
 
     fn update<T>(
@@ -445,6 +526,9 @@ fn grant_memory(stored: &mut Value) -> Option<()> {
 mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
 
     use caudra_link::NodeIdentity;
     use tempfile::{Builder, TempDir};
@@ -546,6 +630,7 @@ mod tests {
             .unwrap();
 
         let removed = registry.remove(&record.id, LATER).unwrap();
+        registry.taken_back(&record.id).unwrap();
         let refused = registry.authorize(&node, LATER).unwrap_err();
         let listed = registry.list().unwrap();
         let paired = registry.trust(&node, LATER).unwrap();
@@ -558,6 +643,116 @@ mod tests {
         assert_eq!(paired.management, Management::Operational);
         assert_eq!(paired.created_at, LATER);
         assert_eq!(registry.authorize(&node, LATER).unwrap(), paired);
+    }
+
+    /// A hook that holds its thread the first time it runs, until the test
+    /// passes the barrier twice: once to know it is held, once to let it go.
+    fn hold_once(barrier: &Arc<Barrier>) -> Box<dyn Fn() + Send + Sync> {
+        let (held, done) = (Arc::clone(barrier), AtomicBool::new(false));
+        Box::new(move || {
+            if !done.swap(true, Ordering::SeqCst) {
+                held.wait();
+                held.wait();
+            }
+        })
+    }
+
+    /// A revocation checks the node is known, then saves its ban; a removal
+    /// checks for a ban, then writes its tombstone. Whichever lands inside
+    /// the other, both answer as done and the ban holds on the tombstone,
+    /// so the key never pairs again, after a restart too.
+    #[test_case(true ; "a_removal_inside_a_revocation")]
+    #[test_case(false ; "a_revocation_inside_a_removal")]
+    fn a_revocation_racing_a_removal_bans_the_key_for_good(removal_inside: bool) {
+        let (directory, registry) = registry();
+        let node = identity();
+        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let held = Arc::new(Barrier::new(2));
+        let checked = Arc::new(Barrier::new(2));
+        if removal_inside {
+            assert!(registry.revoking.set(hold_once(&held)).is_ok());
+        } else {
+            // A removal's first read is the one it writes its tombstone on.
+            assert!(registry.stall.set(hold_once(&held)).is_ok());
+            let found = Arc::clone(&checked);
+            assert!(
+                registry
+                    .revoking
+                    .set(Box::new(move || {
+                        found.wait();
+                    }))
+                    .is_ok()
+            );
+        }
+
+        let (revoked, removal) = thread::scope(|scope| {
+            if removal_inside {
+                let revoking = scope.spawn(|| registry.revoke(&record.id, LATER));
+                held.wait();
+                let removal = registry.remove(&record.id, LATER).unwrap();
+                held.wait();
+                (revoking.join().unwrap().unwrap(), removal)
+            } else {
+                let removing = scope.spawn(|| registry.remove(&record.id, LATER));
+                held.wait();
+                let revoking = scope.spawn(|| registry.revoke(&record.id, LATER));
+                checked.wait();
+                held.wait();
+                (
+                    revoking.join().unwrap().unwrap(),
+                    removing.join().unwrap().unwrap(),
+                )
+            }
+        });
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+
+        assert!(revoked);
+        assert_eq!(removal, Removal::Removed);
+        assert!(reopened.list().unwrap().is_empty());
+        assert!(reopened.revoked(&record.id));
+        assert_eq!(
+            reopened.trust(&node, LATER).unwrap_err().close_code(),
+            CloseCode::Revoked
+        );
+        assert_eq!(
+            reopened.authorize(&node, LATER).unwrap_err().close_code(),
+            CloseCode::Revoked
+        );
+        assert_eq!(
+            reopened.remove(&record.id, LATER).unwrap(),
+            Removal::Revoked
+        );
+    }
+
+    /// A removal stays pending, after a restart too, until the hub took
+    /// back what it lent the node: no invitation pairs it meanwhile, and a
+    /// second removal is answered as the first, so the hub tries again.
+    #[test]
+    fn a_removed_node_pairs_again_only_once_its_lends_were_taken_back() {
+        let (directory, registry) = registry();
+        let node = identity();
+        let record = registry.trust(&node, PAIRED_AT).unwrap();
+
+        let removal = registry.remove(&record.id, LATER).unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        let pending = reopened.taking_back().unwrap();
+        let refused = reopened.trust(&node, LATER).unwrap_err();
+        let again = reopened.remove(&record.id, LATER).unwrap();
+        reopened.taken_back(&record.id).unwrap();
+
+        assert_eq!(removal, Removal::Removed);
+        assert_eq!(pending, vec![record.id.clone()]);
+        assert!(
+            matches!(refused, LinkError::Storage(PrivateFileError::Busy)),
+            "{refused:?}"
+        );
+        assert_eq!(again, Removal::Removed);
+        assert!(reopened.taking_back().unwrap().is_empty());
+        assert_eq!(
+            reopened.remove(&record.id, LATER).unwrap(),
+            Removal::Unknown
+        );
+        assert_eq!(reopened.trust(&node, LATER).unwrap().created_at, LATER);
     }
 
     #[test_case(true ; "revoked")]

@@ -264,19 +264,28 @@ impl LinkStore {
         LimitsStore::open(&self.root)
     }
 
-    /// Notes that hub `id` revoked this node, or with `removed` removed
-    /// it, so the node no longer dials it.
-    fn note_ended(&self, id: &str, removed: bool) -> Result<(), LinkError> {
+    /// Notes that hub `id` revoked this node, or removed it from the
+    /// pairing made at `paired_at`, as `code` says, so the node no longer
+    /// dials it. A removal leaves a pairing made since be, and notes
+    /// nothing without `paired_at`: the next dial is told again.
+    fn note_ended(
+        &self,
+        id: &str,
+        code: &CloseCode,
+        paired_at: Option<u64>,
+    ) -> Result<(), LinkError> {
         let Some(pin) = self.pin(id)? else {
             return Ok(());
         };
         let key = &pin.identity.ed25519_public;
         when_unlocked(|| {
             let trust = self.pins.trust()?;
-            if removed {
-                trust.mark_removed(key, now_ms())
-            } else {
-                trust.revoke(key, now_ms())
+            match (code, paired_at) {
+                (CloseCode::Removed, Some(paired_at)) => {
+                    trust.mark_removed(key, paired_at, now_ms())
+                }
+                (CloseCode::Removed, None) => Ok(()),
+                _ => trust.revoke(key, now_ms()),
             }
         })
     }
@@ -564,6 +573,8 @@ struct Live {
     opened: Option<Opened>,
     /// What its hello told of the hub's management of the node.
     standing: Standing,
+    /// When the pin it linked under was paired, as read once it linked.
+    paired_at: Option<u64>,
 }
 
 /// How a node stands toward a hub, as it tells the hub: managed by it, in
@@ -646,8 +657,8 @@ impl Dialer {
                     told = None;
                     epoch += 1;
                     self.tell(format_args!("{LINKED_LINE} {hub}"));
-                    let standing = self.standing(&hub).await;
-                    let mut live = self.start(&hub, *linked, epoch, standing);
+                    let (standing, paired_at) = self.standing(&hub).await;
+                    let mut live = self.start(&hub, *linked, epoch, standing, paired_at);
                     let mut end = None;
                     while let Some(serving) = live.take() {
                         match self.serve(&hub, serving, &mut epoch, admitted).await? {
@@ -697,24 +708,33 @@ impl Dialer {
     }
 
     /// Whether this node lets `hub` manage it, and in which tenure, as its
-    /// pins say now. A hub of the node's own state has no pin, and the hub
-    /// never asks it.
-    async fn standing(&self, hub: &Hub) -> Standing {
+    /// pins say now, and when its pin was paired. A hub of the node's own
+    /// state has no pin, and the hub never asks it.
+    async fn standing(&self, hub: &Hub) -> (Standing, Option<u64>) {
         let Hub::Paired { id, .. } = hub else {
-            return Standing::default();
+            return (Standing::default(), None);
         };
         match self.store.standing(id).await {
-            Ok(standing) => standing.map(|(_, standing)| standing).unwrap_or_default(),
+            Ok(Some((pin, standing))) => (standing, Some(pin.created_at)),
+            Ok(None) => (Standing::default(), None),
             Err(error) => {
                 tracing::debug!(%hub, %error, "could not read whether a hub manages this node");
-                Standing::default()
+                (Standing::default(), None)
             }
         }
     }
 
     /// Starts link `epoch` to `hub` over the session of `linked`, its hello
-    /// telling `standing`. `None` when it did not start.
-    fn start(&self, hub: &Hub, linked: Linked, epoch: u64, standing: Standing) -> Option<Live> {
+    /// telling `standing`, under the pin paired at `paired_at`. `None` when
+    /// it did not start.
+    fn start(
+        &self,
+        hub: &Hub,
+        linked: Linked,
+        epoch: u64,
+        standing: Standing,
+        paired_at: Option<u64>,
+    ) -> Option<Live> {
         let Linked {
             session,
             path,
@@ -745,6 +765,7 @@ impl Dialer {
                 ip,
                 opened: None,
                 standing,
+                paired_at,
             }),
             Err(error) => {
                 tracing::warn!(%hub, %error, "a link to a hub did not start");
@@ -775,6 +796,7 @@ impl Dialer {
             ip,
             opened,
             standing,
+            paired_at,
         } = live;
         let _opened = opened.unwrap_or_else(|| self.activity.linked(hub, link.clone()));
         let mailing = self
@@ -836,7 +858,7 @@ impl Dialer {
             tokio::select! {
                 ended = &mut driven => break match (ended, hub) {
                     (Ok(Err(LinkError::Closed(code @ (CloseCode::Revoked | CloseCode::Removed)))), Hub::Paired { id, .. }) => {
-                        ended_by(&self.store, id, &code).await.map(|end| Serving::Ended(Some(end)))
+                        ended_by(&self.store, id, &code, paired_at).await.map(|end| Serving::Ended(Some(end)))
                     }
                     _ => Ok(Serving::Ended(None)),
                 },
@@ -934,8 +956,8 @@ impl Dialer {
         epoch: u64,
         old: &mut JoinHandle<Result<(), LinkError>>,
     ) -> Option<Live> {
-        let standing = self.standing(hub).await;
-        let mut live = self.start(hub, proven, epoch, standing)?;
+        let (standing, paired_at) = self.standing(hub).await;
+        let mut live = self.start(hub, proven, epoch, standing, paired_at)?;
         let ready = tokio::select! {
             ready = time::timeout(HANDSHAKE_DEADLINE, live.link.ready()) => {
                 ready.unwrap_or(Err(LinkError::Timeout)).map(drop)
@@ -1163,7 +1185,9 @@ pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Trie
     }
     match result {
         Err(LinkError::Closed(code @ (CloseCode::Revoked | CloseCode::Removed))) => {
-            ended_by(store, id, &code).await.map(Tried::Ended)
+            ended_by(store, id, &code, Some(pin.created_at))
+                .await
+                .map(Tried::Ended)
         }
         result => handshaken(
             result,
@@ -1536,12 +1560,17 @@ fn handshaken(linked: Result<Linked, LinkError>, hub: &Hub) -> Result<Tried, Lin
 
 /// Notes here, off the runtime's workers, that hub `id` revoked or removed
 /// this node, as `code` says, so the node no longer dials it and `caudra
-/// link status` says so. Fails only when the node's link storage refuses:
-/// the link ends either way.
-async fn ended_by(store: &Arc<LinkStore>, id: &str, code: &CloseCode) -> Result<HubEnd, LinkError> {
-    let removed = *code == CloseCode::Removed;
-    let (store, hub) = (Arc::clone(store), id.to_owned());
-    match blocking(move || store.note_ended(&hub, removed))
+/// link status` says so. `paired_at` names the pairing the ended link used.
+/// Fails only when the node's link storage refuses: the link ends either
+/// way.
+async fn ended_by(
+    store: &Arc<LinkStore>,
+    id: &str,
+    code: &CloseCode,
+    paired_at: Option<u64>,
+) -> Result<HubEnd, LinkError> {
+    let (store, hub, told) = (Arc::clone(store), id.to_owned(), code.clone());
+    match blocking(move || store.note_ended(&hub, &told, paired_at))
         .await
         .flatten()
     {
@@ -1551,7 +1580,7 @@ async fn ended_by(store: &Arc<LinkStore>, id: &str, code: &CloseCode) -> Result<
         }
         Ok(()) => {}
     }
-    Ok(if removed {
+    Ok(if *code == CloseCode::Removed {
         HubEnd::Removed
     } else {
         HubEnd::Revoked
@@ -1689,14 +1718,15 @@ mod tests {
     use std::cell::RefCell;
     use std::net::SocketAddr;
     use std::path::Path;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use caudra_h3::Families;
 
     use super::{
-        Backoff, FIRST_RETRY, LAST_RETRY, LinkStore, Standing, dial_order, ends_a_try_in,
-        ends_the_dial, in_turn, linked_through, punchable,
+        Backoff, FIRST_RETRY, HubEnd, LAST_RETRY, LinkStore, Standing, dial_order, ended_by,
+        ends_a_try_in, ends_the_dial, in_turn, linked_through, punchable,
     };
     use crate::link::quic::{
         Cycle, Dialed, Lead, LinkEndpoint, LinkTransport, QuicHandshake, Raced,
@@ -1751,6 +1781,24 @@ mod tests {
     const REMOVED: &str = "ws://192.168.1.3/link";
     const SEEN_HUB: &str = "seen";
     const OTHER_HUB: &str = "other";
+    const PAIRED_AGAIN_AT: u64 = 1_000;
+
+    fn pin(id: &str) -> HubPin {
+        HubPin {
+            id: id.to_owned(),
+            url: DIRECT.to_owned(),
+            url_kind: AddressKind::Direct,
+            addresses: Vec::new(),
+            label: id.to_owned(),
+            identity: NodeIdentity::generate().unwrap().public().clone(),
+            state: TrustState::Active,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+            removed_at: None,
+            management: Management::Operational,
+        }
+    }
 
     #[test_case(DIRECT, false, vec![DIRECT, TAILNET, CONNECT]; "direct_last_good")]
     #[test_case(TAILNET, false, vec![TAILNET, DIRECT, CONNECT]; "tailnet_last_good")]
@@ -2296,22 +2344,7 @@ mod tests {
         let directory = private_dir();
         let trust = HubTrust::open(&directory.path().canonicalize().unwrap()).unwrap();
         for id in [SEEN_HUB, OTHER_HUB] {
-            trust
-                .save(&HubPin {
-                    id: id.to_owned(),
-                    url: DIRECT.to_owned(),
-                    url_kind: AddressKind::Direct,
-                    addresses: Vec::new(),
-                    label: id.to_owned(),
-                    identity: NodeIdentity::generate().unwrap().public().clone(),
-                    state: TrustState::Active,
-                    created_at: 0,
-                    expires_at: None,
-                    revoked_at: None,
-                    removed_at: None,
-                    management: Management::Operational,
-                })
-                .unwrap();
+            trust.save(&pin(id)).unwrap();
         }
         if let Some(id) = managing {
             trust.set_management(id, Management::Managing).unwrap();
@@ -2327,5 +2360,40 @@ mod tests {
 
         assert_eq!(standing.management, told);
         assert_eq!(standing.tenure.is_some(), told == Management::Managing);
+    }
+
+    /// A link of the pairing before hears late that its hub removed the
+    /// node, after a new invitation paired it again: the new pin stays, and
+    /// a link of the new pairing that hears it notes it.
+    #[tokio::test]
+    async fn a_late_removal_notes_only_the_pairing_the_link_used() {
+        let state = private_dir();
+        let store = Arc::new(LinkStore::open(state.path()).unwrap());
+        let trust = HubTrust::open(&state.path().canonicalize().unwrap()).unwrap();
+        let first = pin(SEEN_HUB);
+        trust.save(&first).unwrap();
+        trust
+            .pair(&HubPin {
+                created_at: PAIRED_AGAIN_AT,
+                ..first.clone()
+            })
+            .unwrap();
+
+        let late = ended_by(
+            &store,
+            SEEN_HUB,
+            &CloseCode::Removed,
+            Some(first.created_at),
+        )
+        .await
+        .unwrap();
+        let kept = store.pin(SEEN_HUB).unwrap().unwrap();
+        ended_by(&store, SEEN_HUB, &CloseCode::Removed, Some(PAIRED_AGAIN_AT))
+            .await
+            .unwrap();
+
+        assert_eq!(late, HubEnd::Removed);
+        assert_eq!(kept.removed_at, None);
+        assert!(store.pin(SEEN_HUB).unwrap().unwrap().removed_at.is_some());
     }
 }

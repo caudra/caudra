@@ -84,7 +84,8 @@ const NEW_KEY_LINE: &str = "Made a new link key for this machine.";
 const KEY_RESET_LINE: &str = "This makes a new link key for this machine and deletes the old one.";
 const NO_HUBS_TO_FORGET_LINE: &str = "No hub is paired with this machine.";
 const FORGETS_LINE: &str =
-    "Every hub this machine paired with forgets it and needs a new invitation:";
+    "This machine forgets these hubs. To link to one again, pair with a new invitation from it:";
+const OLD_KEY_LINE: &str = "These hubs still trust the old key. If it may be compromised, revoke this machine on each one.";
 const NEEDS_INVITATION: &str = "needs a new invitation";
 const BACKUP_LINE: &str = "The list of hubs it forgot is saved at";
 const SERVER_SHARES_KEY: &str = "This machine's server uses the same key, so";
@@ -311,28 +312,38 @@ pub fn reset_key_preview(state_dir: &StateDir) -> Result<String, NodeError> {
             pins.iter()
                 .map(|pin| format!("  {}  {}", pin.label, pin.url)),
         );
+        lines.push(OLD_KEY_LINE.to_owned());
     }
     lines.extend(served_nodes_line(&root, None)?);
     Ok(lines.join("\n"))
 }
 
 /// Replaces this machine's link key with a new one and forgets every hub
-/// it paired with, which knows only the old key, keeping a copy of their
-/// list first. Refuses while a process uses the key. Answers what `caudra
-/// link reset-key` prints.
+/// it paired with, which knows only the old key: a copy of their list
+/// first, then the key, then the pins, while no process may open the key,
+/// so a failure before the key is written leaves both as they were.
+/// Refuses while a process uses the key. Answers what `caudra link
+/// reset-key` prints.
 pub fn reset_key(state_dir: &StateDir) -> Result<String, NodeError> {
     let root = state_dir.persistent_path().canonicalize()?;
-    let old = NodeIdentity::replace(&root).map_err(|error| match error {
+    let held = NodeIdentity::hold_for_replacement(&root).map_err(|error| match error {
         LinkError::Storage(PrivateFileError::Busy) => NodeError::KeyInUse,
         error => error.into(),
     })?;
-    let mut backup = None;
+    let (mut backup, mut old) = (None, None);
     let forgotten = HubTrust::open(&root)?.forget_all(|data| {
-        let path = back_up_link(state_dir, HUBS_FILE_NAME, data, Timestamp::now())
-            .map_err(|error| LinkError::Io(io::Error::other(error)))?;
-        backup = Some(path);
+        if let Some(data) = data {
+            let path = back_up_link(state_dir, HUBS_FILE_NAME, data, Timestamp::now())
+                .map_err(|error| LinkError::Io(io::Error::other(error)))?;
+            backup = Some(path);
+        }
+        if old.is_none() {
+            old = Some(held.replace()?);
+        }
         Ok(())
     })?;
+    drop(held);
+    let old = old.flatten();
     let mut lines = vec![NEW_KEY_LINE.to_owned()];
     lines.extend(
         forgotten

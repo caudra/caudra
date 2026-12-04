@@ -427,24 +427,28 @@ impl HubTrust {
     /// Notes every hub with the key `key` as revoked, and in the same write
     /// takes management from it.
     pub fn revoke(&self, key: &PublicKey, now_ms: u64) -> Result<()> {
-        self.end(key, |pin| pin.revoked_at = Some(now_ms))
+        self.end(
+            |pin| &pin.identity.ed25519_public == key,
+            |pin| pin.revoked_at = Some(now_ms),
+        )
     }
 
-    /// Notes every hub with the key `key` as having removed this node, and
-    /// in the same write takes management from it.
-    pub fn mark_removed(&self, key: &PublicKey, now_ms: u64) -> Result<()> {
-        self.end(key, |pin| {
-            pin.removed_at.get_or_insert(now_ms);
-        })
+    /// Notes the hub with the key `key` as having removed this node, and in
+    /// the same write takes management from it, while its pin is the one
+    /// paired at `paired_at`: a link of an earlier pairing that hears of a
+    /// removal late leaves a new pairing as it is.
+    pub fn mark_removed(&self, key: &PublicKey, paired_at: u64, now_ms: u64) -> Result<()> {
+        self.end(
+            |pin| &pin.identity.ed25519_public == key && pin.created_at == paired_at,
+            |pin| {
+                pin.removed_at.get_or_insert(now_ms);
+            },
+        )
     }
 
-    fn end(&self, key: &PublicKey, ended: impl Fn(&mut HubPin)) -> Result<()> {
+    fn end(&self, ends: impl Fn(&HubPin) -> bool, ended: impl Fn(&mut HubPin)) -> Result<()> {
         self.update(|registry| {
-            for pin in registry
-                .hubs
-                .iter_mut()
-                .filter(|pin| &pin.identity.ed25519_public == key)
-            {
+            for pin in registry.hubs.iter_mut().filter(|pin| ends(pin)) {
                 ended(pin);
                 if pin.management == Management::Managing {
                     pin.management = Management::Operational;
@@ -454,19 +458,22 @@ impl HubTrust {
         })
     }
 
-    /// Forgets every hub, once `back_up` kept the file as it was, and
-    /// answers the pins forgotten.
-    pub fn forget_all(&self, mut back_up: impl FnMut(&[u8]) -> Result<()>) -> Result<Vec<HubPin>> {
+    /// Forgets every hub once `first` ran on the file as it was, `None`
+    /// while it pins no hub, and answers the pins forgotten. `first` runs
+    /// again should another writer save before the pins are forgotten, and
+    /// nothing is forgotten when it fails.
+    pub fn forget_all(
+        &self,
+        mut first: impl FnMut(Option<&[u8]>) -> Result<()>,
+    ) -> Result<Vec<HubPin>> {
         loop {
             let snapshot = self.file.load()?;
-            let Some(data) = snapshot.data.as_deref() else {
-                return Ok(Vec::new());
-            };
-            let registry = Self::decode(Some(data))?;
+            let registry = Self::decode(snapshot.data.as_deref())?;
             if registry.hubs.is_empty() {
+                first(None)?;
                 return Ok(Vec::new());
             }
-            back_up(data)?;
+            first(snapshot.data.as_deref())?;
             let emptied = Registry {
                 version: HUBS_VERSION,
                 management_tenure: None,
@@ -642,7 +649,11 @@ mod tests {
         trust.save(&managing).unwrap();
 
         trust
-            .mark_removed(&managing.identity.ed25519_public, NOW_MS)
+            .mark_removed(
+                &managing.identity.ed25519_public,
+                managing.created_at,
+                NOW_MS,
+            )
             .unwrap();
         let removed = trust.list().unwrap().remove(0);
         let resaved = trust.save(&managing).unwrap_err();
@@ -660,19 +671,48 @@ mod tests {
         assert_eq!(paired.management, Management::Managing);
     }
 
+    /// A link of the pairing before hears late that the hub removed the
+    /// node, after a new invitation paired it again: the new pin stays.
+    #[test]
+    fn a_late_removal_leaves_a_later_pairing_as_it_is() {
+        let directory = private_directory();
+        let trust = HubTrust::open(directory.path()).unwrap();
+        let first = pin(FIRST, Management::Operational);
+        trust.save(&first).unwrap();
+        trust
+            .pair(&HubPin {
+                created_at: NOW_MS,
+                ..first.clone()
+            })
+            .unwrap();
+
+        trust
+            .mark_removed(&first.identity.ed25519_public, first.created_at, NOW_MS)
+            .unwrap();
+
+        let kept = trust.list().unwrap().remove(0);
+        assert_eq!(kept.created_at, NOW_MS);
+        assert_eq!(kept.removed_at, None);
+        assert!(kept.authorize(NOW_MS).is_ok());
+    }
+
     #[test]
     fn forgetting_every_hub_keeps_a_copy_first() {
         let (directory, trust) = trusting(&[FIRST, SECOND]);
         let before = fs::read(directory.path().join(HUBS_FILE)).unwrap();
         let mut kept = Vec::new();
 
+        let refused = trust.forget_all(|_| Err(LinkError::Timeout));
+        let still = trust.list().unwrap().len();
         let forgotten = trust
             .forget_all(|data| {
-                kept = data.to_vec();
+                kept = data.unwrap().to_vec();
                 Ok(())
             })
             .unwrap();
 
+        assert!(matches!(refused, Err(LinkError::Timeout)), "{refused:?}");
+        assert_eq!(still, 2);
         assert_eq!(
             forgotten
                 .iter()

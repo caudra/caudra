@@ -117,6 +117,8 @@ pub use headless::{
     NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub, reset_key,
     reset_key_preview,
 };
+#[cfg(test)]
+use hub_accounts::Pause;
 use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading};
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
@@ -409,8 +411,10 @@ pub(crate) struct LinkHub {
     punches: Arc<Punches>,
     epoch: AtomicU64,
     linked: Mutex<HashMap<String, Linked>>,
-    /// Held while one change of a node's grants is saved and published, so
-    /// changes publish in the order they were saved.
+    /// Held while one change of a node's grants is checked, saved and
+    /// published, so changes publish in the order they were saved, and
+    /// while a revocation or removal takes them back, so no grant checked
+    /// before lands after.
     granting: Mutex<()>,
     /// Counts the grants published, each under `linked`, so a link that read
     /// its node's scopes before one was reads them again.
@@ -454,7 +458,8 @@ impl LinkHub {
     /// The hub of the state whose persistent root is `persistent`, keyed
     /// by that state's own key, so a process sharing the state links as
     /// itself. The root is resolved first: the key and the registry refuse
-    /// a path through a link, and a home reached through one is common.
+    /// a path through a link, and a home reached through one is common. It
+    /// takes back what it lent the nodes removed before it could.
     pub(crate) fn open(
         persistent: &Path,
         auth: Arc<Auth>,
@@ -468,7 +473,7 @@ impl LinkHub {
             registry: NodeRegistry::open(&root.join(SERVE_DIRECTORY))?,
             invitations: AsyncMutex::default(),
         });
-        Ok(Self {
+        let hub = Self {
             acceptor: Acceptor::new(identity, Trust(Arc::clone(&pairing))),
             pairing,
             hello: hello(&public, random_id()?, ProcessKind::Server),
@@ -495,7 +500,9 @@ impl LinkHub {
             lease_work: LeaseWork::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
-        })
+        };
+        hub.take_back_removed();
+        Ok(hub)
     }
 
     /// Mints an invitation that pairs one node, once, within five minutes,
@@ -1026,6 +1033,7 @@ impl LinkHub {
     }
 
     fn revoke_now(&self, id: &str) -> Result<bool, LinkError> {
+        let _turn = self.granting();
         let revoked = self.pairing.registry.revoke(id, now_ms());
         if !matches!(revoked, Ok(false)) {
             let mut linked = self.linked();
@@ -1036,23 +1044,32 @@ impl LinkHub {
             }
             self.note_presence(id, None, true);
             drop(linked);
-            self.take_back(id);
+            if let Err(error) = self.take_back(id) {
+                tracing::warn!(node = %id, %error, "could not take back all a revoked node was lent");
+            }
         }
         revoked
     }
 
-    /// Removes node `id`: once that is saved, every link of the node closes
-    /// and the hub takes back all it lent the node. The node is told it was
-    /// removed until a new invitation pairs it again. A revoked node stays
-    /// revoked. It runs to its end even when its caller is dropped.
+    /// Removes node `id`: once that is saved, every link of the node closes,
+    /// and once the hub took back all it lent the node, it answers. The node
+    /// is told it was removed until a new invitation pairs it again, which
+    /// no invitation does while the hub has yet to take back its lends: a
+    /// removal that fails to tries again on the next one and on the next
+    /// start. A revoked node stays revoked. It runs to its end even when its
+    /// caller is dropped.
     pub(crate) async fn remove(self: &Arc<Self>, id: &str) -> Result<Removal, LinkError> {
         let (hub, id) = (Arc::clone(self), id.to_owned());
         blocking(move || hub.remove_now(&id)).await?
     }
 
     /// A link that read the node's record before the removal was saved sees
-    /// `grants` move under `linked`, and reads it again.
+    /// `grants` move under `linked`, and reads it again. A grant waits for
+    /// the removal's turn to end, so none lands after the take back.
     fn remove_now(&self, id: &str) -> Result<Removal, LinkError> {
+        #[cfg(test)]
+        self.hub_accounts.paused(Pause::Removing);
+        let _turn = self.granting();
         let removal = self.pairing.registry.remove(id, now_ms())?;
         if removal == Removal::Removed {
             let mut linked = self.linked();
@@ -1064,21 +1081,54 @@ impl LinkHub {
             }
             self.note_removed(id);
             drop(linked);
-            self.take_back(id);
+            self.take_back(id)?;
+            self.pairing.registry.taken_back(id)?;
             tracing::info!(node = %id, "removed a node");
         }
         Ok(removal)
     }
 
+    /// Takes back what the hub lent each node it removed and has yet to,
+    /// as a removal that failed to, or one a stop cut short, left it.
+    fn take_back_removed(&self) {
+        let pending = match self.pairing.registry.taking_back() {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(%error, "could not read which removed nodes the hub has yet to take lends back from");
+                return;
+            }
+        };
+        let _turn = self.granting();
+        for id in pending {
+            match self
+                .take_back(&id)
+                .and_then(|()| self.pairing.registry.taken_back(&id))
+            {
+                Ok(()) => tracing::info!(node = %id, "took back what a removed node was lent"),
+                Err(error) => {
+                    tracing::warn!(node = %id, %error, "could not take back what a removed node was lent")
+                }
+            }
+        }
+    }
+
     /// Takes node `id`'s memory memberships and every hub account, custom
     /// provider, and model endpoint it was given off it, which withdraws
-    /// each lease, once the node was revoked or removed.
-    fn take_back(&self, id: &str) {
-        self.drop_memory_node(id);
-        if let Err(error) = self.hub_accounts.forget(id) {
-            tracing::warn!(node = %id, %error, "could not take hub accounts away from a node");
-        }
+    /// each lease, once the node was revoked or removed. Tries both, and
+    /// fails when either did.
+    fn take_back(&self, id: &str) -> Result<(), LinkError> {
+        let memory = self.drop_memory_node(id);
+        let accounts = self.hub_accounts.forget(id);
         self.changed.notify_one();
+        memory.map_err(io::Error::other)?;
+        accounts.map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    /// Held while one change of a node's grants, or a revocation or removal
+    /// that takes them back, checks the node and saves.
+    pub(super) fn granting(&self) -> MutexGuard<'_, ()> {
+        self.granting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Names node `id` `label` and grants it `scopes`, each when given, and
@@ -1103,7 +1153,7 @@ impl LinkHub {
         label: Option<&str>,
         scopes: Option<&BTreeSet<Scope>>,
     ) -> Result<Option<NodeView>, LinkError> {
-        let _turn = self.granting.lock().unwrap_or_else(PoisonError::into_inner);
+        let _turn = self.granting();
         let Some(record) = self.pairing.registry.change(id, label, scopes)? else {
             return Ok(None);
         };

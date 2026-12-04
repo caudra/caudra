@@ -687,7 +687,7 @@ async fn a_hub_tells_a_node_it_removed_and_a_new_invitation_pairs_it_again(
         );
         fixture
             .trust
-            .mark_removed(&hub_key.ed25519_public, NOW_MS)
+            .mark_removed(&hub_key.ed25519_public, NOW_MS, NOW_MS)
             .unwrap();
         let removed = fixture.trust.list().unwrap().remove(0);
         let invitation =

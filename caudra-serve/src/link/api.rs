@@ -50,7 +50,8 @@ const NO_LINK_UPGRADE: &str =
     "Open this route as a WebSocket, or upgrade it to caudra-link/1 on the server's socket\n";
 const NOT_SAVED: &str =
     "The node is denied until the server can save its revocation; see the server's log\n";
-const NOT_REMOVED: &str = "The server could not save the node's removal; see the server's log\n";
+const NOT_REMOVED: &str =
+    "The server could not finish removing the node. See the server's log, then remove it again\n";
 pub(crate) const REVOKED_NODE: &str =
     "This node is revoked, which removing never undoes. Pair the machine as a new node instead\n";
 const NO_INVITATION: &str = "The server could not mint an invitation; see the server's log\n";
@@ -304,9 +305,9 @@ async fn revoke(
     response
 }
 
-/// `POST /api/nodes/{id}/remove`: answers once the removal is saved. Every
-/// link of the node closes, and a new invitation pairs it again. A revoked
-/// node stays revoked.
+/// `POST /api/nodes/{id}/remove`: answers once the removal is saved and the
+/// hub took back all it lent the node. Every link of the node closes, and a
+/// new invitation pairs it again. A revoked node stays revoked.
 async fn remove(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
@@ -321,7 +322,7 @@ async fn remove(
         Ok(Removal::Unknown) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
         Ok(Removal::Revoked) => (StatusCode::CONFLICT, REVOKED_NODE).into_response(),
         Err(error) => {
-            tracing::error!(node = %id, %error, "could not save a node's removal");
+            tracing::error!(node = %id, %error, "could not finish removing a node");
             (StatusCode::INTERNAL_SERVER_ERROR, NOT_REMOVED).into_response()
         }
     };
