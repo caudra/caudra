@@ -268,7 +268,7 @@ export function DrawingPresent({
 
   const shownState = { slide: { id: slide.id, index: at.slide }, step: at.step, blank, timer, cursor }
   const published = useEffectEvent(() => publish.current?.publish(shownState))
-  const publishedInk = useEffectEvent(() => publish.current?.publishInk({ slide: slide.id, strokes: ink.page.strokes }))
+  const publishedInk = useEffectEvent(() => publish.current?.publishInk({ slide: slide.id, strokes: ink.shown }))
   const forwarded = useEffectEvent((command: Command) => {
     if (blank === null) runCommand(command)
     else setBlank(command !== blank && (command === "black" || command === "white") ? command : null)
@@ -314,7 +314,7 @@ export function DrawingPresent({
     }
   }, [talk?.deck, role, talkId])
   useEffect(() => published(), [slide.id, at.slide, at.step, blank, timer, cursor])
-  useEffect(() => publishedInk(), [slide.id, ink.page.strokes])
+  useEffect(() => publishedInk(), [slide.id, ink.shown])
 
   useEffect(() => {
     setCaptioned(true)
@@ -513,7 +513,7 @@ export function DrawingPresent({
       {fullscreen ? <MinimizeIcon className="size-4" /> : <MaximizeIcon className="size-4" />}
     </button>
   )
-  const inkLayer = audienceView ? <InkLayer strokes={heard} live={heardStroke} aspect={aspect} theme={theme} /> : <InkLayer strokes={ink.page.strokes} aspect={aspect} theme={theme} pen={ink.pen} />
+  const inkLayer = audienceView ? <InkLayer strokes={heard} live={heardStroke} aspect={aspect} theme={theme} /> : <InkLayer strokes={ink.shown} aspect={aspect} theme={theme} pen={ink.pen} />
   return createPortal(
     <div ref={setDialog} tabIndex={-1} role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white outline-none select-none" data-testid="drawing-present" data-role={role ?? undefined} onClick={(event) => releaseClicked(event.target, event.detail)}>
       {audienceView ? (

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { EraserIcon, HighlighterIcon, PenIcon, PenToolIcon, PinIcon, Redo2Icon, Trash2Icon, Undo2Icon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -14,8 +14,9 @@ const MODES: readonly InkMode[] = ["pen", "highlighter", "eraser"]
 export type Ink = ReturnType<typeof useInk>
 
 /** The ink of a talk, kept for each slide while Present runs, the ink over the slide of the frame
- * `slide`, shown at step `step`, and the tools that draw it. `live` hears each stroke as it grows, at
- * most once a frame, and null for one that goes without being added. */
+ * `slide`, the strokes of it `shown` at step `step`, each from the step it was drawn at, and the
+ * tools that draw it. `live` hears each stroke as it grows, at most once a frame, and null for one
+ * that goes without being added. */
 export function useInk(slide: string, step: number, live: (stroke: Stroke | null) => void) {
   const [pages, setPages] = useState<ReadonlyMap<string, InkPage>>(() => new Map())
   const [active, setActive] = useState(false)
@@ -23,9 +24,10 @@ export function useInk(slide: string, step: number, live: (stroke: Stroke | null
   const [erasing, setErasing] = useState(false)
   const [color, setColor] = useState(INITIAL_COLOR)
   const [stylus, setStylus] = useState(true)
-  const drawnAt = useRef(new Map<string, number>())
+  const [drawnAt, setDrawnAt] = useState<ReadonlyMap<string, number>>(() => new Map())
   const growing = useLiveStroke(live)
   const page = pages.get(slide) ?? EMPTY_PAGE
+  const shown = useMemo(() => page.strokes.filter(({ id }) => (drawnAt.get(id) ?? 0) <= step), [page.strokes, drawnAt, step])
   const change = (next: (page: InkPage) => InkPage, at = slide) =>
     setPages((current) => {
       const was = current.get(at) ?? EMPTY_PAGE
@@ -46,7 +48,7 @@ export function useInk(slide: string, step: number, live: (stroke: Stroke | null
         return growing.send(null)
       }
       growing.settle()
-      drawnAt.current.set(stroke.id, step)
+      setDrawnAt((current) => new Map(current).set(stroke.id, step))
       change((was) => withStroke(was, stroke))
     },
     erase: (ids) => change((was) => erased(was, ids)),
@@ -54,9 +56,10 @@ export function useInk(slide: string, step: number, live: (stroke: Stroke | null
   }
   return {
     page,
+    shown,
     pen,
     /** The step the stroke was drawn at. */
-    stepOf: (stroke: Stroke) => drawnAt.current.get(stroke.id) ?? 0,
+    stepOf: (stroke: Stroke) => drawnAt.get(stroke.id) ?? 0,
     toggle: () => setActive(!active),
     stop: () => setActive(false),
     /** Draws with `mode`, or erases, from now on. */

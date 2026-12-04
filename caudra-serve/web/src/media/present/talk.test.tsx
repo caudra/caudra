@@ -346,6 +346,21 @@ test("a drag in ink mode draws over the slide, which keeps it through its steps,
   expect(strokes()).toBe(1)
 })
 
+test("a stroke drawn at a step hides, from the audience too, while the talk steps back before it", async () => {
+  layOut()
+  const audience = onChannel()
+  await show({ talk: talkAs("presenter") })
+  const lastInk = () => audience.heard.flatMap((message) => (message.type === "ink" ? [message.ink] : [])).at(-1)!
+  await press("d")
+  await press("ArrowRight")
+  await drag({}, [10, 10], [50, 50])
+  expect([strokes(), lastInk().strokes.length]).toEqual([1, 1])
+  await press("ArrowLeft")
+  expect([strokes(), lastInk().strokes.length]).toEqual([0, 0])
+  await press("ArrowRight")
+  expect([strokes(), lastInk().strokes.length]).toEqual([1, 1])
+})
+
 test("the eraser takes away each stroke a drag touches, in one change undo takes back", async () => {
   layOut()
   await show({})
