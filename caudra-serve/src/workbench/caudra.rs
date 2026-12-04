@@ -1,7 +1,8 @@
 //! Caudra's own directories, served as worktrees of their own so every file
 //! route works in them unchanged: `caudra.config` for the config directory,
 //! and `caudra.<kind>.<worktree id>` for the plans, memories, and scratch of
-//! that worktree's project, the ones the TUI workbench lists as well.
+//! that worktree's project, the ones the TUI workbench lists as well, and the
+//! downloads of its built-in browser, which no route writes.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,14 +18,19 @@ use http::StatusCode;
 use serde::Serialize;
 
 use super::ApiError;
+use crate::browser::project_downloads;
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
+use crate::projects::project_id;
 
 const PREFIX: &str = "caudra";
 const SEPARATOR: char = '.';
 pub(crate) const CONFIG_NEEDS_TERMINAL: &str = "Caudra's config directory can hold credentials, so a node serves it only while it serves terminals";
 const NO_CONFIG: &str = "This machine has no Caudra config directory";
 const NO_SCRATCH: &str = "This machine has no Caudra scratch directory";
+const NO_PROJECT: &str = "This folder belongs to no project, so it has no browser downloads";
+pub(crate) const DOWNLOADS_READ_ONLY: &str =
+    "Browser downloads cannot be changed here. Save a copy to the project to edit it.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,10 +39,17 @@ pub(super) enum Kind {
     Plans,
     Memories,
     Scratch,
+    Downloads,
 }
 
 impl Kind {
-    const ALL: [Self; 4] = [Self::Config, Self::Plans, Self::Memories, Self::Scratch];
+    const ALL: [Self; 5] = [
+        Self::Config,
+        Self::Plans,
+        Self::Memories,
+        Self::Scratch,
+        Self::Downloads,
+    ];
 
     fn name(self) -> &'static str {
         match self {
@@ -44,6 +57,7 @@ impl Kind {
             Self::Plans => "plans",
             Self::Memories => "memories",
             Self::Scratch => "scratch",
+            Self::Downloads => "downloads",
         }
     }
 
@@ -106,6 +120,8 @@ impl CaudraDirs {
                     base,
                 )
             }),
+            Kind::Downloads => project_id(worktree)
+                .map(|project| (project_downloads(storage, &project), persistent())),
         }
     }
 }
@@ -144,10 +160,18 @@ fn id(kind: Kind, worktree: &str) -> String {
     }
 }
 
-/// The directory `root` names, which may not exist yet. Blocks.
-pub(super) fn resolve(state: &NodeState, root: &CaudraRoot) -> Result<PathBuf, ApiError> {
+/// The directory `root` names, which may not exist yet, for a route that `writes` to it or
+/// only reads. Blocks.
+pub(super) fn resolve(
+    state: &NodeState,
+    root: &CaudraRoot,
+    writes: bool,
+) -> Result<PathBuf, ApiError> {
     if root.kind == Kind::Config && !state.serves(LinkService::Terminal) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, CONFIG_NEEDS_TERMINAL));
+    }
+    if root.kind == Kind::Downloads && writes {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, DOWNLOADS_READ_ONLY));
     }
     let worktree = match root.parent {
         Some(parent) => state.projects.browsable(parent)?.0,
@@ -164,6 +188,7 @@ pub(super) fn resolve(state: &NodeState, root: &CaudraRoot) -> Result<PathBuf, A
 fn unresolved(kind: Kind) -> &'static str {
     match kind {
         Kind::Config => NO_CONFIG,
+        Kind::Downloads => NO_PROJECT,
         _ => NO_SCRATCH,
     }
 }
@@ -237,6 +262,7 @@ mod tests {
     #[test_case("caudra.plans.AbC-_9", Some(CaudraRoot { kind: Kind::Plans, parent: Some(WORKTREE) }) ; "plans")]
     #[test_case("caudra.memories.AbC-_9", Some(CaudraRoot { kind: Kind::Memories, parent: Some(WORKTREE) }) ; "memories")]
     #[test_case("caudra.scratch.AbC-_9", Some(CaudraRoot { kind: Kind::Scratch, parent: Some(WORKTREE) }) ; "scratch")]
+    #[test_case("caudra.downloads.AbC-_9", Some(CaudraRoot { kind: Kind::Downloads, parent: Some(WORKTREE) }) ; "downloads")]
     #[test_case("caudra.config.AbC-_9", None ; "config_with_a_worktree")]
     #[test_case("caudra.plans", None ; "plans_without_a_worktree")]
     #[test_case("caudra.plans.", None ; "plans_with_an_empty_worktree")]
@@ -252,6 +278,7 @@ mod tests {
     #[test_case(Kind::Plans ; "plans")]
     #[test_case(Kind::Memories ; "memories")]
     #[test_case(Kind::Scratch ; "scratch")]
+    #[test_case(Kind::Downloads ; "downloads")]
     fn an_id_parses_back_to_its_kind(kind: Kind) {
         let made = id(kind, WORKTREE);
         assert_eq!(parse(&made).map(|root| root.kind), Some(kind));

@@ -48,6 +48,7 @@ test("the Files panel shows Caudra's folders, keeps their split, lists plans new
   await expect(files.getByRole("button", { name: /^Open Editors/i })).toHaveAttribute("aria-expanded", "false")
   await files.getByRole("radio", { name: "Caudra", exact: true }).click()
   for (const title of SECTIONS) await expect(header(title)).toHaveAttribute("aria-expanded", "true")
+  await expect(header("Downloads"), "browser downloads start collapsed").toHaveAttribute("aria-expanded", "false")
   await expect(files.getByText("Connecting to file watcher…", { exact: true })).toHaveCount(0)
 
   const mounts: Record<string, { kind: string; root: string }> = await page.evaluate(key => JSON.parse(localStorage.getItem(key)!), MOUNTS_KEY)

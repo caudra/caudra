@@ -152,6 +152,8 @@ pub enum DownloadState {
     InProgress,
     Completed,
     Canceled,
+    /// Its incognito context closed, which deleted the file.
+    Deleted,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -437,6 +439,9 @@ pub enum ServerMessage {
     },
     Download {
         download: Download,
+        /// Where a finished download lies on the server, for the user to copy; never the agent's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<PathBuf>,
         /// The project whose tab started it, which only that project's viewers hear of.
         #[serde(skip)]
         project: String,

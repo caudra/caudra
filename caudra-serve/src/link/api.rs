@@ -21,7 +21,9 @@ use url::{Url, form_urlencoded};
 
 #[cfg(test)]
 use super::registry::node_id;
-use super::{LinkHub, NodeKind, Removal, hub_accounts, hub_assignments, hub_endpoints, memory_api};
+use super::{
+    LinkHub, NodeKind, Removal, hub_accounts, hub_assignments, hub_endpoints, hub_mcp, memory_api,
+};
 use crate::Peer;
 use crate::access::Scope;
 use crate::auth::Principal;
@@ -178,6 +180,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .merge(hub_accounts::routes())
         .merge(hub_endpoints::routes())
         .merge(hub_assignments::routes())
+        .merge(hub_mcp::routes())
 }
 
 pub(super) fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {

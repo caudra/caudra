@@ -15,6 +15,7 @@ mod hub_accounts;
 mod hub_assignments;
 mod hub_endpoints;
 mod hub_leases;
+mod hub_mcp;
 mod hub_providers;
 mod lease_work;
 mod limits;
@@ -53,9 +54,9 @@ use std::time::{Duration, Instant};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    Inventory, InventorySession, LeaseOutcome, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS,
-    MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
-    StatusActivity, StatusShell, StatusSubagent,
+    Inventory, InventorySession, LeaseOutcome, LeaseResource, MAX_DIRECT_CANDIDATES,
+    MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message, PUNCH_FEATURE, Policy, ProcessKind, PunchKey,
+    QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::{INVITATION_TTL, Invitations};
@@ -119,7 +120,7 @@ pub use headless::{
 };
 #[cfg(test)]
 use hub_accounts::Pause;
-use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading};
+use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading, Refusals};
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
@@ -823,8 +824,11 @@ impl LinkHub {
                 Ok(Ok(lending)) if told.as_ref() != Some(&lending) => {
                     let before = told.take().unwrap_or_default();
                     let messages = lending_changes(&before, &lending);
-                    if lending.providers.is_empty() && lending.endpoints.is_empty() {
-                        self.hub_accounts.note_refused(id, Vec::new(), Vec::new());
+                    if lending.providers.is_empty()
+                        && lending.endpoints.is_empty()
+                        && lending.mcp.is_empty()
+                    {
+                        self.hub_accounts.note_refused(id, Refusals::default());
                     }
                     for message in messages {
                         if let Err(error) = link.link.control().send(message) {
@@ -1113,9 +1117,9 @@ impl LinkHub {
     }
 
     /// Takes node `id`'s memory memberships and every hub account, custom
-    /// provider, and model endpoint it was given off it, which withdraws
-    /// each lease, once the node was revoked or removed. Tries both, and
-    /// fails when either did.
+    /// provider, model endpoint, and MCP server it was given off it, which
+    /// withdraws each lease, once the node was revoked or removed. Tries
+    /// both, and fails when either did.
     fn take_back(&self, id: &str) -> Result<(), LinkError> {
         let memory = self.drop_memory_node(id);
         let accounts = self.hub_accounts.forget(id);
@@ -1545,6 +1549,7 @@ impl LinkHub {
                 }
                 Ok(Message::LeaseRequest {
                     request,
+                    resource,
                     provider,
                     account,
                     rejected,
@@ -1566,6 +1571,9 @@ impl LinkHub {
                     tokio::spawn(async move {
                         let _in_flight = in_flight;
                         let outcome = blocking(move || {
+                            if resource == LeaseResource::McpServer {
+                                return hub_mcp::lend(&node, &account);
+                            }
                             hub_accounts::lend(
                                 &links,
                                 &node,
@@ -1585,8 +1593,19 @@ impl LinkHub {
                     });
                     Ok(())
                 }
-                Ok(Message::HubProvidersRefused { refused, endpoints }) => {
-                    self.hub_accounts.note_refused(id, refused, endpoints);
+                Ok(Message::HubProvidersRefused {
+                    refused,
+                    endpoints,
+                    mcp,
+                }) => {
+                    self.hub_accounts.note_refused(
+                        id,
+                        Refusals {
+                            providers: refused,
+                            endpoints,
+                            mcp,
+                        },
+                    );
                     Ok(())
                 }
                 Ok(Message::QuotaReading {
@@ -2100,17 +2119,23 @@ fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
     });
     accounts
         .chain(endpoints)
-        .map(|(provider, account)| Message::LeaseRevoked { provider, account })
+        .map(|(provider, account)| Message::LeaseRevoked {
+            resource: LeaseResource::Account,
+            provider,
+            account,
+        })
         .chain(
             (before.accounts != after.accounts
                 || before.tenure != after.tenure
                 || before.providers != after.providers
-                || before.endpoints != after.endpoints)
+                || before.endpoints != after.endpoints
+                || before.mcp != after.mcp)
                 .then(|| Message::HubAccounts {
                     tenure: after.tenure.clone(),
                     accounts: after.accounts.clone(),
                     providers: after.providers.clone(),
                     endpoints: after.endpoints.clone(),
+                    mcp: after.mcp.clone(),
                 }),
         )
         .collect()

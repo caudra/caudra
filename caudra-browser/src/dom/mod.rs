@@ -280,6 +280,9 @@ pub async fn run(
         devtools: dom.browser.devtools(),
     });
     dom.send_tabs();
+    for download in dom.browser.viewer_downloads(&dom.view.project) {
+        dom.send(&download);
+    }
     let mut regions = time::interval(REGION_INTERVAL);
     regions.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {

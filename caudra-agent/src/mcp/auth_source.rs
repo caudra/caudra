@@ -52,3 +52,19 @@ pub enum AuthSource {
     /// `Authorization` header refuses the server.
     Lent(Arc<dyn TokenLender>),
 }
+
+const NO_SIGN_IN: &str = "the hub lends this server without a sign-in";
+
+/// The lender of a server the hub lends without a sign-in: it sends no
+/// token, and a 401 leaves the server refused.
+pub struct NoSignIn;
+
+impl TokenLender for NoSignIn {
+    fn current(&self) -> Option<AccessToken> {
+        None
+    }
+
+    fn renew(&self, _rejected: Option<&AccessToken>) -> Result<AccessToken, LentRefusal> {
+        Err(LentRefusal(NO_SIGN_IN.into()))
+    }
+}

@@ -117,6 +117,17 @@ pub const HTTP_FIELDS: &[ConfigField] = &[
         secret: true,
         ..ConfigField::SHARED
     },
+    ConfigField {
+        name: "allow_private",
+        ty: "bool",
+        default: ConfigValue::Bool(false),
+        min: None,
+        max: None,
+        env: None,
+        choices: &[],
+        description: "HTTP servers on a hub: let the nodes the hub lends this server to reach it over plain HTTP or at a loopback, private, or link-local address. Sessions on the hub itself ignore it",
+        ..ConfigField::SHARED
+    },
 ];
 
 pub const OAUTH_FIELDS: &[ConfigField] = &[

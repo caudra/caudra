@@ -11,7 +11,7 @@ use futures::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io,
     pin::Pin,
     sync::{
@@ -38,16 +38,17 @@ use crate::{
     WIRE_VERSION,
     clock::{Clock, SystemClock},
     control::{
-        Counter, HUB_ENDPOINT_VERSION, HUB_PROVIDER_VERSION, Heartbeat, Hello, Holder, HubAccount,
-        HubAccountKind, HubEndpoint, HubProvider, Inventory, InventorySession, LIVENESS_TIMEOUT,
-        LOCAL_CONTROL_SERVICE, LeaseGrant, LeaseOutcome, LeasedSecret, MAX_HUB_MODEL_ID_CHARS,
+        Counter, HUB_ENDPOINT_VERSION, HUB_MCP_VERSION, HUB_PROVIDER_VERSION, Heartbeat, Hello,
+        Holder, HubAccount, HubAccountKind, HubEndpoint, HubMcpAuth, HubMcpServer, HubProvider,
+        Inventory, InventorySession, LIVENESS_TIMEOUT, LOCAL_CONTROL_SERVICE, LeaseGrant,
+        LeaseOutcome, LeaseResource, LeasedSecret, MAX_HUB_MCP_TIMEOUT_MS, MAX_HUB_MODEL_ID_CHARS,
         MAX_HUB_PROVIDER_MODELS, MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS,
         MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, ModelClass, MoveOutcome,
         MoveWhen, NodeLabel, PING_INTERVAL, Policy, ProcessKind, QuotaWindowReading,
-        REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME, REFUSED_MODELS,
-        REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN, REFUSED_VERSION,
-        RefusedEndpoint, RefusedProvider, StatusActivity, StatusShell, StatusSubagent, read_json,
-        write_json,
+        REFUSED_BASE_URL, REFUSED_DEFINITION, REFUSED_ENDPOINT_NAME, REFUSED_MCP_NAME,
+        REFUSED_MODELS, REFUSED_NAME_TAKEN, REFUSED_PROTOCOL, REFUSED_SLUG, REFUSED_TAKEN,
+        REFUSED_VERSION, RefusedEndpoint, RefusedMcpServer, RefusedProvider, StatusActivity,
+        StatusShell, StatusSubagent, read_json, write_json,
     },
     handshake::{CLOSE_DEADLINE, HANDSHAKE_DEADLINE},
     identity::{Encoded, Locator, random_id},
@@ -118,6 +119,11 @@ const DEFINED_PROTOCOL: &str = "openai";
 const DEFINED_BASE_URL: &str = "https://ninfer.example.com/v1";
 const DEFINED_MODEL: &str = "ninfer-large";
 const LENT_ENDPOINT: &str = "tunnel";
+const LENT_MCP: &str = "issues";
+const LENT_MCP_URL: &str = "https://mcp.example.com/mcp";
+const LENT_MCP_TIMEOUT_MS: u64 = 30_000;
+const UNKNOWN_MCP_FIELD: &str = "headers";
+const LEASED_HEADER: &str = "X-Api-Key";
 const LENT_PROTOCOL: &str = "openai";
 /// Well inside the close deadline, which the manual clock never reaches.
 const BEFORE_THE_CLOSE_DEADLINE: Duration = HANDSHAKE_DEADLINE.checked_div(2).unwrap();
@@ -1368,6 +1374,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                 }],
                 providers: Vec::new(),
                 endpoints: Vec::new(),
+                mcp: Vec::new(),
             },
             "hub_accounts",
         ),
@@ -1381,6 +1388,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                 }],
                 providers: vec![defined_provider()],
                 endpoints: vec![lent_endpoint()],
+                mcp: vec![lent_mcp()],
             },
             "hub_accounts",
         ),
@@ -1395,12 +1403,17 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
                     name: LENT_ENDPOINT.into(),
                     code: REFUSED_NAME_TAKEN.into(),
                 }],
+                mcp: vec![RefusedMcpServer {
+                    name: LENT_MCP.into(),
+                    code: REFUSED_NAME_TAKEN.into(),
+                }],
             },
             "hub_providers_refused",
         ),
         (
             Message::LeaseRequest {
                 request: request.clone(),
+                resource: LeaseResource::Account,
                 provider: ModelClass::Decisions.as_str().into(),
                 account: LENT_ENDPOINT.into(),
                 rejected: None,
@@ -1411,6 +1424,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         (
             Message::LeaseRequest {
                 request: request.clone(),
+                resource: LeaseResource::Account,
                 provider: LEASED_PROVIDER.into(),
                 account: LEASED_ACCOUNT.into(),
                 rejected: Some(LeasedSecret::new(LEASED_ACCESS)),
@@ -1434,11 +1448,34 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         ),
         (
             Message::Lease {
-                request,
+                request: request.clone(),
                 outcome: LeaseOutcome::Granted {
                     grant: LeaseGrant::ApiKey {
                         key: LeasedSecret::new(LEASED_KEY),
                         host: None,
+                    },
+                    tenure: tenure.clone(),
+                },
+            },
+            "lease",
+        ),
+        (
+            Message::LeaseRequest {
+                request: request.clone(),
+                resource: LeaseResource::McpServer,
+                provider: String::new(),
+                account: LENT_MCP.into(),
+                rejected: None,
+                definition: Some(lent_mcp().digest()),
+            },
+            "lease_request",
+        ),
+        (
+            Message::Lease {
+                request,
+                outcome: LeaseOutcome::Granted {
+                    grant: LeaseGrant::Headers {
+                        headers: [(LEASED_HEADER.to_owned(), LeasedSecret::new(LEASED_KEY))].into(),
                     },
                     tenure,
                 },
@@ -1447,6 +1484,7 @@ fn hub_account_messages() -> Vec<(Message, &'static str)> {
         ),
         (
             Message::LeaseRevoked {
+                resource: LeaseResource::Account,
                 provider: LEASED_PROVIDER.into(),
                 account: LEASED_ACCOUNT.into(),
             },
@@ -1575,6 +1613,66 @@ fn a_hub_endpoint_digest_moves_with_its_definition(change: fn(&mut HubEndpoint))
 
     assert_eq!(lent_endpoint().digest(), lent_endpoint().digest());
     assert_ne!(changed.digest(), lent_endpoint().digest());
+}
+
+fn lent_mcp() -> HubMcpServer {
+    HubMcpServer {
+        version: HUB_MCP_VERSION,
+        name: LENT_MCP.into(),
+        url: LENT_MCP_URL.into(),
+        timeout: LENT_MCP_TIMEOUT_MS,
+        auth: HubMcpAuth::None,
+        allow_private: false,
+        unknown: BTreeMap::new(),
+    }
+}
+
+#[test_case(|_| {}, None ; "within_bounds")]
+#[test_case(|lent| lent.version += 1, Some(REFUSED_VERSION) ; "newer_shape")]
+#[test_case(|lent| lent.name = "is sues".into(), Some(REFUSED_MCP_NAME) ; "space_in_name")]
+#[test_case(|lent| lent.name = String::new(), Some(REFUSED_MCP_NAME) ; "empty_name")]
+#[test_case(|lent| lent.url = "file:///etc/passwd".into(), Some(REFUSED_BASE_URL) ; "file_url")]
+#[test_case(|lent| lent.url = "https://user:sk@mcp.example.com/mcp".into(), Some(REFUSED_BASE_URL) ; "credentials_in_url")]
+#[test_case(|lent| lent.url = format!("{LENT_MCP_URL}?key=sk"), Some(REFUSED_BASE_URL) ; "query_in_url")]
+#[test_case(|lent| lent.url = format!("{LENT_MCP_URL}#sk"), Some(REFUSED_BASE_URL) ; "fragment_in_url")]
+#[test_case(|lent| lent.url = format!("{LENT_MCP_URL}/{}", "v".repeat(MAX_HUB_PROVIDER_URL_CHARS)), Some(REFUSED_BASE_URL) ; "long_url")]
+#[test_case(|lent| lent.timeout = 0, Some(REFUSED_DEFINITION) ; "no_timeout")]
+#[test_case(|lent| lent.timeout = MAX_HUB_MCP_TIMEOUT_MS + 1, Some(REFUSED_DEFINITION) ; "long_timeout")]
+#[test_case(|lent| drop(lent.unknown.insert(UNKNOWN_MCP_FIELD.into(), Value::Bool(true))), Some(REFUSED_DEFINITION) ; "unknown_field")]
+fn a_node_takes_a_hub_mcp_server_only_within_bounds(
+    change: fn(&mut HubMcpServer),
+    expected: Option<&str>,
+) {
+    let mut lent = lent_mcp();
+    change(&mut lent);
+
+    assert_eq!(lent.problem(), expected);
+}
+
+/// A field this build does not read survives decoding, so the node
+/// refuses the definition instead of running what it half read.
+#[test]
+fn a_hub_mcp_server_keeps_a_field_it_does_not_read() {
+    let mut encoded = serde_json::to_value(lent_mcp()).unwrap();
+    encoded[UNKNOWN_MCP_FIELD] = Value::Bool(true);
+
+    let decoded: HubMcpServer = serde_json::from_value(encoded).unwrap();
+
+    assert_eq!(decoded.problem(), Some(REFUSED_DEFINITION));
+}
+
+/// A lent MCP server's digest moves with each field a node sends with, so
+/// a lease named by it never goes to another address.
+#[test_case(|lent| lent.url = format!("{LENT_MCP_URL}/moved") ; "url")]
+#[test_case(|lent| lent.timeout += 1 ; "timeout")]
+#[test_case(|lent| lent.auth = HubMcpAuth::Oauth ; "auth")]
+#[test_case(|lent| lent.allow_private = true ; "allow_private")]
+fn a_hub_mcp_server_digest_moves_with_its_definition(change: fn(&mut HubMcpServer)) {
+    let mut changed = lent_mcp();
+    change(&mut changed);
+
+    assert_eq!(lent_mcp().digest(), lent_mcp().digest());
+    assert_ne!(changed.digest(), lent_mcp().digest());
 }
 
 #[test]

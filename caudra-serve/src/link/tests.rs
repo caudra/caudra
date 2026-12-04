@@ -2498,6 +2498,7 @@ mod headless;
 mod hub_accounts;
 mod hub_assignments;
 mod hub_endpoints;
+mod hub_mcp;
 mod limits;
 #[cfg(unix)]
 mod mail;

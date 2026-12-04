@@ -37,11 +37,11 @@ const STALE_REVISION: &str = "\"41\"";
 const REVISION_FIELD: &str = "revision";
 const RESULTS_FIELD: &str = "results";
 const NODES_FIELD: &str = "nodes";
-const ASSIGNED: &str = "assigned";
+pub(super) const ASSIGNED: &str = "assigned";
 const ALREADY_ASSIGNED: &str = "already_assigned";
-const REMOVED: &str = "removed";
+pub(super) const REMOVED: &str = "removed";
 const NOT_ASSIGNED: &str = "not_assigned";
-const REFUSED: &str = "refused";
+pub(super) const REFUSED: &str = "refused";
 const NOT_MANAGING: &str = "not_managing";
 const UNKNOWN_NODE: &str = "unknown_node";
 const UNKNOWN_ACCOUNT: &str = "unknown_account";
@@ -69,13 +69,13 @@ const REMOVAL_TEST: &str = "link::tests::hub_assignments::a_removal_reads_nothin
 const UNREADABLE_PROVIDERS: &str = "[providers.broken\n";
 const UNREADABLE_STORE: &str = "{";
 
-fn assignments(rig: &Rig) -> Reply {
+pub(super) fn assignments(rig: &Rig) -> Reply {
     let reply = rig.send(Method::GET, PATH, None);
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     reply
 }
 
-fn change(rig: &Rig, revision: Option<&str>, changes: Value) -> Reply {
+pub(super) fn change(rig: &Rig, revision: Option<&str>, changes: Value) -> Reply {
     rig.hub.send(Method::POST, PATH, |request| {
         let request = request
             .bearer_auth(&rig.token)
@@ -88,13 +88,13 @@ fn change(rig: &Rig, revision: Option<&str>, changes: Value) -> Reply {
 }
 
 /// Sends `changes` at the revision the hub's assignments are at now.
-fn change_now(rig: &Rig, changes: Value) -> Reply {
+pub(super) fn change_now(rig: &Rig, changes: Value) -> Reply {
     let reply = change(rig, Some(&etag(&assignments(rig))), changes);
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     reply
 }
 
-fn body(reply: &Reply) -> Value {
+pub(super) fn body(reply: &Reply) -> Value {
     serde_json::from_str(&reply.body).unwrap()
 }
 
@@ -107,7 +107,7 @@ fn revision(reply: &Reply) -> u64 {
 }
 
 /// Each node a change named, what it did there, and why it refused.
-fn outcomes(reply: &Reply) -> Vec<(String, String, Option<String>)> {
+pub(super) fn outcomes(reply: &Reply) -> Vec<(String, String, Option<String>)> {
     body(reply)[RESULTS_FIELD]
         .as_array()
         .unwrap()
@@ -122,7 +122,7 @@ fn outcomes(reply: &Reply) -> Vec<(String, String, Option<String>)> {
         .collect()
 }
 
-fn holding(reply: &Reply, node: &str) -> Value {
+pub(super) fn holding(reply: &Reply, node: &str) -> Value {
     body(reply)[NODES_FIELD]
         .as_array()
         .unwrap()
@@ -144,11 +144,15 @@ fn embedding(keyless: bool) -> Value {
     json!({ "kind": "endpoint", "class": EMBEDDINGS, "name": EMBEDDING, "keyless": keyless })
 }
 
-fn nodes(ids: &[&str]) -> Value {
+pub(super) fn nodes(ids: &[&str]) -> Value {
     ids.iter().map(|id| json!({ "node": id })).collect()
 }
 
-fn outcome(node: &str, outcome: &str, code: Option<&str>) -> (String, String, Option<String>) {
+pub(super) fn outcome(
+    node: &str,
+    outcome: &str,
+    code: Option<&str>,
+) -> (String, String, Option<String>) {
     (node.to_owned(), outcome.to_owned(), code.map(str::to_owned))
 }
 
@@ -454,6 +458,7 @@ fn a_change_the_hub_cannot_read_is_refused(changes: Value) {
 /// A change past a bound is refused whole, and the answer names the bound.
 #[test_case(json!([{ "resource": account(&"p".repeat(MAX_NAME_BYTES + 1), WORK), "add": nodes(&[NOBODY]) }]), TOO_LONG ; "a_long_provider")]
 #[test_case(json!([{ "resource": { "kind": "endpoint", "class": EMBEDDINGS, "name": "e".repeat(MAX_NAME_BYTES + 1) }, "remove": nodes(&[NOBODY]) }]), TOO_LONG ; "a_long_endpoint_name")]
+#[test_case(json!([{ "resource": { "kind": "mcp", "name": "m".repeat(MAX_NAME_BYTES + 1) }, "add": nodes(&[NOBODY]) }]), TOO_LONG ; "a_long_mcp_server_name")]
 #[test_case(json!([{ "resource": account(KEY_PROVIDER, SPARE), "remove": nodes(&[&"n".repeat(MAX_NAME_BYTES + 1)]) }]), TOO_LONG ; "a_long_node_id")]
 #[test_case(json!([{ "resource": account(KEY_PROVIDER, SPARE), "remove": (0..=MAX_TARGETS).map(|index| json!({ "node": index.to_string() })).collect::<Value>() }]), TOO_MANY_TARGETS ; "too_many_nodes")]
 fn a_change_past_a_bound_names_it(changes: Value, error: &str) {

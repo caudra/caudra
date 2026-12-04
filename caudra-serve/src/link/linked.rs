@@ -15,7 +15,7 @@ use futures_lite::io::{AsyncWriteExt, copy, split};
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use http::header::UPGRADE;
-use http::{HeaderValue, Method, StatusCode};
+use http::{HeaderValue, Method, StatusCode, Version};
 use hyper::body::Incoming;
 use hyper::client::conn::http1;
 use hyper::upgrade::OnUpgrade;
@@ -209,7 +209,7 @@ async fn exchange(
             .eq_ignore_ascii_case(websocket::WEBSOCKET.as_bytes())
     });
     let browser = websocket::upgrade_of(&mut request);
-    let response = match send(channel, request).await {
+    let response = match send(channel.compat(), request).await {
         Ok(response) => response,
         Err(error) => {
             tracing::debug!(%error, "a node did not answer a request");
@@ -230,8 +230,14 @@ async fn exchange(
     response
 }
 
-async fn send(channel: Channel, request: Request) -> hyper::Result<http::Response<Incoming>> {
-    let (mut sender, connection) = http1::handshake(TokioIo::new(channel.compat())).await?;
+/// Sends `request` as HTTP/1.1, the only version a link carries, whatever
+/// version the browser reached the hub with.
+async fn send(
+    io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    mut request: Request,
+) -> hyper::Result<http::Response<Incoming>> {
+    *request.version_mut() = Version::HTTP_11;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(io)).await?;
     tokio::spawn(async move {
         if let Err(error) = connection.with_upgrades().await {
             tracing::debug!(%error, "a request's connection to a node ended with an error");
@@ -356,27 +362,77 @@ fn refused(code: &CloseCode) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
+    use axum::body::Body;
+    use axum::extract::Request;
     use caudra_link::{CloseCode, LinkError};
     use futures_util::{SinkExt, StreamExt};
+    use http::{Response, StatusCode, Version};
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
     use test_case::test_case;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, duplex};
     use tokio::runtime::Builder;
+    use tokio::sync::mpsc;
     use tokio::time::timeout;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 
-    use super::{SOCKET_LIMITS, relay_websocket};
+    use super::{SOCKET_LIMITS, relay_websocket, send};
 
     const PIPE_BYTES: usize = 4096;
+    const NODE_PATH: &str = "/api/sessions";
+    const NODE_STATUS: StatusCode = StatusCode::OK;
     const LARGE_FRAME_BYTES: usize = SOCKET_LIMITS.max_frame_bytes + 1;
     const FRAME_BYTE: u8 = b'x';
     const POLICY_CODE: u16 = 1008;
     const OFF_REASON: &str = "linking turned off in the TUI";
+
+    /// A browser's HTTP/2 or HTTP/3 request reaches a node as the HTTP/1.1
+    /// one the link carries.
+    #[test_case(Version::HTTP_2; "http2")]
+    #[test_case(Version::HTTP_3; "http3")]
+    fn request_crosses_a_link_as_http_1_1(version: Version) {
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (hub, node) = duplex(PIPE_BYTES);
+                let (seen, mut versions) = mpsc::unbounded_channel();
+                let serving = tokio::spawn(http1::Builder::new().serve_connection(
+                    TokioIo::new(node),
+                    service_fn(move |request: Request<Incoming>| {
+                        let _ = seen.send(request.version());
+                        async {
+                            let mut response = Response::new(Body::empty());
+                            *response.status_mut() = NODE_STATUS;
+                            Ok::<_, Infallible>(response)
+                        }
+                    }),
+                ));
+                let request = Request::get(NODE_PATH)
+                    .version(version)
+                    .body(Body::empty())
+                    .unwrap();
+
+                let response = timeout(SOCKET_LIMITS.send_timeout, send(hub, request))
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                assert_eq!(response.status(), NODE_STATUS);
+                assert_eq!(versions.recv().await, Some(Version::HTTP_11));
+                serving.abort();
+            });
+    }
 
     #[test_case(true; "to_browser")]
     #[test_case(false; "to_node")]

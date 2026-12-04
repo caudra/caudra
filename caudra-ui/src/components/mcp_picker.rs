@@ -526,6 +526,7 @@ fn source_name(source: McpConfigSource) -> &'static str {
         McpConfigSource::Global => "global",
         McpConfigSource::Project => "project",
         McpConfigSource::Runtime => "runtime",
+        McpConfigSource::Hub => "hub",
     }
 }
 

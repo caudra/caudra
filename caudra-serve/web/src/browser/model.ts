@@ -1,5 +1,5 @@
 import type { Project } from "@/projects/api"
-import type { BrowserStatus, InstallProgress } from "@/browser/schema"
+import type { BrowserStatus, InstallProgress, ServerMessage } from "@/browser/schema"
 import { within } from "@/lib/paths"
 
 export const INCOGNITO = "Incognito"
@@ -29,6 +29,22 @@ export function selectedProject(
       .sort((a, b) => b.root.length - a.root.length)[0] ??
     null
   )
+}
+
+type DownloadMessage = Extract<ServerMessage, { type: "download" }>
+/** A download of the project, with where a finished one lies on the server. */
+export type BrowserDownload = DownloadMessage["download"] & { path?: string }
+const MAX_DOWNLOADS = 30
+
+/** The downloads once `message` arrives, newest last, and whether it finished one the list showed
+ * under way. A download the server deleted leaves the list. */
+export function receivedDownload(items: BrowserDownload[], { download, path }: DownloadMessage) {
+  const before = items.find((item) => item.guid === download.guid)
+  const others = items.filter((item) => item.guid !== download.guid)
+  return {
+    items: download.state === "deleted" ? others : [...others, { ...download, path }].slice(-MAX_DOWNLOADS),
+    finished: before?.state === "inProgress" && download.state === "completed",
+  }
 }
 
 /** The toolbar's short count of the requests the filter lists blocked on the shown page. */

@@ -1,5 +1,5 @@
-//! `/api/hub-assignments`: which of the hub's accounts and model endpoints
-//! every paired node may use, read and changed for many nodes at once. A
+//! `/api/hub-assignments`: which of the hub's accounts, model endpoints,
+//! and MCP servers every paired node may use, read and changed for many nodes at once. A
 //! change adds one resource to some nodes and takes it off others, all in
 //! one save of [`super::hub_accounts::HubAccountsStore`] at the revision the
 //! client read, and answers what it did for each node. A node the hub
@@ -13,8 +13,10 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use caudra_link::LinkError;
-use caudra_link::control::{RefusedEndpoint, RefusedProvider};
+use caudra_link::control::{
+    MAX_HUB_MCP_SERVERS, RefusedEndpoint, RefusedMcpServer, RefusedProvider,
+};
+use caudra_link::{Acting, LinkError};
 use caudra_providers::accounts::hub::vault;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,7 @@ use super::hub_accounts::{
     unreadable,
 };
 use super::hub_endpoints::{EndpointAssignment, EndpointExports};
+use super::hub_mcp::{McpAssignment, McpExports, McpHeld, UNKNOWN_MCP_KIND};
 use super::hub_providers::Exports;
 use super::{LinkHub, blocking};
 use crate::auth::Principal;
@@ -39,7 +42,8 @@ pub(crate) const HUB_ASSIGNMENTS_PATH: &str = "/api/hub-assignments";
 pub(crate) const NODE_REFUSED_KIND: &str = "node_refused";
 const MAX_CHANGES: usize = 64;
 pub(crate) const MAX_TARGETS: usize = 4096;
-/// The longest node id, provider, or model endpoint name a change names.
+/// The longest node id, provider, model endpoint, or MCP server name a
+/// change names.
 pub(crate) const MAX_NAME_BYTES: usize = 128;
 const REVISION_REQUIRED: &str = "Send the ETag the assignments were read with in If-Match";
 const STALE: &str =
@@ -47,18 +51,20 @@ const STALE: &str =
 const INVALID_BODY: &str = "Send {\"changes\": [{\"resource\": {\"kind\": \"account\", ...}, \"add\": [{\"node\": ...}], \"remove\": [...]}]}, each resource once, each node once per change, at most 64 changes";
 pub(crate) const TOO_MANY_TARGETS: &str = "One save names at most 4,096 nodes across its changes";
 pub(crate) const TOO_LONG: &str =
-    "A node id, provider, or model endpoint name in a change is at most 128 bytes";
+    "A node id, provider, model endpoint, or MCP server name in a change is at most 128 bytes";
 const INVALID_BODY_KIND: &str = "invalid_body";
 
 /// One of the hub's resources a node may be given: an account, or a
 /// custom provider's keyless definition, by the same name a node's list
-/// gives it, or a model endpoint. `keyless` is explicit in both, so adding a
-/// resource never turns a keyless assignment into a keyed one.
+/// gives it, a model endpoint, or a remote MCP server. `keyless` is
+/// explicit in each, so adding a resource never turns a keyless assignment
+/// into a keyed one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Resource {
     Account(Assignment),
     Endpoint(EndpointAssignment),
+    Mcp(McpAssignment),
 }
 
 impl Resource {
@@ -72,6 +78,11 @@ impl Resource {
                 .iter()
                 .find(|given| same_endpoint(given, endpoint))
                 .map(|given| given.keyless),
+            Self::Mcp(server) => held
+                .mcp
+                .iter()
+                .find(|given| given.name == server.name)
+                .map(|given| given.keyless),
         }
     }
 
@@ -81,6 +92,7 @@ impl Resource {
         match (self, other) {
             (Self::Account(account), Self::Account(other)) => account == other,
             (Self::Endpoint(endpoint), Self::Endpoint(other)) => same_endpoint(endpoint, other),
+            (Self::Mcp(server), Self::Mcp(other)) => server.name == other.name,
             _ => false,
         }
     }
@@ -89,13 +101,20 @@ impl Resource {
         match self {
             Self::Account(account) => account.provider.len() > MAX_NAME_BYTES,
             Self::Endpoint(endpoint) => endpoint.name.len() > MAX_NAME_BYTES,
+            Self::Mcp(server) => server.name.len() > MAX_NAME_BYTES,
         }
     }
 
-    fn give(&self, held: &mut Held) {
+    /// Gives it to `held`, as `by` asked.
+    fn give(&self, held: &mut Held, by: Option<&Acting>) {
         match self {
             Self::Account(account) => held.accounts.push(account.clone()),
             Self::Endpoint(endpoint) => held.endpoints.push(endpoint.clone()),
+            Self::Mcp(server) => held.mcp.push(McpHeld {
+                name: server.name.clone(),
+                keyless: server.keyless,
+                by: by.cloned(),
+            }),
         }
     }
 
@@ -108,6 +127,7 @@ impl Resource {
             Self::Endpoint(endpoint) => held
                 .endpoints
                 .retain(|given| !same_endpoint(given, endpoint)),
+            Self::Mcp(server) => held.mcp.retain(|given| given.name != server.name),
         }
         Some(keyless)
     }
@@ -124,6 +144,11 @@ impl Resource {
                 .endpoints
                 .iter()
                 .find(|refusal| refusal.class == endpoint.class && refusal.name == endpoint.name)
+                .map(|refusal| refusal.code.as_str()),
+            Self::Mcp(server) => refusals
+                .mcp
+                .iter()
+                .find(|refusal| refusal.name == server.name)
                 .map(|refusal| refusal.code.as_str()),
         }
     }
@@ -254,12 +279,16 @@ pub(crate) struct NodeHolding {
     pub managed: bool,
     pub accounts: Vec<Assignment>,
     pub endpoints: Vec<EndpointAssignment>,
-    /// The hub's custom providers and model endpoints the node last
-    /// refused.
+    /// The hub's MCP servers it holds, with who gave each.
+    pub mcp: Vec<McpHeld>,
+    /// The hub's custom providers, model endpoints, and MCP servers the
+    /// node last refused.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<RefusedProvider>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused_endpoints: Vec<RefusedEndpoint>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused_mcp: Vec<RefusedMcpServer>,
 }
 
 #[derive(Debug, Serialize)]
@@ -280,6 +309,9 @@ struct Known<'a> {
     refusals: BTreeMap<String, Refusals>,
     exports: &'a Exports,
     endpoints: &'a EndpointExports,
+    mcp: &'a McpExports,
+    /// Who asked for the change.
+    by: Option<Acting>,
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
@@ -325,12 +357,23 @@ async fn change(
         blocking(move || {
             let _turn = links.granting();
             let tenures = tenures(&links)?;
-            let (exports, endpoints) = if request.adds() {
-                (Exports::read()?, EndpointExports::read(&links.store)?)
+            let (exports, endpoints, mcp) = if request.adds() {
+                (
+                    Exports::read()?,
+                    EndpointExports::read(&links.store)?,
+                    McpExports::read(&links.store)?,
+                )
             } else {
-                (Exports::default(), EndpointExports::default())
+                Default::default()
             };
-            let known = known(&links, &request, &exports, &endpoints)?;
+            let known = known(
+                &links,
+                &request,
+                &exports,
+                &endpoints,
+                &mcp,
+                principal.acting(),
+            )?;
             #[cfg(test)]
             links.hub_accounts.paused(Pause::Checked);
             let mut results = Vec::new();
@@ -368,6 +411,7 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
             let Held {
                 accounts,
                 endpoints,
+                mcp,
             } = held.remove(&node.id).unwrap_or_default();
             let refusals = links.hub_accounts.refused(&node.id);
             NodeHolding {
@@ -375,8 +419,10 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
                 managed: tenures.contains_key(&node.id),
                 accounts,
                 endpoints,
+                mcp,
                 refused: refusals.providers,
                 refused_endpoints: refusals.endpoints,
+                refused_mcp: refusals.mcp,
                 node: node.id,
             }
         })
@@ -396,6 +442,8 @@ fn known<'a>(
     request: &ChangeRequest,
     exports: &'a Exports,
     endpoints: &'a EndpointExports,
+    mcp: &'a McpExports,
+    by: Option<Acting>,
 ) -> Result<Known<'a>, Failure> {
     let changes = &request.changes;
     let stored = if request.adds() {
@@ -431,6 +479,17 @@ fn known<'a>(
                     }
                     Some(Ok(_)) => None,
                 },
+                Resource::Mcp(wanted) => match mcp.offered(&wanted.name) {
+                    None => Some(Refusal::of(UNKNOWN_MCP_KIND)),
+                    Some(Err(reason)) => Some(Refusal {
+                        code: NOT_LEASABLE_KIND,
+                        reason: Some(reason.to_owned()),
+                    }),
+                    Some(Ok(keyless)) if keyless != wanted.keyless => {
+                        Some(Refusal::of(UNKNOWN_MCP_KIND))
+                    }
+                    Some(Ok(_)) => None,
+                },
             };
             refusal.map(|refusal| (change.resource.clone(), refusal))
         })
@@ -456,6 +515,8 @@ fn known<'a>(
             .collect(),
         exports,
         endpoints,
+        mcp,
+        by,
     })
 }
 
@@ -519,12 +580,15 @@ fn add(
             reason: Some(code.to_owned()),
         });
     }
-    resource.give(holding);
-    if !fits(
-        &holding.accounts,
-        known.exports,
-        known.endpoints.lendable_all(&holding.endpoints),
-    ) {
+    resource.give(holding, known.by.as_ref());
+    if holding.mcp.len() > MAX_HUB_MCP_SERVERS
+        || !fits(
+            &holding.accounts,
+            known.exports,
+            known.endpoints.lendable_all(&holding.endpoints),
+            known.mcp.lendable_all(&holding.mcp),
+        )
+    {
         resource.take(holding);
         return Err(Refusal::of(TOO_MANY_KIND));
     }
@@ -577,6 +641,14 @@ fn audit(principal: &Principal, results: &[NodeOutcome]) {
                 keyless = result.keyless,
                 change,
                 "changed which hub model endpoints a node may use"
+            ),
+            Resource::Mcp(server) => tracing::info!(
+                ?acting,
+                node = %result.node,
+                server = %server.name,
+                keyless = result.keyless,
+                change,
+                "changed which hub MCP servers a node may use"
             ),
         }
     }

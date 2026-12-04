@@ -87,6 +87,7 @@ pub fn home_assistant() -> Server {
             url: format!("{url}{HOME_ASSISTANT_MCP_PATH}"),
             headers: HashMap::from([(AUTHORIZATION.to_owned(), format!("Bearer {token}"))]),
             oauth: None,
+            allow_private: false,
         }),
     }
 }

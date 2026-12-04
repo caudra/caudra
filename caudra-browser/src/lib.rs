@@ -30,6 +30,7 @@ pub mod profile;
 pub mod render;
 pub mod sandbox;
 pub mod screenshot;
+mod shown;
 pub mod supervisor;
 pub mod tabs;
 pub mod viewer;

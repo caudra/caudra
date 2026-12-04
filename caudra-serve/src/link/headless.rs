@@ -12,6 +12,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use caudra_agent::mcp::McpCommand;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
 use caudra_config::LinkService;
@@ -30,6 +31,7 @@ use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use jiff::Timestamp;
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -611,6 +613,11 @@ impl LinkedProcess {
                 .map(|host| Arc::new(host) as Arc<dyn Releases>),
         };
         install_hub_credentials(Arc::clone(store.hub_leases()) as Arc<dyn HubCredentials>);
+        runtime.spawn(reread_lent_mcp(
+            store.hub_leases().mcp_changes(),
+            Arc::clone(&acp),
+            stop.clone(),
+        ));
         let dialer = Arc::new(Dialer {
             hello: Hello {
                 label: label.or_else(host_label),
@@ -836,6 +843,32 @@ pub(crate) fn machine_name() -> Option<String> {
 /// This machine's host name as a node's name, unless it makes no valid one.
 pub(crate) fn host_label() -> Option<NodeLabel> {
     machine_name()?.parse().ok()
+}
+
+/// Tells every running session to read its MCP servers again each time the
+/// servers the managing hub lends change, until `stop`.
+pub(super) async fn reread_lent_mcp(
+    mut changes: watch::Receiver<()>,
+    host: Arc<dyn AcpConnector>,
+    stop: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() {
+                return;
+            },
+            () = stop.cancelled() => return,
+        }
+        let sets = host.mcp_servers().await;
+        let told = sets
+            .iter()
+            .filter(|set| set.handle.send(McpCommand::Reread))
+            .count();
+        tracing::info!(
+            server_sets = told,
+            "told running sessions to read the MCP servers the hub lends again"
+        );
+    }
 }
 
 /// Waits for every dial to end, printing how each hub's ended, and stops

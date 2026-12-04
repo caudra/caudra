@@ -60,6 +60,7 @@ oauth = { client_id = "acme-client", client_secret = "s3cret", callback_port = 3
 | `url` | string | required | - | - | HTTP servers: the server URL. It must start with `http://` or `https://` |
 | `headers` | table | `{}` | - | - | HTTP servers: headers sent with every request, such as `{ Authorization = "Bearer {env:GITHUB_TOKEN}" }`. In the global file, `{env:NAME}` reads a value from your environment and `{file:PATH}` reads a file. Other values are stored as plain text |
 | `oauth` | table | unset | - | - | HTTP servers: a static OAuth client, for a server Caudra cannot get a client from on its own |
+| `allow_private` | bool | `false` | - | - | HTTP servers on a hub: let the nodes the hub lends this server to reach it over plain HTTP or at a loopback, private, or link-local address. Sessions on the hub itself ignore it |
 
 `caudra config example mcp` prints every `mcp.toml` key with its default, all commented out. [Reference configs](/docs/reference-configs/#mcp-toml) shows the same text.
 
