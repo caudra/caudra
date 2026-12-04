@@ -141,6 +141,8 @@ const TOO_LARGE_KIND: &str = "too_large";
 const INVALID_URL: &str = "Send an http or https address with a host, and without a user name, password, query or fragment. A secret the address must carry goes in a reference the node writes";
 const COMMAND_REQUIRED: &str =
     "Enter the command again. Only a server that runs one keeps its saved command";
+const URL_REQUIRED: &str =
+    "Enter the address again. Only a server with a url keeps its saved address";
 const REFERENCE_REFUSED: &str = "An {env:} or {file:} reference reads the node's environment or files, so only the node writes a new one. Enter the value itself, or edit mcp.toml on the node";
 const REFERENCE_REFUSED_KIND: &str = "reference_refused";
 const SECRET_REQUIRED_KIND: &str = "secret_required";
@@ -347,8 +349,8 @@ enum Trust {
 
 /// A server as a form sends it. Never printed: it may hold secrets. A value
 /// sent as `null` or blank keeps the one saved, only while the command or
-/// URL it goes to stays, and a command sent as `null` keeps the saved one.
-/// `enabled` and `timeout` left out keep what is saved.
+/// URL it goes to stays, and a command or URL sent as `null` keeps the saved
+/// one as written. `enabled` and `timeout` left out keep what is saved.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Draft {
@@ -360,8 +362,8 @@ struct Draft {
     command: Option<Option<Vec<String>>>,
     #[serde(default)]
     environment: BTreeMap<String, Option<String>>,
-    #[serde(default)]
-    url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    url: Option<Option<String>>,
     #[serde(default)]
     headers: BTreeMap<String, Option<String>>,
     #[serde(default)]
@@ -461,6 +463,7 @@ enum Refusal {
     NoConfigDirectory,
     Invalid(String),
     CommandRequired,
+    UrlRequired,
     TooLarge,
     ReferenceRefused,
     SecretRequired {
@@ -1119,8 +1122,9 @@ impl Draft {
             command.len() > MAX_COMMAND_PARTS || command.iter().any(|part| long(part))
         }) || self
             .url
-            .as_ref()
-            .is_some_and(|url| url.len() > MAX_URL_BYTES)
+            .iter()
+            .flatten()
+            .any(|url| url.len() > MAX_URL_BYTES)
             || long_map(&self.environment)
             || long_map(&self.headers)
             || self.oauth.as_ref().is_some_and(|oauth| {
@@ -1194,12 +1198,17 @@ fn resolve(
             if !environment.is_empty() {
                 return Err(Refusal::Invalid(ENVIRONMENT_FOR_STDIO.to_owned()));
             }
-            let url = url.trim().to_owned();
-            let saved = existing.and_then(|server| match &server.transport {
-                RawTransport::Http(http) => Some(http).filter(|http| http.url == url),
+            let saved_http = existing.and_then(|server| match &server.transport {
+                RawTransport::Http(http) => Some(http),
                 RawTransport::Stdio(_) => None,
             });
-            match (holds_reference(&url), saved) {
+            let kept = url.is_none();
+            let url = match url {
+                Some(url) => url.trim().to_owned(),
+                None => saved_http.ok_or(Refusal::UrlRequired)?.url.clone(),
+            };
+            let saved = saved_http.filter(|http| http.url == url);
+            match (kept || holds_reference(&url), saved) {
                 (true, None) => return Err(Refusal::ReferenceRefused),
                 (true, Some(_)) => {
                     destination(&saved_url().ok_or(Refusal::Reference)?, allow_http, false)?;
@@ -1825,6 +1834,11 @@ impl Refusal {
                 SECRET_REQUIRED_KIND,
                 COMMAND_REQUIRED,
             ),
+            Self::UrlRequired => fixed(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                SECRET_REQUIRED_KIND,
+                URL_REQUIRED,
+            ),
             Self::TooLarge => fixed(StatusCode::UNPROCESSABLE_ENTITY, TOO_LARGE_KIND, TOO_LARGE),
             Self::ReferenceRefused => fixed(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1990,8 +2004,8 @@ mod tests {
         McpSignIns, OMITTED, PARTLY_REMOVED_KIND, PLAIN_HTTP_KIND, RECONNECT_PATH, REDIRECT_KIND,
         REFERENCE_REFUSED_KIND, RETRY_KIND, Refusal, SECRET_REQUIRED_KIND, SERVER_CHANGED_KIND,
         SERVER_PATH, SIGN_IN_FAILED_KIND, SPENT_KIND, STATIC_AUTHORIZATION_KIND, TOO_MANY_KIND,
-        UNKNOWN_SERVER_KIND, UNKNOWN_SIGN_IN_KIND, URL_HAS_CREDENTIALS_KIND, WRITE_OPERATION,
-        command_summary, project_server,
+        UNKNOWN_SERVER_KIND, UNKNOWN_SIGN_IN_KIND, URL_HAS_CREDENTIALS_KIND, URL_REQUIRED,
+        WRITE_OPERATION, command_summary, project_server,
     };
     use crate::manage::settings::INVALID_KIND;
     use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
@@ -2015,6 +2029,7 @@ mod tests {
     const OTHER_COMMAND: &str = "other-server";
     const REMOTE_URL: &str = "https://mcp.example.com/mcp";
     const PLAIN_URL: &str = "http://mcp.example.com/mcp";
+    const KEPT_URL: &str = "https://mcp.example.com#part";
     const CLIENT_ID: &str = "static-client";
     const TOKEN_PATH: &str = "/token";
     const OK: &str = "200 OK";
@@ -2354,6 +2369,59 @@ mod tests {
         let node = Node::serving("");
 
         let reply = node.put(HTTP, json!({ "url": PLAIN_URL, "allow_http": allow_http }));
+
+        assert_eq!(reply.status, status, "{}", reply.body);
+        if !allow_http {
+            assert_eq!(kind(&reply), PLAIN_HTTP_KIND);
+        }
+    }
+
+    #[test_case(KEPT_URL ; "with_a_fragment_and_no_trailing_slash")]
+    #[test_case(&format!("{REMOTE_URL}?key={CANARY}") ; "with_a_query_the_page_never_sees")]
+    fn a_null_url_keeps_the_saved_one_as_written_with_its_headers(url: &str) {
+        let node = Node::serving(&format!(
+            "[mcp.{HTTP}]\nurl = \"{url}\"\nheaders = {{ X-Key = \"{CANARY}\" }}\n"
+        ));
+
+        let reply = node.put(
+            HTTP,
+            json!({ "url": null, "headers": { "X-Key": null }, "timeout": 5000 }),
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let written = node.file();
+        for kept in [&format!("url = \"{url}\""), CANARY, "timeout = 5000"] {
+            assert!(written.contains(kept), "{written}");
+        }
+    }
+
+    #[test_case("" ; "no_server")]
+    #[test_case(&stdio_server() ; "a_command_server")]
+    fn a_null_url_needs_a_saved_one(file: &str) {
+        let node = Node::serving(file);
+        let before = node.file();
+
+        let reply = node.put(STDIO, json!({ "url": null }));
+
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        assert!(reply.body.contains(URL_REQUIRED), "{}", reply.body);
+        assert_eq!(node.file(), before);
+    }
+
+    #[test_case(false, StatusCode::UNPROCESSABLE_ENTITY ; "without_consent")]
+    #[test_case(true, StatusCode::OK ; "with_consent")]
+    fn a_kept_plain_http_url_needs_consent(allow_http: bool, status: StatusCode) {
+        let node = Node::serving(&format!("[mcp.{HTTP}]\nurl = \"{PLAIN_URL}\"\n"));
+
+        let reply = node.put(
+            HTTP,
+            json!({ "url": null, "timeout": 5000, "allow_http": allow_http }),
+        );
 
         assert_eq!(reply.status, status, "{}", reply.body);
         if !allow_http {
@@ -2760,6 +2828,7 @@ mod tests {
             redirect_uri: None,
             token_endpoint: None,
             issuer: Some(issuer.to_owned()),
+            sign_in: None,
         };
         save_mcp_auth(node.storage(), &McpServerName::new(name).unwrap(), &data).unwrap();
     }

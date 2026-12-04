@@ -5,8 +5,8 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubAccountsPage } from "#web/hub-accounts/accounts-page"
-import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_MANAGED, removesFrom, WHEN_ONLINE } from "#web/hub-accounts/manage-nodes"
-import { planOf, rowsOf } from "@/headless/use-hub-assignments"
+import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_MANAGED, removesFrom, signsInAsHub, WHEN_ONLINE } from "#web/hub-accounts/manage-nodes"
+import { planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
 import { FLEET_HUB_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubAccount, type FleetHubEndpoint, type HubResource } from "@/hub-accounts/api"
 import { nodeRefused } from "@/hub-accounts/text"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
@@ -230,6 +230,18 @@ test("select all chooses only the nodes matching the search that may change", as
   expect(box(NAS).getAttribute("aria-checked")).toBe("true")
   expect(box(LAB).getAttribute("aria-checked")).toBe("false")
   expect(row(GPU)).toBeNull()
+})
+
+const nodeRow = (id: NodeId, holds: boolean, keyless = false): NodeRow => ({ id, label: id, online: true, managed: true, holds, keyless })
+const WIKI: HubResource = { kind: "mcp", name: "wiki", keyless: false }
+
+test.each([
+  ["a keyed holder and one added", [nodeRow(GPU, true)], { add: [nodeRow(NAS, false)], remove: [] }, WIKI, 2],
+  ["a holder without the sign-in and one added", [nodeRow(GPU, true, true)], { add: [nodeRow(NAS, false)], remove: [] }, WIKI, 1],
+  ["a holder taken off and one added", [nodeRow(GPU, true)], { add: [nodeRow(NAS, false)], remove: [nodeRow(GPU, true)] }, WIKI, 1],
+  ["two added without the sign-in", [], { add: [nodeRow(GPU, false), nodeRow(NAS, false)], remove: [] }, { ...WIKI, keyless: true }, 0],
+] as const)("only nodes that hold the credential count as signing in as the hub: %s", (_, rows, plan, resource, expected) => {
+  expect(signsInAsHub(rows, { add: [...plan.add], remove: [...plan.remove] }, resource)).toBe(expected)
 })
 
 test("an edit the hub now holds anyway leaves nothing to save, and a known refusal blocks the node", () => {

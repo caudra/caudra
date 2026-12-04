@@ -134,12 +134,16 @@ export const hubModelsReplySchema = z.object({
 
 const accountResourceSchema = z.object({ provider: z.string(), account: z.string(), keyless: z.boolean().optional() })
 const endpointResourceSchema = z.object({ class: z.enum(MODEL_CLASSES), name: z.string(), keyless: z.boolean().optional() })
+/** One of the hub's remote MCP servers. `keyless` lends one that signs in with nothing, so a sign-in the hub adds
+ * later is lent only once it is given again. */
+const mcpResourceSchema = z.object({ name: z.string(), keyless: z.boolean().optional() })
 
 /** One of the hub's accounts or model endpoints, as a bulk change names it. `keyless` is explicit, so adding a
  * resource never turns a node's keyless assignment into a keyed one. */
 const resourceSchema = z.discriminatedUnion("kind", [
   accountResourceSchema.extend({ kind: z.literal("account") }),
   endpointResourceSchema.extend({ kind: z.literal("endpoint") }),
+  mcpResourceSchema.extend({ kind: z.literal("mcp") }),
 ])
 
 /** One paired node, whether this hub manages it, and what it holds. */
@@ -149,8 +153,10 @@ const holdingSchema = z.object({
   managed: z.boolean(),
   accounts: z.array(accountResourceSchema),
   endpoints: z.array(endpointResourceSchema),
+  mcp: z.array(mcpResourceSchema).optional(),
   refused: z.array(refusedSchema).optional(),
   refused_endpoints: z.array(refusedEndpointSchema).optional(),
+  refused_mcp: z.array(z.object({ name: z.string(), code: z.string() })).optional(),
 })
 
 /** What a bulk change did for one node. `code` says why it was refused, and `reason` the code under it. */

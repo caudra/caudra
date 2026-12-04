@@ -121,6 +121,7 @@ pub use headless::{
 #[cfg(test)]
 use hub_accounts::Pause;
 use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading, Refusals};
+use hub_mcp::McpSignIns;
 use lease_work::{InFlight, LeaseWork, LinkWork};
 pub use limits::{LimitDefaults, LimitsChange, change_limits, limit_lines, services_in_force};
 pub(crate) use limits::{NodeLimits, limits_in_force};
@@ -450,6 +451,8 @@ pub(crate) struct LinkHub {
     /// The lease requests and quota readings the hub works on for its
     /// nodes, and the lends they share.
     lease_work: LeaseWork,
+    /// What the hub knows of its own sign-ins to the MCP servers it lends.
+    mcp_sign_ins: McpSignIns,
     /// Starts the hub's end of each link on a clock that stands still.
     #[cfg(test)]
     still_clocks: AtomicBool,
@@ -499,6 +502,7 @@ impl LinkHub {
             store: StateDir::from_path(root),
             hub_accounts,
             lease_work: LeaseWork::default(),
+            mcp_sign_ins: McpSignIns::default(),
             #[cfg(test)]
             still_clocks: AtomicBool::default(),
         };
@@ -1572,7 +1576,13 @@ impl LinkHub {
                         let _in_flight = in_flight;
                         let outcome = blocking(move || {
                             if resource == LeaseResource::McpServer {
-                                return hub_mcp::lend(&node, &account);
+                                return hub_mcp::lend(
+                                    &links,
+                                    &node,
+                                    &account,
+                                    rejected.as_ref(),
+                                    definition.as_deref(),
+                                );
                             }
                             hub_accounts::lend(
                                 &links,

@@ -9,6 +9,7 @@ import { accountsWriter, fetchAccounts, refreshAccounts, type AccountsWriter } f
 import type { AccountsClient } from "@/accounts/fleet"
 import { hubAccountsClient, type HubAccountsClient } from "@/hub-accounts/api"
 import { limitsClient, type LimitsClient } from "@/limits/api"
+import { mcpClient, type McpClient } from "@/mcp-servers/api"
 import { modelsClient, type ModelsClient } from "@/models/api"
 import { settingsClient, type SettingsClient } from "@/settings/api"
 import { BUNDLE_VERSION } from "@/lib/version"
@@ -112,6 +113,7 @@ export type AppState = ShellState &
     limitsClient: LimitsClient
     modelsClient: ModelsClient
     hubAccountsClient: HubAccountsClient
+    mcpClient: McpClient
   }
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps &
@@ -149,6 +151,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     limitsClient: limitsClient(deps.fetch, deps.storage),
     modelsClient: modelsClient(deps.fetch, deps.storage),
     hubAccountsClient: hubAccountsClient(deps.fetch, deps.storage),
+    mcpClient: mcpClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),
     ...createBoardSlice(deps.fetch, deps.storage, notify)(...slice),

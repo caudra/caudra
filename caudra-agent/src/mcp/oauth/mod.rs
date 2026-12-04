@@ -51,6 +51,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const SILENT_REFRESH_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const RENEWAL_LOST: &str = "the token renewal stopped before it answered";
 const MAX_RESPONSE_BODY: usize = 1_048_576;
+/// The RFC 6749 error codes with which a token endpoint refuses a renewal
+/// for good: the refresh token or the client is no longer valid.
+const REFUSED_FOR_GOOD: [&str; 3] = ["invalid_grant", "invalid_client", "unauthorized_client"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
@@ -62,6 +65,25 @@ pub enum OAuthError {
     InvalidResponse(String),
     #[error("{0}")]
     Other(String),
+}
+
+impl OAuthError {
+    /// What went wrong, as a log names it, with nothing a server said.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Network(_) => "network",
+            Self::ServerRejected { .. } => "server_rejected",
+            Self::InvalidResponse(_) => "invalid_response",
+            Self::Other(_) => "other",
+        }
+    }
+
+    /// Whether the token endpoint refused for good, as a renewal with a
+    /// refresh token it no longer takes, rather than for now.
+    pub fn refused_for_good(&self) -> bool {
+        matches!(self, Self::ServerRejected { rejection, .. }
+            if rejection.code().is_some_and(|code| REFUSED_FOR_GOOD.contains(&code)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -688,6 +710,7 @@ mod tests {
     use url::Url;
 
     use super::discovery::AuthServerMetadata;
+    use super::rejection::Rejection;
     use super::{
         CLIENT_METADATA_URL, ClientChoice, OAuthError, build_authorization_url, build_http_client,
         check_response_issuer, choose_client, require_pkce, shown_issuer, silent_refresh,
@@ -719,6 +742,26 @@ mod tests {
     static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     static CAPTURING: Mutex<()> = Mutex::new(());
     static INSTALLED: Once = Once::new();
+
+    /// Only a token endpoint that names a refresh token or client it no
+    /// longer takes refuses for good; a busy or failing one refuses for now.
+    #[test_case(400, r#"{"error":"invalid_grant"}"#, true ; "invalid_grant")]
+    #[test_case(401, r#"{"error":"invalid_client"}"#, true ; "invalid_client")]
+    #[test_case(429, r#"{"error":"temporarily_unavailable"}"#, false ; "too_many_requests")]
+    #[test_case(503, "", false ; "unavailable")]
+    #[test_case(400, r#"{"error":"made_up"}"#, false ; "an_unknown_code")]
+    fn a_renewal_is_refused_for_good_only_by_a_definitive_code(
+        status: u16,
+        body: &str,
+        for_good: bool,
+    ) {
+        let error = OAuthError::ServerRejected {
+            status,
+            rejection: Rejection::from_body(body, &[]),
+        };
+
+        assert_eq!(error.refused_for_good(), for_good);
+    }
 
     fn stored_server() -> McpServerName {
         McpServerName::new(SERVER_NAME).unwrap()
@@ -779,6 +822,7 @@ mod tests {
             redirect_uri: Some(redirect_uri.into()),
             token_endpoint: None,
             issuer: issuer.map(String::from),
+            sign_in: None,
         }
     }
 
@@ -1046,6 +1090,7 @@ mod tests {
             redirect_uri: None,
             token_endpoint: Some(format!("{base}/token")),
             issuer: None,
+            sign_in: None,
         };
         save_mcp_auth(storage, &stored_server(), &data).unwrap();
         url

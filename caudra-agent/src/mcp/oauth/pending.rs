@@ -271,6 +271,7 @@ impl PendingAuth {
             redirect_uri: Some(self.redirect_uri.clone()),
             token_endpoint: Some(self.token_endpoint.clone()),
             issuer: Some(self.issuer.clone()),
+            sign_in: Some(McpAuthData::new_sign_in()),
         };
         let name = stored_name(&target.name).map_err(|e| target.failed(e))?;
         let _lock = lock_tokens(storage, &name)

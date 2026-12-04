@@ -33,11 +33,13 @@ const messageOf = (error: unknown) => (error instanceof Error ? error.message : 
 
 function heldBy(holding: NodeHolding, resource: HubResource) {
   if (resource.kind === "account") return holding.accounts.find((held) => held.provider === resource.provider && held.account === resource.account && (held.keyless ?? false) === (resource.keyless ?? false))
+  if (resource.kind === "mcp") return holding.mcp?.find((held) => held.name === resource.name)
   return holding.endpoints.find((held) => held.class === resource.class && held.name === resource.name)
 }
 
 function refusalOf(holding: NodeHolding, resource: HubResource) {
   if (resource.kind === "account") return holding.refused?.find((refusal) => refusal.slug === resource.provider)?.code
+  if (resource.kind === "mcp") return holding.refused_mcp?.find((refusal) => refusal.name === resource.name)?.code
   return holding.refused_endpoints?.find((refusal) => refusal.class === resource.class && refusal.name === resource.name)?.code
 }
 
