@@ -1,14 +1,17 @@
 //! Reads a local repository's status and a change's sides in the git engine, off the UI thread.
-//! Each kind of read keeps only its newest request: asking again stops the read before it, whose
-//! engine is killed, and an answer to any request but the newest is dropped when it lands.
+//! Each kind of read runs one request at a time and keeps one more waiting: asking again stops
+//! the request before it, whose engine is killed, and takes the waiting one's place. Only the
+//! answer to the newest request lands.
 
-use std::iter;
-use std::sync::Arc;
+use std::io;
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
 
 use caudra_files::scm::engine::{Checked, Engine, SidesOf, StatusRead};
+#[cfg(test)]
 use smol::channel::{self, Receiver, Sender};
 use tracing::{debug, error};
 
@@ -23,6 +26,20 @@ pub(crate) type StatusAnswer = Result<StatusRead, ScmError>;
 pub(crate) type SidesAnswer = (Change, Result<BlobSides, ScmError>);
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
+type ReadFn<T> = Box<dyn FnOnce(Run<'_>) -> T + Send + 'static>;
+
+/// How a read runs: until its stop answers true, or not at all because no thread started for it.
+pub(crate) enum Run<'a> {
+    Until(&'a dyn Fn() -> bool),
+    Unstarted(&'a io::Error),
+}
+
+/// A request, and the stop that ends it.
+struct Request<T> {
+    generation: u64,
+    stop: Arc<AtomicBool>,
+    read: ReadFn<T>,
+}
 
 /// An answer, and the request it answers.
 struct Landed<T> {
@@ -30,7 +47,17 @@ struct Landed<T> {
     answer: T,
 }
 
-/// One kind of read: the newest request, and the answers that landed.
+/// What a lane shares with the thread that runs its reads.
+struct Shared<T> {
+    /// The request waiting for the one that runs, which a newer request replaces.
+    queued: Option<Request<T>>,
+    /// Whether a thread runs the lane's requests.
+    working: bool,
+    /// The answer that landed last.
+    landed: Option<Landed<T>>,
+}
+
+/// One kind of read: the newest request, and where its answer lands.
 struct Lane<T> {
     /// What the lane reads, as its log lines name it.
     read: &'static str,
@@ -38,90 +65,152 @@ struct Lane<T> {
     asked: Instant,
     stop: Arc<AtomicBool>,
     pending: bool,
-    landed_tx: Sender<Landed<T>>,
-    landed_rx: Receiver<Landed<T>>,
+    shared: Arc<Mutex<Shared<T>>>,
 }
 
 impl<T: Send + 'static> Lane<T> {
     fn new(read: &'static str) -> Self {
-        let (landed_tx, landed_rx) = channel::unbounded();
         Self {
             read,
             generation: 0,
             asked: Instant::now(),
             stop: Arc::default(),
             pending: false,
-            landed_tx,
-            landed_rx,
+            shared: Arc::new(Mutex::new(Shared {
+                queued: None,
+                working: false,
+                landed: None,
+            })),
         }
     }
 
-    /// Stops the request before and has `runner` run `read` as the newest, until it is stopped.
-    fn ask(&mut self, runner: &Runner, read: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static) {
+    /// Stops the request before and has `read` run as the newest, until it is stopped: on the
+    /// thread already running the lane's reads once that is done, else on one `runner` starts.
+    fn ask(&mut self, runner: &Runner, read: impl FnOnce(Run<'_>) -> T + Send + 'static) {
         self.stop.store(true, Ordering::Relaxed);
         self.generation += 1;
         self.asked = Instant::now();
         self.stop = Arc::default();
         self.pending = true;
-        let (generation, stop, landed) = (
-            self.generation,
-            Arc::clone(&self.stop),
-            self.landed_tx.clone(),
-        );
-        runner.run(Box::new(move || {
-            let answer = read(&|| stop.load(Ordering::Relaxed));
-            let _ = landed.try_send(Landed { generation, answer });
-        }));
+        let request = Request {
+            generation: self.generation,
+            stop: Arc::clone(&self.stop),
+            read: Box::new(read),
+        };
+        let start = {
+            let mut shared = lock(&self.shared);
+            shared.queued = Some(request);
+            !mem::replace(&mut shared.working, true)
+        };
+        if !start {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        if let Err(error) = runner.run(Box::new(move || work(&shared))) {
+            error!(read = self.read, %error, "failed to start a source control read");
+            unstarted(&self.shared, &error);
+        }
     }
 
-    /// The answer to the newest request once it landed. Answers to older ones are dropped.
+    /// The answer to the newest request once it landed. An answer to an older one is dropped.
     fn landed(&mut self) -> Option<T> {
-        let generation = self.generation;
-        let newest = iter::from_fn(|| self.landed_rx.try_recv().ok())
-            .filter(|landed| landed.generation == generation)
-            .last()?;
+        let landed = lock(&self.shared).landed.take()?;
+        if landed.generation != self.generation {
+            return None;
+        }
         self.pending = false;
         debug!(
             read = self.read,
-            generation,
+            generation = self.generation,
             waited_ms = self.asked.elapsed().as_secs_f64() * MILLIS_PER_SECOND,
             "source control read landed"
         );
-        Some(newest.answer)
+        Some(landed.answer)
     }
 }
 
 impl<T> Drop for Lane<T> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        lock(&self.shared).queued = None;
     }
 }
 
-/// Who runs a read: a thread of its own, or, in tests, the asking thread at once or the test
-/// by hand.
+/// Runs the lane's requests one after another until none waits.
+fn work<T>(shared: &Mutex<Shared<T>>) {
+    loop {
+        let request = {
+            let mut shared = lock(shared);
+            let request = shared.queued.take();
+            shared.working = request.is_some();
+            request
+        };
+        let Some(Request {
+            generation,
+            stop,
+            read,
+        }) = request
+        else {
+            return;
+        };
+        let answer = read(Run::Until(&|| stop.load(Ordering::Relaxed)));
+        lock(shared).landed = Some(Landed { generation, answer });
+    }
+}
+
+/// Answers the waiting request with `error`, since no thread started to run it.
+fn unstarted<T>(shared: &Mutex<Shared<T>>, error: &io::Error) {
+    let mut shared = lock(shared);
+    shared.working = false;
+    if let Some(Request {
+        generation, read, ..
+    }) = shared.queued.take()
+    {
+        let answer = read(Run::Unstarted(error));
+        shared.landed = Some(Landed { generation, answer });
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a read that never started answers.
+fn unstarted_error(error: &io::Error) -> ScmError {
+    ScmError::Read(error.to_string())
+}
+
+/// Who runs a lane's reads: a thread of its own, or, in tests, the asking thread at once, the
+/// test by hand, or nobody, as when no thread can start.
 enum Runner {
     Thread,
     #[cfg(test)]
     Inline,
     #[cfg(test)]
     Manual(Sender<Job>, Receiver<Job>),
+    #[cfg(test)]
+    Failing,
 }
 
 impl Runner {
-    fn run(&self, job: Job) {
+    fn run(&self, job: Job) -> io::Result<()> {
         match self {
-            Self::Thread => {
-                if let Err(error) = thread::Builder::new()
-                    .name(THREAD_NAME.to_owned())
-                    .spawn(job)
-                {
-                    error!(%error, "failed to start a source control read");
-                }
+            Self::Thread => thread::Builder::new()
+                .name(THREAD_NAME.to_owned())
+                .spawn(job)
+                .map(drop),
+            #[cfg(test)]
+            Self::Inline => {
+                job();
+                Ok(())
             }
             #[cfg(test)]
-            Self::Inline => job(),
+            Self::Manual(jobs, _) => {
+                jobs.try_send(job).unwrap();
+                Ok(())
+            }
             #[cfg(test)]
-            Self::Manual(jobs, _) => jobs.try_send(job).unwrap(),
+            Self::Failing => Err(io::Error::other(tests::NO_THREAD)),
         }
     }
 }
@@ -170,10 +259,11 @@ impl ScmReads {
     /// Asks for the status of `repo`, its branch, upstream page and operation.
     pub(crate) fn ask_status(&mut self, repo: &Repo) {
         let repo = repo.clone();
-        self.status.ask(&self.runner, move |stop| {
-            Engine::current()
+        self.status.ask(&self.runner, move |run| match run {
+            Run::Until(stop) => Engine::current()
                 .status(&Checked::worktree(&repo)?, stop)
-                .map(Arc::unwrap_or_clone)
+                .map(Arc::unwrap_or_clone),
+            Run::Unstarted(error) => Err(unstarted_error(error)),
         });
     }
 
@@ -186,15 +276,20 @@ impl ScmReads {
     /// Asks for both sides of `change` as bytes.
     pub(crate) fn ask_sides(&mut self, repo: &Repo, change: Change) {
         let repo = repo.clone();
-        self.sides.ask(&self.runner, move |stop| {
-            let sides = SidesOf::Change {
-                relative: change.relative.clone(),
-                from: change.from.clone(),
-                staged: change.staged,
+        self.sides.ask(&self.runner, move |run| {
+            let read = match run {
+                Run::Until(stop) => {
+                    let sides = SidesOf::Change {
+                        relative: change.relative.clone(),
+                        from: change.from.clone(),
+                        staged: change.staged,
+                    };
+                    Checked::worktree(&repo)
+                        .and_then(|checked| Engine::current().sides(&checked, sides, None, stop))
+                        .map(|sides| (sides.old, sides.new))
+                }
+                Run::Unstarted(error) => Err(unstarted_error(error)),
             };
-            let read = Checked::worktree(&repo)
-                .and_then(|checked| Engine::current().sides(&checked, sides, None, stop))
-                .map(|sides| (sides.old, sides.new));
             (change, read)
         });
     }
@@ -226,71 +321,122 @@ impl ScmReads {
 mod tests {
     use super::*;
 
+    pub(super) const NO_THREAD: &str = "no thread could start";
     const TEST_READ: &str = "test";
+    const FIRST: usize = 1;
+    const LAST: usize = 3;
 
-    /// A read that answers whether it was stopped by the time it ran.
-    fn ask_stopped(lane: &mut Lane<bool>, runner: &Runner) {
-        lane.ask(runner, |stop| stop());
+    /// Asks for a read that reports the request it answers on `ran` and answers with it.
+    fn ask_numbered(lane: &mut Lane<usize>, runner: &Runner, number: usize, ran: &Sender<usize>) {
+        let ran = ran.clone();
+        lane.ask(runner, move |_| {
+            ran.try_send(number).unwrap();
+            number
+        });
     }
 
     #[test]
-    fn a_superseded_request_is_stopped_and_its_answer_dropped() {
-        let reads = ScmReads::manual();
+    fn requests_asked_before_the_lane_runs_leave_only_the_newest_to_run() {
+        let runner = ScmReads::manual().runner;
         let mut lane = Lane::new(TEST_READ);
-        let (seen, saw) = channel::unbounded();
-        for _ in 0..2 {
-            let seen = seen.clone();
-            lane.ask(&reads.runner, move |stop| {
-                seen.try_send(stop()).unwrap();
-                stop()
-            });
-        }
-        reads.finish_next();
-        assert_eq!(saw.try_recv(), Ok(true));
-        assert_eq!(lane.landed(), None);
-        assert!(lane.pending);
-        reads.finish_next();
-        assert_eq!(saw.try_recv(), Ok(false));
-        assert_eq!(lane.landed(), Some(false));
+        let (ran, has_run) = channel::unbounded();
+        let stops: Vec<_> = (FIRST..=LAST)
+            .map(|number| {
+                ask_numbered(&mut lane, &runner, number, &ran);
+                Arc::clone(&lane.stop)
+            })
+            .collect();
+
+        let Runner::Manual(_, jobs) = &runner else {
+            unreachable!();
+        };
+        let job = jobs.try_recv().unwrap();
+        assert!(jobs.try_recv().is_err());
+        job();
+
+        assert_eq!(has_run.try_recv(), Ok(LAST));
+        assert!(has_run.try_recv().is_err());
+        let stopped: Vec<bool> = stops
+            .iter()
+            .map(|stop| stop.load(Ordering::Relaxed))
+            .collect();
+        assert_eq!(stopped, [true, true, false]);
+        assert_eq!(lane.landed(), Some(LAST));
         assert!(!lane.pending);
     }
 
     #[test]
-    fn the_newest_answer_landed_out_of_order_is_kept() {
-        let reads = ScmReads::manual();
+    fn a_request_asked_while_one_runs_replaces_the_one_waiting_and_runs_next() {
+        let runner = Runner::Thread;
         let mut lane = Lane::new(TEST_READ);
-        ask_stopped(&mut lane, &reads.runner);
-        ask_stopped(&mut lane, &reads.runner);
-        let Runner::Manual(_, queued) = &reads.runner else {
-            unreachable!();
-        };
-        let (older, newer) = (queued.try_recv().unwrap(), queued.try_recv().unwrap());
-        newer();
-        older();
-        assert_eq!(lane.landed(), Some(false));
-        assert_eq!(lane.landed(), None);
+        let (ran, has_run) = channel::unbounded();
+        let (started, has_started) = channel::bounded(1);
+        let (release, released) = channel::bounded::<()>(1);
+        lane.ask(&runner, move |run| {
+            started.try_send(()).unwrap();
+            released.recv_blocking().unwrap();
+            let Run::Until(stop) = run else {
+                unreachable!();
+            };
+            usize::from(stop())
+        });
+        has_started.recv_blocking().unwrap();
+        for number in FIRST + 1..=LAST {
+            ask_numbered(&mut lane, &runner, number, &ran);
+        }
+
+        release.try_send(()).unwrap();
+
+        assert_eq!(has_run.recv_blocking(), Ok(LAST));
+        while lane.pending {
+            assert!(lane.landed().is_none_or(|answer| answer == LAST));
+            thread::yield_now();
+        }
+        assert!(has_run.try_recv().is_err());
     }
 
     #[test]
-    fn asking_returns_while_the_read_still_runs() {
-        let reads = ScmReads::threaded();
+    fn an_answer_landing_after_the_lane_asked_again_is_dropped_for_the_newer_one() {
+        let reads = ScmReads::manual();
         let mut lane = Lane::new(TEST_READ);
-        let (release, released) = channel::bounded::<()>(1);
-        lane.ask(&reads.runner, move |_| released.recv_blocking().is_ok());
+        let (ran, _has_run) = channel::unbounded();
+        ask_numbered(&mut lane, &reads.runner, FIRST, &ran);
+        reads.finish_next();
+        ask_numbered(&mut lane, &reads.runner, LAST, &ran);
+
         assert_eq!(lane.landed(), None);
         assert!(lane.pending);
-        release.try_send(()).unwrap();
-        assert!(lane.landed_rx.recv_blocking().unwrap().answer);
+        reads.finish_next();
+        assert_eq!(lane.landed(), Some(LAST));
+    }
+
+    #[test]
+    fn a_read_no_thread_started_for_lands_an_error_and_the_lane_asks_again() {
+        let runner = Runner::Failing;
+        let mut lane = Lane::new(TEST_READ);
+        for number in FIRST..=LAST {
+            lane.ask(&runner, move |run| match run {
+                Run::Until(_) => Ok(number),
+                Run::Unstarted(error) => Err(unstarted_error(error)),
+            });
+            assert!(matches!(
+                lane.landed(),
+                Some(Err(ScmError::Read(message))) if message == NO_THREAD
+            ));
+            assert!(!lane.pending);
+        }
     }
 
     #[test]
     fn a_dropped_lane_stops_its_read() {
         let reads = ScmReads::manual();
         let mut lane = Lane::new(TEST_READ);
-        ask_stopped(&mut lane, &reads.runner);
-        let landed = lane.landed_rx.clone();
+        lane.ask(
+            &reads.runner,
+            |run| matches!(run, Run::Until(stop) if stop()),
+        );
+        let stop = Arc::clone(&lane.stop);
         drop(lane);
-        reads.finish_next();
-        assert!(landed.try_recv().unwrap().answer);
+        assert!(stop.load(Ordering::Relaxed));
     }
 }

@@ -8706,7 +8706,6 @@ mod tests {
         workbench.open_diff();
 
         workbench.scm.reads_mut().finish_next();
-        workbench.scm.reads_mut().finish_next();
         workbench.tick();
         let [title] = diff_titles(&workbench)[..] else {
             panic!("{DIFF_NOT_LANDED}");

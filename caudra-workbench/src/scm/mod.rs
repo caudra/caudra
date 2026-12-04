@@ -3122,9 +3122,6 @@ mod tests {
         scm.refresh_worktree();
 
         scm.reads_mut().finish_next();
-        assert!(!scm.land_status(), "{STALE_LISTED}");
-        assert!(listed(&scm).is_empty(), "{STALE_LISTED}");
-        scm.reads_mut().finish_next();
         assert!(scm.land_status());
         assert_eq!(listed(&scm), [ONE, TWO], "{STALE_LISTED}");
     }
