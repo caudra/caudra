@@ -147,6 +147,19 @@ struct AutomaticGates {
     heard: HashSet<ControllerId>,
 }
 
+/// The gates on runs nobody prompted, as [`SessionQueue::automatic_held`] weighs them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutomaticGateState {
+    /// The run that started last, which a controller must have heard of to let the next go.
+    pub started: Option<u64>,
+    /// Controllers that said whether runs nobody prompted may go.
+    pub controllers: usize,
+    /// Those of them that hold the next one.
+    pub holding: usize,
+    /// Controllers that hold it by what they said of the next queued turn.
+    pub turns_holding: usize,
+}
+
 impl AutomaticGates {
     fn hold(&mut self) {
         self.ready.values_mut().for_each(|ready| *ready = false);
@@ -1012,6 +1025,21 @@ impl SessionQueue {
             || lock(&self.turn_gates)
                 .iter()
                 .any(|(controller, ready)| !ready && !automatic.ready.contains_key(controller))
+    }
+
+    /// What holds runs nobody prompted, for logs.
+    pub fn automatic_gates(&self) -> AutomaticGateState {
+        let automatic = lock(&self.automatic_gates);
+        let turns = lock(&self.turn_gates);
+        AutomaticGateState {
+            started: automatic.started,
+            controllers: automatic.ready.len(),
+            holding: automatic.ready.values().filter(|ready| !**ready).count(),
+            turns_holding: turns
+                .iter()
+                .filter(|(controller, ready)| !**ready && !automatic.ready.contains_key(controller))
+                .count(),
+        }
     }
 
     /// Holds the turn after the one just claimed until every gating controller lets it go,
