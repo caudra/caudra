@@ -16,7 +16,7 @@ use caudra_acp::{
     AcpHost, AcpParams, Activity, ActivityChange, ActivitySink, ConnectionPolicy,
     IdleClose as HostClose, NativeAttachment, Open, PolicySource, RemotePolicy, TabParams,
 };
-use caudra_agent::mcp::McpHandle;
+use caudra_agent::mcp::McpServerSet;
 use caudra_agent::worktree::{Backend, CLOSING_WITHIN};
 use caudra_config::Feature;
 #[cfg(unix)]
@@ -330,7 +330,7 @@ impl AcpConnector for SharedHost {
         })
     }
 
-    fn mcp_servers(&self) -> Boxed<Vec<McpHandle>> {
+    fn mcp_servers(&self) -> Boxed<Vec<McpServerSet>> {
         let asking = self.host().as_ref().map(AcpHost::mcp_servers);
         Box::pin(async move {
             match asking {

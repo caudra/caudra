@@ -1175,10 +1175,13 @@ fn mcp_entries(tools: &[String]) -> Arc<[String]> {
 }
 
 impl McpHandle {
-    pub fn send(&self, cmd: McpCommand) {
-        if let Err(e) = self.cmd_tx.try_send(cmd) {
+    /// Whether the servers' command loop took `cmd`.
+    pub fn send(&self, cmd: McpCommand) -> bool {
+        let sent = self.cmd_tx.try_send(cmd);
+        if let Err(e) = &sent {
             warn!(error = %e, "MCP command loop is gone");
         }
+        sent.is_ok()
     }
 
     /// Resolves once every enabled server has connected or failed. Await it
@@ -1367,23 +1370,26 @@ pub async fn start_global_connected(cwd: &Path) -> (Option<McpHandle>, McpConfig
     (handle, config_errors)
 }
 
-pub async fn start_global(cwd: &Path) -> (Option<McpHandle>, McpConfigErrors) {
+/// The global file's servers under a remote session's rules, in a manager
+/// that runs even with none, so a [`McpCommand::Reread`] adds the first.
+pub async fn start_global(cwd: &Path) -> (McpHandle, McpConfigErrors) {
     let cwd = cwd.to_owned();
     let (config, config_errors) = smol::unblock(move || load_global_config(&cwd)).await;
-    (start_with_config(config), config_errors)
+    (start_rereadable(config), config_errors)
 }
 
-/// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
-/// runtime server can never swap out the credentials the user configured or
-/// revive one they disabled.
+/// `start` plus servers declared at runtime, in a manager that runs even
+/// with none, so a [`McpCommand::Reread`] adds the first. `mcp.toml` wins on
+/// name, so a runtime server can never swap out the credentials the user
+/// configured or revive one they disabled.
 pub async fn start_with_extra(
     cwd: &Path,
     extra: Vec<(String, RawTransport)>,
-) -> (Option<McpHandle>, McpConfigErrors) {
+) -> (McpHandle, McpConfigErrors) {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) = smol::unblock(move || load_config(&owned_cwd)).await;
     merge_runtime_servers(&mut config, extra);
-    (start_with_config(config), config_errors)
+    (start_rereadable(config), config_errors)
 }
 
 pub async fn pending_startup_trust(
@@ -1424,6 +1430,11 @@ pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
     start_with_config_and_state(config, StateDir::resolve().ok())
 }
 
+/// [`start_with_config`] that starts the manager even with no servers.
+pub fn start_rereadable(config: McpConfig) -> McpHandle {
+    start_manager(config, StateDir::resolve().ok())
+}
+
 fn start_with_config_and_state(
     config: McpConfig,
     state_dir: Option<StateDir>,
@@ -1432,7 +1443,10 @@ fn start_with_config_and_state(
         tracing::info!("no MCP servers configured, skipping");
         return None;
     }
+    Some(start_manager(config, state_dir))
+}
 
+fn start_manager(config: McpConfig, state_dir: Option<StateDir>) -> McpHandle {
     let inner = parse_entries(config, state_dir);
 
     let snapshot = Arc::<Published>::default();
@@ -1451,7 +1465,7 @@ fn start_with_config_and_state(
     info!(total = inner.entries.len(), "MCP servers connecting");
 
     smol::spawn(run(inner, index, snapshot, cmd_rx, ready_tx)).detach();
-    Some(handle)
+    handle
 }
 
 /// Connect results ride the same loop as commands, so a `Shutdown` arriving
@@ -2626,6 +2640,12 @@ fn stub_session_from(
         snapshot,
         ready_rx: flume::bounded(0).1,
     })
+}
+
+/// One set of running servers, with how many sessions share it.
+pub struct McpServerSet {
+    pub handle: McpHandle,
+    pub sessions: usize,
 }
 
 /// A handle of no servers whose commands arrive on the receiver, for tests of
@@ -3965,6 +3985,50 @@ mod tests {
                 entry(&inner, RELOAD_SERVER).status,
                 McpServerStatus::Disabled
             );
+        });
+    }
+
+    /// A session that started with no servers keeps a manager, which a
+    /// reread fills once the file names one.
+    #[test]
+    fn reread_adds_the_first_server_to_an_empty_manager() {
+        smol::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("global");
+            std::fs::create_dir(&global).unwrap();
+            let loaded = config::load_config_from(tmp.path(), Some(&global));
+            let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
+            inner.global_dir = Some(global.clone());
+            let handle = published(&inner);
+            let (cmd_tx, cmd_rx) = flume::unbounded();
+            let handle = McpHandle { cmd_tx, ..handle };
+            let loop_task = smol::spawn(run(
+                inner,
+                Arc::clone(&handle.index),
+                Arc::clone(&handle.snapshot),
+                cmd_rx,
+                flume::bounded(0).0,
+            ));
+            std::fs::write(
+                global.join(MCP_FILE),
+                format!(
+                    "{CONFIG_VERSION_KEY} = {MCP_VERSION}\n[mcp.{RELOAD_SERVER}]\ncommand = ['{MISSING_PROGRAM}']\nenabled = false\n"
+                ),
+            )
+            .unwrap();
+
+            assert!(handle.send(McpCommand::Reread));
+            handle.shutdown().await;
+            loop_task.await;
+
+            let names: Vec<String> = handle
+                .reader()
+                .load()
+                .infos
+                .iter()
+                .map(|info| info.name.clone())
+                .collect();
+            assert_eq!(names, [RELOAD_SERVER]);
         });
     }
 
