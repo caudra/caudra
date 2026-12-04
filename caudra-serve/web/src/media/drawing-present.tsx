@@ -41,6 +41,7 @@ import {
 } from "./drawing-words"
 import { openAudience, type AudienceOpened, type AudienceWindow } from "./present/audience"
 import type { DeckChange } from "./present/change"
+import { useFocusInside } from "./present/focus"
 import { GoTo } from "./present/goto"
 import { KeyHelp } from "./present/help"
 import { fileWithInk } from "./present/ink"
@@ -126,7 +127,8 @@ function screenPixels(): number {
  * from `start`, and to each other place `addressed` names, as going back and forward through the
  * page's history does: keys, swipes and taps move by a step or a slide, a held pointer draws a
  * fading laser trail that only the screen shows, and `addSlide`, when given, adds the slide shown to
- * the chat.
+ * the chat. It holds the focus while open, so no control under it takes a key, and gives it back once
+ * it closes.
  * The overview, a box to find a slide, a blank screen, and the key help open over the slide.
  * A changed `deck` keeps the slide shown by its frame. `moved` hears where Present settles, and
  * `close` where it was left. The Export menu downloads the slide shown as a PNG, and with
@@ -191,6 +193,7 @@ export function DrawingPresent({
   const [heardLive, setHeardLive] = useState<LiveInk | null>(null)
   const [keeping, setKeeping] = useState(false)
   const [keptInk, setKeptInk] = useState<{ file: Fields; frame: string; ids: ReadonlySet<string> } | null>(null)
+  const [dialog, setDialog] = useState<HTMLElement | null>(null)
   const grid = useRef<HTMLElement | null>(null)
   const moves = useRef(0)
   const toPresenter = useRef<((command: Command) => void) | null>(null)
@@ -199,6 +202,7 @@ export function DrawingPresent({
   const role = talk?.role ?? null
   const talkId = talk?.id ?? ownTalk
   useWakeLock()
+  useFocusInside(dialog)
 
   const elements = useMemo(() => (Array.isArray(file.elements) ? file.elements.filter(isFields) : []), [file])
   const stepsAt = useMemo(() => {
@@ -511,7 +515,7 @@ export function DrawingPresent({
   )
   const inkLayer = audienceView ? <InkLayer strokes={heard} live={heardStroke} aspect={aspect} theme={theme} /> : <InkLayer strokes={ink.page.strokes} aspect={aspect} theme={theme} pen={ink.pen} />
   return createPortal(
-    <div role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white select-none" data-testid="drawing-present" data-role={role ?? undefined} onClick={(event) => releaseClicked(event.target, event.detail)}>
+    <div ref={setDialog} tabIndex={-1} role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white outline-none select-none" data-testid="drawing-present" data-role={role ?? undefined} onClick={(event) => releaseClicked(event.target, event.detail)}>
       {audienceView ? (
         <>
           <span className="sr-only" data-testid="slide-caption">

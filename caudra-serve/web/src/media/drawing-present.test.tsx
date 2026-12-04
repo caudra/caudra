@@ -136,6 +136,17 @@ test("keys reveal a slide's steps before the next slide, back lands on the previ
   }
 })
 
+test("Present takes the focus from the button that opened it, so Space moves the talk rather than pressing that button, and gives the focus back once it closes", async () => {
+  const opener = document.body.appendChild(document.createElement("button"))
+  opener.focus()
+  show(STEPPED)
+  await press(" ", {}, document.activeElement!)
+  expect(stepShown()).toBe(stepPosition(1, 2))
+  act(() => root!.unmount())
+  root = null
+  expect(document.activeElement).toBe(opener)
+})
+
 test("a typed number shows while it is typed, and Enter goes to that slide; Escape drops the number first, then closes", async () => {
   const { closed } = show()
   await press("1")
