@@ -3,7 +3,8 @@ import { expect, test } from "bun:test"
 import { Refused } from "@/lib/api"
 import { SAVE_CONFLICTS } from "@/media/sheet"
 import { MAX_STEP } from "@/drawing/slide-limits"
-import { FRAME_GONE } from "../drawing-words"
+import { CUSTOM_DATA_NOT_FIELDS, FRAME_GONE, notChanged, SLIDE_DATA_NOT_FIELDS } from "../drawing-words"
+import { DeckRefusal } from "./change"
 import { fileWithNotes, MAX_NOTES_BYTES, NOTES_FONT, notesFit, notesFontStep, noteSegments, NotesMoved, segmentState, storedNotesFont, withNotes, writeChange } from "./notes"
 
 test.each([
@@ -40,6 +41,21 @@ test("notes go into the frame's slide settings beside the others, and blank note
   expect(withNotes(custom, "new")).toEqual({ other: 1, slide: { hidden: false, notes: "new" } })
   expect(withNotes(custom, "  ")).toEqual({ other: 1, slide: { hidden: false } })
   expect(withNotes(undefined, "new")).toEqual({ slide: { notes: "new" } })
+  expect(withNotes({ other: 1, slide: { notes: "old" } }, ""), "an emptied slide").toEqual({ other: 1 })
+  expect(withNotes({ slide: { notes: "old" } }, ""), "emptied customData").toBeUndefined()
+})
+
+test.each([
+  ["a customData that is not an object", "mine", CUSTOM_DATA_NOT_FIELDS],
+  ["a slide that is not an object", { slide: [1] }, SLIDE_DATA_NOT_FIELDS],
+])("notes are not written into %s, which stays as it is", (_, customData, reason) => {
+  const text = fileOf({ id: "f", type: "frame", customData })
+  expect(() => fileWithNotes(text, "f", "Hello", "")).toThrow(new DeckRefusal(notChanged(reason)))
+})
+
+test("notes past the bytes notes hold are cut on a character, counting bytes", () => {
+  const { segments, cut } = noteSegments("é".repeat(MAX_NOTES_BYTES))
+  expect([segments[0]!.length, cut]).toEqual([MAX_NOTES_BYTES / 2, true])
 })
 
 test("a file with new notes holds them on its frame, at the frame's next version, and nothing else changes", () => {

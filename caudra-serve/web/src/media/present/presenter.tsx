@@ -8,7 +8,7 @@ import { audienceBlank, COUNTDOWN_MINUTES, END_OF_DECK, PACE, PAUSE_TIMER, RESET
 import { LaserDot, SHOWN_PICTURE } from "./laser"
 import { following, pictureStep, type Position } from "./navigation"
 import { SlideImage } from "./picture"
-import { SlideNotes, useNoteDrafts, type SaveNotes } from "./slide-notes"
+import { SlideNotes, type NoteDrafts } from "./slide-notes"
 import { slidePoint, type Blank, type SlidePoint } from "./sync"
 import { clockText, elapsed, paceOf, paused, reset, running, started, type Pace, type TimerState } from "./timer"
 
@@ -22,8 +22,8 @@ const CLOCK: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" }
 
 /** The presenter's view of a talk: the slide at `at` with the laser the presenter points through
  * `point` and the `ink` layer over it, what comes next, the slide's notes with the part for the step
- * shown marked, the timer, the time of day, and a scrubber over the slide's steps. With `saveNotes`
- * the notes edit in place, and a draft stays with its slide while the talk moves. */
+ * shown marked, the timer, the time of day, and a scrubber over the slide's steps. Where `drafts`
+ * edit, the notes edit in place, and a draft stays with its slide while the talk moves. */
 export function Presenter({
   file,
   slides,
@@ -38,7 +38,7 @@ export function Presenter({
   point,
   blank,
   ink,
-  saveNotes,
+  drafts,
 }: {
   file: Fields
   slides: Slide[]
@@ -53,13 +53,12 @@ export function Presenter({
   point: (cursor: SlidePoint | null) => void
   blank: Blank | null
   ink: ReactNode
-  saveNotes?: SaveNotes
+  drafts: NoteDrafts
 }) {
   const slide = slides[at.slide]!
   const steps = stepsAt(at.slide)
   const next = following(at, slides.length, stepsAt)
   const pointing = useRef(false)
-  const drafts = useNoteDrafts(saveNotes)
 
   const aim = (event: PointerEvent<HTMLElement>) => {
     const picture = event.currentTarget.querySelector(SHOWN_PICTURE)

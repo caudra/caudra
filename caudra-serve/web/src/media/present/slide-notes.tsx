@@ -31,8 +31,8 @@ interface Draft {
 
 export type NoteDrafts = ReturnType<typeof useNoteDrafts>
 
-/** The notes being edited, kept for each frame while the presenter's view shows, so moving the talk
- * never loses them, and saved through `save`. */
+/** The notes being edited, kept for each frame while Present runs, so moving the talk never loses
+ * them, and saved through `save`. */
 export function useNoteDrafts(save: SaveNotes | undefined) {
   const [drafts, setDrafts] = useState<ReadonlyMap<string, Draft>>(() => new Map())
   const change = (frame: string, next: (draft: Draft) => Draft | null) =>
@@ -59,6 +59,8 @@ export function useNoteDrafts(save: SaveNotes | undefined) {
   }
   return {
     editable: save !== undefined,
+    /** Whether any draft holds notes it has not saved. */
+    unsaved: [...drafts.values()].some(({ text, base }) => text !== base),
     of: (frame: string) => drafts.get(frame) ?? null,
     start: (frame: string, notes: string) => setDrafts((current) => new Map(current).set(frame, { text: notes, base: notes, saving: false, theirs: null })),
     edit: (frame: string, text: string) => change(frame, (draft) => ({ ...draft, text })),

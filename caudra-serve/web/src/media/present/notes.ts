@@ -5,7 +5,7 @@ import { isFields, type Fields } from "@/drawing/restore"
 import { saveConflict } from "@/media/sheet"
 import { STEP_MARKER } from "../drawing-print"
 import type { WriteDrawing } from "../drawing-saver"
-import { NOTES_MOVED } from "../drawing-words"
+import { CUSTOM_DATA_NOT_FIELDS, notChanged, NOTES_MOVED, SLIDE_DATA_NOT_FIELDS } from "../drawing-words"
 import { changedFrame, DeckRefusal, type DeckChange } from "./change"
 
 /** Where a notes segment stands against the step Present shows: it belongs to a step already passed,
@@ -21,15 +21,24 @@ export const MAX_NOTES_BYTES = DRAWING_LIMITS.textBytes
 const MAX_SHOWN_SEGMENTS = MAX_STEP + 1
 /** The bound of the random `versionNonce` Excalidraw gives a changed element. */
 const NONCE_BOUND = 2 ** 31
+/** The replacement character a character cut mid-way decodes to. */
+const SPLIT_CHARACTER = /\uFFFD$/
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
 
 /** The parts of `notes` between `[step]` markers: part k belongs to step k, part 0 to the slide
  * before any step. Notes past the bytes a slide's notes hold, or past the steps a slide has, are
  * left out, and `cut` says so. */
 export function noteSegments(notes: string): { segments: string[]; cut: boolean } {
-  const kept = notes.length > MAX_NOTES_BYTES ? notes.slice(0, MAX_NOTES_BYTES) : notes
+  const kept = notesFit(notes) ? notes : leadingBytes(notes, MAX_NOTES_BYTES)
   const segments = kept.split(STEP_MARKER, MAX_SHOWN_SEGMENTS + 1)
   const cut = kept !== notes || segments.length > MAX_SHOWN_SEGMENTS
   return { segments: segments.slice(0, MAX_SHOWN_SEGMENTS), cut }
+}
+
+/** The longest start of `text` that fits in `bytes` bytes of UTF-8 without splitting a character. */
+function leadingBytes(text: string, bytes: number): string {
+  return decoder.decode(encoder.encode(text).subarray(0, bytes)).replace(SPLIT_CHARACTER, "")
 }
 
 export function segmentState(segment: number, step: number): SegmentState {
@@ -53,11 +62,16 @@ export function storedNotesFont(storage: Pick<Storage, "getItem">): number {
 }
 
 /** A frame's `customData` with its slide's notes set to `notes`, or without notes when they are
- * blank. */
-export function withNotes(customData: unknown, notes: string): Fields {
-  const custom = isFields(customData) ? customData : {}
-  const { notes: _, ...settings } = isFields(custom.slide) ? custom.slide : {}
-  return { ...custom, slide: notes.trim() === "" ? settings : { ...settings, notes } }
+ * blank, dropping `slide` and `customData` once they hold nothing. Throws `DeckRefusal` when
+ * `customData` or its `slide` is there but not an object, as nothing of it would be kept. */
+export function withNotes(customData: unknown, notes: string): Fields | undefined {
+  if (customData != null && !isFields(customData)) throw new DeckRefusal(notChanged(CUSTOM_DATA_NOT_FIELDS))
+  const { slide, ...custom }: Fields = isFields(customData) ? customData : {}
+  if (slide != null && !isFields(slide)) throw new DeckRefusal(notChanged(SLIDE_DATA_NOT_FIELDS))
+  const { notes: _, ...settings }: Fields = isFields(slide) ? slide : {}
+  const kept = notes.trim() === "" ? settings : { ...settings, notes }
+  const changed = Object.keys(kept).length > 0 ? { ...custom, slide: kept } : custom
+  return Object.keys(changed).length > 0 ? changed : undefined
 }
 
 /** The notes of a frame `element`, empty when it holds none. */

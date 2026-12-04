@@ -4,6 +4,7 @@ import { AtSignIcon, ChevronLeftIcon, ChevronRightIcon, GalleryHorizontalIcon, K
 import { toast } from "sonner"
 
 import { NearRoot } from "#web/chat/near"
+import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { useResolvedTheme } from "#web/components/theme"
 import { toggleFullscreen, useFullscreen } from "#web/hooks/use-fullscreen"
 import { turns } from "#web/lib/turns"
@@ -24,6 +25,7 @@ import {
   INK_NOT_KEPT,
   LEAVE_FULL_SCREEN,
   LEAVE_PRESENTING,
+  LEAVE_UNSAVED_NOTES,
   NEXT,
   OPEN_AUDIENCE,
   OVERVIEW,
@@ -38,6 +40,7 @@ import {
   stepPosition,
   TALK_ENDED,
   typedSlide,
+  UNSAVED_NOTES_DETAIL,
 } from "./drawing-words"
 import { openAudience, type AudienceOpened, type AudienceWindow } from "./present/audience"
 import type { DeckChange } from "./present/change"
@@ -55,6 +58,7 @@ import { fileWithNotes } from "./present/notes"
 import { Overview, overviewColumns } from "./present/overview"
 import { NearSlide, SlideImage } from "./present/picture"
 import { Presenter } from "./present/presenter"
+import { useNoteDrafts } from "./present/slide-notes"
 import { Stage } from "./present/stage"
 import { audienceSync, channelName, FORWARDED, presenterSync, type Blank, type LiveInk, type PageInk, type PresentState, type SlidePoint } from "./present/sync"
 import { STOPPED, type TimerState } from "./present/timer"
@@ -243,10 +247,15 @@ export function DrawingPresent({
     setPlace(placed(slides, to))
   }
   const stepBy = (by: number) => go(by > 0 ? nextStep(at, count, stepsAt) : previousStep(at, stepsAt))
-  const leave = () => {
+  const saveNotes = changeDeck && ((frame: string, notes: string, base: string) => changeDeck((text) => fileWithNotes(text, frame, notes, base)))
+  const drafts = useNoteDrafts(saveNotes)
+  const [confirmLeave, setConfirmLeave] = useState(false)
+  const leaveNow = () => {
     publish.current?.end(true)
     close(placed(slides, at))
   }
+  /** Leaves Present, once the presenter confirms it when edited notes are not saved. */
+  const leave = () => (drafts.unsaved ? setConfirmLeave(true) : leaveNow())
   const openSlide = (index: number) => {
     setLayer(null)
     go(jumpTo(index, count))
@@ -448,7 +457,7 @@ export function DrawingPresent({
 
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     const target = event.target instanceof Element ? event.target : null
-    if (event.isComposing || target?.closest(MENU)) return
+    if (event.isComposing || confirmLeave || target?.closest(MENU)) return
     const consume = () => {
       event.preventDefault()
       event.stopPropagation()
@@ -489,7 +498,6 @@ export function DrawingPresent({
 
   const audienceView = role === "audience"
   const forward = (command: Command) => toPresenter.current?.(command)
-  const saveNotes = changeDeck && ((frame: string, notes: string, base: string) => changeDeck((text) => fileWithNotes(text, frame, notes, base)))
   /** Puts the ink over the slide shown into the drawing, each stroke from the step it was drawn at,
    * and drops it from the ink layer once the picture of the changed drawing shows. */
   const keepInk =
@@ -581,7 +589,7 @@ export function DrawingPresent({
       )}
       {ink.pen.active && !audienceView && <InkBar ink={ink} theme={theme} keep={keepInk} keeping={keeping} />}
       {role === "presenter" ? (
-        <Presenter file={file} slides={slides} at={at} stepsAt={stepsAt} options={options} title={title} go={go} timer={timer} setTimer={setTimer} cursor={cursor} point={setCursor} blank={blank} ink={inkLayer} saveNotes={saveNotes} />
+        <Presenter file={file} slides={slides} at={at} stepsAt={stepsAt} options={options} title={title} go={go} timer={timer} setTimer={setTimer} cursor={cursor} point={setCursor} blank={blank} ink={inkLayer} drafts={drafts} />
       ) : (
         <>
           <Stage
@@ -642,6 +650,7 @@ export function DrawingPresent({
           {TALK_ENDED}
         </p>
       )}
+      <ConfirmAction title={LEAVE_UNSAVED_NOTES} detail={UNSAVED_NOTES_DETAIL} confirm={LEAVE_PRESENTING} onConfirm={leaveNow} open={confirmLeave} onOpenChange={setConfirmLeave} testId="leave-unsaved-notes" />
     </div>,
     document.body
   )

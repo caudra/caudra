@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { resetShownDrawings } from "#web/test/excalidraw"
 import { deckOf, DrawingPresent, type Talk } from "../drawing-present"
-import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, GO_TO_SLIDE, KEEP_INK, KEEPING_INK, NOTES_MOVED, PRESENTER, SAVE_MY_NOTES, SAVE_NOTES, SLIDES, STEP_SCRUBBER, stepMarker, stepPosition, STYLUS_DRAWS } from "../drawing-words"
+import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, GO_TO_SLIDE, KEEP_INK, KEEPING_INK, LEAVE_PRESENTING, LEAVE_UNSAVED_NOTES, NOTES_MOVED, PRESENTER, SAVE_MY_NOTES, SAVE_NOTES, SLIDES, STEP_SCRUBBER, stepMarker, stepPosition, STYLUS_DRAWS } from "../drawing-words"
 import { images } from "../image-store"
 import type { DeckChange } from "./change"
 import { NOTES_FONT_KEY } from "./notes"
@@ -249,6 +249,28 @@ test("a draft of notes stays with its slide while the audience's keys move the t
   expect(document.querySelector("textarea")).toBeNull()
   await audience.send({ type: "command", command: "previous-slide", presenter })
   expect(document.querySelector("textarea")?.value).toBe("Draft")
+})
+
+test("leaving Present asks first while a draft of notes is not saved, and staying keeps the draft", async () => {
+  const closed = await show({ talk: talkAs("presenter"), changeDeck: async () => {} })
+  const leave = () => act(async () => document.querySelector<HTMLButtonElement>(`button[aria-label="${LEAVE_PRESENTING}"]`)!.click())
+  const asking = () => document.querySelector('[role="alertdialog"]')
+  await act(async () => button(EDIT_NOTES)!.click())
+  await typeNotes("Draft")
+  await leave()
+  expect([closed.count, asking()?.textContent?.includes(LEAVE_UNSAVED_NOTES)]).toEqual([0, true])
+  await act(async () => asking()!.querySelector<HTMLButtonElement>("button:not([data-testid])")!.click())
+  expect([closed.count, asking(), document.querySelector("textarea")?.value]).toEqual([0, null, "Draft"])
+  await leave()
+  await act(async () => testId("leave-unsaved-notes")!.click())
+  expect(closed.count).toBe(1)
+})
+
+test("a draft of notes left as it was leaves Present without asking", async () => {
+  const closed = await show({ talk: talkAs("presenter"), changeDeck: async () => {} })
+  await act(async () => button(EDIT_NOTES)!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>(`button[aria-label="${LEAVE_PRESENTING}"]`)!.click())
+  expect(closed.count).toBe(1)
 })
 
 test("notes someone changed while the presenter edited them are not saved over until the presenter says so", async () => {
