@@ -191,7 +191,7 @@ pub use shells::{
 };
 pub use snapshot::TaskSnapshot;
 pub use wait_nudge::WaitNudge;
-pub use work::SessionWork;
+pub use work::{DeliveryHold, SessionWork};
 
 impl From<&TaskRecord> for TaskStatus {
     fn from(record: &TaskRecord) -> Self {

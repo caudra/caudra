@@ -16,6 +16,7 @@
 //! snapshot, so the "only `run` publishes" invariant is enforced by the type system. Inside
 //! the crate, a native session copy publishes the snapshots its host sent.
 
+pub mod auth_source;
 pub mod call;
 pub mod code;
 pub mod config;
@@ -23,6 +24,7 @@ pub mod elicitation;
 pub mod elicitor;
 pub mod era;
 pub mod error;
+pub mod file;
 pub mod http;
 pub mod inbound;
 pub mod kind;
@@ -45,7 +47,9 @@ use std::time::Duration;
 use crate::tools::{ToolContext, ToolFilter};
 use crate::{AgentError, McpPromptRef, Message};
 use arc_swap::{ArcSwap, Guard};
-use caudra_config::{AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource};
+use caudra_config::{
+    AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource, global_config_dir,
+};
 use caudra_storage::StateDir;
 use caudra_storage::mcp_trust::{is_project_trusted, revoke_project_trust, trust_project};
 use event_listener::{Event, EventListener};
@@ -53,6 +57,7 @@ use serde_json::{Value, json};
 use smol::Timer;
 use tracing::{debug, info, warn};
 
+use self::auth_source::AuthSource;
 use self::call::{CallScope, Elicitor};
 use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 #[cfg(debug_assertions)]
@@ -60,9 +65,9 @@ use self::config::STDIO_TRANSPORT;
 use self::config::{
     LocalExecutionPolicy, McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary,
     McpServerInfo, McpServerStatus, OauthClientConfig, RawServerConfig, RawTransport, ServerConfig,
-    Transport, authority_digest, load_config, load_global_config, parse_server,
-    requires_project_trust, resolve_http_addresses, review_summary, risky_ip, security_digest,
-    transport_kind,
+    Transport, authority_digest, complete, load_config, load_config_from, load_global_config,
+    load_global_config_from, parse_server, requires_project_trust, resolve_http_addresses,
+    review_summary, risky_ip, security_digest, transport_kind,
 };
 use self::elicitor::ElicitorFactory;
 use self::error::McpError;
@@ -308,25 +313,48 @@ impl ServerEntry {
     }
 
     /// Lists the running server again, after [`LIST_CHANGE_DEBOUNCE`], each
-    /// time it says its tools, prompts or resources changed.
-    fn watch_lists(&mut self, relisted: &flume::Sender<Relisted>) {
+    /// time it says its tools, prompts or resources changed, until it refuses
+    /// the sign-in for good.
+    fn watch_lists(
+        &mut self,
+        relisted: &flume::Sender<Relisted>,
+        refused: &flume::Sender<Refusal>,
+    ) {
         if self.list_watch.is_some() {
             return;
         }
         let Some(connection) = self.transport.clone() else {
             return;
         };
-        let Some(changes) = connection.inbound().map(|inbound| inbound.list_changes()) else {
+        let Some((changes, refusals)) = connection
+            .inbound()
+            .map(|inbound| (inbound.list_changes(), inbound.refusals()))
+        else {
             return;
         };
         let server = self.name.clone();
         let relisted = relisted.clone();
+        let refused = refused.clone();
         let offers_resources = self
             .discovery
             .as_ref()
             .is_some_and(|discovery| discovery.capabilities.resources.is_some());
         self.list_watch = Some(smol::spawn(async move {
-            while let Ok(first) = changes.recv_async().await {
+            loop {
+                let first = futures_lite::future::or(
+                    async { changes.recv_async().await.map(Some) },
+                    async { refusals.recv_async().await.map(|()| None) },
+                )
+                .await;
+                let first = match first {
+                    Ok(Some(first)) => first,
+                    Ok(None) => {
+                        let refusal = Refusal { server, connection };
+                        let _ = refused.send_async(refusal).await;
+                        return;
+                    }
+                    Err(_) => return,
+                };
                 Timer::after(LIST_CHANGE_DEBOUNCE).await;
                 let changed: HashSet<ListKind> = changes.drain().chain([first]).collect();
                 let tools = if changed.contains(&ListKind::Tools) {
@@ -379,17 +407,32 @@ struct Relisted {
     resources: Option<Result<ResourceLists, McpError>>,
 }
 
+/// A running server that refused the sign-in for good.
+struct Refusal {
+    server: String,
+    connection: Arc<dyn McpTransport>,
+}
+
+/// The entry `server` names while `connection` is still its connection.
+fn entry_on<'a>(
+    inner: &'a mut McpManagerInner,
+    server: &str,
+    connection: &Arc<dyn McpTransport>,
+) -> Option<&'a mut ServerEntry> {
+    inner.entries.iter_mut().find(|entry| {
+        entry.name == server
+            && entry
+                .transport
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, connection))
+    })
+}
+
 /// Lands a relisting on the connection it was fetched over, and nowhere
 /// else. A list that failed keeps the one before it. Whether anything
 /// landed, and so needs publishing.
 fn apply_relisted(inner: &mut McpManagerInner, relisted: Relisted) -> bool {
-    let Some(entry) = inner.entries.iter_mut().find(|entry| {
-        entry.name == relisted.server
-            && entry
-                .transport
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &relisted.connection))
-    }) else {
+    let Some(entry) = entry_on(inner, &relisted.server, &relisted.connection) else {
         return false;
     };
     let mut landed = false;
@@ -442,6 +485,10 @@ struct McpManagerInner {
     generation: u64,
     /// Fixed at startup: a reload may never relax how local servers run.
     local_execution: LocalExecutionPolicy,
+    /// Where [`McpCommand::Reread`] reads the files from: the project the
+    /// servers started for, and the global config directory.
+    project_root: Option<PathBuf>,
+    global_dir: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -854,6 +901,9 @@ pub enum McpCommand {
     Reload {
         config: McpConfig,
     },
+    /// Reads the files the servers started from again and applies them as
+    /// [`Self::Reload`] does, for a writer that does not know where they came from.
+    Reread,
     /// Drain every running transport and stop the loop. The loop sends `()` on `ack` once
     /// every shutdown has finished, so callers can wait with a timeout.
     Shutdown {
@@ -1125,10 +1175,13 @@ fn mcp_entries(tools: &[String]) -> Arc<[String]> {
 }
 
 impl McpHandle {
-    pub fn send(&self, cmd: McpCommand) {
-        if let Err(e) = self.cmd_tx.try_send(cmd) {
+    /// Whether the servers' command loop took `cmd`.
+    pub fn send(&self, cmd: McpCommand) -> bool {
+        let sent = self.cmd_tx.try_send(cmd);
+        if let Err(e) = &sent {
             warn!(error = %e, "MCP command loop is gone");
         }
+        sent.is_ok()
     }
 
     /// Resolves once every enabled server has connected or failed. Await it
@@ -1161,6 +1214,11 @@ impl McpHandle {
     /// now claims the name.
     pub fn reload(&self, config: McpConfig) {
         self.send(McpCommand::Reload { config });
+    }
+
+    /// Whether both handles reach the same running servers.
+    pub fn same_servers(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.snapshot, &other.snapshot)
     }
 
     pub fn has_tool(&self, name: &str) -> bool {
@@ -1312,23 +1370,26 @@ pub async fn start_global_connected(cwd: &Path) -> (Option<McpHandle>, McpConfig
     (handle, config_errors)
 }
 
-pub async fn start_global(cwd: &Path) -> (Option<McpHandle>, McpConfigErrors) {
+/// The global file's servers under a remote session's rules, in a manager
+/// that runs even with none, so a [`McpCommand::Reread`] adds the first.
+pub async fn start_global(cwd: &Path) -> (McpHandle, McpConfigErrors) {
     let cwd = cwd.to_owned();
     let (config, config_errors) = smol::unblock(move || load_global_config(&cwd)).await;
-    (start_with_config(config), config_errors)
+    (start_rereadable(config), config_errors)
 }
 
-/// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
-/// runtime server can never swap out the credentials the user configured or
-/// revive one they disabled.
+/// `start` plus servers declared at runtime, in a manager that runs even
+/// with none, so a [`McpCommand::Reread`] adds the first. `mcp.toml` wins on
+/// name, so a runtime server can never swap out the credentials the user
+/// configured or revive one they disabled.
 pub async fn start_with_extra(
     cwd: &Path,
     extra: Vec<(String, RawTransport)>,
-) -> (Option<McpHandle>, McpConfigErrors) {
+) -> (McpHandle, McpConfigErrors) {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) = smol::unblock(move || load_config(&owned_cwd)).await;
     merge_runtime_servers(&mut config, extra);
-    (start_with_config(config), config_errors)
+    (start_rereadable(config), config_errors)
 }
 
 pub async fn pending_startup_trust(
@@ -1369,6 +1430,11 @@ pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
     start_with_config_and_state(config, StateDir::resolve().ok())
 }
 
+/// [`start_with_config`] that starts the manager even with no servers.
+pub fn start_rereadable(config: McpConfig) -> McpHandle {
+    start_manager(config, StateDir::resolve().ok())
+}
+
 fn start_with_config_and_state(
     config: McpConfig,
     state_dir: Option<StateDir>,
@@ -1377,7 +1443,10 @@ fn start_with_config_and_state(
         tracing::info!("no MCP servers configured, skipping");
         return None;
     }
+    Some(start_manager(config, state_dir))
+}
 
+fn start_manager(config: McpConfig, state_dir: Option<StateDir>) -> McpHandle {
     let inner = parse_entries(config, state_dir);
 
     let snapshot = Arc::<Published>::default();
@@ -1396,7 +1465,7 @@ fn start_with_config_and_state(
     info!(total = inner.entries.len(), "MCP servers connecting");
 
     smol::spawn(run(inner, index, snapshot, cmd_rx, ready_tx)).detach();
-    Some(handle)
+    handle
 }
 
 /// Connect results ride the same loop as commands, so a `Shutdown` arriving
@@ -1404,6 +1473,7 @@ fn start_with_config_and_state(
 enum Step {
     Connected(Connect),
     Relisted(Relisted),
+    Refused(Refusal),
     Command(McpCommand),
     /// Every handle is gone.
     Closed,
@@ -1430,6 +1500,7 @@ async fn run(
 ) {
     let (connected_tx, connected_rx) = flume::unbounded();
     let (relisted_tx, relisted_rx) = flume::unbounded();
+    let (refused_tx, refused_rx) = flume::unbounded();
     let mut connects = spawn_connects(&inner, STARTUP_EPOCH, &connected_tx);
     let mut ready = Some(ready_tx);
 
@@ -1437,7 +1508,7 @@ async fn run(
     loop {
         release_ready(&inner, &mut ready);
         for entry in &mut inner.entries {
-            entry.watch_lists(&relisted_tx);
+            entry.watch_lists(&relisted_tx, &refused_tx);
         }
         let step = futures_lite::future::or(
             async {
@@ -1455,12 +1526,21 @@ async fn run(
                         Err(_) => futures_lite::future::pending().await,
                     }
                 },
-                async {
-                    match cmd_rx.recv_async().await {
-                        Ok(cmd) => Step::Command(cmd),
-                        Err(_) => Step::Closed,
-                    }
-                },
+                futures_lite::future::or(
+                    async {
+                        match refused_rx.recv_async().await {
+                            Ok(refusal) => Step::Refused(refusal),
+                            // `run` keeps a sender for new watches, so this never closes.
+                            Err(_) => futures_lite::future::pending().await,
+                        }
+                    },
+                    async {
+                        match cmd_rx.recv_async().await {
+                            Ok(cmd) => Step::Command(cmd),
+                            Err(_) => Step::Closed,
+                        }
+                    },
+                ),
             ),
         )
         .await;
@@ -1483,8 +1563,18 @@ async fn run(
                     continue;
                 }
             }
+            Step::Refused(refusal) => {
+                if !apply_refusal(&mut inner, refusal).await {
+                    continue;
+                }
+            }
             Step::Command(McpCommand::Reload { config }) => {
                 handle_reload(&mut inner, &mut connects, &connected_tx, config).await;
+            }
+            Step::Command(McpCommand::Reread) => {
+                if let Some(config) = reread(&inner).await {
+                    handle_reload(&mut inner, &mut connects, &connected_tx, config).await;
+                }
             }
             Step::Command(McpCommand::Toggle { server, enabled }) => {
                 handle_toggle(&mut inner, &server, enabled).await;
@@ -1742,6 +1832,30 @@ async fn handle_reject(inner: &mut McpManagerInner, server_name: &str) {
     handle_toggle(inner, server_name, false).await;
 }
 
+/// The files `inner` started from as they are now: the global file alone for
+/// servers that run under a remote session's rules, else the global and the
+/// project's. `None` when it started from no file or one does not load, which
+/// keeps the servers it runs.
+async fn reread(inner: &McpManagerInner) -> Option<McpConfig> {
+    let policy = inner.local_execution;
+    let root = inner.project_root.clone();
+    let global_dir = inner.global_dir.clone();
+    let loaded = smol::unblock(move || match (policy, root) {
+        (LocalExecutionPolicy::RemoteLocal, root) => Some(complete(load_global_config_from(
+            root.as_deref().unwrap_or(Path::new("")),
+            global_dir.as_deref(),
+        ))),
+        (LocalExecutionPolicy::Embedded, Some(root)) => {
+            Some(complete(load_config_from(&root, global_dir.as_deref())))
+        }
+        (LocalExecutionPolicy::Embedded, None) => None,
+    })
+    .await?;
+    loaded
+        .inspect_err(|errors| warn!(%errors, "MCP config reread failed; keeping the servers"))
+        .ok()
+}
+
 /// Logs names and counts only: a definition may carry secrets from `{env:NAME}`.
 async fn handle_reload(
     inner: &mut McpManagerInner,
@@ -1923,6 +2037,18 @@ fn stored_project_trust(
     }
 }
 
+/// Drops the connection a server refused for good and reports the refusal,
+/// unless the connection was already replaced. Whether anything changed.
+async fn apply_refusal(inner: &mut McpManagerInner, refusal: Refusal) -> bool {
+    let Some(entry) = entry_on(inner, &refusal.server, &refusal.connection) else {
+        return false;
+    };
+    warn!(server = %entry.name, "MCP server refused its sign-in");
+    entry.clear_connection().await;
+    entry.status = McpServerStatus::Refused;
+    true
+}
+
 fn status_from_err(e: &McpError) -> McpServerStatus {
     match e {
         McpError::HttpError {
@@ -1971,7 +2097,9 @@ async fn start_server(config: &ServerConfig, trusted: bool) -> Result<StartResul
             headers,
             resolved,
             config.timeout,
-            caudra_storage::StateDir::resolve().ok(),
+            caudra_storage::StateDir::resolve()
+                .ok()
+                .map(AuthSource::Stored),
         )?),
     };
     let discovery = era::connect(transport.as_ref(), config.timeout).await?;
@@ -2139,6 +2267,8 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         state_dir,
         generation: 0,
         local_execution,
+        project_root,
+        global_dir: global_config_dir(),
     }
 }
 
@@ -2498,6 +2628,8 @@ fn stub_session_from(
         state_dir: None,
         generation: 0,
         local_execution: LocalExecutionPolicy::Embedded,
+        project_root: None,
+        global_dir: None,
     };
     let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
     let snapshot = Arc::<Published>::default();
@@ -2508,6 +2640,26 @@ fn stub_session_from(
         snapshot,
         ready_rx: flume::bounded(0).1,
     })
+}
+
+/// One set of running servers, with how many sessions share it.
+pub struct McpServerSet {
+    pub handle: McpHandle,
+    pub sessions: usize,
+}
+
+/// A handle of no servers whose commands arrive on the receiver, for tests of
+/// what other crates tell running servers.
+#[cfg(debug_assertions)]
+pub fn listening_handle() -> (McpHandle, flume::Receiver<McpCommand>) {
+    let (cmd_tx, commands) = flume::unbounded();
+    let handle = McpHandle {
+        cmd_tx,
+        index: Arc::new(ArcSwap::from_pointee(ToolIndex::default())),
+        snapshot: Arc::default(),
+        ready_rx: flume::bounded(0).1,
+    };
+    (handle, commands)
 }
 
 #[cfg(test)]
@@ -2846,6 +2998,8 @@ mod tests {
             state_dir: None,
             generation: 0,
             local_execution: LocalExecutionPolicy::Embedded,
+            project_root: None,
+            global_dir: None,
         };
         let handle = published(&inner);
         (inner, McpSession::new(handle))
@@ -3459,6 +3613,8 @@ mod tests {
                 state_dir: None,
                 generation: 0,
                 local_execution: LocalExecutionPolicy::Embedded,
+                project_root: None,
+                global_dir: None,
             };
             let index = Arc::new(ArcSwap::from_pointee(ToolIndex::default()));
             let snapshot = Arc::<Published>::default();
@@ -3793,6 +3949,89 @@ mod tests {
         });
     }
 
+    #[test_case(false; "local")]
+    #[test_case(true; "remote")]
+    fn reread_applies_the_files_as_they_are_now(remote: bool) {
+        smol::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("global");
+            std::fs::create_dir(&global).unwrap();
+            let write = |enabled: bool| {
+                std::fs::write(
+                    global.join(MCP_FILE),
+                    format!(
+                        "{CONFIG_VERSION_KEY} = {MCP_VERSION}\n[mcp.{RELOAD_SERVER}]\ncommand = ['{MISSING_PROGRAM}']\nenabled = {enabled}\n"
+                    ),
+                )
+                .unwrap();
+            };
+            write(true);
+            let loaded = if remote {
+                config::load_global_config_from(tmp.path(), Some(&global))
+            } else {
+                config::load_config_from(tmp.path(), Some(&global))
+            };
+            let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
+            inner.global_dir = Some(global.clone());
+            let transport = connect_fake(&mut inner, RELOAD_SERVER);
+            write(false);
+
+            let config = reread(&inner).await.unwrap();
+            let (connects, _rx) = reload(&mut inner, config).await;
+
+            assert!(connects.is_empty());
+            assert_eq!(transport.shutdowns(), 1);
+            assert_eq!(
+                entry(&inner, RELOAD_SERVER).status,
+                McpServerStatus::Disabled
+            );
+        });
+    }
+
+    /// A session that started with no servers keeps a manager, which a
+    /// reread fills once the file names one.
+    #[test]
+    fn reread_adds_the_first_server_to_an_empty_manager() {
+        smol::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("global");
+            std::fs::create_dir(&global).unwrap();
+            let loaded = config::load_config_from(tmp.path(), Some(&global));
+            let mut inner = parse_entries(config::complete(loaded).unwrap(), None);
+            inner.global_dir = Some(global.clone());
+            let handle = published(&inner);
+            let (cmd_tx, cmd_rx) = flume::unbounded();
+            let handle = McpHandle { cmd_tx, ..handle };
+            let loop_task = smol::spawn(run(
+                inner,
+                Arc::clone(&handle.index),
+                Arc::clone(&handle.snapshot),
+                cmd_rx,
+                flume::bounded(0).0,
+            ));
+            std::fs::write(
+                global.join(MCP_FILE),
+                format!(
+                    "{CONFIG_VERSION_KEY} = {MCP_VERSION}\n[mcp.{RELOAD_SERVER}]\ncommand = ['{MISSING_PROGRAM}']\nenabled = false\n"
+                ),
+            )
+            .unwrap();
+
+            assert!(handle.send(McpCommand::Reread));
+            handle.shutdown().await;
+            loop_task.await;
+
+            let names: Vec<String> = handle
+                .reader()
+                .load()
+                .infos
+                .iter()
+                .map(|info| info.name.clone())
+                .collect();
+            assert_eq!(names, [RELOAD_SERVER]);
+        });
+    }
+
     #[test_case(false; "unclaimed")]
     #[test_case(true; "claimed_by_a_file")]
     fn reload_keeps_runtime_servers_unless_a_file_claims_the_name(claimed: bool) {
@@ -3974,7 +4213,7 @@ mod tests {
             let (mut inner, handle) =
                 setup(vec![fake_entry(RELOAD_SERVER, Arc::clone(&transport) as _)]);
             let (relisted_tx, relisted_rx) = flume::unbounded();
-            inner.entries[0].watch_lists(&relisted_tx);
+            inner.entries[0].watch_lists(&relisted_tx, &flume::unbounded().0);
 
             *transport.tools.lock().unwrap() = vec![FAKE_TOOL, ADDED_TOOL];
             for _ in 0..LIST_CHANGE_BURST {
@@ -4007,6 +4246,26 @@ mod tests {
         };
         assert!(!apply_relisted(&mut inner, stale));
         assert_eq!(inner.entries[0].tools.len(), 1);
+    }
+
+    #[test]
+    fn a_refused_sign_in_takes_the_server_down_to_refused() {
+        smol::block_on(async {
+            let transport = ListingTransport::new(&[FAKE_TOOL]);
+            let (mut inner, handle) =
+                setup(vec![fake_entry(RELOAD_SERVER, Arc::clone(&transport) as _)]);
+            let (refused_tx, refused_rx) = flume::unbounded();
+            inner.entries[0].watch_lists(&flume::unbounded().0, &refused_tx);
+
+            transport.inbound.refuse();
+            let refusal = refused_rx.recv_async().await.unwrap();
+            assert!(apply_refusal(&mut inner, refusal).await);
+            publish(&inner, &handle.index, &handle.snapshot);
+
+            assert_eq!(inner.entries[0].status, McpServerStatus::Refused);
+            assert!(inner.entries[0].transport.is_none());
+            assert!(!handle.has_tool(&qualified(FAKE_TOOL)));
+        });
     }
 
     #[test_case(json!({"$ref": "https://example.com/schema.json"}), false ; "remote_ref_excluded")]

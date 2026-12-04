@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::env;
 #[cfg(unix)]
 use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -9,6 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -57,6 +59,13 @@ use crate::{
 };
 #[cfg(unix)]
 use crate::{Claim, Instance};
+
+/// Set in a test that runs again in a process of its own config, to the
+/// directory it holds.
+pub(crate) const OWN_CONFIG_ENV: &str = "CAUDRA_TEST_OWN_CONFIG";
+/// What a test in its own config prints once it ran to its end.
+pub(crate) const OWN_CONFIG_DONE: &str = "ran to its end with a config of its own";
+const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
 
 /// Long enough for any request a test makes, so a server that never answers
 /// fails the test instead of hanging it.
@@ -1265,4 +1274,26 @@ pub(crate) async fn pongs_buffered_for_a_ping_flood<S: SocketRead + SocketWrite 
         }
     }
     buffered
+}
+
+/// Runs `test` again in a process of its own, with a config directory no
+/// other test shares and `vars` set, as it writes `providers.toml`, and
+/// fails unless the test printed [`OWN_CONFIG_DONE`] there at its end.
+pub(crate) fn in_own_config(test: &str, vars: &[(&str, &str)]) {
+    let config = TempDir::new().unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(OWN_CONFIG_ENV, config.path())
+        .env(CONFIG_HOME_ENV, config.path())
+        .envs(vars.iter().copied())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{test} failed in its own process: {output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(OWN_CONFIG_DONE),
+        "{test} never ran to its end: {output:?}"
+    );
 }

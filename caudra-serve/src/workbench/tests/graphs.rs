@@ -29,6 +29,12 @@ const GRAPH: &str = r#"{"cgraph":0,"id":"people"}
 {"kind":"claim","id":"c_role","subject":"o_ada","predicate":"p:local/role","value":"engineer","source":"s_web","selector":{"exact":"Ada is an engineer"},"recorded_at":"2025-02-01T00:00:00Z","recorded_by":"user","batch":"b_import"}
 {"kind":"note","id":"n_ada","author":"user","body":"Checked with Ada.","targets":["o_ada"],"recorded_at":"2025-02-01T00:00:01Z","recorded_by":"user","batch":"b_import"}
 "#;
+/// A person an agent proposed, waiting for review.
+const PROPOSED: &str = r#"{"kind":"object","id":"o_dee","label":"Dee","types":["t:local/Person"],"status":"proposed","recorded_at":"2025-07-01T00:00:00Z","recorded_by":"agent:caudra","batch":"b_agent"}
+"#;
+const DEE: &str = "o_dee";
+const QUEUE: &str = "graph/queue";
+const REVIEW: &str = "graph/review";
 const CY: &str = r#""label":"Cy""#;
 const CYRUS: &str = r#""label":"Cyrus""#;
 const ADA: &str = "o_ada";
@@ -45,6 +51,9 @@ const FIXED_COMMITS: [&str; 2] = [
 ];
 const FIXED_INITIAL: &str = "3333333333333333333333333333333333333333";
 const FIXED_TIME: i64 = 1_767_225_600;
+/// What the fixture writes for the review record a review wrote, and the version it left.
+const FIXED_REVIEW: &str = "r_fixed";
+const FIXED_REVIEWED: &str = "4444444444444444444444444444444444444444444444444444444444444444";
 
 fn graphs_on() -> Fixture {
     Fixture::configured(|projects| projects.with_graphs(true))
@@ -55,6 +64,15 @@ fn with_graph() -> Fixture {
     let fixture = graphs_on();
     fs::write(fixture.root.path().join(GRAPH_FILE), GRAPH).unwrap();
     fixture
+}
+
+/// A fixture with the experiment on and [`GRAPH`] with [`PROPOSED`] in the worktree, answering
+/// that version's SHA-256.
+fn with_proposal() -> (Fixture, String) {
+    let fixture = graphs_on();
+    let graph = format!("{GRAPH}{PROPOSED}");
+    fs::write(fixture.root.path().join(GRAPH_FILE), &graph).unwrap();
+    (fixture, hash(graph.as_bytes()))
 }
 
 /// Commits the graph as it is in the worktree and answers the commit.
@@ -85,6 +103,7 @@ fn ids(items: &Value, key: &str) -> Vec<String> {
 #[test_case("graph/evidence" ; "evidence")]
 #[test_case("graph/attachment" ; "attachment")]
 #[test_case("graph/diff" ; "diff")]
+#[test_case(QUEUE ; "queue")]
 fn graph_reads_are_refused_while_the_experiment_is_off(route: &str) {
     let fixture = Fixture::new();
     fs::write(fixture.root.path().join(GRAPH_FILE), GRAPH).unwrap();
@@ -98,6 +117,66 @@ fn graph_reads_are_refused_while_the_experiment_is_off(route: &str) {
     let refusal: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(refusal["error"], GRAPHS_OFF);
     assert_eq!(refusal["reason"], GRAPHS_OFF_REASON);
+}
+
+#[test]
+fn a_review_is_refused_while_the_experiment_is_off() {
+    let fixture = Fixture::new();
+    let graph = format!("{GRAPH}{PROPOSED}");
+    fs::write(fixture.root.path().join(GRAPH_FILE), &graph).unwrap();
+    let decisions = json!([{"target": DEE, "verdict": "accept"}]);
+
+    let reply = fixture.post(
+        REVIEW,
+        json!({"path": GRAPH_FILE, "base": hash(graph.as_bytes()), "decisions": decisions}),
+    );
+
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert!(reply.body.contains(GRAPHS_OFF), "{}", reply.body);
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(GRAPH_FILE)).unwrap(),
+        graph
+    );
+}
+
+#[test]
+fn an_accepted_entry_leaves_the_queue() {
+    let (fixture, base) = with_proposal();
+    let accept = json!([{"target": DEE, "verdict": "accept", "reason": "On the team page"}]);
+
+    let before = fixture.ok(QUEUE, json!({"path": GRAPH_FILE}));
+    let reviewed = fixture.ok(
+        REVIEW,
+        json!({"path": GRAPH_FILE, "base": base, "decisions": accept}),
+    );
+    let after = fixture.ok(QUEUE, json!({"path": GRAPH_FILE}));
+
+    assert_eq!(ids(&before["page"]["items"], "/target"), [DEE]);
+    assert_eq!(before["counts"]["objects"], 1);
+    assert_eq!(reviewed["written"].as_array().map(Vec::len), Some(1));
+    assert_eq!(after["page"]["total"], 0);
+}
+
+#[test]
+fn a_review_against_a_stale_version_writes_nothing() {
+    let (fixture, base) = with_proposal();
+    let accept = json!([{"target": DEE, "verdict": "accept"}]);
+    fixture.ok(
+        REVIEW,
+        json!({"path": GRAPH_FILE, "base": base, "decisions": accept}),
+    );
+    let written = fs::read_to_string(fixture.root.path().join(GRAPH_FILE)).unwrap();
+
+    let reply = fixture.post(
+        REVIEW,
+        json!({"path": GRAPH_FILE, "base": base, "decisions": [{"target": DEE, "verdict": "reject"}]}),
+    );
+
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(GRAPH_FILE)).unwrap(),
+        written
+    );
 }
 
 #[test]
@@ -321,6 +400,14 @@ fn graph_replies_match_the_web_fixture() {
         commit["committed"] = json!(FIXED_TIME);
     }
     let off = Fixture::new().post(OUTLINE, json!({"path": GRAPH_FILE}));
+    let (proposal, base) = with_proposal();
+    let queue = proposal.ok(QUEUE, json!({"path": GRAPH_FILE}));
+    let mut review = proposal.ok(
+        REVIEW,
+        json!({"path": GRAPH_FILE, "base": base, "decisions": [{"target": DEE, "verdict": "dispute"}]}),
+    );
+    review["written"] = json!([FIXED_REVIEW]);
+    review["sha256"] = json!(FIXED_REVIEWED);
     let value = json!({
         "revisions": revisions,
         "outline": fixture.ok(OUTLINE, target(json!({}))),
@@ -336,6 +423,8 @@ fn graph_replies_match_the_web_fixture() {
         "attachment": fixture.ok("graph/attachment", target(json!({"revision": second, "ids": [ADA, ADA_AT_ACME]}))),
         "diff": fixture.ok("graph/diff", target(json!({"old": first, "new": second}))),
         "off": serde_json::from_str::<Value>(&off.body).unwrap(),
+        "queue": queue,
+        "review": review,
     })
     .to_string()
     .replace(&second, FIXED_COMMITS[0]);

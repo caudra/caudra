@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread;
 
 use caudra_agent::memory::store::{MemoryStore, collection_dir};
 use caudra_agent::memory::sync::{
@@ -30,11 +31,13 @@ use tokio::runtime::Handle;
 use tokio::{task, time};
 
 use super::headless::{parts, state_dir};
+use super::hub_assignments::hold;
 use super::relay::{Paired, Process, refusal};
-use super::{FIRST_EPOCH, HUB_LABEL, Rig, WAIT, eventually, link_hub};
+use super::{FIRST_EPOCH, HUB_LABEL, Rig, TestNode, WAIT, eventually, link_hub};
 use crate::access::Scope;
 use crate::link::dial::{Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, NodeParts, pair_hub};
+use crate::link::hub_accounts::Pause;
 use crate::link::memory::{MAX_MANIFEST_NOTES, NodeMemory};
 use crate::link::memory_api::{COLLECTIONS_PATH, CollectionView, NoteText};
 use crate::link::registry::node_id;
@@ -914,6 +917,42 @@ fn a_revoked_node_gets_nothing_more_and_keeps_its_copy() {
     assert_eq!(node.file(TEAM, NAME).as_deref(), Some(BODY));
     assert!(node.journal().mirrors(TEAM).unwrap());
     assert!(!sync.collections().unwrap()[&collection(TEAM)].contains(&node.id));
+}
+
+/// A share that found the node paired before a removal took its turn saves
+/// first, and the removal takes it back, so the node, paired again, is no
+/// member.
+#[test]
+fn a_share_checked_before_a_removal_is_gone_once_the_node_pairs_again() {
+    let rig = sharing_hub();
+    let node = TestNode::local(Arc::default());
+    let open = node.pair(&rig.invite()).unwrap();
+    let id = node.id();
+    let links = Arc::clone(rig.hub.server.links().unwrap());
+    let checked = hold(&links, Pause::Checked);
+    let removing = hold(&links, Pause::Removing);
+
+    let (shared, removed) = thread::scope(|scope| {
+        let sharing = scope.spawn(|| rig.send(Method::PUT, &member_path(TEAM, &id), None).status);
+        checked.wait();
+        let removal = scope.spawn(|| rig.remove(&id));
+        removing.wait();
+        removing.wait();
+        checked.wait();
+        (sharing.join().unwrap(), removal.join().unwrap())
+    });
+    node.ended(open);
+    let _open = node.pair(&rig.invite()).unwrap();
+
+    assert_eq!(shared, StatusCode::NO_CONTENT);
+    assert_eq!(removed, StatusCode::NO_CONTENT);
+    let members = links.memory_sync().unwrap().collections().unwrap();
+    assert!(
+        !members
+            .get(&collection(TEAM))
+            .is_some_and(|members| members.contains(&id)),
+        "{members:?}"
+    );
 }
 
 #[test]

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react"
-import { CircleAlertIcon, CloudOffIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, UnlinkIcon } from "lucide-react"
+import { CircleAlertIcon, CloudOffIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
 import { NODE_INCOMPATIBLE, type NodeAccounts } from "@/accounts/fleet"
 import { ConfirmAction, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
@@ -7,14 +7,17 @@ import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/d
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { Pager } from "#web/components/surfaces/pager"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
+import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import { formatTime } from "@/devices/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { pageOf, usePage } from "@/lib/pages"
 import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
 import { NodeLimits } from "#web/nodes/limits-panel"
-import { attention, management, MANAGEMENT_TEXT, NEEDS_ATTENTION, quotaSummary } from "@/nodes/fleet"
+import { attention, management, MANAGEMENT_TEXT, matchingNodes, NEEDS_ATTENTION, NODE_PAGES, quotaSummary, selectNode } from "@/nodes/fleet"
 import { routeDetail, routeLabel, TRANSPORTS, type Route } from "@/lib/route"
 import { hubName, listedNodes, localProcesses, OFFLINE, ONLINE, PAUSED, sessionCount, useApp } from "@/store"
 
@@ -28,7 +31,9 @@ export { OFFLINE, ONLINE, PAUSED }
 export const REVOKED = "Revoked"
 export const NEEDS_UPDATE = "Needs update"
 export const REVOKE_DETAIL =
-  "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
+  "For a lost machine or a key that may be compromised. Its links and sockets close, and it can never link again, even with a new invitation. To pair it again later, remove it instead. Its sessions keep running where it runs."
+export const REMOVE_DETAIL =
+  "Its links and sockets close, and this server takes back the accounts, models and memory collections it shared with the node. A new invitation pairs it again as a new node, without them. Its sessions keep running where it runs."
 export const GRANTS_DETAIL = "What this server may use on the node. The node's link limits can still narrow it."
 export const SCOPE_TEXT: Record<NodeScope, { label: string; detail: string }> = {
   sessions: { label: "Sessions", detail: "Open, start and attach to its sessions" },
@@ -51,6 +56,27 @@ function count(total: number, noun: string, nouns = `${noun}s`): string {
 
 function nodeActions(label: string): string {
   return `Actions for ${label}`
+}
+
+/** The machines chosen on the Nodes page for a change to many at once, and the search that narrows the list. */
+export interface NodeSelection {
+  chosen: ReadonlySet<NodeId>
+  choose: (node: NodeId, on: boolean) => void
+  query: string
+}
+
+/** The box that chooses one machine, null without a selection. */
+function SelectBox({ node, label, selection }: { node: NodeId; label: string; selection?: NodeSelection }) {
+  if (!selection) return null
+  return (
+    <Checkbox
+      checked={selection.chosen.has(node)}
+      onCheckedChange={(checked) => selection.choose(node, checked === true)}
+      aria-label={selectNode(label)}
+      className="mt-2 pointer-coarse:size-5"
+      data-testid="node-select"
+    />
+  )
 }
 
 function paired(node: LinkedNode): boolean {
@@ -202,6 +228,14 @@ function RevokeNode({ node, ...props }: { node: LinkedNode } & Pick<ConfirmActio
   return <ConfirmAction title={`Revoke ${node.label}?`} detail={REVOKE_DETAIL} confirm="Revoke" onConfirm={() => void revoke(node.id)} testId="confirm-revoke-node" {...props} />
 }
 
+function RemoveNode({ node, onRemoved, ...props }: { node: LinkedNode; onRemoved?: () => void } & Pick<ConfirmActionProps, "open" | "onOpenChange" | "children">) {
+  const remove = useApp((state) => state.removeNode)
+  const confirm = async () => {
+    if (await remove(node.id)) onRemoved?.()
+  }
+  return <ConfirmAction title={`Remove ${node.label}?`} detail={REMOVE_DETAIL} confirm="Remove" onConfirm={() => void confirm()} testId="confirm-remove-node" {...props} />
+}
+
 /** How far the hub manages a paired node, with what that means on hover. */
 function ManagementPill({ node }: { node: LinkedNode }) {
   const managed = management(node)
@@ -222,7 +256,7 @@ function AttentionPill({ reasons }: { reasons: string[] }) {
 
 /** The server itself, by the name every device shows for it, with the
  * processes of its machine that link to it. */
-function HubCard({ locals, accounts, onOpen }: { locals: LinkedNode[]; accounts: NodeAccounts | undefined; onOpen: () => void }) {
+function HubCard({ locals, accounts, onOpen, selection }: { locals: LinkedNode[]; accounts: NodeAccounts | undefined; onOpen: () => void; selection?: NodeSelection }) {
   const name = useApp(hubName)
   const host = useApp((state) => state.info?.host ?? null)
   const renameHub = useApp((state) => state.renameHub)
@@ -243,6 +277,7 @@ function HubCard({ locals, accounts, onOpen }: { locals: LinkedNode[]; accounts:
       icon={ServerIcon}
       title={<span data-testid="hub-label">{name}</span>}
       onOpen={onOpen}
+      leading={<SelectBox node={SELF_NODE} label={name} selection={selection} />}
       data-testid="hub-card"
       data-node-id={SELF_NODE}
       pills={
@@ -268,17 +303,19 @@ function HubCard({ locals, accounts, onOpen }: { locals: LinkedNode[]; accounts:
   )
 }
 
-function NodeCard({ node, accounts, onOpen }: { node: LinkedNode; accounts: NodeAccounts | undefined; onOpen: () => void }) {
+function NodeCard({ node, accounts, onOpen, selection }: { node: LinkedNode; accounts: NodeAccounts | undefined; onOpen: () => void; selection?: NodeSelection }) {
   const renameNode = useApp((state) => state.renameNode)
   const skew = useSkew([node])
   const { summary, reasons } = quotaOf(accounts, skew)
   const [renaming, setRenaming] = useState(false)
   const [revoking, setRevoking] = useState(false)
+  const [removing, setRemoving] = useState(false)
   const actions: RowAction[] = [
     { label: "Details…", icon: InfoIcon, onSelect: onOpen, movesFocus: true },
     ...(paired(node)
       ? [
           { label: "Rename", icon: PencilIcon, onSelect: () => setRenaming(true), movesFocus: true, testId: "rename-node" },
+          { label: "Remove…", icon: Trash2Icon, onSelect: () => setRemoving(true), destructive: true, movesFocus: true, testId: "remove-node" },
           { label: "Revoke…", icon: UnlinkIcon, onSelect: () => setRevoking(true), destructive: true, movesFocus: true, testId: "revoke-node" },
         ]
       : []),
@@ -288,6 +325,7 @@ function NodeCard({ node, accounts, onOpen }: { node: LinkedNode; accounts: Node
       icon={NetworkIcon}
       title={<span data-testid="node-label">{node.label}</span>}
       onOpen={onOpen}
+      leading={paired(node) && <SelectBox node={node.id} label={node.label} selection={selection} />}
       data-testid="node-card"
       data-node-id={node.id}
       pills={
@@ -312,6 +350,7 @@ function NodeCard({ node, accounts, onOpen }: { node: LinkedNode; accounts: Node
       menu={<RowMenu label={nodeActions(node.label)} actions={actions} />}
     >
       {renaming && <Rename initial={node.label} field="Node name" testId="rename-node-form" save={(label) => renameNode(node.id, label)} done={() => setRenaming(false)} />}
+      <RemoveNode node={node} open={removing} onOpenChange={setRemoving} />
       <RevokeNode node={node} open={revoking} onOpenChange={setRevoking} />
     </ListCard>
   )
@@ -334,29 +373,38 @@ export function NodesProblem() {
   )
 }
 
-/** The server's own card, then each paired node's, with its quotas from `accounts`. `onOpen` shows a machine's pages. */
-export function NodeList({ accounts, onOpen }: { accounts?: NodeAccounts[] | null; onOpen: (node: NodeId) => void }) {
+/** The server's own card, then each paired node's, a page at a time, with its quotas from `accounts`. `onOpen` shows a
+ * machine's pages. With `selection`, each machine that can be chosen has a box, and the list shows only those matching
+ * its search. */
+export function NodeList({ accounts, onOpen, selection }: { accounts?: NodeAccounts[] | null; onOpen: (node: NodeId) => void; selection?: NodeSelection }) {
   const listing = useApp((state) => state.nodeListing)
+  const hub = useApp(hubName)
   const listed = listing?.kind === "listed" ? listing.nodes : []
   const locals = listed.filter((node) => node.kind === "local")
   const nodes = listed.filter((node) => node.kind !== "local")
+  const query = selection?.query ?? ""
+  const [page, setPage] = usePage(query)
+  const shown = pageOf(matchingNodes(nodes, query), page)
+  const hubShown = shown.page === 0 && matchingNodes([{ id: SELF_NODE, label: hub }], query).length > 0
   const accountsOf = (node: NodeId) => accounts?.find((row) => row.node === node)
   return (
     <div className="flex flex-col gap-3">
       <ul className="flex flex-col gap-2">
-        <HubCard locals={locals} accounts={accountsOf(SELF_NODE)} onOpen={() => onOpen(SELF_NODE)} />
-        {nodes.map((node) => (
-          <NodeCard key={node.id} node={node} accounts={accountsOf(node.id)} onOpen={() => onOpen(node.id)} />
+        {hubShown && <HubCard locals={locals} accounts={accountsOf(SELF_NODE)} onOpen={() => onOpen(SELF_NODE)} selection={selection} />}
+        {shown.rows.map((node) => (
+          <NodeCard key={node.id} node={node} accounts={accountsOf(node.id)} onOpen={() => onOpen(node.id)} selection={selection} />
         ))}
       </ul>
+      <Pager page={shown.page} pages={shown.pages} onPage={setPage} label={NODE_PAGES} />
       <NodesProblem />
       {listing?.kind === "listed" && nodes.length === 0 && <EmptyState icon={NetworkIcon}>{NO_NODES}</EmptyState>}
     </div>
   )
 }
 
-/** A paired node's processes with their policies, what the hub grants it, its name, and its revocation. */
-export function NodeOverview({ node }: { node: LinkedNode }) {
+/** A paired node's processes with their policies, what the hub grants it, its name, and its removal or
+ * revocation. `onRemoved` runs once the hub took a removal. */
+export function NodeOverview({ node, onRemoved }: { node: LinkedNode; onRemoved?: () => void }) {
   const renameNode = useApp((state) => state.renameNode)
   const [renaming, setRenaming] = useState(false)
   const managed = management(node)
@@ -380,6 +428,17 @@ export function NodeOverview({ node }: { node: LinkedNode }) {
       {paired(node) && <Grants node={node} />}
       {paired(node) && <NodeLimits node={node.id} managed={managed} />}
       <Processes nodes={[node]} />
+      {paired(node) && (
+        <section aria-label="Remove" className="flex flex-col items-start gap-2 border-t pt-4">
+          <p className="text-sm text-muted-foreground">{REMOVE_DETAIL}</p>
+          <RemoveNode node={node} onRemoved={onRemoved}>
+            <Button size="sm" variant="outline" className="text-destructive hover:text-destructive" data-testid="node-details-remove">
+              <Trash2Icon />
+              Remove
+            </Button>
+          </RemoveNode>
+        </section>
+      )}
       {paired(node) && (
         <section aria-label="Revoke" className="flex flex-col items-start gap-2 border-t pt-4">
           <p className="text-sm text-muted-foreground">{REVOKE_DETAIL}</p>

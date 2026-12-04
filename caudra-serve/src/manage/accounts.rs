@@ -1,52 +1,129 @@
 //! `GET manage/accounts`: every provider account `/accounts` in the node's
-//! TUI lists, with where its quota stands, and `POST
-//! manage/accounts/refresh`, which asks every subscription for a new
-//! reading, as `Ctrl+R` there does, and answers before they do. The list
+//! TUI lists, with where its quota stands and how Auto chooses among them,
+//! and `POST manage/accounts/refresh`, which asks every subscription whose
+//! reading is [`reading_due`] for a new one, as opening `/accounts` there
+//! does, and answers before they do. `PATCH manage/accounts/{provider}`
+//! changes how Auto chooses among a provider's accounts, and `PUT
+//! manage/accounts/switching` the providers it moves a conversation across,
+//! each against the revision the list was read at, in `If-Match`. The list
 //! never carries a credential, a masked key, an environment variable, or an
 //! account's email or id at its provider.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use axum::extract::State;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
-use caudra_config::providers::{ProvidersConfig, resolve_display_name};
+use caudra_config::atomic_file::{AtomicFileError, Locking};
+use caudra_config::migration::MigrationError;
+use caudra_config::providers::{
+    ProvidersConfig, ProvidersFileError, QuotaWindowName, SwitchStrategy, resolve_display_name,
+};
+use caudra_config::settings::Applies;
 use caudra_providers::accounts::{
-    AccountCredential, AccountKind, AccountStatus, AccountTier, PoolStatus, QuotaWindow,
-    fetch_account_usage, fetch_quota, listed_providers, pool_status,
+    AccountCredential, AccountKind, AccountStatus, AccountTier, EditableAccounts, NextUp,
+    PoolChange, PoolChangeError, PoolChanged, PoolStatus, QuotaWindow, change_pool,
+    change_provider_order, editable_accounts, fetch_account_usage, fetch_quota, listed_providers,
+    orderable, pinnable, pool_status, report_reading_to_hub, takes_fallback,
 };
 use caudra_providers::{AgentError, Timeouts};
-use caudra_storage::accounts::AccountSelection;
+use caudra_storage::accounts::{AccountSelection, SavedSelection};
 use caudra_storage::auth::now_millis;
+use caudra_storage::{StateDir, StorageError};
 use futures_lite::future;
-use http::StatusCode;
+use http::{HeaderMap, HeaderValue, StatusCode};
 use jiff::Timestamp;
-use serde::Serialize;
-use tokio::task;
+use serde::{Deserialize, Deserializer, Serialize};
+use tokio::task::{self, JoinError};
 
-use super::ManageGuard;
 use super::logins::Logins;
+use super::settings::{INVALID_BODY_KIND, INVALID_KIND, KEYS_HEADER, WRITE_FAILED_KIND};
+use super::{LOCK_UNAVAILABLE_KIND, ManageGuard};
 use crate::Access;
 use crate::node::NodeState;
+use crate::precondition::{STALE_KIND, if_match, refused, with_etag};
 
 pub(crate) const ACCOUNTS_PATH: &str = "/manage/accounts";
 pub(crate) const ACCOUNTS_REFRESH_PATH: &str = "/manage/accounts/refresh";
+pub(crate) const PROVIDER_PATH: &str = "/manage/accounts/{provider}";
+pub(crate) const SWITCHING_PATH: &str = "/manage/accounts/switching";
 /// The operations [`super::Capabilities`] lists for these routes.
 pub(super) const READ_OPERATION: &str = "accounts.read";
 pub(super) const REFRESH_OPERATION: &str = "accounts.refresh";
+pub(super) const WRITE_OPERATION: &str = "accounts.write";
+/// What a write may change, which the hub's audit names without the values.
+pub(super) const WRITE_FIELDS: [&str; 8] = [
+    SELECTION_FIELD,
+    STRATEGY_FIELD,
+    SWITCH_BELOW_FIELD,
+    PREFER_BELOW_FIELD,
+    WINDOWS_FIELD,
+    ORDER_FIELD,
+    FALLBACK_FIELD,
+    PROVIDERS_FIELD,
+];
+const SELECTION_FIELD: &str = "selection";
+const STRATEGY_FIELD: &str = "strategy";
+const SWITCH_BELOW_FIELD: &str = "switch_below";
+const PREFER_BELOW_FIELD: &str = "prefer_below";
+const WINDOWS_FIELD: &str = "windows";
+const ORDER_FIELD: &str = "order";
+const FALLBACK_FIELD: &str = "fallback";
+const PROVIDERS_FIELD: &str = "providers";
+const KEYS_SEPARATOR: &str = ",";
+const SELECTION_SEPARATOR: char = ':';
+const REVISION_REQUIRED: &str = "Send the revision the accounts were read at in If-Match";
+const STALE: &str =
+    "The accounts changed since they were read. Read them again and make the change again";
+const INVALID_BODY: &str =
+    "Send any of selection, strategy, switch_below, prefer_below, windows, order and fallback";
+const INVALID_ORDER_BODY: &str = "Send {\"providers\": [...]}, the providers first to last";
+const INVALID_SELECTION: &str = "Send auto, or the pin of one of the provider's accounts";
+const UNKNOWN_PROVIDER_KIND: &str = "unknown_provider";
+const UNKNOWN_ACCOUNT_KIND: &str = "unknown_account";
+const HUB_ACCOUNT_KIND: &str = "hub_account";
+const NOT_ORDERABLE_KIND: &str = "not_orderable";
+const SIGNED_OUT_KIND: &str = "signed_out";
+const NOT_A_KEY_KIND: &str = "not_a_key";
+const HUB_UNREACHABLE_KIND: &str = "hub_unreachable";
+const TOO_FEW_PROVIDERS_KIND: &str = "too_few_providers";
+const BUSY: &str = "Another Caudra process on the node is changing its accounts. Try again";
+const BUSY_KIND: &str = "accounts_busy";
+const PARTLY_SAVED: &str = "The node saved the change except the selection, and could not undo the rest. Read the accounts again";
+const PARTLY_SAVED_KIND: &str = "partly_saved";
+const SELECTIONS_UNREADABLE: &str = "The node could not read which account each provider uses";
+const SELECTIONS_UNREADABLE_KIND: &str = "selections_unreadable";
+const UNREADABLE: &str = "This node's providers.toml does not load, so its accounts cannot be changed here. Fix it on the node";
+const UNREADABLE_KIND: &str = "providers_unreadable";
+const PENDING: &str = "This node's providers.toml waits for a format upgrade. Run caudra once on the node, then try again";
+const PENDING_KIND: &str = "migration_pending";
+const LOCK_UNAVAILABLE: &str = "This node could not lock its providers.toml against other editors, so nothing was saved. Try again";
+const WRITE_FAILED: &str = "The node could not save the change";
+const NOT_SAVED: &str = "account change not saved";
 const FULL_PERCENT: f32 = 100.0;
 /// What a provider's error logs say, which never quote the provider's
 /// answer: it may echo a credential or an account's email.
 const LEFT_OUT: &str = "provider left out of the accounts list";
 const NO_NEW_READING: &str = "no new quota reading";
+const NOT_TOLD: &str = "a hub was not told a quota reading";
 const MILLIS_PER_SECOND: u64 = 1_000;
+/// A reading this fresh is kept when a refresh asks again, so a page opened
+/// again and again stays clear of a provider's usage limit, as `/accounts`
+/// in the TUI does.
+const FRESH_READING: Duration = Duration::from_secs(60);
 
 /// Where the accounts and their quota readings come from.
 pub(crate) trait AccountSource: Send + Sync {
     /// Every listed provider's accounts. Blocks on storage.
     fn pools(&self) -> Vec<ProviderPool>;
+    /// What a remote editor reads, at one revision. Blocks on storage and on
+    /// another process's account edit.
+    fn editable(&self, dir: &StateDir) -> Result<Editable, PoolChangeError>;
     /// Asks the provider for the account's quota and records what it
     /// reports. Blocks until the provider answers.
     fn read_quota(&self, provider: &str, account: &str) -> Result<(), AgentError>;
@@ -57,12 +134,40 @@ pub(crate) trait AccountSource: Send + Sync {
         &self,
         credential: &AccountCredential,
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError>;
+    /// Tells the hub that lends the account the windows this process holds
+    /// of it, read however long ago.
+    fn tell_hub(&self, provider: &str, account: &str) -> Result<(), AgentError>;
+    /// Makes `change` to `provider`'s accounts while they are still at
+    /// `expected`. Blocks on storage.
+    fn change(
+        &self,
+        dir: &StateDir,
+        provider: &str,
+        expected: &str,
+        change: &PoolChange,
+    ) -> Result<PoolChanged, PoolChangeError>;
+    /// Sets the providers Auto moves a conversation across while the
+    /// accounts are still at `expected`, answering the revision after.
+    fn change_across(
+        &self,
+        dir: &StateDir,
+        expected: &str,
+        providers: &[String],
+    ) -> Result<String, PoolChangeError>;
 }
 
 pub(crate) struct ProviderPool {
     /// The name the user knows the provider by, as `/login` lists it.
     pub display: String,
     pub pool: PoolStatus,
+}
+
+/// [`EditableAccounts`], each pool with its provider's display name.
+pub(crate) struct Editable {
+    pub revision: String,
+    pub pools: Vec<ProviderPool>,
+    pub stored: BTreeMap<String, SavedSelection>,
+    pub across: Vec<String>,
 }
 
 /// The accounts the TUI's `/accounts` reads, in the providers' registry.
@@ -91,6 +196,28 @@ impl AccountSource for Registry {
             .collect()
     }
 
+    fn editable(&self, dir: &StateDir) -> Result<Editable, PoolChangeError> {
+        let EditableAccounts {
+            revision,
+            pools,
+            stored,
+            across,
+        } = editable_accounts(dir)?;
+        let config = ProvidersConfig::load();
+        Ok(Editable {
+            revision,
+            pools: pools
+                .into_iter()
+                .map(|pool| ProviderPool {
+                    display: resolve_display_name(&pool.provider, config.get(&pool.provider)),
+                    pool,
+                })
+                .collect(),
+            stored,
+            across,
+        })
+    }
+
     fn read_quota(&self, provider: &str, account: &str) -> Result<(), AgentError> {
         future::block_on(fetch_account_usage(provider, account, Timeouts::default())).map(drop)
     }
@@ -100,6 +227,29 @@ impl AccountSource for Registry {
         credential: &AccountCredential,
     ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
         future::block_on(fetch_quota(credential, Timeouts::default()))
+    }
+
+    fn tell_hub(&self, provider: &str, account: &str) -> Result<(), AgentError> {
+        report_reading_to_hub(provider, account)
+    }
+
+    fn change(
+        &self,
+        dir: &StateDir,
+        provider: &str,
+        expected: &str,
+        change: &PoolChange,
+    ) -> Result<PoolChanged, PoolChangeError> {
+        change_pool(dir, provider, Some(expected), Locking::Required, change)
+    }
+
+    fn change_across(
+        &self,
+        dir: &StateDir,
+        expected: &str,
+        providers: &[String],
+    ) -> Result<String, PoolChangeError> {
+        change_provider_order(dir, Some(expected), Locking::Required, providers)
     }
 }
 
@@ -144,10 +294,22 @@ impl Accounts {
     }
 }
 
-/// Asks every signed-in subscription `source` lists for a new reading, one
-/// after another.
+/// Whether windows read at `read_at_ms`, 0 for none, are old enough at
+/// `now_ms` for a refresh to ask for new ones. A time past `now_ms`, from a
+/// clock set back since, counts as old.
+pub(crate) fn reading_due(read_at_ms: u64, now_ms: u64) -> bool {
+    now_ms
+        .checked_sub(read_at_ms)
+        .is_none_or(|age| Duration::from_millis(age) >= FRESH_READING)
+}
+
+/// Asks every signed-in subscription `source` lists whose reading is
+/// [`reading_due`] for a new one, one after another, then tells each hub
+/// the windows of the subscriptions it lends, read now or before, as a hub
+/// that restarted since holds none of them.
 fn read_subscriptions(source: &dyn AccountSource) {
-    for (provider, account) in subscriptions(&source.pools()) {
+    let pools = source.pools();
+    for (provider, account) in subscriptions(&pools, now_millis()) {
         if let Err(error) = source.read_quota(&provider, &account) {
             tracing::warn!(
                 %provider,
@@ -156,6 +318,11 @@ fn read_subscriptions(source: &dyn AccountSource) {
                 status = error.status(),
                 "{NO_NEW_READING}"
             );
+        }
+    }
+    for (provider, account) in borrowed(&pools) {
+        if let Err(error) = source.tell_hub(&provider, &account) {
+            tracing::warn!(%provider, %account, kind = error.kind(), "{NOT_TOLD}");
         }
     }
 }
@@ -172,7 +339,16 @@ impl Drop for Refreshing {
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
 pub(crate) struct AccountsList {
+    /// What a write names in `If-Match`: `providers.toml` and every saved
+    /// selection.
+    pub revision: String,
     pub providers: Vec<ProviderAccounts>,
+    /// The providers Auto moves a conversation across once every
+    /// subscription of its own is spent, first to last. Empty keeps every
+    /// conversation on its provider.
+    pub across: Vec<String>,
+    /// A refresh is asking the providers, so the readings may change soon.
+    pub refreshing: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,13 +357,37 @@ pub(crate) struct ProviderAccounts {
     /// The provider's id, such as `anthropic`.
     pub provider: String,
     pub name: String,
-    /// Auto chooses the account, else one is pinned.
+    /// Auto chooses the account in the serving process, else one is pinned.
     pub auto: bool,
+    /// The saved selection, as a change's `selection` names it: `auto`, an
+    /// account's name, or `hub:HUB/ACCOUNT` for a hub's account.
+    pub selection: String,
+    /// The selection the serving process uses, named as `selection` is,
+    /// which `--account` or `CAUDRA_ACCOUNT` may hold apart from it.
+    pub effective_selection: String,
     /// The selection comes from `--account` or `CAUDRA_ACCOUNT`.
     pub overridden: bool,
+    /// What `--account` or `CAUDRA_ACCOUNT` chose for the serving process,
+    /// as `PROVIDER:ACCOUNT` or `PROVIDER:auto`, which a saved selection
+    /// does not change there until it runs without them.
+    pub locked_by: Option<String>,
+    pub strategy: SwitchStrategy,
     pub switch_below: u8,
     pub prefer_below: u8,
+    /// The windows the thresholds watch, `None` for every window.
+    pub windows: Option<Vec<QuotaWindowName>>,
+    /// The account Auto gives a new conversation now, for any model,
+    /// `None` while no account is usable.
+    pub next: Option<Next>,
     pub accounts: Vec<Account>,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
+pub(crate) struct Next {
+    pub account: String,
+    /// It is spent, so a new conversation waits for its quota to reset.
+    pub exhausted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,9 +400,19 @@ pub(crate) struct Account {
     pub hub_account: Option<String>,
     pub kind: Kind,
     pub state: AccountState,
+    /// The serving process uses it.
     pub pinned: bool,
+    /// What a change's `selection` names to pin it.
+    pub pin: Option<String>,
+    /// Signed in, or lent by a hub that lends it now, so a pin may name it.
+    pub pinnable: bool,
+    /// Its place in the order can change. A hub's account and a key no
+    /// `providers.toml` entry names are tried after every one that can.
+    pub orderable: bool,
     /// A key Auto may move a conversation onto once every subscription is spent.
     pub fallback: bool,
+    /// A saved key, whose `fallback` a write may change.
+    pub takes_fallback: bool,
     pub plan: Option<String>,
     /// Percent left in the tightest window that counts, when one is known.
     pub left_percent: Option<u8>,
@@ -246,21 +456,337 @@ pub(crate) struct Window {
     pub resets_at: Option<Timestamp>,
 }
 
+/// A change of one provider's accounts. Each field left out keeps what is
+/// there.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Patch {
+    /// `auto`, or the account to pin as its `pin` names it.
+    #[serde(default)]
+    selection: Option<String>,
+    #[serde(default)]
+    strategy: Option<SwitchStrategy>,
+    #[serde(default)]
+    switch_below: Option<u8>,
+    #[serde(default)]
+    prefer_below: Option<u8>,
+    /// `null` watches every window.
+    #[serde(default, deserialize_with = "sent")]
+    windows: Option<Option<Vec<QuotaWindowName>>>,
+    /// Every saved account, first to last.
+    #[serde(default)]
+    order: Option<Vec<String>>,
+    #[serde(default)]
+    fallback: BTreeMap<String, bool>,
+}
+
+impl Patch {
+    /// The fields it sends, which the hub's audit names.
+    fn fields(&self) -> Vec<&'static str> {
+        [
+            (SELECTION_FIELD, self.selection.is_some()),
+            (STRATEGY_FIELD, self.strategy.is_some()),
+            (SWITCH_BELOW_FIELD, self.switch_below.is_some()),
+            (PREFER_BELOW_FIELD, self.prefer_below.is_some()),
+            (WINDOWS_FIELD, self.windows.is_some()),
+            (ORDER_FIELD, self.order.is_some()),
+            (FALLBACK_FIELD, !self.fallback.is_empty()),
+        ]
+        .into_iter()
+        .filter_map(|(field, sent)| sent.then_some(field))
+        .collect()
+    }
+
+    /// `None` when `selection` names no account.
+    fn into_change(self) -> Option<PoolChange> {
+        let selection = match self.selection {
+            Some(selection) => Some(selection.parse().ok()?),
+            None => None,
+        };
+        Some(PoolChange {
+            selection,
+            strategy: self.strategy,
+            switch_below: self.switch_below,
+            prefer_below: self.prefer_below,
+            windows: self.windows,
+            order: self.order,
+            fallback: self.fallback,
+        })
+    }
+}
+
+/// A field that is `Some` once sent, `null` included.
+fn sent<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Across {
+    providers: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Changed {
+    pub revision: String,
+    /// When the serving process follows the change: at once, for a new
+    /// session (the providers to move across, which a running one keeps), or
+    /// for a selection that `--account` or `CAUDRA_ACCOUNT` overrides there,
+    /// once it restarts without them. Every other process on the node
+    /// follows a change of its own pools at its next request.
+    pub applies: Applies,
+}
+
 pub(super) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(ACCOUNTS_PATH, get(list))
         .route(ACCOUNTS_REFRESH_PATH, post(refresh))
+        .route(SWITCHING_PATH, put(change_across))
+        .route(PROVIDER_PATH, patch(change))
 }
 
-async fn list(State(state): State<Arc<NodeState>>) -> Result<Json<AccountsList>, StatusCode> {
+async fn list(State(state): State<Arc<NodeState>>) -> Response {
     let accounts = Arc::clone(&state.accounts);
-    task::spawn_blocking(move || listing(accounts.source.pools(), now_millis()))
-        .await
-        .map(Json)
-        .map_err(|error| {
-            tracing::error!(%error, "the accounts list did not finish");
-            StatusCode::INTERNAL_SERVER_ERROR
+    let listed = task::spawn_blocking(move || {
+        let Editable {
+            revision,
+            pools,
+            stored,
+            across,
+        } = accounts.source.editable(&state.state_dir)?;
+        Ok::<_, PoolChangeError>(AccountsList {
+            refreshing: accounts.refreshing.load(Ordering::Acquire),
+            providers: listing(pools, &stored, now_millis()),
+            across,
+            revision,
         })
+    })
+    .await;
+    match listed {
+        Ok(Ok(listed)) => with_etag(&listed.revision.clone(), Json(listed)),
+        Ok(Err(error)) => unread(error),
+        Err(error) => {
+            tracing::error!(%error, "the accounts list did not finish");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Why the accounts could not be read at one revision. A list that said
+/// every provider is on Auto when the selections did not read would let a
+/// change overwrite them.
+fn unread(error: PoolChangeError) -> Response {
+    match error {
+        PoolChangeError::Selection(StorageError::AccountsBusy) => {
+            refused(StatusCode::SERVICE_UNAVAILABLE, BUSY, BUSY_KIND)
+        }
+        error => {
+            tracing::error!(%error, "the accounts list did not read");
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                SELECTIONS_UNREADABLE,
+                SELECTIONS_UNREADABLE_KIND,
+            )
+        }
+    }
+}
+
+async fn change(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let expected = match if_match(&headers) {
+        Ok(expected) => expected.to_owned(),
+        Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
+    };
+    let Ok(patch) = serde_json::from_slice::<Patch>(&body) else {
+        return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND);
+    };
+    let fields = patch.fields();
+    let named = fields.join(KEYS_SEPARATOR);
+    let selected = patch.selection.is_some();
+    let Some(change) = patch.into_change() else {
+        return refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            INVALID_SELECTION,
+            UNKNOWN_ACCOUNT_KIND,
+        );
+    };
+    let accounts = Arc::clone(&state.accounts);
+    let answered = task::spawn_blocking(move || {
+        let committed = guard.commit(|| {
+            accounts
+                .source
+                .change(&state.state_dir, &provider, &expected, &change)
+        });
+        let changed = match committed {
+            Ok(Ok(changed)) => changed,
+            Ok(Err(error)) => return refusal(&provider, error),
+            Err(unmanaged) => return unmanaged.into_response(),
+        };
+        tracing::info!(%provider, fields = named, "changed a provider's accounts for the hub");
+        let applies = match selected && changed.overridden {
+            true => Applies::Restart,
+            false => Applies::Now,
+        };
+        with_etag(
+            &changed.revision.clone(),
+            Json(Changed {
+                revision: changed.revision,
+                applies,
+            }),
+        )
+    })
+    .await;
+    audited(answered, &fields)
+}
+
+async fn change_across(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let expected = match if_match(&headers) {
+        Ok(expected) => expected.to_owned(),
+        Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
+    };
+    let Ok(Across { providers }) = serde_json::from_slice(&body) else {
+        return refused(
+            StatusCode::BAD_REQUEST,
+            INVALID_ORDER_BODY,
+            INVALID_BODY_KIND,
+        );
+    };
+    let accounts = Arc::clone(&state.accounts);
+    let answered = task::spawn_blocking(move || {
+        let committed = guard.commit(|| {
+            accounts
+                .source
+                .change_across(&state.state_dir, &expected, &providers)
+        });
+        let revision = match committed {
+            Ok(Ok(revision)) => revision,
+            Ok(Err(error)) => return refusal(SWITCHING_PATH, error),
+            Err(unmanaged) => return unmanaged.into_response(),
+        };
+        tracing::info!(
+            providers = providers.len(),
+            "changed the providers Auto moves conversations across for the hub"
+        );
+        with_etag(
+            &revision.clone(),
+            Json(Changed {
+                revision,
+                applies: Applies::NewSession,
+            }),
+        )
+    })
+    .await;
+    audited(answered, &[PROVIDERS_FIELD])
+}
+
+/// The answer, naming in [`KEYS_HEADER`] the fields the write sent.
+fn audited(answered: Result<Response, JoinError>, fields: &[&str]) -> Response {
+    let mut response = match answered {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::error!(%error, "an accounts change did not finish");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    };
+    if let Ok(keys) = HeaderValue::from_str(&fields.join(KEYS_SEPARATOR)) {
+        response.headers_mut().insert(KEYS_HEADER, keys);
+    }
+    response
+}
+
+/// Why a change of `target`'s accounts changed nothing. A refusal names
+/// providers and accounts, never a credential, and an unreadable file is
+/// never quoted: its line may hold a key.
+fn refusal(target: &str, error: PoolChangeError) -> Response {
+    let message = error.to_string();
+    let invalid = |kind| refused(StatusCode::UNPROCESSABLE_ENTITY, &message, kind);
+    match &error {
+        PoolChangeError::Stale
+        | PoolChangeError::File(ProvidersFileError::File(AtomicFileError::Conflict { .. })) => {
+            refused(StatusCode::PRECONDITION_FAILED, STALE, STALE_KIND)
+        }
+        PoolChangeError::UnknownProvider(_) => {
+            refused(StatusCode::NOT_FOUND, &message, UNKNOWN_PROVIDER_KIND)
+        }
+        PoolChangeError::UnknownAccount { .. } => invalid(UNKNOWN_ACCOUNT_KIND),
+        PoolChangeError::SignedOut { .. } => invalid(SIGNED_OUT_KIND),
+        PoolChangeError::Unreachable { .. } => invalid(HUB_UNREACHABLE_KIND),
+        PoolChangeError::TooFewProviders => invalid(TOO_FEW_PROVIDERS_KIND),
+        PoolChangeError::HubAccount { .. } => invalid(HUB_ACCOUNT_KIND),
+        PoolChangeError::NotOrderable { .. } | PoolChangeError::Repeated { .. } => {
+            invalid(NOT_ORDERABLE_KIND)
+        }
+        PoolChangeError::NotAKey { .. } => invalid(NOT_A_KEY_KIND),
+        PoolChangeError::Switching(_) | PoolChangeError::File(ProvidersFileError::Accounts(_)) => {
+            invalid(INVALID_KIND)
+        }
+        PoolChangeError::File(ProvidersFileError::File(AtomicFileError::LockUnavailable {
+            ..
+        })) => {
+            tracing::warn!(%target, "{NOT_SAVED}: providers.toml could not be locked");
+            refused(
+                StatusCode::SERVICE_UNAVAILABLE,
+                LOCK_UNAVAILABLE,
+                LOCK_UNAVAILABLE_KIND,
+            )
+        }
+        PoolChangeError::File(ProvidersFileError::Format(MigrationError::Pending { .. })) => {
+            refused(StatusCode::CONFLICT, PENDING, PENDING_KIND)
+        }
+        PoolChangeError::File(
+            ProvidersFileError::Invalid { .. } | ProvidersFileError::Format(_),
+        ) => {
+            tracing::warn!(%target, "{NOT_SAVED}: providers.toml does not load");
+            refused(StatusCode::CONFLICT, UNREADABLE, UNREADABLE_KIND)
+        }
+        PoolChangeError::File(error) => {
+            tracing::error!(%target, kind = error.kind(), "{NOT_SAVED}");
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                WRITE_FAILED,
+                WRITE_FAILED_KIND,
+            )
+        }
+        PoolChangeError::Selection(StorageError::AccountsBusy) => {
+            refused(StatusCode::SERVICE_UNAVAILABLE, BUSY, BUSY_KIND)
+        }
+        PoolChangeError::Selection(error) => {
+            tracing::error!(%target, %error, "{NOT_SAVED}");
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                WRITE_FAILED,
+                WRITE_FAILED_KIND,
+            )
+        }
+        PoolChangeError::PartlySaved(error) => {
+            tracing::error!(%target, %error, "{NOT_SAVED}: providers.toml kept the rest");
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PARTLY_SAVED,
+                PARTLY_SAVED_KIND,
+            )
+        }
+        PoolChangeError::Pool(error) => {
+            tracing::error!(%target, kind = error.kind(), "{NOT_SAVED}");
+            refused(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                WRITE_FAILED,
+                WRITE_FAILED_KIND,
+            )
+        }
+    }
 }
 
 /// Starts a refresh while the hub that asked still manages this node.
@@ -279,33 +805,57 @@ async fn refresh(
     }
 }
 
-/// The providers with an account, as they stand at `now_ms`.
-fn listing(pools: Vec<ProviderPool>, now_ms: u64) -> AccountsList {
-    AccountsList {
-        providers: pools
-            .into_iter()
-            .filter(|pool| !pool.pool.accounts.is_empty())
-            .map(|ProviderPool { display, pool }| {
-                let pinned = match &pool.selection {
-                    AccountSelection::Pinned(name) => Some(name.as_str()),
-                    AccountSelection::Auto => None,
-                };
-                ProviderAccounts {
-                    accounts: pool
-                        .accounts
-                        .iter()
-                        .map(|account| listed(account, pinned, now_ms))
-                        .collect(),
-                    auto: pinned.is_none(),
-                    provider: pool.provider,
-                    name: display,
-                    overridden: pool.overridden,
-                    switch_below: pool.switch_below,
-                    prefer_below: pool.prefer_below,
-                }
-            })
-            .collect(),
-    }
+/// The providers with an account, as they stand at `now_ms`, each with the
+/// selection `stored` saves for it.
+fn listing(
+    pools: Vec<ProviderPool>,
+    stored: &BTreeMap<String, SavedSelection>,
+    now_ms: u64,
+) -> Vec<ProviderAccounts> {
+    pools
+        .into_iter()
+        .filter(|pool| !pool.pool.accounts.is_empty())
+        .map(|ProviderPool { display, pool }| {
+            let pinned = match &pool.selection {
+                AccountSelection::Pinned(name) => Some(name.as_str()),
+                AccountSelection::Auto => None,
+            };
+            let effective_selection = pool
+                .accounts
+                .iter()
+                .find(|account| Some(account.name.as_str()) == pinned)
+                .and_then(AccountStatus::pin)
+                .unwrap_or_else(|| SavedSelection::Own(pool.selection.clone()));
+            ProviderAccounts {
+                selection: stored
+                    .get(&pool.provider)
+                    .cloned()
+                    .unwrap_or_default()
+                    .to_string(),
+                effective_selection: effective_selection.to_string(),
+                accounts: pool
+                    .accounts
+                    .iter()
+                    .map(|account| listed(account, pinned, now_ms))
+                    .collect(),
+                auto: pinned.is_none(),
+                locked_by: pool
+                    .overridden
+                    .then(|| format!("{}{SELECTION_SEPARATOR}{}", pool.provider, pool.selection)),
+                provider: pool.provider,
+                name: display,
+                overridden: pool.overridden,
+                strategy: pool.strategy,
+                switch_below: pool.switch_below,
+                prefer_below: pool.prefer_below,
+                windows: pool.windows,
+                next: pool.next.map(|NextUp { name, exhausted }| Next {
+                    account: name,
+                    exhausted,
+                }),
+            }
+        })
+        .collect()
 }
 
 fn listed(account: &AccountStatus, pinned: Option<&str>, now_ms: u64) -> Account {
@@ -326,13 +876,18 @@ fn listed(account: &AccountStatus, pinned: Option<&str>, now_ms: u64) -> Account
         (.., AccountTier::Spent) => AccountState::Spent,
     };
     let observed = (account.observed_at > 0).then_some(account.observed_at);
+    let pin = account.pin();
     Account {
         name: account.name.clone(),
         hub_account: account.hub_account.clone(),
         kind,
         state,
         pinned: pinned == Some(account.name.as_str()),
+        pinnable: pinnable(account) && pin.is_some(),
+        pin: pin.map(|pin| pin.to_string()),
+        orderable: orderable(account),
         fallback: account.fallback,
+        takes_fallback: takes_fallback(account),
         plan: account.identity.plan.clone(),
         left_percent: account.left_percent,
         windows: account
@@ -356,20 +911,33 @@ fn window(reading: &QuotaWindow, now_ms: u64) -> Window {
 }
 
 /// Every signed-in subscription, a hub's included, whose reading the node
-/// tells that hub, as `(provider, account)`. Keys report no quota to ask
-/// for.
-fn subscriptions(pools: &[ProviderPool]) -> Vec<(String, String)> {
+/// tells that hub and is [`reading_due`] at `now_ms`, as `(provider,
+/// account)`. Keys report no quota to ask for.
+fn subscriptions(pools: &[ProviderPool], now_ms: u64) -> Vec<(String, String)> {
     pools
         .iter()
         .flat_map(|ProviderPool { pool, .. }| {
             pool.accounts
                 .iter()
-                .filter(|account| {
+                .filter(move |account| {
                     matches!(
                         account.kind,
                         AccountKind::Subscription | AccountKind::HubSubscription
-                    )
+                    ) && reading_due(account.read_at, now_ms)
                 })
+                .map(|account| (pool.provider.clone(), account.name.clone()))
+        })
+        .collect()
+}
+
+/// Every subscription a hub lends, as `(provider, account)`.
+fn borrowed(pools: &[ProviderPool]) -> Vec<(String, String)> {
+    pools
+        .iter()
+        .flat_map(|ProviderPool { pool, .. }| {
+            pool.accounts
+                .iter()
+                .filter(|account| account.kind == AccountKind::HubSubscription)
                 .map(|account| (pool.provider.clone(), account.name.clone()))
         })
         .collect()
@@ -381,23 +949,24 @@ fn timestamp(millis: u64) -> Option<Timestamp> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::sync::Mutex;
-    use std::sync::mpsc::{self, Sender};
-    use std::time::Duration;
+    use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
     use tracing::Level;
     use tracing_subscriber::fmt::MakeWriter;
 
-    use caudra_config::providers::SwitchStrategy;
     use caudra_providers::Billing;
     use caudra_providers::accounts::WindowKind;
     use caudra_storage::accounts::{AccountIdentity, AccountName};
     use http::Method;
-    use serde_json::Value;
+    use http::header::{ETAG, IF_MATCH};
+    use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::*;
-    use crate::test_server::{TestServer, self_path};
+    use crate::precondition::REVISION_REQUIRED_KIND;
+    use crate::test_server::{Reply, TestServer, self_path};
 
     const PROVIDER: &str = "anthropic";
     const DISPLAY: &str = "Anthropic";
@@ -420,36 +989,74 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(10);
     const UNAUTHORIZED: u16 = 401;
     const REFUSED_STATUS: &str = "status=401";
+    const REFRESHING_FIELD: &str = "refreshing";
+    const FRESH_AGE_SECS: u64 = 30;
+    const MINUTE_MS: u64 = 60_000;
     /// Every field an account lists. One more is a decision to review, as
     /// none may carry a credential.
-    const ACCOUNT_FIELDS: [&str; 11] = [
+    const ACCOUNT_FIELDS: [&str; 15] = [
         "fallback",
         "kind",
         "left_percent",
         "name",
         "observed_at",
+        "orderable",
+        "pin",
+        "pinnable",
         "pinned",
         "plan",
         "rate_limited_until",
         "reading_age_secs",
         "state",
+        "takes_fallback",
         "windows",
     ];
+    const REVISION_FIELD: &str = "revision";
+    const KIND_FIELD: &str = "kind";
+    const APPLIES_FIELD: &str = "applies";
+    const STALE_REVISION: &str = "41";
+    const HUB: &str = "hub-fingerprint";
+    const HUB_PIN: &str = "hub:hub-fingerprint/work";
+    const SELECTION_FIELD_NAME: &str = "selection";
+    const EFFECTIVE_FIELD: &str = "effective_selection";
+    const AUTO: &str = "auto";
+    const ACROSS: [&str; 2] = ["anthropic", "openai"];
+
+    /// A provider and one of its accounts, by name.
+    type Named = (String, String);
 
     struct Fixture {
         pools: Vec<PoolStatus>,
-        asked: Mutex<Sender<(String, String)>>,
+        stored: BTreeMap<String, SavedSelection>,
+        asked: Mutex<SyncSender<(String, String)>>,
+        told: Mutex<Sender<(String, String)>>,
+        /// Moves with each change it takes.
+        revision: Mutex<u64>,
+        changed: Mutex<Vec<(String, PoolChange)>>,
+    }
+
+    fn provider_pools(pools: &[PoolStatus]) -> Vec<ProviderPool> {
+        pools
+            .iter()
+            .map(|pool| ProviderPool {
+                display: DISPLAY.to_owned(),
+                pool: pool.clone(),
+            })
+            .collect()
     }
 
     impl AccountSource for Fixture {
         fn pools(&self) -> Vec<ProviderPool> {
-            self.pools
-                .iter()
-                .map(|pool| ProviderPool {
-                    display: DISPLAY.to_owned(),
-                    pool: pool.clone(),
-                })
-                .collect()
+            provider_pools(&self.pools)
+        }
+
+        fn editable(&self, _: &StateDir) -> Result<Editable, PoolChangeError> {
+            Ok(Editable {
+                revision: self.revision.lock().unwrap().to_string(),
+                pools: provider_pools(&self.pools),
+                stored: self.stored.clone(),
+                across: ACROSS.map(str::to_owned).to_vec(),
+            })
         }
 
         fn read_quota(&self, provider: &str, account: &str) -> Result<(), AgentError> {
@@ -467,12 +1074,65 @@ mod tests {
         ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
             Ok(None)
         }
+
+        fn tell_hub(&self, provider: &str, account: &str) -> Result<(), AgentError> {
+            self.told
+                .lock()
+                .unwrap()
+                .send((provider.to_owned(), account.to_owned()))
+                .unwrap();
+            Ok(())
+        }
+
+        /// Checks `change` as the node's own write does, and records it.
+        fn change(
+            &self,
+            _: &StateDir,
+            provider: &str,
+            expected: &str,
+            change: &PoolChange,
+        ) -> Result<PoolChanged, PoolChangeError> {
+            let mut revision = self.revision.lock().unwrap();
+            if revision.to_string() != expected {
+                return Err(PoolChangeError::Stale);
+            }
+            let pool = self
+                .pools
+                .iter()
+                .find(|pool| pool.provider == provider)
+                .ok_or_else(|| PoolChangeError::UnknownProvider(provider.to_owned()))?;
+            change.check(pool)?;
+            *revision += 1;
+            self.changed
+                .lock()
+                .unwrap()
+                .push((provider.to_owned(), change.clone()));
+            Ok(PoolChanged {
+                revision: revision.to_string(),
+                overridden: pool.overridden,
+            })
+        }
+
+        fn change_across(
+            &self,
+            _: &StateDir,
+            expected: &str,
+            _: &[String],
+        ) -> Result<String, PoolChangeError> {
+            let mut revision = self.revision.lock().unwrap();
+            if revision.to_string() != expected {
+                return Err(PoolChangeError::Stale);
+            }
+            *revision += 1;
+            Ok(revision.to_string())
+        }
     }
 
     fn account(name: &str, kind: AccountKind, tier: AccountTier) -> AccountStatus {
         AccountStatus {
             name: name.to_owned(),
             hub_account: None,
+            hub: None,
             kind,
             billing: match kind {
                 AccountKind::Subscription => Billing::Subscription,
@@ -490,6 +1150,7 @@ mod tests {
             env_var: (kind == AccountKind::EnvKey).then(|| ENV_VAR.to_owned()),
             windows: Vec::new(),
             observed_at: 0,
+            read_at: 0,
             blocked_until: None,
             tier,
             left_percent: None,
@@ -514,6 +1175,7 @@ mod tests {
                 },
             ],
             observed_at: NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND,
+            read_at: NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND,
             left_percent: Some(LEFT_PERCENT),
             ..account(
                 SUBSCRIPTION,
@@ -531,28 +1193,144 @@ mod tests {
             strategy: SwitchStrategy::default(),
             switch_below: SWITCH_BELOW,
             prefer_below: PREFER_BELOW,
+            windows: None,
             accounts,
+            next: None,
         }
     }
 
-    fn serving(pools: Vec<PoolStatus>) -> (TestServer, mpsc::Receiver<(String, String)>) {
-        let (asked, was_asked) = mpsc::channel();
-        let fixture = Fixture {
+    /// A server whose every read of a subscription's quota waits until the
+    /// test takes it from the receiver.
+    fn serving(pools: Vec<PoolStatus>) -> (TestServer, Receiver<Named>) {
+        let (server, was_asked, _, _) = telling(pools);
+        (server, was_asked)
+    }
+
+    /// [`serving`], with what the server tells each hub of a borrowed
+    /// subscription's reading, and the source that records each change.
+    fn telling(
+        pools: Vec<PoolStatus>,
+    ) -> (TestServer, Receiver<Named>, Receiver<Named>, Arc<Fixture>) {
+        storing(pools, BTreeMap::new())
+    }
+
+    /// [`telling`], with the selections `stored` saves.
+    fn storing(
+        pools: Vec<PoolStatus>,
+        stored: BTreeMap<String, SavedSelection>,
+    ) -> (TestServer, Receiver<Named>, Receiver<Named>, Arc<Fixture>) {
+        let (asked, was_asked) = mpsc::sync_channel(0);
+        let (told, was_told) = mpsc::channel();
+        let fixture = Arc::new(Fixture {
             pools,
+            stored,
             asked: Mutex::new(asked),
-        };
+            told: Mutex::new(told),
+            revision: Mutex::default(),
+            changed: Mutex::default(),
+        });
         let server = TestServer::start_with_access(Access {
-            accounts: Some(Arc::new(fixture)),
+            accounts: Some(Arc::clone(&fixture) as _),
             ..Access::default()
         });
-        (server, was_asked)
+        (server, was_asked, was_told, fixture)
+    }
+
+    /// A signed-in server over `pools`, and what it changed.
+    struct Managed {
+        server: TestServer,
+        token: String,
+        fixture: Arc<Fixture>,
+    }
+
+    impl Managed {
+        fn start(pools: Vec<PoolStatus>) -> Self {
+            Self::storing(pools, BTreeMap::new())
+        }
+
+        fn storing(pools: Vec<PoolStatus>, stored: BTreeMap<String, SavedSelection>) -> Self {
+            let (server, _, _, fixture) = storing(pools, stored);
+            let token = server.device_token();
+            Self {
+                server,
+                token,
+                fixture,
+            }
+        }
+
+        fn list(&self) -> (Reply, Value) {
+            let reply = self
+                .server
+                .send(Method::GET, &self_path(ACCOUNTS_PATH), |request| {
+                    request.bearer_auth(&self.token)
+                });
+            let body = serde_json::from_str(&reply.body).unwrap();
+            (reply, body)
+        }
+
+        fn revision(&self) -> String {
+            self.list().1[REVISION_FIELD].as_str().unwrap().to_owned()
+        }
+
+        fn change(&self, revision: Option<&str>, change: Value) -> (Reply, Value) {
+            let path = PROVIDER_PATH.replace("{provider}", PROVIDER);
+            self.write(Method::PATCH, &path, revision, change)
+        }
+
+        fn write(
+            &self,
+            method: Method,
+            path: &str,
+            revision: Option<&str>,
+            change: Value,
+        ) -> (Reply, Value) {
+            let reply = self.server.send(method, &self_path(path), |request| {
+                let request = request.bearer_auth(&self.token).json(&change);
+                match revision {
+                    Some(revision) => request.header(IF_MATCH, format!("\"{revision}\"")),
+                    None => request,
+                }
+            });
+            let body = serde_json::from_str(&reply.body).unwrap_or(Value::Null);
+            (reply, body)
+        }
+
+        fn changes(&self) -> usize {
+            self.fixture.changed.lock().unwrap().len()
+        }
+    }
+
+    fn with_hub_account() -> Vec<PoolStatus> {
+        vec![pool(
+            AccountSelection::Auto,
+            vec![
+                account(
+                    SUBSCRIPTION,
+                    AccountKind::Subscription,
+                    AccountTier::Healthy,
+                ),
+                AccountStatus {
+                    hub_account: Some(SUBSCRIPTION.to_owned()),
+                    hub: Some(HUB.to_owned()),
+                    ..account(
+                        HUB_SUBSCRIPTION,
+                        AccountKind::HubSubscription,
+                        AccountTier::Healthy,
+                    )
+                },
+            ],
+        )]
     }
 
     fn both_kinds() -> Vec<PoolStatus> {
         vec![pool(
             AccountSelection::Auto,
             vec![
-                reading(),
+                account(
+                    SUBSCRIPTION,
+                    AccountKind::Subscription,
+                    AccountTier::Healthy,
+                ),
                 account(KEY, AccountKind::EnvKey, AccountTier::Healthy),
             ],
         )]
@@ -596,16 +1374,28 @@ mod tests {
         }
     }
 
+    fn refreshing(server: &TestServer, token: &str) -> Value {
+        let listed = server.send(Method::GET, &self_path(ACCOUNTS_PATH), |request| {
+            request.bearer_auth(token)
+        });
+        let body: Value = serde_json::from_str(&listed.body).unwrap();
+        body[REFRESHING_FIELD].clone()
+    }
+
+    /// The list says a refresh is under way from the moment the node
+    /// accepts it, so a page reads it again until the readings arrive.
     #[test]
-    fn refresh_is_accepted_and_asks_for_a_reading() {
+    fn the_list_says_an_accepted_refresh_is_under_way_while_it_reads() {
         let (server, was_asked) = serving(both_kinds());
         let token = server.device_token();
+        assert_eq!(refreshing(&server, &token), false);
 
         let reply = server.send(Method::POST, &self_path(ACCOUNTS_REFRESH_PATH), |request| {
             request.bearer_auth(&token)
         });
 
         assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(refreshing(&server, &token), true);
         assert_eq!(
             was_asked.recv_timeout(WAIT).unwrap(),
             (PROVIDER.to_owned(), SUBSCRIPTION.to_owned())
@@ -638,13 +1428,14 @@ mod tests {
 
     impl AccountSource for Refusing {
         fn pools(&self) -> Vec<ProviderPool> {
-            self.0
-                .iter()
-                .map(|pool| ProviderPool {
-                    display: DISPLAY.to_owned(),
-                    pool: pool.clone(),
-                })
-                .collect()
+            provider_pools(&self.0)
+        }
+
+        /// The selections do not read.
+        fn editable(&self, _: &StateDir) -> Result<Editable, PoolChangeError> {
+            Err(PoolChangeError::Selection(StorageError::Io(
+                io::ErrorKind::PermissionDenied.into(),
+            )))
         }
 
         fn read_quota(&self, _: &str, _: &str) -> Result<(), AgentError> {
@@ -659,6 +1450,29 @@ mod tests {
             _: &AccountCredential,
         ) -> Result<Option<Vec<QuotaWindow>>, AgentError> {
             Ok(None)
+        }
+
+        fn tell_hub(&self, _: &str, _: &str) -> Result<(), AgentError> {
+            Ok(())
+        }
+
+        fn change(
+            &self,
+            _: &StateDir,
+            _: &str,
+            _: &str,
+            _: &PoolChange,
+        ) -> Result<PoolChanged, PoolChangeError> {
+            Err(PoolChangeError::Stale)
+        }
+
+        fn change_across(
+            &self,
+            _: &StateDir,
+            _: &str,
+            _: &[String],
+        ) -> Result<String, PoolChangeError> {
+            Err(PoolChangeError::Stale)
         }
     }
 
@@ -697,9 +1511,64 @@ mod tests {
             .collect();
 
         assert_eq!(
-            subscriptions(&pools),
+            subscriptions(&pools, NOW_MS),
             [(PROVIDER.to_owned(), SUBSCRIPTION.to_owned())]
         );
+    }
+
+    /// Windows read under a minute ago are kept, so opening the page again
+    /// and again asks the provider no more than once a minute. A block just
+    /// now moves the reading's time but reads no windows.
+    #[test_case(NOW_MS - FRESH_AGE_SECS * MILLIS_PER_SECOND, false ; "fresh")]
+    #[test_case(NOW_MS - MINUTE_MS, true ; "a_minute_old")]
+    #[test_case(NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND, true ; "older_than_a_minute")]
+    #[test_case(0, true ; "no_windows_read")]
+    #[test_case(NOW_MS + HOUR_MS, true ; "read_after_now_by_a_clock_set_back_since")]
+    fn only_windows_a_minute_old_are_asked_again(read_at: u64, asked: bool) {
+        let pools = vec![ProviderPool {
+            display: DISPLAY.to_owned(),
+            pool: pool(
+                AccountSelection::Auto,
+                vec![AccountStatus {
+                    observed_at: NOW_MS,
+                    read_at,
+                    ..reading()
+                }],
+            ),
+        }];
+
+        assert_eq!(!subscriptions(&pools, NOW_MS).is_empty(), asked);
+    }
+
+    /// A hub that restarted holds no reading, so each refresh tells it the
+    /// windows of every subscription it lends, read just now or not.
+    #[test]
+    fn a_refresh_tells_the_hub_a_fresh_reading_it_did_not_ask_for() {
+        let read_at = now_millis();
+        let lent = AccountStatus {
+            name: HUB_SUBSCRIPTION.to_owned(),
+            kind: AccountKind::HubSubscription,
+            read_at,
+            ..reading()
+        };
+        let own = AccountStatus {
+            read_at,
+            ..reading()
+        };
+        let (server, was_asked, was_told, _) =
+            telling(vec![pool(AccountSelection::Auto, vec![own, lent])]);
+        let token = server.device_token();
+
+        let reply = server.send(Method::POST, &self_path(ACCOUNTS_REFRESH_PATH), |request| {
+            request.bearer_auth(&token)
+        });
+
+        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.body);
+        assert_eq!(
+            was_told.recv_timeout(WAIT).unwrap(),
+            (PROVIDER.to_owned(), HUB_SUBSCRIPTION.to_owned())
+        );
+        assert!(was_asked.try_recv().is_err());
     }
 
     #[test]
@@ -714,44 +1583,53 @@ mod tests {
                 display: DISPLAY.to_owned(),
                 pool: pinned,
             }],
+            &BTreeMap::new(),
             NOW_MS,
         );
 
-        let expected = AccountsList {
-            providers: vec![ProviderAccounts {
-                provider: PROVIDER.to_owned(),
-                name: DISPLAY.to_owned(),
-                auto: false,
-                overridden: false,
-                switch_below: SWITCH_BELOW,
-                prefer_below: PREFER_BELOW,
-                accounts: vec![Account {
-                    name: SUBSCRIPTION.to_owned(),
-                    hub_account: None,
-                    kind: Kind::Subscription,
-                    state: AccountState::Healthy,
-                    pinned: true,
-                    fallback: false,
-                    plan: Some(PLAN.to_owned()),
-                    left_percent: Some(LEFT_PERCENT),
-                    windows: vec![
-                        Window {
-                            label: WindowKind::FiveHour.label(),
-                            used_percent: FIVE_HOUR_USED,
-                            resets_at: timestamp(NOW_MS + HOUR_MS),
-                        },
-                        Window {
-                            label: WindowKind::Weekly.label(),
-                            used_percent: 0.0,
-                            resets_at: timestamp(NOW_MS - HOUR_MS),
-                        },
-                    ],
-                    observed_at: timestamp(NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND),
-                    reading_age_secs: Some(READING_AGE_SECS),
-                    rate_limited_until: None,
-                }],
+        let expected = [ProviderAccounts {
+            provider: PROVIDER.to_owned(),
+            name: DISPLAY.to_owned(),
+            auto: false,
+            selection: AccountSelection::Auto.to_string(),
+            effective_selection: SUBSCRIPTION.to_owned(),
+            overridden: false,
+            locked_by: None,
+            strategy: SwitchStrategy::default(),
+            switch_below: SWITCH_BELOW,
+            prefer_below: PREFER_BELOW,
+            windows: None,
+            next: None,
+            accounts: vec![Account {
+                name: SUBSCRIPTION.to_owned(),
+                hub_account: None,
+                kind: Kind::Subscription,
+                state: AccountState::Healthy,
+                pinned: true,
+                pin: Some(SUBSCRIPTION.to_owned()),
+                pinnable: true,
+                orderable: true,
+                fallback: false,
+                takes_fallback: false,
+                plan: Some(PLAN.to_owned()),
+                left_percent: Some(LEFT_PERCENT),
+                windows: vec![
+                    Window {
+                        label: WindowKind::FiveHour.label(),
+                        used_percent: FIVE_HOUR_USED,
+                        resets_at: timestamp(NOW_MS + HOUR_MS),
+                    },
+                    Window {
+                        label: WindowKind::Weekly.label(),
+                        used_percent: 0.0,
+                        resets_at: timestamp(NOW_MS - HOUR_MS),
+                    },
+                ],
+                observed_at: timestamp(NOW_MS - READING_AGE_SECS * MILLIS_PER_SECOND),
+                reading_age_secs: Some(READING_AGE_SECS),
+                rate_limited_until: None,
             }],
-        };
+        }];
         assert_eq!(listed, expected);
     }
 
@@ -784,6 +1662,222 @@ mod tests {
             pool: pool(AccountSelection::Auto, Vec::new()),
         };
 
-        assert!(listing(vec![empty], NOW_MS).providers.is_empty());
+        assert!(listing(vec![empty], &BTreeMap::new(), NOW_MS).is_empty());
+    }
+
+    #[test]
+    fn the_list_names_its_revision_in_the_body_and_the_etag() {
+        let managed = Managed::start(both_kinds());
+
+        let (reply, body) = managed.list();
+
+        let revision = body[REVISION_FIELD].as_str().unwrap();
+        assert_eq!(
+            reply.headers[ETAG].to_str().unwrap(),
+            format!("\"{revision}\"")
+        );
+        assert_eq!(body["across"], json!(ACROSS));
+    }
+
+    #[test]
+    fn a_change_moves_the_revision_and_applies_now() {
+        let managed = Managed::start(both_kinds());
+        let revision = managed.revision();
+
+        let (reply, body) = managed.change(Some(&revision), json!({ "strategy": "ordered" }));
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_ne!(body[REVISION_FIELD].as_str().unwrap(), revision);
+        assert_eq!(body[REVISION_FIELD], json!(managed.revision()));
+        assert_eq!(body[APPLIES_FIELD], json!(Applies::Now));
+        assert_eq!(
+            managed.fixture.changed.lock().unwrap()[0],
+            (
+                PROVIDER.to_owned(),
+                PoolChange {
+                    strategy: Some(SwitchStrategy::Ordered),
+                    ..PoolChange::default()
+                }
+            )
+        );
+    }
+
+    #[test_case(Some(STALE_REVISION), StatusCode::PRECONDITION_FAILED, STALE_KIND ; "stale")]
+    #[test_case(None, StatusCode::PRECONDITION_REQUIRED, REVISION_REQUIRED_KIND ; "no_revision")]
+    fn a_change_without_the_current_revision_changes_nothing(
+        revision: Option<&str>,
+        status: StatusCode,
+        kind: &str,
+    ) {
+        let managed = Managed::start(both_kinds());
+
+        let (reply, body) = managed.change(revision, json!({ "strategy": "ordered" }));
+
+        assert_eq!(
+            (reply.status, body[KIND_FIELD].as_str()),
+            (status, Some(kind))
+        );
+        assert_eq!(managed.changes(), 0);
+    }
+
+    #[test_case(json!({ "order": [SUBSCRIPTION, HUB_SUBSCRIPTION] }), HUB_ACCOUNT_KIND ; "hub_slot_in_order")]
+    #[test_case(json!({ "switch_below": 30, "prefer_below": 20 }), INVALID_KIND ; "switch_above_prefer")]
+    #[test_case(json!({ "prefer_below": 101 }), INVALID_KIND ; "prefer_above_full")]
+    #[test_case(json!({ "selection": "nobody" }), UNKNOWN_ACCOUNT_KIND ; "pin_of_an_unknown_account")]
+    #[test_case(json!({ "fallback": { SUBSCRIPTION: true } }), NOT_A_KEY_KIND ; "fallback_on_a_subscription")]
+    fn a_change_the_pool_cannot_take_is_refused(change: Value, kind: &str) {
+        let managed = Managed::start(with_hub_account());
+        let revision = managed.revision();
+
+        let (reply, body) = managed.change(Some(&revision), change);
+
+        assert_eq!(
+            (reply.status, body[KIND_FIELD].as_str()),
+            (StatusCode::UNPROCESSABLE_ENTITY, Some(kind)),
+            "{}",
+            reply.body
+        );
+        assert_eq!(managed.changes(), 0);
+    }
+
+    #[test]
+    fn an_unknown_field_is_refused_before_anything_is_read() {
+        let managed = Managed::start(both_kinds());
+        let revision = managed.revision();
+
+        let (reply, body) = managed.change(Some(&revision), json!({ "api_key": "sk" }));
+
+        assert_eq!(
+            (reply.status, body[KIND_FIELD].as_str()),
+            (StatusCode::BAD_REQUEST, Some(INVALID_BODY_KIND))
+        );
+    }
+
+    /// `--account` holds the serving process to its choice, so a saved pin
+    /// reaches it only once it runs without one.
+    #[test]
+    fn a_selection_the_process_overrides_applies_at_restart() {
+        let pinned = AccountSelection::Pinned(AccountName::new(SUBSCRIPTION).unwrap());
+        let managed = Managed::start(vec![PoolStatus {
+            overridden: true,
+            ..pool(pinned, both_kinds().remove(0).accounts)
+        }]);
+        let (_, listed) = managed.list();
+        assert_eq!(
+            listed["providers"][0]["locked_by"],
+            json!(format!("{PROVIDER}{SELECTION_SEPARATOR}{SUBSCRIPTION}"))
+        );
+        assert_eq!(
+            (
+                &listed["providers"][0][SELECTION_FIELD_NAME],
+                &listed["providers"][0][EFFECTIVE_FIELD]
+            ),
+            (&json!(AUTO), &json!(SUBSCRIPTION))
+        );
+
+        let (selected, selected_body) = managed.change(
+            Some(listed[REVISION_FIELD].as_str().unwrap()),
+            json!({ "selection": "auto" }),
+        );
+        let (tuned, tuned_body) =
+            managed.change(Some(&managed.revision()), json!({ "switch_below": 1 }));
+
+        assert_eq!(
+            (selected.status, tuned.status),
+            (StatusCode::OK, StatusCode::OK)
+        );
+        assert_eq!(selected_body[APPLIES_FIELD], json!(Applies::Restart));
+        assert_eq!(tuned_body[APPLIES_FIELD], json!(Applies::Now));
+    }
+
+    /// A hub's account is pinned by its hub and the hub's own name, which
+    /// keep naming it however the pool names its slot.
+    #[test_case(HUB_PIN, StatusCode::OK ; "by_its_hub_and_name")]
+    #[test_case(HUB_SUBSCRIPTION, StatusCode::UNPROCESSABLE_ENTITY ; "by_the_pools_name")]
+    fn a_hub_account_is_pinned_by_its_hub_and_name(selection: &str, status: StatusCode) {
+        let stored = BTreeMap::from([(PROVIDER.to_owned(), HUB_PIN.parse().unwrap())]);
+        let managed = Managed::storing(with_hub_account(), stored);
+        let (_, listed) = managed.list();
+        assert_eq!(listed["providers"][0]["accounts"][1]["pin"], json!(HUB_PIN));
+        assert_eq!(listed["providers"][0][SELECTION_FIELD_NAME], json!(HUB_PIN));
+
+        let (reply, _) = managed.change(
+            Some(listed[REVISION_FIELD].as_str().unwrap()),
+            json!({ "selection": selection }),
+        );
+
+        assert_eq!(reply.status, status, "{}", reply.body);
+    }
+
+    /// A list that took unreadable selections for every provider on Auto
+    /// would let a change made from it overwrite them.
+    #[test]
+    fn a_list_whose_selections_do_not_read_fails() {
+        let server = TestServer::start_with_access(Access {
+            accounts: Some(Arc::new(Refusing(both_kinds()))),
+            ..Access::default()
+        });
+        let token = server.device_token();
+
+        let reply = server.send(Method::GET, &self_path(ACCOUNTS_PATH), |request| {
+            request.bearer_auth(&token)
+        });
+
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(
+            (reply.status, body[KIND_FIELD].as_str()),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(SELECTIONS_UNREADABLE_KIND)
+            )
+        );
+    }
+
+    /// A running session keeps the providers it moves across, so the order
+    /// reaches new sessions.
+    #[test]
+    fn the_providers_to_move_across_apply_to_new_sessions() {
+        let managed = Managed::start(both_kinds());
+        let revision = managed.revision();
+
+        let (reply, body) = managed.write(
+            Method::PUT,
+            SWITCHING_PATH,
+            Some(&revision),
+            json!({ "providers": ACROSS }),
+        );
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(body[APPLIES_FIELD], json!(Applies::NewSession));
+    }
+
+    /// Once every account is spent, a new conversation still goes to one
+    /// and waits for its reset, which the list says.
+    #[test]
+    fn next_up_says_when_it_waits_for_a_reset() {
+        let spent = PoolStatus {
+            next: Some(NextUp {
+                name: SUBSCRIPTION.to_owned(),
+                exhausted: true,
+            }),
+            ..pool(AccountSelection::Auto, vec![reading()])
+        };
+
+        let listed = listing(
+            vec![ProviderPool {
+                display: DISPLAY.to_owned(),
+                pool: spent,
+            }],
+            &BTreeMap::new(),
+            NOW_MS,
+        );
+
+        assert_eq!(
+            listed[0].next,
+            Some(Next {
+                account: SUBSCRIPTION.to_owned(),
+                exhausted: true,
+            })
+        );
     }
 }

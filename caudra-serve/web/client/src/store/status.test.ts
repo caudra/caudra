@@ -529,6 +529,16 @@ test("a node that drops its link shows offline at once, without listing again", 
   expect(listings()).toBe(0)
 })
 
+test("a node the hub removed leaves the list without listing again", async () => {
+  const { tell, listed, listings } = await presenceStore([LINKED])
+
+  tell({ node: NODE, online: false, revoked: false, removed: true, instances: [] })
+  await until(() => listed() === undefined)
+  await settled()
+
+  expect(listings()).toBe(0)
+})
+
 test("a node revoked while offline shows revoked", async () => {
   const { reach, send, listings } = await presenceStore([{ ...LINKED, online: false }])
 

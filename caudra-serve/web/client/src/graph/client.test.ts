@@ -4,8 +4,8 @@ import { nodeIdSchema } from "@/lib/node"
 import { WorkbenchError, workbenchClient } from "@/workbench/client"
 import { graphClient, graphsOff } from "./client"
 import {
-  attachmentSchema, batchesSchema, changesSchema, evidenceSchema, factsSchema, focusSchema, GRAPHS_OFF_REASON, hitsSchema, outlineSchema, recordsSchema, revisionsSchema,
-  routesSchema, rowsSchema,
+  attachmentSchema, batchesSchema, changesSchema, evidenceSchema, factsSchema, focusSchema, GRAPHS_OFF_REASON, hitsSchema, outlineSchema, queueSchema, recordsSchema,
+  reviewedSchema, revisionsSchema, routesSchema, rowsSchema,
 } from "./schema"
 
 /** What `graph_replies_match_the_web_fixture` in caudra-serve's workbench tests wrote. */
@@ -15,6 +15,7 @@ const PATH = "people.cgraph"
 const REVISION = "2222222222222222222222222222222222222222"
 const TARGET = { path: PATH, revision: REVISION }
 const OFF_STATUS = 409
+const SHA256 = "4".repeat(64)
 
 type Call = { path: string; init?: RequestInit }
 
@@ -44,6 +45,8 @@ test.each<[string, z.ZodType]>([
   ["batches", batchesSchema],
   ["attachment", attachmentSchema],
   ["diff", changesSchema],
+  ["queue", queueSchema],
+  ["review", reviewedSchema],
 ])("the server's %s reply parses", (name, schema) => {
   expect(schema.safeParse(golden[name]).error).toBeUndefined()
 })
@@ -73,6 +76,8 @@ test.each<[string, (client: ReturnType<typeof graphClient>) => Promise<unknown>,
   ["batches", client => client.batches(TARGET, { limit: 10 }), "batches", { ...TARGET, window: { limit: 10 } }],
   ["attachment", client => client.attachment(TARGET, ["o_ada"]), "attachment", { ...TARGET, ids: ["o_ada"], view: {} }],
   ["diff", client => client.diff({ path: PATH, old: REVISION }), "diff", { path: PATH, old: REVISION }],
+  ["queue", client => client.queue({ path: PATH }, { kinds: ["object"] }), "queue", { path: PATH, kinds: ["object"] }],
+  ["review", client => client.review(PATH, SHA256, [{ target: "o_dee", verdict: "accept" }]), "review", { path: PATH, base: SHA256, decisions: [{ target: "o_dee", verdict: "accept" }] }],
 ])("%s posts its body to its route and parses the reply", async (name, call, route, sent) => {
   const { client, calls } = recording(golden[name])
   expect(await call(client)).toBeDefined()

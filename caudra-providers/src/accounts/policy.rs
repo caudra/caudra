@@ -192,6 +192,23 @@ pub fn alternatives(input: &PolicyInput, current: usize) -> Vec<usize> {
         .collect()
 }
 
+/// The account Auto gives a new conversation now, whatever `input` selects,
+/// and whether it is spent, so the conversation waits for its reset. `None`
+/// while no account is usable.
+pub fn next_up(input: &PolicyInput) -> Option<(usize, bool)> {
+    let new = PolicyInput {
+        selection: Selection::Auto,
+        lineage: Lineage::New { parent: None },
+        ..input.clone()
+    };
+    match decide(&new) {
+        Decision::Use {
+            index, exhausted, ..
+        } => Some((index, exhausted)),
+        Decision::NoAccount { .. } => None,
+    }
+}
+
 fn counted<'w>(
     windows: &'w [QuotaWindow],
     watched: Option<&[&str]>,
@@ -791,6 +808,48 @@ mod tests {
             run(&accounts, Selection::Auto, Strategy::Drain, lineage),
             expected
         );
+    }
+
+    /// What a new conversation gets ignores the pin and the lineage asked
+    /// about, and follows the strategy.
+    #[test_case(Strategy::Drain, Some((1, false)) ; "drain_takes_the_sooner_reset")]
+    #[test_case(Strategy::Ordered, Some((0, false)) ; "ordered_takes_the_first_in_order")]
+    fn next_up_follows_the_strategy(strategy: Strategy, expected: Option<(usize, bool)>) {
+        let accounts = [
+            sub(PRIMARY).with(weekly_in(10.0, 6)),
+            sub(SECONDARY).with(weekly_in(70.0, 2)),
+            sub(SPARE),
+        ];
+        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+        let pinned = input(
+            &candidates,
+            Selection::Pinned(SPARE),
+            strategy,
+            Lineage::Warm { current: SPARE },
+        );
+
+        assert_eq!(next_up(&pinned), expected);
+    }
+
+    /// Once every account is spent, a new conversation still goes to one
+    /// and waits for its reset, which the preview says rather than naming
+    /// none.
+    #[test]
+    fn next_up_names_a_spent_account_that_waits() {
+        let accounts = [
+            sub(PRIMARY).with(five_hour(97.0)),
+            sub(SECONDARY).with(five_hour(99.0)),
+        ];
+        let candidates: Vec<Candidate> = accounts.iter().map(Account::candidate).collect();
+
+        let next = next_up(&input(
+            &candidates,
+            Selection::Auto,
+            Strategy::Drain,
+            Lineage::New { parent: None },
+        ));
+
+        assert_eq!(next.map(|(_, exhausted)| exhausted), Some(true));
     }
 
     #[test_case(sub(PRIMARY).with(weekly_in(99.0, 2)), Lineage::Warm { current: PRIMARY }, chose(0, None) ; "warm_stays_at_one_percent")]

@@ -137,10 +137,13 @@ use hub_name::HubName;
 use instance::{SERVE_DIRECTORY, ServerUrl};
 use interfaces::{PairInterface, is_tailscale, pair_interfaces};
 use lifetime::Lifetime;
-use link::{HostedSessions, LinkHub, VaultQuota};
+#[cfg(test)]
+use link::NodeDeadlines;
+use link::{HostedSessions, LinkHub, VaultQuota, node_deadlines};
 #[cfg(test)]
 use manage::accounts::AccountSource;
 use manage::accounts::{self, Accounts};
+use manage::mcp::McpSignIns;
 use manage::settings;
 use node::{LocalNode, Node, NodeState, Nodes, SELF_FRAME_PREFIX};
 #[cfg(not(feature = "web-ui"))]
@@ -183,7 +186,8 @@ pub use link::{
     collection_lines, create_mail_subscription, create_mail_token, grant_node, hub_lines,
     hub_reach, hub_status, invite_node, leave_collection, limit_lines, mail_command,
     mail_subscriptions, mail_tokens, manage_hub, node_lines, pair_hub, pause_mail, remove_hub,
-    remove_mail_subscription, revoke_mail_token, revoke_node, services_in_force, share_collection,
+    remove_mail_subscription, remove_node, reset_key, reset_key_preview, revoke_mail_token,
+    revoke_node, services_in_force, share_collection,
 };
 pub use pairing::settled_pairing;
 pub use projects::Projects;
@@ -436,6 +440,10 @@ pub enum ServeError {
         "no node with id {id} is paired with this server; list them with: caudra serve nodes list"
     )]
     NoSuchNode { id: String },
+    #[error(
+        "node {id} is revoked, which removing never undoes. Pair the machine as a new node instead"
+    )]
+    RevokedNode { id: String },
     #[error("{name} is not a scope. The scopes are {known}")]
     UnknownScope { name: String, known: String },
     /// The running server links no process, for the reason it answered.
@@ -583,6 +591,10 @@ pub struct Access {
     /// user's.
     #[cfg(test)]
     pub(crate) config_path: Option<PathBuf>,
+    /// How long a quota refresh waits on the nodes it asks, in place of
+    /// the defaults.
+    #[cfg(test)]
+    pub(crate) node_deadlines: Option<NodeDeadlines>,
 }
 
 /// Agent messaging, while that experiment is on: the server routes
@@ -663,7 +675,10 @@ impl Server {
         };
         let push = push::sender(&state_dir.persistent_path().join(SERVE_DIRECTORY), &access);
         let accounts = Arc::new(Accounts::new(accounts::source(&access)));
-        let vault_quota = Arc::new(VaultQuota::new(accounts::source(&access)));
+        let vault_quota = Arc::new(VaultQuota::new(
+            accounts::source(&access),
+            node_deadlines(&access),
+        ));
         let config_path = settings::config_path(&access);
         let pair_interfaces = pair_interfaces(bound, dual_stack);
         let link_addresses: Vec<_> = pair_interfaces
@@ -819,6 +834,8 @@ impl Server {
             config_path,
             managers: None,
             limits: None,
+            model_tests: Arc::default(),
+            mcp_sign_ins: McpSignIns::default(),
         }));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status, state_dir.clone());

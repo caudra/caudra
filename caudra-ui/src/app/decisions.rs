@@ -10,10 +10,12 @@ use caudra_agent::decisions::{
     DecisionFeature, DecisionNote, Decisions, DecisionsError, endpoint_api_key,
     resolve_decision_endpoint, stats_thresholds,
 };
+use caudra_agent::named_endpoints::{DecisionEndpoints, hub_selection, lent_names};
 use caudra_config::decisions::{DecisionEndpoint, DecisionThresholds, DecisionsConfig};
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{ClockFormat, FeatureMode};
 use caudra_storage::StateDir;
+use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::decision_log::{DecisionFilter, DecisionLog, DecisionLogError};
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::SessionId;
@@ -28,7 +30,7 @@ use crate::components::decisions_modal::{
     DecisionsAction, DecisionsFetchState, DecisionsModalContext, DecisionsScope, DecisionsSnapshot,
     RECENT_LIMIT, ScopeActivity,
 };
-use crate::components::model_picker::DecisionChoice;
+use crate::components::model_picker::{EndpointChoice, EndpointSummary};
 use crate::components::tool_display::format_timestamp_now;
 
 /// What the modal describes when no service is bound: the engine of an
@@ -42,11 +44,30 @@ const NO_FEATURE_MODE: &str = "Runs whenever an endpoint is active; it has no mo
 type Scopes = [ScopeActivity; DecisionsScope::ALL.len()];
 
 /// Every `[decisions.<name>]` table in name order, with where its key comes
-/// from. A table that does not resolve lists with its error.
+/// from, then each one the managing hub lends. One that cannot be used lists
+/// with why.
 pub(super) fn decision_choices(
     providers: &ProvidersConfig,
     state_dir: &StateDir,
-) -> Vec<DecisionChoice> {
+) -> Vec<EndpointChoice> {
+    let lent = lent_names::<DecisionEndpoints>()
+        .into_iter()
+        .filter(|(_, name)| !providers.decisions.contains_key(name))
+        .map(|(hub, name)| {
+            let endpoint = hub_selection::<DecisionEndpoints>(&hub, &name, false)
+                .map_err(|lapse| lapse.error::<DecisionEndpoints>(&name).to_string());
+            let key = endpoint
+                .as_ref()
+                .ok()
+                .and_then(|endpoint| endpoint_api_key(endpoint, state_dir).ok().flatten())
+                .map(|key| key.source);
+            EndpointChoice {
+                endpoint: endpoint.map(|endpoint| EndpointSummary::decision(&endpoint)),
+                key,
+                name,
+                hub: Some(hub),
+            }
+        });
     providers
         .decisions
         .iter()
@@ -59,12 +80,14 @@ pub(super) fn decision_choices(
                     .flatten()
                     .map(|key| key.source)
             });
-            DecisionChoice {
+            EndpointChoice {
                 name: name.clone(),
-                endpoint,
+                endpoint: endpoint.map(|endpoint| EndpointSummary::decision(&endpoint)),
                 key,
+                hub: None,
             }
         })
+        .chain(lent)
         .collect()
 }
 
@@ -83,18 +106,24 @@ fn next_decision_endpoint(providers: &ProvidersConfig, active: Option<&str>) -> 
     valid.get(next).map(|name| (*name).clone())
 }
 
-/// A fresh engine for `name` over the `shared` settings, which leaves
-/// everything as it was when it does not build.
+/// A fresh engine for `selection` over the `shared` settings, which leaves
+/// everything as it was when it does not build. The hub's endpoint resolves
+/// only as the hub lends it now, never as one of this machine's.
 fn switch_decisions(
     shared: &DecisionsConfig,
     state_dir: &StateDir,
-    name: Option<&str>,
+    selection: Option<&EndpointSelection>,
     providers: impl FnOnce() -> ProvidersConfig,
 ) -> Result<Decisions, DecisionsError> {
-    let endpoint = name
-        .map(|name| {
-            resolve_decision_endpoint(&providers(), name)?
-                .ok_or_else(|| DecisionsError::UnknownEndpoint(name.into()))
+    let endpoint = selection
+        .map(|selection| match selection {
+            EndpointSelection::Own(name) => resolve_decision_endpoint(&providers(), name)?
+                .ok_or_else(|| DecisionsError::UnknownEndpoint(name.clone())),
+            EndpointSelection::Hub { hub, name } => {
+                let defined_here = providers().decisions.contains_key(name);
+                hub_selection::<DecisionEndpoints>(hub, name, defined_here)
+                    .map_err(|lapse| lapse.error::<DecisionEndpoints>(name).into())
+            }
         })
         .transpose()?;
     Decisions::new(shared.clone().with_endpoint(endpoint), state_dir)
@@ -154,12 +183,12 @@ impl App {
             .and_then(|decisions| decisions.endpoint().cloned())
     }
 
-    /// Switches this session to `name`, or off for `None`, and answers the
-    /// session-free engine for the caller to hand every other session. A
+    /// Switches this session to `selection`, or off for `None`, and answers
+    /// the session-free engine for the caller to hand every other session. A
     /// failure is flashed and changes nothing.
     pub(crate) fn switch_decision_endpoint(
         &mut self,
-        name: Option<&str>,
+        selection: Option<&EndpointSelection>,
         providers: impl FnOnce() -> ProvidersConfig,
     ) -> Option<Decisions> {
         let shared = self
@@ -168,15 +197,15 @@ impl App {
             .map_or_else(DecisionsConfig::default, |decisions| {
                 decisions.config().clone()
             });
-        match switch_decisions(&shared, &self.storage, name, providers) {
+        match switch_decisions(&shared, &self.storage, selection, providers) {
             Ok(decisions) => {
-                self.prefs.select_decision_endpoint(name);
+                self.prefs.select_decision_endpoint(selection.cloned());
                 self.adopt_decisions(&decisions);
                 self.flash(switched(&decisions));
                 Some(decisions)
             }
             Err(error) => {
-                warn!(endpoint = name, %error, "decision endpoint switch failed");
+                warn!(endpoint = selection.map(EndpointSelection::name), %error, "decision endpoint switch failed");
                 self.flash(error.to_string());
                 None
             }
@@ -201,7 +230,9 @@ impl App {
             .active_decision_endpoint()
             .map(|endpoint| endpoint.name);
         match next_decision_endpoint(&providers(), active.as_deref()) {
-            Some(name) => vec![Action::SetDecisionEndpoint(Some(name))],
+            Some(name) => vec![Action::SetDecisionEndpoint(Some(EndpointSelection::Own(
+                name,
+            )))],
             None => {
                 self.flash(NO_DECISION_ENDPOINTS.into());
                 vec![]
@@ -428,8 +459,13 @@ mod tests {
         DecisionEndpoint, DecisionEndpointDef, DecisionFeatures, DecisionProtocol,
     };
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
+    use caudra_providers::AgentError;
+    use caudra_providers::accounts::hub::{
+        HubAssignment, HubCredentials, Lease, Lent, LentEndpoints, install_hub_credentials,
+    };
+    use caudra_storage::accounts::{AccountName, StoredAccountHealth};
     use caudra_storage::decision_log::{DecisionEffect, DecisionRecord, EndpointKind};
-    use caudra_storage::decisions::read_active_decision_endpoint;
+    use caudra_storage::decisions::{ACTIVE_DECISION_ENDPOINT, read_active_decision_endpoint};
     use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
     use serde_json::json;
     use tempfile::TempDir;
@@ -716,6 +752,10 @@ mod tests {
         providers
     }
 
+    fn own(name: &str) -> EndpointSelection {
+        EndpointSelection::Own(name.to_owned())
+    }
+
     fn active_name(app: &App) -> Option<String> {
         app.active_decision_endpoint().map(|endpoint| endpoint.name)
     }
@@ -724,7 +764,7 @@ mod tests {
     fn switching_to_an_endpoint_rebuilds_the_session_engine() {
         let (_tmp, mut app) = isolated_app();
 
-        let decisions = app.switch_decision_endpoint(Some(ENDPOINT), endpoint_providers);
+        let decisions = app.switch_decision_endpoint(Some(&own(ENDPOINT)), endpoint_providers);
 
         assert!(decisions.is_some_and(|decisions| decisions.session().is_none()));
         assert_eq!(active_name(&app).as_deref(), Some(ENDPOINT));
@@ -745,7 +785,7 @@ mod tests {
     #[test]
     fn switching_off_drops_the_endpoint() {
         let (_tmp, mut app) = isolated_app();
-        app.switch_decision_endpoint(Some(ENDPOINT), endpoint_providers);
+        app.switch_decision_endpoint(Some(&own(ENDPOINT)), endpoint_providers);
 
         assert!(
             app.switch_decision_endpoint(None, endpoint_providers)
@@ -771,7 +811,7 @@ mod tests {
         let switched: Vec<_> = actions
             .iter()
             .filter_map(|action| match action {
-                Action::SetDecisionEndpoint(name) => name.as_deref(),
+                Action::SetDecisionEndpoint(name) => name.as_ref().map(EndpointSelection::name),
                 _ => None,
             })
             .collect();
@@ -784,10 +824,10 @@ mod tests {
     #[test]
     fn an_unknown_endpoint_flashes_and_changes_nothing() {
         let (_tmp, mut app) = isolated_app();
-        app.switch_decision_endpoint(Some(ENDPOINT), endpoint_providers);
+        app.switch_decision_endpoint(Some(&own(ENDPOINT)), endpoint_providers);
 
         assert!(
-            app.switch_decision_endpoint(Some(UNKNOWN_ENDPOINT), endpoint_providers)
+            app.switch_decision_endpoint(Some(&own(UNKNOWN_ENDPOINT)), endpoint_providers)
                 .is_none()
         );
 
@@ -813,14 +853,14 @@ mod tests {
     fn decision_next_cycles_through_valid_endpoints(active: Option<&str>, expected: &str) {
         let (_tmp, mut app) = isolated_app();
         if let Some(name) = active {
-            app.switch_decision_endpoint(Some(name), cycle_providers);
+            app.switch_decision_endpoint(Some(&own(name)), cycle_providers);
         }
 
         let actions = app.cycle_decision_endpoint(cycle_providers);
 
         assert!(matches!(
             &actions[..],
-            [Action::SetDecisionEndpoint(Some(name))] if name == expected
+            [Action::SetDecisionEndpoint(Some(name))] if *name == own(expected)
         ));
     }
 
@@ -852,6 +892,85 @@ mod tests {
         );
     }
 
+    const LENDER: &str = "hub-fingerprint";
+    const LENT_ENDPOINT: &str = "hub-judge";
+
+    /// A hub that lends one keyless decision endpoint and no account.
+    struct LendingHub;
+
+    impl HubCredentials for LendingHub {
+        fn assigned(&self) -> Vec<HubAssignment> {
+            Vec::new()
+        }
+
+        fn held(&self, _: &str, _: &str, _: &AccountName) -> Option<Lease> {
+            None
+        }
+
+        fn lease(
+            &self,
+            hub: &str,
+            _: &str,
+            _: &AccountName,
+            _: Option<&str>,
+        ) -> Result<Lease, AgentError> {
+            Err(AgentError::Config {
+                message: hub.to_owned(),
+            })
+        }
+
+        fn report_quota(&self, _: &str, _: &str, _: &AccountName, _: &StoredAccountHealth) {}
+
+        fn lent_endpoints(&self) -> LentEndpoints {
+            let mut endpoint = endpoint_def(DECISIONS_TEST_BASE_URL)
+                .resolve(LENT_ENDPOINT)
+                .unwrap();
+            endpoint.lent = true;
+            LentEndpoints {
+                hub: LENDER.to_owned(),
+                decisions: vec![Lent {
+                    endpoint,
+                    keyed: false,
+                    definition: String::new(),
+                }],
+                embeddings: Vec::new(),
+            }
+        }
+    }
+
+    /// With no decision table of its own, the picker lists the endpoint the
+    /// hub lends as the hub's, and choosing it screens with the hub's and
+    /// remembers where it came from.
+    #[test]
+    fn a_lent_endpoint_is_listed_and_chosen_with_no_table_of_its_own() {
+        let (_tmp, mut app) = isolated_app();
+        install_hub_credentials(Arc::new(LendingHub));
+        let chosen = EndpointSelection::Hub {
+            hub: LENDER.to_owned(),
+            name: LENT_ENDPOINT.to_owned(),
+        };
+
+        let choices = decision_choices(&ProvidersConfig::default(), &app.storage);
+        let switched = app.switch_decision_endpoint(Some(&chosen), ProvidersConfig::default);
+
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].name, LENT_ENDPOINT);
+        assert_eq!(choices[0].hub.as_deref(), Some(LENDER));
+        assert!(
+            choices[0]
+                .endpoint
+                .as_ref()
+                .is_ok_and(|endpoint| endpoint.lent)
+        );
+        assert!(switched.is_some());
+        assert_eq!(active_name(&app).as_deref(), Some(LENT_ENDPOINT));
+        prefs::flushed().recv().unwrap();
+        assert_eq!(
+            ACTIVE_DECISION_ENDPOINT.selection(&app.storage),
+            Some(chosen)
+        );
+    }
+
     #[test]
     fn decision_model_opens_the_picker() {
         let (_tmp, mut app) = isolated_app();
@@ -869,11 +988,11 @@ mod tests {
         let (_tmp, mut app) = isolated_app();
 
         let actions =
-            app.handle_model_picker_action(ModelPickerAction::SelectDecision(name.map(Into::into)));
+            app.handle_model_picker_action(ModelPickerAction::SelectDecision(name.map(own)));
 
         assert!(matches!(
             &actions[..],
-            [Action::SetDecisionEndpoint(picked)] if picked.as_deref() == name
+            [Action::SetDecisionEndpoint(picked)] if picked.as_ref().map(EndpointSelection::name) == name
         ));
     }
 

@@ -74,6 +74,23 @@ pub fn revoke_node(running: &Running, id: &str) -> Result<String, ServeError> {
     }
 }
 
+/// Removes node `id` on the running server, and answers what `caudra serve
+/// nodes remove` prints.
+pub fn remove_node(running: &Running, id: &str) -> Result<String, ServeError> {
+    match Client::new()?.remove_node(&running.record, id, REQUEST_TIMEOUT) {
+        Ok(()) => Ok(format!(
+            "Removed node {id}. Its links closed. A new invitation pairs it again: caudra serve pair --node"
+        )),
+        Err(ServeError::Refused { status, .. }) if status == StatusCode::NOT_FOUND => {
+            Err(ServeError::NoSuchNode { id: id.to_owned() })
+        }
+        Err(ServeError::Refused { status, .. }) if status == StatusCode::CONFLICT => {
+            Err(ServeError::RevokedNode { id: id.to_owned() })
+        }
+        Err(error) => Err(unavailable(error)),
+    }
+}
+
 /// Grants node `id` exactly `scopes` on the running server, and answers
 /// what `caudra serve nodes grant` prints: the node's line as listed.
 pub fn grant_node(running: &Running, id: &str, scopes: &[String]) -> Result<String, ServeError> {

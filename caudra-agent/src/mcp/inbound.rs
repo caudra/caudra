@@ -121,6 +121,7 @@ pub struct Inbound {
     completed: Mutex<VecDeque<String>>,
     completion: Event,
     list_changes: (flume::Sender<ListKind>, flume::Receiver<ListKind>),
+    refusals: (flume::Sender<()>, flume::Receiver<()>),
 }
 
 /// A call in flight. Dropping it ends the call for anything still serving
@@ -196,6 +197,7 @@ impl Inbound {
             completed: Mutex::default(),
             completion: Event::new(),
             list_changes: flume::bounded(LIST_CHANGE_QUEUE),
+            refusals: flume::bounded(1),
         }
     }
 
@@ -222,6 +224,16 @@ impl Inbound {
     /// The lists the server said changed, as they arrive.
     pub fn list_changes(&self) -> flume::Receiver<ListKind> {
         self.list_changes.1.clone()
+    }
+
+    /// Reports that the server refused the sign-in for good.
+    pub fn refuse(&self) {
+        let _ = self.refusals.0.try_send(());
+    }
+
+    /// A signal each time the server refused the sign-in for good.
+    pub fn refusals(&self) -> flume::Receiver<()> {
+        self.refusals.1.clone()
     }
 
     pub fn track(&self, id: u64, scope: &CallScope) -> Tracked<'_> {

@@ -5,10 +5,11 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 
 import type { StoredText } from "@/chat/outbox"
 import { SILENT, type Notifier } from "@/lib/notifier"
-import { fetchAccounts, refreshAccounts } from "@/accounts/api"
+import { accountsWriter, fetchAccounts, refreshAccounts, type AccountsWriter } from "@/accounts/api"
 import type { AccountsClient } from "@/accounts/fleet"
 import { hubAccountsClient, type HubAccountsClient } from "@/hub-accounts/api"
 import { limitsClient, type LimitsClient } from "@/limits/api"
+import { modelsClient, type ModelsClient } from "@/models/api"
 import { settingsClient, type SettingsClient } from "@/settings/api"
 import { BUNDLE_VERSION } from "@/lib/version"
 import { sessionAttention, workingOrder } from "@/sessions/organization"
@@ -106,8 +107,10 @@ export type AppState = ShellState &
   WatchState &
   InboxState & {
     accountsClient: AccountsClient
+    accountsWriter: AccountsWriter
     settingsClient: SettingsClient
     limitsClient: LimitsClient
+    modelsClient: ModelsClient
     hubAccountsClient: HubAccountsClient
   }
 export type AppStore = StoreApi<AppState>
@@ -141,8 +144,10 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
       list: (node, signal) => fetchAccounts(deps.fetch, deps.storage, node, signal),
       refresh: (node, signal) => refreshAccounts(deps.fetch, deps.storage, node, signal),
     },
+    accountsWriter: accountsWriter(deps.fetch, deps.storage),
     settingsClient: settingsClient(deps.fetch, deps.storage),
     limitsClient: limitsClient(deps.fetch, deps.storage),
+    modelsClient: modelsClient(deps.fetch, deps.storage),
     hubAccountsClient: hubAccountsClient(deps.fetch, deps.storage),
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createActivitySlice()(...slice),

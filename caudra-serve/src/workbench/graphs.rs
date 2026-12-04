@@ -1,8 +1,9 @@
 //! Graph documents as the web's graph tab reads them: every view through the graph engine the
 //! agent shares, never the file parsed in the browser (`adr/graph-documents.md` §9). A read opens
 //! the worktree's `.cgraph` file, or the version a commit holds, which it keeps under the state
-//! directory by its SHA-256 so the engine loads it as it loads any file. Each answers only while
-//! `[experimental] graphs` was on when the server started.
+//! directory by its SHA-256 so the engine loads it as it loads any file. A review writes the
+//! worktree's file through the same engine. Each answers only while `[experimental] graphs` was
+//! on when the server started.
 
 use std::cmp::Reverse;
 use std::fmt::Display;
@@ -16,7 +17,8 @@ use std::time::SystemTime;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use caudra_agent::code::graph::protocol::{
-    Answer, Attach, Focus, Paths, Read, Rows, Search, View, Window,
+    Answer, Attach, Decision, Focus, Paths, Queue, Read, Review, Reviewed, Rows, Search, View,
+    Window,
 };
 use caudra_agent::code::graph::{Graph, GraphError, Graphs, Stop};
 use caudra_files::fs::confined::{self, Root};
@@ -51,6 +53,8 @@ pub(super) const KEPT_REVISIONS: usize = 16;
 const DEFAULT_REVISIONS: usize = 50;
 /// The most revisions one page of a graph's history lists, each hashed.
 const MAX_REVISIONS: usize = 100;
+/// Who a review made in the web is recorded by.
+const REVIEWER: &str = "user";
 
 /// Which version of a graph a read opens: the worktree's file, or the one `revision` holds.
 #[derive(Deserialize)]
@@ -179,6 +183,20 @@ impl EngineRead for EvidenceAsk {
     }
 }
 
+impl EngineRead for Queue {
+    fn read(self, _: &Target) -> Read {
+        Read::Queue(self)
+    }
+}
+
+/// Statuses for queued records of the worktree's graph, made against its version `base`.
+#[derive(Deserialize)]
+pub(super) struct ReviewAsk {
+    path: String,
+    base: String,
+    decisions: Vec<Decision>,
+}
+
 impl EngineRead for BatchesAsk {
     fn read(self, _: &Target) -> Read {
         Read::Batches(self.window)
@@ -262,7 +280,7 @@ pub(super) async fn read<T: EngineRead>(
     Json(asked): Json<Asked<T>>,
 ) -> Result<Json<Value>, ApiError> {
     let read = asked.read.read(&asked.target);
-    let graph = open(state, id, asked.target).await?;
+    let graph = open(state, id, asked.target, Access::Read).await?;
     let (_gone, stop) = stop_when_gone();
     untagged(graph.read(read, stop).await.map_err(refused)?)
 }
@@ -277,8 +295,14 @@ pub(super) async fn diff(
         path: asked.path.clone(),
         revision,
     };
-    let old = open(Arc::clone(&state), id.clone(), side(asked.old)).await?;
-    let new = open(state, id, side(asked.new)).await?;
+    let old = open(
+        Arc::clone(&state),
+        id.clone(),
+        side(asked.old),
+        Access::Read,
+    )
+    .await?;
+    let new = open(state, id, side(asked.new), Access::Read).await?;
     let (_gone, stop) = stop_when_gone();
     untagged(new.diff(&old, asked.window, stop).await.map_err(refused)?)
 }
@@ -323,11 +347,36 @@ pub(super) async fn revisions(
     }))
 }
 
+/// Records each decision as a review of the worktree's graph, which must still be `base`.
+pub(super) async fn review(
+    State(state): State<Arc<NodeState>>,
+    Path(id): Path<String>,
+    Json(asked): Json<ReviewAsk>,
+) -> Result<Json<Reviewed>, ApiError> {
+    let target = Target {
+        path: asked.path,
+        revision: None,
+    };
+    let graph = open(state, id, target, Access::Write).await?;
+    let (_gone, stop) = stop_when_gone();
+    let review = Review {
+        base: asked.base,
+        decisions: asked.decisions,
+        writer: REVIEWER.to_owned(),
+    };
+    Ok(Json(graph.review(review, stop).await.map_err(refused)?))
+}
+
 /// The graph `target` names, opened by the engine registry the agent shares.
-async fn open(state: Arc<NodeState>, id: String, target: Target) -> Result<Graph, ApiError> {
+async fn open(
+    state: Arc<NodeState>,
+    id: String,
+    target: Target,
+    access: Access,
+) -> Result<Graph, ApiError> {
     enabled(&state.projects)?;
     let (_gone, stop) = stop_when_gone();
-    let path = run(state, id, Access::Read, move |root, projects| {
+    let path = run(state, id, access, move |root, projects| {
         located(root, projects, &target, &*stop)
     })
     .await?;

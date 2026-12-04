@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::task::Poll;
 use std::time::Instant;
 
@@ -58,7 +58,7 @@ use crate::agent::{self, History, SessionCallIds};
 use crate::automation::frontend::{run_end as run_outcome, wake_origin};
 use crate::automation::outbox::claim_message;
 use crate::autopilot::AutopilotHandle;
-use crate::background::{BackgroundTasks, SessionWork};
+use crate::background::{BackgroundTasks, DeliveryHold, SessionWork};
 use crate::cancel::CancelMap;
 use crate::code::CodeSession;
 use crate::code::render::RenderHost;
@@ -83,7 +83,7 @@ use crate::session::scheduler::{
     AutomaticInput, DeliveryRetry, SESSION_STOP, SessionFacts, Verdict, WAKES_SUPPRESSED_RUN_ERROR,
     WAKES_SUPPRESSED_STOP_REQUESTED, WakeSuppression, suppression_after_done,
 };
-use crate::session::session_queue::{QueueGenerations, SessionQueue};
+use crate::session::session_queue::{AutomaticGateState, QueueGenerations, SessionQueue};
 use crate::session::sidecars::{slot_resolver, task_host};
 use crate::session::transition::{
     LiveSession, Swap, TransitionHold, WorkspaceRebind, WorkspaceReservation,
@@ -114,6 +114,48 @@ use crate::{
 const RECORD_FAILED: &str = "an event failed to record";
 /// Logged once that stop returned, with the flushes it let go meanwhile.
 const BACKGROUND_STOPPED: &str = "the background stopped after an event failed to record";
+
+/// Logged when results wait between runs and the session starts no wake for them.
+const WAKE_HELD: &str = "background results wait and no wake starts for them";
+
+/// Why the session starts no wake for the results that wait.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldWake {
+    delivery: DeliveryHold,
+    facts: SessionFacts,
+    vacating: bool,
+    gates: AutomaticGateState,
+}
+
+/// Logs `held` when it differs from what was logged last, so an idle session
+/// logs each reason once.
+fn log_held_wake(
+    tasks: &BackgroundTasks,
+    logged: &StdMutex<Option<HeldWake>>,
+    held: Option<HeldWake>,
+) {
+    let mut logged = logged.lock().unwrap_or_else(PoisonError::into_inner);
+    if *logged == held {
+        return;
+    }
+    if let Some(HeldWake {
+        delivery,
+        facts,
+        vacating,
+        gates,
+    }) = &held
+    {
+        info!(
+            session_id = %tasks.session_id(),
+            ?delivery,
+            ?facts,
+            vacating,
+            ?gates,
+            "{WAKE_HELD}"
+        );
+    }
+    *logged = held;
+}
 
 /// Puts the model a host picked in force, reusing the provider already routed
 /// to it.
@@ -1921,10 +1963,10 @@ impl RunLoop {
         };
         // What the scheduler weighs between runs: none is running, and
         // none waits on a person.
-        let admitted = |input: AutomaticInput| {
+        let facts = || {
             let captured =
                 SessionWork::capture(background.as_ref(), subagent_cancels.active_count());
-            let facts = SessionFacts {
+            SessionFacts {
                 // A prompt that waits for its controller to let the turn go, or for the work
                 // outside plan, starts after the wakes that settle what holds it.
                 prompt_waiting: queue_rx.has_claimable(gate_closed(), session_queue.turn_held()),
@@ -1940,9 +1982,11 @@ impl RunLoop {
                     .as_ref()
                     .is_some_and(|tasks| tasks.active_count() > 0),
                 ..SessionFacts::default()
-            };
-            // A removal deciding whether the session leaves holds it, never refuses it.
-            !session_queue.vacating() && input.admits(&facts) == Verdict::Start
+            }
+        };
+        // A removal deciding whether the session leaves holds it, never refuses it.
+        let admitted = |input: AutomaticInput| {
+            !session_queue.vacating() && input.admits(&facts()) == Verdict::Start
         };
         // The TUI's check-in rule: the last run deferred its goal
         // evaluation, a resumed engagement owes one, or the goal's
@@ -2042,8 +2086,22 @@ impl RunLoop {
         let background_wake = async {
             match &background {
                 Some(tasks) => {
+                    let logged = StdMutex::new(None);
                     until_due(
-                        || tasks.has_pending() && wake_due(),
+                        || {
+                            let due = tasks.has_pending() && wake_due();
+                            let held = (!due)
+                                .then(|| tasks.delivery_hold())
+                                .filter(|delivery| delivery.claimed + delivery.unclaimed > 0)
+                                .map(|delivery| HeldWake {
+                                    delivery,
+                                    facts: facts(),
+                                    vacating: session_queue.vacating(),
+                                    gates: session_queue.automatic_gates(),
+                                });
+                            log_held_wake(tasks, &logged, held);
+                            due
+                        },
                         goal_deferral,
                         goal,
                         Some(tasks),

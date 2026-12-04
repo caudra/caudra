@@ -17,7 +17,8 @@ use caudra_storage::auth::now_millis;
 use serde::Serialize;
 
 use super::hub_accounts::Assignment;
-use crate::manage::accounts::AccountSource;
+use crate::Access;
+use crate::manage::accounts::{AccountSource, reading_due};
 
 const FULL_PERCENT: f32 = 100.0;
 const SIGN_IN_REFUSED_STATUSES: [u16; 2] = [401, 403];
@@ -29,6 +30,37 @@ const NOT_STORED: &str = "This server no longer stores the account.";
 /// What the log says of a failed read, which never quotes the provider's
 /// answer: it may echo a credential or an account's email.
 const NO_READING: &str = "no quota reading of a hub account";
+const ASK_WITHIN: Duration = Duration::from_secs(10);
+const REPORT_WITHIN: Duration = Duration::from_secs(20);
+
+/// How long a refresh waits on the nodes it asks.
+#[derive(Debug, Clone)]
+pub(crate) struct NodeDeadlines {
+    /// For a node to start reading, after which the hub stops waiting.
+    pub ask: Duration,
+    /// From the request, for every node that started to report a reading,
+    /// while the list says the refresh is under way.
+    pub report: Duration,
+}
+
+impl Default for NodeDeadlines {
+    fn default() -> Self {
+        Self {
+            ask: ASK_WITHIN,
+            report: REPORT_WITHIN,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn node_deadlines(access: &Access) -> NodeDeadlines {
+    access.node_deadlines.clone().unwrap_or_default()
+}
+
+#[cfg(not(test))]
+pub(crate) fn node_deadlines(_: &Access) -> NodeDeadlines {
+    NodeDeadlines::default()
+}
 
 /// What the hub last read of one stored subscription's quota.
 #[derive(Debug, Clone)]
@@ -49,11 +81,24 @@ struct Entry {
     last: Option<Outcome>,
 }
 
+impl Entry {
+    /// When the provider last reported windows, in Unix milliseconds, 0 for
+    /// never: a failure or an account with no quota leaves the next refresh
+    /// free to ask again.
+    fn read_at_ms(&self) -> u64 {
+        match &self.last {
+            Some(Outcome::Read { observed_at_ms, .. }) => *observed_at_ms,
+            _ => 0,
+        }
+    }
+}
+
 /// The hub's readings, in memory only, and the refresh that renews them.
 pub(crate) struct VaultQuota {
     source: Arc<dyn AccountSource>,
     entries: Mutex<BTreeMap<Assignment, Entry>>,
     refreshing: AtomicBool,
+    pub deadlines: NodeDeadlines,
 }
 
 /// A stored subscription's hub reading, as the list shows it.
@@ -86,11 +131,12 @@ pub(crate) enum LastReading {
 }
 
 impl VaultQuota {
-    pub(crate) fn new(source: Arc<dyn AccountSource>) -> Self {
+    pub(crate) fn new(source: Arc<dyn AccountSource>, deadlines: NodeDeadlines) -> Self {
         Self {
             source,
             entries: Mutex::default(),
             refreshing: AtomicBool::new(false),
+            deadlines,
         }
     }
 
@@ -127,7 +173,7 @@ impl VaultQuota {
     }
 
     /// Whether a refresh holds the claim, from before it lists the vault
-    /// until its last read ends.
+    /// until its last read ends and the last node it asked answered.
     pub(crate) fn refreshing(&self) -> bool {
         self.refreshing.load(Ordering::Acquire)
     }
@@ -180,16 +226,18 @@ impl VaultQuota {
     }
 }
 
-/// The claim of the one refresh under way. Dropping it, however the refresh
-/// ends, lets the next one start and clears what it left marked as reading.
+/// The claim of the one refresh under way, which its read of the vault and
+/// its asks of the nodes share. Dropping it, however the refresh ends, lets
+/// the next one start and clears what it left marked as reading.
 pub(crate) struct Refresh(Arc<VaultQuota>);
 
 impl Refresh {
-    /// Reads each of `subscriptions` as the account store at `store` holds
-    /// it, one after another, and forgets the readings of accounts it no
-    /// longer stores. Blocks until the providers answer.
-    pub(crate) fn run(self, store: &StateDir, subscriptions: Vec<Assignment>) {
-        {
+    /// Reads each of `subscriptions` whose reading is [`reading_due`] as the
+    /// account store at `store` holds it, one after another, and forgets the
+    /// readings of accounts it no longer stores. Blocks until the providers
+    /// answer.
+    pub(crate) fn run(&self, store: &StateDir, subscriptions: Vec<Assignment>) {
+        let due: Vec<Assignment> = {
             let kept: BTreeSet<&Assignment> = subscriptions.iter().collect();
             let mut entries = self
                 .0
@@ -197,11 +245,17 @@ impl Refresh {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             entries.retain(|account, _| kept.contains(account));
-            for account in &subscriptions {
-                entries.entry(account.clone()).or_default().reading = true;
-            }
-        }
-        for account in subscriptions {
+            let now_ms = now_millis();
+            subscriptions
+                .into_iter()
+                .filter(|account| {
+                    let entry = entries.entry(account.clone()).or_default();
+                    entry.reading = reading_due(entry.read_at_ms(), now_ms);
+                    entry.reading
+                })
+                .collect()
+        };
+        for account in due {
             let outcome = self.0.read(store, &account);
             let mut entries = self
                 .0

@@ -4,7 +4,9 @@ import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { ADD_TO_CHAT, EVIDENCE, FOCUS_CANVAS, GRAPH_PANES_LABEL, OPS, PANE_NAMES, ROWS_LABEL, SEARCH_LABEL, VALID_AT, viewSummary } from "../src/graph/graph-words"
+import {
+  ADD_TO_CHAT, EVIDENCE, FOCUS_CANVAS, GRAPH_PANES_LABEL, NO_PROPOSALS, OPS, PANE_NAMES, ROWS_LABEL, SEARCH_LABEL, VALID_AT, VERDICT_NAMES, viewSummary,
+} from "../src/graph/graph-words"
 import { startSession } from "./actions"
 import { recordPrompts } from "./annotate"
 import { GRAPH_FILE, GRAPH_PROMPT, GRAPH_REPLY } from "./model"
@@ -26,6 +28,9 @@ const SOURCE_URL = "https://example.com/team"
 /** The label the fixture's schema gives `p:local/role`, and Ada's value of it. */
 const ROLE_FACT = { label: "role", id: "p:local/role", value: "engineer" }
 const VALID_DATE = "2025-03-01"
+/** A person an agent proposed, which waits for review. */
+const PROPOSED = { id: "o_dee", label: "Dee" }
+const PROPOSED_LINE = `{"kind":"object","id":"${PROPOSED.id}","label":"${PROPOSED.label}","types":["t:local/Person"],"status":"proposed","recorded_at":"2025-07-01T00:00:00Z","recorded_by":"agent:caudra"}\n`
 /** The most height the folded time controls may take on a phone: one row. */
 const FOLDED_TIME_PX = 56
 /** More Tab presses than any control in the tab is away from the one before it. */
@@ -56,7 +61,7 @@ async function graphFlow(page: Page, info: TestInfo, name: string) {
   await page.getByTestId("send").click()
   await expect(page.getByText(GRAPH_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
-  return { errors, prompts }
+  return { errors, prompts, root }
 }
 
 /** Presses Tab until `target` has the keyboard, failing when it takes more than `MOST_TABS`. */
@@ -191,5 +196,26 @@ test("a phone folds the time controls behind one button that names the view, and
   await page.reload()
   await expect(valid).toHaveValue(VALID_DATE)
   if (phone) await expect(summary).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test("the review pane accepts a proposed record only when asked, and writes the review to the working tree's file", async ({ page }, info) => {
+  const { errors, root } = await graphFlow(page, info, "graph-review")
+  const file = join(root, GRAPH_FILE)
+  await writeFile(file, `${await readFile(file, "utf8")}${PROPOSED_LINE}`)
+  await page.goto(`${new URL(page.url()).pathname}?file=${GRAPH_FILE}`)
+  const view = page.getByTestId("graph-view").filter({ visible: true })
+  await view.getByRole("tablist", { name: GRAPH_PANES_LABEL, exact: true }).getByRole("tab", { name: PANE_NAMES.review, exact: true }).click()
+  const review = view.getByTestId("graph-review")
+  const entry = review.getByRole("article", { name: `object ${PROPOSED.id}` })
+  await expect(entry).toContainText(PROPOSED.label)
+  await shoot(page, info, SHOTS, "review")
+  expect(await readFile(file, "utf8")).not.toContain('"kind":"review"')
+
+  await entry.getByRole("button", { name: VERDICT_NAMES.accept, exact: true }).click()
+  await expect(review).toContainText(NO_PROPOSALS)
+  const reviews = (await readFile(file, "utf8")).split("\n").filter((line) => line.includes('"kind":"review"'))
+  expect(reviews).toHaveLength(1)
+  expect(JSON.parse(reviews[0]!)).toMatchObject({ target: PROPOSED.id, status: "accepted", recorded_by: "user" })
   expect(errors).toEqual([])
 })

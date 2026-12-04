@@ -13,6 +13,7 @@ export const REACH_TEXT: Record<Reach, string> = {
   offline: OFFLINE,
   paused: PAUSED,
   refused: "Revoked or denied",
+  removed: "Removed",
   version: "Version mismatch",
 }
 
@@ -23,6 +24,7 @@ export const REACH_ICONS: Record<Reach, ReactNode> = {
   offline: <CloudOffIcon aria-hidden />,
   paused: <PauseIcon aria-hidden />,
   refused: <OctagonXIcon aria-hidden />,
+  removed: <OctagonXIcon aria-hidden />,
   version: <OctagonXIcon aria-hidden />,
 }
 

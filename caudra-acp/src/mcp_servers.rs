@@ -65,6 +65,8 @@ fn pairs<T>(items: &[T], split: impl Fn(&T) -> (&String, &String)) -> HashMap<St
 
 /// MCP is per session: the client picks the cwd and may inject its own servers.
 /// Returns as soon as the config is read, the first prompt waits for the tools.
+/// A session with no servers still holds a manager, which a reread of the
+/// files fills.
 pub(crate) async fn start_mcp(
     cwd: &Path,
     servers: &[McpServer],
@@ -78,23 +80,21 @@ pub(crate) async fn start_mcp(
     if !errors.is_empty() {
         warn!(%errors, "MCP config errors");
     }
-    if let Some(handle) = &handle {
-        let awaiting: Vec<_> = handle
-            .reader()
-            .load()
-            .infos
-            .iter()
-            .filter(|info| info.status == McpServerStatus::AwaitingTrust)
-            .map(|info| info.name.clone())
-            .collect();
-        if !awaiting.is_empty() {
-            warn!(
-                servers = %awaiting.join(", "),
-                "MCP trust changed after preflight; leaving servers parked"
-            );
-        }
+    let awaiting: Vec<_> = handle
+        .reader()
+        .load()
+        .infos
+        .iter()
+        .filter(|info| info.status == McpServerStatus::AwaitingTrust)
+        .map(|info| info.name.clone())
+        .collect();
+    if !awaiting.is_empty() {
+        warn!(
+            servers = %awaiting.join(", "),
+            "MCP trust changed after preflight; leaving servers parked"
+        );
     }
-    handle
+    Some(handle)
 }
 
 pub(crate) async fn preflight_mcp(

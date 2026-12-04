@@ -12,8 +12,8 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::automation::catalog::Frontend;
 use caudra_agent::headless::{RemoteEnvironment, TabRuntime};
-use caudra_agent::mcp::McpHandle;
 use caudra_agent::mcp::transport::BoxFuture;
+use caudra_agent::mcp::{McpHandle, McpServerSet};
 use caudra_agent::peers::PeerHost;
 use caudra_agent::remote_project_context::RemoteProjectContext;
 use caudra_agent::session::anchor::HistoryAnchor;
@@ -201,6 +201,8 @@ pub(crate) enum Incoming {
     StillStopping(CloseOf),
     /// Asks which sessions the host has open or is starting.
     Sessions(Sender<Vec<OpenSession>>),
+    /// Asks for the MCP servers the running sessions hold, each set once.
+    McpServers(Sender<Vec<McpServerSet>>),
     /// Asks what each of `sessions` the host has open is doing.
     Activity {
         sessions: Vec<SessionId>,
@@ -992,6 +994,15 @@ impl AcpHost {
         async move { answer.recv_async().await.unwrap_or_default() }
     }
 
+    /// The MCP servers the running sessions hold, each set once with the
+    /// sessions that share it, so a writer of the files they started from
+    /// can have them read the files again. Empty once the host stopped.
+    pub fn mcp_servers(&self) -> impl Future<Output = Vec<McpServerSet>> + Send + 'static {
+        let (reply, answer) = flume::bounded(1);
+        let _ = self.events.send(Incoming::McpServers(reply));
+        async move { answer.recv_async().await.unwrap_or_default() }
+    }
+
     /// Closes `session` if `opener` opened it, it is idle, and no other
     /// connection ever attached to it; one `opener` is still starting closes
     /// so once started. Whether it closed now; `false` once the host
@@ -1417,6 +1428,9 @@ impl Server {
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
             Incoming::Sessions(reply) => self.answer_sessions(&reply),
+            Incoming::McpServers(reply) => {
+                let _ = reply.send(self.mcp_servers());
+            }
             Incoming::Activity { sessions, reply } => self.answer_activity(&sessions, &reply),
             Incoming::HoldSiblings { session, reply } => {
                 let _ = reply.send(self.hold_siblings(&session));
@@ -2297,6 +2311,28 @@ impl Server {
 
     fn answer_sessions(&self, reply: &Sender<Vec<OpenSession>>) {
         let _ = reply.send(self.open_sessions());
+    }
+
+    /// The MCP servers of every running session, each set its sessions share
+    /// once, with how many share it.
+    fn mcp_servers(&self) -> Vec<McpServerSet> {
+        let mut sets: Vec<McpServerSet> = Vec::new();
+        for slot in self.sessions.values() {
+            let SessionSlot::Active(state) = slot else {
+                continue;
+            };
+            let Some(handle) = state.owner.handle().mcp.current() else {
+                continue;
+            };
+            match sets.iter_mut().find(|set| set.handle.same_servers(&handle)) {
+                Some(set) => set.sessions += 1,
+                None => sets.push(McpServerSet {
+                    handle,
+                    sessions: 1,
+                }),
+            }
+        }
+        sets
     }
 
     /// What each of `sessions` the host has open is doing, leaving out

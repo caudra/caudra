@@ -930,7 +930,7 @@ fn wire_mcp(command: McpCommand) -> Result<WireMcpCommand, ControlError> {
         McpCommand::TrustOnce { server } => WireMcpCommand::TrustOnce { server },
         McpCommand::TrustProject { server } => WireMcpCommand::TrustProject { server },
         McpCommand::Reject { server } => WireMcpCommand::Reject { server },
-        McpCommand::Reload { .. } | McpCommand::Shutdown { .. } => {
+        McpCommand::Reload { .. } | McpCommand::Reread | McpCommand::Shutdown { .. } => {
             return Err(ControlError::Unsupported(UnsupportedControl::Mcp));
         }
     })

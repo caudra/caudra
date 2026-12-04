@@ -30,7 +30,9 @@ use tokio::time;
 use crate::auth::{LOCALHOST, PairingId, PairingState};
 use crate::connect::ConnectStatus;
 use crate::connect::api::{CONNECT_PATH, ConnectChange};
-use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path};
+use crate::link::{
+    INVITATIONS_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path, node_remove_path,
+};
 use crate::mail_tokens::{
     COMMAND_PATH, ChangeToken, CreateToken, CreatedToken, TOKEN_PATH, TOKENS_PATH, TokenView,
 };
@@ -162,6 +164,23 @@ impl Client {
             record,
             Method::DELETE,
             &node_path(id),
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )
+        .map(drop)
+    }
+
+    pub(crate) fn remove_node(
+        &self,
+        record: &ServeRecord,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<(), ServeError> {
+        self.send(
+            record,
+            Method::POST,
+            &node_remove_path(id),
             Body::empty(),
             MAX_REPLY_BYTES,
             timeout,

@@ -49,7 +49,7 @@ use test_case::test_case;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
@@ -58,7 +58,7 @@ use tokio_tungstenite::{WebSocketStream, accept_async_with_config, client_async}
 use tokio_util::sync::CancellationToken;
 use url::{Url, form_urlencoded};
 
-use super::api::{INVITATIONS_PATH, NODES_PATH};
+use super::api::{INVITATIONS_PATH, NODES_PATH, node_remove_path};
 use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::headless::NodePolicy;
@@ -86,6 +86,7 @@ use crate::events::{
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::interfaces::pair_interfaces;
 use crate::manage::accounts::{self, Accounts};
+use crate::manage::mcp::McpSignIns;
 use crate::node::{
     AcpClient, Caller, FRAMES_PREFIX, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE,
 };
@@ -160,6 +161,7 @@ const INTERFACES_FIELD: &str = "interfaces";
 const ONLINE_FIELD: &str = "online";
 const INCOMPATIBLE_FIELD: &str = "incompatible";
 const REVOKED_FIELD: &str = "revoked";
+const REMOVED_FIELD: &str = "removed";
 const MANAGEMENT_FIELD: &str = "management";
 const OPERATIONAL: &str = "operational";
 const POLICY_FIELD: &str = "policy";
@@ -284,6 +286,10 @@ impl Rig {
     fn revoke(&self, id: &str) -> StatusCode {
         self.send(Method::DELETE, &format!("{NODES_PATH}/{id}"), None)
             .status
+    }
+
+    fn remove(&self, id: &str) -> StatusCode {
+        self.send(Method::POST, &node_remove_path(id), None).status
     }
 
     /// The ACP socket of node `id`, opened as a page this hub served.
@@ -492,6 +498,8 @@ impl TestNode {
                 config_path: Some(state_dir.persistent_path().join(CONFIG_FILE)),
                 managers: Some(Arc::new(HubTrust::open(&pins).unwrap())),
                 limits: None,
+                model_tests: Arc::default(),
+                mcp_sign_ins: McpSignIns::default(),
             });
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (
@@ -929,7 +937,8 @@ fn answer(request: &Value) -> Vec<Value> {
 
 /// A node that answers every request with no content, counts the requests
 /// for each path, and keeps the headers of the last one for
-/// [`PROBED_PATH`].
+/// [`PROBED_PATH`]. A gated one answers only as the test adds permits, and
+/// an accepting one answers `202 Accepted`.
 #[derive(Default)]
 struct Probe(Mutex<Probed>);
 
@@ -938,9 +947,24 @@ struct Probed {
     headers: Option<HeaderMap>,
     acting: Option<Acting>,
     asked: BTreeMap<String, usize>,
+    gate: Option<Arc<Semaphore>>,
+    accepting: bool,
 }
 
 impl Probe {
+    fn accepting() -> Arc<Self> {
+        let probe = Self::default();
+        probe.probed().accepting = true;
+        Arc::new(probe)
+    }
+
+    fn gated() -> (Arc<Self>, Arc<Semaphore>) {
+        let gate = Arc::new(Semaphore::new(0));
+        let probe = Self::default();
+        probe.probed().gate = Some(Arc::clone(&gate));
+        (Arc::new(probe), gate)
+    }
+
     fn heard(&self) -> HeaderMap {
         self.probed().headers.clone().unwrap_or_default()
     }
@@ -978,7 +1002,19 @@ impl Node for Probe {
                 .and_then(Principal::acting);
         }
         *probed.asked.entry(path).or_default() += 1;
-        future::ready(StatusCode::NO_CONTENT.into_response()).boxed()
+        let gate = probed.gate.clone();
+        let status = if probed.accepting {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::NO_CONTENT
+        };
+        async move {
+            if let Some(gate) = gate {
+                drop(gate.acquire().await);
+            }
+            status.into_response()
+        }
+        .boxed()
     }
 }
 
@@ -1862,6 +1898,58 @@ fn a_node_the_hub_revoked_is_told_so_once_it_proves_its_keys() {
 }
 
 #[test]
+fn a_removed_node_is_told_so_and_a_new_invitation_pairs_it_again() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start(Arc::default());
+    let mut stream = StatusStream::open(&rig);
+    stream.presence(&rig, SESSIONS_EVENT, SELF_NODE);
+
+    assert_eq!(rig.remove(&id), StatusCode::NO_CONTENT);
+    node.ended(open);
+    let told = stream.until(&rig, |name, told| {
+        name == NODE_EVENT && told[NODE_FIELD] == id && told[REMOVED_FIELD] == true
+    });
+    let refused = node.reconnect(&rig.hub).err();
+    let forgotten = rig.node(&id);
+    let _open = node.pair(&rig.invite()).unwrap();
+
+    assert_eq!(told[ONLINE_FIELD], false, "{told}");
+    assert!(
+        matches!(refused, Some(LinkError::Closed(CloseCode::Removed))),
+        "{refused:?}"
+    );
+    assert_eq!(forgotten, None);
+    rig.until_online(&id, true);
+    assert_eq!(rig.node(&id).unwrap()[REVOKED_AT_FIELD], Value::Null);
+}
+
+#[test_case(false, StatusCode::NOT_FOUND ; "an_unknown_node")]
+#[test_case(true, StatusCode::CONFLICT ; "the_revoked_node")]
+fn a_removal_the_hub_refuses_leaves_a_revoked_node_revoked(
+    names_the_node: bool,
+    expected: StatusCode,
+) {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start(Arc::default());
+    assert_eq!(rig.revoke(&id), StatusCode::NO_CONTENT);
+    node.ended(open);
+
+    let status = rig.remove(if names_the_node { &id } else { UNPAIRED_NODE });
+
+    assert_eq!(status, expected);
+    assert!(rig.node(&id).unwrap()[REVOKED_AT_FIELD].is_u64());
+    assert!(node.reconnect(&rig.hub).is_err(), "{RECONNECTED_REVOKED}");
+}
+
+#[test]
 fn an_instance_is_first_listed_online_with_its_hello_policy() {
     let rig = Rig::start();
     let node = TestNode::local(Arc::default());
@@ -2408,6 +2496,8 @@ mod connect;
 mod directory;
 mod headless;
 mod hub_accounts;
+mod hub_assignments;
+mod hub_endpoints;
 mod limits;
 #[cfg(unix)]
 mod mail;
@@ -2537,7 +2627,7 @@ mod over_the_socket {
     use crate::test_server::TestServer;
     use crate::{
         Claim, Instance, Running, ServeError, ServeRecord, grant_node, invite_node, node_lines,
-        revoke_node,
+        remove_node, revoke_node,
     };
 
     const RETIRED_TUI_FIELD: &str = "tui";
@@ -2904,6 +2994,35 @@ mod over_the_socket {
         );
         let revoked = node_lines(&running).unwrap();
         assert!(revoked.contains(LISTED_REVOKED), "{revoked}");
+        assert!(
+            matches!(unknown, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
+            "{unknown:?}"
+        );
+    }
+
+    #[test]
+    fn command_line_removes_a_node_but_never_a_revoked_one() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let running = running(&rig.hub);
+        let removed = TestNode::local(Arc::default());
+        let revoked = TestNode::local(Arc::default());
+        let _removed_open = removed.pair(&rig.invite()).unwrap();
+        let _revoked_open = revoked.pair(&rig.invite()).unwrap();
+        rig.until_online(&removed.id(), true);
+        rig.until_online(&revoked.id(), true);
+        revoke_node(&running, &revoked.id()).unwrap();
+
+        remove_node(&running, &removed.id()).unwrap();
+        let refused = remove_node(&running, &revoked.id());
+        let unknown = remove_node(&running, UNPAIRED_NODE);
+
+        let listed = node_lines(&running).unwrap();
+        assert!(!listed.contains(&removed.id()), "{listed}");
+        assert!(listed.contains(LISTED_REVOKED), "{listed}");
+        assert!(
+            matches!(refused, Err(ServeError::RevokedNode { ref id }) if *id == revoked.id()),
+            "{refused:?}"
+        );
         assert!(
             matches!(unknown, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
             "{unknown:?}"

@@ -46,9 +46,9 @@ use caudra_providers::{copilot_auth, dynamic};
 use caudra_storage::StateDir;
 use caudra_storage::accounts::{AccountName, StoredSecret, list_accounts};
 use caudra_storage::auth::{
-    MAX_WORKCELL_BEARER_TOKEN_BYTES, McpAuthData, WorkcellCredential, WorkcellCredentialName,
-    delete_workcell_credential, list_workcell_credentials, load_decision_credentials,
-    load_mcp_auth, save_mcp_auth, save_workcell_credential, validate_name,
+    MAX_WORKCELL_BEARER_TOKEN_BYTES, McpAuthData, McpServerName, WorkcellCredential,
+    WorkcellCredentialName, delete_mcp_auth, delete_workcell_credential, list_workcell_credentials,
+    load_decision_credentials, load_mcp_auth, save_workcell_credential, validate_name,
 };
 use caudra_storage::decisions::read_active_decision_endpoint;
 use caudra_storage::model::persist_model_for_every_mode;
@@ -56,7 +56,8 @@ use caudra_storage::sessions::StoredMode;
 use caudra_workspace::PlanRef;
 
 use super::accounts;
-use super::decisions::{self, DecisionKey, DecisionRow};
+use super::decisions::{self, DecisionRow};
+use super::endpoints::{self, ACTIVE_MARKER, EndpointKey, StatusLine};
 use crate::cli::{AuthMethod, Cli, normalize_tool_name};
 use crate::setup::resolve_model;
 
@@ -64,9 +65,9 @@ const PROMPT_PLAN_PATH: &str = "<active plan document>";
 const PROMPT_PLAN_REFERENCE: &str = "active-plan-inspection";
 const REASON_INSPECTION_UNAVAILABLE: &str = "unavailable for this inspection runtime or mode";
 const REASON_VIA_CODE: &str = "via code";
-const AUTH_STATUS_EMPTY: &str = "       ";
-const AUTH_STATUS_ENV: &str = "\x1b[33m~ env  \x1b[0m";
-const AUTH_STATUS_KEY: &str = "\x1b[32m✓ key  \x1b[0m";
+pub(super) const AUTH_STATUS_EMPTY: &str = "       ";
+pub(super) const AUTH_STATUS_ENV: &str = "\x1b[33m~ env  \x1b[0m";
+pub(super) const AUTH_STATUS_KEY: &str = "\x1b[32m✓ key  \x1b[0m";
 const AUTH_STATUS_OAUTH: &str = "\x1b[32m✓ oauth\x1b[0m";
 const AUTH_STATUS_TOKEN: &str = "\x1b[32m✓ token\x1b[0m";
 const METHOD_SCOPE_ERR: &str = "--method is supported only for Anthropic, OpenAI, xAI, and Copilot";
@@ -93,10 +94,6 @@ const DECISION_FLAGS_ERR: &str = "--method and --hostname do not apply to --deci
 const DECISION_MENU_HEADING: &str = "Decision models:";
 const CUSTOM_DECISION_LABEL: &str = "Custom decision endpoint...";
 const DECISION_STATUS_HEADING: &str = "\x1b[1mDecision endpoints:\x1b[0m";
-const DECISION_ACTIVE_MARKER: &str = " \x1b[1m(active)\x1b[0m";
-const DECISION_BADGE_SAVED: &str = "\x1b[32m✓\x1b[0m";
-const DECISION_BADGE_ENV: &str = "\x1b[33m~\x1b[0m";
-const DECISION_BADGE_CONFIGURED: &str = "\x1b[34m●\x1b[0m";
 const PLAIN_HTTP_WARNING: &str = "Plain HTTP sends decision context and the key unencrypted; use it only over a tunnel you trust.";
 const INPUT_CLOSED: &str = "input closed before an answer was entered";
 
@@ -653,12 +650,12 @@ fn print_decision_menu(
             &entry.name,
             entry.def.api_key_env.as_deref(),
         )? {
-            DecisionKey::Saved(_) => AUTH_STATUS_KEY,
-            DecisionKey::Env(_) => AUTH_STATUS_ENV,
-            DecisionKey::Missing => AUTH_STATUS_EMPTY,
+            EndpointKey::Saved(_) => AUTH_STATUS_KEY,
+            EndpointKey::Env(_) => AUTH_STATUS_ENV,
+            EndpointKey::Missing => AUTH_STATUS_EMPTY,
         };
         let marker = if active.as_deref() == Some(entry.name.as_str()) {
-            DECISION_ACTIVE_MARKER
+            ACTIVE_MARKER
         } else {
             ""
         };
@@ -672,7 +669,7 @@ fn print_decision_menu(
 }
 
 fn login_decision(target: DecisionTarget, storage: &StateDir) -> Result<()> {
-    let entries = decision_entries(&ProvidersConfig::load());
+    let entries = decision_entries(ProvidersFile::load()?.written());
     let choice = match target {
         DecisionTarget::Menu => {
             let last = entries.len() + 1;
@@ -734,9 +731,9 @@ fn configure_decision(
     );
     println!("  Base URL: {}", endpoint.base_url);
     match key {
-        DecisionKey::Saved(masked) => println!("  Key: saved ({masked})"),
-        DecisionKey::Env(variable) => println!("  Key: via {variable}"),
-        DecisionKey::Missing => println!("  Key: none"),
+        EndpointKey::Saved(masked) => println!("  Key: saved ({masked})"),
+        EndpointKey::Env(variable) => println!("  Key: via {variable}"),
+        EndpointKey::Missing => println!("  Key: none"),
     }
     if endpoint.allow_http {
         println!("  \x1b[33m!\x1b[0m {PLAIN_HTTP_WARNING}");
@@ -783,7 +780,7 @@ fn decision_protocol(input: &str) -> Option<DecisionProtocol> {
     }
 }
 
-fn confirmed(input: &str) -> bool {
+pub(super) fn confirmed(input: &str) -> bool {
     matches!(input.to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
@@ -1068,33 +1065,16 @@ pub fn decision_logout(name: &str, storage: &StateDir) -> Result<()> {
 }
 
 fn render_decision_status(rows: &[DecisionRow]) -> String {
-    let mut output = format!("  {DECISION_STATUS_HEADING}\n");
-    if rows.is_empty() {
-        let _ = writeln!(
-            output,
-            "  none configured, {}",
-            decisions::DECISION_LOGIN_HINT
-        );
-    }
-    for row in rows {
-        let (badge, detail) = match &row.key {
-            DecisionKey::Saved(masked) => (DECISION_BADGE_SAVED, format!("key: {masked}")),
-            DecisionKey::Env(variable) => (DECISION_BADGE_ENV, format!("via {variable}")),
-            DecisionKey::Missing => (DECISION_BADGE_CONFIGURED, "configured".to_owned()),
-        };
-        let marker = if row.active {
-            DECISION_ACTIVE_MARKER
-        } else {
-            ""
-        };
-        let _ = writeln!(
-            output,
-            "  {badge} {:<PROVIDER_SLUG_WIDTH$} {} · {} ({detail}){marker}",
-            row.name, row.protocol, row.model
-        );
-    }
-    output.push('\n');
-    output
+    endpoints::render_status(
+        DECISION_STATUS_HEADING,
+        decisions::DECISION_LOGIN_HINT,
+        rows.iter().map(|row| StatusLine {
+            name: &row.name,
+            summary: format!("{} · {}", row.protocol, row.model),
+            key: &row.key,
+            active: row.active,
+        }),
+    )
 }
 
 pub fn auth_status(storage: &StateDir, refresh: bool) -> Result<()> {
@@ -1130,6 +1110,7 @@ pub fn auth_status(storage: &StateDir, refresh: bool) -> Result<()> {
         "{}",
         render_decision_status(&decisions::decision_rows(storage, &config)?)
     );
+    print!("{}", super::embeddings::render_status(storage, &config)?);
     print!("{}", super::images::render_status(storage, &config));
     let catalog_entries = catalog_providers();
     if !catalog_entries.is_empty() {
@@ -1444,22 +1425,19 @@ pub fn mcp_auth(server: &str, storage: &StateDir, global_only: bool) -> Result<(
             }
             None => false,
         };
-        let held_tokens =
-            load_mcp_auth(storage, server, &url).is_some_and(|data| data.tokens.is_some());
+        let held_tokens = McpServerName::new(server)
+            .ok()
+            .and_then(|name| load_mcp_auth(storage, &name, &url))
+            .is_some_and(|data| data.tokens.is_some());
         let data = authenticate().await?;
         if refused(&data).await {
             if !held_tokens {
                 bail!("MCP server '{server}': {}", mcp_oauth::REFUSED_ACCESS);
             }
             eprintln!("MCP server '{server}' refused the stored sign-in; signing in again");
-            save_mcp_auth(
-                storage,
-                server,
-                &McpAuthData {
-                    tokens: None,
-                    ..data
-                },
-            )?;
+            if let Some(tokens) = &data.tokens {
+                mcp_oauth::forget_refused_tokens(storage, server, &url, &tokens.access).await?;
+            }
             if refused(&authenticate().await?).await {
                 bail!("MCP server '{server}': {}", mcp_oauth::REFUSED_ACCESS);
             }
@@ -1470,7 +1448,7 @@ pub fn mcp_auth(server: &str, storage: &StateDir, global_only: bool) -> Result<(
 }
 
 pub fn mcp_logout(server: &str, storage: &StateDir) -> Result<()> {
-    let deleted = caudra_storage::auth::delete_mcp_auth(storage, server)?;
+    let deleted = delete_mcp_auth(storage, &McpServerName::new(server)?)?;
     if deleted {
         eprintln!("Removed OAuth credentials for MCP server '{server}'");
     } else {
@@ -2316,7 +2294,7 @@ mod auth_tests {
 
     #[test]
     fn decision_status_marks_key_sources_and_the_active_endpoint() {
-        let row = |name: &str, key: DecisionKey, active: bool| DecisionRow {
+        let row = |name: &str, key: EndpointKey, active: bool| DecisionRow {
             name: name.into(),
             protocol: DecisionProtocol::OpenAI.as_str(),
             model: TUNNEL_MODEL.into(),
@@ -2325,9 +2303,9 @@ mod auth_tests {
             active,
         };
         let rows = [
-            row(OPENAI, DecisionKey::Saved(MASKED_KEY.into()), true),
-            row(TYPESAFE, DecisionKey::Env(KEY_VARIABLE.into()), false),
-            row(TUNNEL, DecisionKey::Missing, false),
+            row(OPENAI, EndpointKey::Saved(MASKED_KEY.into()), true),
+            row(TYPESAFE, EndpointKey::Env(KEY_VARIABLE.into()), false),
+            row(TUNNEL, EndpointKey::Missing, false),
         ];
 
         let rendered = render_decision_status(&rows);
@@ -2337,19 +2315,22 @@ mod auth_tests {
         assert_eq!(
             lines[1],
             format!(
-                "  {DECISION_BADGE_SAVED} {OPENAI:<PROVIDER_SLUG_WIDTH$} {TUNNEL_LABEL} (key: {MASKED_KEY}){DECISION_ACTIVE_MARKER}"
+                "  {} {OPENAI:<PROVIDER_SLUG_WIDTH$} {TUNNEL_LABEL} (key: {MASKED_KEY}){ACTIVE_MARKER}",
+                endpoints::BADGE_SAVED
             )
         );
         assert_eq!(
             lines[2],
             format!(
-                "  {DECISION_BADGE_ENV} {TYPESAFE:<PROVIDER_SLUG_WIDTH$} {TUNNEL_LABEL} (via {KEY_VARIABLE})"
+                "  {} {TYPESAFE:<PROVIDER_SLUG_WIDTH$} {TUNNEL_LABEL} (via {KEY_VARIABLE})",
+                endpoints::BADGE_ENV
             )
         );
         assert_eq!(
             lines[3],
             format!(
-                "  {DECISION_BADGE_CONFIGURED} {TUNNEL:<PROVIDER_SLUG_WIDTH$} {TUNNEL_LABEL} (configured)"
+                "  {} {TUNNEL:<PROVIDER_SLUG_WIDTH$} {TUNNEL_LABEL} (configured)",
+                endpoints::BADGE_CONFIGURED
             )
         );
     }

@@ -1,29 +1,44 @@
-import { useEffect, useMemo, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { Link, Outlet, useNavigate } from "@tanstack/react-router"
-import { NetworkIcon, RefreshCwIcon } from "lucide-react"
+import { NetworkIcon, RefreshCwIcon, SearchIcon } from "lucide-react"
 import { cn } from "cn"
 
 import { MachineAccounts } from "#web/accounts/panel"
+import { BulkApply } from "#web/bulk/bulk-apply"
+import { BulkReceipt } from "#web/bulk/receipt"
 import { EmptyState } from "#web/components/surfaces/empty-state"
+import { Notice } from "#web/components/surfaces/notice"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
+import { Checkbox } from "#web/components/ui/checkbox"
+import { Input } from "#web/components/ui/input"
+import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import type { HelpTopic } from "#web/docs/help-button"
 import { PageHeader } from "#web/fleet/layout"
 import { NodeHubAccounts } from "#web/hub-accounts/node-assignment"
+import type { Accounts } from "@/accounts/api"
+import { APPLY_SETTING, APPLY_STRATEGY } from "@/bulk/words"
 import { useFleetAccounts } from "@/headless/use-accounts"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
-import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, type NodeSection } from "@/nodes/fleet"
+import { ACCOUNTS_NOT_READ, LOADING_ACCOUNTS, LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, REVOKED_ACCOUNTS, selectAll, type NodeSection } from "@/nodes/fleet"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
-import { SettingsPage } from "#web/settings/settings-page"
 import { hubName, listedNodes, useApp } from "@/store"
 
 export const NO_SUCH_NODE = "No node with this id is paired with this server."
 export const NODE_PICKER = "Node"
+export const ACCOUNTS_NOT_READ_AGAIN = "Caudra could not read the accounts again. The page shows them as last read and keeps your unsaved changes."
+export const SEARCH_MACHINES = "Search nodes"
+export const CLEAR_SELECTION = "Clear"
+export const selectedCount = (count: number) => `${count} selected`
 const SECTION_LINK =
   "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
-const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "quota-readings", settings: "node-settings" }
+const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
+const SettingsPage = lazy(() => import("#web/settings/settings-page").then((module) => ({ default: module.SettingsPage })))
+const AccountPools = lazy(() => import("#web/accounts/pools").then((module) => ({ default: module.AccountPools })))
+const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "node-accounts", models: "node-models", settings: "node-settings" }
 
 /** Where `section` of a node's pages lives. */
 function sectionPath(section: NodeSection) {
@@ -47,15 +62,75 @@ function useListedNodes() {
   }, [refresh])
 }
 
-/** Every machine with its state and quotas; each opens its own pages. */
+/** Every machine with its state and quotas; each opens its own pages. Once another machine is paired, a search
+ * narrows the list and boxes choose machines to apply a setting or an account strategy to at once. */
 export function NodesPage() {
   const navigate = useNavigate()
   const { nodes } = useFleetAccounts()
   useListedNodes()
+  const hub = useApp(hubName)
+  const paired = useApp(listedNodes).filter((node) => node.kind === "remote" && node.revoked_at === null)
+  const [chosen, setChosen] = useState<ReadonlySet<NodeId>>(new Set())
+  const [query, setQuery] = useState("")
+  const [applying, setApplying] = useState<"setting" | "strategy" | null>(null)
+  const [open, setOpen] = useState(false)
+  const opener = useRef<HTMLButtonElement | null>(null)
+  const id = useId()
+  const choose = (node: NodeId, on: boolean) => {
+    const next = new Set(chosen)
+    if (on) next.add(node)
+    else next.delete(node)
+    setChosen(next)
+  }
+  const matching = matchingNodes([{ id: SELF_NODE, label: hub }, ...paired], query).map((node) => node.id)
+  const chosenMatching = matching.filter((node) => chosen.has(node)).length
+  const chooseMatching = () => {
+    const on = chosenMatching < matching.length
+    const next = new Set(chosen)
+    for (const node of matching) {
+      if (on) next.add(node)
+      else next.delete(node)
+    }
+    setChosen(next)
+  }
+  const start = (kind: "setting" | "strategy", button: HTMLButtonElement) => {
+    opener.current = button
+    setApplying(kind)
+    setOpen(true)
+  }
+  const selecting = paired.length > 0
   return (
     <>
       <PageHeader title="Nodes" topic="nodes" description={NODES_DETAIL} actions={<PairDialog />} />
-      <NodeList accounts={nodes} onOpen={(node) => void navigate({ to: "/nodes/$node/overview", params: { node } })} />
+      <BulkReceipt />
+      {selecting && (
+        <Sticky className="-mx-4 -my-2 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2" data-testid="nodes-search-bar">
+          <div className="relative min-w-48 flex-1">
+            <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" aria-label={SEARCH_MACHINES} placeholder={SEARCH_MACHINES} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="nodes-search" />
+          </div>
+          {matching.length > 0 && (
+            <div className="flex items-center gap-2">
+              <Checkbox id={`${id}-all`} checked={chosenMatching === 0 ? false : chosenMatching === matching.length ? true : "indeterminate"} onCheckedChange={chooseMatching} className="pointer-coarse:size-5" data-testid="nodes-select-all" />
+              <Label htmlFor={`${id}-all`}>{selectAll(matching.length, query.trim() !== "")}</Label>
+            </div>
+          )}
+        </Sticky>
+      )}
+      <NodeList accounts={nodes} onOpen={(node) => void navigate({ to: "/nodes/$node/overview", params: { node } })} selection={selecting ? { chosen, choose, query } : undefined} />
+      {chosen.size > 0 && (
+        <div role="region" aria-label={selectedCount(chosen.size)} className="sticky bottom-0 z-10 -mx-1 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80" data-testid="nodes-selection-bar">
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
+            <span role="status" className="text-sm font-medium">{selectedCount(chosen.size)}</span>
+            <Button size="sm" variant="ghost" onClick={() => setChosen(new Set())} className="pointer-coarse:min-h-11" data-testid="nodes-clear-selection">{CLEAR_SELECTION}</Button>
+            <div className="ml-auto flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={(event) => start("setting", event.currentTarget)} className="pointer-coarse:min-h-11" data-testid="nodes-apply-setting">{APPLY_SETTING}</Button>
+              <Button size="sm" variant="outline" onClick={(event) => start("strategy", event.currentTarget)} className="pointer-coarse:min-h-11" data-testid="nodes-apply-strategy">{APPLY_STRATEGY}</Button>
+            </div>
+          </div>
+        </div>
+      )}
+      {applying && <BulkApply key={applying} start={applying} preset={[...chosen]} open={open} onOpenChange={setOpen} opener={opener} />}
     </>
   )
 }
@@ -100,25 +175,34 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
   }
   if (!known) return <NodesProblem />
   return (
-    <>
-      <PageHeader title={id === SELF_NODE || node === undefined ? hub : node.label} topic={SECTION_HELP[section]} actions={<NodePicker current={id} section={section} />} />
-      <nav aria-label="Node pages" className="flex gap-1 overflow-x-auto border-b">
-        {NODE_SECTIONS.map((shown) => (
-          <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
-            {NODE_SECTION_LABELS[shown]}
-          </Link>
-        ))}
-      </nav>
+    <StickyStack
+      tuck
+      className="-mx-4 -mt-2 flex flex-col gap-2 px-4 pt-2 data-stuck:border-transparent"
+      data-testid="node-header"
+      header={
+        <>
+          <PageHeader title={id === SELF_NODE || node === undefined ? hub : node.label} topic={SECTION_HELP[section]} actions={<NodePicker current={id} section={section} />} />
+          <nav aria-label="Node pages" className="flex gap-1 overflow-x-auto border-b">
+            {NODE_SECTIONS.map((shown) => (
+              <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
+                {NODE_SECTION_LABELS[shown]}
+              </Link>
+            ))}
+          </nav>
+        </>
+      }
+    >
       <NodesProblem />
       {children}
-    </>
+    </StickyStack>
   )
 }
 
 export function NodeOverviewPage() {
   const { id, node } = useRoutedNode()
+  const navigate = useNavigate()
   if (id === SELF_NODE) return <HubOverview />
-  return node ? <NodeOverview key={node.id} node={node} /> : null
+  return node ? <NodeOverview key={node.id} node={node} onRemoved={() => void navigate({ to: "/nodes" })} /> : null
 }
 
 export function NodeAccountsPage() {
@@ -126,12 +210,18 @@ export function NodeAccountsPage() {
   return id === null ? null : <NodeAccounts key={id} node={id} />
 }
 
-/** One machine's accounts, polled while the page shows them. */
+/** One machine's accounts, read again with new readings each time the page opens, and polled while it shows them. A
+ * read that fails keeps the accounts last read on the page, and with them every unsaved change. */
 function NodeAccounts({ node }: { node: NodeId }) {
-  const { nodes, busy, refresh } = useFleetAccounts(true, node)
+  const { nodes, busy, refresh, reload } = useFleetAccounts(true, node, true)
   const revoked = useApp((state) => listedNodes(state).some((listed) => listed.id === node && listed.revoked_at !== null))
   const row = nodes?.find((shown) => shown.node === node)
   const status = nodes === null ? LOADING_ACCOUNTS : revoked ? REVOKED_ACCOUNTS : ACCOUNTS_NOT_READ
+  const read = row?.problem === null && row.accounts?.revision !== undefined && row.accounts.providers.length > 0 ? row.accounts : null
+  const [held, setHeld] = useState<Accounts | null>(null)
+  if (read !== null && read !== held) setHeld(read)
+  const unread = row !== undefined && row.problem !== null
+  const changeable = revoked ? null : (read ?? (unread ? held : null))
   return (
     <section aria-label="Accounts" className="flex flex-col gap-3" data-testid="node-accounts">
       <div className="flex items-center">
@@ -140,7 +230,18 @@ function NodeAccounts({ node }: { node: NodeId }) {
           Refresh
         </Button>
       </div>
-      {row ? <MachineAccounts row={row} named={false} /> : <p role="status" className="text-muted-foreground" data-testid="node-accounts-status">{status}</p>}
+      {row && changeable ? (
+        <>
+          {unread && <Notice tone="warning" data-testid="accounts-not-read-again">{ACCOUNTS_NOT_READ_AGAIN}</Notice>}
+          <Suspense fallback={<MachineAccounts row={row} named={false} />}>
+            <AccountPools node={node} accounts={changeable} reload={reload} />
+          </Suspense>
+        </>
+      ) : row ? (
+        <MachineAccounts row={row} named={false} />
+      ) : (
+        <p role="status" className="text-muted-foreground" data-testid="node-accounts-status">{status}</p>
+      )}
       {node !== SELF_NODE && !revoked && <NodeHubAccounts node={node} />}
     </section>
   )
@@ -154,5 +255,20 @@ export function NodeSettingsPage() {
     () => (id === SELF_NODE ? listed.filter((local) => local.kind === "local").flatMap((local) => local.instances) : (node?.instances ?? [])),
     [id, listed, node],
   )
-  return id === null ? null : <SettingsPage key={id} node={id} section={section} instances={instances} />
+  if (id === null) return null
+  return (
+    <Suspense fallback={<p role="status" className="text-muted-foreground" data-testid="settings-status">{LOADING_SETTINGS}</p>}>
+      <SettingsPage key={id} node={id} section={section} instances={instances} />
+    </Suspense>
+  )
+}
+
+export function NodeModelsPage() {
+  const { id } = useRoutedNode()
+  if (id === null) return null
+  return (
+    <Suspense fallback={null}>
+      <ModelsPage key={id} node={id} />
+    </Suspense>
+  )
 }

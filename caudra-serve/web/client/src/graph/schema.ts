@@ -31,6 +31,13 @@ export type SearchQuery = { text: string; types?: string[]; view?: View; window?
 export type FocusQuery = { roots: string[]; hops?: 1 | 2; cap?: number; via?: string[]; direction?: Direction; view?: View }
 export type RoutesQuery = { from: string; to: string; via?: string[]; direction?: Direction; max_hops?: number; view?: View; window?: Window }
 export type EvidenceQuery = { ids: string[]; predicate?: string; include_retired?: boolean; view?: View; window?: Window }
+export const REVIEWABLE = ["object", "link", "claim"] as const
+export const VERDICTS = ["accept", "reject", "dispute", "reopen"] as const
+export type Reviewable = (typeof REVIEWABLE)[number]
+export type Verdict = (typeof VERDICTS)[number]
+export type QueueQuery = { kinds?: Reviewable[]; targets?: string[]; window?: Window }
+/** A status for the queued record `target`, written as a new review with `reason`. */
+export type Decision = { target: string; verdict: Verdict; reason?: string }
 /** Two versions of one graph, each the worktree's file when it names no revision. */
 export type DiffQuery = { path: string; old?: string; new?: string; window?: Window }
 
@@ -110,6 +117,28 @@ export const changesSchema = z.strictObject({
     fields: z.array(fieldDiff), affects: natural.nullable(),
   })),
 })
+/** What a decision model answered about an entry. It only suggests: the entry stays queued. */
+const suggestionSchema = z.strictObject({
+  review: z.string(), answer: z.string(), verdict: z.enum(VERDICTS).nullable(), confidence: z.number(),
+  model: z.string().nullable(), about: z.string().nullable(),
+})
+/** Each record waiting for review, oldest first, with what a reviewer reads to decide on it. */
+export const queueSchema = z.strictObject({
+  page: page(z.strictObject({
+    target: z.string(), kind: z.enum(REVIEWABLE), record: recordSchema, predicate: named.nullable(), ends: z.array(nodeSchema),
+    source: recordSchema.nullable(), quote: z.string().nullable(), proposed_at: z.string().nullable(), proposed_by: z.string().nullable(),
+    reason: z.string().nullable(), namesakes: z.array(nodeSchema), suggestion: suggestionSchema.nullable(), reviews: z.array(z.string()),
+  })),
+  counts: z.strictObject({ objects: natural, links: natural, claims: natural }),
+})
+export const reviewedSchema = z.strictObject({
+  sha256,
+  /** The review records written, in the decisions' order. */
+  written: z.array(z.string()),
+  /** Targets that already had the status asked, which nothing was written for. */
+  unchanged: z.array(z.string()),
+  warnings: z.array(z.string()),
+})
 export const revisionsSchema = z.strictObject({
   /** The worktree's version, absent when the file is not there. */
   working: z.strictObject({ sha256 }).nullable(),
@@ -131,3 +160,6 @@ export type Batches = z.infer<typeof batchesSchema>
 export type Attachment = z.infer<typeof attachmentSchema>
 export type Changes = z.infer<typeof changesSchema>
 export type Revisions = z.infer<typeof revisionsSchema>
+export type Queue = z.infer<typeof queueSchema>
+export type QueueEntry = Queue["page"]["items"][number]
+export type Reviewed = z.infer<typeof reviewedSchema>

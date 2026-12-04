@@ -9,8 +9,8 @@ import { Checkbox } from "#web/components/ui/checkbox"
 import { Label } from "#web/components/ui/label"
 import { HelpButton } from "#web/docs/help-button"
 import { ReadingLines } from "#web/hub-accounts/accounts-page"
-import { DISCARD, unsaved } from "#web/settings/settings-page"
-import { useNodeHubAccounts } from "@/headless/use-hub-accounts"
+import { DISCARD, unsaved } from "#web/settings/save-words"
+import { useNodeHubAccounts, type LendingForm } from "@/headless/use-hub-accounts"
 import type { ListedHubAccount } from "@/hub-accounts/api"
 import { COPILOT_REVOKE_NOTE, isCopilot, KIND_LABELS, NEVER_LENT, providerName, refusedBecause, sendsTo, sharedWith, unlendableDetail } from "@/hub-accounts/text"
 import type { NodeId } from "@/lib/node"
@@ -69,7 +69,7 @@ export function NodeHubAccounts({ node }: { node: NodeId }) {
           {refused?.map((refusal) => <Notice key={refusal.slug} tone="warning" data-testid="node-hub-provider-refused">{refusedBecause(refusal.slug, refusal.code)}</Notice>)}
         </CardContent>
       </Card>
-      <SaveBar form={form} />
+      <SaveBar form={form} lent="hub-accounts" />
     </section>
   )
 }
@@ -98,18 +98,19 @@ function AssignmentRow({ account, chosen, offered, toggle }: { account: ListedHu
   )
 }
 
-/** The changed selection and what the last save did, held at the bottom of the page while there are any, as the settings page does. */
-function SaveBar({ form }: { form: ReturnType<typeof useNodeHubAccounts> }) {
+/** The changed selection and what the last save did, held at the bottom of the page while there are any, as the
+ * settings page does. `lent` names what the hub lends in each test id, `hub-accounts` or `hub-models`. */
+export function SaveBar({ form, lent }: { form: LendingForm; lent: string }) {
   if (form.changed === 0 && !form.failure && !form.notice) return null
   return (
-    <div className="sticky bottom-0 z-10 -mx-1 flex flex-col gap-2 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80" data-testid="node-hub-accounts-save-bar">
-      {form.failure && <Notice tone="danger" role="alert" data-testid="node-hub-accounts-failure" action={<Button size="sm" variant="outline" onClick={form.reload}>{RELOAD_ASSIGNMENT}</Button>}>{form.failure}</Notice>}
-      {form.notice && <Notice tone="info" role="status" data-testid="node-hub-accounts-saved">{form.notice}</Notice>}
+    <div className="sticky bottom-0 z-10 -mx-1 flex flex-col gap-2 bg-background/95 px-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur supports-backdrop-filter:bg-background/80" data-testid={`node-${lent}-save-bar`}>
+      {form.failure && <Notice tone="danger" role="alert" data-testid={`node-${lent}-failure`} action={<Button size="sm" variant="outline" onClick={form.reload}>{RELOAD_ASSIGNMENT}</Button>}>{form.failure}</Notice>}
+      {form.notice && <Notice tone="info" role="status" data-testid={`node-${lent}-saved`}>{form.notice}</Notice>}
       {form.changed > 0 && (
         <div className="flex items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
           <span className="text-sm font-medium" role="status">{unsaved(form.changed)}</span>
           <Button size="sm" variant="ghost" disabled={form.saving} onClick={form.reload} className="ml-auto pointer-coarse:min-h-11">{DISCARD}</Button>
-          <Button size="sm" disabled={form.saving} onClick={() => void form.save()} className="pointer-coarse:min-h-11" data-testid="save-hub-accounts">
+          <Button size="sm" disabled={form.saving} onClick={() => void form.save()} className="pointer-coarse:min-h-11" data-testid={`save-${lent}`}>
             {SAVE_ASSIGNMENT}
             <Badge variant="secondary">{form.changed}</Badge>
           </Button>

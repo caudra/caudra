@@ -11,13 +11,14 @@ use snow::{
     params::DHChoice,
     resolvers::{CryptoResolver, DefaultResolver},
 };
-use std::{fmt, path::Path};
+use std::{fmt, fs::File, path::Path};
 
 use crate::{LinkError, Result};
 
 pub const IDENTITY_VERSION: u32 = 1;
 const IDENTITY_LIMIT: usize = 4096;
 const IDENTITY_FILE: &str = "link/node-key.json";
+const REPLACEMENT_FILE: &str = "link/node-key.replacing";
 const BINDING_DOMAIN: &[u8] = b"caudra-link-v1/noise-static";
 pub(crate) const PAIR_PATTERN: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
 
@@ -137,6 +138,9 @@ impl PublicIdentity {
 pub struct NodeIdentity {
     stored: StoredIdentity,
     public: PublicIdentity,
+    /// A shared lease on the key's file while this process uses the key it
+    /// loaded, which [`Self::replace`] waits for no process to hold.
+    _in_use: Option<File>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,32 +185,71 @@ impl NodeIdentity {
         })
     }
 
+    /// The key of the state at `state_dir`, made when missing, held in use
+    /// until dropped. Fails `Busy` while a [`KeyReplacement`] holds it.
     pub fn load_or_create(state_dir: &Path) -> Result<Self> {
-        let file = PrivateFile::new(state_dir.join(IDENTITY_FILE), IDENTITY_LIMIT)?;
+        let _opening = replacement_file(state_dir)?.try_lease(false)?;
+        let file = key_file(state_dir)?;
         loop {
             let snapshot = file.load()?;
-            if let Some(bytes) = snapshot.data {
-                let stored: StoredIdentity = serde_json::from_slice(&bytes)
-                    .map_err(|_| LinkError::CorruptStore(IDENTITY_FILE))?;
-                if stored.version != IDENTITY_VERSION {
-                    return Err(LinkError::StoreVersion {
-                        file: IDENTITY_FILE,
-                        version: stored.version,
-                    });
+            let (identity, revision) = match snapshot.data {
+                Some(bytes) => (Self::decode(&bytes)?, snapshot.revision),
+                None => {
+                    let identity = Self::generate()?;
+                    match file.compare_exchange(
+                        &FileRevision::Missing,
+                        Some(&serde_json::to_vec(&identity.stored)?),
+                    ) {
+                        Ok(revision) => (identity, revision),
+                        Err(PrivateFileError::Conflict) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
                 }
-                return Self::from_stored(stored)
-                    .map_err(|_| LinkError::CorruptStore(IDENTITY_FILE));
-            }
-            let identity = Self::generate()?;
-            match file.compare_exchange(
-                &FileRevision::Missing,
-                Some(&serde_json::to_vec(&identity.stored)?),
-            ) {
-                Ok(_) => return Ok(identity),
-                Err(PrivateFileError::Conflict) => continue,
-                Err(error) => return Err(error.into()),
+            };
+            let in_use = file.try_lease(false)?;
+            if file.load()?.revision == revision {
+                return Ok(Self {
+                    _in_use: Some(in_use),
+                    ..identity
+                });
             }
         }
+    }
+
+    /// Holds the key of the state at `state_dir` for its replacement: no
+    /// process opens the key until the hold drops, so what the replacement
+    /// changes beside the key changes with it. Fails `Busy` while a process
+    /// uses or opens the key, or another replacement holds it.
+    pub fn hold_for_replacement(state_dir: &Path) -> Result<KeyReplacement> {
+        let held = replacement_file(state_dir)?.try_lease(true)?;
+        if Self::in_use(state_dir)? {
+            return Err(PrivateFileError::Busy.into());
+        }
+        Ok(KeyReplacement {
+            file: key_file(state_dir)?,
+            _held: held,
+        })
+    }
+
+    /// Whether a process uses the key of the state at `state_dir` now.
+    pub fn in_use(state_dir: &Path) -> Result<bool> {
+        match key_file(state_dir)?.try_lease(true) {
+            Ok(_) => Ok(false),
+            Err(PrivateFileError::Busy) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let stored: StoredIdentity =
+            serde_json::from_slice(bytes).map_err(|_| LinkError::CorruptStore(IDENTITY_FILE))?;
+        if stored.version != IDENTITY_VERSION {
+            return Err(LinkError::StoreVersion {
+                file: IDENTITY_FILE,
+                version: stored.version,
+            });
+        }
+        Self::from_stored(stored).map_err(|_| LinkError::CorruptStore(IDENTITY_FILE))
     }
 
     fn from_stored(stored: StoredIdentity) -> Result<Self> {
@@ -240,7 +283,11 @@ impl NodeIdentity {
                     .map_err(|_| LinkError::Authentication)?,
             ),
         };
-        Ok(Self { stored, public })
+        Ok(Self {
+            stored,
+            public,
+            _in_use: None,
+        })
     }
 
     pub fn public(&self) -> &PublicIdentity {
@@ -252,10 +299,125 @@ impl NodeIdentity {
     }
 }
 
+/// A key held for its replacement, which no process opens until it drops.
+pub struct KeyReplacement {
+    file: PrivateFile,
+    _held: File,
+}
+
+impl KeyReplacement {
+    /// Writes a new key, which processes load once the hold drops, and
+    /// answers the public half of the key it replaced, if it could read
+    /// one. The old key is not kept.
+    pub fn replace(&self) -> Result<Option<PublicIdentity>> {
+        loop {
+            let snapshot = self.file.load()?;
+            let identity = NodeIdentity::generate()?;
+            match self.file.compare_exchange(
+                &snapshot.revision,
+                Some(&serde_json::to_vec(&identity.stored)?),
+            ) {
+                Ok(_) => {
+                    return Ok(snapshot
+                        .data
+                        .and_then(|bytes| NodeIdentity::decode(&bytes).ok())
+                        .map(|old| old.public));
+                }
+                Err(PrivateFileError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+fn key_file(state_dir: &Path) -> Result<PrivateFile> {
+    Ok(PrivateFile::new(
+        state_dir.join(IDENTITY_FILE),
+        IDENTITY_LIMIT,
+    )?)
+}
+
+/// Never written: its lease, shared by each process opening the key and
+/// taken alone by a [`KeyReplacement`], keeps the two apart.
+fn replacement_file(state_dir: &Path) -> Result<PrivateFile> {
+    Ok(PrivateFile::new(
+        state_dir.join(REPLACEMENT_FILE),
+        IDENTITY_LIMIT,
+    )?)
+}
+
 pub fn random_id() -> Result<Locator> {
     let mut bytes = [0; 16];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| LinkError::Authentication)?;
     Ok(Encoded(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    use caudra_storage::private_file::PrivateFileError;
+    use tempfile::{Builder, TempDir};
+
+    use super::NodeIdentity;
+    use crate::LinkError;
+
+    const PRIVATE_MODE: u32 = 0o700;
+
+    fn private_directory() -> TempDir {
+        Builder::new()
+            .permissions(Permissions::from_mode(PRIVATE_MODE))
+            .tempdir()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_key_in_use_is_never_held_for_replacement() {
+        let directory = private_directory();
+        let used = NodeIdentity::load_or_create(directory.path()).unwrap();
+
+        let refused = NodeIdentity::hold_for_replacement(directory.path()).err();
+
+        assert!(
+            matches!(refused, Some(LinkError::Storage(PrivateFileError::Busy))),
+            "{refused:?}"
+        );
+        assert!(NodeIdentity::in_use(directory.path()).unwrap());
+        assert_eq!(
+            NodeIdentity::load_or_create(directory.path())
+                .unwrap()
+                .public(),
+            used.public()
+        );
+    }
+
+    /// No process opens the key while it is held for its replacement, so
+    /// none uses the new key before what changes with it did.
+    #[test]
+    fn a_key_held_for_replacement_opens_only_once_the_hold_drops() {
+        let directory = private_directory();
+        let old = NodeIdentity::load_or_create(directory.path())
+            .unwrap()
+            .public()
+            .clone();
+
+        let held = NodeIdentity::hold_for_replacement(directory.path()).unwrap();
+        let replaced = held.replace().unwrap();
+        let opened = NodeIdentity::load_or_create(directory.path()).err();
+        let second = NodeIdentity::hold_for_replacement(directory.path()).err();
+        drop(held);
+        let loaded = NodeIdentity::load_or_create(directory.path()).unwrap();
+
+        assert_eq!(replaced.as_ref(), Some(&old));
+        for refused in [opened, second] {
+            assert!(
+                matches!(refused, Some(LinkError::Storage(PrivateFileError::Busy))),
+                "{refused:?}"
+            );
+        }
+        assert_ne!(loaded.public(), &old);
+    }
 }

@@ -16,11 +16,12 @@ use crate::auth::{MAX_NAME_BYTES, NameError, validate_name};
 pub use active::{
     AccountSelection, SavedSelection, persist_account_selection, persist_saved_selection,
     read_account_selection, read_account_selections, read_saved_selection,
+    try_read_account_selections,
 };
 pub use credentials::{
     StoredAccount, StoredSecret, delete_account, list_account_providers, list_accounts,
-    load_account, lock_account, rename_account, save_account, save_account_tokens_locked,
-    try_lock_account, write_account_locked,
+    load_account, lock_account, lock_account_edits, rename_account, save_account,
+    save_account_tokens_locked, try_lock_account, write_account_locked,
 };
 pub use health::{
     StoredAccountHealth, StoredQuotaWindow, delete_account_health, load_account_health,

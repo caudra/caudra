@@ -9,6 +9,9 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use caudra_config::decisions::DecisionEndpoint;
+use caudra_config::embeddings::EmbeddingEndpoint;
+use caudra_config::named_endpoint::ModelClass;
 use caudra_config::providers::{
     Protocol, ProvidersConfig, builtin_provider, custom_provider_def, replace_hub_defined,
 };
@@ -213,6 +216,62 @@ pub trait HubCredentials: Send + Sync {
         account: &AccountName,
         reading: &StoredAccountHealth,
     );
+
+    /// The decision and embedding endpoints the managing hub lends now.
+    fn lent_endpoints(&self) -> LentEndpoints {
+        LentEndpoints::default()
+    }
+
+    /// The key the hub leases for `class`'s lent endpoint `name` now, for
+    /// the definition whose [`Lent::definition`] is `definition`, without
+    /// asking, `None` once its lease ended or the definition moved on.
+    fn lent_key(&self, _class: ModelClass, _name: &str, _definition: &str) -> Option<String> {
+        None
+    }
+
+    /// Screens what the hub lends again against this machine's own
+    /// endpoints, after its `providers.toml` may have changed, and tells the
+    /// hub of a name now taken.
+    fn rescreen(&self) {}
+}
+
+/// A decision or embedding endpoint the managing hub lends, as this process
+/// holds it in memory: its definition, marked [`DecisionEndpoint::lent`] or
+/// [`EmbeddingEndpoint::lent`], whether the hub leases a key for it, and
+/// the digest of the definition, which a key is leased for alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lent<E> {
+    pub endpoint: E,
+    pub keyed: bool,
+    pub definition: String,
+}
+
+/// What the hub `hub` lends now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LentEndpoints {
+    pub hub: String,
+    pub decisions: Vec<Lent<DecisionEndpoint>>,
+    pub embeddings: Vec<Lent<EmbeddingEndpoint>>,
+}
+
+/// What the installed [`HubCredentials`] lends, none without one.
+pub fn lent_endpoints() -> LentEndpoints {
+    hub_credentials()
+        .map(|hub| hub.lent_endpoints())
+        .unwrap_or_default()
+}
+
+/// [`HubCredentials::rescreen`] of the installed one.
+pub fn rescreen_lent() {
+    if let Some(hub) = hub_credentials() {
+        hub.rescreen();
+    }
+}
+
+/// The key the hub leases now for `class`'s lent endpoint `name`, as
+/// `definition` defines it.
+pub fn lent_key(class: ModelClass, name: &str, definition: &str) -> Option<String> {
+    hub_credentials().and_then(|hub| hub.lent_key(class, name, definition))
 }
 
 static HUB_CREDENTIALS: RwLock<Option<Arc<dyn HubCredentials>>> = RwLock::new(None);
@@ -286,7 +345,9 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultAccount>, AgentError> {
     Ok(listed)
 }
 
-fn key_digest(key: &str, host: Option<&str>) -> String {
+/// A digest of `key` for `host`, which moves when the key is replaced and
+/// never shows it.
+pub fn key_digest(key: &str, host: Option<&str>) -> String {
     let mut hasher = Sha256::new();
     hasher.update(key.as_bytes());
     if let Some(host) = host {

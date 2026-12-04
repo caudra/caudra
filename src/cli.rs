@@ -834,6 +834,11 @@ pub enum Command {
         #[command(subcommand)]
         action: DecisionAction,
     },
+    #[command(about = "List, switch and test embedding endpoints")]
+    Embeddings {
+        #[command(subcommand)]
+        action: EmbeddingAction,
+    },
     #[command(
         about = "Inspect permissions and discover review-only patterns without starting an agent"
     )]
@@ -1700,6 +1705,14 @@ pub enum LinkAction {
         /// The hub's id or label, as caudra link list prints it
         hub: String,
     },
+    /// Make a new link key for this machine and forget every hub it paired
+    /// with, which then needs a new invitation. Stop caudra serve, caudra
+    /// node, and TUIs that link first
+    ResetKey {
+        /// Confirm without prompting
+        #[arg(long)]
+        yes: bool,
+    },
     /// Hand management of this machine to a paired hub, or stop every hub
     /// managing it. The managing hub reads this machine's accounts. The
     /// others still reach its sessions, files, and terminals
@@ -1824,7 +1837,14 @@ pub enum NodesAction {
         #[arg(long, conflicts_with = "scopes")]
         none: bool,
     },
-    /// Close every link of a node and refuse it from then on
+    /// Close every link of a node and take back what the server lent it. A
+    /// new invitation pairs it again
+    Remove {
+        /// The node's id, as caudra serve nodes list prints it
+        id: String,
+    },
+    /// Close every link of a node and refuse it from then on, even with a new
+    /// invitation, as for a lost or compromised machine
     Revoke {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
@@ -1877,6 +1897,11 @@ pub enum DecisionAction {
         #[arg(value_name = "NAME|off")]
         name: String,
     },
+    #[command(about = "Ask a decision endpoint one fixed question to check its URL, key and model")]
+    Test {
+        /// The endpoint to test; the active one when left out
+        name: Option<String>,
+    },
     #[command(about = "Show logged decision counts, latency and labelled agreement as JSON")]
     Stats {
         #[arg(long)]
@@ -1891,6 +1916,22 @@ pub enum DecisionAction {
     Purge {
         #[arg(long, required = true)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum EmbeddingAction {
+    #[command(about = "List configured embedding endpoints and which one is active")]
+    List,
+    #[command(about = "Make a configured embedding endpoint active, or turn embeddings off")]
+    Use {
+        #[arg(value_name = "NAME|off")]
+        name: String,
+    },
+    #[command(about = "Embed one word to check an endpoint's URL, key and model")]
+    Test {
+        /// The endpoint to test; the active one when left out
+        name: Option<String>,
     },
 }
 
@@ -2247,7 +2288,9 @@ pub enum AuthAction {
     Login {
         /// Provider slug (e.g. zai, openai, xai). Omit for interactive selection. With
         /// --decision: a preset (typesafe, openai, google), custom, or a configured endpoint name.
-        /// With --image: an image backend (e.g. bfl, fal, openai) or an [images.<name>] endpoint.
+        /// With --embedding: a preset (e.g. openai, gemini, ollama), custom, or a configured
+        /// endpoint name. With --image: an image backend (e.g. bfl, fal, openai) or an
+        /// [images.<name>] endpoint.
         provider: Option<String>,
         /// Authentication method: oauth or api-key for Anthropic, OpenAI, and xAI, oauth or import
         /// for copilot and copilot-enterprise
@@ -2267,17 +2310,20 @@ pub enum AuthAction {
         /// Save the API key of an image generation backend instead
         #[arg(long, conflicts_with_all = ["method", "hostname", "name", "decision"])]
         image: bool,
+        /// Set up an embedding model endpoint instead of a chat provider
+        #[arg(long, conflicts_with_all = ["method", "hostname", "name", "decision", "image"])]
+        embedding: bool,
     },
-    /// Sign out of a provider account, or remove a decision endpoint or image key
+    /// Sign out of a provider account, or remove a decision or embedding endpoint or image key
     Logout {
-        /// Provider slug (e.g. openai, xai), with --decision a decision endpoint name, or with
-        /// --image an image backend
+        /// Provider slug (e.g. openai, xai), with --decision or --embedding an endpoint name,
+        /// or with --image an image backend
         provider: String,
         /// Account to sign out of. May be left out when the provider has one.
-        #[arg(conflicts_with_all = ["decision", "image"])]
+        #[arg(conflicts_with_all = ["decision", "image", "embedding"])]
         name: Option<AccountName>,
         /// Sign out of every account of the provider
-        #[arg(long, conflicts_with_all = ["name", "decision", "image"])]
+        #[arg(long, conflicts_with_all = ["name", "decision", "image", "embedding"])]
         all: bool,
         /// Remove a decision endpoint: its stored key and its providers.toml table
         #[arg(long)]
@@ -2285,6 +2331,9 @@ pub enum AuthAction {
         /// Remove the saved key of an image backend
         #[arg(long, conflicts_with = "decision")]
         image: bool,
+        /// Remove an embedding endpoint: its stored key and its providers.toml table
+        #[arg(long, conflicts_with_all = ["decision", "image"])]
+        embedding: bool,
     },
     /// Show every provider's accounts, the one in use, and their quota
     Status {
@@ -2646,6 +2695,11 @@ mod tests {
     #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true, interface: None } ; "pair_node")]
     #[test_case(&["caudra", "serve", "nodes", "list"], ServeAction::Nodes { action: NodesAction::List } ; "list_nodes")]
     #[test_case(&["caudra", "serve", "restart"], ServeAction::Restart ; "restart")]
+    #[test_case(
+        &["caudra", "serve", "nodes", "remove", NODE_ID],
+        ServeAction::Nodes { action: NodesAction::Remove { id: NODE_ID.to_owned() } } ;
+        "remove_node"
+    )]
     #[test_case(
         &["caudra", "serve", "nodes", "revoke", NODE_ID],
         ServeAction::Nodes { action: NodesAction::Revoke { id: NODE_ID.to_owned() } } ;
@@ -3787,6 +3841,7 @@ mod tests {
                     name: None,
                     decision: false,
                     image: false,
+                    embedding: false,
                 }
             }) if provider == "openai"
         ));
@@ -3821,7 +3876,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Auth {
-                action: AuthAction::Logout { provider, name: None, all: false, decision: true, image: false }
+                action: AuthAction::Logout { provider, name: None, all: false, decision: true, image: false, embedding: false }
             }) if provider == "tunnel"
         ));
     }
@@ -3844,7 +3899,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Auth {
-                action: AuthAction::Logout { provider, name: None, all: false, decision: false, image: true }
+                action: AuthAction::Logout { provider, name: None, all: false, decision: false, image: true, embedding: false }
             }) if provider == "fal"
         ));
     }
@@ -3862,6 +3917,7 @@ mod tests {
                     all,
                     decision: false,
                     image: false,
+                    embedding: false,
                 },
         }) = cli.command
         else {
@@ -3878,6 +3934,11 @@ mod tests {
     #[test_case(&["caudra", "auth", "login", "--image", "--decision"]; "login_image_and_decision")]
     #[test_case(&["caudra", "auth", "login", "--image", "openai", "--method", "api-key"]; "login_image_and_method")]
     #[test_case(&["caudra", "auth", "logout", "fal", "work", "--image"]; "logout_name_and_image")]
+    #[test_case(&["caudra", "auth", "login", "--embedding", "--decision"]; "login_embedding_and_decision")]
+    #[test_case(&["caudra", "auth", "login", "--embedding", "--image"]; "login_embedding_and_image")]
+    #[test_case(&["caudra", "auth", "login", "openai", "--embedding", "--method", "api-key"]; "login_embedding_and_method")]
+    #[test_case(&["caudra", "auth", "logout", "jina", "work", "--embedding"]; "logout_name_and_embedding")]
+    #[test_case(&["caudra", "auth", "logout", "jina", "--embedding", "--decision"]; "logout_embedding_and_decision")]
     fn account_flags_conflict(args: &[&str]) {
         assert_eq!(
             Cli::try_parse_from(args).err().map(|error| error.kind()),
@@ -3912,6 +3973,49 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Decisions { action: DecisionAction::Use { name: parsed } }) if parsed == name
+        ));
+    }
+
+    #[test_case(&["caudra", "auth", "login", "--embedding"], None; "menu")]
+    #[test_case(&["caudra", "auth", "login", "--embedding", "ollama"], Some("ollama"); "preset")]
+    fn embedding_login_parses(args: &[&str], expected: Option<&str>) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Auth {
+                action: AuthAction::Login { provider, embedding: true, decision: false, image: false, .. }
+            }) if provider.as_deref() == expected
+        ));
+    }
+
+    #[test]
+    fn embedding_logout_parses() {
+        let cli = Cli::try_parse_from(["caudra", "auth", "logout", "--embedding", "jina"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Auth {
+                action: AuthAction::Logout { provider, embedding: true, decision: false, image: false, .. }
+            }) if provider == "jina"
+        ));
+    }
+
+    #[test_case(&["caudra", "embeddings", "test"], None; "active")]
+    #[test_case(&["caudra", "embeddings", "test", "jina"], Some("jina"); "named")]
+    fn embeddings_test_parses(args: &[&str], expected: Option<&str>) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Embeddings { action: EmbeddingAction::Test { name } }) if name.as_deref() == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "decisions", "test"], None; "active")]
+    #[test_case(&["caudra", "decisions", "test", "tunnel"], Some("tunnel"); "named")]
+    fn decisions_test_parses(args: &[&str], expected: Option<&str>) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Decisions { action: DecisionAction::Test { name } }) if name.as_deref() == expected
         ));
     }
 

@@ -50,6 +50,11 @@ const SENTENCE_END = /\.\s+(?=[A-Z`])/g
 const EMPTY_LIST = "[]"
 export const ON = "On"
 export const OFF = "Off"
+export const USES_REFERENCE = "Uses a reference, so it can't be copied."
+export const SECRET_NOT_COPIED = "A secret. Caudra never copies secrets."
+export const HIDDEN_NOT_COPIED = "Holds a value this page can't show, so it can't be copied."
+export const lockedNotCopied = (holder: string) => `${lockedBy(holder)}, so it can't be copied.`
+const REFERENCE_MARKS = ["{env:", "{file:"]
 
 export function fieldLabel(field: SettingField): string {
   return field.label ?? field.name
@@ -106,6 +111,32 @@ export function storedText(stored: Stored): string {
     case "raw":
       return stored.toml
   }
+}
+
+/** Whether `stored` names an `{env:…}` or `{file:…}` reference, whole or inside a string or a list item, which means
+ * something else on each node. */
+export function namesReference(stored: Stored): boolean {
+  if (stored.state === "reference") return true
+  if (stored.state !== "value") return false
+  const items = Array.isArray(stored.value) ? stored.value : [stored.value]
+  return items.some((item) => typeof item === "string" && REFERENCE_MARKS.some((mark) => item.includes(mark)))
+}
+
+/** Whether a key other than a secret stores a value naming a reference, which the page never copies. */
+export const usesReference = (field: SettingField, envelope: Envelope | undefined) =>
+  !field.secret && envelope?.stored !== null && envelope?.stored !== undefined && namesReference(envelope.stored)
+
+/** Whether a key may be copied to other nodes: never a secret or a locked key, and only a plain value that names no
+ * reference, or none. */
+export const copyable = (field: SettingField, envelope: Envelope | undefined) =>
+  !field.secret && envelope !== undefined && envelope.locked_by === null && (envelope.stored === null || envelope.stored.state === "value") && !usesReference(field, envelope)
+
+/** Why the bulk apply dialog cannot copy a key from its source, null when it can. */
+export function uncopyableReason(field: SettingField, envelope: Envelope): string | null {
+  if (field.secret) return SECRET_NOT_COPIED
+  if (envelope.locked_by !== null) return lockedNotCopied(envelope.locked_by)
+  if (usesReference(field, envelope)) return USES_REFERENCE
+  return copyable(field, envelope) ? null : HIDDEN_NOT_COPIED
 }
 
 /** What the form holds for a key the user changed: a value as typed, or the key removed, so the default applies. */
@@ -242,17 +273,21 @@ export function saveFailure(error: unknown, edits: readonly SettingEdit[]): Save
   if (error.status === STALE_STATUS) return { kind: "stale", message: STALE }
   const refusal = refusalSchema.safeParse(error.details)
   if (error.status === CONFLICT_STATUS && refusal.success && refusal.data.kind === PENDING_KIND) return { kind: "pending", message: error.message }
-  if (error.status === INVALID_STATUS) {
-    const problems = refusal.success ? keyed(refusal.data.errors ?? [], edits) : {}
-    return { kind: "invalid", message: error.message, problems }
-  }
+  if (error.status === INVALID_STATUS) return { kind: "invalid", message: error.message, problems: refusedKeys(error, edits.map((edit) => edit.key)) }
   return { kind: "failed", message: error.message }
 }
 
-function keyed(problems: Problem[], edits: readonly SettingEdit[]): Record<string, string> {
+/** Why the node refused each key of a write that sent `keys` in order, empty when it named none. */
+export function refusedKeys(error: Refused, keys: readonly string[]): Record<string, string> {
+  const refusal = refusalSchema.safeParse(error.details)
+  if (error.status !== INVALID_STATUS || !refusal.success) return {}
+  return keyed(refusal.data.errors ?? [], keys)
+}
+
+function keyed(problems: Problem[], keys: readonly string[]): Record<string, string> {
   return Object.fromEntries(
     problems
-      .map((problem) => [problem.key ?? edits[problem.index]?.key ?? "", problem.message] as const)
+      .map((problem) => [problem.key ?? keys[problem.index] ?? "", problem.message] as const)
       .filter(([key]) => key !== ""),
   )
 }

@@ -60,10 +60,11 @@ export const drawingOutputSchema = z.strictObject({
   text: z.string(),
 })
 export const graphOutputSchema = z.strictObject({
-  action: z.enum(["create", "open", "schema", "get", "find", "neighbors", "paths", "evidence", "claims", "facts", "query", "patch", "validate", "diff"]),
+  action: z.enum(["create", "open", "schema", "get", "find", "neighbors", "paths", "evidence", "claims", "facts", "query", "resolve", "queue", "patch", "propose", "review", "validate", "diff"]),
   path: z.string(), media: storedMediaSchema.optional(), before_media: storedMediaSchema.optional(),
   size: z.strictObject({ nodes: count, links: count, claims: count }).optional(),
   changes: z.strictObject({ changed: count, added: count, removed: count, manifest: count }).optional(),
+  review: z.strictObject({ proposed: count, reviewed: count, suggested: count, unchanged: count, waiting: count }).optional(),
   problems: z.array(z.string()).optional(), more_problems: count.optional(),
   text: z.string(),
 })
