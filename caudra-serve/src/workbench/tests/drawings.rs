@@ -1,13 +1,13 @@
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 use std::fs::Permissions;
 use std::fs::{self, File};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 use std::time::Duration;
 
 use caudra_agent::media_diff::{MediaKind, summarize};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 use caudra_browser::CdpError;
 use caudra_browser::deck_export::{self, HANDOUT_IS_PDF, SLIDE_NUMBERS};
 use caudra_config::BrowserConfig;
@@ -20,7 +20,7 @@ use test_case::test_case;
 use super::super::drawing::{CHANGED, EXPORT_BUSY, EXPORT_UNAVAILABLE, NOT_TEXT};
 use super::super::files::hash;
 use super::super::git::NO_SUMMARY;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 use super::EXECUTABLE;
 use super::write_bytes::write_bytes;
 use super::{FILE, Fixture, git};
@@ -28,7 +28,7 @@ use super::{FILE, Fixture, git};
 use crate::browser::NO_PRINT_PAGE;
 use crate::projects::project_id;
 use crate::test_server::Reply;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 use crate::{DRAIN_BUDGET, Limits, SERVE_LIMITS};
 
 const DRAWING: &str = "flow.excalidraw";
@@ -42,13 +42,13 @@ const EXPORT: &str = "drawing/export";
 /// A browser executable that is not there.
 const NO_BROWSER: &str = "missing-chrome";
 /// A browser executable that takes [`SLOW_START`] to start, then fails to.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 const SLOW_BROWSER: &str = "slow-chrome";
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 const SHORT_LIFETIME: Duration = Duration::from_millis(100);
 /// Past [`SHORT_LIFETIME`] and the drain budget after it, when a connection that holds nothing
 /// open is dropped.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 const SLOW_START: Duration = DRAIN_BUDGET.saturating_mul(2);
 /// A character JSON writes as `\u0001`.
 const ESCAPED: &str = "\u{1}";
@@ -260,7 +260,7 @@ fn a_server_with_nothing_to_print_in_leaves_the_print_to_the_page() {
 
 /// A browser that takes past the connection's lifetime and its drain budget to start, as a cold
 /// start does, still gets the export its answer rather than a dropped connection.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "web-ui"))]
 #[test]
 fn an_export_holds_its_connection_open_while_the_browser_starts() {
     let cache = TempDir::new().unwrap();
