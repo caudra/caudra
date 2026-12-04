@@ -195,6 +195,7 @@ impl From<ScmError> for ApiError {
             }
             ScmError::InvalidRevision(_) | ScmError::NotAFolder(_) => StatusCode::BAD_REQUEST,
             ScmError::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            ScmError::Changed(_) => StatusCode::CONFLICT,
             _ => StatusCode::UNPROCESSABLE_ENTITY,
         };
         Self::new(status, error)

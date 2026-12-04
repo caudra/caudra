@@ -31,6 +31,7 @@ use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::lock::File as LockFile;
 use gix::lock::acquire::Fail;
 use gix::object::Kind;
+use gix::object::tree::EntryKind;
 use gix::object::tree::diff::{Action, Change as TreeChange, ChangeDetached};
 use gix::odb::find::Header;
 use gix::prelude::TreeDiffChangeExt;
@@ -89,6 +90,9 @@ pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
 pub const NOT_UTF8_SOURCE: &str = "is not a UTF-8 path, so a permission check cannot name it";
 pub const SEPARATE_REPOSITORY: &str =
     "is a separate git repository. Open it on its own to see or commit its changes";
+pub const FOLDER_IN_HEAD: &str = "is a folder in HEAD. Unstage the files inside it instead";
+pub const CHANGED_WHILE_WRITING: &str =
+    "changed while this change was being written, so nothing was written. Refresh and try again";
 const LOG_LIMIT: usize = 200;
 const GRAPH_EXTENSION: &str = "cgraph";
 pub(crate) const ID_LENGTH: usize = 7;
@@ -185,6 +189,10 @@ pub enum ScmError {
     UnknownCommit(String),
     #[error("{0} {SEPARATE_REPOSITORY}")]
     NestedRepository(String),
+    #[error("{0} {FOLDER_IN_HEAD}")]
+    FolderInHead(String),
+    #[error("{0} {CHANGED_WHILE_WRITING}")]
+    Changed(String),
     #[error("{0} {INVALID_REVISION}")]
     InvalidRevision(String),
     #[error("nothing is at {0} on that side")]
@@ -1504,9 +1512,11 @@ pub(super) fn head_entry(
         return Ok(None);
     };
     let mode = match entry.mode().kind() {
-        gix::object::tree::EntryKind::BlobExecutable => Mode::FILE_EXECUTABLE,
-        gix::object::tree::EntryKind::Link => Mode::SYMLINK,
-        _ => Mode::FILE,
+        EntryKind::Blob => Mode::FILE,
+        EntryKind::BlobExecutable => Mode::FILE_EXECUTABLE,
+        EntryKind::Link => Mode::SYMLINK,
+        EntryKind::Commit => Mode::COMMIT,
+        EntryKind::Tree => return Err(ScmError::FolderInHead(relative.to_owned())),
     };
     Ok(Some((entry.id().detach(), mode)))
 }
@@ -2804,6 +2814,8 @@ mod tests {
     use std::collections::HashMap;
     use std::fs;
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::thread;
@@ -2849,6 +2861,13 @@ mod tests {
     const WRONG_UPSTREAM: &str = "the upstream does not describe how the branches diverged";
     const WRONG_STATS: &str = "the line counts do not match what the commit changed";
     const MAIN: &str = "main";
+    const SUBMODULE: &str = "sub";
+    const GITLINK_COMMITTED: &str = "160000,1111111111111111111111111111111111111111,sub";
+    const GITLINK_STAGED: &str = "160000,2222222222222222222222222222222222222222,sub";
+    const LINK: &str = "link";
+    const LINK_COMMITTED: &str = "first-target";
+    const LINK_STAGED: &str = "second-target";
+    const FOLDER: &str = "folder";
     const SIDE: &str = "side";
     const ORIGIN: &str = "origin";
     const CLONE: &str = "clone";
@@ -3225,6 +3244,55 @@ mod tests {
             vec![("new.txt".to_owned(), false, GitMark::Untracked)],
             "{WRONG_SIDE}"
         );
+    }
+
+    #[test_case(SUBMODULE, |dir| { git(dir, &["update-index", "--add", "--cacheinfo", GITLINK_COMMITTED]); }, |dir| { git(dir, &["update-index", "--cacheinfo", GITLINK_STAGED]); } ; "a_submodule_pointer")]
+    #[cfg_attr(unix, test_case(LINK, |dir| linked(dir, LINK_COMMITTED), |dir| linked(dir, LINK_STAGED) ; "a_symlink"))]
+    fn unstaging_puts_back_what_head_holds_with_its_mode(
+        path: &str,
+        committed: fn(&Path),
+        staged: fn(&Path),
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        committed(&dir);
+        commit_at(&dir, SUBJECT, TEST_SECONDS);
+        let at_head = git(&dir, &["ls-files", "--stage", path]);
+        staged(&dir);
+        assert_ne!(git(&dir, &["ls-files", "--stage", path]), at_head);
+
+        Repo::discover(&dir).unwrap().unstage(path).unwrap();
+
+        assert_eq!(git(&dir, &["ls-files", "--stage", path]), at_head);
+    }
+
+    #[test]
+    fn unstaging_a_file_where_head_has_a_folder_is_refused_and_leaves_the_index_alone() {
+        let tmp = TempDir::new().unwrap();
+        let dir = git_repo(tmp.path(), MAIN);
+        fs::create_dir(dir.join(FOLDER)).unwrap();
+        fs::write(dir.join(FOLDER).join(MOVED_FROM), BASE_TEXT).unwrap();
+        git(&dir, &["add", "."]);
+        commit_at(&dir, SUBJECT, TEST_SECONDS);
+        fs::remove_dir_all(dir.join(FOLDER)).unwrap();
+        fs::write(dir.join(FOLDER), BASE_TEXT).unwrap();
+        git(&dir, &["add", "-A"]);
+        let staged = git(&dir, &["ls-files", "--stage"]);
+
+        let refused = Repo::discover(&dir).unwrap().unstage(FOLDER);
+
+        assert!(
+            matches!(&refused, Err(ScmError::FolderInHead(path)) if path == FOLDER),
+            "{refused:?}"
+        );
+        assert_eq!(git(&dir, &["ls-files", "--stage"]), staged);
+    }
+
+    #[cfg(unix)]
+    fn linked(dir: &Path, target: &str) {
+        let _ = fs::remove_file(dir.join(LINK));
+        symlink(target, dir.join(LINK)).unwrap();
+        git(dir, &["add", LINK]);
     }
 
     #[test]
