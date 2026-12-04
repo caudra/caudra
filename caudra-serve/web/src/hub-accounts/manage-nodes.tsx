@@ -26,13 +26,12 @@ export const NO_MATCH = "No node matches."
 export const LOADING_NODES = "Loading nodes…"
 export const NOT_MANAGED = "This server does not manage this node."
 export const NOT_LENDABLE = "This server cannot lend it."
-export const HAS_IT = "Has it now."
-export const HAS_IT_KEYLESS = "Has it now, without its key."
+export const ASSIGNED = "Assigned."
 export const ASSIGNED_KEYLESS = "Assigned without its key."
 export const LEND_KEY_ON_MODELS = "Lend the key from the node's Models tab"
-export const HAS_IT_KEYED = "Has it with a key this server no longer stores."
-export const HAS_IT_UNSIGNED = "Has it without the sign-in this server added since. Take it off and give it again to lend the sign-in."
-export const HAS_IT_SIGNED = "Has it with a sign-in this server no longer uses."
+export const ASSIGNED_KEYED = "Assigned with a key this server no longer stores."
+export const ASSIGNED_UNSIGNED = "Assigned without the sign-in this server added since. Take it off and give it again to lend the sign-in."
+export const ASSIGNED_SIGNED = "Assigned with a sign-in this server no longer uses."
 export const WHEN_ONLINE = "Offline now. It gets it when it reconnects."
 export const REVIEW = "Review"
 export const BACK = "Back"
@@ -68,9 +67,17 @@ const keptKeyless = (result: NodeOutcome) =>
 
 /** What a node holds of `resource`, said apart from what this server offers now when the two differ by the key. */
 function heldDetail(row: NodeRow, resource: HubResource): string {
-  if (resource.kind === "mcp") return row.keyless === (resource.keyless === true) ? HAS_IT : row.keyless ? HAS_IT_UNSIGNED : HAS_IT_SIGNED
-  if (row.keyless === (resource.keyless === true)) return row.keyless ? HAS_IT_KEYLESS : HAS_IT
-  return row.keyless ? `${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.` : HAS_IT_KEYED
+  if (resource.kind === "mcp") return row.keyless === (resource.keyless === true) ? ASSIGNED : row.keyless ? ASSIGNED_UNSIGNED : ASSIGNED_SIGNED
+  if (row.keyless === (resource.keyless === true)) return row.keyless ? ASSIGNED_KEYLESS : ASSIGNED
+  return row.keyless ? `${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.` : ASSIGNED_KEYED
+}
+
+/** How many nodes would hold `resource` with its credential once `plan` saves: those that keep one they hold with it,
+ * and those it gives it to, unless it lends it keyless. A keyless assignment shares no identity. */
+export function signsInAsHub(rows: readonly NodeRow[], plan: Plan, resource: HubResource): number {
+  const removed = new Set(plan.remove.map((row) => row.id))
+  const kept = rows.filter((row) => row.holds && !row.keyless && !removed.has(row.id)).length
+  return kept + (resource.keyless === true ? 0 : plan.add.length)
 }
 
 /** Why a row reads as it does, or how a change reaches it. */
@@ -99,7 +106,7 @@ export function ManageNodesDialog({ resource, name, lendable, sharingWarning, on
   useEffect(() => {
     if (open && flow.step !== "targets") heading.current?.focus()
   }, [open, flow.step])
-  const holdersAfter = flow.rows.filter((row) => row.holds).length + flow.plan.add.length - flow.plan.remove.length
+  const sharersAfter = signsInAsHub(flow.rows, flow.plan, resource)
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className={SHEET} onCloseAutoFocus={(event) => { event.preventDefault(); opener.current?.focus() }} data-testid="manage-nodes-dialog">
@@ -117,7 +124,7 @@ export function ManageNodesDialog({ resource, name, lendable, sharingWarning, on
           {flow.failure && <Notice tone="danger" role="alert" data-testid="manage-nodes-failed">{flow.failure}</Notice>}
           {flow.reply === null && !flow.failure && <p role="status" className="text-muted-foreground">{LOADING_NODES}</p>}
           {flow.reply !== null && flow.step === "targets" && <Targets flow={flow} resource={resource} lendable={lendable} />}
-          {flow.step === "review" && <Review plan={flow.plan} moved={flow.moved} warning={sharingWarning !== undefined && holdersAfter > 1 ? sharingWarning : undefined} />}
+          {flow.step === "review" && <Review plan={flow.plan} moved={flow.moved} warning={sharingWarning !== undefined && sharersAfter > 1 ? sharingWarning : undefined} />}
           {flow.step === "results" && <Results results={flow.results} label={flow.label} />}
           {flow.saveFailure && <Notice tone="danger" role="alert" data-testid="manage-nodes-save-failed">{flow.saveFailure}</Notice>}
           <p role="status" className="sr-only">{flow.saving ? SAVING : ""}</p>
@@ -266,7 +273,7 @@ function Results({ results, label }: { results: readonly NodeOutcome[]; label: (
                 <StatusPill size="sm" tone={result.outcome === "refused" ? "error" : "ok"} label={OUTCOME_LABELS[result.outcome]} />
               </div>
               {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
-              {keptKeyless(result) && result.resource.kind === "mcp" && <p className="text-xs text-muted-foreground" data-testid="manage-nodes-kept-keyless">{HAS_IT_UNSIGNED}</p>}
+              {keptKeyless(result) && result.resource.kind === "mcp" && <p className="text-xs text-muted-foreground" data-testid="manage-nodes-kept-keyless">{ASSIGNED_UNSIGNED}</p>}
               {keptKeyless(result) && result.resource.kind !== "mcp" && (
                 <p className="text-xs text-muted-foreground" data-testid="manage-nodes-kept-keyless">
                   {`${ASSIGNED_KEYLESS} `}
