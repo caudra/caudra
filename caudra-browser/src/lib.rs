@@ -87,6 +87,8 @@ pub enum BrowserError {
     /// An exception the page threw, in its own words: untrusted.
     #[error("the page threw: {0}")]
     Page(String),
+    #[error("{}", deck_export::EXPORT_BUSY)]
+    ExportBusy,
 }
 
 fn holder_note(holder: Option<u32>) -> String {

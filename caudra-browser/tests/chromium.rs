@@ -24,6 +24,10 @@ use caudra_browser::agent::{
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::cookies::{self, Cookies};
+use caudra_browser::deck_export::{
+    self, Asset, ENTRY, ExportFormat, ExportOptions, Exported, MISSING_ASSET, PAGE_FAILED,
+    PrintAssets,
+};
 use caudra_browser::discover::{Flavor, Found, Places, Source, discover};
 use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::extensions::HEADLESS_SHELL;
@@ -4276,16 +4280,18 @@ async fn a_context_policy_holds_only_its_own_contexts_tabs() {
     let default = open(&lab, LAB).await;
     let browser = lab.supervisor.current().unwrap();
     let context = browser.context_of_tab(&incognito).unwrap();
-    let policy: Arc<dyn RequestPolicy> = Arc::new(|request: &Paused<'_>| {
-        match request.url.ends_with(SECOND) {
+    let policy: Arc<dyn RequestPolicy> =
+        Arc::new(|request: &Paused<'_>| match request.url.ends_with(SECOND) {
             true => Verdict::Block(CONTEXT_POLICY.into()),
             false => Verdict::Allow,
-        }
-    });
+        });
 
     browser.set_context_policy(&context, Some(policy)).await;
 
-    assert_eq!(evaluate(&lab, &incognito, FETCH_SECOND).await, FETCH_BLOCKED);
+    assert_eq!(
+        evaluate(&lab, &incognito, FETCH_SECOND).await,
+        FETCH_BLOCKED
+    );
     assert_eq!(evaluate(&lab, &default, FETCH_SECOND).await, FETCHED);
     blocked_reaches(&lab, &incognito, 1).await;
     browser.set_context_policy(&context, None).await;
@@ -4308,7 +4314,10 @@ async fn filtering_overhead_on_a_heavy_page() {
     .await
     .unwrap()
     .unwrap();
-    eprintln!("EasyList and EasyPrivacy downloaded and compiled in {:?}", started.elapsed());
+    eprintln!(
+        "EasyList and EasyPrivacy downloaded and compiled in {:?}",
+        started.elapsed()
+    );
     let page = format!("{}{HEAVY}", lab.site);
     let asset = format!("{}{HEAVY_ASSET_PREFIX}1.js", lab.site);
     let request = Paused {
@@ -4341,7 +4350,10 @@ async fn filtering_overhead_on_a_heavy_page() {
             browser.navigate(&tab, &page).await.unwrap();
             took.push(
                 eventually(|| async {
-                    evaluate(&lab, &tab, LOAD_MILLIS).await.as_f64().filter(|took| *took > 0.0)
+                    evaluate(&lab, &tab, LOAD_MILLIS)
+                        .await
+                        .as_f64()
+                        .filter(|took| *took > 0.0)
                 })
                 .await,
             );
@@ -4604,7 +4616,10 @@ async fn renders_and_prerenders_run_outside_the_profiles_filters() {
     assert_eq!(centre(&image), LIGHT_COLOUR);
     assert!(page.is_ok(), "{page:?}");
     let reached = site.paths();
-    assert!(reached.iter().any(|path| path == BANNER_PATH), "{reached:?}");
+    assert!(
+        reached.iter().any(|path| path == BANNER_PATH),
+        "{reached:?}"
+    );
 }
 
 #[test_case(true, REACHED ; "a_listed_port")]
@@ -5066,4 +5081,158 @@ async fn a_custom_user_agent_reaches_pages_workers_and_renders_as_written() {
         [CUSTOM_AGENT; 3]
     );
     assert_eq!(introduced.sent, [CUSTOM_AGENT; 2]);
+}
+
+/// A print page that draws the `sizes` the drawing it reads lists as its pages, each on a CSS page of its own size, or,
+/// when the drawing it reads asks it to, throws or loads a file the build lacks.
+const PRINT_PAGE: &str = r#"<!doctype html><html><head><script src="/assets/print.js"></script></head><body></body></html>"#;
+const PRINT_SCRIPT: &str = r#"
+addEventListener("load", async () => {
+  const { text } = await (await fetch("/deck.json")).json()
+  const { mode, sizes } = JSON.parse(text)
+  if (mode === "throw") throw new Error("the slide would not draw")
+  if (mode === "missing") {
+    const script = document.createElement("script")
+    script.src = "/assets/missing.js"
+    document.head.append(script)
+    return
+  }
+  const style = document.createElement("style")
+  style.textContent = sizes.map(([width, height], index) => `@page p${index} { size: ${width}px ${height}px; margin: 0 }`).join("\n") + "\nbody { margin: 0 } section { overflow: hidden; break-after: page; background: #1971c2 } section:last-child { break-after: auto }"
+  document.head.append(style)
+  window.caudraPrint = {
+    pages: sizes.map(([width, height], index) => {
+      const section = document.createElement("section")
+      section.id = `slide-${index + 1}`
+      section.style.page = `p${index}`
+      section.style.width = `${width}px`
+      section.style.height = `${height}px`
+      document.body.append(section)
+      return { id: section.id, number: index + 1, title: `Slide ${index + 1}`, step: null, width, height, leftOut: index === 1 ? ["1 image"] : [] }
+    }),
+  }
+  document.documentElement.dataset.ready = "true"
+})
+"#;
+const PRINT_SCRIPT_PATH: &str = "assets/print.js";
+const THROW_MODE: &str = r#"{"mode":"throw"}"#;
+const MISSING_MODE: &str = r#"{"mode":"missing"}"#;
+const THROWN: &str = "the slide would not draw";
+const MISSING_PATH: &str = "assets/missing.js";
+/// The pages the print page draws, in pixels, and as a PDF gives them in points.
+const SLIDE_SIZES: [(u32, u32); 2] = [(320, 180), (200, 300)];
+const SLIDE_POINTS: [(u32, u32); 2] = [(240, 135), (150, 225)];
+const MEDIA_BOX: &str = "/MediaBox [0 0 ";
+const PDF_PAGE: &str = "/Type /Page";
+const PDF_PAGES: &str = "/Type /Pages";
+const LEFT_OUT: &str = "1 image";
+
+/// A drawing that asks the print page for a page of each of [`SLIDE_SIZES`].
+fn pages_drawing() -> String {
+    json!({ "mode": "pages", "sizes": SLIDE_SIZES }).to_string()
+}
+
+fn print_assets() -> PrintAssets {
+    Arc::new(|path| {
+        let (content_type, body) = match path {
+            ENTRY => (HTML, PRINT_PAGE),
+            PRINT_SCRIPT_PATH => (JAVASCRIPT, PRINT_SCRIPT),
+            _ => return None,
+        };
+        Some(Asset {
+            content_type,
+            bytes: body.as_bytes().into(),
+        })
+    })
+}
+
+async fn export_deck(
+    lab: &Lab,
+    drawing: &str,
+    format: ExportFormat,
+) -> Result<Exported, BrowserError> {
+    let browser = lab.supervisor.browser().await.unwrap();
+    let options = ExportOptions {
+        format,
+        ..ExportOptions::default()
+    };
+    time::timeout(
+        DEADLINE,
+        deck_export::export(&browser, print_assets(), drawing, options),
+    )
+    .await
+    .expect("the export ended")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deck_exports_a_png_of_each_slide_at_its_own_size() {
+    let Some(lab) = lab() else { return };
+
+    let exported = export_deck(&lab, &pages_drawing(), ExportFormat::Png)
+        .await
+        .unwrap();
+
+    let sizes: Vec<(u32, u32)> = exported
+        .pages
+        .iter()
+        .map(|page| {
+            let png =
+                image::load_from_memory(&STANDARD.decode(page.png.as_deref().unwrap()).unwrap())
+                    .unwrap();
+            assert_eq!((page.width, page.height), (png.width(), png.height()));
+            (png.width(), png.height())
+        })
+        .collect();
+    assert_eq!(sizes, SLIDE_SIZES);
+    assert_eq!(
+        exported
+            .pages
+            .iter()
+            .map(|page| page.left_out.clone())
+            .collect::<Vec<_>>(),
+        [Vec::new(), vec![LEFT_OUT.to_owned()]]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deck_exports_a_pdf_page_of_each_slides_size_read_from_a_stream() {
+    let Some(lab) = lab() else { return };
+
+    let exported = export_deck(&lab, &pages_drawing(), ExportFormat::Pdf)
+        .await
+        .unwrap();
+
+    let pdf =
+        String::from_utf8_lossy(&STANDARD.decode(exported.pdf.unwrap()).unwrap()).into_owned();
+    assert!(pdf.starts_with("%PDF-"));
+    assert_eq!(
+        pdf.matches(PDF_PAGE).count() - pdf.matches(PDF_PAGES).count(),
+        SLIDE_SIZES.len()
+    );
+    let media_boxes: Vec<(u32, u32)> = pdf
+        .split(MEDIA_BOX)
+        .skip(1)
+        .map(|rest| {
+            let sides: Vec<u32> = rest[..rest.find(']').unwrap()]
+                .split_whitespace()
+                .map(|side| side.parse::<f64>().unwrap().round() as u32)
+                .collect();
+            (sides[0], sides[1])
+        })
+        .collect();
+    assert_eq!(media_boxes, SLIDE_POINTS);
+}
+
+#[test_case(THROW_MODE, &format!("{PAGE_FAILED}: Error: {THROWN}") ; "a_script_that_throws")]
+#[test_case(MISSING_MODE, &format!("{MISSING_ASSET}: {MISSING_PATH}") ; "a_file_the_build_lacks")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_print_page_that_fails_ends_the_export_with_why(drawing: &str, why: &str) {
+    let Some(lab) = lab() else { return };
+
+    let refused = export_deck(&lab, drawing, ExportFormat::Pdf).await;
+
+    assert!(
+        matches!(&refused, Err(BrowserError::Refused(reason)) if reason == why),
+        "{refused:?}"
+    );
 }
