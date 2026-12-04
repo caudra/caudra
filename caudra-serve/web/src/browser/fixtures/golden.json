@@ -187,7 +187,8 @@
         "name": "report.csv",
         "state": "completed",
         "bytes": 2048
-      }
+      },
+      "path": "/srv/caudra/browser/files/work/downloads/d1"
     },
     {
       "type": "agentCursor",

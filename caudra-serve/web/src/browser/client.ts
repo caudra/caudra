@@ -2,7 +2,7 @@ import type { Send } from "@/lib/api"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import {
   FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, cookieReportSchema, devtoolsTicketReplySchema, domFrameTicketReplySchema,
-  frameHeaderSchema, installProgressSchema, portSchema, profileSchema, profilesSchema, regionHeaderSchema, serverMessageSchema,
+  downloadTicketSchema, frameHeaderSchema, installProgressSchema, portSchema, profileSchema, profilesSchema, regionHeaderSchema, serverMessageSchema,
   statusSchema, ticketReplySchema, type ClientMessage, type Flavor, type FrameHeader,
   type RegionHeader, type ServerMessage, type ViewerKind,
 } from "@/browser/schema"
@@ -104,6 +104,17 @@ export function browserClient(
     importCookies: async (from: string, domains: string[], declined: string[]) =>
       cookieReportSchema.parse(await (await post(`${prefix}cookies`, { from, domains, declined })).json()),
     ports: async () => portSchema.array().parse(await (await send(`${browser}/ports`)).json()),
+    /** The file of finished download `guid`, read through the device token. */
+    readDownload: (guid: string, signal?: AbortSignal) => send(`${prefix}downloads/${encodeURIComponent(guid)}`, { signal }),
+    /** A link that saves finished download `guid`, or with `view` shows it in the tab when the
+     * server can show its type safely. */
+    async downloadLink(guid: string, view = false) {
+      const { url } = downloadTicketSchema.parse(await (await send(`${prefix}downloads/${encodeURIComponent(guid)}/ticket`, { method: "POST" })).json())
+      if (!view) return url
+      const link = new URL(url, `${location.protocol}//${location.host}`)
+      link.searchParams.set("view", "true")
+      return link.href
+    },
     /** Downloads Chrome for Testing. Call it only from the user's own go-ahead. */
     install: async (flavor: Flavor) =>
       installProgressSchema.parse(await (await post(`${browser}/install`, { flavor, consent: true })).json()),

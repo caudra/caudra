@@ -2894,13 +2894,27 @@ async fn a_download_reaches_only_the_project_that_started_it(kind: ViewerKind) {
         .navigate(&tab, &format!("{}{DOWNLOAD}", lab.site))
         .await
         .ok();
-    let ServerMessage::Download { download, .. } = next_text(&mut own, |message| {
+    let ServerMessage::Download { download, path, .. } = next_text(&mut own, |message| {
         matches!(message, ServerMessage::Download { download, .. } if download.state == DownloadState::Completed)
     })
     .await
     else {
         unreachable!()
     };
+    let (mut later, _later_input) = spawn_viewer(&lab, kind, lab.view());
+    let ServerMessage::Download {
+        download: replayed,
+        path: replayed_path,
+        ..
+    } = next_text(&mut later, |message| {
+        matches!(message, ServerMessage::Download { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!((&replayed, &replayed_path), (&download, &path));
+    assert!(path.is_some_and(|path| path.is_file()));
     let marker = browser
         .open(BLANK, Owner::User, OTHER_PROJECT, false, Naming::Words)
         .await

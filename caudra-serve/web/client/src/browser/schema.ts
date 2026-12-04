@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { NODE_ID_SOURCE } from "@/lib/node"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
 export const STREAM_PROTOCOL_VERSION = 9
@@ -71,11 +72,16 @@ const pickerSchema = z.strictObject({
   rect: z.tuple([z.number(), z.number(), z.number(), z.number()]),
   options: z.array(z.strictObject({ label: z.string(), disabled: z.boolean(), group: z.string().nullable() })),
 })
+/** A link that fetches one finished download: `download_ticket` in `caudra-serve/src/browser/mod.rs`. */
+export const downloadTicketSchema = z.strictObject({
+  url: z.string().regex(new RegExp(`^\\/f\\/${NODE_ID_SOURCE}\\/browser\\/[^/?#]+\\/downloads\\/[^/?#]+\\?ticket=[A-Za-z0-9_-]{43}(&instance=[A-Za-z0-9_%+.-]+)?$`)),
+  expiresAt: z.iso.datetime(),
+})
 const downloadSchema = z.strictObject({
   guid: z.string(),
   url: z.string(),
   name: z.string(),
-  state: z.enum(["inProgress", "completed", "canceled"]),
+  state: z.enum(["inProgress", "completed", "canceled", "deleted"]),
   bytes: natural.nullable(),
 })
 
@@ -144,7 +150,7 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("blockedRequests"), tab: z.string(), requests: z.array(blockedRequestSchema) }),
   z.strictObject({ type: z.literal("picker"), tab: z.string(), picker: pickerSchema }),
   z.strictObject({ type: z.literal("selection"), tab: z.string(), text: z.string() }),
-  z.strictObject({ type: z.literal("download"), download: downloadSchema }),
+  z.strictObject({ type: z.literal("download"), download: downloadSchema, path: z.string().optional() }),
   z.strictObject({ type: z.literal("agentCursor"), tab: z.string(), x: z.number(), y: z.number(), action: z.string() }),
   z.strictObject({
     type: z.literal("runStep"), tab: z.string(), run: z.string(), op: z.string().nullable(), target: rectSchema.nullable(),

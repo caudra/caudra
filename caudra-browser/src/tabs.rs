@@ -1530,7 +1530,11 @@ impl Browser {
                     );
                     project
                 };
-                self.publish(ServerMessage::Download { download, project });
+                self.publish(ServerMessage::Download {
+                    download,
+                    path: None,
+                    project,
+                });
             }
             "Browser.downloadProgress" => {
                 let state = match params["state"].as_str() {
@@ -1545,10 +1549,18 @@ impl Browser {
                     .map(|started| {
                         started.download.state = state;
                         started.download.bytes = params["receivedBytes"].as_u64();
-                        (started.download.clone(), started.project.clone())
+                        (
+                            started.download.clone(),
+                            self.file_of(started),
+                            started.project.clone(),
+                        )
                     });
-                if let Some((download, project)) = download {
-                    self.publish(ServerMessage::Download { download, project });
+                if let Some((download, path, project)) = download {
+                    self.publish(ServerMessage::Download {
+                        download,
+                        path,
+                        project,
+                    });
                 }
             }
             _ => {}
@@ -1563,6 +1575,21 @@ impl Browser {
             .values()
             .filter(|started| started.project == project && started.agents)
             .map(|started| started.download.clone())
+            .collect()
+    }
+
+    /// Every download of project `project`, the user's too, as a viewer that connects hears of
+    /// them, with the file of each finished one.
+    pub fn viewer_downloads(&self, project: &str) -> Vec<ServerMessage> {
+        locked(&self.registry)
+            .downloads
+            .values()
+            .filter(|started| started.project == project)
+            .map(|started| ServerMessage::Download {
+                download: started.download.clone(),
+                path: self.file_of(started),
+                project: started.project.clone(),
+            })
             .collect()
     }
 
@@ -1583,16 +1610,24 @@ impl Browser {
         project: &str,
         seen: impl FnOnce(&Started) -> bool,
     ) -> Option<(Download, PathBuf)> {
-        let (download, context) = locked(&self.registry)
+        locked(&self.registry)
             .downloads
             .get(guid)
             .filter(|started| started.project == project && seen(started))
-            .map(|started| (started.download.clone(), started.context.clone()))?;
-        let directory = match context {
-            TabContext::Default => self.files.downloads.clone(),
-            TabContext::Incognito(context) => self.files.incognito.join(context),
-        };
-        (download.state == DownloadState::Completed).then(|| (download, directory.join(guid)))
+            .and_then(|started| Some((started.download.clone(), self.file_of(started)?)))
+    }
+
+    /// The file a download wrote, once it finished: in the profile's downloads, or in its
+    /// incognito context's own directory.
+    fn file_of(&self, started: &Started) -> Option<PathBuf> {
+        if started.download.state != DownloadState::Completed {
+            return None;
+        }
+        let guid = &started.download.guid;
+        Some(match &started.context {
+            TabContext::Default => self.files.downloads.join(guid),
+            TabContext::Incognito(context) => self.files.incognito.join(context).join(guid),
+        })
     }
 
     /// Takes page `id` out of the tab list, and out of the list for good when `hide`. Its
@@ -1671,14 +1706,24 @@ impl Browser {
     /// Disposes incognito context `id`, which closes its pages and forgets their cookies, then
     /// deletes what they downloaded.
     fn dispose_context(&self, id: &str) {
-        {
+        let deleted = {
             let mut registry = locked(&self.registry);
             registry.contexts.remove(id);
             registry.policies.remove(id);
             let incognito = TabContext::Incognito(id.to_owned());
             registry
                 .downloads
-                .retain(|_, started| started.context != incognito);
+                .extract_if(|_, started| started.context == incognito)
+                .map(|(_, started)| started)
+                .collect::<Vec<_>>()
+        };
+        for mut started in deleted {
+            started.download.state = DownloadState::Deleted;
+            self.publish(ServerMessage::Download {
+                download: started.download,
+                path: None,
+                project: started.project,
+            });
         }
         let cdp = Arc::clone(&self.cdp);
         let (context, directory) = (id.to_owned(), self.files.incognito.join(id));

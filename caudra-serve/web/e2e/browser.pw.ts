@@ -35,6 +35,9 @@ const COOKIE = "seen=1"
 const COOKIE_SET = "Cookie set"
 const COOKIE_TITLE = "Cookie: "
 const NO_COOKIE = "none"
+const DOWNLOAD_PATH = "/download"
+const DOWNLOAD_NAME = "browser-test.txt"
+const DOWNLOAD_BODY = "A browser download"
 const SHARED_PROFILE = "e2e-shared"
 /** `PROJECT_PROFILE` in src/browser/profile-picker.tsx. */
 const PROJECT_PROFILE = "Project profile"
@@ -114,12 +117,12 @@ async function fixture() {
     } else if (request.url === COOKIE_PATH) {
       response.writeHead(200, { "Content-Type": "text/html" })
       response.end(`<!doctype html><title>${COOKIE_TITLE}${request.headers.cookie ?? NO_COOKIE}</title>`)
-    } else if (request.url === "/download") {
+    } else if (request.url === DOWNLOAD_PATH) {
       response.writeHead(200, {
-        "Content-Disposition": 'attachment; filename="browser-test.txt"',
+        "Content-Disposition": `attachment; filename="${DOWNLOAD_NAME}"`,
         "Content-Type": "text/plain"
       })
-      response.end("A browser download")
+      response.end(DOWNLOAD_BODY)
     } else {
       response.writeHead(200, { "Content-Type": "text/html" })
       response.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Browser fixture</title>
@@ -569,6 +572,47 @@ test("an incognito tab and another profile keep their own cookies", async ({ pag
 
     await page.getByRole("button", { name: `Close ${cookieTitle(COOKIE)}`, exact: true }).click()
     await expect(page.getByRole("tab", { name: COOKIE_TITLE })).toHaveCount(0)
+  } finally {
+    await app.close()
+  }
+})
+
+test("a finished download shows a notice and a toolbar count, and saves into the project", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "the downloads list draws alike on every viewport")
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const app = await fixture()
+  const address = page.getByRole("textbox", { name: "Browser address" })
+  try {
+    await signIn(page, runtime)
+    await newBrowserTab(page, false)
+    await expect(address).toBeEnabled()
+    await address.fill(`${app.url}${DOWNLOAD_PATH}`)
+    await address.press("Enter")
+
+    const notice = page.getByTestId("browser-download-notice")
+    await expect(notice).toContainText(`Downloaded ${DOWNLOAD_NAME}`)
+    await expect(page.getByRole("button", { name: "1 download", exact: true })).toBeVisible()
+    await notice.getByRole("button", { name: "Dismiss", exact: true }).click()
+    await expect(notice).toHaveCount(0)
+
+    await page.getByRole("button", { name: "1 download", exact: true }).click()
+    const list = page.getByTestId("browser-downloads-list")
+    await expect(list.getByTestId("browser-download")).toContainText(DOWNLOAD_NAME)
+    const opened = page.context().waitForEvent("page")
+    await list.getByRole("button", { name: "Open", exact: true }).click()
+    const shown = await opened
+    await expect(shown.locator("body")).toHaveText(DOWNLOAD_BODY)
+    await shown.close()
+    const fetched = page.waitForEvent("download")
+    await list.getByRole("button", { name: "Download", exact: true }).click()
+    expect((await fetched).suggestedFilename()).toBe(DOWNLOAD_NAME)
+
+    await list.getByRole("button", { name: "Save to project", exact: true }).click()
+    const dialog = page.getByTestId("save-as")
+    await expect(dialog.getByRole("textbox", { name: "File name" })).toHaveValue(DOWNLOAD_NAME)
+    await dialog.getByRole("button", { name: "Save", exact: true }).click()
+    await expect(dialog).toHaveCount(0)
+    expect(await readFile(join(runtime.project, DOWNLOAD_NAME), "utf8")).toBe(DOWNLOAD_BODY)
   } finally {
     await app.close()
   }

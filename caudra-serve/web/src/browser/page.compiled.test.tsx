@@ -12,6 +12,7 @@ import { importCompiled } from "#web/test/compiled"
 import { drawnWith } from "#web/test/drawn"
 import type { ViewerEvents } from "./client"
 import { Control } from "./control"
+import { downloadsLabel } from "./downloads"
 import * as discovery from "#web/browser/discovery"
 import type { BrowserTab } from "./page"
 
@@ -84,7 +85,7 @@ test("a download leaves the page's toolbar undrawn", async () => {
 
   await act(async () => tell({ type: "download", download: { guid: "d1", url: "https://example.com/a.zip", name: "a.zip", state: "inProgress", bytes: 1 } }))
 
-  expect(container.querySelector("summary")?.textContent).toBe("Downloads (1)")
+  expect(container.querySelector("[data-testid=browser-downloads]")?.getAttribute("aria-label")).toBe(downloadsLabel(1))
   expect(drawnWith(container, Control)).toBe(before)
 })
 

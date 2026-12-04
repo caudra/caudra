@@ -383,25 +383,6 @@
   min-height: 0;
   background: white;
 }
-.browser-downloads {
-  border-top: 1px solid var(--border);
-  padding: 0 0.75rem;
-  flex-shrink: 0;
-}
-.browser-downloads summary {
-  min-height: 44px;
-  align-content: center;
-}
-.browser-downloads ul {
-  max-height: 8rem;
-  overflow-y: auto;
-}
-.browser-downloads li {
-  display: flex;
-  justify-content: space-between;
-  gap: 1rem;
-  min-height: 2rem;
-}
 .browser-port {
   display: flex;
   flex-direction: column;

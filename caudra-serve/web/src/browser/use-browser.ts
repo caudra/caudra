@@ -28,7 +28,7 @@ import {
 } from "./console"
 import { browserFor, holdDiscovery } from "./discovery"
 import type { DomMessage } from "./dom-messages"
-import { installing, startable } from "./model"
+import { installing, receivedDownload, startable, type BrowserDownload } from "./model"
 import type {
   BrowserStatus,
   ClientMessage,
@@ -41,10 +41,8 @@ import type {
 } from "@/browser/schema"
 import type { GrabControl } from "./screencast"
 
-type Download = Extract<ServerMessage, { type: "download" }>["download"]
 type AgentCursor = Extract<ServerMessage, { type: "agentCursor" }>
 export type PageSize = { width: number; height: number }
-const MAX_DOWNLOADS = 30
 const NO_LINES: ConsoleLine[] = []
 const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
 
@@ -112,7 +110,9 @@ export function useBrowserPage(
   const [capability, setCapability] = useQuietState<string | null>(null)
   const [error, setError] = useQuietState<string | null>(null)
   const [feed] = useState(pageFeed)
-  const [downloads, setDownloads] = useState<Download[]>([])
+  const [downloads, setDownloads] = useState<BrowserDownload[]>([])
+  const downloadList = useRef<BrowserDownload[]>([])
+  const [finished, setFinished] = useQuietState<string | null>(null)
   const [picker, setPicker] = useQuietState<Extract<ServerMessage, { type: "picker" }> | null>(null)
   const [blocked, setBlocked] = useQuietState<Extract<ServerMessage, { type: "blockedRequests" }> | null>(null)
   const [retry, setRetry] = useState(0)
@@ -286,14 +286,13 @@ export function useBrowserPage(
           case "selection":
             feed.setState({ selection: message.text })
             break
-          case "download":
-            setDownloads((items) =>
-              [
-                ...items.filter((item) => item.guid !== message.download.guid),
-                message.download
-              ].slice(-MAX_DOWNLOADS)
-            )
+          case "download": {
+            const received = receivedDownload(downloadList.current, message)
+            downloadList.current = received.items
+            setDownloads(received.items)
+            if (received.finished) setFinished(message.download.guid)
             break
+          }
           case "error":
             waitingForNewTab.current = null
             setGrabbing(false)
@@ -364,6 +363,9 @@ export function useBrowserPage(
     current,
     feed,
     downloads,
+    /** The download that finished while this page watched, until the notice of it is dismissed. */
+    finished: downloads.find((item) => item.guid === finished) ?? null,
+    dismissFinished: () => setFinished(null),
     picker,
     blockedRequests: blocked && blocked.tab === current?.id ? blocked.requests : null,
     askBlocked,

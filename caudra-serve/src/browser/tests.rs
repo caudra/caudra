@@ -80,8 +80,9 @@ use super::service::{
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
     AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, BrowserState, Browsers, CONSENT_REQUIRED,
-    DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH, NOT_A_PROJECT, PROFILES_NEED_SERVE, SERVED_ELSEWHERE,
-    browser_profiles, delete_browser_profile,
+    DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH, DOWNLOAD_TICKET_PATH, NO_SUCH_DOWNLOAD, NO_TICKET,
+    NOT_A_PROJECT, PLAIN_TEXT, PROFILES_NEED_SERVE, SERVED_ELSEWHERE, browser_profiles,
+    delete_browser_profile, viewable_type,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::auth::{Principal, SocketScope};
@@ -2068,6 +2069,7 @@ fn an_assignment_must_name_its_profile() {
 #[test_case(Method::PUT, PROFILE_FILTERS_PATH ; "set_a_profiles_filter_lists")]
 #[test_case(Method::PUT, PROFILE_EXTENSIONS_PATH ; "set_a_profiles_extensions")]
 #[test_case(Method::GET, DOWNLOAD_PATH ; "fetch_a_download")]
+#[test_case(Method::POST, DOWNLOAD_TICKET_PATH ; "ticket_a_download")]
 fn the_profile_and_download_routes_need_a_credential(method: Method, route: &str) {
     let fixture = Fixture::without_browser();
     let path = route
@@ -2081,6 +2083,43 @@ fn the_profile_and_download_routes_need_a_credential(method: Method, route: &str
 
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     assert!(fixture.profiles().is_empty());
+}
+
+#[test]
+fn a_download_the_project_never_finished_gets_no_ticket() {
+    let fixture = Fixture::without_browser();
+    let path = DOWNLOAD_TICKET_PATH
+        .replace(super::PROJECT_PARAMETER, &fixture.id)
+        .replace(GUID_FIELD, BOGUS_TICKET);
+
+    let reply = fixture.device(Method::POST, &self_path(&path), None);
+
+    assert_eq!(
+        (reply.status, error_of(&reply).as_str()),
+        (StatusCode::NOT_FOUND, NO_SUCH_DOWNLOAD)
+    );
+}
+
+#[test]
+fn a_download_link_needs_its_ticket() {
+    let fixture = Fixture::without_browser();
+    let path = fixture.frame_path(&format!("downloads/{BOGUS_TICKET}?ticket={BOGUS_TICKET}"));
+
+    let reply = fixture.server.send(Method::GET, &path, |request| request);
+
+    assert_eq!(
+        (reply.status, error_of(&reply).as_str()),
+        (StatusCode::UNAUTHORIZED, NO_TICKET)
+    );
+}
+
+#[test_case("report.CSV", Some(PLAIN_TEXT) ; "text shows as plain text")]
+#[test_case("photo.jpeg", Some("image/jpeg") ; "an image shows as itself")]
+#[test_case("drawing.svg", None ; "svg can run script")]
+#[test_case("page.html", None ; "html can run script")]
+#[test_case("README", None ; "no extension")]
+fn a_download_shows_in_a_tab_only_when_its_type_runs_no_script(name: &str, expected: Option<&str>) {
+    assert_eq!(viewable_type(name), expected);
 }
 
 #[test]
@@ -2687,6 +2726,7 @@ fn server_messages() -> Vec<ServerMessage> {
                 state: DownloadState::Completed,
                 bytes: Some(2048),
             },
+            path: Some(PathBuf::from("/srv/caudra/browser/files/work/downloads/d1")),
             project: String::new(),
         },
         ServerMessage::AgentCursor {

@@ -47,6 +47,7 @@ import type { BrowserStatus, ClientMessage, Flavor, InstallProgress, ListeningPo
 import { ownerControl, reachingForPage } from "@/browser/take-over"
 import { ApprovalBar, ApprovalTarget } from "./approval"
 import { BlockedRequests } from "./blocked"
+import { DownloadNotice, DownloadsButton, useDownloadActions } from "./downloads"
 import { HoldBar } from "./hold"
 import { RunBar, RunStepOverlay } from "./run"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
@@ -134,6 +135,8 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     dismissPicker,
     dom,
     downloads,
+    finished,
+    dismissFinished,
     error: failure,
     fallback,
     grab,
@@ -236,6 +239,14 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
     window.addEventListener("keydown", cancelPicking, true)
     return () => window.removeEventListener("keydown", cancelPicking, true)
   }, [picking])
+  const { actions: downloadActions, dialog: downloadDialog } = useDownloadActions(
+    client,
+    target
+      ? (attachment) => {
+          if (addAttachments(target.id, [attachment])) added(attachment.name, target)
+        }
+      : NO_SESSION
+  )
   const cite = (context: Context) => {
     if (target && addContext(target.id, context)) added(context.label, target)
   }
@@ -332,6 +343,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
             <StatusPill size="sm" tone="muted" label={INCOGNITO} data-testid="browser-incognito" title={INCOGNITO_TITLE} />
           )}
           {!!current?.blocked && <BlockedRequests count={current.blocked} requests={blockedRequests} ask={askBlocked} />}
+          {!!downloads.length && <DownloadsButton downloads={downloads} actions={downloadActions} />}
           <ProfilePicker
             profile={status?.profile ?? null}
             filterLists={status?.filterLists ?? []}
@@ -403,6 +415,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       {driven && asked === driven && (
         <TakeOverBar send={send} unavailable={offline} dismiss={() => setAsked(null)} />
       )}
+      {finished && <DownloadNotice key={finished.guid} item={finished} actions={downloadActions} dismiss={dismissFinished} />}
       {current?.hold && <HoldBar key={current.id} hold={current.hold} send={send} unavailable={offline} />}
       {current?.approval && (
         <ApprovalBar key={current.approval.id} approval={current.approval} send={send} unavailable={offline} />
@@ -466,25 +479,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       {consoleProps && phone && (
         <ConsoleSheet open={consoleOpen} setOpen={setConsoleOpen} {...consoleProps} />
       )}
-      {!!downloads.length && (
-        <details className="browser-downloads">
-          <summary>Downloads ({downloads.length})</summary>
-          <ul>
-            {downloads.map((item) => (
-              <li key={item.guid}>
-                <span className="truncate" title={item.name}>
-                  {item.name}
-                </span>
-                <span>
-                  {item.state === "inProgress"
-                    ? `${Math.round((item.bytes ?? 0) / 1024)} KB`
-                    : item.state}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
+      {downloadDialog}
     </>
   )
   return (
