@@ -10,6 +10,8 @@
 
 mod flights;
 
+use std::cmp::Reverse;
+use std::collections::HashSet;
 #[cfg(debug_assertions)]
 use std::env;
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -354,6 +356,36 @@ pub struct BranchesRead {
     pub refs: Refs,
     pub upstream: Option<Upstream>,
     pub states: BranchStates,
+}
+
+/// The newest commits of several repositories' checkouts, as [`Engine::logs`] reads them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Logs {
+    /// Newest first, each commit once per repository, under the first of its checkouts that has
+    /// it.
+    pub commits: Vec<Logged>,
+    /// Each checkout whose history could not be read.
+    pub unread: Vec<Unread>,
+}
+
+/// A commit of [`Logs`], under its repository and checkout by their places in the request.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Logged {
+    pub repository: usize,
+    pub checkout: usize,
+    pub id: String,
+    pub summary: String,
+    pub author: String,
+    /// Unix seconds, as git records them.
+    pub committed: i64,
+}
+
+/// A checkout of [`Logs`] whose history could not be read, and why.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Unread {
+    pub repository: usize,
+    pub checkout: usize,
+    pub error: String,
 }
 
 /// A commit as [`Engine::commit`] reads it.
@@ -729,9 +761,10 @@ enum Job {
     },
     /// Lists the stash, newest first.
     Stashes { repository: Checked },
-    /// Lists the newest `limit` commits on the `HEAD` of each repository, apart.
+    /// Lists the newest `limit` commits on the `HEAD`s of the checkouts of the repositories, each
+    /// commit once per repository.
     Logs {
-        repositories: Vec<Checked>,
+        repositories: Vec<Vec<Checked>>,
         limit: usize,
     },
     /// Reads where `HEAD` stands against the ref `reference` names in full, each count stopping
@@ -793,7 +826,7 @@ enum Answer {
         learned: Vec<KnownApart>,
     },
     Stashes(Vec<Stash>),
-    Logs(Vec<Result<Vec<Commit>, ScmError>>),
+    Logs(Logs),
     Diverged(Option<Diverged>),
     MentionLog(Vec<CommitSummary>),
     Mention(CommitDetail),
@@ -1270,22 +1303,24 @@ impl Engine {
         }
     }
 
-    /// The newest `limit` commits on the `HEAD` of each of `repositories`, in their order, read
-    /// in one engine under a walk's limits. A repository that cannot be read answers its own
-    /// error.
+    /// The newest `limit` commits on the `HEAD`s of the checkouts of `repositories`, each listed
+    /// once per repository under the first of its checkouts that has it, read in one engine under
+    /// a walk's limits. A checkout that cannot be read is listed as unread.
     pub fn logs(
         &self,
-        repositories: Vec<Checked>,
+        repositories: Vec<Vec<Checked>>,
         limit: usize,
         stop: &dyn Fn() -> bool,
-    ) -> Result<Vec<Result<Vec<Commit>, ScmError>>, ScmError> {
-        let asked = repositories.len();
+    ) -> Result<Logs, ScmError> {
+        let checkouts: Vec<usize> = repositories.iter().map(Vec::len).collect();
         let job = Job::Logs {
             repositories,
             limit,
         };
         match self.run(job, stop)? {
-            (Answer::Logs(logs), files) if files.is_empty() && logs.len() == asked => Ok(logs),
+            (Answer::Logs(logs), files) if files.is_empty() => {
+                checked_logs(logs, &checkouts, limit)
+            }
             _ => Err(mismatched()),
         }
     }
@@ -1649,6 +1684,71 @@ fn checked_page(page: GraphPage, offset: usize, limit: usize) -> Result<GraphPag
     }
 }
 
+/// What [`Engine::logs`] answers for `repositories`: the newest `limit` of their commits, each
+/// once per repository, its messages and the reasons a checkout was not read cut to a page line.
+fn logs_of(repositories: &[Vec<Checked>], limit: usize) -> Logs {
+    let mut logs = Logs::default();
+    for (repository, checkouts) in repositories.iter().enumerate() {
+        let mut seen = HashSet::new();
+        for (checkout, checked) in checkouts.iter().enumerate() {
+            match checked.repo().and_then(|repo| repo.log_page(0, limit)) {
+                Ok(page) => logs.commits.extend(
+                    page.into_iter()
+                        .filter(|commit| seen.insert(commit.id.clone()))
+                        .map(|commit| {
+                            let mut logged = Logged {
+                                repository,
+                                checkout,
+                                id: commit.id,
+                                summary: commit.summary,
+                                author: commit.author,
+                                committed: commit.committed,
+                            };
+                            shorten(&mut logged.summary, MAX_PAGE_LINE_BYTES, LINE_CUT);
+                            shorten(&mut logged.author, MAX_PAGE_LINE_BYTES, LINE_CUT);
+                            logged
+                        }),
+                ),
+                Err(error) => {
+                    let mut error = error.to_string();
+                    shorten(&mut error, MAX_PAGE_LINE_BYTES, LINE_CUT);
+                    logs.unread.push(Unread {
+                        repository,
+                        checkout,
+                        error,
+                    });
+                }
+            }
+        }
+    }
+    logs.commits.sort_by_key(|commit| Reverse(commit.committed));
+    logs.commits.truncate(limit);
+    logs
+}
+
+/// `logs` once it lists at most `limit` commits and as many unread checkouts as were asked for,
+/// each under a checkout asked for, and no text longer than a page line. `checkouts` counts the
+/// checkouts asked for of each repository.
+fn checked_logs(logs: Logs, checkouts: &[usize], limit: usize) -> Result<Logs, ScmError> {
+    let asked = |repository: usize, checkout: usize| {
+        checkouts
+            .get(repository)
+            .is_some_and(|count| checkout < *count)
+    };
+    let lines = |texts: &[&String]| texts.iter().all(|text| text.len() <= MAX_PAGE_LINE_BYTES);
+    let holds = logs.commits.len() <= limit
+        && logs.unread.len() <= checkouts.iter().sum()
+        && logs.commits.iter().all(|commit| {
+            asked(commit.repository, commit.checkout)
+                && lines(&[&commit.id, &commit.summary, &commit.author])
+        })
+        && logs
+            .unread
+            .iter()
+            .all(|unread| asked(unread.repository, unread.checkout) && lines(&[&unread.error]));
+    held(logs, holds)
+}
+
 /// Runs `job`: what the engine's process does with a request.
 fn answer(job: Job) -> Response {
     match job {
@@ -1826,13 +1926,7 @@ fn answer(job: Job) -> Response {
         Job::Logs {
             repositories,
             limit,
-        } => {
-            let logs = repositories
-                .iter()
-                .map(|repository| repository.repo()?.log_page(0, limit))
-                .collect();
-            Ok((Answer::Logs(logs), Vec::new()))
-        }
+        } => Ok((Answer::Logs(logs_of(&repositories, limit)), Vec::new())),
         Job::Diverged {
             repository,
             reference,
@@ -2234,6 +2328,40 @@ mod tests {
         assert!(checked_mention(detail_listing(COMMIT_FILES)).is_ok());
         assert!(checked_log(logged(ASKED), ASKED).is_ok());
         assert!(checked_learned(learned(MAX_REMEMBERED_COMPARISONS)).is_ok());
+        assert!(
+            checked_logs(
+                overview(ASKED, (1, 1), 1, MAX_PAGE_LINE_BYTES),
+                &[1, 2],
+                ASKED
+            )
+            .is_ok()
+        );
+    }
+
+    /// Logs of `commits` commits and `unread` unread checkouts, each under `at`, each text
+    /// `bytes` long.
+    fn overview(commits: usize, at: (usize, usize), unread: usize, bytes: usize) -> Logs {
+        let (repository, checkout) = at;
+        let text = "a".repeat(bytes);
+        Logs {
+            commits: (0..commits)
+                .map(|_| Logged {
+                    repository,
+                    checkout,
+                    id: FIRST.to_owned(),
+                    summary: text.clone(),
+                    author: text.clone(),
+                    committed: 0,
+                })
+                .collect(),
+            unread: (0..unread)
+                .map(|_| Unread {
+                    repository,
+                    checkout,
+                    error: text.clone(),
+                })
+                .collect(),
+        }
     }
 
     fn learned(count: usize) -> Vec<KnownApart> {
@@ -2299,6 +2427,13 @@ mod tests {
     #[test_case(|| checked_mention(detail_listing(COMMIT_FILES + 1)).map(drop) ; "a_mention_listing_more_files_than_it_shows")]
     #[test_case(|| checked_log(logged(ASKED + 1), ASKED).map(drop) ; "a_mention_log_longer_than_asked")]
     #[test_case(|| checked_learned(learned(MAX_REMEMBERED_COMPARISONS + 1)).map(drop) ; "more_comparisons_learned_than_are_remembered")]
+    #[test_case(|| checked_logs(overview(ASKED + 1, (0, 0), 0, 0), &[1], ASKED).map(drop) ; "more_logged_commits_than_asked")]
+    #[test_case(|| checked_logs(overview(0, (0, 0), 2, 0), &[1], ASKED).map(drop) ; "more_unread_checkouts_than_asked")]
+    #[test_case(|| checked_logs(overview(1, (1, 0), 0, 0), &[1], ASKED).map(drop) ; "a_commit_of_a_repository_not_asked_for")]
+    #[test_case(|| checked_logs(overview(1, (0, 1), 0, 0), &[1], ASKED).map(drop) ; "a_commit_of_a_checkout_not_asked_for")]
+    #[test_case(|| checked_logs(overview(0, (0, 1), 1, 0), &[1], ASKED).map(drop) ; "an_unread_checkout_not_asked_for")]
+    #[test_case(|| checked_logs(overview(1, (0, 0), 0, MAX_PAGE_LINE_BYTES + 1), &[1], ASKED).map(drop) ; "a_logged_line_past_a_page_line")]
+    #[test_case(|| checked_logs(overview(0, (0, 0), 1, MAX_PAGE_LINE_BYTES + 1), &[1], ASKED).map(drop) ; "a_reason_past_a_page_line")]
     fn an_answer_past_its_bounds_is_refused(checked: fn() -> Result<(), ScmError>) {
         assert!(matches!(checked(), Err(ScmError::Read(why)) if why == MALFORMED));
     }

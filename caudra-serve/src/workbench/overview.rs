@@ -1,9 +1,10 @@
 //! The node's newest commits and open board cards across its projects, for
-//! the home page. A checkout that cannot be read is left out, so only bad
-//! input refuses the request.
+//! the home page. A checkout that cannot be read is left out, and commits the
+//! git engine cannot read are answered as an error beside the cards, so only
+//! bad input refuses the request.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -12,7 +13,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use caudra_files::fs::confined::Root;
 use caudra_files::scm::engine::{Checked, Engine};
-use caudra_files::scm::repo::{Commit, Repo};
+use caudra_files::scm::repo::{Repo, ScmError};
 use caudra_storage::id::{CardId, LaneId, SessionId};
 use caudra_storage::sessions::SessionDatabase;
 use http::StatusCode;
@@ -51,6 +52,9 @@ fn default_items() -> usize {
 pub(super) struct OverviewReply {
     /// Newest first.
     commits: Vec<OverviewCommit>,
+    /// Why no commit could be read, so an empty list is never taken for a history without any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commits_error: Option<String>,
     /// Most recently updated first.
     cards: Vec<OverviewCard>,
 }
@@ -98,12 +102,6 @@ struct Repository {
     checkouts: Vec<(Worktree, Repo)>,
 }
 
-struct Listed {
-    repository: usize,
-    checkout: usize,
-    commit: Commit,
-}
-
 pub(super) async fn overview(
     State(state): State<Arc<NodeState>>,
     Query(query): Query<OverviewQuery>,
@@ -129,8 +127,17 @@ pub(super) async fn overview(
         let _change = change;
         let repositories = repositories(&state, checkouts(state.projects.listing()?, &scope)?);
         let stop = || gone.load(Ordering::Relaxed);
+        let (commits, commits_error) = match commits(&state, &repositories, query.commits, &stop)
+        {
+            Ok(commits) => (commits, None),
+            Err(error) => {
+                warn!(repositories = repositories.len(), %error, "could not read the checkouts' history");
+                (Vec::new(), Some(error.to_string()))
+            }
+        };
         Ok(Json(OverviewReply {
-            commits: commits(&state, &repositories, query.commits, &stop),
+            commits,
+            commits_error,
             cards: cards(&state, &repositories, query.cards),
         }))
     })
@@ -231,83 +238,63 @@ fn commits(
     repositories: &[Repository],
     limit: usize,
     stop: &dyn Fn() -> bool,
-) -> Vec<OverviewCommit> {
-    let mut walked = Vec::new();
-    let mut approved = Vec::new();
-    for (repository_index, repository) in repositories.iter().enumerate() {
+) -> Result<Vec<OverviewCommit>, ScmError> {
+    let mut walked: Vec<Vec<usize>> = Vec::new();
+    let mut approved: Vec<Vec<Checked>> = Vec::new();
+    for repository in repositories {
+        let (mut indices, mut checked) = (Vec::new(), Vec::new());
         for (checkout_index, (worktree, repo)) in repository.checkouts.iter().enumerate() {
             match Checked::worktree(repo) {
-                Ok(checked) => {
-                    walked.push((repository_index, checkout_index));
-                    approved.push(checked);
+                Ok(approved) => {
+                    indices.push(checkout_index);
+                    checked.push(approved);
                 }
                 Err(error) => {
                     warn!(worktree = %worktree.id, %error, "could not read a checkout's history");
                 }
             }
         }
+        walked.push(indices);
+        approved.push(checked);
     }
-    let logs = match Engine::current().logs(approved, limit, stop) {
-        Ok(logs) => logs,
-        Err(error) => {
-            warn!(checkouts = walked.len(), %error, "could not read the checkouts' history");
-            return Vec::new();
-        }
-    };
-    let mut seen: HashMap<usize, HashSet<String>> = HashMap::new();
-    let mut listed: Vec<Listed> = Vec::new();
-    for ((repository_index, checkout_index), log) in walked.into_iter().zip(logs) {
-        let page = match log {
-            Ok(page) => page,
-            Err(error) => {
-                let (worktree, _) = &repositories[repository_index].checkouts[checkout_index];
-                warn!(worktree = %worktree.id, %error, "could not read a checkout's history");
-                continue;
-            }
-        };
-        let seen = seen.entry(repository_index).or_default();
-        listed.extend(
-            page.into_iter()
-                .filter(|commit| seen.insert(commit.id.clone()))
-                .map(|commit| Listed {
-                    repository: repository_index,
-                    checkout: checkout_index,
-                    commit,
-                }),
-        );
+    let logs = Engine::current().logs(approved, limit, stop)?;
+    for unread in logs.unread {
+        let checkout = walked[unread.repository][unread.checkout];
+        let (worktree, _) = &repositories[unread.repository].checkouts[checkout];
+        warn!(worktree = %worktree.id, error = %unread.error, "could not read a checkout's history");
     }
-    listed.sort_by_key(|listed| Reverse(listed.commit.committed));
-    listed.truncate(limit);
     let mut origins: HashMap<usize, _> = HashMap::new();
     for (index, repository) in repositories.iter().enumerate() {
-        let ids: Vec<&str> = listed
+        let ids: Vec<&str> = logs
+            .commits
             .iter()
-            .filter(|listed| listed.repository == index)
-            .map(|listed| listed.commit.id.as_str())
+            .filter(|logged| logged.repository == index)
+            .map(|logged| logged.id.as_str())
             .collect();
         if !ids.is_empty() {
             origins.insert(index, origins_of(node, &repository.checkouts[0].1, &ids));
         }
     }
-    listed
+    Ok(logs
+        .commits
         .into_iter()
-        .map(|listed| {
-            let repository = &repositories[listed.repository];
-            let (worktree, _) = &repository.checkouts[listed.checkout];
+        .map(|logged| {
+            let repository = &repositories[logged.repository];
+            let (worktree, _) = &repository.checkouts[walked[logged.repository][logged.checkout]];
             OverviewCommit {
                 project: repository.project.clone(),
                 worktree: worktree.id.clone(),
                 branch: worktree.branch.clone(),
                 origin: origins
-                    .get_mut(&listed.repository)
-                    .and_then(|origins| origins.remove(&listed.commit.id)),
-                id: listed.commit.id,
-                summary: listed.commit.summary,
-                author: listed.commit.author,
-                time: listed.commit.committed,
+                    .get_mut(&logged.repository)
+                    .and_then(|origins| origins.remove(&logged.id)),
+                id: logged.id,
+                summary: logged.summary,
+                author: logged.author,
+                time: logged.committed,
             }
         })
-        .collect()
+        .collect())
 }
 
 /// The `limit` most recently updated cards of the repositories' boards that
