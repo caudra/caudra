@@ -1078,6 +1078,7 @@ static BROWSER: ToolBacking = ToolBacking {
         action("perform"),
         action("read"),
         action("screenshot"),
+        action("save"),
         action("evaluate"),
         action("console"),
         action("network"),
@@ -1236,7 +1237,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
                     DOWNLOAD_PARAM,
                     Type::Str,
                     Fallback::Null,
-                    "The guid of a finished PDF download from `status`, to read in place of a tab.",
+                    "The guid of a finished PDF, CSV, JSON, text or Markdown download from `status`, to read in place of a tab.",
                 ),
                 Param::optional(
                     SELECTOR_PARAM,
@@ -1249,7 +1250,7 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "What the page says, extracted as `webfetch` extracts a page but from the HTML the page's scripts left, so it works on pages that render in the browser and behind a login. Returns `{ tab, url, title, content, format, low_signal, truncated }`; `low_signal: true` means little readable text was found, so use `observe`. With `selector`, it reads only the first element the selector matches, and throws, naming the selector, when none does. With `download`, returns the PDF's text as `{ download, name, url, title, content, pages, truncated }`.",
+            page: "What the page says, extracted as `webfetch` extracts a page but from the HTML the page's scripts left, so it works on pages that render in the browser and behind a login. Returns `{ tab, url, title, content, format, low_signal, truncated }`; `low_signal: true` means little readable text was found, so use `observe`. With `selector`, it reads only the first element the selector matches, and throws, naming the selector, when none does. With `download`, returns a PDF's text as `{ download, name, url, title, content, pages, truncated }`, and a CSV, JSON, text or Markdown file as it is, as `{ download, name, url, content, format, truncated }`. Picks by the file name the page gave, and reads up to 6 MiB.",
         },
         MemberDoc {
             name: "screenshot",
@@ -1265,6 +1266,25 @@ With `approve`, the browser panel shows the user the op and waits for their answ
             replay_safe: false,
             read_first: false,
             page: "Saves a PNG of the tab's viewport to `path`, relative to the project unless absolute. Returns `{ tab, path, bytes }`; `view_image` on the path shows it to you.",
+        },
+        MemberDoc {
+            name: "save",
+            params: &[
+                Param::required(
+                    DOWNLOAD_PARAM,
+                    Type::Str,
+                    "The guid of a finished download from `status`.",
+                ),
+                Param::required(
+                    PATH_FIELD,
+                    Type::Str,
+                    "Where to copy it, with its file name, relative to the project directory unless absolute.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Copies a finished download to `path`, creating the folder when needed and replacing a file of that name, and asks to write it as the file tools would. The browser keeps downloads outside the project, so save one before you work on it with other tools. Returns `{ download, name, url, path, bytes }`: `name` is the file name the page gave.",
         },
         MemberDoc {
             name: "evaluate",

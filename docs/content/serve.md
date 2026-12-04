@@ -1020,7 +1020,9 @@ The agent opens a tab in a named profile with `browser.open(url, { profile: "wor
 
 `browser.navigate` and `browser.open` take `wait_for: { text, selector, url, timeout_ms }` and wait after the load until the page shows it. `waited.met` says whether it did. `browser.wait_for` answers `met: false` when its time runs out. A wait takes one of `text`, `selector`, and `url`, a selector the page cannot parse fails the call, and a dialog ends the wait with the dialog. When the page asks before it unloads, or opens another dialog, `navigate` returns the dialog at once. The agent then answers it or leaves it to you.
 
-`browser.read()` returns what a page says as Markdown or text. It runs the same extraction as `webfetch` on the HTML that the page's scripts left, so it works on pages that render in the browser and on pages behind a login. `selector` reads only the first element that matches. `low_signal: true` means it found little readable text, and `observe` suits such a page better. `browser.read({ download })` returns the text of a finished PDF download, within the PDF limits of `webfetch`.
+`browser.read()` returns what a page says as Markdown or text. It runs the same extraction as `webfetch` on the HTML that the page's scripts left, so it works on pages that render in the browser and on pages behind a login. `selector` reads only the first element that matches. `low_signal: true` means it found little readable text, and `observe` suits such a page better. `browser.read({ download })` returns the text of a finished PDF download, within the PDF limits of `webfetch`, and a CSV, JSON, text, or Markdown download as it is, up to 6 MiB. It picks by the file name the page gave.
+
+The browser keeps downloads outside the project, and the agent never learns where. `browser.save(download, path)` copies a finished download into the project, and asks to write the file as `screenshot` does. When `status` or `perform` lists downloads, the answer reminds the agent of `save` and `read`.
 
 ### Browser runs
 

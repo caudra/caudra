@@ -484,6 +484,7 @@ mod tests {
         "browser.navigate",
         "browser.perform",
         "browser.screenshot",
+        "browser.save",
         "browser.evaluate",
         "browser.dialog",
         "browser.run",
