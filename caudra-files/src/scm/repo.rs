@@ -1492,9 +1492,10 @@ pub(super) fn head_entry(
     repo: &Repository,
     relative: &str,
 ) -> Result<Option<(ObjectId, Mode)>, ScmError> {
-    let Ok(head) = repo.head_commit() else {
+    if repo.head().map_err(read_error)?.is_unborn() {
         return Ok(None);
-    };
+    }
+    let head = repo.head_commit().map_err(read_error)?;
     let mut tree = head.tree().map_err(read_error)?;
     let Some(entry) = tree
         .peel_to_entry_by_path(Path::new(relative))

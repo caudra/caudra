@@ -28,7 +28,7 @@ use caudra_agent::tools::registry::ToolFailure;
 use caudra_agent::tools::registry::{Tool, ToolInvocation};
 use caudra_agent::tools::test_support::stub_ctx;
 use caudra_agent::{AgentMode, CancelToken};
-use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
+use caudra_files::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES, Root};
 use caudra_files::fs::tree::GitMark;
 use caudra_files::scm::engine::{
     Checked, Class, ConflictRead, Engine, GRAPH_PAGE_LIMIT, INTERACTIVE_LIMITS, Limits,
@@ -36,11 +36,12 @@ use caudra_files::scm::engine::{
     WALK_LIMITS, start_from, statuses_begun, statuses_waiting,
 };
 use caudra_files::scm::repo::{
-    BaseState, ConflictLabels, HISTORY_PAGE_LIMIT, HistorySource, Ref, RefKind, Repo, ScmError,
+    BaseState, Choice, ConflictLabels, ConflictStages, Expected, HISTORY_PAGE_LIMIT, HistorySource,
+    HunkAction, HunkEdit, LineRange, Ref, RefKind, Repo, Resolution, ScmError,
 };
 use gix::ObjectId;
 use gix::fs::SharedPermissions;
-use gix::index::entry::{Flags, Mode};
+use gix::index::entry::{Flags, Mode, Stage};
 use gix::object::Kind;
 use gix::objs::Write as _;
 use serde_json::json;
@@ -81,6 +82,14 @@ const SHORT: Limits = Limits {
     time: Duration::from_secs(1),
     memory: INTERACTIVE_LIMITS.memory,
 };
+/// What a write's engine may take: [`SMALL`]'s memory and [`SHORT`]'s time.
+const WRITE_LIMITS: Limits = Limits {
+    time: SHORT.time,
+    memory: SMALL.memory,
+};
+const WORKTREE_TEXT: &[u8] = b"worktree\n";
+const INDEX: &str = "index";
+const INDEX_LOCK: &str = "index.lock";
 /// The time a job is given, its wait for a place included.
 #[cfg(target_os = "linux")]
 const GIVEN: Duration = Duration::from_secs(3);
@@ -313,13 +322,13 @@ impl Drawn {
 }
 
 /// A chain the engine takes a while to rebuild: [`LINK`] doubled to [`SWOLLEN_DOUBLINGS`] times
-/// its size and back, over and over, up to [`MAX_DELTA_CHAIN`] links, ending in [`TIP`].
+/// its size and back, over and over, up to [`MAX_DELTA_CHAIN`] links, ending in `tip`.
 #[cfg(target_os = "linux")]
-fn slow_chain() -> Vec<Link> {
+fn slow_chain(tip: &'static [u8]) -> Vec<Link> {
     let swell =
         iter::once(Link::Insert(LINK)).chain(iter::repeat_n(Link::Double, SWOLLEN_DOUBLINGS));
     let mut chain: Vec<_> = swell.cycle().take(MAX_DELTA_CHAIN as usize - 1).collect();
-    chain.push(Link::Insert(TIP));
+    chain.push(Link::Insert(tip));
     chain
 }
 
@@ -1000,7 +1009,7 @@ fn a_commits_shallow_edge_is_read_in_its_engine() {
 #[test_case(false ; "before_its_object_stores_were_approved")]
 #[test_case(true ; "once_its_object_stores_were_approved")]
 fn a_cancelled_drawing_diff_ends_its_engine_at_once(approved_first: bool) {
-    let drawn = Drawn::new(SMALL_BASE, &slow_chain());
+    let drawn = Drawn::new(SMALL_BASE, &slow_chain(TIP));
     let (trigger, cancel) = CancelToken::new();
     let ctx = context(cancel);
     let call = drawn.call();
@@ -1417,6 +1426,162 @@ fn a_walk_reaching_an_object_rebuilt_past_the_memory_cap_is_refused(
     #[cfg(target_os = "linux")]
     assert!(peak_memory() < peak + PARENT_GROWTH);
     engine.noop().unwrap();
+}
+
+/// A worktree whose `HEAD` commit and whose index's blob of [`TEXT`] each rebuild through a
+/// delta of `chain` ending in what they hold, over a base of `base_size` bytes. The index holds
+/// [`TEXT`] at each of `stages`, and the worktree holds it as [`WORKTREE_TEXT`].
+struct Written {
+    dir: TempDir,
+    blob: ObjectId,
+}
+
+impl Written {
+    fn new(
+        limits: Limits,
+        base_size: u64,
+        chain: fn(&'static [u8]) -> Vec<Link>,
+        stages: &[Stage],
+    ) -> Self {
+        start_from(PathBuf::from(BINARY), limits);
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let objects = repo.git_dir().join(OBJECTS);
+        let blob = write_pack_of(&objects, Kind::Blob, base_size, &chain(TIP));
+        let commit = write_pack_of(&objects, Kind::Commit, base_size, &chain(SWOLLEN_COMMIT));
+        fs::write(repo.git_dir().join(HEAD), format!("{commit}\n")).unwrap();
+        let state = gix::index::State::new(repo.object_hash());
+        let mut index = gix::index::File::from_state(state, repo.index_path());
+        for stage in stages {
+            index.dangerously_push_entry(
+                Default::default(),
+                blob,
+                Flags::from_stage(*stage),
+                Mode::FILE,
+                TEXT.into(),
+            );
+        }
+        index
+            .write(Default::default(), SharedPermissions::Umask)
+            .unwrap();
+        fs::write(dir.path().join(TEXT), WORKTREE_TEXT).unwrap();
+        Self { dir, blob }
+    }
+
+    /// The index's and the worktree's bytes, and whether `index.lock` is there.
+    fn written(&self) -> (Vec<u8>, Vec<u8>, bool) {
+        let git_dir = self.dir.path().join(DOT_GIT);
+        (
+            fs::read(git_dir.join(INDEX)).unwrap(),
+            fs::read(self.dir.path().join(TEXT)).unwrap(),
+            git_dir.join(INDEX_LOCK).exists(),
+        )
+    }
+
+    /// Runs `write` on [`TEXT`], as the workbench runs it, and what refused it.
+    fn refusal(&self, write: GitWrite) -> String {
+        let repo = Repo::discover(self.dir.path()).unwrap();
+        let root = Root::new(self.dir.path()).unwrap();
+        let refused = match write {
+            GitWrite::Discard => repo.discard(TEXT).map_err(|error| error.to_string()),
+            GitWrite::Unstage => repo.unstage(TEXT).map_err(|error| error.to_string()),
+            GitWrite::StageHunk => {
+                let edit = HunkEdit {
+                    path: TEXT.to_owned(),
+                    from: None,
+                    action: HunkAction::Stage,
+                    before: LineRange { start: 1, len: 1 },
+                    after: LineRange { start: 1, len: 1 },
+                    old_hash: String::new(),
+                    new_hash: String::new(),
+                };
+                repo.apply_hunk(&root, &edit)
+                    .map_err(|error| error.to_string())
+            }
+            GitWrite::Resolve => {
+                let id = Some(self.blob.to_string());
+                let expected = Expected {
+                    stage_ids: ConflictStages {
+                        base: None,
+                        current: id.clone(),
+                        incoming: id,
+                    },
+                    result_hash: repo
+                        .working_result(&root, TEXT)
+                        .unwrap()
+                        .map(|file| file.hash),
+                };
+                let current = Resolution::Choice(Choice::Current);
+                repo.resolve(&root, TEXT, &current, &expected, true)
+                    .map_err(|error| error.to_string())
+            }
+        };
+        refused.unwrap_err()
+    }
+}
+
+/// A write the workbench makes from what git holds.
+#[derive(Clone, Copy)]
+enum GitWrite {
+    Discard,
+    Unstage,
+    StageHunk,
+    Resolve,
+}
+
+impl GitWrite {
+    /// The index stages of [`TEXT`] the write starts from.
+    fn stages(self) -> &'static [Stage] {
+        match self {
+            Self::Resolve => &[Stage::Ours, Stage::Theirs],
+            _ => &[Stage::Unconflicted],
+        }
+    }
+}
+
+fn swelling(tip: &'static [u8]) -> Vec<Link> {
+    vec![Link::Insert(tip)]
+}
+
+/// A write whose objects rebuild past the memory cap is refused with that cap in the engine that
+/// reads them, never the process that writes, which leaves the index and the worktree as they
+/// were and no lock behind.
+#[test_case(GitWrite::Discard ; "a_discard")]
+#[test_case(GitWrite::Unstage ; "an_unstage")]
+#[test_case(GitWrite::StageHunk ; "a_hunk_staged")]
+#[test_case(GitWrite::Resolve ; "a_resolution")]
+fn a_write_from_objects_rebuilt_past_the_memory_cap_is_refused(write: GitWrite) {
+    let written = Written::new(WRITE_LIMITS, HUGE_BASE, swelling, write.stages());
+    let before = written.written();
+    #[cfg(target_os = "linux")]
+    let peak = peak_memory();
+    assert_eq!(
+        written.refusal(write),
+        ScmError::MemoryLimit(SMALL_MEBIBYTES).to_string()
+    );
+    #[cfg(target_os = "linux")]
+    assert!(peak_memory() < peak + PARENT_GROWTH);
+    assert_eq!(written.written(), before);
+    assert!(!before.2);
+    Engine::current().noop().unwrap();
+}
+
+/// A write whose engine is ended at its time limit while it rebuilds the objects the write starts
+/// from leaves the index and the worktree as they were and no lock behind.
+#[cfg(target_os = "linux")]
+#[test_case(GitWrite::Discard ; "a_discard")]
+#[test_case(GitWrite::Unstage ; "an_unstage")]
+#[test_case(GitWrite::StageHunk ; "a_hunk_staged")]
+#[test_case(GitWrite::Resolve ; "a_resolution")]
+fn a_write_whose_engine_ends_at_its_time_limit_writes_nothing(write: GitWrite) {
+    let written = Written::new(WRITE_LIMITS, SMALL_BASE, slow_chain, write.stages());
+    let before = written.written();
+    assert_eq!(
+        written.refusal(write),
+        ScmError::TimeLimit(WRITE_LIMITS.time.as_secs()).to_string()
+    );
+    assert_eq!(written.written(), before);
+    assert!(!before.2);
 }
 
 /// Commits `count` empty commits in the checkout `dir`, each with `message`.
