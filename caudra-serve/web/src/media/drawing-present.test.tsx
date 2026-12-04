@@ -60,7 +60,7 @@ function present() {
   document.body.append(container)
   root = createRoot(container)
   const deck = deckOf(JSON.stringify({ type: "excalidraw", version: 2, elements: frames, appState: {}, files: {} }))!
-  act(() => root!.render(<DrawingPresent hash={HASH} deck={deck} close={() => {}} />))
+  act(() => root!.render(<DrawingPresent hash={HASH} deck={deck} close={() => {}} exports={{ busy: false, run: () => {} }} />))
   const strip = [...document.querySelectorAll("button")].find((button) => button.textContent === SLIDES)!
   act(() => strip.click())
 }

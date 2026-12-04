@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { Toaster } from "sonner"
@@ -6,13 +7,15 @@ import { Toaster } from "sonner"
 import { toastsFromNow } from "#web/test/toasts"
 import { Refused } from "@/lib/api"
 import type { FileSource } from "@/media/model"
-import { deckOptions, dispositionName, downloadDeck, DrawingExportMenu, EXPORT_UNAVAILABLE, exportRoute, slidePngName, type DeckExport } from "./drawing-export-menu"
+import { deckOptions, dispositionName, downloadDeck, DrawingExportMenu, EXPORT_UNAVAILABLE, exportRoute, slidePngName, useExports, type DeckExport } from "./drawing-export-menu"
 import type { PrintOptions } from "./drawing-print"
 import { EXPORT, EXPORT_HANDOUT, EXPORT_PDF, EXPORT_PDF_STEPS, EXPORT_PNGS, EXPORT_SLIDE_PNG, EXPORTING, NOT_EXPORTED } from "./drawing-words"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
+const PNG_NAMES = JSON.parse(readFileSync(new URL("./fixtures/slide-png-names.json", import.meta.url), "utf8")) as { number: number; title: string; step: number | null; name: string }[]
 const FILE: FileSource = { type: "file", path: "decks/talk.excalidraw", worktreeId: "tree 1" }
+const FILE_STEM = "talk"
 const TARGET = { tree: null, instance: "second" }
 const EXPORT_URL = "/api/n/self/worktrees/tree%201/drawing/export?instance=second"
 const SHOWN = { text: '{"elements":[]}', hash: "a".repeat(64) }
@@ -41,15 +44,6 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-test.each<[DeckExport, Omit<PrintOptions, "theme">]>([
-  ["pdf", { steps: false, notes: "none", format: "pdf" }],
-  ["steps", { steps: true, notes: "none", format: "pdf" }],
-  ["handout", { steps: false, notes: "handout", format: "pdf" }],
-  ["pngs", { steps: false, notes: "none", format: "png" }],
-])("the %s export prints", (kind, options) => {
-  expect(deckOptions(kind, "dark")).toEqual({ ...options, theme: "dark" })
-})
-
 test("a drawing exports from its worktree, naming its path in the body", () => {
   expect(exportRoute(FILE, TARGET)).toEqual({ url: EXPORT_URL, path: FILE.path })
 })
@@ -64,37 +58,36 @@ test.each([
   expect(dispositionName(header)).toBe(name)
 })
 
-test.each([
-  [3, "Results & Next Steps!", "03-results-next-steps.png"],
-  [12, "Über Café", "12-ber-caf.png"],
-  [1, "  ***  ", "01-slide.png"],
-  [1, "a very long title that keeps going well past the forty characters", "01-a-very-long-title-that-keeps-going-well.png"],
-])("slide %p titled %p downloads as %p", (number, title, name) => {
-  expect(slidePngName(number, title)).toBe(name)
+test("a slide's PNG downloads by the name the server gives it", () => {
+  const unstepped = PNG_NAMES.filter(({ step }) => step === null)
+  expect(unstepped.map(({ number, title }) => slidePngName(number, title))).toEqual(unstepped.map(({ name }) => name))
 })
 
-test("an export posts the file's path, version and options, and downloads the answer by its name", async () => {
+test.each<[DeckExport, Record<string, unknown>]>([
+  ["pdf", { options: PDF }],
+  ["pngs", { options: PNGS, zip: true }],
+])("a %s export posts the file's path, version and options, and downloads the answer by its name", async (kind, fields) => {
   const send = mock(async (_url: string, _init?: RequestInit) => new Response("%PDF", { headers: { "Content-Disposition": `attachment; filename="${PDF_NAME}"` } }))
   const print = mock(async () => {})
 
-  expect(await downloadDeck(FILE, TARGET, SHOWN, PDF, { send, print })).toBe("downloaded")
+  expect(await downloadDeck(FILE, TARGET, SHOWN, deckOptions(kind, "light"), { send, print })).toBe("downloaded")
 
   const [url, init] = send.mock.calls[0]!
   expect(url).toBe(EXPORT_URL)
   expect(init?.method).toBe("POST")
-  expect(JSON.parse(init?.body as string)).toEqual({ path: FILE.path, hash: SHOWN.hash, options: PDF })
+  expect(JSON.parse(init?.body as string)).toEqual({ path: FILE.path, hash: SHOWN.hash, ...fields })
   expect(downloads).toEqual([PDF_NAME])
   expect(print).not.toHaveBeenCalled()
 })
 
-test("a server with no browser leaves a PDF to the page's print", async () => {
+test("a server with no browser leaves a PDF to the page's print, named after the file", async () => {
   const send = mock(async () => {
     throw new Refused(UNAVAILABLE, 503, { error: UNAVAILABLE, reason: EXPORT_UNAVAILABLE })
   })
-  const print = mock(async (_text: string, _options: PrintOptions) => {})
+  const print = mock(async (_text: string, _options: PrintOptions, _name: string) => {})
 
   expect(await downloadDeck(FILE, TARGET, SHOWN, PDF, { send, print })).toBe("printed")
-  expect(print.mock.calls).toEqual([[SHOWN.text, PDF]])
+  expect(print.mock.calls).toEqual([[SHOWN.text, PDF, FILE_STEM]])
   expect(downloads).toEqual([])
 })
 
@@ -115,7 +108,15 @@ test.each([
   expect(print).not.toHaveBeenCalled()
 })
 
-function render(props: Parameters<typeof DrawingExportMenu>[0]) {
+type MenuProps = Omit<Parameters<typeof DrawingExportMenu>[0], "exports">
+
+/** The menus of one open drawing, sharing its exports. */
+function Menus({ menus }: { menus: MenuProps[] }) {
+  const exports = useExports()
+  return menus.map((props, index) => <DrawingExportMenu key={index} exports={exports} {...props} />)
+}
+
+function render(...menus: MenuProps[]) {
   const container = document.body.appendChild(document.createElement("div"))
   const root = createRoot(container)
   mounted.push(root)
@@ -123,13 +124,14 @@ function render(props: Parameters<typeof DrawingExportMenu>[0]) {
     root.render(
       <>
         <Toaster />
-        <DrawingExportMenu {...props} />
+        <Menus menus={menus} />
       </>
     )
   )
 }
 
-const trigger = () => document.querySelector<HTMLButtonElement>(TRIGGER)!
+const triggers = () => [...document.querySelectorAll<HTMLButtonElement>(TRIGGER)]
+const trigger = () => triggers()[0]!
 const items = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
 
 async function open() {
@@ -169,6 +171,21 @@ test("the menu waits while an export runs, then offers exports again", async () 
   await act(async () => finish())
   await settled(() => trigger().textContent === EXPORT)
   expect(trigger().disabled).toBe(false)
+})
+
+test("the viewer's menu and Present's wait together while either exports", async () => {
+  let finish = () => {}
+  render({ exportDeck: () => new Promise<void>((resolve) => (finish = resolve)) }, { slidePng: async () => {} })
+  await open()
+
+  await act(async () => items()[0]!.click())
+
+  expect(triggers().map(({ disabled, textContent }) => [disabled, textContent])).toEqual([
+    [true, EXPORTING],
+    [true, EXPORTING],
+  ])
+  await act(async () => finish())
+  await settled(() => triggers().every(({ disabled }) => !disabled))
 })
 
 test("a failed export shows why in a toast", async () => {

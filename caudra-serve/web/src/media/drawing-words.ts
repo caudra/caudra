@@ -40,6 +40,10 @@ export const EXPORT_SLIDE_PNG = "This slide as PNG"
 export const NOT_EXPORTED = "Export failed"
 export const NOT_A_DRAWING = "The file is not an Excalidraw drawing."
 export const UNREADABLE_SLIDE = "Could not draw slide"
+/** Why a print of a drawing whose frames Present shows none of stops, as `NO_PAGES` in caudra-browser's `deck_export.rs` says it. */
+export const NO_SLIDES = "The drawing has no slides to export."
+/** What ends a slide's notes that a handout cut to fit its page. */
+export const NOTES_CUT = " … (cut to fit the page)"
 export const PRINT_DIALOG = "The browser's print dialog opened. Choose Save as PDF there."
 
 /** Why a print names a slide Present does not show. */

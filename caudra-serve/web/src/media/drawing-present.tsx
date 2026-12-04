@@ -8,7 +8,7 @@ import { turns } from "#web/lib/turns"
 import { isFields, type Fields } from "@/drawing/restore"
 import { shownOnSlide, slidesOf, visibleSlides, type Slide } from "@/drawing/slides"
 import { downloadBlob } from "./client"
-import { DrawingExportMenu, slidePngName, type DeckExport } from "./drawing-export-menu"
+import { DrawingExportMenu, slidePngName, type DeckExport, type Exports } from "./drawing-export-menu"
 import { NotDrawn, pictureKey, slideCamera, slidePicture, usePicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
 import { ADD_SLIDE, BUSY, LEAVE_PRESENTING, NEXT_SLIDE, notDrawn, PRESENTING, PREVIOUS_SLIDE, slidePosition, SLIDES, slideTitle } from "./drawing-words"
 
@@ -48,18 +48,21 @@ export function deckOf(text: string): { file: Fields; slides: Slide[] } | null {
 /** Shows `deck`, the drawing file that hashes to `hash`, a slide at a time over the whole page:
  * keys, swipes and taps move between slides, a held pointer draws a fading laser trail that only
  * the screen shows, and `addSlide`, when given, adds the slide shown to the chat. The Export menu
- * downloads the slide shown as a PNG, and with `exportDeck` the whole deck too. */
+ * downloads the slide shown as a PNG, and with `exportDeck` the whole deck too, one export at a time
+ * with the drawing's other menus through `exports`. */
 export function DrawingPresent({
   hash,
   deck,
   close,
   addSlide,
+  exports,
   exportDeck,
 }: {
   hash: string
   deck: { file: Fields; slides: Slide[] }
   close: () => void
   addSlide?: (slide: Slide, title: string, ids: string[]) => void
+  exports: Exports
   exportDeck?: (kind: DeckExport) => Promise<unknown>
 }) {
   const { file, slides } = deck
@@ -117,7 +120,7 @@ export function DrawingPresent({
             {ADD_SLIDE}
           </button>
         )}
-        <DrawingExportMenu className="media-action text-white" exportDeck={exportDeck} slidePng={() => slidePicture(hash, file, slide, options).then((png) => downloadBlob(png, slidePngName(at + 1, title)))} />
+        <DrawingExportMenu className="media-action text-white" exports={exports} exportDeck={exportDeck} slidePng={() => slidePicture(hash, file, slide, options).then((png) => downloadBlob(png, slidePngName(at + 1, title)))} />
       </div>
       <Stage step={(by) => step.current(at + by)}>
         <SlideImage hash={hash} file={file} slide={slide} options={options} alt={title} />

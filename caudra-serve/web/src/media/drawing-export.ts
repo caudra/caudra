@@ -3,9 +3,9 @@ import type { BinaryFiles } from "@excalidraw/excalidraw/types"
 
 import { byteLength } from "@/composer/draft"
 import { DRAWING_LIMITS } from "@/drawing/limits"
-import { kindOf, textOf, type Fields } from "@/drawing/restore"
-import { capped, openDrawing, overBudget, readOnlyReasons, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
-import { slideFile, type Slide } from "@/drawing/slides"
+import { isFields, kindOf, textOf, type Fields } from "@/drawing/restore"
+import { capped, omissions, openDrawing, overBudget, readOnlyReasons, type DrawnImage, type ImageFile, type LeftOutCounts, type OpenedDrawing } from "@/drawing/scene"
+import { slideFile, stepShownFrom, type Slide } from "@/drawing/slides"
 import { pictureScale } from "@/drawing/work"
 import type { DrawingCamera } from "@/media/schema"
 import { cutFrameNames, shownArea } from "./drawing-area"
@@ -219,12 +219,37 @@ export function slideCamera({ box }: Slide): DrawingCamera {
   return { x: box.left, y: box.top, width: box.width, height: box.height }
 }
 
-/** An SVG of `slide` of the parsed drawing file `file` as Present shows it at `step`, checked against
- * the limits as `slidePicture` checks it, at the frame's own size, with its fonts inlined. Throws
- * `NotDrawn` with why the slide does not draw. */
-export async function slideSvg(file: Fields, slide: Slide, step: number, theme: PictureOptions["theme"]): Promise<SVGSVGElement> {
+/** A slide drawn as an SVG, and what it draws in place of what it leaves out. */
+export interface DrawnSlide {
+  svg: SVGSVGElement
+  leftOut: string[]
+}
+
+/** Draws `slide` of the parsed drawing file `file` at a step as Present shows it, as an SVG at the
+ * frame's own size with its fonts inlined. The slide opens and is checked against the limits once,
+ * whole, as `slidePicture` checks it, whatever steps it then draws. Throws `NotDrawn` with why the
+ * slide does not draw. */
+export function slideSteps(file: Fields, slide: Slide): (step: number, theme: PictureOptions["theme"]) => Promise<DrawnSlide> {
   const camera = slideCamera(slide)
-  const drawing = gatedDrawing(slideFile(file, slide, step), VIEW_PIXELS, camera)
-  const { result } = await exported(drawing, { theme, pixels: VIEW_PIXELS, camera, frame: slide.id }, (excalidraw, { data, config }) => excalidraw.exportScene({ type: "svg", data, config: { ...config, scale: 1 } }))
-  return result
+  const drawing = gatedDrawing(slideFile(file, slide), VIEW_PIXELS, camera)
+  const shownFrom = stepShownFrom(Array.isArray(file.elements) ? file.elements.filter(isFields) : [])
+  return async (step, theme) => {
+    const { result, leftOut } = await exported(atStep(drawing, (element) => shownFrom(element) <= step), { theme, pixels: VIEW_PIXELS, camera, frame: slide.id }, (excalidraw, { data, config }) =>
+      excalidraw.exportScene({ type: "svg", data, config: { ...config, scale: 1 } })
+    )
+    return { svg: result, leftOut: omissions(leftOut) }
+  }
+}
+
+/** `drawing` with only the elements `shown` keeps, and the images those show. */
+function atStep(drawing: DrawableDrawing, shown: (element: Fields) => boolean): DrawableDrawing {
+  const elements = drawing.scene.elements.filter(shown)
+  if (elements.length === drawing.scene.elements.length) return drawing
+  const images = new Map<string, DrawnImage>()
+  for (const { fileId } of elements) {
+    if (typeof fileId !== "string") continue
+    const image = drawing.scene.images.get(fileId)
+    if (image) images.set(fileId, { ...image, elements: (images.get(fileId)?.elements ?? 0) + 1 })
+  }
+  return { ...drawing, scene: { ...drawing.scene, elements, images } }
 }

@@ -115,6 +115,13 @@ export function shownAtStep(elements: readonly Fields[], slide: Slide, step: num
   return shownOnSlide(elements, slide).filter((element) => shownFrom(element, byId) <= step)
 }
 
+/** The step from which each element of the drawing whose elements are `elements` shows, as
+ * `shownAtStep` and `slideFile` read it. */
+export function stepShownFrom(elements: readonly Fields[]): (element: Fields) => number {
+  const byId = firstById(elements)
+  return (element) => shownFrom(element, byId)
+}
+
 /** The text of a drawing file that holds what `slide` shows of the parsed drawing file `file`, with
  * its background and only the images those elements show, so a slide passes the limits on its own.
  * With `step`, it leaves out the elements whose step comes later. */

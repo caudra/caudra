@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
-import { deckFile, handoutNotes, MAX_PAGES, printPages, STEP_MARKER, type PrintOptions } from "./drawing-print"
-import { NOT_A_DRAWING, noSuchSlide, tooManyPages } from "./drawing-words"
+import { deckFile, handoutNotes, MAX_NOTES, MAX_PAGES, printPages, STEP_MARKER, type PrintOptions } from "./drawing-print"
+import { NO_SLIDES, NOT_A_DRAWING, NOTES_CUT, noSuchSlide, tooManyPages } from "./drawing-words"
 
 const SIDE = 100
 const OPTIONS: PrintOptions = { steps: false, theme: "light", notes: "none", format: "pdf" }
@@ -64,9 +64,23 @@ test.each([
   expect(() => printPages(DECK, { ...OPTIONS, slides })).toThrow(message)
 })
 
-test("a print stops past the most pages it holds", () => {
-  const slides = Array.from({ length: MAX_PAGES + 1 }, () => 1)
-  expect(() => printPages(DECK, { ...OPTIONS, slides })).toThrow(tooManyPages(MAX_PAGES))
+test.each([
+  [MAX_PAGES, true],
+  [MAX_PAGES + 1, false],
+])("a print of %p slides holds them: %p", (count, holds) => {
+  const deck = { elements: Array.from({ length: count }, (_, index) => frame(`f${index}`, `${index + 1}`, index * 200)) }
+  const print = () => printPages(deck, OPTIONS)
+  if (holds) expect(print()).toHaveLength(count)
+  else expect(print).toThrow(tooManyPages(MAX_PAGES))
+})
+
+test("a print of a drawing without slides says so", () => {
+  expect(() => printPages({ elements: [shape("a", "none", 0)] }, OPTIONS)).toThrow(NO_SLIDES)
+})
+
+test("a handout cuts notes past the most it prints", () => {
+  const notes = handoutNotes("a".repeat(MAX_NOTES + 1))!
+  expect(notes).toBe(`${"a".repeat(MAX_NOTES)}${NOTES_CUT}`)
 })
 
 test.each([

@@ -1,4 +1,4 @@
-import { slideSvg } from "#web/media/drawing-export"
+import { slideSteps } from "#web/media/drawing-export"
 import { printDeck, type PrintedPage, type PrintOptions } from "#web/media/drawing-print"
 
 /** Where the page reads the deck it prints, which the browser that loads it answers. */
@@ -21,7 +21,7 @@ async function print(): Promise<void> {
   try {
     const response = await fetch(DECK_URL)
     const { text, options } = (await response.json()) as { text: string; options: PrintOptions }
-    window.caudraPrint = { pages: await printDeck(document, text, options, slideSvg) }
+    window.caudraPrint = { pages: await printDeck(document, text, options, slideSteps) }
     root.dataset.ready = READY
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)

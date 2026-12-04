@@ -11,7 +11,7 @@ import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } f
 import type { WorkPart } from "../client/src/drawing/work"
 import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
-import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, EXPORT_PDF, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, EXPORT_HANDOUT, EXPORT_PDF, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { CALL_CHANGES } from "../src/media/summary-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
@@ -1654,7 +1654,9 @@ const CROSSING_ARROW = { id: "crossing", type: "arrow", x: 450, y: 150, width: 6
 /** A filled bar Goals holds that reaches past Goals' edge into Intro's area, which the editor and
  * Intro's slide clip at Goals' edge, so it leaves Intro's slide empty there. */
 const GOALS_SPILL = { id: "spill", type: "rectangle", x: 150, y: 100, width: 430, height: 30, backgroundColor: "#e03131", fillStyle: "solid", roughness: 0, frameId: GOALS.id }
-const DECK = [INTRO_BOX, CROSSING_ARROW, INTRO, GOALS_SPILL, GOALS, APPENDIX]
+/** A text in Excalidraw's own hand-drawn font, which a PDF of the deck embeds. */
+const APPENDIX_TEXT = { id: "questions", type: "text", x: 20, y: 440, width: 160, height: 25, text: "Questions?", fontSize: 20, fontFamily: 5, lineHeight: 1.25, frameId: APPENDIX.id }
+const DECK = [INTRO_BOX, CROSSING_ARROW, INTRO, GOALS_SPILL, GOALS, APPENDIX, APPENDIX_TEXT]
 /** Parts of Intro's slide, as shares of its side: where `CROSSING_ARROW` runs, and where
  * `GOALS_SPILL` would show if it were not clipped at Goals' edge. */
 const ARROW_BAND = { left: 0.3, top: 0.73, width: 0.4, height: 0.04 }
@@ -1734,6 +1736,20 @@ const PDF_PAGE = /\/Type\s*\/Page(?!s)/g
 const PDF_MEDIA_BOX = /\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/g
 const PDF_PAGE_OBJECT = /(\d+) 0 obj\s*<<\/Type \/Page(?!s)/g
 const PDF_OUTLINE_ENTRY = /\/Title \(([^)]*)\)\s*\/Dest \[(\d+) 0 R/g
+const PDF_EXCALIFONT = /\/BaseFont\s*\/(?:[A-Z]{6}\+)?Excalifont/
+/** How many points a handout's notes run to: far more than fit below a slide. */
+const LONG_NOTES_POINTS = 400
+/** How much taller than its slide a handout page is, as `drawing-print.ts` makes it. */
+const HANDOUT_HEIGHT = 1.5
+const EXPORT_ROUTE = "**/drawing/export*"
+const PRINT_FRAME = 'iframe[title="deck"]'
+const NO_BROWSER = "No browser to print in"
+/** The reason a server with no browser gives, as `EXPORT_UNAVAILABLE` in `drawing-export-menu.tsx`. */
+const EXPORT_UNAVAILABLE = "export_unavailable"
+/** What the page's policy refuses the package while it draws slides as SVGs in the page itself: the
+ * `eval` of its font subsetter, after which it embeds the whole font, and the style attribute
+ * `white-space: pre;` (this hash) of each text, which stays in the markup the slide's image reads. */
+const IN_PAGE_SVG_REFUSALS = [/^Skipped glyph subsetting EvalError/, /^CSP violation script-src eval/, /^Applying inline style violates.*'sha256-z8KTzswc4v8taSUJ\/JTguDMagJvum9ej3m3yXld36bE='/, /^CSP violation style-src-attr inline/]
 
 test("Export saves a deck as a PDF the server prints, a page of its frame's size per slide, with an outline", async ({ page, context }, info) => {
   test.skip(info.project.name !== "desktop", "the toolbar's menu is the same on a phone")
@@ -1755,5 +1771,70 @@ test("Export saves a deck as a PDF the server prints, a page of its frame's size
   const pages = [...pdf.matchAll(PDF_PAGE_OBJECT)].map(([, id]) => id)
   const outline = [...pdf.matchAll(PDF_OUTLINE_ENTRY)].map(([, title, page]) => [title, pages.indexOf(page)])
   expect(outline, "the outline names each slide and leads to its page").toEqual([INTRO, GOALS, APPENDIX].map(({ name }, index) => [name, index]))
+  expect(pdf, "the PDF embeds the hand-drawn font Appendix's text is in").toMatch(PDF_EXCALIFONT)
   expect(errors).toEqual([])
 })
+
+test("Export saves a handout as a page per slide, each its slide with the notes below, cut where they would run past the page", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "the toolbar's menu is the same on a phone")
+  const { root, errors } = await drawFlow(page, context, info, "drawing-handout")
+  const notes = Array.from({ length: LONG_NOTES_POINTS }, (_, index) => `Point ${index + 1}.`).join("\n")
+  await writeFile(join(root, DECK_FILE), drawingFile(DECK.map((element) => (element === INTRO ? { ...INTRO, customData: { slide: { notes } } } : element))))
+  const viewer = await openInFiles(page, DECK_FILE)
+
+  await viewer.getByTestId("drawing-export").click()
+  const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("menuitem", { name: EXPORT_HANDOUT, exact: true }).click()])
+
+  const saved = info.outputPath(download.suggestedFilename())
+  await download.saveAs(saved)
+  const pdf = (await readFile(saved)).toString("latin1")
+  const sizes = [...pdf.matchAll(PDF_MEDIA_BOX)].map(([, width, height]) => [Math.round(Number(width)), Math.round(Number(height))])
+  expect(sizes, "a page per slide, however long its notes, half again as tall as the slide").toEqual(DECK_CAPTIONS.map(() => [SLIDE_POINTS, SLIDE_POINTS * HANDOUT_HEIGHT]))
+  expect(errors).toEqual([])
+})
+
+test("Export prints a PDF from the page when the server has no browser, in a frame named after the file that goes once printing ends", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "the toolbar's menu is the same on a phone")
+  await page.addInitScript(recordPrints)
+  await page.route(EXPORT_ROUTE, (route) => route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: NO_BROWSER, reason: EXPORT_UNAVAILABLE }) }))
+  const { root, errors } = await drawFlow(page, context, info, "drawing-print")
+  await writeFile(join(root, DECK_FILE), drawingFile(DECK))
+  const viewer = await openInFiles(page, DECK_FILE)
+
+  await viewer.getByTestId("drawing-export").click()
+  await page.getByRole("menuitem", { name: EXPORT_PDF, exact: true }).click()
+
+  await expect.poll(() => page.evaluate(() => (window as unknown as PrintRecorder).printed)).toEqual(["deck"])
+  const printed = await page.evaluate(async (selector) => {
+    const doc = document.querySelector<HTMLIFrameElement>(selector)!.contentDocument!
+    const images = [...doc.querySelectorAll("img")]
+    const loads = (src: string) =>
+      new Promise<boolean>((resolve) => {
+        const probe = new Image()
+        probe.onload = () => resolve(true)
+        probe.onerror = () => resolve(false)
+        probe.src = src
+      })
+    return { title: doc.title, sections: doc.querySelectorAll("section").length, drawn: images.map((image) => image.complete && image.naturalWidth > 0), released: await Promise.all(images.map(async ({ src }) => !(await loads(src)))) }
+  }, PRINT_FRAME)
+  expect(printed).toEqual({ title: "deck", sections: DECK_CAPTIONS.length, drawn: DECK_CAPTIONS.map(() => true), released: DECK_CAPTIONS.map(() => true) })
+  await page.evaluate((selector) => document.querySelector<HTMLIFrameElement>(selector)!.contentWindow!.dispatchEvent(new Event("afterprint")), PRINT_FRAME)
+  await expect(page.locator(PRINT_FRAME)).toHaveCount(0)
+  expect(errors.filter((error) => !IN_PAGE_SVG_REFUSALS.some((refusal) => refusal.test(error)))).toEqual([])
+})
+
+type PrintRecorder = Window & { printed: string[] }
+
+/** Records the title of each frame the page prints from instead of opening the print dialog. */
+function recordPrints() {
+  const recorder = window as unknown as PrintRecorder
+  recorder.printed = []
+  const { get } = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow")!
+  Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+    get(this: HTMLIFrameElement) {
+      const view = get!.call(this) as Window | null
+      if (view) view.print = () => void recorder.printed.push(this.title)
+      return view
+    },
+  })
+}

@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { DownloadIcon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -71,12 +71,13 @@ function unavailable(error: unknown): boolean {
   return error instanceof Refused && error.status === UNAVAILABLE_STATUS && typeof error.details === "object" && error.details !== null && "reason" in error.details && error.details.reason === EXPORT_UNAVAILABLE
 }
 
-/** Prints the deck the drawing file `text` holds under `options`. */
-export type PagePrinter = (text: string, options: PrintOptions) => Promise<void>
+/** Prints the deck the drawing file `text` holds under `options`, as a document named `name`. */
+export type PagePrinter = (text: string, options: PrintOptions, name: string) => Promise<void>
 
 /** Exports the worktree drawing `file`, at the version that hashes to `hash`, and downloads what the
- * server answers. A server with no browser to print in leaves a PDF to `print`, which prints the
- * deck from this page. Answers whether the server's export was downloaded or the page printed. */
+ * server answers, PNGs in a zip however many slides they are. A server with no browser to print in
+ * leaves a PDF to `print`, which prints the deck from this page. Answers whether the server's export
+ * was downloaded or the page printed. */
 export async function downloadDeck(
   file: FileSource,
   target: DrawingTarget,
@@ -86,28 +87,45 @@ export async function downloadDeck(
 ): Promise<"downloaded" | "printed"> {
   const { url, path } = exportRoute(file, target)
   try {
-    const response = await send(url, { method: POST, headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify({ path, hash, options }) })
+    const body = { path, hash, options, ...(options.format === "png" && { zip: true }) }
+    const response = await send(url, { method: POST, headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify(body) })
     downloadBlob(await response.blob(), dispositionName(response.headers.get(DISPOSITION)) ?? path)
     return "downloaded"
   } catch (error) {
     if (options.format !== "pdf" || !unavailable(error)) throw error
-    await print(text, options)
+    await print(text, options, fileStem(path))
     return "printed"
   }
 }
 
-/** Prints the deck in a frame of this page, which the browser's print dialog saves as a PDF. The
- * frame shares the page's origin and policy, so its style takes the page's nonce. */
-export async function printInPage(text: string, options: PrintOptions): Promise<void> {
-  const [{ printDeck }, { slideSvg }] = await Promise.all([import("./drawing-print"), import("./drawing-export")])
+/** The name of the file at `path` without its folder or extension. */
+function fileStem(path: string): string {
+  const name = path.slice(path.lastIndexOf("/") + 1)
+  const dot = name.lastIndexOf(".")
+  return dot > 0 ? name.slice(0, dot) : name
+}
+
+let printFrame: HTMLIFrameElement | null = null
+
+/** Prints the deck in a frame of this page titled `name`, which the browser's print dialog saves as
+ * a PDF of that name. The frame shares the page's origin and policy, so its style takes the page's
+ * nonce. It goes once printing ends, or when the next print starts in a browser that never says
+ * printing ended. */
+export async function printInPage(text: string, options: PrintOptions, name: string): Promise<void> {
+  printFrame?.remove()
+  const [{ printDeck }, { slideSteps }] = await Promise.all([import("./drawing-print"), import("./drawing-export")])
   const frame = document.createElement("iframe")
+  printFrame = frame
   frame.className = PRINT_FRAME_CLASS
+  frame.title = name
   frame.setAttribute("aria-hidden", "true")
   frame.tabIndex = -1
   document.body.append(frame)
   try {
     const view = frame.contentWindow!
-    await printDeck(frame.contentDocument!, text, options, slideSvg, document.querySelector<HTMLMetaElement>(CSP_NONCE)?.nonce)
+    const doc = frame.contentDocument!
+    doc.title = name
+    await printDeck(doc, text, options, slideSteps, document.querySelector<HTMLMetaElement>(CSP_NONCE)?.nonce)
     view.addEventListener("afterprint", () => frame.remove(), { once: true })
     toast.info(PRINT_DIALOG)
     view.print()
@@ -117,7 +135,8 @@ export async function printInPage(text: string, options: PrintOptions): Promise<
   }
 }
 
-/** The name a PNG of slide `number`, titled `title`, downloads as, as the server names a slide's PNG. */
+/** The name a PNG of slide `number`, titled `title`, downloads as, as the server names the PNG of a
+ * slide without steps, which `fixtures/slide-png-names.json` holds both to. */
 export function slidePngName(number: number, title: string): string {
   let slug = ""
   for (const character of title.toLowerCase()) {
@@ -129,17 +148,35 @@ export function slidePngName(number: number, title: string): string {
   return `${String(number).padStart(2, "0")}-${slug || UNTITLED}.png`
 }
 
-/** The Export menu of a deck: `exportDeck`, when given, makes a PDF or PNGs of the slides, and
- * `slidePng`, when given, downloads the slide shown. While one runs the menu waits, and a failure
- * shows as a toast. */
-export function DrawingExportMenu({ exportDeck, slidePng, className = "media-action" }: { exportDeck?: (kind: DeckExport) => Promise<unknown>; slidePng?: () => Promise<unknown>; className?: string }) {
+/** The exports of an open drawing, which its menus share: whether one runs, and how a menu starts
+ * one, which shows a failure as a toast. */
+export interface Exports {
+  busy: boolean
+  run: (work: () => Promise<unknown>) => void
+}
+
+/** One export at a time for an open drawing, whichever of its menus starts it. */
+export function useExports(): Exports {
   const [busy, setBusy] = useState(false)
+  const running = useRef(false)
   const run = (work: () => Promise<unknown>) => {
+    if (running.current) return
+    running.current = true
     setBusy(true)
     void work()
       .catch((error: unknown) => toast.error(`${NOT_EXPORTED}: ${mediaError(error)}`))
-      .finally(() => setBusy(false))
+      .finally(() => {
+        running.current = false
+        setBusy(false)
+      })
   }
+  return { busy, run }
+}
+
+/** The Export menu of a deck: `exportDeck`, when given, makes a PDF or PNGs of the slides, and
+ * `slidePng`, when given, downloads the slide shown. While an export of the drawing runs, from this
+ * menu or another, the menu waits. */
+export function DrawingExportMenu({ exports: { busy, run }, exportDeck, slidePng, className = "media-action" }: { exports: Exports; exportDeck?: (kind: DeckExport) => Promise<unknown>; slidePng?: () => Promise<unknown>; className?: string }) {
   return (
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild disabled={busy}>

@@ -26,7 +26,7 @@ import type { TextSnapshot } from "@/workbench/model"
 import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
 import { drawingAttachments } from "./drawing-chat"
-import { deckOptions, downloadDeck, DrawingExportMenu, type DeckExport } from "./drawing-export-menu"
+import { deckOptions, downloadDeck, DrawingExportMenu, useExports, type DeckExport } from "./drawing-export-menu"
 import { deckOf, DrawingPresent } from "./drawing-present"
 import type { Slide } from "@/drawing/slides"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
@@ -166,6 +166,7 @@ export default function DrawingViewer({
   const opened = useMemo(() => file && openDrawing(file.text, file.bytes), [file])
   const deck = useMemo(() => file && deckOf(file.text), [file])
   const [presenting, setPresenting] = useState<{ hash: string; deck: NonNullable<typeof deck> } | null>(null)
+  const exports = useExports()
   const drawing = opened && "scene" in opened ? opened : null
   const picture = file && drawing ? pictureKey(file.hash, { theme, pixels: VIEW_PIXELS }) : null
   const url = usePicture(picture)
@@ -459,10 +460,10 @@ export default function DrawingViewer({
             {PRESENT}
           </button>
         )}
-        {deck && deck.slides.length > 0 && exportDeck && <DrawingExportMenu exportDeck={exportDeck} />}
+        {deck && deck.slides.length > 0 && exportDeck && <DrawingExportMenu exports={exports} exportDeck={exportDeck} />}
         {!editing && !canEdit && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
       </div>
-      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} close={closePresenting} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exportDeck={exportDeck} />}
+      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} close={closePresenting} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} />}
       {conflict && (
         <HeldEdits
           testId="drawing-conflict"
