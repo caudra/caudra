@@ -7,6 +7,8 @@ import { useResolvedTheme } from "#web/components/theme"
 import { turns } from "#web/lib/turns"
 import { isFields, type Fields } from "@/drawing/restore"
 import { shownOnSlide, slidesOf, visibleSlides, type Slide } from "@/drawing/slides"
+import { downloadBlob } from "./client"
+import { DrawingExportMenu, slidePngName, type DeckExport } from "./drawing-export-menu"
 import { NotDrawn, pictureKey, slideCamera, slidePicture, usePicture, VIEW_PIXELS, type PictureOptions } from "./drawing-render"
 import { ADD_SLIDE, BUSY, LEAVE_PRESENTING, NEXT_SLIDE, notDrawn, PRESENTING, PREVIOUS_SLIDE, slidePosition, SLIDES, slideTitle } from "./drawing-words"
 
@@ -28,6 +30,8 @@ const LASER_WIDTH = 6
 const LASER_COLOR = "rgb(239 68 68)"
 const NEXT_KEYS: ReadonlySet<string> = new Set(["ArrowRight", "ArrowDown", " ", "PageDown"])
 const PREVIOUS_KEYS: ReadonlySet<string> = new Set(["ArrowLeft", "ArrowUp", "PageUp"])
+/** An open menu, whose keys move between its items rather than between slides. */
+const MENU = '[role="menu"]'
 
 /** The frames of the drawing file `text` as the slides Present shows, hidden ones left out, or
  * none when it does not parse. */
@@ -43,17 +47,20 @@ export function deckOf(text: string): { file: Fields; slides: Slide[] } | null {
 
 /** Shows `deck`, the drawing file that hashes to `hash`, a slide at a time over the whole page:
  * keys, swipes and taps move between slides, a held pointer draws a fading laser trail that only
- * the screen shows, and `addSlide`, when given, adds the slide shown to the chat. */
+ * the screen shows, and `addSlide`, when given, adds the slide shown to the chat. The Export menu
+ * downloads the slide shown as a PNG, and with `exportDeck` the whole deck too. */
 export function DrawingPresent({
   hash,
   deck,
   close,
   addSlide,
+  exportDeck,
 }: {
   hash: string
   deck: { file: Fields; slides: Slide[] }
   close: () => void
   addSlide?: (slide: Slide, title: string, ids: string[]) => void
+  exportDeck?: (kind: DeckExport) => Promise<unknown>
 }) {
   const { file, slides } = deck
   const theme = useResolvedTheme()
@@ -75,6 +82,7 @@ export function DrawingPresent({
   }, [at])
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.target instanceof Element && event.target.closest(MENU)) return
       const move = NEXT_KEYS.has(event.key) ? 1 : PREVIOUS_KEYS.has(event.key) ? -1 : 0
       if (event.key === "Escape") close()
       else if (event.key === "Home") setAt(0)
@@ -109,6 +117,7 @@ export function DrawingPresent({
             {ADD_SLIDE}
           </button>
         )}
+        <DrawingExportMenu className="media-action text-white" exportDeck={exportDeck} slidePng={() => slidePicture(hash, file, slide, options).then((png) => downloadBlob(png, slidePngName(at + 1, title)))} />
       </div>
       <Stage step={(by) => step.current(at + by)}>
         <SlideImage hash={hash} file={file} slide={slide} options={options} alt={title} />

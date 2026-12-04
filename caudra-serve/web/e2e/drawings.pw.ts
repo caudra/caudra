@@ -11,7 +11,7 @@ import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } f
 import type { WorkPart } from "../client/src/drawing/work"
 import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
-import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DROP_REFUSED, EXPORT_PDF, PRESENT, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { CALL_CHANGES } from "../src/media/summary-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
@@ -1726,4 +1726,34 @@ test("Present shows a drawing's frames as slides in number order, moved by keys,
   expect(await readFile(path, "utf8")).toBe(text)
   expect(errors).toEqual([])
   expect(external).toEqual([])
+})
+
+/** A PDF page of a slide, in points: CSS pixels at 72 points to 96 pixels. */
+const SLIDE_POINTS = (SLIDE_SIDE * 72) / 96
+const PDF_PAGE = /\/Type\s*\/Page(?!s)/g
+const PDF_MEDIA_BOX = /\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/g
+const PDF_PAGE_OBJECT = /(\d+) 0 obj\s*<<\/Type \/Page(?!s)/g
+const PDF_OUTLINE_ENTRY = /\/Title \(([^)]*)\)\s*\/Dest \[(\d+) 0 R/g
+
+test("Export saves a deck as a PDF the server prints, a page of its frame's size per slide, with an outline", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "the toolbar's menu is the same on a phone")
+  const { root, errors } = await drawFlow(page, context, info, "drawing-export")
+  await writeFile(join(root, DECK_FILE), drawingFile(DECK))
+  const viewer = await openInFiles(page, DECK_FILE)
+
+  await viewer.getByTestId("drawing-export").click()
+  const [download] = await Promise.all([page.waitForEvent("download"), page.getByRole("menuitem", { name: EXPORT_PDF, exact: true }).click()])
+
+  expect(download.suggestedFilename()).toBe("deck.pdf")
+  const saved = info.outputPath(download.suggestedFilename())
+  await download.saveAs(saved)
+  const pdf = (await readFile(saved)).toString("latin1")
+  expect(pdf.startsWith("%PDF-")).toBe(true)
+  expect(pdf.match(PDF_PAGE), "a page per slide").toHaveLength(DECK_CAPTIONS.length)
+  const sizes = [...pdf.matchAll(PDF_MEDIA_BOX)].map(([, width, height]) => [Math.round(Number(width)), Math.round(Number(height))])
+  expect(sizes, "each page is its frame's size").toEqual(DECK_CAPTIONS.map(() => [SLIDE_POINTS, SLIDE_POINTS]))
+  const pages = [...pdf.matchAll(PDF_PAGE_OBJECT)].map(([, id]) => id)
+  const outline = [...pdf.matchAll(PDF_OUTLINE_ENTRY)].map(([, title, page]) => [title, pages.indexOf(page)])
+  expect(outline, "the outline names each slide and leads to its page").toEqual([INTRO, GOALS, APPENDIX].map(({ name }, index) => [name, index]))
+  expect(errors).toEqual([])
 })

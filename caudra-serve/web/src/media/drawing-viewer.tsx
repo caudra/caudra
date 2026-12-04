@@ -26,6 +26,7 @@ import type { TextSnapshot } from "@/workbench/model"
 import { mediaError, mediaRequest } from "./client"
 import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
 import { drawingAttachments } from "./drawing-chat"
+import { deckOptions, downloadDeck, DrawingExportMenu, type DeckExport } from "./drawing-export-menu"
 import { deckOf, DrawingPresent } from "./drawing-present"
 import type { Slide } from "@/drawing/slides"
 import { drawingPicture, EmptyDrawing, loadExcalidraw, NotDrawn, pictureKey, pictureLeftOut, usePicture, VIEW_PIXELS } from "./drawing-render"
@@ -379,19 +380,31 @@ export default function DrawingViewer({
       .catch((error: unknown) => toast.error(`${NOT_ATTACHED}: ${error instanceof NotDrawn ? notDrawn(error.message) : mediaError(error)}`))
       .finally(() => setAdding(false))
   }
+  /** The file once it holds every edit the editor made. */
+  const savedFile = async () => {
+    const saver = editing?.saver
+    if (saver && !saver.clean())
+      await saver.drain().catch((error: unknown) => {
+        throw new Error(unsavedReason(item.title, error))
+      })
+    return saver?.saved ?? file
+  }
   /** Presents the drawing as the file holds it once it holds every edit the editor made. */
   const present = () => {
-    const saver = editing?.saver
     void (async () => {
-      if (saver && !saver.clean())
-        await saver.drain().catch((error: unknown) => {
-          throw new Error(unsavedReason(item.title, error))
-        })
-      const shown = saver?.saved ?? file
+      const shown = await savedFile()
       const shownDeck = shown && deckOf(shown.text)
       if (shown && shownDeck && shownDeck.slides.length > 0) setPresenting({ hash: shown.hash, deck: shownDeck })
     })().catch((error: unknown) => toast.error(mediaError(error)))
   }
+  /** Exports the slides of the file once it holds every edit the editor made. */
+  const exportDeck =
+    source === null
+      ? undefined
+      : async (kind: DeckExport) => {
+          const shown = await savedFile()
+          if (shown) await downloadDeck(source, target(), shown, deckOptions(kind, theme))
+        }
   const addSlide = (slide: Slide, title: string, ids: string[]) => {
     const shown = presenting && (editing?.saver.saved ?? file)
     if (filePath === undefined || !shown) return
@@ -446,9 +459,10 @@ export default function DrawingViewer({
             {PRESENT}
           </button>
         )}
+        {deck && deck.slides.length > 0 && exportDeck && <DrawingExportMenu exportDeck={exportDeck} />}
         {!editing && !canEdit && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
       </div>
-      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} close={closePresenting} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} />}
+      {presenting && <DrawingPresent hash={presenting.hash} deck={presenting.deck} close={closePresenting} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exportDeck={exportDeck} />}
       {conflict && (
         <HeldEdits
           testId="drawing-conflict"
