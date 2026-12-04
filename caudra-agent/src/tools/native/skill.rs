@@ -26,6 +26,9 @@ use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, val
 use crate::tools::{DescriptionContext, SKILL_TOOL_NAME, ToolContext, relative_path};
 use crate::types::{SkillOutput, ToolOutput};
 
+#[cfg(test)]
+pub(crate) mod snippets;
+
 pub const DESCRIPTION: &str =
     "Load a skill that provides instructions and workflows for specific tasks.";
 

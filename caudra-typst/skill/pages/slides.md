@@ -1,6 +1,6 @@
 # Slides template
 
-A 16:9 slide deck without any package. Each slide is one page. Presentations are Excalidraw decks by default, which the `slide-decks` skill teaches. Use this template when the user asks for Typst.
+A 16:9 slide deck without any package. Each slide is one page. Presentations are Excalidraw decks by default, built with the `drawing` module of `code`. Load the `slide-decks` skill for them when the skill list has it. Use this template when the user asks for Typst.
 
 Start from it, then edit the `data` block at the top of the new file and the slides below the layout:
 

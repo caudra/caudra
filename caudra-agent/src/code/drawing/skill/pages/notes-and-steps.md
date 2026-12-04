@@ -30,7 +30,7 @@ An element with `step: n` first shows on the nth step of its slide. Elements wit
 
 Use steps where order carries meaning: a diagram built box by box, a question before its answer, a before and an after. Keep to about five steps a slide. A slide that needs more is two slides.
 
-`drawing.slides` gives each slide's `steps`, how many steps it takes to show all of it. Present shows each slide whole. `drawing.export` with `steps: true` and the **PDF with steps** export give each step a page of its own.
+`drawing.slides` gives each slide's `steps`, how many steps it takes to show all of it. `drawing.export` with `steps: true` gives each step a page of its own.
 
 ## `[step]` markers
 
@@ -54,7 +54,7 @@ Write one marker per step. More markers than steps is an issue `drawing.slides` 
 
 ## Transitions
 
-`transition` names how the slide comes in: `fade`, `slide`, `zoom` or `none`. Pick one for the deck and leave most slides without one. A different one on section dividers marks a new part. Caudra keeps it in the file, and Present shows the slides without it for now.
+`transition` names how the slide comes in: `fade`, `slide`, `zoom` or `none`. Pick one for the deck and leave most slides without one. A different one on section dividers marks a new part.
 
 ## Changing settings later
 
@@ -66,13 +66,12 @@ const { slides } = await drawing.slides(deck);
 console.log(slides.map(({ number, id, title, steps }) => `${number} ${id} ${title}: ${steps} steps`));
 await drawing.update(deck, "s-time", { notes: "Two parts. [step] The app takes 120 ms. [step] The database takes 1.6 s." });
 await drawing.update(deck, "s-time", { transition: "fade" });
-await drawing.update(deck, "s-time", { transition: null });
 await drawing.update(deck, "s-time", { name: "1 The database takes most of the time" });
 await drawing.add(deck, [
   { type: "slide", id: "s-backup", name: "2 Backup: query counts", hidden: true, notes: "Only if someone asks.", elements: [
     { type: "text", x: 120, y: 100, text: "Backup: query counts", fontSize: 72 },
-    { type: "text", x: 160, y: 320, text: "• Product page: 14 queries", fontSize: 48 },
-    { type: "text", x: 160, y: 440, text: "• Search page: 9 queries", fontSize: 48 },
+    { type: "text", x: 160, y: 300, text: "• Product page: 14 queries", fontSize: 48 },
+    { type: "text", x: 160, y: 420, text: "• Search page: 9 queries", fontSize: 48 },
   ] },
 ]);
 return await drawing.slides(deck);
@@ -80,18 +79,4 @@ return await drawing.slides(deck);
 
 A new name renames the slide, and a new leading number moves it in the order. Steps change the same way: `{ step: 2 }` moves an element to the second step, and `{ step: null }` shows it from the start. Run `drawing.slides` after such a change, because moving one step can leave a gap.
 
-## What `drawing.slides` reports
-
-| Issue | Fix |
-|---|---|
-| the steps skip numbers | renumber the steps from 1, or give the missing step to an element |
-| more `[step]` markers than steps | remove markers, or add `step` to the elements the extra parts describe |
-| text under 24 px | raise `fontSize` to 24 or more |
-| labels overflow their shapes | make the shape bigger or the label shorter |
-| more than 80 words | move words to `notes`, or split the slide |
-| elements past the frame's edge | move them inside 0 to 1920 and 0 to 1080 |
-| the slide is empty | add content, or delete the slide |
-| the slide is not 16:9 | leave `width` and `height` off the slide |
-| slides share a number, or numbers are skipped | rename the slides `1 ...`, `2 ...` without gaps |
-| frames whose names start with no number | add the number, or they show after the numbered slides |
-| elements in no frame show on two slides | put each element in one slide's `elements` |
+`drawing.slides` names every issue it finds, such as skipped steps, extra `[step]` markers, text under 24 px or elements past the slide's edge. `help("drawing.slides")` lists them all.

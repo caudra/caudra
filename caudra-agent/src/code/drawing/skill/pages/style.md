@@ -14,7 +14,7 @@ The audience reads a slide from across a room in a few seconds. Big type, few wo
 | Caption | 24 px | sources, footers, axis notes |
 | Display | 200 to 240 px | one big number or a section number |
 
-Text and labels on a slide take 32 px unless they give `fontSize`. `drawing.slides` reports text under 24 px on a 1920-wide slide, so 24 px is the floor, never the default.
+Text and labels take 32 px unless they give `fontSize`. 24 px is the floor `drawing.slides` checks, never the default.
 
 A `text` element never wraps. A line takes about 0.55 times the font size per character, so the 1680 px content width holds about 40 characters at 72 px, 60 at 48 px and 75 at 40 px. Shorten the title or break the line with `\n` before it reaches the margin. A shape's `label` wraps on its own to the shape's width.
 
@@ -29,7 +29,7 @@ Set `fontFamily` on a `text`, or inside a `label` object. Use one family for the
 | `8` | Comic Shanns, monospaced | code, commands, file names |
 | `7` | Lilita One, heavy display | big titles and numbers only |
 
-Excalifont and Nunito lack arrows, check marks and most math symbols, such as `→`, `✓` and `≤`. Another font draws them, and they look out of place. Write words ("to", "yes", "at most"), or draw an `arrow` element. Bullets (`•`), dashes, `×`, `€` and `%` are in every family.
+Excalifont, Nunito and Lilita One lack arrows, check marks and most math symbols, such as `→`, `✓` and `≤`. Another font draws them, and they look out of place. Write words ("to", "yes", "at most"), or draw an `arrow` element. Bullets (`•`), dashes, `×`, `€` and `%` are in every family.
 
 ## Shapes
 
@@ -57,23 +57,12 @@ Excalidraw's own colors, as stroke and fill pairs. A shape takes the stroke for 
 
 Give each color one meaning and keep it for the whole deck. One accent color plus green and red for comparisons is enough for most talks.
 
-Present follows the web UI's theme, and `drawing.render` and `drawing.export` take `theme: "dark"`. The dark theme inverts the colors as Excalidraw's dark mode does: dark text turns light and pastel fills turn deep. A shape filled with `#1e1e1e` becomes a bright block, and white text on a dark fill turns dark on light. The pairs above read in both themes. Check the deck once with `drawing.render(path, { theme: "dark" })`.
+`drawing.render` and `drawing.export` take `theme: "dark"`, which inverts the colors as Excalidraw's dark mode does: dark text turns light and pastel fills turn deep. A shape filled with `#1e1e1e` becomes a bright block, and white text on a dark fill turns dark on light. The pairs above read in both themes. Check the deck once with `drawing.render(path, { theme: "dark" })`.
 
 ## Spacing and alignment
 
-- Keep 80 px clear on every side, and start text at x 120. Only background bands and full-bleed shapes may touch the edge.
-- Put the title at the same place on every slide: x 120, y 100.
+- Keep the margins, the title's place and the source line from the skill's rules of thumb on every slide. Only background bands and full-bleed shapes may touch the edge.
 - Line elements up on shared edges: one left edge for bullets (x 160), one top edge for a row of boxes. Use multiples of 20 for positions and sizes.
-- Space bullets about 2.5 times their font size apart: 120 px at 48 px, 100 px at 40 px.
+- Space lines of a list about 2.5 times their font size apart: 120 px at 48 px, 100 px at 40 px.
 - Leave at least 60 px between boxes in a diagram, so the arrows between them have room for a head.
 - Center a lone figure, quote or number on x 960 with `textAlign: "center"`.
-
-## Content
-
-- One idea per slide. When a slide needs a second idea, it needs a second slide.
-- The title states the takeaway as a short sentence: "Every page waits on the same query" rather than "Database load".
-- At most six lines of text and about 40 words. `drawing.slides` reports more than 80 words.
-- At most six boxes in a diagram and five bullets in a list.
-- Numbers carry units and a comparison: "1.8 s at peak, target 0.5 s".
-- What you will say goes in `notes`, never on the slide. See `slide-decks/notes-and-steps`.
-- Cite a source in a 24 px footer at y 950 when a slide shows data or a quote.

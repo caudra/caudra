@@ -3,9 +3,9 @@
 
 use caudra_typst::{SKILL, SKILL_GUIDES, SKILL_PAGES};
 
-#[cfg(test)]
-use self::snippets::fenced_blocks;
 use crate::tools::native::skill::BuiltinSkill;
+#[cfg(test)]
+use crate::tools::native::skill::snippets::fenced_blocks;
 
 const FALLBACK_NAME: &str = "typst";
 /// The fence of a block that imports a Typst Universe package. It compiles only once the package
@@ -45,92 +45,6 @@ pub(crate) fn page_package_blocks() -> Vec<String> {
         .collect()
 }
 
-/// What the tests of a builtin skill read from its Markdown: fenced blocks, and the calls to a
-/// `code` module the text names.
-#[cfg(test)]
-pub(crate) mod snippets {
-    const CLOSING_FENCE: &str = "```";
-    /// Characters that, right before `pdf.` or `typst.`, make it part of a file name or a word
-    /// rather than a call, as in `report.pdf` or `"pdf"`.
-    const NOT_A_CALL_BEFORE: &str = "._-/\"";
-    const OPEN_CALL: char = '(';
-    const CLOSE_CALL: char = ')';
-    const OPEN_OBJECT: char = '{';
-    const CLOSE_OBJECT: char = '}';
-    const QUOTES: &str = "\"'";
-    const KEY_END: char = ':';
-
-    /// The fenced blocks of `text` that open with one of `fences`, each a document on its own.
-    pub(crate) fn fenced_blocks(text: &str, fences: &[&str]) -> Vec<String> {
-        let mut blocks = Vec::new();
-        let mut open: Option<Vec<&str>> = None;
-        for line in text.lines() {
-            match open.as_mut() {
-                Some(lines) if line.trim_end() == CLOSING_FENCE => {
-                    blocks.push(lines.join("\n"));
-                    open = None;
-                }
-                Some(lines) => lines.push(line),
-                None if fences.contains(&line.trim_end()) => open = Some(Vec::new()),
-                None => {}
-            }
-        }
-        blocks
-    }
-
-    /// Each `<module>.<member>` that `text` names, with the keys of the options object a call to it
-    /// passes: `pdf.text(path, { pages: 1, blocks: true })` gives `("text", ["pages", "blocks"])`.
-    pub(crate) fn calls<'a>(text: &'a str, module: &str) -> Vec<(&'a str, Vec<&'a str>)> {
-        let prefix = format!("{module}.");
-        text.match_indices(&prefix)
-            .filter(|(at, _)| {
-                text[..*at].chars().next_back().is_none_or(|before| {
-                    !before.is_alphanumeric() && !NOT_A_CALL_BEFORE.contains(before)
-                })
-            })
-            .map(|(at, _)| {
-                let rest = &text[at + prefix.len()..];
-                let end = rest
-                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .unwrap_or(rest.len());
-                let keys = rest[end..]
-                    .strip_prefix(OPEN_CALL)
-                    .map(option_keys)
-                    .unwrap_or_default();
-                (&rest[..end], keys)
-            })
-            .collect()
-    }
-
-    /// The keys of the objects passed directly in the arguments that open `arguments`, up to the
-    /// parenthesis that closes the call.
-    fn option_keys(arguments: &str) -> Vec<&str> {
-        let (mut parentheses, mut braces, mut quote) = (1, 0, None);
-        let mut keys = Vec::new();
-        for (at, c) in arguments.char_indices() {
-            match (quote, c) {
-                (Some(open), _) if c == open => quote = None,
-                (Some(_), _) => {}
-                (None, _) if QUOTES.contains(c) => quote = Some(c),
-                (None, OPEN_CALL) => parentheses += 1,
-                (None, CLOSE_CALL) if parentheses == 1 => break,
-                (None, CLOSE_CALL) => parentheses -= 1,
-                (None, OPEN_OBJECT) => braces += 1,
-                (None, CLOSE_OBJECT) => braces -= 1,
-                (None, KEY_END) if parentheses == 1 && braces == 1 => {
-                    let before = arguments[..at].trim_end();
-                    let start = before
-                        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                        .map_or(0, |found| found + 1);
-                    keys.push(&before[start..]);
-                }
-                (None, _) => {}
-            }
-        }
-        keys
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -141,11 +55,11 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::snippets::calls;
     use super::*;
     use crate::code::module::ModuleDoc;
     use crate::code::names::{PDF_MODULE, TYPST_MODULE};
     use crate::code::tool_module::{PDF_DOC, TYPST_DOC};
+    use crate::tools::native::skill::snippets::calls;
     use crate::tools::native::skill::{PAGE_PREFIX, SkillServe};
 
     const SKILL_FILE: &str = "SKILL.md";

@@ -8,15 +8,13 @@ All coordinates count from the slide's top left on a 1920 by 1080 canvas:
 |---|---|
 | Title | text at x 120, y 100, 72 px |
 | Content | x 120 to 1800, y 260 to 900 |
-| Footer (source, page note) | y 940 to 990, 24 px |
-| Margin kept clear | 80 px on every side, 120 px left and right for text |
+| Source line | text at x 120, y 950, 24 px |
+| Margin for text | 120 px left and right, 80 px top and bottom. Shapes may run to the edge |
 
 Things that hold for every layout:
 
-- A `text` element never wraps. Break long lines yourself with `\n`, or put the text in a shape's `label`, which wraps to the shape's width.
 - `x` and `y` of a text are where its alignment point goes. With `textAlign: "center"`, `x` is the middle of the line, and with `verticalAlign: "middle"`, `y` is the middle of the block. Centering a text on the slide is `x: 960` with `textAlign: "center"`.
 - Text takes its color from `strokeColor`.
-- Text and labels on a slide default to 32 px. Give `fontSize` for anything else.
 - `step` on an element makes it show from that step. A label shows with its shape. See `slide-decks/notes-and-steps`.
 
 ## Title
@@ -29,7 +27,7 @@ await drawing.create("talks/layout-title.excalidraw", { elements: [
     { type: "text", x: 960, y: 420, text: "Why we cache", fontSize: 96, textAlign: "center", verticalAlign: "middle" },
     { type: "line", x: 760, y: 510, points: [[0, 0], [400, 0]], strokeColor: "#1971c2", strokeWidth: 4 },
     { type: "text", x: 960, y: 590, text: "Faster pages without new servers", fontSize: 40, textAlign: "center", verticalAlign: "middle", strokeColor: "#343a40" },
-    { type: "text", x: 960, y: 900, text: "Ada Lovelace · Platform team · March 2026", fontSize: 28, textAlign: "center", verticalAlign: "middle", strokeColor: "#343a40" },
+    { type: "text", x: 960, y: 960, text: "Ada Lovelace · Platform team · March 2026", fontSize: 28, textAlign: "center", verticalAlign: "middle", strokeColor: "#343a40" },
   ] },
 ] });
 ```
@@ -74,19 +72,16 @@ One multi-line text (`"• a\n• b\n• c"`) also passes the checks, but its bu
 Two sides of one question: before and after, option A and option B, problem and fix. A card behind each column groups it. The right column shows on step 1.
 
 ```js
+const column = (x, heading, lines, strokeColor, backgroundColor, extra = {}) => [
+  { type: "rectangle", x, y: 260, width: 800, height: 480, strokeColor, backgroundColor, ...extra },
+  { type: "text", x: x + 60, y: 300, text: heading, fontSize: 48, strokeColor, ...extra },
+  ...lines.map((text, index) => ({ type: "text", x: x + 60, y: 410 + 100 * index, text: `• ${text}`, fontSize: 40, ...extra })),
+];
 await drawing.create("talks/layout-columns.excalidraw", { elements: [
   { type: "slide", name: "1 Two ways to make reads fast", notes: "Both options make reads faster. [step] The cache costs far less and ships this sprint.", elements: [
     { type: "text", x: 120, y: 100, text: "Two ways to make reads fast", fontSize: 72 },
-    { type: "rectangle", x: 120, y: 260, width: 800, height: 480, strokeColor: "#e03131", backgroundColor: "#ffc9c9" },
-    { type: "text", x: 180, y: 300, text: "Bigger database", fontSize: 48, strokeColor: "#e03131" },
-    { type: "text", x: 180, y: 410, text: "• $4,000 more each month", fontSize: 40 },
-    { type: "text", x: 180, y: 510, text: "• Two weeks to migrate", fontSize: 40 },
-    { type: "text", x: 180, y: 610, text: "• Every query a bit faster", fontSize: 40 },
-    { type: "rectangle", x: 1000, y: 260, width: 800, height: 480, strokeColor: "#2f9e44", backgroundColor: "#b2f2bb", step: 1 },
-    { type: "text", x: 1060, y: 300, text: "Read cache", fontSize: 48, strokeColor: "#2f9e44", step: 1 },
-    { type: "text", x: 1060, y: 410, text: "• $300 more each month", fontSize: 40, step: 1 },
-    { type: "text", x: 1060, y: 510, text: "• Ships this sprint", fontSize: 40, step: 1 },
-    { type: "text", x: 1060, y: 610, text: "• Hot pages 10x faster", fontSize: 40, step: 1 },
+    ...column(120, "Bigger database", ["$4,000 more each month", "Two weeks to migrate", "Every query a bit faster"], "#e03131", "#ffc9c9"),
+    ...column(1000, "Read cache", ["$300 more each month", "Ships this sprint", "Hot pages 10x faster"], "#2f9e44", "#b2f2bb", { step: 1 }),
   ] },
 ] });
 ```
@@ -147,57 +142,45 @@ await drawing.create("talks/layout-number.excalidraw", { elements: [
 Dates or phases from left to right. A line, one dot per milestone, the date above and what happens below. Four milestones fit comfortably and six at most. Each milestone here shows on a step of its own.
 
 ```js
+const milestone = (x, week, text, step, color = "#1971c2") => [
+  { type: "ellipse", x: x - 20, y: 540, width: 40, height: 40, strokeColor: color, backgroundColor: color, step },
+  { type: "text", x, y: 500, text: week, fontSize: 40, textAlign: "center", verticalAlign: "bottom", step },
+  { type: "text", x, y: 620, text, fontSize: 32, textAlign: "center", step },
+];
 await drawing.create("talks/layout-timeline.excalidraw", { elements: [
   { type: "slide", name: "1 Rollout plan", notes: "Walk through the four weeks. [step] Week one adds the cache to one page. [step] Week two measures it. [step] Week three covers every product page. [step] Week four turns on invalidation from writes.", elements: [
     { type: "text", x: 120, y: 100, text: "Rollout plan", fontSize: 72 },
     { type: "line", x: 160, y: 560, points: [[0, 0], [1600, 0]], strokeColor: "#868e96", strokeWidth: 4 },
-    { type: "ellipse", x: 240, y: 540, width: 40, height: 40, strokeColor: "#1971c2", backgroundColor: "#1971c2", step: 1 },
-    { type: "text", x: 260, y: 500, text: "Week 1", fontSize: 40, textAlign: "center", verticalAlign: "bottom", step: 1 },
-    { type: "text", x: 260, y: 620, text: "One page\ncached", fontSize: 32, textAlign: "center", step: 1 },
-    { type: "ellipse", x: 673, y: 540, width: 40, height: 40, strokeColor: "#1971c2", backgroundColor: "#1971c2", step: 2 },
-    { type: "text", x: 693, y: 500, text: "Week 2", fontSize: 40, textAlign: "center", verticalAlign: "bottom", step: 2 },
-    { type: "text", x: 693, y: 620, text: "Measure\nhit rate", fontSize: 32, textAlign: "center", step: 2 },
-    { type: "ellipse", x: 1107, y: 540, width: 40, height: 40, strokeColor: "#1971c2", backgroundColor: "#1971c2", step: 3 },
-    { type: "text", x: 1127, y: 500, text: "Week 3", fontSize: 40, textAlign: "center", verticalAlign: "bottom", step: 3 },
-    { type: "text", x: 1127, y: 620, text: "All product\npages", fontSize: 32, textAlign: "center", step: 3 },
-    { type: "ellipse", x: 1540, y: 540, width: 40, height: 40, strokeColor: "#2f9e44", backgroundColor: "#2f9e44", step: 4 },
-    { type: "text", x: 1560, y: 500, text: "Week 4", fontSize: 40, textAlign: "center", verticalAlign: "bottom", step: 4 },
-    { type: "text", x: 1560, y: 620, text: "Invalidate\non write", fontSize: 32, textAlign: "center", step: 4 },
+    ...milestone(260, "Week 1", "One page\ncached", 1),
+    ...milestone(693, "Week 2", "Measure\nhit rate", 2),
+    ...milestone(1127, "Week 3", "All product\npages", 3),
+    ...milestone(1560, "Week 4", "Invalidate\non write", 4, "#2f9e44"),
   ] },
 ] });
 ```
 
-Spread the milestones evenly: with n of them between x 260 and 1560, each is `1300 / (n - 1)` px from the last. Keep each description to two lines of about 12 characters.
+With n milestones between x 260 and 1560, each is `1300 / (n - 1)` px from the last. Keep each description to two lines of about 12 characters.
 
 ## Comparison grid
 
 A table-like grid for options against criteria. Each cell is a rectangle with a `label`, which wraps and centers its text. `roughness: 0` keeps the grid lines straight. Mark the better answer in each row with the green pair, and keep cells to a few words.
 
 ```js
-const cell = (id, x, y, width, text, colors = {}) => ({ type: "rectangle", id, x, y, width, height: 100, roughness: 0, strokeColor: "#868e96", backgroundColor: "#ffffff", ...colors, label: { text, fontSize: 36, strokeColor: "#1e1e1e" } });
+const cell = (x, y, width, text, colors = {}) => ({ type: "rectangle", x, y, width, height: 90, roughness: 0, strokeColor: "#868e96", backgroundColor: "#ffffff", ...colors, label: { text, fontSize: 36, strokeColor: "#1e1e1e" } });
+const row = (y, texts, colors) => texts.map((text, column) => cell([120, 700, 1260][column], y, column ? 540 : 560, text, colors[column]));
 const header = { strokeColor: "#1971c2", backgroundColor: "#a5d8ff" };
 const better = { strokeColor: "#2f9e44", backgroundColor: "#b2f2bb" };
 await drawing.create("talks/layout-grid.excalidraw", { elements: [
   { type: "slide", name: "1 Caching beats a bigger database", notes: "Read the rows from top to bottom. [step] Then give the verdict.", elements: [
     { type: "text", x: 120, y: 100, text: "Caching beats a bigger database", fontSize: 72 },
-    cell("h0", 120, 260, 560, ""),
-    cell("h1", 700, 260, 540, "Bigger database", header),
-    cell("h2", 1260, 260, 540, "Read cache", header),
-    cell("r1", 120, 380, 560, "Monthly cost"),
-    cell("r1a", 700, 380, 540, "+$4,000"),
-    cell("r1b", 1260, 380, 540, "+$300", better),
-    cell("r2", 120, 500, 560, "Time to ship"),
-    cell("r2a", 700, 500, 540, "Two weeks"),
-    cell("r2b", 1260, 500, 540, "This sprint", better),
-    cell("r3", 120, 620, 560, "Hot page p95"),
-    cell("r3a", 700, 620, 540, "1.2 s"),
-    cell("r3b", 1260, 620, 540, "0.2 s", better),
-    cell("r4", 120, 740, 560, "Stale data risk"),
-    cell("r4a", 700, 740, 540, "None", better),
-    cell("r4b", 1260, 740, 540, "Up to 60 s"),
-    { type: "text", x: 960, y: 900, text: "Cache first, and revisit the database in Q3", fontSize: 40, textAlign: "center", verticalAlign: "middle", strokeColor: "#2f9e44", step: 1 },
+    ...row(260, ["", "Bigger database", "Read cache"], [{}, header, header]),
+    ...row(370, ["Monthly cost", "+$4,000", "+$300"], [{}, {}, better]),
+    ...row(480, ["Time to ship", "Two weeks", "This sprint"], [{}, {}, better]),
+    ...row(590, ["Hot page p95", "1.2 s", "0.2 s"], [{}, {}, better]),
+    ...row(700, ["Stale data risk", "None", "Up to 60 s"], [{}, better]),
+    { type: "text", x: 960, y: 880, text: "Cache first, and revisit the database in Q3", fontSize: 40, textAlign: "center", verticalAlign: "middle", strokeColor: "#2f9e44", step: 1 },
   ] },
 ] });
 ```
 
-A helper function such as `cell` keeps a grid short and every cell the same. A label with empty text adds no label, so the top-left cell stays blank.
+Functions such as `cell`, `row` and `milestone` keep a slide short and its parts alike. A label with empty text adds no label, so the top-left cell stays blank.

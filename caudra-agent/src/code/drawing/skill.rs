@@ -24,6 +24,7 @@ pub fn slide_decks_skill() -> BuiltinSkill {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -34,7 +35,6 @@ mod tests {
     use caudra_storage::tool_outputs::ToolOutputStore;
     use serde_json::Value;
     use tempfile::TempDir;
-    use test_case::test_case;
 
     use super::*;
     use crate::code::drawing::{EXCALIDRAW_EXTENSION, Scene};
@@ -44,9 +44,9 @@ mod tests {
     use crate::code::output::CodeOutcome;
     use crate::code::runner::install;
     use crate::code::tool_module::DRAWING_DOC;
-    use crate::code::typst::skill::snippets::{calls, fenced_blocks};
     use crate::permissions::PermissionMode;
     use crate::tools::ToolContext;
+    use crate::tools::native::skill::snippets::{calls, every_block, fenced_blocks};
     use crate::tools::native::skill::{PAGE_PREFIX, SkillServe};
     use crate::tools::test_support::stub_ctx_in;
 
@@ -58,23 +58,16 @@ mod tests {
     const HEADING: &str = "# Slides";
     const ADDRESS_START: &str = "`slide-decks/";
     const NOT_A_PAGE: &str = "/not-a-page";
+    const LISTED: &str = "when the skill list has it";
     const LAYOUTS_ADDRESS: &str = "`slide-decks/layouts`";
     const DEADLINE: Duration = Duration::from_secs(120);
     const ARROW: &str = "arrow";
     const BINDINGS: [&str; 2] = ["startBinding", "endBinding"];
     /// The members whose objects are elements or fields to change, not options.
     const DATA_MEMBERS: [&str; 2] = ["add", "update"];
-    const NO_BLOCKS: &str = "holds no block to run";
+    const NO_BLOCKS: &str = "the skill holds no block to run";
     const NO_DRAWINGS: &str = "made no drawing";
     const NO_CALLS: &str = "names no `drawing` call, so the drift check checks nothing";
-
-    fn page(name: &str) -> &'static str {
-        PAGES
-            .iter()
-            .find(|(page, _)| *page == name)
-            .map(|(_, text)| *text)
-            .unwrap()
-    }
 
     fn every_text() -> impl Iterator<Item = (&'static str, &'static str)> {
         [(SKILL_FILE, SKILL)]
@@ -142,32 +135,39 @@ mod tests {
         found
     }
 
-    /// Runs the runnable blocks of `text` in order in one project through the `code` tool, then
-    /// checks every drawing they made as `drawing.slides` does.
-    #[test_case(SKILL_FILE, SKILL ; "skill")]
-    #[test_case("pages/layouts.md", page("layouts") ; "layouts")]
-    #[test_case("pages/notes-and-steps.md", page("notes-and-steps") ; "notes_and_steps")]
-    #[test_case("pages/from-doc.md", page("from-doc") ; "from_doc")]
-    #[test_case("pages/example.md", page("example") ; "example")]
-    fn every_runnable_block_builds_decks_without_issues(file: &str, text: &str) {
-        let blocks = fenced_blocks(text, &[RUNNABLE_FENCE]);
-        assert!(!blocks.is_empty(), "{file} {NO_BLOCKS}");
-        let (dir, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let root = dir.path().canonicalize().unwrap();
-        let ctx = project(&root, state.path());
-        let mut failed: Vec<String> = blocks
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, block)| {
+    /// Runs the runnable blocks of each file in order in one project through the `code` tool, and
+    /// after each block checks every drawing as `drawing.slides` does.
+    #[test]
+    fn every_runnable_block_builds_decks_without_issues() {
+        let mut ran = 0;
+        let mut failed = BTreeSet::new();
+        for (file, text) in every_text() {
+            let blocks = fenced_blocks(text, &[RUNNABLE_FENCE]);
+            if blocks.is_empty() {
+                continue;
+            }
+            let (dir, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let root = dir.path().canonicalize().unwrap();
+            let ctx = project(&root, state.path());
+            for (index, block) in blocks.into_iter().enumerate() {
+                ran += 1;
                 let output = smol::block_on(gateway::run(&ctx, block, false, DEADLINE));
-                (output.outcome != CodeOutcome::Completed)
-                    .then(|| format!("{file} block {index}: {:?}", output.outcome))
-            })
-            .collect();
-        let made = drawings(&root);
-        assert!(!made.is_empty(), "{file} {NO_DRAWINGS}");
-        failed.extend(made.iter().flat_map(|path| problems(path)));
-        assert!(failed.is_empty(), "{}", failed.join("\n"));
+                if output.outcome != CodeOutcome::Completed {
+                    failed.insert(format!("{file} block {index}: {:?}", output.outcome));
+                }
+                let made = drawings(&root);
+                if made.is_empty() {
+                    failed.insert(format!("{file} block {index} {NO_DRAWINGS}"));
+                }
+                failed.extend(made.iter().flat_map(|path| problems(path)));
+            }
+        }
+        assert!(ran > 0, "{NO_BLOCKS}");
+        assert!(
+            failed.is_empty(),
+            "{}",
+            failed.into_iter().collect::<Vec<_>>().join("\n")
+        );
     }
 
     /// Every `drawing` call the skill shows, runnable or not, is a member of the module, and every
@@ -197,26 +197,28 @@ mod tests {
         assert!(unknown.is_empty(), "{unknown:?}");
     }
 
-    /// Every block is one the tests run or one they knowingly skip, so a mistyped fence cannot
-    /// hide an example from them.
+    /// Every block is one the tests run or one they knowingly skip, and every block closes, so a
+    /// mistyped fence cannot hide an example from them.
     #[test]
     fn every_block_is_runnable_or_a_fragment() {
         for (file, text) in every_text() {
-            let opened = text
-                .lines()
-                .filter(|line| line.starts_with(RUNNABLE_FENCE))
-                .count();
-            let known = fenced_blocks(text, &[RUNNABLE_FENCE, FRAGMENT_FENCE]).len();
-            assert_eq!(opened, known, "{file}");
+            let unknown: Vec<&str> = every_block(text)
+                .unwrap_or_else(|unclosed| panic!("{file}: {unclosed}"))
+                .into_iter()
+                .map(|(fence, _)| fence)
+                .filter(|fence| ![RUNNABLE_FENCE, FRAGMENT_FENCE].contains(fence))
+                .collect();
+            assert!(unknown.is_empty(), "{file}: {unknown:?}");
         }
     }
 
+    /// The skill can be off, so the page sends the agent to it only when the skill list has it.
     #[test]
-    fn the_help_page_names_the_skill() {
-        let named = format!("`{}` skill", slide_decks_skill().name);
+    fn the_help_page_names_the_skill_only_where_it_is_listed() {
+        let named = format!("`{}` skill {LISTED}", slide_decks_skill().name);
         assert!(
             DRAWING_DOC.page.contains(&named),
-            "the page must name {named}"
+            "the page must say {named}"
         );
     }
 

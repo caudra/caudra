@@ -110,7 +110,7 @@ Caudra's test suite compiles every Typst example in the skill and its pages with
 
 ### slide-decks
 
-It is on by default. It teaches the agent to build slide decks as Excalidraw drawings with the [`drawing` calls in `code`](/docs/code/#tools-reached-from-code): one frame per slide, speaker notes, steps that reveal parts of a slide, hidden backup slides, and the checks `drawing.slides` runs. Requests for slides, a presentation, a pitch deck or a talk bring it up. You show the deck with **Present** in the web UI, and its **Export** menu or `drawing.export` writes a PDF or PNGs. Its pages load as:
+It is on by default. It teaches the agent to build slide decks as Excalidraw drawings with the [`drawing` calls in `code`](/docs/code/#tools-reached-from-code): one frame per slide, speaker notes, steps that reveal parts of a slide, hidden backup slides, and the checks `drawing.slides` runs. Requests for slides, a presentation, a pitch deck or a keynote bring it up. You show the deck with **Present** in the web UI, and its **Export** menu or `drawing.export` writes a PDF or PNGs. Its pages load as:
 
 | Load | You get |
 |---|---|
