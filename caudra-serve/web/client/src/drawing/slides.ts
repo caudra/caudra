@@ -96,10 +96,11 @@ export function shownOnSlide(elements: readonly Fields[], slide: Slide): Fields[
     slideElements(elements, slide)
       .filter((element) => element.id === slide.id || element.frameId === slide.id || (!element.frameId && !element.containerId && !FRAMES.has(kindOf(element))))
       .map(({ id }) => id)
+      .filter((id) => typeof id === "string")
   )
   return elements.filter((element) => {
     const container = containerIdOf(element)
-    return !element.isDeleted && (shown.has(element.id) || (container !== null && shown.has(container)))
+    return !element.isDeleted && ((typeof element.id === "string" && shown.has(element.id)) || (container !== null && shown.has(container)))
   })
 }
 

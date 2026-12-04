@@ -143,8 +143,16 @@ export function drawn(element: Fields): boolean {
   return !element.isDeleted && !invisiblySmall(element) && !(kindOf(element) === TEXT && textOf(element) === "")
 }
 
+/** The points of a path that are pairs of finite numbers, skipping the rest as the `drawing` module
+ * does, so a malformed point never stops a slide from drawing. */
 export function pointsOf(element: Fields): readonly Point[] {
-  return Array.isArray(element.points) ? (element.points as Point[]) : []
+  if (!Array.isArray(element.points)) return []
+  const held: unknown[] = element.points
+  return (held.every(isPoint) ? held : held.filter(isPoint)) as Point[]
+}
+
+function isPoint(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 2 && value.every((coordinate) => typeof coordinate === "number" && Number.isFinite(coordinate))
 }
 
 /** The area restore gives `element`: sizes made positive, a sticky note grown to its least size,
