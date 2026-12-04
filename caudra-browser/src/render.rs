@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time;
 
 use crate::BrowserError;
-use crate::cdp::{Cdp, Event};
+use crate::cdp::{Cdp, CdpError, Event};
 use crate::tabs::Browser;
 
 /// The policy a `render.html` page runs under, here and in the web UI's frame: scripts in an
@@ -43,6 +43,8 @@ const SOCKS_SCHEME: &str = "socks5://";
 /// Takes back the loopback bypass Chromium adds to every proxy.
 const NO_IMPLICIT_BYPASS: &str = "<-loopback>";
 const DENY: &str = "deny";
+const CREATE_CONTEXT: &str = "Target.createBrowserContext";
+const DISPOSE_CONTEXT: &str = "Target.disposeBrowserContext";
 const THEME_VERSION: u32 = 1;
 const THEME_COLORS: [&str; 9] = [
     "background",
@@ -181,15 +183,9 @@ impl<'a> Throwaway<'a> {
             }),
             None => json!({}),
         };
-        let created = cdp
-            .call("Target.createBrowserContext", options, None)
-            .await?;
         let mut throwaway = Self {
             browser,
-            context: created["browserContextId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
+            context: created_context(cdp, options).await?,
             session: None,
         };
         browser.hide_context(&throwaway.context);
@@ -235,13 +231,43 @@ impl Drop for Throwaway<'_> {
         if let Some(session) = &self.session {
             cdp.unsubscribe(session);
         }
-        cdp.notify(
-            "Target.disposeBrowserContext",
-            json!({ "browserContextId": self.context }),
-            None,
-        );
+        dispose(cdp, &self.context);
         self.browser.retire_context(&self.context);
     }
+}
+
+/// A new browser context made with `options`, created by a task of its own, which disposes of the
+/// context itself when the caller stopped waiting for it: a caller dropped while Chromium made the
+/// context would leave it open.
+async fn created_context(cdp: &Arc<Cdp>, options: Value) -> Result<String, BrowserError> {
+    let (made, context) = oneshot::channel();
+    let creating = Arc::clone(cdp);
+    tokio::spawn(async move {
+        let created = creating
+            .call(CREATE_CONTEXT, options, None)
+            .await
+            .map(|created| {
+                created["browserContextId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+        if let Err(Ok(context)) = made.send(created) {
+            dispose(&creating, &context);
+        }
+    });
+    context
+        .await
+        .map_err(|_| BrowserError::Cdp(CdpError::Closed))?
+        .map_err(BrowserError::from)
+}
+
+fn dispose(cdp: &Cdp, context: &str) {
+    cdp.notify(
+        DISPOSE_CONTEXT,
+        json!({ "browserContextId": context }),
+        None,
+    );
 }
 
 /// A PNG of `page` drawn in `frame`, as `{ png, width, height }` with the PNG in base64.
@@ -397,6 +423,8 @@ mod tests {
 
     use super::*;
 
+    const CONTEXT: &str = "C1";
+
     #[test_case(None, None, Ok((DEFAULT_WIDTH, DEFAULT_HEIGHT)) ; "defaults")]
     #[test_case(Some(MIN_SIDE), Some(MAX_SIDE), Ok((MIN_SIDE, MAX_SIDE)) ; "at_the_bounds")]
     #[test_case(Some(MIN_SIDE - 1), None, Err(SIZE_REFUSED) ; "too_narrow")]
@@ -411,6 +439,21 @@ mod tests {
             frame.map(|frame| (frame.width, frame.height)),
             expected.map_err(str::to_owned)
         );
+    }
+
+    #[tokio::test]
+    async fn a_context_made_for_a_caller_that_stopped_waiting_is_disposed() {
+        let (cdp, mut sent) = Cdp::fake();
+        let request = tokio::select! {
+            _ = created_context(&cdp, json!({})) => panic!("Chromium answered no one"),
+            request = sent.recv() => request.unwrap(),
+        };
+        let request: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(request["method"], CREATE_CONTEXT);
+        cdp.receive(&json!({ "id": request["id"], "result": { "browserContextId": CONTEXT } }));
+        let disposed: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+        assert_eq!(disposed["method"], DISPOSE_CONTEXT);
+        assert_eq!(disposed["params"]["browserContextId"], CONTEXT);
     }
 
     #[test_case(Theme::Light, LIGHT_COLORS[0] ; "light")]

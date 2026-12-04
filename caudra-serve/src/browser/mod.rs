@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -26,6 +26,7 @@ use axum::{Extension, Json, Router};
 use caudra_agent::tools::native::browser;
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply};
+use caudra_browser::deck_export::MAX_ENCODED_DECK_BYTES;
 use caudra_browser::devtools::{FRONTEND_PAGE, NO_FRONTEND};
 use caudra_browser::ports::{self, ListeningPort};
 use caudra_browser::wire::{
@@ -38,7 +39,7 @@ use http::header::{
     CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::task;
 
@@ -59,8 +60,10 @@ pub use command::{
     use_browser_profile,
 };
 pub use reach::over_socket_reach;
+#[cfg(all(test, not(feature = "web-ui")))]
+pub(crate) use service::NO_PRINT_PAGE;
 use service::ServingError;
-pub(crate) use service::{BrowserState, Browsers, project_downloads};
+pub(crate) use service::{BrowserState, Browsers, ExportError, project_downloads};
 
 use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket};
 
@@ -101,10 +104,16 @@ const NO_TICKET: &str = "This download link has expired or was never issued";
 const NOT_A_PROJECT: &str = "the session's directory is in no project";
 pub(crate) const SERVED_ELSEWHERE: &str =
     "This machine's browser runs in `caudra serve`. Link that server to the hub to use it.";
-/// The largest agent call is `render.screenshot` of a page at the `render.html` limit. JSON
-/// escapes a control character to six bytes; the rest of the call fits in the headroom.
-const AGENT_BODY_LIMIT: usize = 6 * MAX_HTML_BYTES + AGENT_CALL_HEADROOM;
+/// The largest agent call is `render.screenshot` of a page at the `render.html` limit, where JSON
+/// escapes a control character to six bytes, or a drawing export of the largest deck in base64,
+/// whichever is larger; the rest of the call fits in the headroom.
+const AGENT_BODY_LIMIT: usize =
+    larger(6 * MAX_HTML_BYTES, MAX_ENCODED_DECK_BYTES) + AGENT_CALL_HEADROOM;
 const AGENT_CALL_HEADROOM: usize = 64 * 1024;
+
+const fn larger(one: usize, other: usize) -> usize {
+    if one > other { one } else { other }
+}
 
 #[derive(Debug)]
 pub(crate) struct ApiError {
@@ -463,21 +472,42 @@ async fn listening(uri: Uri, headers: HeaderMap) -> Json<Vec<ListeningPort>> {
 /// One agent call from a terminal's session.
 /// Holds its connection past the connection's own lifetime: a call launches the browser or
 /// waits on a page, which takes seconds, longer still on a busy machine.
+/// The body is read as its version first, so a caller on another protocol hears which one this
+/// server speaks even when its call names a request this server does not know.
 async fn agent(
     State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
-    Json(call): Json<AgentCall>,
-) -> Json<AgentReply> {
+    body: Bytes,
+) -> Response {
     let _hold = lifetime.hold(AGENT_CALL_TIMEOUT);
-    Json(answer(state.projects.browsers(), call).await)
+    let call = match serde_json::from_slice::<Versioned>(&body) {
+        Ok(Versioned { version }) if version != AGENT_PROTOCOL_VERSION => {
+            return Json(other_protocol(version)).into_response();
+        }
+        Ok(_) => serde_json::from_slice::<AgentCall>(&body),
+        Err(error) => Err(error),
+    };
+    match call {
+        Ok(call) => Json(answer(state.projects.browsers(), call).await).into_response(),
+        Err(error) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, error).into_response(),
+    }
+}
+
+/// The part of an [`AgentCall`] every protocol version shares.
+#[derive(Deserialize)]
+struct Versioned {
+    version: u32,
+}
+
+fn other_protocol(version: u32) -> AgentReply {
+    AgentReply::Error(format!(
+        "this server speaks browser protocol {AGENT_PROTOCOL_VERSION}, the caller {version}; run the same Caudra version in both"
+    ))
 }
 
 async fn answer(browsers: Arc<Browsers>, call: AgentCall) -> AgentReply {
     if call.version != AGENT_PROTOCOL_VERSION {
-        return AgentReply::Error(format!(
-            "this server speaks browser protocol {AGENT_PROTOCOL_VERSION}, the caller {}; run the same Caudra version in both",
-            call.version
-        ));
+        return other_protocol(call.version);
     }
     let directory: PathBuf = call.directory;
     let Ok(Some(project)) = task::spawn_blocking(move || project_id(&directory)).await else {

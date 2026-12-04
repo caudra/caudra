@@ -22,7 +22,7 @@ Project skills work the same way at each level of the walk from the session's di
 
 The `.claude`, `.opencode` and `.agents` directories are there so skills you already wrote for other agents keep working. Once you make a `.caudra/skills/` next to them, they stop being read. An empty `~/.config/caudra/skills/` counts as existing, so it switches the compatibility directories off. Delete it if you want them back.
 
-A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `caudra-automation-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
+A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-automation-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
 
 Run `caudra skills --dirs` or `/skills` to see every candidate directory and which one won.
 
@@ -107,6 +107,21 @@ It is on by default. It teaches the agent to write [Typst](https://typst.app) 0.
 | `typst/from-pdf` | how to [rebuild a PDF as Typst](/docs/documents/#rebuild-a-pdf-as-typst), checked against the original with `pdf.diff` |
 
 Caudra's test suite compiles every Typst example in the skill and its pages with the built-in fonts, and fails on any error or warning.
+
+### slide-decks
+
+It is on by default. It teaches the agent to build slide decks as Excalidraw drawings with the [`drawing` calls in `code`](/docs/code/#tools-reached-from-code): one frame per slide, speaker notes, steps that reveal parts of a slide, hidden backup slides, and the checks `drawing.slides` runs. Requests for slides, a presentation, a pitch deck or a keynote bring it up. You show the deck with [**Present**](/docs/presentations/#present) in the web UI, and its **Export** menu or `drawing.export` writes a PDF or PNGs. Its pages load as:
+
+| Load | You get |
+|---|---|
+| `slide-decks` | the workflow, a short deck, and what each feature needs |
+| `slide-decks/layouts` | nine slide layouts: title, section, bullets, two columns, diagram, quote, big number, timeline, comparison grid |
+| `slide-decks/style` | type sizes, fonts, colors that read in the light and dark themes, spacing |
+| `slide-decks/notes-and-steps` | speaker notes, steps, hidden slides, transitions, and the fix for each issue `drawing.slides` reports |
+| `slide-decks/export` | looking at slides with `drawing.render`, and writing a PDF, a handout or PNGs |
+| `slide-decks/from-doc`, `slide-decks/example` | a deck built from a document, and a whole six-slide talk |
+
+Caudra's test suite runs every complete example in the skill through the `drawing` calls and fails when `drawing.slides` reports an issue or an arrow is left unbound. The `typst` skill keeps its own slide template, `typst/slides`, for when you ask for Typst.
 
 ### caudra-automation-dev
 
@@ -268,7 +283,8 @@ knowledge_work = false
 mattpocock = true
 plugin_dev = true
 pstack = true
+slide_decks = true
 typst = false
 ```
 
-`automation_dev` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `typst = false` removes the skill, and the `typst` calls in `code` keep working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.
+`automation_dev` and `plugin_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `typst = false` removes the skill, and the `typst` calls in `code` keep working. `slide_decks = false` removes the `slide-decks` skill, and the `drawing` calls keep working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `docs`, `typst`, `slide_decks`, `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.

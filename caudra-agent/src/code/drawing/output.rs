@@ -26,15 +26,17 @@ pub enum DrawingAction {
     Add,
     Update,
     Delete,
+    Slides,
 }
 
 impl DrawingAction {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Create,
         Self::Read,
         Self::Add,
         Self::Update,
         Self::Delete,
+        Self::Slides,
     ];
 
     pub fn name(self) -> &'static str {
@@ -44,6 +46,7 @@ impl DrawingAction {
             Self::Add => "add",
             Self::Update => "update",
             Self::Delete => "delete",
+            Self::Slides => "slides",
         }
     }
 
@@ -53,7 +56,7 @@ impl DrawingAction {
 
     /// Whether the call changes the drawing file.
     pub fn writes(self) -> bool {
-        self != Self::Read
+        !matches!(self, Self::Read | Self::Slides)
     }
 }
 
@@ -158,6 +161,7 @@ mod tests {
 
     #[test_case(DrawingAction::Add, true ; "add")]
     #[test_case(DrawingAction::Read, false ; "read")]
+    #[test_case(DrawingAction::Slides, false ; "slides")]
     fn only_reads_leave_the_file_alone(action: DrawingAction, writes: bool) {
         assert_eq!(action.writes(), writes);
         assert_eq!(DrawingAction::parse(action.name()), Some(action));

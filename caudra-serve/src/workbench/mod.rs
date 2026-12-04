@@ -4,6 +4,7 @@ mod compare;
 mod conflict;
 mod diffs;
 mod download;
+mod drawing;
 mod files;
 mod git;
 mod graphs;
@@ -67,6 +68,8 @@ pub(crate) const DOWNLOAD_PATH: &str = "/worktrees/{id}/download";
 pub(crate) const PUBLISH_PATH: &str = "/worktrees/{id}/git/publish";
 pub(crate) const TEMPLATES_PATH: &str = "/worktrees/{id}/change-request-templates";
 pub(crate) const OVERVIEW_PATH: &str = "/overview";
+/// Where a viewer asks for a drawing's slides as a PDF or PNGs.
+pub(crate) const DRAWING_EXPORT_PATH: &str = "/worktrees/{id}/drawing/export";
 /// Where a viewer sends `.xlsx` bytes it holds to have them in the engine's encoding.
 pub(crate) const SHEET_CONVERT_PATH: &str = "/sheet/convert";
 /// Where a viewer sends two PDFs it holds, such as the sides of a diff, to learn what changed.
@@ -497,6 +500,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
             post(files::create).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
         )
         .route("/worktrees/{id}/typst/new", post(typst::new_document))
+        .route(DRAWING_EXPORT_PATH, post(drawing::export))
         .route("/worktrees/{id}/graph/review", post(graphs::review))
         .route("/worktrees/{id}/rename", post(files::rename))
         .route("/worktrees/{id}/delete", post(files::delete))

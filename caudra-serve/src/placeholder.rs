@@ -1,6 +1,7 @@
 use axum::Router;
 use axum::response::Html;
 use axum::routing::get;
+use caudra_browser::deck_export::PrintAssets;
 use http::header::CONTENT_TYPE;
 
 const PAGE_PATH: &str = "/";
@@ -14,6 +15,11 @@ const CSS: &str = "text/css; charset=utf-8";
 
 /// A build without the web UI embeds no build to name.
 pub(crate) fn web_ui_build() -> Option<&'static str> {
+    None
+}
+
+/// A build without the web UI has no drawing print page to export decks with.
+pub(crate) fn print_assets() -> Option<PrintAssets> {
     None
 }
 
