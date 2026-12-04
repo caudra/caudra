@@ -511,6 +511,20 @@ impl HubAccountsStore {
             })
     }
 
+    /// Whether node `id` may be lent what the hub's MCP server `name` signs
+    /// in with in `tenure`, which no keyless assignment allows.
+    pub(crate) fn allows_mcp(&self, id: &str, tenure: &Locator, name: &str) -> bool {
+        self.mcp(id, Some(tenure))
+            .is_ok_and(|held| held.iter().any(|held| !held.keyless && held.name == name))
+    }
+
+    /// Whether node `id`'s assignments are still where they stood at
+    /// `generation`, as a save holds the lock this checks under.
+    pub(super) fn unmoved(&self, id: &str, generation: u64) -> bool {
+        let _writing = self.writing();
+        self.generation(id) == generation
+    }
+
     /// Whether node `id` may be lent `provider`'s `account` in `tenure`,
     /// which no keyless assignment allows.
     pub(crate) fn allows(&self, id: &str, tenure: &Locator, provider: &str, account: &str) -> bool {

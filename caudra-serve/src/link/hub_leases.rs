@@ -30,7 +30,7 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_providers::AgentError;
 use caudra_providers::accounts::hub::{
     CustomProvider, HubAccountKind, HubAssignment, HubCredentials, Lease, Lent, LentEndpoints,
-    LentMcp, define_hub_providers, names_own_provider,
+    LentMcp, LentMcpCredential, LentMcpRefusal, define_hub_providers, names_own_provider,
 };
 use caudra_providers::accounts::invalidate;
 use caudra_storage::accounts::{AccountName, StoredAccountHealth};
@@ -824,6 +824,9 @@ impl HubLeases {
     /// the account in. A refusal drops what the node held of the account,
     /// unless the hub was only busy.
     fn answered(&self, hub: &str, link: u64, request: &str, outcome: LeaseOutcome, now_ms: u64) {
+        let Some(outcome) = self.mcp_answered(hub, link, request, outcome, now_ms) else {
+            return;
+        };
         let tenure = match &outcome {
             LeaseOutcome::Granted { tenure, .. } => {
                 self.tenure(hub).filter(|current| current == tenure)
@@ -1418,6 +1421,15 @@ impl HubCredentials for HubLeases {
 
     fn lent_mcp(&self) -> LentMcp {
         self.lent_mcp_now()
+    }
+
+    fn lent_mcp_credential(
+        &self,
+        server: &str,
+        lend: &str,
+        rejected: Option<&LentMcpCredential>,
+    ) -> Result<LentMcpCredential, LentMcpRefusal> {
+        self.lent_mcp_credential_now(server, lend, rejected)
     }
 
     fn report_quota(
