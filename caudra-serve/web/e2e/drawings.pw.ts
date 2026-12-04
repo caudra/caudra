@@ -11,7 +11,7 @@ import { leftOutText, OTHER_BINDINGS, TOO_COMPLEX, UNACCEPTED, UNKNOWN_TYPES } f
 import type { WorkPart } from "../client/src/drawing/work"
 import { drawingBlock, selectionBlock } from "../client/src/drawing/selection"
 import { OFFERED_ITEM } from "../scripts/excalidraw-lockdown"
-import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, DRAW, DROP_REFUSED, EDIT_NOTES, KEEP_INK, EXPORT_HANDOUT, EXPORT_PDF, NOTES, PRESENT, PRESENTER, SAVE_NOTES, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, slidePosition, stepPosition, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
+import { ADD_SELECTION, ADD_SLIDE, ADD_TO_CHAT, COUNTDOWN_MINUTES, DRAW, DROP_REFUSED, EDIT_NOTES, KEEP_INK, EXPORT_HANDOUT, EXPORT_PDF, LEAVE_PRESENTING, NOTES, PRESENT, PRESENTER, REDO_INK, RIVAL_PRESENTER, SAVE_MY_NOTES, SAVE_NOTES, STEP_SCRUBBER, UNDO_INK, USE_THEIR_NOTES, IMAGE_REFUSED, IMAGE_TOO_HEAVY, IMAGE_UNREADABLE, imageTooLarge, readOnlyText, shownAsText, slidePosition, stepPosition, STORED_VERSION, UNFILED_IMAGE } from "../src/media/drawing-words"
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { CALL_CHANGES } from "../src/media/summary-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
@@ -1669,6 +1669,10 @@ const DECK_CAPTIONS = ["1 / 3 1 Intro", "2 / 3 2. Goals", "3 / 3 Appendix"]
 const ADDED_SLIDE = "What does this slide say?"
 /** How long a held pointer stays down to point the laser, past the hold that starts it. */
 const LASER_HELD_MS = 400
+/** Where the page keeps the slide each deck was last presented at, as `PLACES_KEY` in `present/memory.ts`. */
+const PLACES_KEY = "caudra-present-places"
+const OTHER_FILE = "agenda.md"
+const OTHER_TEXT = "# Agenda\n"
 
 test("Present shows a drawing's frames as slides in number order, moved by keys, taps and swipes, with a laser that leaves the file alone, and Add slide to chat adds the slide", async ({ page, context }, info) => {
   const { root, prompts, errors, external } = await drawFlow(page, context, info, "drawing-present")
@@ -1806,25 +1810,50 @@ test("Present reveals a slide's steps by key, keeps its slide and step in the ad
 })
 
 const INTRO_NOTES = "Say hello.[step]Point at the box."
-const TALK_DECK = STEPPED_DECK.map((element) => (element === INTRO ? { ...INTRO, customData: { slide: { notes: INTRO_NOTES } } } : element))
+/** The text of the stepped deck whose Intro holds `notes`. */
+function talkDeck(notes: string): string {
+  return drawingFile(STEPPED_DECK.map((element) => (element === INTRO ? { ...INTRO, customData: { slide: { notes } } } : element)))
+}
+const TALK_DECK = talkDeck(INTRO_NOTES)
 const NEW_NOTES = "Thank the hosts."
+const THEIR_NOTES = "Open with the demo."
+const OTHER_NOTES = "Skip the demo."
+const PRESENTER_PICTURE = '[data-testid="presenter"] [data-testid="slide-picture"]'
+const KEYS_SKIPPED = "the keys need a keyboard"
 
-test("Presenter opens a window for the audience that follows the presenter's keys, marks the notes for the step shown, and saves notes edited in place to the file", async ({ page, context }, info) => {
-  test.skip(info.project.name !== "desktop", "the keys need a keyboard")
-  const { root, errors } = await drawFlow(page, context, info, "drawing-presenter")
-  await writeFile(join(root, DECK_FILE), drawingFile(TALK_DECK))
-  const viewer = await openInFiles(page, DECK_FILE)
+/** The notes of Intro in the drawing file at `path`. */
+async function introNotes(path: string): Promise<string | undefined> {
+  const { elements } = JSON.parse(await readFile(path, "utf8")) as { elements: { id: string; customData?: { slide?: { notes?: string } } }[] }
+  return elements.find(({ id }) => id === INTRO.id)?.customData?.slide?.notes
+}
+
+/** Opens the deck at `path` in a Files tab, presents it, and turns the page into the presenter's
+ * view, which opens the audience's window. */
+async function presentTalk(page: Page, context: BrowserContext, path: string) {
+  const viewer = await openInFiles(page, path)
   await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
   const present = page.getByTestId("drawing-present")
   const opened = context.waitForEvent("page")
   await present.getByRole("button", { name: PRESENTER, exact: true }).click()
   const audience = await opened
+  const watched = audience.getByTestId("drawing-present")
   await expect(present).toHaveAttribute("data-role", "presenter")
+  await expect(watched).toHaveAttribute("data-role", "audience")
+  return { present, audience, watched }
+}
+
+test("Presenter opens a window for the audience that shows the slide alone and follows the presenter's keys, marks the notes for the step shown, saves notes edited in place to the file with the slide shown throughout, and closes the audience's window when the presenter leaves", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", KEYS_SKIPPED)
+  const { root, errors } = await drawFlow(page, context, info, "drawing-presenter")
+  const path = join(root, DECK_FILE)
+  await writeFile(path, TALK_DECK)
+  const { present, audience, watched } = await presentTalk(page, context, DECK_FILE)
   await expect.poll(() => new URL(page.url()).searchParams.get("role")).toBe("presenter")
   await expect.poll(() => new URL(audience.url()).searchParams.get("role")).toBe("audience")
-  const watched = audience.getByTestId("drawing-present")
-  await expect(watched).toHaveAttribute("data-role", "audience")
   await expect(watched.getByTestId("slide-caption")).toHaveText(DECK_CAPTIONS[0])
+  await expectDrawn(watched.getByTestId("slide-picture"))
+  for (const control of [LEAVE_PRESENTING, DRAW, ADD_SLIDE]) await expect(watched.getByRole("button", { name: control, exact: true }), "the audience's window shows no toolbar").toHaveCount(0)
+  await expect(watched.getByTestId("ink-bar")).toHaveCount(0)
 
   const segments = present.getByTestId("notes-segment")
   await expect(segments).toHaveCount(2)
@@ -1840,10 +1869,130 @@ test("Presenter opens a window for the audience that follows the presenter's key
 
   await present.getByRole("button", { name: EDIT_NOTES, exact: true }).click()
   await present.getByRole("textbox", { name: NOTES }).fill(NEW_NOTES)
+  await expectDrawn(page.locator(PRESENTER_PICTURE))
+  const blankFrames = await countBlankFrames(page)
   await present.getByRole("button", { name: SAVE_NOTES, exact: true }).click()
   await expect(present.getByRole("textbox", { name: NOTES })).toHaveCount(0)
-  await expect.poll(async () => (JSON.parse(await readFile(join(root, DECK_FILE), "utf8")) as { elements: { id: string; customData?: { slide?: { notes?: string } } }[] }).elements.find(({ id }) => id === INTRO.id)?.customData?.slide?.notes).toBe(NEW_NOTES)
+  await expect.poll(() => introNotes(path)).toBe(NEW_NOTES)
   await expect(present.getByTestId("slide-notes")).toContainText(NEW_NOTES)
+  await expectDrawn(page.locator(PRESENTER_PICTURE))
+  expect(await blankFrames(), "the slide stays in view while the file changes under it").toBe(0)
+
+  const closed = audience.waitForEvent("close")
+  await present.getByRole("button", { name: LEAVE_PRESENTING, exact: true }).click()
+  await expect(present).toHaveCount(0)
+  await closed
+  expect(errors).toEqual([])
+})
+
+/** Counts, from now on, the frames in which `page` shows no picture of the slide in the presenter's
+ * view, and answers how to read the count. */
+async function countBlankFrames(page: Page): Promise<() => Promise<number>> {
+  await page.evaluate((selector) => {
+    const counted = window as Window & { blankFrames?: number }
+    counted.blankFrames = 0
+    const look = () => {
+      if (document.querySelector(selector) === null) counted.blankFrames! += 1
+      requestAnimationFrame(look)
+    }
+    requestAnimationFrame(look)
+  }, PRESENTER_PICTURE)
+  return () => page.evaluate(() => (window as Window & { blankFrames?: number }).blankFrames!)
+}
+
+test("Presenter, pressed again, brings the audience's window forward rather than opening another, Page Down moves the talk from the step slider and the minutes field, and Escape in the audience's window only leaves full screen", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", KEYS_SKIPPED)
+  const { root, errors } = await drawFlow(page, context, info, "drawing-presenter-keys")
+  await writeFile(join(root, DECK_FILE), TALK_DECK)
+  const viewer = await openInFiles(page, DECK_FILE)
+  await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
+  const present = page.getByTestId("drawing-present")
+  await expectDrawn(present.getByTestId("slide-picture"))
+  const windows: Page[] = []
+  context.on("page", (opened) => windows.push(opened))
+  await page.keyboard.press("p")
+  await expect.poll(() => windows.length).toBe(1)
+  const audience = windows[0]!
+  const watched = audience.getByTestId("drawing-present")
+  await expect(watched).toHaveAttribute("data-role", "audience")
+  await expect(present).toHaveAttribute("data-role", "presenter")
+  await page.keyboard.press("p")
+
+  const scrubber = present.getByRole("slider", { name: STEP_SCRUBBER, exact: true })
+  await expect(scrubber).toHaveValue("0")
+  await scrubber.focus()
+  await page.keyboard.press("PageDown")
+  await expect(scrubber, "a clicker's Page Down moves the talk while the step slider has focus").toHaveValue("1")
+  await present.getByRole("spinbutton", { name: COUNTDOWN_MINUTES, exact: true }).focus()
+  await page.keyboard.press("PageDown")
+  await expect(present.getByTestId("talk-position"), "and while the minutes field has focus").toHaveText(slidePosition(1, DECK_CAPTIONS.length))
+  await expect(watched.getByTestId("slide-caption")).toHaveText(DECK_CAPTIONS[1])
+
+  const filling = () => audience.evaluate(() => document.fullscreenElement !== null)
+  await audience.keyboard.press("f")
+  await expect.poll(filling).toBe(true)
+  await audience.keyboard.press("Escape")
+  await expect.poll(filling).toBe(false)
+  await expect(watched, "Escape in the audience's window leaves the talk on").toHaveAttribute("data-role", "audience")
+  await expect(watched.getByTestId("slide-caption")).toHaveText(DECK_CAPTIONS[1])
+  await expect(present).toHaveAttribute("data-role", "presenter")
+  expect(windows, "Presenter brought the open audience's window forward").toHaveLength(1)
+  expect(errors).toEqual([])
+})
+
+test("a second presenter's window of a talk warns that another presents it, and the audience goes on following the first", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", KEYS_SKIPPED)
+  const { root, errors } = await drawFlow(page, context, info, "drawing-rival")
+  await writeFile(join(root, DECK_FILE), TALK_DECK)
+  const { present, watched } = await presentTalk(page, context, DECK_FILE)
+  await expect.poll(() => new URL(page.url()).searchParams.get("talk")).not.toBeNull()
+  const second = await context.newPage()
+  await second.goto(page.url())
+  const rival = second.getByTestId("drawing-present")
+  await expect(rival).toHaveAttribute("data-role", "presenter")
+  await expect(present.getByTestId("rival-presenter"), "the first presenter hears the second").toHaveText(RIVAL_PRESENTER)
+
+  await second.keyboard.press("End")
+  await expect(rival.getByTestId("talk-position")).toHaveText(slidePosition(2, DECK_CAPTIONS.length))
+  await expect.poll(() => new URL(second.url()).searchParams.get("slide"), "the second presenter told the talk where it went").toBe(String(DECK_CAPTIONS.length))
+  await page.keyboard.press("b")
+  await expect(watched.getByTestId("present-blank"), "the audience follows the first presenter").toHaveAttribute("data-blank", "black")
+  await expect(watched.getByTestId("slide-caption"), "and never the second").toHaveText(DECK_CAPTIONS[0])
+  await expect(rival.getByTestId("rival-presenter"), "the second presenter hears the first").toHaveText(RIVAL_PRESENTER)
+  expect(errors).toEqual([])
+})
+
+test("notes that change in the file while the presenter edits them wait for Use theirs, which shows them, or Save mine, which saves over them", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", KEYS_SKIPPED)
+  const { root, errors } = await drawFlow(page, context, info, "drawing-notes-moved")
+  const path = join(root, DECK_FILE)
+  await writeFile(path, TALK_DECK)
+  const { present } = await presentTalk(page, context, DECK_FILE)
+  const notes = present.getByTestId("slide-notes")
+  const moved = present.getByTestId("notes-moved")
+
+  await present.getByRole("button", { name: EDIT_NOTES, exact: true }).click()
+  await present.getByRole("textbox", { name: NOTES }).fill(NEW_NOTES)
+  await writeFile(path, talkDeck(THEIR_NOTES))
+  await present.getByRole("button", { name: SAVE_NOTES, exact: true }).click()
+  await expect(moved).toBeVisible()
+  expect(await introNotes(path), "the presenter's notes wait").toBe(THEIR_NOTES)
+  await moved.getByRole("button", { name: USE_THEIR_NOTES, exact: true }).click()
+  await expect(moved).toHaveCount(0)
+  await expect(present.getByRole("textbox", { name: NOTES })).toHaveCount(0)
+  await expect(notes).toContainText(THEIR_NOTES)
+  expect(await introNotes(path)).toBe(THEIR_NOTES)
+
+  await present.getByRole("button", { name: EDIT_NOTES, exact: true }).click()
+  await present.getByRole("textbox", { name: NOTES }).fill(NEW_NOTES)
+  await writeFile(path, talkDeck(OTHER_NOTES))
+  await present.getByRole("button", { name: SAVE_NOTES, exact: true }).click()
+  await expect(moved).toBeVisible()
+  await moved.getByRole("button", { name: SAVE_MY_NOTES, exact: true }).click()
+  await expect.poll(() => introNotes(path)).toBe(NEW_NOTES)
+  await expect(moved).toHaveCount(0)
+  await expect(present.getByRole("textbox", { name: NOTES })).toHaveCount(0)
+  await expect(notes).toContainText(NEW_NOTES)
   expect(errors).toEqual([])
 })
 
@@ -1860,7 +2009,7 @@ test("Draw inks over the slide without changing the file, the audience's window 
   test.skip(info.project.name !== "desktop", "the drag draws with a mouse")
   const { root, errors } = await drawFlow(page, context, info, "drawing-ink")
   const path = join(root, DECK_FILE)
-  const text = drawingFile(TALK_DECK)
+  const text = TALK_DECK
   await writeFile(path, text)
   const viewer = await openInFiles(page, DECK_FILE)
   await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
@@ -1883,6 +2032,12 @@ test("Draw inks over the slide without changing the file, the audience's window 
   await expect(watched.getByTestId("ink-stroke"), "the audience sees the presenter's ink").toHaveCount(1)
   await strokeOver(page, present.getByTestId("slide-picture"), [0.3, 0.8], [0.8, 0.8])
   await expect(watched.getByTestId("ink-stroke")).toHaveCount(2)
+  await expect(watched.getByTestId("ink-live"), "the audience ends the stroke once the presenter's ends").toHaveCount(0)
+  await present.getByRole("button", { name: UNDO_INK, exact: true }).click()
+  await expect(watched.getByTestId("ink-stroke")).toHaveCount(1)
+  await expect(watched.getByTestId("ink-live"), "undo takes the stroke off the audience's window too").toHaveCount(0)
+  await present.getByRole("button", { name: REDO_INK, exact: true }).click()
+  await expect(watched.getByTestId("ink-stroke")).toHaveCount(2)
 
   await present.getByRole("button", { name: KEEP_INK, exact: true }).click()
   await expect
@@ -1890,6 +2045,68 @@ test("Draw inks over the slide without changing the file, the audience's window 
     .toEqual([INTRO.id, INTRO.id])
   await expect(present.getByTestId("ink-stroke"), "the slide's picture shows the kept ink in place of the layer").toHaveCount(0)
   await expect(watched.getByTestId("ink-stroke")).toHaveCount(0)
+
+  const scrubber = present.getByRole("slider", { name: STEP_SCRUBBER, exact: true })
+  await page.keyboard.press("ArrowRight")
+  await expect(scrubber).toHaveValue("1")
+  await strokeOver(page, present.getByTestId("slide-picture"), [0.2, 0.5], [0.6, 0.5])
+  await expect(watched.getByTestId("ink-stroke")).toHaveCount(1)
+  await page.keyboard.press("ArrowLeft")
+  await expect(scrubber).toHaveValue("0")
+  await expect(present.getByTestId("ink-stroke"), "ink drawn at a step hides when the talk steps back before it").toHaveCount(0)
+  await expect(watched.getByTestId("ink-stroke")).toHaveCount(0)
+  await page.keyboard.press("ArrowRight")
+  await expect(present.getByTestId("ink-stroke"), "and shows again at its step").toHaveCount(1)
+  await expect(watched.getByTestId("ink-stroke")).toHaveCount(1)
+  expect(errors).toEqual([])
+})
+
+test("Present follows the address back and forward through the page's history, closes once the address stops presenting, and a link that presents a file whose tab is open brings that tab forward", async ({ page, context }, info) => {
+  test.skip(info.project.name !== "desktop", "a phone shows one tab at a time")
+  const { root, errors } = await drawFlow(page, context, info, "drawing-present-address", { files: { [OTHER_FILE]: OTHER_TEXT } })
+  await writeFile(join(root, DECK_FILE), drawingFile(DECK))
+  const viewer = await openInFiles(page, DECK_FILE)
+  const present = page.getByTestId("drawing-present")
+  const caption = present.getByTestId("slide-caption")
+  const push = (search: Record<string, string>) => page.evaluate((query) => history.pushState(null, "", `${location.pathname}?${new URLSearchParams(query)}`), search)
+  const addressed = () => Object.fromEntries(new URL(page.url()).searchParams)
+  /** Waits until Present shows the slide at `index` and has settled there, so no write of the place
+   * it left is still due when the page's history moves. */
+  const shown = async (index: number, message?: string) => {
+    await expect(caption, message).toHaveText(DECK_CAPTIONS[index]!)
+    await expect.poll(() => page.evaluate((key) => (JSON.parse(localStorage.getItem(key) ?? "[]") as { slide: number }[])[0]?.slide, PLACES_KEY)).toBe(index)
+  }
+  await push(addressed())
+  await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
+  await shown(0)
+  await expect.poll(addressed).toMatchObject({ file: DECK_FILE, present: "1", slide: "1" })
+
+  await push({ ...addressed(), slide: "2" })
+  await shown(1, "Present follows the place the address moves to")
+  await push({ ...addressed(), slide: "3" })
+  await shown(2)
+  await page.goBack()
+  await shown(1, "Back moves Present to the slide the entry names")
+  await page.goBack()
+  await shown(0)
+  await page.goForward()
+  await shown(1, "and Forward")
+  await page.goBack()
+  await shown(0)
+  await page.goBack()
+  await expect(present, "an entry that presents nothing closes Present").toHaveCount(0)
+
+  const tabs = page.getByTestId("file-tab")
+  const deckTab = tabs.and(page.locator(`[data-path="${DECK_FILE}"]`))
+  await deckTab.dblclick()
+  await expect(deckTab, "the deck's tab stays when another file opens").not.toHaveAttribute("data-preview")
+  await push({ file: OTHER_FILE })
+  await expect(tabs.and(page.locator(`[data-path="${OTHER_FILE}"]`))).toHaveAttribute("aria-selected", "true")
+  await expect(tabs).toHaveCount(2)
+  await push({ file: DECK_FILE, present: "1" })
+  await expect(caption).toHaveText(DECK_CAPTIONS[0])
+  await expect(deckTab, "a link that presents an open file brings its tab forward").toHaveAttribute("aria-selected", "true")
+  await expect(tabs, "rather than opening another").toHaveCount(2)
   expect(errors).toEqual([])
 })
 
