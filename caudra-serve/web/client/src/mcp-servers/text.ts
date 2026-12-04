@@ -106,7 +106,8 @@ const UNLENDABLE: Record<string, string> = {
   reference: "Its address reads a variable or a file, which never leaves this server. Write the address out in mcp.toml to lend it.",
   header_reference: "A header value reads a variable or a file, which never leaves this server. Write the value out in mcp.toml to lend it.",
   headers_and_oauth: "It sends headers and signs in with OAuth too. A server is lent with one or the other.",
-  invalid_definition: "Its timeout or header names are not ones a node takes.",
+  header_values: "A header value has a line break or a character HTTP cannot send, or the headers are too long to lend. Fix them in mcp.toml to lend it.",
+  invalid_definition: "Its timeout or header names are not ones a node takes. A lent server cannot set a header such as Host or Content-Length, or one the MCP transport sets itself.",
 }
 export const UNLENDABLE_FALLBACK = "Its name or address is not one a node takes: the address must be http or https with no user name, password, query, or fragment."
 export const unlendableText = (code: string | undefined, reason: string | undefined) => (code !== undefined && UNLENDABLE[code]) || reason || UNLENDABLE_FALLBACK
