@@ -10,7 +10,8 @@ import { useSnippetParser } from "#web/hooks/use-snippet-parser"
 import { usePanel, useReplaceSearch, useSearchHref } from "#web/router"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
 import { useAddToChat } from "#web/workbench/open"
-import { worktreeRef } from "@/center/model"
+import { keyOf as treeKeyOf, useWorktree } from "#web/workbench/use-worktree"
+import { worktreeKey, worktreeRef } from "@/center/model"
 import { linkable } from "@/chat/markdown-blocks"
 import { byteLength } from "@/composer/draft"
 import { readDrawing, type DrawingFile, type DrawingTarget } from "@/drawing/file"
@@ -174,8 +175,10 @@ export default function DrawingViewer({
   const deck = useMemo(() => file && deckOf(file.text), [file])
   const [presenting, setPresenting] = useState<{ hash: string; deck: NonNullable<typeof deck>; start: Place | null } | null>(null)
   const placeKey = source && deckKey(source)
-  /** Where the address presents this drawing, when it does and the viewer is a Files tab's. */
-  const linked = source !== null && tab !== undefined && search.file !== undefined && fileLocation(search.file).path === source.path ? linkedPlace(search) : null
+  const sessionTree = useWorktree()
+  /** Where the address presents this drawing, when it does and the viewer is a Files tab's of the
+   * worktree the address opens files in. */
+  const linked = source !== null && tab !== undefined && search.file !== undefined && fileLocation(search.file).path === source.path && inTree(source, sessionTree === null ? null : treeKeyOf(sessionTree)) ? linkedPlace(search) : null
   const linkTaken = useRef(false)
   const exports = useExports()
   const drawing = opened && "scene" in opened ? opened : null
@@ -467,8 +470,10 @@ export default function DrawingViewer({
   }
   const deckEditable = editable && source !== null && drawing !== null && !unopened
   useEffect(() => {
-    if (linked === null) linkTaken.current = false
-    else if (presenting) linkTaken.current = true
+    if (linked === null) {
+      if (presenting && linkTaken.current) setPresenting(null)
+      linkTaken.current = false
+    } else if (presenting) linkTaken.current = true
     else if (!linkTaken.current && file && deck && deck.slides.length > 0) {
       linkTaken.current = true
       setPresenting({ hash: file.hash, deck, start: linked })
@@ -522,7 +527,7 @@ export default function DrawingViewer({
         {deck && deck.slides.length > 0 && exportDeck && <DrawingExportMenu exports={exports} exportDeck={exportDeck} />}
         {!editing && !canEdit && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
       </div>
-      {presenting && <DrawingPresent deck={presenting.deck} start={presenting.start} close={closePresenting} moved={presentMoved} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} talk={talk} changeDeck={deckEditable ? changeDeck : undefined} />}
+      {presenting && <DrawingPresent deck={presenting.deck} start={presenting.start} addressed={linked} close={closePresenting} moved={presentMoved} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} talk={talk} changeDeck={deckEditable ? changeDeck : undefined} />}
       {conflict && (
         <HeldEdits
           testId="drawing-conflict"
@@ -604,6 +609,11 @@ function FileText({ text }: { text: string }) {
       {start.truncated && <p className="mt-2 text-xs text-muted-foreground">{TEXT_CUT}</p>}
     </div>
   )
+}
+
+/** Whether `file` is in the worktree whose key is `tree`, as far as either is known. */
+function inTree(file: FileSource, tree: string | null): boolean {
+  return tree === null || file.worktreeId === undefined || worktreeKey(worktreeRef({ node: nodeOf(file), instance: file.instance, worktree: file.worktreeId })) === tree
 }
 
 function keyOf(file: FileSource): string {

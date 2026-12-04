@@ -3,7 +3,7 @@ import { AppWindowIcon, BookOpenIcon, FileIcon, GitBranchIcon, LayersIcon, ListT
 import { usePanelRef } from "react-resizable-panels"
 
 import { CenterArea } from "#web/center/center-area"
-import { isWorktreeTab, worktreeKey } from "@/center/model"
+import { isWorktreeTab, tabId, worktreeKey } from "@/center/model"
 import { AppSidebar } from "#web/components/app-sidebar"
 import { AppMenu, DrawerToggle } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
@@ -189,18 +189,20 @@ function useSwipeBack(enabled: boolean, back: () => void) {
 /** Opens the tab a `?file=` or `?diff=` link names in the session's
  * worktree, then drops it from the address. A phone shows the tab. A file
  * the link presents stays in the address while Present shows it, and its tab
- * opens only when it is not open already. */
+ * opens when it is not open already, and comes forward when it is. */
 function useFileLinks(phone: boolean) {
   const { search, panel, setPanel } = usePanel()
   const worktree = useWorktree()
   const openFile = useApp((state) => state.openFile)
   const openDiff = useApp((state) => state.openDiff)
+  const focusCenterTab = useApp((state) => state.focusCenterTab)
   const presented = search.present === undefined || search.file === undefined || worktree === null ? null : { path: fileLocation(search.file).path, tree: worktreeKey(worktreeRefOf(worktree)) }
   const presentedOpen = useApp((state) => presented !== null && Object.values(state.center.tabs).some((tab) => tab.kind === "file" && tab.path === presented.path && worktreeKey(tab) === presented.tree))
   const follow = useEffectEvent(() => {
     if (worktree === null || (search.file === undefined && search.diff === undefined)) return
     const ref = worktreeRefOf(worktree)
-    if (search.file !== undefined && !presentedOpen) {
+    if (presented !== null && presentedOpen) focusCenterTab(tabId({ kind: "file", ...ref, path: presented.path }))
+    else if (search.file !== undefined) {
       const { path, line } = fileLocation(search.file)
       openFile(ref, path, presented === null ? { line } : {})
     }

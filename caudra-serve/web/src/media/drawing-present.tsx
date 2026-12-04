@@ -112,6 +112,10 @@ export function deckOf(text: string): { file: Fields; slides: Slide[] } | null {
   }
 }
 
+function samePosition(one: Position, other: Position): boolean {
+  return one.slide === other.slide && one.step === other.step
+}
+
 /** The pixels a slide's picture holds to fill the screen at its device pixels, at most `VIEW_PIXELS`. */
 function screenPixels(): number {
   const pixels = Math.round(screen.width * screen.height * devicePixelRatio ** 2)
@@ -119,8 +123,10 @@ function screenPixels(): number {
 }
 
 /** Shows `deck`, a drawing file, a slide at a time over the whole page,
- * from `start`: keys, swipes and taps move by a step or a slide, a held pointer draws a fading laser
- * trail that only the screen shows, and `addSlide`, when given, adds the slide shown to the chat.
+ * from `start`, and to each other place `addressed` names, as going back and forward through the
+ * page's history does: keys, swipes and taps move by a step or a slide, a held pointer draws a
+ * fading laser trail that only the screen shows, and `addSlide`, when given, adds the slide shown to
+ * the chat.
  * The overview, a box to find a slide, a blank screen, and the key help open over the slide.
  * A changed `deck` keeps the slide shown by its frame. `moved` hears where Present settles, and
  * `close` where it was left. The Export menu downloads the slide shown as a PNG, and with
@@ -138,6 +144,7 @@ function screenPixels(): number {
 export function DrawingPresent({
   deck,
   start,
+  addressed,
   close,
   moved,
   addSlide,
@@ -148,6 +155,7 @@ export function DrawingPresent({
 }: {
   deck: { file: Fields; slides: Slide[] }
   start?: Place | null
+  addressed?: Place | null
   close: (place: Place) => void
   moved?: (place: Place) => void
   addSlide?: (slide: Slide, title: string, ids: string[]) => void
@@ -314,7 +322,21 @@ export function DrawingPresent({
     const timer = setTimeout(() => setLeaving(null), motionMs(leaving.motion))
     return () => clearTimeout(timer)
   }, [leaving])
-  const settle = useEffectEvent(() => moved?.(placed(slides, at)))
+  /** The place the address holds as far as Present knows: the one it opened at from the address, or
+   * the one it last told `moved`. */
+  const told = useRef<Position | null>(addressed ?? null)
+  const settle = useEffectEvent(() => {
+    const place = placed(slides, at)
+    if (told.current !== null && samePosition(told.current, place)) return
+    told.current = place
+    moved?.(place)
+  })
+  const followAddress = useEffectEvent((place: Place) => {
+    if (told.current === null || !samePosition(told.current, place)) go(locate(slides, place, stepsAt))
+  })
+  useEffect(() => {
+    if (addressed) followAddress(addressed)
+  }, [addressed?.slide, addressed?.step])
   useEffect(() => {
     const timer = setTimeout(settle, PLACE_WRITE_MS)
     return () => clearTimeout(timer)

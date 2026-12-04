@@ -1522,6 +1522,26 @@ test("a Files tab's address that presents its drawing opens Present at the slide
   expect([presentCaption(), router.state.location.search.file]).toEqual([undefined, undefined])
 })
 
+test("going back through the page's history moves the open Present to the place each entry names, and an entry that does not present closes it", async () => {
+  const at = (slide: number) => `/sessions/${SESSION}?panel=files&file=${NAME}&present=1&slide=${slide}`
+  router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}?panel=files`, at(1), at(2)], initialIndex: 2 }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={snapshot(DECK_TEXT)} editable={false} tab="tab" />)))
+  await settled(() => presentCaption() !== undefined)
+  expect(presentCaption()).toBe("2 / 2 2")
+  const back = () =>
+    act(async () => {
+      router.history.back()
+      await router.load()
+    })
+  await back()
+  await settled(() => presentCaption() === "1 / 2 1")
+  await back()
+  await settled(() => presentCaption() === undefined)
+})
+
 test("Present opens a drawing at the slide it last left", async () => {
   localStorage.removeItem(PLACES_KEY)
   mount(FILE_ITEM, snapshot(DECK_TEXT), false)
