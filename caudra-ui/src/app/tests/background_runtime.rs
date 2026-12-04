@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_agent::background::{BackgroundTasks, ShellJobMetadata};
 use caudra_agent::context::{ContextKey, ContextSnapshot};
@@ -24,6 +24,7 @@ use caudra_agent::session::control::{
     TaskGuideState, TaskOperation, TaskTarget, Transition, TransitionReceipt,
 };
 use caudra_agent::session::query::{QueryAnswer, Revisioned, SessionQuery};
+use caudra_agent::session::scheduler::DeliveryReport;
 use caudra_agent::session::transition::Swap;
 use caudra_agent::session::{BacklogLimits, NativeSubscription, SessionEvent, SessionStateChange};
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -514,6 +515,54 @@ impl Fixture {
             }
         }
         finished.recv_async().await.unwrap();
+    }
+
+    /// Reads the session's events into the tab, reconciles its tasks and says what the tab lets
+    /// the session start, as the tab's loop does on each pass, until the session asks for a run
+    /// nobody prompted.
+    async fn woken_unprompted(&mut self) -> Request {
+        enum Pass {
+            Asked(Request),
+            Event(Box<Envelope>),
+            Reported(DeliveryReport),
+            Changed,
+        }
+        loop {
+            let _ = self.app.reconcile_tasks();
+            self.handles
+                .allow_next_turn(self.app.status == Status::Idle && !self.app.has_session_work());
+            self.handles.allow_automatic_runs(&self.app);
+            let handles = &self.handles;
+            let pass = futures_lite::future::or(
+                futures_lite::future::or(
+                    async { Pass::Asked(self.requests.recv_async().await.unwrap()) },
+                    async { Pass::Event(Box::new(handles.agent_rx.recv_async().await.unwrap())) },
+                ),
+                futures_lite::future::or(
+                    async {
+                        match handles.delivery_reports().recv_async().await {
+                            Ok(report) => Pass::Reported(report),
+                            Err(_) => futures_lite::future::pending().await,
+                        }
+                    },
+                    async {
+                        match handles.background_wake() {
+                            Some(wake) if wake.recv_async().await.is_ok() => Pass::Changed,
+                            _ => futures_lite::future::pending().await,
+                        }
+                    },
+                ),
+            )
+            .await;
+            match pass {
+                Pass::Asked(request) => return request,
+                Pass::Event(envelope) => {
+                    self.app.update(Msg::Agent(envelope));
+                }
+                Pass::Reported(report) => self.app.delivery_reported(report, Instant::now()),
+                Pass::Changed => {}
+            }
+        }
     }
 
     fn envelope(&self, event: AgentEvent) -> Envelope {
@@ -5845,6 +5894,65 @@ fn a_task_that_finishes_after_a_failed_save_wakes_the_tab() {
         let woken = fixture.requests.recv_async().await.unwrap();
         fixture.respond(woken).await;
         fixture.close().await;
+    }));
+}
+
+const UNPROMPTED_WAKE: &str =
+    "a task that finishes while the session is idle wakes it without a prompt";
+const WAITING_AFTER_WAKE: &str = "the footer stops waiting once the session woke for the result";
+
+/// The parent's run ends, its save failing once as a locked database fails it when `failed_save`,
+/// and the session compacts while the child runs when `compacted`. The child then finishes, and
+/// the session wakes for its result as the tab's loop lets it, with no prompt and no hand claim.
+#[test_case(false, false; "plain")]
+#[test_case(true, false; "save_failed_once")]
+#[test_case(false, true; "compacted")]
+#[test_case(true, true; "save_failed_and_compacted")]
+fn a_task_that_finishes_while_idle_wakes_the_session_unprompted(
+    failed_save: bool,
+    compacted: bool,
+) {
+    const DATABASE_LOCKED: &str = "database is locked";
+    smol::block_on(bounded(async {
+        let (app, handles, history, requests, tab) = live_app(true);
+        let writer = SessionWriter::shared(&app.storage);
+        let mut fixture = Fixture::launched_with(app, handles, history, requests, tab, || {
+            if failed_save {
+                writer.fail_next_save_sync(
+                    StorageError::Io(io::Error::other(DATABASE_LOCKED)).into(),
+                );
+            }
+        })
+        .await;
+        if compacted {
+            fixture
+                .compact()
+                .await
+                .reply
+                .send(response(
+                    ContentBlock::Text {
+                        text: SUMMARY.into(),
+                    },
+                    StopReason::EndTurn,
+                ))
+                .unwrap();
+            read_until(&mut fixture.app, &fixture.handles, |envelope| {
+                at_top_level(envelope) && matches!(envelope.event, AgentEvent::QueueDrained)
+            })
+            .await;
+        }
+        fixture.child.reply.send(final_response()).unwrap();
+        let woken = fixture.woken_unprompted().await;
+        let delivered = woken
+            .messages
+            .iter()
+            .any(|message| message.task_event.is_some());
+        fixture.respond(woken).await;
+        let waiting = fixture.app.waiting_for_background();
+        fixture.close().await;
+
+        assert!(delivered, "{UNPROMPTED_WAKE}");
+        assert!(!waiting, "{WAITING_AFTER_WAKE}");
     }));
 }
 

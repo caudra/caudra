@@ -28,7 +28,7 @@ use caudra_storage::messages::{Commission, CommissionState};
 use caudra_terminal_host::status::PaneSubagent;
 use flume::{Receiver, TryRecvError};
 use serde::Serialize;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::app::App;
 use crate::app::session_tasks::SessionTasks;
@@ -43,6 +43,8 @@ use crate::input_document::InputDraft;
 use crate::repaint::Dirty;
 
 pub(crate) const MAIN_TASK_ID: &str = "main";
+/// Logged as the footer starts waiting for background work, and as what it waits on changes.
+const WAITING_FOR_BACKGROUND: &str = "the footer waits for background work";
 const MILLIS_PER_SECOND: u64 = 1_000;
 const UNKNOWN_TASK_ERR: &str = "unknown task: ";
 const TASK_NOUN: &str = "task";
@@ -61,6 +63,19 @@ pub(super) const CONTINUATION_UNAVAILABLE: &str =
     "This task cannot be continued right now; your draft is kept";
 pub(super) const GUIDE_UNANSWERED: &str =
     "The host never answered; your guidance waits in the unsent list";
+
+/// What the footer waited on when [`App::log_background_wait`] last logged it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BackgroundWait {
+    work: SessionWork,
+    ready: bool,
+    awaiting_input: bool,
+    holds_recovery_text: bool,
+    sandbox_blocked: bool,
+    transfer_active: bool,
+    retry_pending: bool,
+    last_run_start: Option<u64>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TaskCommand<'a> {
@@ -812,6 +827,39 @@ impl App {
         }
         let work = self.session_work();
         work.pending() && !work.unavailable
+    }
+
+    /// Logs what the footer waits on and what lets the session's runs nobody prompted go, as
+    /// the tab sees them, each time either changes while the footer waits.
+    pub(crate) fn log_background_wait(&mut self, now: Instant) {
+        let wait = self.waiting_for_background().then(|| BackgroundWait {
+            work: self.session_work(),
+            ready: self.automatic_runs_ready(now),
+            awaiting_input: self.awaiting_input(),
+            holds_recovery_text: self.holds_recovery_text(),
+            sandbox_blocked: self.sandbox_network_dispatch_blocker().is_some(),
+            transfer_active: crate::sandbox::transfer::active(),
+            retry_pending: self.background_delivery.retry_pending(now),
+            last_run_start: self.last_run_start,
+        });
+        if wait == self.background_wait {
+            return;
+        }
+        if let Some(wait) = &wait {
+            info!(
+                session = %self.state.session.id,
+                work = ?wait.work,
+                ready = wait.ready,
+                awaiting_input = wait.awaiting_input,
+                holds_recovery_text = wait.holds_recovery_text,
+                sandbox_blocked = wait.sandbox_blocked,
+                transfer_active = wait.transfer_active,
+                retry_pending = wait.retry_pending,
+                last_run_start = ?wait.last_run_start,
+                "{WAITING_FOR_BACKGROUND}"
+            );
+        }
+        self.background_wait = wait;
     }
 
     pub(crate) fn rearm_background(&mut self) {

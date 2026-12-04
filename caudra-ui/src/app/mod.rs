@@ -794,6 +794,8 @@ pub struct App {
     pub(crate) automatic_wakes_suppressed: bool,
     /// The site that suppressed automatic wakes, kept with the session.
     pub(crate) wakes_suppressed_reason: Option<String>,
+    /// What the footer waited on when it was last logged, while it waits.
+    pub(crate) background_wait: Option<tasks::BackgroundWait>,
     /// The automatic wakes the session's runtime holds, as it last published them. The tab
     /// shows and saves them but never tells the runtime of them again.
     pub(crate) runtime_wakes: WakeSuppression,
@@ -1222,6 +1224,7 @@ impl App {
             status: Status::Idle,
             automatic_wakes_suppressed: false,
             wakes_suppressed_reason: None,
+            background_wait: None,
             runtime_wakes: WakeSuppression::restored(&state.session.meta),
             state,
             exit_request: ExitRequest::None,
