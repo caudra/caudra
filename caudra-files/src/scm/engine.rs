@@ -1021,8 +1021,9 @@ impl Engine {
     /// The status of the worktree `repository`, the branch `HEAD` names, the remote's page and
     /// the operation git stopped partway through. Every request for the same git directory made
     /// before a read takes its place shares that read, and every one made after shares the one
-    /// next read, so a flood of requests runs at most two. A request ends once `stop` answers
-    /// true, and the read once every request for it ended.
+    /// next read, so a flood of requests runs at most two. A request is refused as busy when its
+    /// read has not taken its place within [`STATUS_WAIT`] of it, ends once `stop` answers true,
+    /// and the read once every request for it ended.
     pub fn status(
         &self,
         repository: &Checked,
@@ -1032,6 +1033,7 @@ impl Engine {
         let asked = repository.clone();
         FLIGHTS.ask(
             canonical(&repository.git_dir)?,
+            STATUS_WAIT,
             stop,
             move |stop, begun| match engine.run_begun(
                 Job::Status { repository: asked },

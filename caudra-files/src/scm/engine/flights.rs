@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::error;
 
@@ -76,14 +76,17 @@ impl<T: Send + Sync + 'static> Flights<T> {
     }
 
     /// The answer of the read of the repository `key` that no request asked for before it took
-    /// its place, `read` run for it if none is waiting to. Refused as cancelled once `stop`
-    /// answers true.
+    /// its place, `read` run for it if none is waiting to. Refused as busy when that read has not
+    /// taken its place within `admission` of the request, and as cancelled once `stop` answers
+    /// true.
     pub(super) fn ask(
         &'static self,
         key: PathBuf,
+        admission: Duration,
         stop: &dyn Fn() -> bool,
         read: impl FnOnce(&dyn Fn() -> bool, &dyn Fn()) -> Result<T, ScmError> + Send + Clone + 'static,
     ) -> Result<Arc<T>, ScmError> {
+        let admitted_by = Instant::now() + admission;
         loop {
             let flight = match self.join(&key) {
                 Joined::Waiting(flight) => flight,
@@ -97,7 +100,7 @@ impl<T: Send + Sync + 'static> Flights<T> {
                     flight
                 }
             };
-            match flight.wait(stop) {
+            match flight.wait(stop, admitted_by) {
                 Err(ScmError::Cancelled) if !stop() => continue,
                 answer => return answer,
             }
@@ -158,7 +161,9 @@ impl<T: Send + Sync + 'static> Flights<T> {
                 let flown = &landing.flight;
                 let abandoned = || flown.abandoned();
                 let begun = || flown.begin();
-                landing.answer.replace(read(&abandoned, &begun).map(Arc::new));
+                landing
+                    .answer
+                    .replace(read(&abandoned, &begun).map(Arc::new));
             });
         if let Err(error) = spawned {
             error!(%error, "failed to start a git read");
@@ -261,21 +266,31 @@ impl<T> Flight<T> {
         lock(&self.state).waiting == 0
     }
 
-    /// The flight's answer once it lands, or cancelled once `stop` answers true first.
-    fn wait(&self, stop: &dyn Fn() -> bool) -> Result<Arc<T>, ScmError> {
+    /// The flight's answer once it lands, busy once its read has not taken its place by
+    /// `admitted_by`, or cancelled once `stop` answers true first.
+    fn wait(&self, stop: &dyn Fn() -> bool, admitted_by: Instant) -> Result<Arc<T>, ScmError> {
         let mut state = lock(&self.state);
         loop {
             if let Some(answer) = state.answer.clone() {
                 state.waiting -= 1;
                 return answer;
             }
+            let now = Instant::now();
+            if !state.begun && now >= admitted_by {
+                state.waiting -= 1;
+                return Err(ScmError::Busy);
+            }
             if stop() {
                 state.waiting -= 1;
                 return Err(ScmError::Cancelled);
             }
+            let poll = match state.begun {
+                true => STOP_POLL,
+                false => STOP_POLL.min(admitted_by - now),
+            };
             state = self
                 .landed
-                .wait_timeout(state, STOP_POLL)
+                .wait_timeout(state, poll)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -306,6 +321,10 @@ mod tests {
     const SHARED: &str = "shared";
     const LEFT: &str = "left";
     const PANICKING: &str = "panicking";
+    const QUEUED: &str = "queued";
+    /// Long enough that no request here is refused for waiting.
+    const UNBOUNDED: Duration = Duration::from_secs(3600);
+    const ADMISSION: Duration = Duration::from_millis(1);
     const INJECTED_PANIC: &str = "a read that panics";
 
     static FLIGHTS: Flights<usize> = Flights::new();
@@ -330,10 +349,10 @@ mod tests {
             Ok(read)
         };
         thread::scope(|scope| {
-            let first = scope.spawn(|| FLIGHTS.ask(key.clone(), &never, read.clone()));
+            let first = scope.spawn(|| FLIGHTS.ask(key.clone(), UNBOUNDED, &never, read.clone()));
             has_started.recv().unwrap();
             let following: Vec<_> = (0..FOLLOWING)
-                .map(|_| scope.spawn(|| FLIGHTS.ask(key.clone(), &never, read.clone())))
+                .map(|_| scope.spawn(|| FLIGHTS.ask(key.clone(), UNBOUNDED, &never, read.clone())))
                 .collect();
             while FLIGHTS.waiting(&key) < FOLLOWING + 1 {
                 thread::yield_now();
@@ -363,9 +382,9 @@ mod tests {
             Ok(FOLLOWING)
         };
         thread::scope(|scope| {
-            let first = scope.spawn(|| FLIGHTS.ask(key.clone(), &never, panicking));
+            let first = scope.spawn(|| FLIGHTS.ask(key.clone(), UNBOUNDED, &never, panicking));
             has_started.recv().unwrap();
-            let next = scope.spawn(|| FLIGHTS.ask(key.clone(), &never, following));
+            let next = scope.spawn(|| FLIGHTS.ask(key.clone(), UNBOUNDED, &never, following));
             while FLIGHTS.waiting(&key) < 2 {
                 thread::yield_now();
             }
@@ -374,6 +393,45 @@ mod tests {
             assert_eq!(*next.join().unwrap().unwrap(), FOLLOWING);
         });
         assert_eq!(FLIGHTS.waiting(&key), 0);
+    }
+
+    #[test]
+    fn a_request_whose_read_has_not_begun_in_time_is_refused_as_busy() {
+        let key = PathBuf::from(QUEUED);
+        let (started, has_started) = flume::bounded(1);
+        let (release, released) = flume::bounded(1);
+        let (ran, next_ran) = flume::unbounded();
+        let running = move |_: &dyn Fn() -> bool, begun: &dyn Fn()| {
+            begun();
+            started.send(()).unwrap();
+            released.recv().unwrap();
+            Ok(FOLLOWING)
+        };
+        let queued = move |stop: &dyn Fn() -> bool, begun: &dyn Fn()| {
+            ran.send(stop()).unwrap();
+            begun();
+            Ok(FOLLOWING)
+        };
+        thread::scope(|scope| {
+            let first = scope.spawn(|| FLIGHTS.ask(key.clone(), UNBOUNDED, &never, running));
+            has_started.recv().unwrap();
+            let refused = FLIGHTS.ask(key.clone(), ADMISSION, &never, queued);
+            assert!(matches!(refused, Err(ScmError::Busy)));
+            release.send(()).unwrap();
+            assert_eq!(*first.join().unwrap().unwrap(), FOLLOWING);
+        });
+        assert_eq!(next_ran.recv(), Ok(true));
+        assert_eq!(FLIGHTS.waiting(&key), 0);
+    }
+
+    #[test]
+    fn a_request_whose_read_has_begun_waits_past_its_admission() {
+        let flight = Flight::<usize>::joined();
+        flight.begin();
+
+        let answer = flight.wait(&|| true, Instant::now());
+
+        assert!(matches!(answer, Err(ScmError::Cancelled)));
     }
 
     #[test]
@@ -391,8 +449,14 @@ mod tests {
             Err(ScmError::Cancelled)
         };
         thread::scope(|scope| {
-            let request = scope
-                .spawn(|| FLIGHTS.ask(PathBuf::from(LEFT), &|| left.load(Ordering::Relaxed), read));
+            let request = scope.spawn(|| {
+                FLIGHTS.ask(
+                    PathBuf::from(LEFT),
+                    UNBOUNDED,
+                    &|| left.load(Ordering::Relaxed),
+                    read,
+                )
+            });
             has_started.recv().unwrap();
             left.store(true, Ordering::Relaxed);
             assert!(matches!(request.join().unwrap(), Err(ScmError::Cancelled)));
