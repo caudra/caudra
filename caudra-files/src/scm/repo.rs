@@ -6,7 +6,7 @@
 //! so the next reader rebuilds it rather than trusting a stale one.
 
 #[cfg(test)]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::error::Error;
@@ -164,6 +164,8 @@ const OPTION_PREFIX: char = '-';
 /// How long an index write waits, backing off, for another git process to
 /// release `index.lock`. `git status` takes it briefly to refresh stat data.
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+pub(super) const INDEX_WRITE_FAILED: &str = "the index could not be written";
 /// The attribute `binary` unsets, and `-diff` unsets on its own.
 const DIFF_ATTRIBUTE: &str = "diff";
 /// The longest revision a caller may name a commit by.
@@ -302,6 +304,16 @@ pub enum IndexKind {
     File,
     Executable,
     Symlink,
+}
+
+impl IndexKind {
+    pub(super) fn mode(&self) -> Mode {
+        match self {
+            Self::File => Mode::FILE,
+            Self::Executable => Mode::FILE_EXECUTABLE,
+            Self::Symlink => Mode::SYMLINK,
+        }
+    }
 }
 
 pub struct IndexedFile {
@@ -1206,12 +1218,7 @@ impl Repo {
                     .write_blob(file.bytes)
                     .map_err(|error| ScmError::Write(error.to_string()))?
                     .detach();
-                let mode = match file.kind {
-                    IndexKind::File => Mode::FILE,
-                    IndexKind::Executable => Mode::FILE_EXECUTABLE,
-                    IndexKind::Symlink => Mode::SYMLINK,
-                };
-                Ok::<_, ScmError>((id, mode, Stat::default()))
+                Ok::<_, ScmError>((id, file.kind.mode(), Stat::default()))
             })
             .transpose()?;
         self.update_index(&repo, relative, file)
@@ -1584,6 +1591,16 @@ impl Basis {
             .any(|(stage, ..)| *stage != Stage::Unconflicted)
     }
 
+    /// The blob and mode the index held at `stage` of `relative`.
+    pub(super) fn stage(&self, relative: &str, stage: Stage) -> Option<(ObjectId, Mode)> {
+        self.entries
+            .iter()
+            .filter(|(path, _)| path == relative)
+            .flat_map(|(_, entries)| entries)
+            .find(|(at, ..)| *at == stage)
+            .map(|(_, id, mode)| (*id, *mode))
+    }
+
     /// `HEAD`'s commit as the git engine names it.
     pub(super) fn head_name(&self) -> Option<String> {
         self.head.map(|id| id.to_string())
@@ -1599,6 +1616,10 @@ pub(super) struct IndexLock {
 impl IndexLock {
     /// Writes the index back and lets go of the lock.
     pub(super) fn write(self) -> Result<(), ScmError> {
+        #[cfg(test)]
+        if FAIL_INDEX_WRITE.take() {
+            return Err(ScmError::Write(INDEX_WRITE_FAILED.to_owned()));
+        }
         let mut out = BufWriter::new(self.lock);
         self.index
             .write_to(&mut out, gix::index::write::Options::default())
@@ -1616,6 +1637,8 @@ thread_local! {
     /// What a test makes happen once a write is prepared, just before it takes `index.lock`.
     pub(super) static MEANWHILE: RefCell<Option<Box<dyn FnOnce()>>> =
         const { RefCell::new(None) };
+    /// Whether the next index write a test makes fails once the lock is taken and the index read.
+    pub(super) static FAIL_INDEX_WRITE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn staged(index: &gix::index::File, relative: &str) -> Vec<Staged> {
@@ -2987,7 +3010,7 @@ mod tests {
     use std::fs;
     use std::io::Write;
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::thread;
@@ -3025,6 +3048,8 @@ mod tests {
     const OURS_TEXT: &str = "one\nours\n";
     const THEIRS_TEXT: &str = "one\ntheirs\n";
     const MARKED_TEXT: &str = "one\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n";
+    #[cfg(unix)]
+    const EXECUTABLE_MODE: u32 = 0o755;
     const ALL_STAGES: [Option<&str>; 3] = [Some(BASE_TEXT), Some(OURS_TEXT), Some(THEIRS_TEXT)];
     const OUT_OF_ORDER: &str = "the history is not in the order expected";
     const WRONG_EDGE: &str = "the history does not mark the shallow clone's edge";
@@ -3568,6 +3593,34 @@ mod tests {
             THEIRS_TEXT
         );
         assert_eq!(leftovers(tmp.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discarding_a_file_made_executable_meanwhile_keeps_it() {
+        let (tmp, repo) = repository();
+        let edited = tmp.path().join("tracked.txt");
+        fs::write(&edited, OURS_TEXT).unwrap();
+        let made_executable = edited.clone();
+        MEANWHILE.set(Some(Box::new(move || {
+            fs::set_permissions(
+                &made_executable,
+                fs::Permissions::from_mode(EXECUTABLE_MODE),
+            )
+            .unwrap();
+        })));
+
+        let refused = repo.discard(&["tracked.txt"]);
+
+        assert!(
+            matches!(&refused, Err(ScmError::Changed(path)) if path == "tracked.txt"),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read_to_string(&edited).unwrap(), OURS_TEXT);
+        assert_eq!(
+            fs::metadata(&edited).unwrap().permissions().mode() & EXECUTABLE_MODE,
+            EXECUTABLE_MODE
+        );
     }
 
     #[test]
