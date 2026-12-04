@@ -1564,6 +1564,27 @@ test("a move not yet in the address stays out of the entry going back or forward
   }
 })
 
+test("an address that moves away and back before Present settles takes Present back to where it started", async () => {
+  const at = (slide: number) => `/sessions/${SESSION}?panel=files&file=${NAME}&present=1&slide=${slide}&step=0`
+  router = appRouter(createMemoryHistory({ initialEntries: [at(1)] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={snapshot(DECK_TEXT)} editable={false} tab="tab" />)))
+  await settled(() => presentCaption() !== undefined)
+  const address = (slide: number) =>
+    act(async () => {
+      router.history.replace(at(slide))
+      await router.load()
+    })
+  await presentSettled(async () => {
+    await address(2)
+    expect(presentCaption()).toBe("2 / 2 2")
+    await address(1)
+  })
+  expect([presentCaption(), router.state.location.search.slide]).toEqual(["1 / 2 1", 1])
+})
+
 test("Present in a Files tab of another worktree than the address's writes no place into the address and offers no presenter view", async () => {
   const placeIn = (worktree: string) => store.setState({ projectTree: [{ id: "app", root: PROJECT, name: "app", worktrees: [{ id: worktree, root: PROJECT, branch: "main", main: true, sessions: [] }], sessions: [] }] })
   act(() => {

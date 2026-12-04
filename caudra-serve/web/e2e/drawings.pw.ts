@@ -1669,8 +1669,6 @@ const DECK_CAPTIONS = ["1 / 3 1 Intro", "2 / 3 2. Goals", "3 / 3 Appendix"]
 const ADDED_SLIDE = "What does this slide say?"
 /** How long a held pointer stays down to point the laser, past the hold that starts it. */
 const LASER_HELD_MS = 400
-/** Where the page keeps the slide each deck was last presented at, as `PLACES_KEY` in `present/memory.ts`. */
-const PLACES_KEY = "caudra-present-places"
 const OTHER_FILE = "agenda.md"
 const OTHER_TEXT = "# Agenda\n"
 
@@ -2070,12 +2068,9 @@ test("Present follows the address back and forward through the page's history, c
   const caption = present.getByTestId("slide-caption")
   const push = (search: Record<string, string>) => page.evaluate((query) => history.pushState(null, "", `${location.pathname}?${new URLSearchParams(query)}`), search)
   const addressed = () => Object.fromEntries(new URL(page.url()).searchParams)
-  /** Waits until Present shows the slide at `index` and has settled there, so no write of the place
-   * it left is still due when the page's history moves. */
-  const shown = async (index: number, message?: string) => {
-    await expect(caption, message).toHaveText(DECK_CAPTIONS[index]!)
-    await expect.poll(() => page.evaluate((key) => (JSON.parse(localStorage.getItem(key) ?? "[]") as { slide: number }[])[0]?.slide, PLACES_KEY)).toBe(index)
-  }
+  /** Present shows the slide at `index`. The test moves the history without waiting for Present's
+   * last move to reach the address, as a quick Back does. */
+  const shown = (index: number, message?: string) => expect(caption, message).toHaveText(DECK_CAPTIONS[index]!)
   await push(addressed())
   await viewer.getByRole("button", { name: PRESENT, exact: true }).click()
   await shown(0)

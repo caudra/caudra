@@ -338,8 +338,8 @@ export function DrawingPresent({
     const timer = setTimeout(() => setLeaving(null), motionMs(leaving.motion))
     return () => clearTimeout(timer)
   }, [leaving])
-  /** The place the address holds as far as Present knows: the one it opened at from the address, or
-   * the one it last told `moved`. */
+  /** The place the address holds as far as Present knows: the one it opened at or last moved to,
+   * or the one Present last told `moved`. */
   const told = useRef<Position | null>(addressed ?? null)
   const settle = useEffectEvent(() => {
     const place = placed(slides, at)
@@ -362,7 +362,9 @@ export function DrawingPresent({
     enterEntry()
   }, [historyEntry])
   const followAddress = useEffectEvent((place: Place) => {
-    if (told.current === null || !samePosition(told.current, place)) go(locate(slides, place, stepsAt))
+    if (told.current !== null && samePosition(told.current, place)) return
+    told.current = place
+    go(locate(slides, place, stepsAt))
   })
   useEffect(() => {
     if (addressed) followAddress(addressed)
