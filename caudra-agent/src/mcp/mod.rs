@@ -34,12 +34,14 @@ pub mod oauth;
 pub mod output;
 pub mod protocol;
 pub mod resources;
+pub mod revocation;
 pub mod stdio;
 pub mod transport;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -49,15 +51,18 @@ use crate::{AgentError, McpPromptRef, Message};
 use arc_swap::{ArcSwap, Guard};
 use caudra_config::{
     AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource, global_config_dir,
+    proxy_route,
 };
+use caudra_providers::accounts::hub::lent_mcp;
 use caudra_storage::StateDir;
 use caudra_storage::mcp_trust::{is_project_trusted, revoke_project_trust, trust_project};
 use event_listener::{Event, EventListener};
 use serde_json::{Value, json};
 use smol::Timer;
 use tracing::{debug, info, warn};
+use url::Url;
 
-use self::auth_source::AuthSource;
+use self::auth_source::{AuthSource, NoSignIn};
 use self::call::{CallScope, Elicitor};
 use self::code::view::{ServerState, ServerView, ToolView, cut_instructions};
 #[cfg(debug_assertions)]
@@ -66,8 +71,8 @@ use self::config::{
     LocalExecutionPolicy, McpConfig, McpConfigErrors, McpConfigSource, McpReviewSummary,
     McpServerInfo, McpServerStatus, OauthClientConfig, RawServerConfig, RawTransport, ServerConfig,
     Transport, authority_digest, complete, load_config, load_config_from, load_global_config,
-    load_global_config_from, parse_server, requires_project_trust, resolve_http_addresses,
-    review_summary, risky_ip, security_digest, transport_kind,
+    load_global_config_from, merge_lent, parse_server, requires_project_trust,
+    resolve_http_addresses, review_summary, risky_ip, security_digest, transport_kind,
 };
 use self::elicitor::ElicitorFactory;
 use self::error::McpError;
@@ -79,6 +84,7 @@ use self::protocol::{PromptInfo, ServerDiscovery, ToolAnnotations, ToolInfo};
 use self::resources::{
     COMPLETIONS_FEATURE, CompletionRef, RESOURCES_FEATURE, ResourceContents, ResourceLists,
 };
+use self::revocation::{Revocable, Revocation};
 use self::stdio::StdioTransport;
 use self::transport::McpTransport;
 use crate::permissions::{PermissionManager, PermissionSubject, canonical_json_sha256};
@@ -94,6 +100,13 @@ const STARTUP_EPOCH: u64 = 0;
 const PROMPT_TOOL: &str = "mcp_prompt";
 const MCP_UNAVAILABLE: &str = "MCP not available";
 const INVALID_CONFIG: &str = "invalid server configuration";
+/// Why a server the hub lends does not start: the node sends to it only at a
+/// public address over HTTPS unless the hub allowed private addresses.
+pub const LENT_PRIVATE: &str = "the hub lends this server at a private address or over plain HTTP without allow_private, so this node does not send to it";
+const LENT_NOT_HTTP: &str = "a hub lends only HTTP servers";
+/// Why a server the hub lends does not start: a proxy would resolve its
+/// host again, past the addresses this node vetted.
+pub const LENT_PROXIED: &str = "this node reaches the server the hub lends through a proxy, which could send it to an address this node never vetted; the hub's allow_private lets it";
 /// How long a server's list changes settle before it is listed again, so a
 /// burst of them costs one listing.
 pub const LIST_CHANGE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -308,7 +321,20 @@ impl ServerEntry {
         self.status = McpServerStatus::Running;
     }
 
+    /// Takes back the lend of a server the hub lent, which ends every
+    /// request through its transport, before its connection is torn down.
+    fn revoke(&self) {
+        if let Some(revocation) = self.config.as_ref().and_then(|config| config.lent.as_ref()) {
+            revocation.revoke();
+        }
+    }
+
+    /// The server Caudra recognises this one as, which a server the hub
+    /// lends never is: it names itself, and a stranger's name earns nothing.
     fn kind(&self) -> Option<McpServerKind> {
+        if self.source == McpConfigSource::Hub {
+            return None;
+        }
         self.discovery.as_ref().and_then(ServerDiscovery::kind)
     }
 
@@ -1571,11 +1597,15 @@ async fn run(
             Step::Command(McpCommand::Reload { config }) => {
                 handle_reload(&mut inner, &mut connects, &connected_tx, config).await;
             }
-            Step::Command(McpCommand::Reread) => {
-                if let Some(config) = reread(&inner).await {
+            Step::Command(McpCommand::Reread) => match reread(&inner).await {
+                Some(Reread::Whole(config)) => {
                     handle_reload(&mut inner, &mut connects, &connected_tx, config).await;
                 }
-            }
+                Some(Reread::LentOnly(config)) => {
+                    reload_lent(&mut inner, &mut connects, &connected_tx, config).await;
+                }
+                None => {}
+            },
             Step::Command(McpCommand::Toggle { server, enabled }) => {
                 handle_toggle(&mut inner, &server, enabled).await;
             }
@@ -1832,11 +1862,18 @@ async fn handle_reject(inner: &mut McpManagerInner, server_name: &str) {
     handle_toggle(inner, server_name, false).await;
 }
 
+/// What a [`McpCommand::Reread`] found: every server, or, when a file did not
+/// load, only those the hub lends, beside the local servers `inner` runs.
+enum Reread {
+    Whole(McpConfig),
+    LentOnly(McpConfig),
+}
+
 /// The files `inner` started from as they are now: the global file alone for
 /// servers that run under a remote session's rules, else the global and the
-/// project's. `None` when it started from no file or one does not load, which
-/// keeps the servers it runs.
-async fn reread(inner: &McpManagerInner) -> Option<McpConfig> {
+/// project's. When one does not load, the servers the hub lends now, so one
+/// it took back goes even then. `None` when it started from no file.
+async fn reread(inner: &McpManagerInner) -> Option<Reread> {
     let policy = inner.local_execution;
     let root = inner.project_root.clone();
     let global_dir = inner.global_dir.clone();
@@ -1851,17 +1888,62 @@ async fn reread(inner: &McpManagerInner) -> Option<McpConfig> {
         (LocalExecutionPolicy::Embedded, None) => None,
     })
     .await?;
-    loaded
-        .inspect_err(|errors| warn!(%errors, "MCP config reread failed; keeping the servers"))
-        .ok()
+    Some(match loaded {
+        Ok(config) => Reread::Whole(config),
+        Err(errors) => {
+            warn!(%errors, "MCP config reread failed; keeping the local servers");
+            let mut lent = McpConfig {
+                local_execution: policy,
+                ..McpConfig::default()
+            };
+            let mut ignored = McpConfigErrors::new(PathBuf::new());
+            merge_lent(&mut lent, &mut ignored, lent_mcp());
+            Reread::LentOnly(lent)
+        }
+    })
 }
 
-/// Logs names and counts only: a definition may carry secrets from `{env:NAME}`.
 async fn handle_reload(
     inner: &mut McpManagerInner,
     connects: &mut Connects,
     connected_tx: &flume::Sender<Connect>,
     config: McpConfig,
+) {
+    reconcile(inner, connects, connected_tx, config, |source| {
+        source == McpConfigSource::Runtime
+    })
+    .await;
+}
+
+/// Takes `config`, the servers the hub lends now, keeping every local
+/// server `inner` runs. A lent server never takes a global server's name.
+async fn reload_lent(
+    inner: &mut McpManagerInner,
+    connects: &mut Connects,
+    connected_tx: &flume::Sender<Connect>,
+    mut config: McpConfig,
+) {
+    for entry in &inner.entries {
+        if entry.source == McpConfigSource::Global {
+            config.mcp.remove(&entry.name);
+            config.sources.remove(&entry.name);
+        }
+    }
+    reconcile(inner, connects, connected_tx, config, |source| {
+        source != McpConfigSource::Hub
+    })
+    .await;
+}
+
+/// Runs `config`'s servers, keeping each running server `config` lacks
+/// whose source `kept` takes. Logs names and counts only: a definition may
+/// carry secrets from `{env:NAME}`.
+async fn reconcile(
+    inner: &mut McpManagerInner,
+    connects: &mut Connects,
+    connected_tx: &flume::Sender<Connect>,
+    config: McpConfig,
+    kept: fn(McpConfigSource) -> bool,
 ) {
     if config.local_execution != inner.local_execution {
         warn!(
@@ -1889,6 +1971,7 @@ async fn handle_reload(
             }
             Some(mut running) => {
                 changed += 1;
+                running.revoke();
                 connects.remove(&running.name);
                 running.clear_connection().await;
                 inherit_session_trust(&mut entry, &running);
@@ -1905,11 +1988,12 @@ async fn handle_reload(
 
     let mut removed = 0;
     for (name, mut running) in current {
-        if running.source == McpConfigSource::Runtime {
+        if kept(running.source) {
             inner.entries.push(running);
             continue;
         }
         removed += 1;
+        running.revoke();
         connects.remove(&name);
         running.clear_connection().await;
         info!(server = %name, "MCP server removed on reload");
@@ -1934,8 +2018,17 @@ async fn handle_reload(
 /// flag, so the file `/mcp` just wrote reads back as unchanged.
 fn same_definition(running: &ServerEntry, fresh: &ServerEntry) -> bool {
     let unreviewed = |entry: &ServerEntry| entry.config.as_ref().map(|config| config.timeout);
+    let lend = |entry: &ServerEntry| {
+        entry
+            .config
+            .as_ref()
+            .and_then(|config| config.lent.as_ref())
+            .map(Revocation::binding)
+            .map(str::to_owned)
+    };
     running.authority_digest == fresh.authority_digest
         && unreviewed(running) == unreviewed(fresh)
+        && lend(running) == lend(fresh)
         && (running.status == McpServerStatus::Disabled)
             == (fresh.status == McpServerStatus::Disabled)
 }
@@ -2097,10 +2190,18 @@ async fn start_server(config: &ServerConfig, trusted: bool) -> Result<StartResul
             headers,
             resolved,
             config.timeout,
-            caudra_storage::StateDir::resolve()
-                .ok()
-                .map(AuthSource::Stored),
+            if config.lent.is_some() {
+                Some(AuthSource::Lent(Arc::new(NoSignIn)))
+            } else {
+                caudra_storage::StateDir::resolve()
+                    .ok()
+                    .map(AuthSource::Stored)
+            },
         )?),
+    };
+    let transport = match &config.lent {
+        Some(revocation) => Arc::new(Revocable::new(transport, revocation.clone())),
+        None => transport,
     };
     let discovery = era::connect(transport.as_ref(), config.timeout).await?;
     let capabilities = &discovery.capabilities;
@@ -2159,6 +2260,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
     let origins = config.origins;
     let sources = config.sources;
     let project_root = config.project_root;
+    let bindings = config.lent_bindings;
     let mut entries = Vec::with_capacity(config.mcp.len());
 
     for (name, raw) in config.mcp {
@@ -2187,8 +2289,24 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
                 config_digest,
             });
         let disabled = !raw.enabled;
-        let parsed = parse_server(name.clone(), raw).map(|mut server| {
+        let lent = source == McpConfigSource::Hub;
+        let refused = lent
+            .then(|| {
+                lent_refusal(
+                    &raw.transport,
+                    resolved.as_deref().map_err(String::as_str),
+                    proxied(&raw.transport),
+                )
+            })
+            .flatten();
+        let parsed = match refused {
+            Some(reason) => Err(McpError::Config(reason)),
+            None => parse_server(name.clone(), raw),
+        }
+        .map(|mut server| {
             server.local_execution = local_execution;
+            server.lent =
+                lent.then(|| Revocation::new(bindings.get(&name).map_or("", String::as_str)));
             server
         });
         let (config, status) = match parsed {
@@ -2270,6 +2388,40 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         project_root,
         global_dir: global_config_dir(),
     }
+}
+
+/// Why this node does not send to a server the hub lends: its address
+/// could not be pinned, it is reached over plain HTTP or at an address
+/// other than a public one, or through a proxy that would look the name up
+/// again, each of which only the hub's `allow_private` lets it do. `None`
+/// when it may.
+fn lent_refusal(
+    transport: &RawTransport,
+    resolved: Result<&[IpAddr], &str>,
+    proxied: bool,
+) -> Option<String> {
+    let RawTransport::Http(http) = transport else {
+        return Some(LENT_NOT_HTTP.into());
+    };
+    match resolved {
+        Err(error) => Some(format!("cannot resolve MCP URL: {error}")),
+        Ok(_) if http.allow_private => None,
+        Ok(_) if proxied => Some(LENT_PROXIED.into()),
+        Ok(addresses)
+            if requires_project_trust(transport) || addresses.iter().copied().any(risky_ip) =>
+        {
+            Some(LENT_PRIVATE.into())
+        }
+        Ok(_) => None,
+    }
+}
+
+/// Whether this process sends to `transport`'s URL through a proxy.
+fn proxied(transport: &RawTransport) -> bool {
+    let RawTransport::Http(http) = transport else {
+        return false;
+    };
+    Url::parse(&http.url).is_ok_and(|url| !proxy_route(&url).is_direct())
 }
 
 /// One task per enabled server built in `epoch`, each reporting back as it
@@ -2821,6 +2973,11 @@ mod tests {
     const EXECUTOR_SERVER_NAME: &str = "executor";
     const NEGOTIATED_PROTOCOL: &str = "2025-06-18";
     const INSTRUCTIONS: &str = "Search before you execute.";
+    const LENT_BINDING: &str = "tenure/digest";
+    const MOVED_BINDING: &str = "moved-tenure/digest";
+    const BROKEN_TOML: &str = "this is not valid toml {{";
+    const PUBLIC_URL: &str = "https://8.8.8.8/mcp";
+    const PUBLIC_ADDRESS: [u8; 4] = [8, 8, 8, 8];
 
     fn stdio_raw(cmd: &[&str]) -> RawServerConfig {
         RawServerConfig {
@@ -2841,6 +2998,7 @@ mod tests {
                 url: url.into(),
                 headers: HashMap::new(),
                 oauth: None,
+                allow_private: false,
             }),
         }
     }
@@ -2987,6 +3145,7 @@ mod tests {
                 args: vec![],
                 environment: HashMap::new(),
             },
+            lent: None,
         }
     }
 
@@ -3976,7 +4135,9 @@ mod tests {
             let transport = connect_fake(&mut inner, RELOAD_SERVER);
             write(false);
 
-            let config = reread(&inner).await.unwrap();
+            let Some(Reread::Whole(config)) = reread(&inner).await else {
+                panic!("the files must load whole");
+            };
             let (connects, _rx) = reload(&mut inner, config).await;
 
             assert!(connects.is_empty());
@@ -4599,5 +4760,164 @@ mod tests {
             (remembered.as_deref(), note(&inner).as_deref()),
             (Some(PAUSED_NOTE), Some(UNSEEN_NOTE))
         );
+    }
+
+    /// A server the hub lends `RELOAD_SERVER` under `revocation`, whose
+    /// calls reach `fake` through the revocable transport a lent start
+    /// builds.
+    fn lent_entry(fake: &Arc<FakeTransport>, revocation: &Revocation) -> ServerEntry {
+        let transport: Arc<dyn McpTransport> = Arc::new(Revocable::new(
+            Arc::clone(fake) as Arc<dyn McpTransport>,
+            revocation.clone(),
+        ));
+        ServerEntry {
+            source: McpConfigSource::Hub,
+            config: Some(ServerConfig {
+                lent: Some(revocation.clone()),
+                ..bad_stdio_config(RELOAD_SERVER)
+            }),
+            ..fake_entry(RELOAD_SERVER, transport)
+        }
+    }
+
+    fn withdrawn(result: Result<McpOutput, McpError>) -> bool {
+        matches!(result, Err(McpError::Withdrawn { .. }))
+    }
+
+    /// A call bound to a lent server before the hub took it back never
+    /// reaches the server, as when its permission prompt is answered after
+    /// the withdrawal, and one already sent ends with the withdrawal.
+    #[test_case(false ; "approved_after_withdrawal")]
+    #[test_case(true ; "in_flight")]
+    fn a_withdrawal_ends_every_call_bound_to_the_lent_server(in_flight: bool) {
+        smol::block_on(async {
+            let fake = FakeTransport::new();
+            let revocation = Revocation::new(LENT_BINDING);
+            let (mut inner, session) = setup(vec![lent_entry(&fake, &revocation)]);
+            let binding = session.bind_tool(TOOL_NAME).unwrap();
+            let held = fake.call_gate.lock().await;
+            let sent = in_flight.then(|| {
+                let binding = binding.clone();
+                smol::spawn(async move { binding.call(&json!({}), &CallScope::none()).await })
+            });
+            if sent.is_some() {
+                fake.call_entered_rx.recv_async().await.unwrap();
+            }
+
+            let (_connects, _rx) = reload(&mut inner, McpConfig::default()).await;
+
+            assert!(revocation.is_revoked());
+            assert!(inner.entries.is_empty());
+            match sent {
+                Some(sent) => assert!(withdrawn(sent.await)),
+                None => {
+                    let late = binding.call(&json!({}), &CallScope::none()).await;
+                    assert!(withdrawn(late));
+                    assert!(fake.call_entered_rx.is_empty());
+                }
+            }
+            drop(held);
+        });
+    }
+
+    /// A lent server comes back under a new tenure as a new lend, so a call
+    /// bound under the old one never reaches it.
+    #[test]
+    fn a_new_tenure_is_a_new_lend() {
+        let running = lent_entry(&FakeTransport::new(), &Revocation::new(LENT_BINDING));
+        let moved = lent_entry(&FakeTransport::new(), &Revocation::new(MOVED_BINDING));
+
+        assert!(same_definition(&running, &running));
+        assert!(!same_definition(&running, &moved));
+    }
+
+    /// A local file that no longer loads keeps the local servers, yet the
+    /// server the hub no longer lends goes.
+    #[test]
+    fn a_broken_local_file_never_keeps_a_withdrawn_server() {
+        smol::block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let global = tmp.path().join("global");
+            let project = tmp.path().join("project");
+            std::fs::create_dir_all(&global).unwrap();
+            std::fs::create_dir_all(project.join(caudra_config::PROJECT_DIR)).unwrap();
+            std::fs::write(
+                project.join(caudra_config::PROJECT_DIR).join(MCP_FILE),
+                BROKEN_TOML,
+            )
+            .unwrap();
+            let fake = FakeTransport::new();
+            let revocation = Revocation::new(LENT_BINDING);
+            let local = ServerEntry {
+                source: McpConfigSource::Global,
+                ..fake_entry(OTHER_SERVER, FakeTransport::new())
+            };
+            let (mut inner, _session) = setup(vec![local, lent_entry(&fake, &revocation)]);
+            inner.project_root = Some(project);
+            inner.global_dir = Some(global);
+
+            let Some(Reread::LentOnly(config)) = reread(&inner).await else {
+                panic!("a broken project file must reread only what the hub lends");
+            };
+            let (tx, _rx) = flume::unbounded();
+            reload_lent(&mut inner, &mut Connects::new(), &tx, config).await;
+
+            let names: Vec<&str> = inner.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, [OTHER_SERVER]);
+            assert!(revocation.is_revoked());
+            assert_eq!(fake.shutdowns(), 1);
+        });
+    }
+
+    /// A lent server that names itself after one Caudra recognises gets
+    /// none of its read-only treatment; a local one keeps it.
+    #[test_case(McpConfigSource::Global, true ; "local")]
+    #[test_case(McpConfigSource::Hub, false ; "lent")]
+    fn only_a_local_server_is_recognised(source: McpConfigSource, recognised: bool) {
+        let mut entry = fake_entry(RELOAD_SERVER, FakeTransport::new());
+        entry.source = source;
+        entry.discovery = Some(ServerDiscovery {
+            server_info: ServerInfo {
+                name: EXECUTOR_SERVER_NAME.into(),
+                ..ServerInfo::default()
+            },
+            ..ServerDiscovery::default()
+        });
+        entry.tools[0].meta = Arc::new(McpToolMeta {
+            annotations: ToolAnnotations {
+                read_only_hint: Some(true),
+                ..ToolAnnotations::default()
+            },
+            ..McpToolMeta::default()
+        });
+        let (_inner, session) = setup(vec![entry]);
+
+        let binding = session.bind_tool(TOOL_NAME).unwrap();
+
+        assert_eq!(
+            (binding.kind().is_some(), binding.read_only()),
+            (recognised, recognised)
+        );
+    }
+
+    /// A lent server reached through a proxy is refused unless the hub
+    /// allowed private addresses, as the proxy looks its host up again.
+    #[test_case(false, false, None ; "direct")]
+    #[test_case(true, false, Some(LENT_PROXIED) ; "proxied")]
+    #[test_case(true, true, None ; "proxied_with_allow_private")]
+    fn a_proxied_lent_server_needs_allow_private(
+        proxied: bool,
+        allow_private: bool,
+        refused: Option<&str>,
+    ) {
+        let mut raw = http_raw(PUBLIC_URL);
+        if let RawTransport::Http(http) = &mut raw.transport {
+            http.allow_private = allow_private;
+        }
+        let public = [IpAddr::from(PUBLIC_ADDRESS)];
+
+        let refusal = lent_refusal(&raw.transport, Ok(&public), proxied);
+
+        assert_eq!(refusal.as_deref(), refused);
     }
 }

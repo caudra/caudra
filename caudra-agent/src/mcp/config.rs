@@ -16,6 +16,7 @@ use url::{Host, Url};
 use super::error::McpError;
 use super::kind::McpServerKind;
 use super::protocol::ServerDiscovery;
+use super::revocation::Revocation;
 use crate::permissions::canonical_json_sha256;
 use crate::tools::is_builtin_tool;
 use caudra_config::atomic_file::{self, AtomicFileError, Locking};
@@ -24,6 +25,7 @@ use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS, MCP_FILE, MCP_FORMA
 use caudra_config::migration::{self, ConfigFormat, ReadError};
 use caudra_config::toml_document::set_value;
 use caudra_config::{global_config_dir, is_valid_server_name};
+use caudra_providers::accounts::hub::{LentMcp, lent_mcp};
 
 const SERVERS_KEY: &str = "mcp";
 const ENABLED_KEY: &str = "enabled";
@@ -51,8 +53,27 @@ const SECRET_WORDS: [&str; 9] = [
 
 #[derive(Debug, Clone)]
 pub enum McpConfigError {
-    Read { path: PathBuf, error: String },
-    Parse { path: PathBuf, error: String },
+    Read {
+        path: PathBuf,
+        error: String,
+    },
+    Parse {
+        path: PathBuf,
+        error: String,
+    },
+    /// The managing hub lends a server by the name a project server has,
+    /// so the lent one runs in its place.
+    LentName {
+        path: PathBuf,
+        server: String,
+    },
+}
+
+impl McpConfigError {
+    /// Whether the file it names did not load, which a reload refuses.
+    fn unloaded(&self) -> bool {
+        matches!(self, Self::Read { .. } | Self::Parse { .. })
+    }
 }
 
 /// Generates a compacted but still human-meaningful version of a path.
@@ -109,6 +130,10 @@ impl std::fmt::Display for McpConfigErrors {
                 McpConfigError::Parse { path, .. } => {
                     format!("failed to parse {}", compact_path(path, &self.initial_wd))
                 }
+                McpConfigError::LentName { path, server } => format!(
+                    "{server} in {} does not run: the hub that manages this machine lends a server by that name",
+                    compact_path(path, &self.initial_wd)
+                ),
             });
         if let Some(first) = shown.next() {
             write!(f, "{}", first)?;
@@ -161,6 +186,8 @@ pub enum McpConfigSource {
     #[default]
     Project,
     Runtime,
+    /// The hub that manages this node lends it.
+    Hub,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,6 +230,9 @@ pub struct McpConfig {
     pub sources: HashMap<String, McpConfigSource>,
     #[serde(skip)]
     pub project_root: Option<PathBuf>,
+    /// What binds each server the hub lends to its lend, by name.
+    #[serde(skip)]
+    pub lent_bindings: HashMap<String, String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -251,6 +281,11 @@ pub struct RawHttpFields {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub oauth: Option<OauthClientConfig>,
+    /// On a hub, lets the nodes it lends this server to reach it over plain
+    /// HTTP or at a loopback, private, or link-local address. A node heeds it
+    /// only on a server a hub lends.
+    #[serde(default)]
+    pub allow_private: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -259,6 +294,9 @@ pub struct ServerConfig {
     pub name: String,
     pub timeout: Duration,
     pub transport: Transport,
+    /// The managing hub lends it, so it signs in only with what the hub
+    /// lends, and sends only until the hub takes it back.
+    pub lent: Option<Revocation>,
 }
 
 /// Static OAuth client used when the server has no registration endpoint.
@@ -405,6 +443,7 @@ pub fn parse_server(name: String, server: RawServerConfig) -> Result<ServerConfi
         name,
         timeout: Duration::from_millis(server.timeout),
         transport,
+        lent: None,
     })
 }
 
@@ -423,6 +462,7 @@ pub fn authority_digest(source: McpConfigSource, server: &RawServerConfig) -> St
             McpConfigSource::Global => "global",
             McpConfigSource::Project => "project",
             McpConfigSource::Runtime => "runtime",
+            McpConfigSource::Hub => "hub",
         },
         "config": security_digest(server),
     }))
@@ -458,6 +498,9 @@ pub fn security_digest(server: &RawServerConfig) -> String {
             hash_field(&mut hasher, b"url");
             hash_field(&mut hasher, config.url.as_bytes());
             hash_map(&mut hasher, b"headers", &config.headers);
+            if config.allow_private {
+                hash_field(&mut hasher, b"allow-private");
+            }
             if let Some(oauth) = &config.oauth {
                 hash_field(&mut hasher, b"oauth");
                 hash_field(&mut hasher, oauth.client_id.as_bytes());
@@ -774,7 +817,50 @@ pub(super) fn load_config_from(
         &project_path,
         McpConfigSource::Project,
     );
+    merge_lent(&mut merged, &mut errors, lent_mcp());
     (merged, errors)
+}
+
+/// Adds the servers the managing hub lends. A global server keeps its name,
+/// as the node refuses a lent server by it, and a lent server takes the
+/// place of a project server by its name, which `errors` reports.
+pub(super) fn merge_lent(merged: &mut McpConfig, errors: &mut McpConfigErrors, lent: LentMcp) {
+    for server in lent.servers {
+        match merged.sources.get(&server.name) {
+            Some(McpConfigSource::Global) => {
+                tracing::warn!(server = %server.name, "kept the global MCP server over the one the hub lends by its name");
+                continue;
+            }
+            Some(McpConfigSource::Project) => {
+                let path = merged.origins.remove(&server.name).unwrap_or_default();
+                tracing::warn!(path = %path.display(), server = %server.name, "a project MCP server gave way to the one the hub lends by its name");
+                errors.add_error(McpConfigError::LentName {
+                    path,
+                    server: server.name.clone(),
+                });
+            }
+            _ => {}
+        }
+        merged
+            .sources
+            .insert(server.name.clone(), McpConfigSource::Hub);
+        merged
+            .lent_bindings
+            .insert(server.name.clone(), server.definition);
+        merged.mcp.insert(
+            server.name,
+            RawServerConfig {
+                enabled: true,
+                timeout: server.timeout_ms,
+                transport: RawTransport::Http(RawHttpFields {
+                    url: server.url,
+                    headers: HashMap::new(),
+                    oauth: None,
+                    allow_private: server.allow_private,
+                }),
+            },
+        );
+    }
 }
 
 /// `load_config` for a reload. One unreadable or invalid file fails the whole
@@ -791,10 +877,10 @@ pub fn try_load_global_config(cwd: &Path) -> Result<McpConfig, McpConfigErrors> 
 pub(super) fn complete(
     (config, errors): (McpConfig, McpConfigErrors),
 ) -> Result<McpConfig, McpConfigErrors> {
-    if errors.is_empty() {
-        Ok(config)
-    } else {
+    if errors.errors.iter().any(McpConfigError::unloaded) {
         Err(errors)
+    } else {
+        Ok(config)
     }
 }
 
@@ -819,6 +905,7 @@ pub(super) fn load_global_config_from(
             McpConfigSource::Global,
         );
     }
+    merge_lent(&mut merged, &mut errors, lent_mcp());
     (merged, errors)
 }
 
@@ -904,7 +991,9 @@ pub fn read_config(
 ) -> Result<Option<McpConfig>, McpConfigError> {
     let lookup = match source {
         McpConfigSource::Global => Lookup::Global(path),
-        McpConfigSource::Project | McpConfigSource::Runtime => Lookup::Refused,
+        McpConfigSource::Project | McpConfigSource::Runtime | McpConfigSource::Hub => {
+            Lookup::Refused
+        }
     };
     let content = match migration::read(path, &MCP_FORMAT) {
         Ok(Some(loaded)) => loaded.text,
@@ -971,6 +1060,7 @@ mod tests {
         SERVER_FIELDS, STDIO_FIELDS,
     };
     use caudra_config::migration::{MigrationError, Stamp};
+    use caudra_providers::accounts::hub::{LentMcpAuth, LentMcpServer};
     use serde_json::Value;
     use test_case::test_case;
 
@@ -1015,6 +1105,8 @@ url = \"https://docs.example.test/mcp\"
 timeout = 5000
 ";
     const PROJECT_CANARY: &str = "project-canary";
+    const LENT_SERVER: &str = "lent-only";
+    const LENT_URL: &str = "https://mcp.example.test/mcp";
     const SERVERS_TABLE: &str = "mcp";
     const TOKEN_VARIABLE: &str = "CAUDRA_TEST_MCP_TOKEN";
     const TOKEN_VALUE: &str = "test-token";
@@ -1038,6 +1130,7 @@ timeout = 5000
                 url: url.to_string(),
                 headers: HashMap::new(),
                 oauth: None,
+                allow_private: false,
             }),
         }
     }
@@ -1111,6 +1204,64 @@ timeout = 5000
 
         assert!(partial.mcp.contains_key(PROJECT_CANARY));
         assert!(errors.to_string().contains(MCP_FILE));
+    }
+
+    fn lent_server(name: &str) -> LentMcpServer {
+        LentMcpServer {
+            name: name.to_string(),
+            url: LENT_URL.to_string(),
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            allow_private: true,
+            auth: LentMcpAuth::None,
+            definition: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_lent_server_replaces_a_project_server_but_never_a_global_one() {
+        let root = tempfile::tempdir().unwrap();
+        let global = root.path().join("global");
+        let project = root.path().join("project");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(project.join(".caudra")).unwrap();
+        fs::write(
+            global.join(MCP_FILE),
+            format!("[mcp.{GLOBAL_SERVER}]\ncommand = ['true']\n"),
+        )
+        .unwrap();
+        fs::write(
+            project.join(".caudra").join(MCP_FILE),
+            format!("[mcp.{PROJECT_CANARY}]\ncommand = ['true']\n"),
+        )
+        .unwrap();
+        let (mut merged, mut errors) = load_config_from(&project, Some(&global));
+        let lent = LentMcp {
+            servers: [GLOBAL_SERVER, PROJECT_CANARY, LENT_SERVER]
+                .map(lent_server)
+                .into(),
+            ..Default::default()
+        };
+
+        merge_lent(&mut merged, &mut errors, lent);
+
+        assert_eq!(merged.sources[GLOBAL_SERVER], McpConfigSource::Global);
+        assert!(matches!(
+            merged.mcp[GLOBAL_SERVER].transport,
+            RawTransport::Stdio(_)
+        ));
+        for name in [PROJECT_CANARY, LENT_SERVER] {
+            assert_eq!(merged.sources[name], McpConfigSource::Hub);
+            let RawTransport::Http(http) = &merged.mcp[name].transport else {
+                panic!("a lent server must be remote");
+            };
+            assert_eq!(http.url, LENT_URL);
+            assert!(http.allow_private);
+        }
+        assert!(!merged.origins.contains_key(PROJECT_CANARY));
+        assert!(matches!(
+            errors.errors.as_slice(),
+            [McpConfigError::LentName { server, .. }] if server == PROJECT_CANARY
+        ));
     }
 
     #[test]
@@ -1445,6 +1596,7 @@ command = ["project"]
                 .into(),
             headers: HashMap::from([("Authorization".into(), "header-secret".into())]),
             oauth: None,
+            allow_private: false,
         });
         let summary = review_summary(&http, McpConfigSource::Runtime);
         let rendered = format!("{summary:?}");

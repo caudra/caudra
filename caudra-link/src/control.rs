@@ -1,6 +1,6 @@
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use caudra_storage::auth::validate_name;
+use caudra_storage::auth::{McpServerName, validate_name};
 use caudra_terminal_host::status::PaneMode;
 use futures::{
     future::poll_fn,
@@ -16,7 +16,7 @@ use serde::{
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     net::SocketAddr,
     str::FromStr,
@@ -91,6 +91,17 @@ pub const REFUSED_NAME_TAKEN: &str = "name_taken";
 /// Why a hub refuses an endpoint key lease: the node named a definition
 /// the hub no longer lends, so it waits for the new list.
 pub const REFUSED_STALE_DEFINITION: &str = "stale_definition";
+/// The shape of [`HubMcpServer`] this build reads.
+pub const HUB_MCP_VERSION: u32 = 1;
+/// The most MCP servers one [`Message::HubAccounts`] lends.
+pub const MAX_HUB_MCP_SERVERS: usize = 8;
+/// The longest `timeout` a [`HubMcpServer`] may ask, in milliseconds, as
+/// `mcp.toml` bounds it.
+pub const MAX_HUB_MCP_TIMEOUT_MS: u64 = 300_000;
+/// The codes a node refuses a [`HubMcpServer`] with, beside
+/// [`REFUSED_VERSION`], [`REFUSED_BASE_URL`], [`REFUSED_DEFINITION`],
+/// [`REFUSED_NAME_TAKEN`] and [`REFUSED_TOO_MANY`].
+pub const REFUSED_MCP_NAME: &str = "invalid_server_name";
 /// The comma between two entries of a JSON list.
 const SEPARATOR_BYTES: usize = 1;
 
@@ -672,6 +683,91 @@ pub struct RefusedEndpoint {
     pub code: String,
 }
 
+/// What a lease is for: one of the hub's accounts or the key of one of its
+/// model endpoints, which `provider` and `account` name, or what one of its
+/// MCP servers signs in with, which `account` names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseResource {
+    #[default]
+    Account,
+    McpServer,
+}
+
+impl LeaseResource {
+    fn is_account(&self) -> bool {
+        *self == Self::Account
+    }
+}
+
+/// How a lent MCP server signs in: not at all, with headers whose values
+/// the hub leases, or with the hub's own OAuth sign-in, whose access token
+/// it leases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubMcpAuth {
+    None,
+    Headers,
+    Oauth,
+}
+
+/// A remote HTTP MCP server of the hub's own global `mcp.toml`, which a node
+/// it lends it to keeps in memory only and sends requests to at `url`
+/// alone. It holds no secret and no reference to a file or a variable.
+/// `timeout` is in milliseconds, and `allow_private` lets the node reach it
+/// at a loopback, private, or link-local address, or over plain HTTP.
+/// `unknown` holds each field this build does not read, which refuses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubMcpServer {
+    pub version: u32,
+    pub name: String,
+    pub url: String,
+    pub timeout: u64,
+    pub auth: HubMcpAuth,
+    #[serde(default)]
+    pub allow_private: bool,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unknown: BTreeMap<String, Value>,
+}
+
+impl HubMcpServer {
+    /// The code a node refuses this definition with on its face, `None`
+    /// when it is one this build reads: its own shape with no other field,
+    /// an MCP server name, a timeout `mcp.toml` takes, and an `http` or
+    /// `https` URL with no credentials, query, or fragment.
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.version != HUB_MCP_VERSION {
+            Some(REFUSED_VERSION)
+        } else if !self.unknown.is_empty() || !(1..=MAX_HUB_MCP_TIMEOUT_MS).contains(&self.timeout)
+        {
+            Some(REFUSED_DEFINITION)
+        } else if McpServerName::new(&self.name).is_err() {
+            Some(REFUSED_MCP_NAME)
+        } else if self.url.chars().count() > MAX_HUB_PROVIDER_URL_CHARS
+            || !base_url_takes(&self.url)
+        {
+            Some(REFUSED_BASE_URL)
+        } else {
+            None
+        }
+    }
+
+    /// A digest of every field, which both ends compute alike, so a lease
+    /// goes only with the definition the node sends it to. It holds no
+    /// secret.
+    pub fn digest(&self) -> String {
+        let encoded = serde_json::to_vec(self).unwrap_or_default();
+        BASE64_URL_SAFE_NO_PAD.encode(digest(&SHA256, &encoded))
+    }
+}
+
+/// A hub MCP server a node refused, and the code that says why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedMcpServer {
+    pub name: String,
+    pub code: String,
+}
+
 /// Whether `base_url` is an `http` or `https` URL with a host and no
 /// credentials, query, or fragment.
 fn base_url_takes(base_url: &str) -> bool {
@@ -701,6 +797,10 @@ pub enum LeaseGrant {
         key: LeasedSecret,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+    },
+    /// The values of a lent MCP server's headers, by header name.
+    Headers {
+        headers: BTreeMap<String, LeasedSecret>,
     },
 }
 
@@ -861,9 +961,9 @@ pub enum Message {
     /// hub's management, told when a link opens and each time the list
     /// changes. A lease for an account the list no longer names ends with
     /// it, and a node in another tenure takes the list as empty. `providers`
-    /// defines the custom providers the accounts belong to, and `endpoints`
-    /// the hub's decision and embedding endpoints the node may use, which
-    /// hold only as long as the list does.
+    /// defines the custom providers the accounts belong to, `endpoints` the
+    /// hub's decision and embedding endpoints the node may use, and `mcp`
+    /// the hub's MCP servers, which hold only as long as the list does.
     HubAccounts {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tenure: Option<Locator>,
@@ -872,24 +972,31 @@ pub enum Message {
         providers: Vec<HubProvider>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         endpoints: Vec<HubEndpoint>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mcp: Vec<HubMcpServer>,
     },
-    /// The hub-defined providers and endpoints of the last
+    /// The hub-defined providers, endpoints, and MCP servers of the last
     /// [`Message::HubAccounts`] that the node refused, none once it took
     /// them all.
     HubProvidersRefused {
         refused: Vec<RefusedProvider>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         endpoints: Vec<RefusedEndpoint>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mcp: Vec<RefusedMcpServer>,
     },
-    /// Asks the hub to lend one of its accounts, or the key of one of its
-    /// model endpoints when `provider` names a [`ModelClass`]. `rejected`
-    /// is the access token the provider refused, which the hub renews only
-    /// while it is still the current one. `definition` is the
-    /// [`HubEndpoint::digest`] of the endpoint the node holds, which the hub
-    /// lends a key for only while it is still the current definition, and
-    /// refuses with [`REFUSED_STALE_DEFINITION`] otherwise.
+    /// Asks the hub to lend what `resource` names: one of its accounts, or
+    /// the key of one of its model endpoints when `provider` names a
+    /// [`ModelClass`], or what its MCP server `account` signs in with.
+    /// `rejected` is the access token the provider refused, which the hub
+    /// renews only while it is still the current one. `definition` is the
+    /// digest of the endpoint or MCP server the node holds, which the hub
+    /// lends for only while it is still the current definition, and refuses
+    /// with [`REFUSED_STALE_DEFINITION`] otherwise.
     LeaseRequest {
         request: Locator,
+        #[serde(default, skip_serializing_if = "LeaseResource::is_account")]
+        resource: LeaseResource,
         provider: String,
         account: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -902,8 +1009,10 @@ pub enum Message {
         request: Locator,
         outcome: LeaseOutcome,
     },
-    /// Withdraws what the hub lent for one of its accounts.
+    /// Withdraws what the hub lent for what `resource` names.
     LeaseRevoked {
+        #[serde(default, skip_serializing_if = "LeaseResource::is_account")]
+        resource: LeaseResource,
         provider: String,
         account: String,
     },

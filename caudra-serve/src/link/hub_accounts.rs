@@ -18,12 +18,14 @@ use axum::extract::{Path as UrlPath, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use caudra_agent::mcp::file::McpFileError;
 use caudra_config::providers::{ProvidersConfig, ProvidersFileError};
 use caudra_link::LinkError;
 use caudra_link::control::{
-    HubAccount, HubAccountKind as WireKind, HubEndpoint, HubProvider, LeaseGrant, LeaseOutcome,
-    LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_ENDPOINTS, MAX_HUB_PROVIDERS, Message, ModelClass,
-    QuotaWindowReading, RefusedEndpoint, RefusedProvider,
+    HubAccount, HubAccountKind as WireKind, HubEndpoint, HubMcpServer, HubProvider, LeaseGrant,
+    LeaseOutcome, LeasedSecret, MAX_CONTROL_MESSAGE, MAX_HUB_ENDPOINTS, MAX_HUB_MCP_SERVERS,
+    MAX_HUB_PROVIDERS, Message, ModelClass, QuotaWindowReading, RefusedEndpoint, RefusedMcpServer,
+    RefusedProvider,
 };
 use caudra_link::identity::{Encoded, Locator};
 use caudra_providers::accounts::hub::{
@@ -43,6 +45,7 @@ use tokio::task;
 
 use super::hub_endpoints::{self, EndpointAssignment, EndpointExports};
 use super::hub_leases::LEASE_TERM;
+use super::hub_mcp::{McpExports, McpHeld};
 use super::hub_providers::{self, Exports, HUB_PROVIDERS_PATH};
 use super::lease_work::Lent;
 use super::vault_quota::HubReading;
@@ -134,9 +137,9 @@ struct Stored {
     nodes: BTreeMap<String, Given>,
 }
 
-/// The accounts and model endpoints a node was given while it let this hub
-/// manage it in the tenure `tenure`, which hold only while that tenure
-/// lasts.
+/// The accounts, model endpoints, and MCP servers a node was given while it
+/// let this hub manage it in the tenure `tenure`, which hold only while
+/// that tenure lasts.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Given {
@@ -144,6 +147,8 @@ struct Given {
     assigned: Vec<Assignment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     endpoints: Vec<EndpointAssignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mcp: Vec<McpHeld>,
 }
 
 impl Given {
@@ -152,7 +157,12 @@ impl Given {
             tenure,
             assigned: Vec::new(),
             endpoints: Vec::new(),
+            mcp: Vec::new(),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.assigned.is_empty() && self.endpoints.is_empty() && self.mcp.is_empty()
     }
 }
 
@@ -169,7 +179,7 @@ fn give(stored: &mut Stored, id: &str, tenure: Option<&Locator>, change: impl Fn
     };
     let mut given = kept.unwrap_or_else(|| Given::new(tenure.clone()));
     change(&mut given);
-    if !given.assigned.is_empty() || !given.endpoints.is_empty() {
+    if !given.is_empty() {
         stored.nodes.insert(id.to_owned(), given);
     }
 }
@@ -180,6 +190,7 @@ fn give(stored: &mut Stored, id: &str, tenure: Option<&Locator>, change: impl Fn
 pub(crate) struct Held {
     pub accounts: Vec<Assignment>,
     pub endpoints: Vec<EndpointAssignment>,
+    pub mcp: Vec<McpHeld>,
 }
 
 impl Held {
@@ -188,6 +199,8 @@ impl Held {
         self.accounts.dedup();
         self.endpoints.sort();
         self.endpoints.dedup();
+        self.mcp.sort_by(|held, other| held.name.cmp(&other.name));
+        self.mcp.dedup_by(|held, other| held.name == other.name);
         self
     }
 }
@@ -205,6 +218,7 @@ fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
                 .map(|given| Held {
                     accounts: given.assigned.clone(),
                     endpoints: given.endpoints.clone(),
+                    mcp: given.mcp.clone(),
                 })
                 .unwrap_or_default();
             (id.clone(), held.sorted())
@@ -212,11 +226,19 @@ fn held_in(stored: &Stored, tenures: &Tenures) -> BTreeMap<String, Held> {
         .collect()
 }
 
-/// The hub's custom providers and model endpoints a node last refused.
+/// The hub's custom providers, model endpoints, and MCP servers a node
+/// last refused.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Refusals {
     pub providers: Vec<RefusedProvider>,
     pub endpoints: Vec<RefusedEndpoint>,
+    pub mcp: Vec<RefusedMcpServer>,
+}
+
+impl Refusals {
+    fn is_empty(&self) -> bool {
+        self.providers.is_empty() && self.endpoints.is_empty() && self.mcp.is_empty()
+    }
 }
 
 /// The tenure in which each node lets this hub manage it, by node id.
@@ -419,27 +441,17 @@ impl HubAccountsStore {
         borrowed
     }
 
-    /// Keeps which of the hub's custom providers and model endpoints node
-    /// `id` refused last, in memory only.
-    pub(crate) fn note_refused(
-        &self,
-        id: &str,
-        mut providers: Vec<RefusedProvider>,
-        mut endpoints: Vec<RefusedEndpoint>,
-    ) {
-        providers.truncate(MAX_HUB_PROVIDERS);
-        endpoints.truncate(MAX_HUB_ENDPOINTS);
+    /// Keeps which of the hub's custom providers, model endpoints, and MCP
+    /// servers node `id` refused last, in memory only.
+    pub(super) fn note_refused(&self, id: &str, mut refused: Refusals) {
+        refused.providers.truncate(MAX_HUB_PROVIDERS);
+        refused.endpoints.truncate(MAX_HUB_ENDPOINTS);
+        refused.mcp.truncate(MAX_HUB_MCP_SERVERS);
         let mut refusals = self.refusals.lock().unwrap_or_else(PoisonError::into_inner);
-        if providers.is_empty() && endpoints.is_empty() {
+        if refused.is_empty() {
             refusals.remove(id);
         } else {
-            refusals.insert(
-                id.to_owned(),
-                Refusals {
-                    providers,
-                    endpoints,
-                },
-            );
+            refusals.insert(id.to_owned(), refused);
         }
     }
 
@@ -603,6 +615,33 @@ impl HubAccountsStore {
             .collect())
     }
 
+    /// The MCP servers node `id` was given in `tenure`, none without one.
+    pub(super) fn mcp(
+        &self,
+        id: &str,
+        tenure: Option<&Locator>,
+    ) -> Result<Vec<McpHeld>, StoreError> {
+        let (_, given) = self.given(id, tenure)?;
+        Ok(given.map(|given| given.mcp).unwrap_or_default())
+    }
+
+    /// Each node's MCP servers, of those given in the tenure `tenures`
+    /// names.
+    pub(super) fn current_mcp(
+        &self,
+        tenures: &Tenures,
+    ) -> Result<BTreeMap<String, Vec<McpHeld>>, StoreError> {
+        Ok(self
+            .read()?
+            .nodes
+            .into_iter()
+            .filter(|(node, given)| {
+                tenures.get(node) == Some(&given.tenure) && !given.mcp.is_empty()
+            })
+            .map(|(node, given)| (node, given.mcp))
+            .collect())
+    }
+
     /// Each node's accounts, of those given in the tenure `tenures` names.
     fn current(&self, tenures: &Tenures) -> Result<BTreeMap<String, Vec<Assignment>>, StoreError> {
         Ok(self
@@ -712,6 +751,7 @@ impl HubAccountsStore {
                     give(stored, &id, tenures.get(&id), |given| {
                         given.assigned = held.accounts.clone();
                         given.endpoints = held.endpoints.clone();
+                        given.mcp = held.mcp.clone();
                     });
                     moved.insert(id, held.accounts);
                 }
@@ -864,6 +904,8 @@ pub(super) struct Lending {
     /// The hub's model endpoints the node may use, whose key digests
     /// `keys` holds by class and name.
     pub endpoints: Vec<HubEndpoint>,
+    /// The hub's remote MCP servers the node may use.
+    pub mcp: Vec<HubMcpServer>,
 }
 
 /// What node `id` may use now, as its links tell it: nothing while this
@@ -873,8 +915,9 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
         return Ok(Lending::default());
     };
     let (_, given) = links.hub_accounts.given(id, Some(&tenure))?;
-    let (assigned, endpoints) =
-        given.map_or_else(Default::default, |given| (given.assigned, given.endpoints));
+    let (assigned, endpoints, mcp) = given.map_or_else(Default::default, |given| {
+        (given.assigned, given.endpoints, given.mcp)
+    });
     let stored = vault(&links.store)?;
     let exports = Exports::read()?;
     let mut lending = Lending {
@@ -912,7 +955,30 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
             lending.endpoints.push(endpoint.clone());
         }
     }
+    if !mcp.is_empty() {
+        lending.mcp = match McpExports::read(&links.store) {
+            Ok(exports) => exports.lendable_all(&mcp),
+            Err(error) => {
+                tracing::warn!(node = %id, %error, "lent no MCP server: the hub's mcp.toml did not load");
+                Vec::new()
+            }
+        };
+    }
     Ok(lending)
+}
+
+/// The definitions of the MCP servers node `id` was given in `tenure`
+/// that the hub may lend now.
+pub(super) fn lent_mcp(
+    links: &LinkHub,
+    id: &str,
+    tenure: Option<&Locator>,
+) -> Result<Vec<HubMcpServer>, Failure> {
+    let held = links.hub_accounts.mcp(id, tenure)?;
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(McpExports::read(&links.store)?.lendable_all(&held))
 }
 
 /// Why the hub may not lend `account`: a Copilot token its own GitHub
@@ -965,13 +1031,14 @@ pub(super) fn managed_in(links: &LinkHub, id: &str) -> Result<Option<Locator>, L
     Ok(tenures(links)?.remove(id))
 }
 
-/// Whether node `id`'s list of `assigned` and `endpoints` fits in one
-/// control message, with each account told as the kind that takes the most
-/// room, so a change of kind never pushes it over.
+/// Whether node `id`'s list of `assigned`, `endpoints`, and `mcp` fits in
+/// one control message, with each account told as the kind that takes the
+/// most room, so a change of kind never pushes it over.
 pub(super) fn fits(
     assigned: &[Assignment],
     exports: &Exports,
     endpoints: Vec<HubEndpoint>,
+    mcp: Vec<HubMcpServer>,
 ) -> bool {
     let accounts: Vec<HubAccount> = assigned
         .iter()
@@ -984,11 +1051,13 @@ pub(super) fn fits(
     let providers = definitions(&accounts, exports);
     providers.len() <= MAX_HUB_PROVIDERS
         && endpoints.len() <= MAX_HUB_ENDPOINTS
+        && mcp.len() <= MAX_HUB_MCP_SERVERS
         && Message::HubAccounts {
             tenure: Some(MEASURED_TENURE),
             accounts,
             providers,
             endpoints,
+            mcp,
         }
         .encode()
         .is_ok()
@@ -1464,6 +1533,17 @@ impl From<LinkError> for Failure {
     }
 }
 
+impl From<McpFileError> for Failure {
+    fn from(error: McpFileError) -> Self {
+        match error {
+            McpFileError::Invalid { path, .. } => {
+                Self::Unreadable(format!("{} does not parse", path.display()))
+            }
+            error => Self::Unreadable(error.to_string()),
+        }
+    }
+}
+
 impl From<caudra_providers::AgentError> for Failure {
     fn from(error: caudra_providers::AgentError) -> Self {
         Self::Unreadable(error.to_string())
@@ -1521,7 +1601,8 @@ async fn replace(
             }
             let (_, endpoints) = links.hub_accounts.endpoints(&id, tenure.as_ref())?;
             let endpoints = EndpointExports::read(&links.store)?.lendable_all(&endpoints);
-            if !fits(&assigned, &exports, endpoints) {
+            let mcp = lent_mcp(&links, &id, tenure.as_ref())?;
+            if !fits(&assigned, &exports, endpoints, mcp) {
                 return Err(Failure::TooMany);
             }
             let count = assigned.len();
