@@ -18,12 +18,24 @@ export const OUTCOME_LABELS: Record<Outcome, string> = {
 export const NOT_SENT_DETAIL = "Caudra stopped before sending the change, so the node saved nothing."
 export const UNKNOWN_DETAIL = "Caudra sent the change, but the page stopped before the node answered. Check the node to see whether it saved it."
 
+/** What one setting or provider came to on a node. */
+export interface ItemResult {
+  key: string
+  label: string
+  outcome: Outcome
+  reason: string | null
+  applies?: Applies
+}
+
+/** What a node came to: the outcome of its first change that did not save, else of the rest, and each setting or
+ * provider's own. A node left out before it was read has no items. */
 export interface NodeResult {
   node: NodeId
   label: string
   outcome: Outcome
   reason: string | null
   applies?: Applies
+  items: ItemResult[]
 }
 
 /** How many results came out each way, such as "2 saved, 1 failed". */

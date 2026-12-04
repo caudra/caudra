@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react"
 
 import type { Accounts } from "@/accounts/api"
 import { eachAtMost, NODES_AT_ONCE } from "@/accounts/fleet"
-import { applyTo, bulkPort, operationTitle, plannedResult, SETTINGS_TOO_OLD, targetRows, type BulkOperation, type BulkPort, type NodeRead, type TargetRow } from "@/bulk/apply"
+import { applyTo, bulkPort, operationTitle, plannedResult, SETTINGS_TOO_OLD, targetRows, type BulkOperation, type BulkPort, type NodeRead, type ReadyRead, type TargetRow } from "@/bulk/apply"
 import { NOT_SENT_DETAIL, type NodeResult, type Outcome, type Receipt, type Unanswered } from "@/bulk/outcomes"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
@@ -26,8 +26,8 @@ export interface Progress {
 }
 
 /**
- * Copies one node-owned value to many nodes while `open`, once: each chosen node is read first, the review shows what
- * each holds and what it would hold, and a write goes to each node that takes it against the revision read there, at
+ * Copies node-owned values to many nodes while `open`, once: each chosen node is read first, the review shows what
+ * each holds and what it would hold, and the writes go to each node that takes any against the revision read there, at
  * most [`NODES_AT_ONCE`] at a time. A node offline or not managed is never attempted, and nothing waits for it. A node
  * that changed in between is read again and shown, never written over. Closing stops the run: a write already sent
  * still gets its answer, and the rest are never sent. `initial` is the operation, or null to choose one first, and
@@ -127,7 +127,7 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
   const run = async (nodes: readonly TargetRow[], read: ReadonlyMap<NodeId, NodeRead>, kept: readonly NodeResult[]) => {
     if (port === null || operation === null) return
     const planned: NodeResult[] = []
-    const writes: { row: TargetRow; read: Extract<NodeRead, { state: "ready" }> }[] = []
+    const writes: { row: TargetRow; read: ReadyRead }[] = []
     for (const row of nodes) {
       const answer = read.get(row.id)
       if (answer === undefined) continue
@@ -159,7 +159,7 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
     const stop = () => {
       const never = writes.filter(({ row }) => unanswered.get(row.id) === "queued")
       for (const { row } of never) unanswered.delete(row.id)
-      heard = [...heard, ...never.map(({ row }): NodeResult => ({ node: row.id, label: row.label, outcome: "not_sent", reason: NOT_SENT_DETAIL }))]
+      heard = [...heard, ...never.map(({ row }): NodeResult => ({ node: row.id, label: row.label, outcome: "not_sent", reason: NOT_SENT_DETAIL, items: [] }))]
       remember()
     }
     signal.addEventListener("abort", stop)
@@ -173,7 +173,7 @@ export function useBulkApply(initial: BulkOperation | null, open: boolean, prese
       await eachAtMost(writes, NODES_AT_ONCE, async ({ row, read: ready }) => {
         unanswered.set(row.id, "sending")
         remember()
-        const written = await applyTo(port, row, ready)
+        const written = await applyTo(port, row, ready, replace)
         unanswered.delete(row.id)
         if (written.fresh) fresh.set(row.id, written.fresh)
         heard = [...heard, written.result]

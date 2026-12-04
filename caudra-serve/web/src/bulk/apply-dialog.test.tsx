@@ -3,7 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act, createRef } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { BulkApplyDialog, type SettingSeed } from "#web/bulk/apply-dialog"
+import { BulkApplyDialog, chosenCount, type BulkApplyProps, type SettingSeed } from "#web/bulk/apply-dialog"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { CHANGED_ON_NODE, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPTED } from "@/bulk/apply"
 import { RECEIPT_KEY, type Receipt } from "@/bulk/outcomes"
@@ -11,7 +11,8 @@ import { PAGE_SIZE } from "@/lib/pages"
 import { selectAll } from "@/nodes/fleet"
 import { nodeIdSchema, nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
-import type { Envelope, SettingField, Stored } from "@/settings/api"
+import { capabilitiesPath, schemaPath, settingsPath, type Envelope, type SettingField, type SettingsSchema, type Stored } from "@/settings/api"
+import { SECRET_NOT_COPIED } from "@/settings/form"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
 
@@ -33,6 +34,19 @@ const FIELD: SettingField = {
 const envelope = (stored: Stored | null): Envelope => ({ stored, effective: stored, source: stored === null ? "default" : "global", locked_by: null, revision: "1", applies: "now", env_invalid: false })
 const SEED: SettingSeed = { source: SELF_NODE, field: FIELD, envelope: envelope({ state: "value", value: "light" }), previous: null }
 const MANY = 500
+const FONT = "ui.font"
+const TOKEN = "ui.token"
+const FONT_FIELD: SettingField = { ...FIELD, key: FONT, name: "font", label: "Font", kind: "text", default: null, default_text: null, choices: [] }
+const TOKEN_FIELD: SettingField = { ...FONT_FIELD, key: TOKEN, name: "token", label: "Token", secret: true }
+const AGENT_FIELD: SettingField = { ...FONT_FIELD, key: "agent.name", name: "name", label: "Name" }
+const SCHEMA: SettingsSchema = {
+  version: 1,
+  sections: [
+    { id: "ui", title: "Interface", tables: [{ path: ["ui"], docs: "", fields: [FIELD, FONT_FIELD, TOKEN_FIELD] }] },
+    { id: "agent", title: "Agent", tables: [{ path: ["agent"], docs: "", fields: [AGENT_FIELD] }] },
+  ],
+}
+const HUB_SETTINGS = { [KEY]: envelope({ state: "value", value: "light" }), [FONT]: envelope({ state: "value", value: "mono" }), [TOKEN]: envelope({ state: "hidden" }), [AGENT_FIELD.key]: envelope(null) }
 /** `count` online nodes named in order, so the targets list them as made. */
 const fleet = (count: number) => Array.from({ length: count }, (_, index) => linked(nodeIdSchema.parse(index.toString(36).padStart(43, "0")), `node ${String(index).padStart(3, "0")}`, true))
 
@@ -59,6 +73,7 @@ async function mount(
   write: (sent: Sent, count: number) => Response | Promise<Response>,
   stored: Record<string, Stored | null> = { [GPU]: null, [LAB]: { state: "value", value: "solarized" } },
   nodes: LinkedNode[] = NODES,
+  start: BulkApplyProps["start"] = SEED,
 ) {
   const sent: Sent[] = []
   const revisions = new Map<string, number>()
@@ -66,11 +81,14 @@ async function mount(
     fetch: async (requested, init) => {
       const path = String(requested)
       if (path === NODES_PATH) return Response.json(nodes)
+      if (path === capabilitiesPath(SELF_NODE)) return Response.json({ version: 1, operations: ["settings.read", "settings.write"] })
+      if (path === schemaPath(SELF_NODE)) return Response.json(SCHEMA)
+      if (path === settingsPath(SELF_NODE)) return Response.json({ revision: "1", project: null, settings: HUB_SETTINGS })
       const node = nodes.find((listed) => listed.online && path.startsWith(nodePrefix(listed.id)))?.id
       if (node === undefined) return new Promise<Response>(() => undefined)
       if (path.endsWith("/manage/capabilities")) return Response.json({ version: 1, operations: ["settings.read", "settings.write"] })
       const revision = revisions.get(node) ?? 1
-      if ((init?.method ?? "GET") === "GET") return Response.json({ revision: String(revision), project: null, settings: { [KEY]: envelope(stored[node] ?? null) } })
+      if ((init?.method ?? "GET") === "GET") return Response.json({ revision: String(revision), project: null, settings: { [KEY]: envelope(stored[node] ?? null), [FONT]: envelope(null) } })
       const request = { node, ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown }
       sent.push(request)
       const answer = await write(request, sent.length)
@@ -94,7 +112,7 @@ async function mount(
   const show = (open: boolean) => act(async () => root.render(
     <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
-        <TooltipProvider><BulkApplyDialog start={SEED} preset={preset} open={open} onOpenChange={() => {}} opener={opener} /></TooltipProvider>
+        <TooltipProvider><BulkApplyDialog start={start} preset={preset} open={open} onOpenChange={() => {}} opener={opener} /></TooltipProvider>
       </StoreContext.Provider>
     </RouterContextProvider>,
   ))
@@ -106,6 +124,7 @@ async function mount(
 const testId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 const result = (node: string) => document.querySelector<HTMLElement>(`[data-testid="bulk-apply-result"][data-node="${node}"]`)
 const saved = () => Response.json({ revision: "2", changed: [{ key: KEY, applies: "now" }] })
+const box = (selector: string) => document.querySelector<HTMLButtonElement>(`${selector} button[role="checkbox"]`)!
 
 async function click(element: HTMLElement | null) {
   await act(async () => element!.click())
@@ -222,4 +241,29 @@ test("many nodes show a page at a time, and Select all chooses every node on eve
 
   expect(rows()[0]!.textContent).toContain("node 050")
   expect([...document.querySelectorAll<HTMLButtonElement>('[data-testid="bulk-apply-row"] button[role="checkbox"]')].every((box) => box.getAttribute("aria-checked") === "true")).toBe(true)
+})
+
+test("a group's box chooses every setting it can copy, and each node takes them all in one write", async () => {
+  const { sent } = await mount(saved, { [GPU]: null, [LAB]: null }, NODES, "setting")
+  const interfaceGroup = '[data-testid="bulk-apply-group"][data-group="ui"]'
+  const token = document.querySelector(`[data-testid="bulk-apply-choice"][data-key="${TOKEN}"]`)!
+
+  expect(token.textContent).toContain(SECRET_NOT_COPIED)
+  expect(token.querySelector("button")!.disabled).toBe(true)
+  expect(testId("bulk-apply-next")!.hasAttribute("disabled")).toBe(true)
+  await click(box(`[data-testid="bulk-apply-choice"][data-key="${KEY}"]`))
+  expect(document.querySelector(`${interfaceGroup} [data-testid="bulk-apply-group-toggle"]`)!.getAttribute("aria-checked")).toBe("mixed")
+  await click(document.querySelector<HTMLElement>(`${interfaceGroup} [data-testid="bulk-apply-group-toggle"]`))
+
+  expect(testId("bulk-apply-selected")!.textContent).toBe(chosenCount("setting", 2))
+  await click(testId("bulk-apply-next"))
+  await click(testId("bulk-apply-review"))
+  await click(testId("bulk-apply-apply"))
+
+  const edits = { edits: [{ op: "set", key: KEY, value: "light" }, { op: "set", key: FONT, value: "mono" }] }
+  expect(sent.map((request) => [request.node, request.body]).sort()).toEqual([[GPU, edits], [LAB, edits]].sort())
+  expect([...document.querySelectorAll<HTMLElement>(`[data-testid="bulk-apply-result"][data-node="${GPU}"] [data-testid="bulk-apply-result-item"]`)].map((item) => item.dataset.key)).toEqual([KEY, FONT])
+  const receipt = JSON.parse(sessionStorage.getItem(RECEIPT_KEY)!) as Receipt
+  expect(receipt.title).toBe(`${KEY}, ${FONT}`)
+  expect(JSON.stringify(receipt)).not.toContain("mono")
 })

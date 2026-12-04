@@ -6,8 +6,8 @@ import { errorMessage } from "@/lib/error-message"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { WRITE_OPERATION, type Applies, type Envelope, type SettingEdit, type SettingField, type SettingsClient, type Stored } from "@/settings/api"
-import { copyable, fieldLabel, lockedBy, namesReference, SOURCE_LABELS, storedText } from "@/settings/form"
-import type { NodeResult, Outcome } from "@/bulk/outcomes"
+import { copyable, lockedBy, namesReference, SOURCE_LABELS, storedText } from "@/settings/form"
+import type { ItemResult, NodeResult, Outcome } from "@/bulk/outcomes"
 
 const NOT_FOUND_STATUS = 404
 const STALE_STATUS = 412
@@ -16,6 +16,8 @@ const PARTLY_SAVED_KIND = "partly_saved"
 const NOT_MANAGING_KIND = "not_managing"
 const BUSY_KIND = "accounts_busy"
 const ACCOUNTS_WRITE_OPERATION = "accounts.write"
+/** How many names a run's title lists before it counts the rest. */
+const TITLE_NAMES = 3
 /** How many times a node whose accounts are busy is asked in all, and how long the first wait before asking again is. */
 export const ATTEMPTS = 4
 export const FIRST_BACKOFF_MS = 500
@@ -23,6 +25,8 @@ export const FIRST_BACKOFF_MS = 500
 export const DEFAULT_SWITCHING: StrategyValues = { strategy: "drain", switch_below: 5, prefer_below: 20, windows: null }
 /** The sources whose value in force is not the one in the global file. */
 const OVERRIDING = new Set(["project", "env", "cli"])
+/** Which outcome speaks for a node the review leaves without a write. */
+const UNWRITTEN_ORDER: readonly Outcome[] = ["skipped", "not_attempted", "unchanged"]
 
 export const OFFLINE_NOT_ATTEMPTED = "Offline. Caudra skips it and queues nothing for it."
 export const SETTINGS_TOO_OLD = "This node's Caudra cannot change its settings from here. Update Caudra on the node."
@@ -32,6 +36,7 @@ export const NOT_PLAIN_ON_NODE = "It holds a reference or a value this page can'
 export const DIFFERENT_KEPT = "It has a value of its own, so it keeps it. Choose Replace different values to change it too."
 export const CHANGED_ON_NODE = "It changed on the node during the run, so Caudra saved nothing there. Review it again."
 export const WENT_OFFLINE = "The node went offline before the change reached it, so it saved nothing."
+export const STOPPED_AFTER_FAILURE = "Caudra sent nothing more to this node after a change failed."
 export const REMOVES_SETTING = "Removes the setting from this node's caudra.toml"
 export const NOT_SET = "Not set"
 export const EVERY_WINDOW = "every window"
@@ -40,8 +45,6 @@ export const noProvider = (provider: string) => `This node has no ${provider} ac
 export const readFailed = (message: string) => `Could not read it: ${message}`
 export const noAnswer = (message: string) => `Caudra sent the change, but no answer came back (${message}). Check the node, or retry.`
 export const notSetText = (fallback: string | null) => (fallback === null ? NOT_SET : `${NOT_SET}, default ${fallback}`)
-export const strategyText = (values: StrategyValues) =>
-  `${STRATEGY_LABELS[values.strategy]}. ${PREFER_LABEL} ${values.prefer_below}%, ${SWITCH_LABEL.toLowerCase()} ${values.switch_below}%, watching ${values.windows === null ? EVERY_WINDOW : values.windows.join(", ")}.`
 
 /** How Auto chooses among one provider's accounts, the part of it that means the same on every node. */
 export interface StrategyValues {
@@ -52,14 +55,53 @@ export interface StrategyValues {
   windows: string[] | null
 }
 
-/** One node-owned value copied from `source` to other nodes, and what `source` held before its last change on the
- * page, which tells a node still on the old value from one with a value of its own. A setting's `previous` is null
- * when the key was not set, and undefined when the page never saw it change. */
-export type BulkOperation =
-  | { kind: "setting"; source: NodeId; key: string; label: string; edit: SettingEdit; previous: Stored | null | undefined }
-  | { kind: "strategy"; source: NodeId; provider: string; label: string; values: StrategyValues; previous: StrategyValues }
+/** The parts of a strategy that copy on their own. */
+export type StrategyField = "strategy" | "thresholds" | "windows"
+export const STRATEGY_FIELDS: readonly StrategyField[] = ["strategy", "thresholds", "windows"]
+export const STRATEGY_FIELD_LABELS: Record<StrategyField, string> = { strategy: "Strategy", thresholds: "Switch thresholds", windows: "Quota windows" }
+const FIELD_KEYS: Record<StrategyField, readonly (keyof StrategyValues)[]> = { strategy: ["strategy"], thresholds: ["prefer_below", "switch_below"], windows: ["windows"] }
 
-/** What a node does with the operation: take it, have it already, or keep a value of its own. */
+const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+
+export function strategyFieldText(values: StrategyValues, field: StrategyField): string {
+  switch (field) {
+    case "strategy":
+      return STRATEGY_LABELS[values.strategy]
+    case "thresholds":
+      return `${PREFER_LABEL} ${values.prefer_below}%, ${SWITCH_LABEL.toLowerCase()} ${values.switch_below}%`
+    case "windows":
+      return capitalized(`watching ${values.windows === null ? EVERY_WINDOW : values.windows.join(", ")}`)
+  }
+}
+
+export const strategyText = (values: StrategyValues, fields: readonly StrategyField[] = STRATEGY_FIELDS) =>
+  `${fields.map((field) => strategyFieldText(values, field)).join(". ")}.`
+
+/** One key copied from the source: its value, or a reset, and what the source held before its last change on the
+ * page, which tells a node still on the old value from one with a value of its own. `previous` is null when the key
+ * was not set, and undefined when the page never saw it change. */
+export interface SettingItem {
+  key: string
+  label: string
+  edit: SettingEdit
+  previous: Stored | null | undefined
+}
+
+/** The chosen parts of how Auto chooses among one provider's accounts, keyed by the provider. */
+export interface StrategyItem {
+  key: string
+  label: string
+  fields: readonly StrategyField[]
+  values: StrategyValues
+  previous: StrategyValues
+}
+
+/** Node-owned values copied from `source` to other nodes: settings, or account strategies. */
+export type BulkOperation =
+  | { kind: "setting"; source: NodeId; items: SettingItem[] }
+  | { kind: "strategy"; source: NodeId; items: StrategyItem[] }
+
+/** What a node does with an item: take it, have it already, or keep a value of its own. */
 export type Fit = "change" | "unchanged" | "different"
 
 /** What one node holds before and after, as the review shows it. */
@@ -71,8 +113,11 @@ export interface NodeView {
   applies: Applies | null
 }
 
-export type ReadyRead = { state: "ready"; revision: string; fit: Fit; view: NodeView; patch: PoolPatch | null }
-/** One node as read before a write: ready, or left out with why. */
+/** One item as read on a node: ready to compare, or left out with why. */
+export type ItemRead = { key: string; label: string } & ({ state: "ready"; fit: Fit; view: NodeView; patch: PoolPatch | null } | { state: "not_attempted"; reason: string })
+export type ReadyItem = Extract<ItemRead, { state: "ready" }>
+export type ReadyRead = { state: "ready"; revision: string; items: ItemRead[] }
+/** One node as read before a write: each item at one revision, or the node left out with why. */
 export type NodeRead = ReadyRead | { state: "not_attempted"; reason: string }
 
 /** A node the flow may target, with why it would not be attempted, null when it would. */
@@ -98,12 +143,17 @@ function skipReason(node: LinkedNode): string | null {
   return node.online ? null : OFFLINE_NOT_ATTEMPTED
 }
 
-/** Copies what `source` stores for `field`: its value, or a reset when it stores none. Null when the key may not be
+/** Copies what the source stores for `field`: its value, or a reset when it stores none. Null when the key may not be
  * copied: a secret, a value the page cannot show, or one naming a reference. */
-export function settingOperation(source: NodeId, field: SettingField, envelope: Envelope, previous: Stored | null | undefined): BulkOperation | null {
+export function settingItem(field: SettingField, envelope: Envelope, previous: Stored | null | undefined): SettingItem | null {
   if (!copyable(field, envelope)) return null
   const edit: SettingEdit = envelope.stored?.state === "value" ? { op: "set", key: field.key, value: envelope.stored.value } : { op: "unset", key: field.key }
-  return { kind: "setting", source, key: field.key, label: fieldLabel(field), edit, previous }
+  return { key: field.key, label: field.key, edit, previous }
+}
+
+export function settingOperation(source: NodeId, field: SettingField, envelope: Envelope, previous: Stored | null | undefined): BulkOperation | null {
+  const item = settingItem(field, envelope, previous)
+  return item === null ? null : { kind: "setting", source, items: [item] }
 }
 
 export const strategyValues = (provider: ProviderAccounts): StrategyValues => ({
@@ -113,8 +163,12 @@ export const strategyValues = (provider: ProviderAccounts): StrategyValues => ({
   windows: provider.windows ?? null,
 })
 
+export const strategyItem = (provider: ProviderAccounts, fields: readonly StrategyField[] = STRATEGY_FIELDS, previous: StrategyValues = DEFAULT_SWITCHING): StrategyItem => ({
+  key: provider.provider, label: provider.name, fields, values: strategyValues(provider), previous,
+})
+
 export function strategyOperation(source: NodeId, provider: ProviderAccounts, previous: StrategyValues = DEFAULT_SWITCHING): BulkOperation {
-  return { kind: "strategy", source, provider: provider.provider, label: provider.name, values: strategyValues(provider), previous }
+  return { kind: "strategy", source, items: [strategyItem(provider, STRATEGY_FIELDS, previous)] }
 }
 
 const sameValue = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right)
@@ -124,33 +178,46 @@ function sameStored(left: Stored | null, right: Stored | null): boolean {
   return left.state === "value" && right.state === "value" && sameValue(left.value, right.value)
 }
 
-/** How what a node stores for a key meets `operation`, comparing what the files hold, never the defaults: a node
- * takes the change while it stores what the source stored before its last change. When the page never saw that
- * change, only a node that stores nothing for the key takes it. */
-export function settingFit(operation: Extract<BulkOperation, { kind: "setting" }>, stored: Stored | null): Fit {
-  const target: Stored | null = operation.edit.op === "set" ? { state: "value", value: operation.edit.value } : null
+/** How what a node stores for a key meets `item`, comparing what the files hold, never the defaults: a node takes the
+ * change while it stores what the source stored before its last change. When the page never saw that change, only a
+ * node that stores nothing for the key takes it. */
+export function settingFit(item: SettingItem, stored: Stored | null): Fit {
+  const target: Stored | null = item.edit.op === "set" ? { state: "value", value: item.edit.value } : null
   if (sameStored(stored, target)) return "unchanged"
-  if (operation.previous === undefined) return stored === null ? "change" : "different"
-  return sameStored(stored, operation.previous) ? "change" : "different"
+  if (item.previous === undefined) return stored === null ? "change" : "different"
+  return sameStored(stored, item.previous) ? "change" : "different"
 }
 
-export function strategyFit(operation: Extract<BulkOperation, { kind: "strategy" }>, current: StrategyValues): Fit {
-  if (sameValue(current, operation.values)) return "unchanged"
-  return sameValue(current, operation.previous) ? "change" : "different"
+/** The values of `fields` alone, in a fixed order. */
+const chosen = (values: StrategyValues, fields: readonly StrategyField[]) => fields.flatMap((field) => FIELD_KEYS[field].map((key) => values[key]))
+
+export function strategyFit(item: StrategyItem, current: StrategyValues): Fit {
+  const now = chosen(current, item.fields)
+  if (sameValue(now, chosen(item.values, item.fields))) return "unchanged"
+  return sameValue(now, chosen(item.previous, item.fields)) ? "change" : "different"
 }
 
-/** The fields of `wanted` that differ from `current`. */
-export function strategyPatch(current: StrategyValues, wanted: StrategyValues): PoolPatch {
-  return Object.fromEntries(Object.entries(wanted).filter(([field, value]) => !sameValue(current[field as keyof StrategyValues], value))) as PoolPatch
+/** The values of `fields` in `wanted` that differ from `current`. */
+export function strategyPatch(current: StrategyValues, wanted: StrategyValues, fields: readonly StrategyField[] = STRATEGY_FIELDS): PoolPatch {
+  const keys = fields.flatMap((field) => FIELD_KEYS[field]).filter((key) => !sameValue(current[key], wanted[key]))
+  return Object.fromEntries(keys.map((key) => [key, wanted[key]])) as PoolPatch
 }
 
 /** What a node stores for a key, as the review shows it. */
 export const valueText = (stored: Stored | null, fallback: string | null) => (stored === null ? notSetText(fallback) : storedText(stored))
 
+/** A node's new revision after a write, and when each item it wrote applies, in the order sent. */
+export interface Written {
+  revision: string
+  applies: Applies[]
+}
+
 /** Reads and writes one operation on any node. */
 export interface BulkPort {
   read: (node: NodeId, signal?: AbortSignal) => Promise<NodeRead>
-  write: (node: NodeId, read: ReadyRead) => Promise<Applies>
+  /** The requests a node's writes go in, in order: every setting in one, each provider in its own. */
+  batches: (items: readonly ReadyItem[]) => ReadyItem[][]
+  write: (node: NodeId, revision: string, items: readonly ReadyItem[]) => Promise<Written>
 }
 
 export interface BulkClients {
@@ -202,6 +269,29 @@ function keptReason(envelope: Envelope): string | null {
   return null
 }
 
+function settingRead(item: SettingItem, envelope: Envelope | undefined): ItemRead {
+  const named = { key: item.key, label: item.label }
+  if (envelope === undefined) return { ...named, state: "not_attempted", reason: KEY_UNKNOWN }
+  const kept = keptReason(envelope)
+  if (kept !== null) return { ...named, state: "not_attempted", reason: kept }
+  const effective = OVERRIDING.has(envelope.source) && envelope.effective !== null ? `${storedText(envelope.effective)} (${SOURCE_LABELS[envelope.source]})` : null
+  const after = item.edit.op === "set" ? storedText({ state: "value", value: item.edit.value }) : REMOVES_SETTING
+  return { ...named, state: "ready", fit: settingFit(item, envelope.stored), view: { before: storedOnNode(envelope), after, effective, applies: envelope.applies }, patch: null }
+}
+
+function strategyRead(item: StrategyItem, provider: ProviderAccounts | undefined): ItemRead {
+  const named = { key: item.key, label: item.label }
+  if (provider === undefined) return { ...named, state: "not_attempted", reason: noProvider(item.label) }
+  const current = strategyValues(provider)
+  return {
+    ...named,
+    state: "ready",
+    fit: strategyFit(item, current),
+    view: { before: strategyText(current, item.fields), after: strategyText(item.values, item.fields), effective: null, applies: null },
+    patch: strategyPatch(current, item.values, item.fields),
+  }
+}
+
 export function bulkPort(operation: BulkOperation, { settings, accounts, writer }: BulkClients, wait: (ms: number) => Promise<void>): BulkPort {
   /** The operations `node` answers, none for a node too old to list them. */
   async function advertised(node: NodeId, signal?: AbortSignal): Promise<string[]> {
@@ -216,73 +306,111 @@ export function bulkPort(operation: BulkOperation, { settings, accounts, writer 
     if (operation.kind === "setting") {
       if (!(await advertised(node, signal)).includes(WRITE_OPERATION)) return { state: "not_attempted", reason: SETTINGS_TOO_OLD }
       const reply = await settings.read(node, undefined, signal)
-      const envelope = reply.settings[operation.key]
-      if (envelope === undefined) return { state: "not_attempted", reason: KEY_UNKNOWN }
-      const kept = keptReason(envelope)
-      if (kept !== null) return { state: "not_attempted", reason: kept }
-      const effective = OVERRIDING.has(envelope.source) && envelope.effective !== null ? `${storedText(envelope.effective)} (${SOURCE_LABELS[envelope.source]})` : null
-      const after = operation.edit.op === "set" ? storedText({ state: "value", value: operation.edit.value }) : REMOVES_SETTING
-      return {
-        state: "ready",
-        revision: reply.revision,
-        fit: settingFit(operation, envelope.stored),
-        view: { before: storedOnNode(envelope), after, effective, applies: envelope.applies },
-        patch: null,
-      }
+      return { state: "ready", revision: reply.revision, items: operation.items.map((item) => settingRead(item, reply.settings[item.key])) }
     }
     if (!(await advertised(node, signal)).includes(ACCOUNTS_WRITE_OPERATION)) return { state: "not_attempted", reason: READ_ONLY_ACCOUNTS }
     const listed = await accounts.list(node, signal)
     if (listed.revision === undefined) return { state: "not_attempted", reason: READ_ONLY_ACCOUNTS }
-    const provider = listed.providers.find((shown) => shown.provider === operation.provider)
-    if (provider === undefined) return { state: "not_attempted", reason: noProvider(operation.label) }
-    const current = strategyValues(provider)
-    return {
-      state: "ready",
-      revision: listed.revision,
-      fit: strategyFit(operation, current),
-      view: { before: strategyText(current), after: strategyText(operation.values), effective: null, applies: null },
-      patch: strategyPatch(current, operation.values),
+    return { state: "ready", revision: listed.revision, items: operation.items.map((item) => strategyRead(item, listed.providers.find((shown) => shown.provider === item.key))) }
+  }
+  async function writeOnce(node: NodeId, revision: string, items: readonly ReadyItem[]): Promise<Written> {
+    if (operation.kind === "setting") {
+      const edits = items.flatMap((item) => operation.items.find((listed) => listed.key === item.key)?.edit ?? [])
+      const written = await settings.write(node, revision, edits)
+      return { revision: written.revision, applies: items.map((item) => written.changed.find((change) => change.key === item.key)?.applies ?? item.view.applies ?? "now") }
     }
+    const [item] = items
+    if (item === undefined) return { revision, applies: [] }
+    const changed = await writer.change(node, item.key, revision, item.patch ?? {})
+    return { revision: changed.revision, applies: [changed.applies] }
   }
   return {
     read: (node, signal) => retried(() => readOnce(node, signal), wait).catch(unread),
-    write: (node, read) =>
-      retried(async () => {
-        if (operation.kind === "setting") {
-          const written = await settings.write(node, read.revision, [operation.edit])
-          return written.changed.find((change) => change.key === operation.key)?.applies ?? read.view.applies ?? "now"
-        }
-        return (await writer.change(node, operation.provider, read.revision, read.patch ?? {})).applies
-      }, wait),
+    batches: (items) => (operation.kind === "setting" ? [[...items]] : items.map((item) => [item])),
+    write: (node, revision, items) => retried(() => writeOnce(node, revision, items), wait),
   }
 }
 
-/** Writes `read` to `node` and answers its result, with what the node holds now when the write met a change. A
- * write that failed keeps the revision the review read, so trying it again never writes over a change made since. */
-export async function applyTo(port: BulkPort, row: Pick<TargetRow, "id" | "label">, read: ReadyRead): Promise<{ result: NodeResult; fresh?: NodeRead }> {
-  const result = (outcome: Outcome, reason: string | null, applies?: Applies): NodeResult => ({ node: row.id, label: row.label, outcome, reason, ...(applies && { applies }) })
-  try {
-    return { result: result("saved", null, await port.write(row.id, read)) }
-  } catch (error) {
-    if (!(error instanceof Refused)) return { result: result("unknown", noAnswer(errorMessage(error))) }
-    if (error.status === STALE_STATUS) return { result: result("changed", CHANGED_ON_NODE), fresh: await port.read(row.id) }
-    if (kindOf(error) === PARTLY_SAVED_KIND) {
-      const now = await port.read(row.id)
-      return { result: now.state === "ready" && now.fit === "unchanged" ? result("saved", null) : result("failed", error.message) }
-    }
-    if (offline(error)) return { result: result("offline", WENT_OFFLINE) }
-    if (error.status >= 500) return { result: result("failed", error.message) }
-    return { result: result("refused", error.message) }
+/** What the review leaves each item of a node: a write, or an outcome without one. */
+export function planItems(read: ReadyRead, replace: boolean): { writes: ReadyItem[]; left: ItemResult[] } {
+  const writes: ReadyItem[] = []
+  const left: ItemResult[] = []
+  for (const item of read.items) {
+    const result = (outcome: Outcome, reason: string | null) => left.push({ key: item.key, label: item.label, outcome, reason })
+    if (item.state === "not_attempted") result("not_attempted", item.reason)
+    else if (item.fit === "unchanged") result("unchanged", null)
+    else if (item.fit === "different" && !replace) result("skipped", DIFFERENT_KEPT)
+    else writes.push(item)
   }
+  return { writes, left }
 }
 
 /** What the review leaves a node without a write: why not, or null when it is written. */
 export function plannedResult(row: Pick<TargetRow, "id" | "label">, read: NodeRead, replace: boolean): NodeResult | null {
-  const result = (outcome: Outcome, reason: string | null): NodeResult => ({ node: row.id, label: row.label, outcome, reason })
-  if (read.state === "not_attempted") return result("not_attempted", read.reason)
-  if (read.fit === "unchanged") return result("unchanged", null)
-  if (read.fit === "different" && !replace) return result("skipped", DIFFERENT_KEPT)
-  return null
+  if (read.state === "not_attempted") return { node: row.id, label: row.label, outcome: "not_attempted", reason: read.reason, items: [] }
+  const { writes, left } = planItems(read, replace)
+  if (writes.length > 0) return null
+  const lead = UNWRITTEN_ORDER.flatMap((outcome) => left.find((item) => item.outcome === outcome) ?? [])[0]
+  return { node: row.id, label: row.label, outcome: lead?.outcome ?? "unchanged", reason: lead?.reason ?? null, items: left }
 }
 
-export const operationTitle = (operation: BulkOperation) => (operation.kind === "setting" ? operation.key : `${operation.label} accounts`)
+/** What a failed write came to: the outcome of its items, the node as it reads now when that tells more, and whether
+ * the node may take its next request, at the revision it reads now. */
+async function failedWrite(port: BulkPort, row: Pick<TargetRow, "id">, batch: readonly ReadyItem[], error: unknown): Promise<{ outcome: Outcome; reason: string; fresh?: NodeRead; saved?: string[]; revision?: string }> {
+  if (!(error instanceof Refused)) return { outcome: "unknown", reason: noAnswer(errorMessage(error)) }
+  if (error.status === STALE_STATUS) return { outcome: "changed", reason: CHANGED_ON_NODE, fresh: await port.read(row.id) }
+  if (kindOf(error) === PARTLY_SAVED_KIND) {
+    const now = await port.read(row.id)
+    if (now.state !== "ready") return { outcome: "failed", reason: error.message }
+    const saved = batch.flatMap((item) => (now.items.some((held) => held.key === item.key && held.state === "ready" && held.fit === "unchanged") ? [item.key] : []))
+    return { outcome: "failed", reason: error.message, saved, revision: now.revision }
+  }
+  if (offline(error)) return { outcome: "offline", reason: WENT_OFFLINE }
+  if (error.status >= 500) return { outcome: "failed", reason: error.message }
+  return { outcome: "refused", reason: error.message }
+}
+
+/** Writes what the review leaves `read` to write on `node`, each request at the revision the last one answered,
+ * stopping at the first that does not save, and answers its result, with what the node holds now when a write met a
+ * change. A write that failed keeps the revision the review read, so trying it again never writes over a change made
+ * since. */
+export async function applyTo(port: BulkPort, row: Pick<TargetRow, "id" | "label">, read: ReadyRead, replace: boolean): Promise<{ result: NodeResult; fresh?: NodeRead }> {
+  const { writes, left } = planItems(read, replace)
+  const done: ItemResult[] = []
+  const named = (item: ReadyItem, outcome: Outcome, reason: string | null, applies?: Applies): ItemResult => ({ key: item.key, label: item.label, outcome, reason, ...(applies && { applies }) })
+  let revision = read.revision
+  let fresh: NodeRead | undefined
+  const batches = port.batches(writes)
+  for (const [index, batch] of batches.entries()) {
+    try {
+      const written = await port.write(row.id, revision, batch)
+      revision = written.revision
+      done.push(...batch.map((item, at) => named(item, "saved", null, written.applies[at])))
+      continue
+    } catch (error) {
+      const failed = await failedWrite(port, row, batch, error)
+      fresh = failed.fresh
+      const saved = new Set(failed.saved)
+      done.push(...batch.map((item) => (saved.has(item.key) ? named(item, "saved", null) : named(item, failed.outcome, failed.reason))))
+      if (saved.size === batch.length && failed.revision !== undefined) {
+        revision = failed.revision
+        continue
+      }
+    }
+    done.push(...batches.slice(index + 1).flat().map((item) => named(item, "not_sent", STOPPED_AFTER_FAILURE)))
+    break
+  }
+  const order = new Map(read.items.map((item, index) => [item.key, index]))
+  const items = [...done, ...left].sort((one, other) => (order.get(one.key) ?? 0) - (order.get(other.key) ?? 0))
+  const lead = done.find((item) => item.outcome !== "saved")
+  const applies = done.find((item) => item.applies !== undefined && item.applies !== "now")?.applies
+  const result: NodeResult = { node: row.id, label: row.label, outcome: lead?.outcome ?? "saved", reason: lead?.reason ?? null, ...(applies && { applies }), items }
+  return fresh === undefined ? { result } : { result, fresh }
+}
+
+/** What a run is called where it is remembered: the keys or providers it copies, never a value. */
+export function operationTitle(operation: BulkOperation): string {
+  const names = operation.items.map((item) => (operation.kind === "setting" ? item.key : item.label))
+  const shown = names.length <= TITLE_NAMES ? names.join(", ") : `${names.slice(0, TITLE_NAMES - 1).join(", ")} and ${names.length - TITLE_NAMES + 1} more`
+  return operation.kind === "setting" ? shown : `${shown} accounts`
+}

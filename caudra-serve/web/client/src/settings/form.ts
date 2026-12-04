@@ -51,6 +51,9 @@ const EMPTY_LIST = "[]"
 export const ON = "On"
 export const OFF = "Off"
 export const USES_REFERENCE = "Uses a reference, so it can't be copied."
+export const SECRET_NOT_COPIED = "A secret. Caudra never copies secrets."
+export const HIDDEN_NOT_COPIED = "Holds a value this page can't show, so it can't be copied."
+export const lockedNotCopied = (holder: string) => `${lockedBy(holder)}, so it can't be copied.`
 const REFERENCE_MARKS = ["{env:", "{file:"]
 
 export function fieldLabel(field: SettingField): string {
@@ -126,6 +129,14 @@ export const usesReference = (field: SettingField, envelope: Envelope | undefine
 /** Whether a key may be copied to other nodes: never a secret, and only a plain value that names no reference, or none. */
 export const copyable = (field: SettingField, envelope: Envelope | undefined) =>
   !field.secret && envelope !== undefined && (envelope.stored === null || envelope.stored.state === "value") && !usesReference(field, envelope)
+
+/** Why the bulk apply dialog cannot copy a key from its source, null when it can. */
+export function uncopyableReason(field: SettingField, envelope: Envelope): string | null {
+  if (field.secret) return SECRET_NOT_COPIED
+  if (envelope.locked_by !== null) return lockedNotCopied(envelope.locked_by)
+  if (usesReference(field, envelope)) return USES_REFERENCE
+  return copyable(field, envelope) ? null : HIDDEN_NOT_COPIED
+}
 
 /** What the form holds for a key the user changed: a value as typed, or the key removed, so the default applies. */
 export type Input = boolean | string | string[]
