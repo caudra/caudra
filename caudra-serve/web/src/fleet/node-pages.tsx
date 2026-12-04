@@ -176,6 +176,7 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
   if (!known) return <NodesProblem />
   return (
     <StickyStack
+      tuck
       className="-mx-4 -mt-2 flex flex-col gap-2 px-4 pt-2 data-stuck:border-transparent"
       data-testid="node-header"
       header={
