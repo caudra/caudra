@@ -44,8 +44,8 @@ use crate::link::LinkPhase;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
-    NodePolicy, host_label, hub_lines, hub_status, pair_hub, remove_hub, reset_key,
-    reset_key_preview,
+    NodePolicy, host_label, hub_lines, hub_status, own_node_id, pair_hub, pair_unless_paired,
+    remove_hub, reset_key, reset_key_preview,
 };
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
@@ -817,6 +817,68 @@ fn a_new_key_waits_for_the_node_to_stop_then_forgets_every_hub() {
     assert_eq!(backups.len(), 1);
     pair_hub(&store, &node.rig.invite(), Some(HUB_LABEL), true).unwrap();
     assert!(hub_lines(&store).unwrap().contains(HUB_LABEL));
+}
+
+/// `caudra node --invitation-file` pairs once: started again with the spent
+/// invitation, it links with the pin it has. After a key reset, a new
+/// invitation pairs it as a new node.
+#[test]
+fn an_invitation_pairs_a_node_once_and_again_only_after_a_key_reset() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let storage = state_dir(&state);
+    let store = LinkStore::open(storage.persistent_path()).unwrap();
+    let url = rig.invite();
+
+    let paired = pair_unless_paired(&store, &url).unwrap();
+    let restarted = pair_unless_paired(&store, &url).unwrap();
+    let first = own_node_id(&storage).unwrap();
+    drop(store);
+    reset_key(&storage).unwrap();
+    let store = LinkStore::open(storage.persistent_path()).unwrap();
+    let repaired = pair_unless_paired(&store, &rig.invite()).unwrap();
+    let second = own_node_id(&storage).unwrap();
+
+    assert!(paired.is_some());
+    assert_eq!(restarted, None);
+    assert_eq!(second, node_id(store.identity().public()));
+    assert!(repaired.is_some());
+    assert_ne!(second, first);
+    assert!(rig.node(&first).is_some());
+    assert!(rig.node(&second).is_some());
+}
+
+#[test]
+fn a_spent_invitation_fails_a_machine_not_paired() {
+    let rig = Rig::start();
+    let url = rig.invite();
+    let first = private_dir();
+    let second = private_dir();
+    let paired = LinkStore::open(first.path()).unwrap();
+    let unpaired = LinkStore::open(second.path()).unwrap();
+    pair_unless_paired(&paired, &url).unwrap();
+
+    let refused = pair_unless_paired(&unpaired, &url);
+
+    assert!(
+        matches!(refused, Err(NodeError::NotPaired(..))),
+        "{refused:?}"
+    );
+    assert_eq!(hub_lines(&unpaired).unwrap(), NO_PAIRED_HUB_LINE);
+}
+
+#[test]
+fn a_machine_without_a_link_key_has_no_node_id() {
+    let state = private_dir();
+
+    let id = own_node_id(&state_dir(&state));
+
+    assert!(matches!(id, Err(NodeError::NoKey)), "{id:?}");
+    assert!(
+        NodeIdentity::existing(&state.path().canonicalize().unwrap())
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// A reset that cannot keep a copy of the hubs fails before it writes the

@@ -1,4 +1,5 @@
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use caudra_config::Feature;
 use caudra_serve::TerminalHolders;
 use caudra_serve::{
     HeadlessNode, HostSessions, LimitDefaults, LinkStore, LiveNodePolicy, NodeError, NodeLabel,
-    NodeParts, Projects, StatusFeed, print_line,
+    NodeParts, Projects, StatusFeed, pair_unless_paired, print_line,
 };
 use caudra_storage::{StateDir, hold_instance, paths};
 use color_eyre::Result;
@@ -31,12 +32,15 @@ const NODE_ALLOWS_NEW_SESSIONS: bool = true;
 
 /// `caudra node`: serves this machine to the hubs it paired with, inside
 /// the link limits, until stopped, as `name` to a hub that has no name for
-/// it yet. `roots` replace the roots of the machine's own limits. Exits at
-/// once, before any dial, when the link storage refuses.
+/// it yet. `roots` replace the roots of the machine's own limits. With
+/// `invitation_file`, pairs with the hub its URL names first, unless paired
+/// with it already. Exits at once, before any dial, when the link storage
+/// refuses.
 pub fn run(
     roots: Vec<PathBuf>,
     hubs: Vec<String>,
     name: Option<NodeLabel>,
+    invitation_file: Option<PathBuf>,
     cli: &Cli,
     held: &mut HeldToExit,
 ) -> Result<ExitCode> {
@@ -46,6 +50,15 @@ pub fn run(
         Ok(store) => store,
         Err(refused) => return Ok(failed(&refused.into())),
     };
+    if let Some(file) = invitation_file {
+        let url = fs::read_to_string(&file)
+            .with_context(|| format!("read the invitation in {}", file.display()))?;
+        match pair_unless_paired(&store, url.trim()) {
+            Ok(Some(paired)) => print_line(paired),
+            Ok(None) => {}
+            Err(error) => return Ok(failed(&error)),
+        }
+    }
     let hold = hold_instance(&storage).context("register this Caudra as running")?;
     let served = acp::prepare(None, cli, storage, setup::MODE_NODE, started)?;
     let graphs = cli.startup.features.enabled(Feature::Graphs);
