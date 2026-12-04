@@ -4,6 +4,7 @@ import { SearchIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader } from "#web/components/ui/dialog"
@@ -158,17 +159,23 @@ function Targets({ flow, resource, lendable }: { flow: Flow; resource: HubResour
   const all = chosen === open.length ? true : chosen === 0 ? false : "indeterminate"
   if (flow.rows.length === 0) return <p className="text-muted-foreground">{NO_NODES}</p>
   return (
-    <>
-      <div className="relative">
-        <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-        <Input type="search" aria-label={SEARCH_NODES} placeholder={SEARCH_NODES} value={flow.query} onChange={(event) => flow.setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="manage-nodes-search" />
-      </div>
-      {open.length > 0 && (
-        <div className="flex items-center gap-3 border-b pb-2">
-          <Checkbox id={`${id}-all`} checked={open.length > 0 && all} onCheckedChange={() => flow.chooseMatching(lendable)} data-testid="manage-nodes-all" />
-          <Label htmlFor={`${id}-all`}>{flow.query.trim() === "" ? SELECT_ALL : SELECT_MATCHING}</Label>
-        </div>
-      )}
+    <StickyStack
+      className="-mx-4 flex flex-col gap-2 px-4 pb-2"
+      header={
+        <>
+          <div className="relative">
+            <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" aria-label={SEARCH_NODES} placeholder={SEARCH_NODES} value={flow.query} onChange={(event) => flow.setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="manage-nodes-search" />
+          </div>
+          {open.length > 0 && (
+            <div className="flex items-center gap-3">
+              <Checkbox id={`${id}-all`} checked={open.length > 0 && all} onCheckedChange={() => flow.chooseMatching(lendable)} data-testid="manage-nodes-all" />
+              <Label htmlFor={`${id}-all`}>{flow.query.trim() === "" ? SELECT_ALL : SELECT_MATCHING}</Label>
+            </div>
+          )}
+        </>
+      }
+    >
       {shown.length === 0 && <p className="text-muted-foreground">{NO_MATCH}</p>}
       <ul className="flex flex-col divide-y">
         {shown.map((row) => {
@@ -188,7 +195,7 @@ function Targets({ flow, resource, lendable }: { flow: Flow; resource: HubResour
           )
         })}
       </ul>
-    </>
+    </StickyStack>
   )
 }
 
@@ -233,13 +240,19 @@ function Results({ results, label }: { results: readonly NodeOutcome[]; label: (
   const refused = results.filter((result) => result.outcome === "refused")
   const shown = refusedOnly && refused.length > 0 ? refused : results
   return (
-    <>
-      <p role="status" data-testid="manage-nodes-summary">{resultSummary(results)}</p>
-      {refused.length > 0 && (
-        <Button size="sm" variant="outline" aria-pressed={refusedOnly} onClick={() => setRefusedOnly(!refusedOnly)} className="self-start pointer-coarse:min-h-11" data-testid="manage-nodes-refused-only">
-          {REFUSED_ONLY} ({refused.length})
-        </Button>
-      )}
+    <StickyStack
+      className="-mx-4 flex flex-col gap-2 px-4 pb-2"
+      header={
+        <>
+          <p role="status" data-testid="manage-nodes-summary">{resultSummary(results)}</p>
+          {refused.length > 0 && (
+            <Button size="sm" variant="outline" aria-pressed={refusedOnly} onClick={() => setRefusedOnly(!refusedOnly)} className="self-start pointer-coarse:min-h-11" data-testid="manage-nodes-refused-only">
+              {REFUSED_ONLY} ({refused.length})
+            </Button>
+          )}
+        </>
+      }
+    >
       <ul className="flex flex-col divide-y">
         {shown.map((result) => {
           const reason = outcomeReason(result)
@@ -261,6 +274,6 @@ function Results({ results, label }: { results: readonly NodeOutcome[]; label: (
           )
         })}
       </ul>
-    </>
+    </StickyStack>
   )
 }

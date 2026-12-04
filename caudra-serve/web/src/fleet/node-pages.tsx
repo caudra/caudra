@@ -8,6 +8,7 @@ import { BulkApply } from "#web/bulk/bulk-apply"
 import { BulkReceipt } from "#web/bulk/receipt"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
@@ -103,7 +104,7 @@ export function NodesPage() {
       <PageHeader title="Nodes" topic="nodes" description={NODES_DETAIL} actions={<PairDialog />} />
       <BulkReceipt />
       {selecting && (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <Sticky className="-mx-4 -my-2 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2" data-testid="nodes-search-bar">
           <div className="relative min-w-48 flex-1">
             <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input type="search" aria-label={SEARCH_MACHINES} placeholder={SEARCH_MACHINES} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="nodes-search" />
@@ -114,7 +115,7 @@ export function NodesPage() {
               <Label htmlFor={`${id}-all`}>{selectAll(matching.length, query.trim() !== "")}</Label>
             </div>
           )}
-        </div>
+        </Sticky>
       )}
       <NodeList accounts={nodes} onOpen={(node) => void navigate({ to: "/nodes/$node/overview", params: { node } })} selection={selecting ? { chosen, choose, query } : undefined} />
       {chosen.size > 0 && (
@@ -174,18 +175,26 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
   }
   if (!known) return <NodesProblem />
   return (
-    <>
-      <PageHeader title={id === SELF_NODE || node === undefined ? hub : node.label} topic={SECTION_HELP[section]} actions={<NodePicker current={id} section={section} />} />
-      <nav aria-label="Node pages" className="flex gap-1 overflow-x-auto border-b">
-        {NODE_SECTIONS.map((shown) => (
-          <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
-            {NODE_SECTION_LABELS[shown]}
-          </Link>
-        ))}
-      </nav>
+    <StickyStack
+      tuck
+      className="-mx-4 -mt-2 flex flex-col gap-2 px-4 pt-2 data-stuck:border-transparent"
+      data-testid="node-header"
+      header={
+        <>
+          <PageHeader title={id === SELF_NODE || node === undefined ? hub : node.label} topic={SECTION_HELP[section]} actions={<NodePicker current={id} section={section} />} />
+          <nav aria-label="Node pages" className="flex gap-1 overflow-x-auto border-b">
+            {NODE_SECTIONS.map((shown) => (
+              <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
+                {NODE_SECTION_LABELS[shown]}
+              </Link>
+            ))}
+          </nav>
+        </>
+      }
+    >
       <NodesProblem />
       {children}
-    </>
+    </StickyStack>
   )
 }
 

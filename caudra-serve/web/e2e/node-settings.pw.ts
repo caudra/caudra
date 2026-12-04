@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { NO_PROJECT, SECRET_SET, SECRET_UNSET, STALE } from "../client/src/settings/form"
 import { startSession } from "./actions"
 import { openServerPage } from "./settings"
+import { stepBackUnderHeaders } from "./sticky"
 
 const exec = promisify(execFile)
 const USER_AGENT = "web.user_agent"
@@ -25,6 +26,7 @@ const SCHEMA = "/api/n/self/manage/settings/schema"
 const SETTINGS = "/api/n/self/manage/settings"
 const CONFIG_VERSION = 9
 const CANARY = "sk-e2e-canary-0123456789"
+const FLASH_DURATION = "ui.flash_duration_ms"
 const path = (page: Page) => new URL(page.url()).pathname
 const field = (page: Page, key: string) => page.getByRole("main").getByTestId(`settings-field-${key}`)
 
@@ -192,4 +194,13 @@ test("a chosen project shows the values its file sets beside the global ones it 
   await page.getByTestId("settings-project").click()
   await page.getByRole("option", { name: NO_PROJECT, exact: true }).click()
   await expect(projectValue).toHaveCount(0)
+})
+
+test("a control stepped back to from the keyboard comes out from under the node's header and the section bar", async ({ page }) => {
+  await signIn(page)
+  await page.goto(UI_SECTION)
+  const input = field(page, FLASH_DURATION).locator("input")
+  await expect(input).toBeVisible()
+
+  await stepBackUnderHeaders(page, input)
 })

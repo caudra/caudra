@@ -7,6 +7,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { HelpButton } from "#web/docs/help-button"
@@ -127,7 +128,7 @@ function ClassSection({ node, kind, reply, models }: { node: NodeId; kind: Model
   const [removing, setRemoving] = useState<string | null>(null)
   return (
     <section aria-labelledby={heading} className="flex flex-col gap-2" data-testid={`models-${kind}`}>
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      <Sticky className="-mx-4 -my-1 flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-1" data-testid={`models-${kind}-header`}>
         <div className="flex items-center gap-1">
           <h2 id={heading} className="font-medium">{CLASS_TITLES[kind]}</h2>
           <HelpButton topic={CLASS_HELP[kind]} label={CLASS_TITLES[kind]} className="pointer-coarse:size-11" />
@@ -136,7 +137,7 @@ function ClassSection({ node, kind, reply, models }: { node: NodeId; kind: Model
           {reply.endpoints.length > 0 && <ActivePicker kind={kind} reply={reply} models={models} />}
           {models.canWrite && <AddEndpointDialog kind={kind} reply={reply} models={models} />}
         </div>
-      </div>
+      </Sticky>
       <p className="text-sm text-muted-foreground">
         {CLASS_DETAILS[kind]}
         {kind === "decisions" && (
