@@ -540,6 +540,7 @@ mod tests {
     #[test_case(false, CURRENT; "session_cwd")]
     #[test_case(true, REMOTE; "remote_tools")]
     fn git_probe_uses_session_repository_without_an_action(remote: bool, reason: &str) {
+        crate::engine::run_in_process();
         smol::block_on(async {
             let fixture = AutomationFixture::default();
             let repo = gix::init(fixture.project()).unwrap();
