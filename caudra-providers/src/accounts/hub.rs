@@ -251,8 +251,9 @@ pub enum LentMcpAuth {
 
 /// A remote MCP server the managing hub lends, as this process holds it in
 /// memory: where it sends, how long it waits, whether it may reach a
-/// private address, how it signs in, and the digest of the definition, which
-/// whatever it signs in with is leased for alone.
+/// private address, how it signs in, and `definition`, which binds it to
+/// its lend: the tenure the hub lent it in and the digest of its
+/// definition, which whatever it signs in with is leased for alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LentMcpServer {
     pub name: String,

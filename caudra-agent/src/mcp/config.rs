@@ -16,6 +16,7 @@ use url::{Host, Url};
 use super::error::McpError;
 use super::kind::McpServerKind;
 use super::protocol::ServerDiscovery;
+use super::revocation::Revocation;
 use crate::permissions::canonical_json_sha256;
 use crate::tools::is_builtin_tool;
 use caudra_config::atomic_file::{self, AtomicFileError, Locking};
@@ -229,6 +230,9 @@ pub struct McpConfig {
     pub sources: HashMap<String, McpConfigSource>,
     #[serde(skip)]
     pub project_root: Option<PathBuf>,
+    /// What binds each server the hub lends to its lend, by name.
+    #[serde(skip)]
+    pub lent_bindings: HashMap<String, String>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -291,8 +295,8 @@ pub struct ServerConfig {
     pub timeout: Duration,
     pub transport: Transport,
     /// The managing hub lends it, so it signs in only with what the hub
-    /// lends.
-    pub lent: bool,
+    /// lends, and sends only until the hub takes it back.
+    pub lent: Option<Revocation>,
 }
 
 /// Static OAuth client used when the server has no registration endpoint.
@@ -439,7 +443,7 @@ pub fn parse_server(name: String, server: RawServerConfig) -> Result<ServerConfi
         name,
         timeout: Duration::from_millis(server.timeout),
         transport,
-        lent: false,
+        lent: None,
     })
 }
 
@@ -840,6 +844,9 @@ pub(super) fn merge_lent(merged: &mut McpConfig, errors: &mut McpConfigErrors, l
         merged
             .sources
             .insert(server.name.clone(), McpConfigSource::Hub);
+        merged
+            .lent_bindings
+            .insert(server.name.clone(), server.definition);
         merged.mcp.insert(
             server.name,
             RawServerConfig {
