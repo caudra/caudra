@@ -10,7 +10,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Display;
 use std::fs;
-use std::io::BufWriter;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
@@ -52,7 +52,7 @@ use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use crate::fs::tree::GitMark;
-use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout};
+use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout, GraphRow};
 use crate::scm::remote::{NamedWebRemote, WebRemote};
 
 mod compare;
@@ -94,6 +94,17 @@ pub(crate) const ID_LENGTH: usize = 7;
 pub const HISTORY_WALK_LIMIT: usize = 10_000;
 /// The most commits one history page returns, whatever the caller asked for.
 pub const HISTORY_PAGE_LIMIT: usize = 500;
+/// The most bytes of JSON one graph page's commits and rows take, so a page of long messages or
+/// many lanes still fits the git engine's answer. The next page goes on where it stopped.
+pub(in crate::scm) const MAX_GRAPH_PAGE_BYTES: usize = 12 * MIB;
+/// The most bytes of a commit's subject, author or email a history page carries.
+const MAX_PAGE_LINE_BYTES: usize = 4 * 1024;
+/// The most bytes of a commit's body a history page carries.
+const MAX_PAGE_BODY_BYTES: usize = 64 * 1024;
+/// What ends a subject, author or email a history page cut short.
+pub const LINE_CUT: &str = "…";
+/// What ends a body a history page cut short.
+pub const BODY_CUT: &str = "\n\n(The rest of this message is too long to show here.)";
 /// What a detached `HEAD` is called among the refs of its commit.
 const DETACHED_HEAD: &str = "HEAD";
 const HEAD: &str = "HEAD";
@@ -664,10 +675,10 @@ impl Repo {
             .iter()
             .filter_map(|(id, refs)| Some((id.to_string(), lane_name(refs, &remotes)?.to_owned())))
             .collect();
-        let history = page_of(&repo, &mut topology, offset, limit)?;
+        let mut history = page_of(&repo, &mut topology, offset, limit)?;
         let upstream = self.upstream()?;
-        let window = offset..offset + history.commits.len();
-        let lineage = lineage(&repo, &topology.nodes, window.end);
+        let end = offset + history.commits.len();
+        let lineage = lineage(&repo, &topology.nodes, end);
         let commits: Vec<GraphCommit<'_>> = lineage
             .iter()
             .map(|(id, parents)| GraphCommit { id, parents })
@@ -677,14 +688,21 @@ impl Repo {
             .iter()
             .map(ObjectId::to_string)
             .collect();
+        let head = history.head.clone();
         let context = GraphContext {
-            head: history.head.as_deref(),
+            head: head.as_deref(),
             upstream: upstream.as_ref(),
             changes: *source == HistorySource::Auto,
             remote_only: Some(&remote_only),
             lane_names: Some(&lane_names),
         };
-        let layout = graph::layout(&commits, &context, window);
+        let mut layout = graph::layout(&commits, &context, offset..end);
+        let fitting = fitting(&history.commits, &layout.rows, MAX_GRAPH_PAGE_BYTES);
+        if fitting < history.commits.len() {
+            history.commits.truncate(fitting);
+            history.next = Some(offset + fitting);
+            layout = graph::layout(&commits, &context, offset..offset + fitting);
+        }
         Ok(GraphPage {
             history,
             layout,
@@ -1682,7 +1700,7 @@ fn page_of(
         .iter()
         .map(|node| {
             Ok(HistoryCommit {
-                commit: commit_of(repo, node.id)?,
+                commit: shortened(commit_of(repo, node.id)?),
                 refs: topology.refs.remove(&node.id).unwrap_or_default(),
                 boundary: edge.as_ref().is_some_and(|edge| edge.contains(&node.id)),
                 remote_only: topology.remote_only.contains(&node.id),
@@ -1695,6 +1713,66 @@ fn page_of(
         head: topology.head.map(|id| id.to_string()),
         shallow: edge.is_some(),
     })
+}
+
+/// `commit` with its subject, author, email and body cut to what a history page carries, each
+/// ending in a marker where it was cut.
+fn shortened(mut commit: Commit) -> Commit {
+    for line in [&mut commit.summary, &mut commit.author, &mut commit.email] {
+        shorten(line, MAX_PAGE_LINE_BYTES, LINE_CUT);
+    }
+    if let Some(body) = &mut commit.body {
+        shorten(body, MAX_PAGE_BODY_BYTES, BODY_CUT);
+    }
+    commit
+}
+
+/// Cuts `text` to at most `max` bytes at a character boundary, `marker` taking the last of them.
+fn shorten(text: &mut String, max: usize, marker: &str) {
+    if text.len() > max {
+        text.truncate(text.floor_char_boundary(max - marker.len()));
+        text.push_str(marker);
+    }
+}
+
+/// How many of `commits`, from the first, fit `budget` bytes of JSON with the rows `rows` lays
+/// out for them, and never fewer than one.
+fn fitting(commits: &[HistoryCommit], rows: &[GraphRow], budget: usize) -> usize {
+    let mut rows = rows.iter();
+    let mut taken: usize = 0;
+    for (index, commit) in commits.iter().enumerate() {
+        taken = taken.saturating_add(json_bytes(commit));
+        for row in rows.by_ref() {
+            taken = taken.saturating_add(json_bytes(row));
+            if row.id.is_some() {
+                break;
+            }
+        }
+        if taken > budget {
+            return index.max(1);
+        }
+    }
+    commits.len()
+}
+
+/// The bytes `value` takes as JSON.
+pub(in crate::scm) fn json_bytes(value: &impl Serialize) -> usize {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, value).map_or(usize::MAX, |()| counted.0)
+}
+
+/// A writer that only counts what it is given.
+struct Counted(usize);
+
+impl Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The first `end` commits of a walk as the graph lays them out. A parent
@@ -2614,10 +2692,11 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Apart, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison, ConflictKind,
-        DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, LineStats, MAX_FILE_BYTES,
-        MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, lane_name, mirrored,
-        split_remote_branch,
+        Apart, BODY_CUT, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison,
+        ConflictKind, DETACHED_HEAD, GitMark, HistorySource, ID_LENGTH, LINE_CUT, LineStats,
+        MAX_FILE_BYTES, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_BODY_BYTES, MAX_PAGE_LINE_BYTES,
+        MAX_REVISION_BYTES, Ref, RefKind, RefTarget, Repo, ScmError, Upstream, json_bytes,
+        lane_name, mirrored, split_remote_branch,
     };
     use crate::scm::engine::Engine;
     use crate::scm::graph::RowKind;
@@ -3313,6 +3392,46 @@ mod tests {
         commit(tmp.path(), &subject);
 
         assert_eq!(repo.log().unwrap()[0].summary, subject, "{NO_MESSAGE}");
+    }
+
+    /// A graph page carries a subject and a body no longer than it shows, each ending in a
+    /// marker where it was cut.
+    #[test]
+    fn a_page_cuts_a_message_past_what_it_carries() {
+        let (tmp, repo) = repository();
+        let subject = "s".repeat(2 * MAX_PAGE_LINE_BYTES);
+        let body = "b".repeat(2 * MAX_PAGE_BODY_BYTES);
+        commit(tmp.path(), &format!("{subject}\n\n{body}"));
+
+        let page = repo.graph(&HistorySource::Auto, 0, PAGE).unwrap();
+        let commit = &page.history.commits[0].commit;
+
+        assert_eq!(commit.summary.len(), MAX_PAGE_LINE_BYTES);
+        assert!(commit.summary.ends_with(LINE_CUT));
+        let shown = commit.body.as_deref().expect("a body");
+        assert_eq!(shown.len(), MAX_PAGE_BODY_BYTES);
+        assert!(shown.ends_with(BODY_CUT));
+    }
+
+    /// A page of commits whose messages together outgrow what one answer carries stops where
+    /// they run out, and the next page goes on from there.
+    #[test]
+    fn a_page_stops_where_its_bytes_run_out() {
+        let (tmp, repo) = repository();
+        let body = "b".repeat(MAX_PAGE_BODY_BYTES);
+        let made = MAX_GRAPH_PAGE_BYTES / MAX_PAGE_BODY_BYTES + 1;
+        for index in 0..made {
+            commit(tmp.path(), &format!("{index}\n\n{body}"));
+        }
+
+        let first = repo.graph(&HistorySource::Auto, 0, made + 1).unwrap();
+        let shown = first.history.commits.len();
+        let rest = repo.graph(&HistorySource::Auto, shown, made + 1).unwrap();
+
+        assert!(shown < made, "{shown}");
+        assert_eq!(first.history.next, Some(shown));
+        assert_eq!(shown + rest.history.commits.len(), made + 1);
+        assert!(json_bytes(&first.history.commits) <= MAX_GRAPH_PAGE_BYTES);
     }
 
     #[test]

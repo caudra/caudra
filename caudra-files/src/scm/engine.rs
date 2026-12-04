@@ -37,10 +37,10 @@ use super::remote::WebRemote;
 use super::repo::{
     BlobSides, BranchStates, Change, Commit, CommitDetail, CommitFiles, CommitSummary,
     CompareRequest, Compared, ConflictKind, ConflictLabels, ConflictSides, ConflictStages,
-    Diverged, FileLog, GraphPage, HistorySource, KnownApart, Mergeability, Operation, Ref, Refs,
-    Repo, Resolved, RevisionReader, ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
-    bounded_blob, detail_of, diverged_of, file_log_in, log_of, object_sources_of, read_error,
-    remember, remembered,
+    Diverged, FileLog, GraphPage, HISTORY_WALK_LIMIT, HistorySource, KnownApart,
+    MAX_GRAPH_PAGE_BYTES, Mergeability, Operation, Ref, Refs, Repo, Resolved, RevisionReader,
+    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream, bounded_blob, detail_of,
+    diverged_of, file_log_in, log_of, object_sources_of, read_error, remember, remembered,
 };
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use flights::Flights;
@@ -59,6 +59,12 @@ pub const INTERACTIVE_LIMITS: Limits = Limits {
 pub const WALK_LIMITS: Limits = INTERACTIVE_LIMITS;
 /// The most commits one page of a graph walks to lay out.
 pub const GRAPH_PAGE_LIMIT: usize = 200;
+/// The most lanes a graph page lays out side by side: each runs to a commit, and a walk finds no
+/// more than [`HISTORY_WALK_LIMIT`].
+const MAX_GRAPH_LANES: usize = HISTORY_WALK_LIMIT;
+/// The rows a graph lays out besides its commits: one for what is incoming, one for what is
+/// outgoing.
+const MARKER_ROWS: usize = 2;
 pub const MERGE_LIMITS: Limits = Limits {
     time: Duration::from_secs(60),
     memory: 2048 * MEBIBYTE,
@@ -87,6 +93,7 @@ const STACK_BYTES: usize = 16 * 1024 * 1024;
 const MAGIC: [u8; 4] = [MAGIC_START, b'G', b'I', b'T'];
 /// The largest JSON head a frame carries: a status of 10,000 entries, or a page of commits.
 const MAX_HEAD_BYTES: usize = 16 * 1024 * 1024;
+const _: () = assert!(MAX_GRAPH_PAGE_BYTES + MEBIBYTE as usize <= MAX_HEAD_BYTES);
 /// The most files one frame carries: a conflicted path's three sides, and their merge.
 const MAX_FILES: u8 = 4;
 /// The most bytes of files one frame carries: three sides and their merge, which holds no more
@@ -124,6 +131,7 @@ const ENGINE_NAME: &str = "the git engine";
 const JOB_THREAD: &str = "git-engine";
 const PANICKED: &str = "the git engine failed on this repository";
 const MISMATCHED: &str = "the git engine answered another job than the one asked";
+const MALFORMED: &str = "the git engine answered with a reply that does not hold together";
 pub const REPOSITORY_CHANGED: &str =
     "the repository reads its objects from other places than when it was checked";
 #[cfg(all(debug_assertions, target_os = "linux"))]
@@ -1170,14 +1178,15 @@ impl Engine {
         limit: usize,
         stop: &dyn Fn() -> bool,
     ) -> Result<GraphPage, ScmError> {
+        let limit = limit.min(GRAPH_PAGE_LIMIT);
         let job = Job::Graph {
             repository: repository.clone(),
             source: source.clone(),
             offset,
-            limit: limit.min(GRAPH_PAGE_LIMIT),
+            limit,
         };
         match self.run(job, stop)? {
-            (Answer::Graph(page), files) if files.is_empty() => Ok(page),
+            (Answer::Graph(page), files) if files.is_empty() => checked_page(page, offset, limit),
             _ => Err(mismatched()),
         }
     }
@@ -1443,6 +1452,40 @@ fn never() -> bool {
 
 fn mismatched() -> ScmError {
     ScmError::Read(MISMATCHED.to_owned())
+}
+
+fn malformed() -> ScmError {
+    ScmError::Read(MALFORMED.to_owned())
+}
+
+/// `page` once it holds at most `limit` commits from `offset`, goes on past them when it says it
+/// does, and lays out exactly its commits, in order, on at most [`MAX_GRAPH_LANES`] lanes with
+/// every node on one of them. A page the engine answered otherwise is refused before anything
+/// sizes or loops by it.
+fn checked_page(page: GraphPage, offset: usize, limit: usize) -> Result<GraphPage, ScmError> {
+    let commits = &page.history.commits;
+    let layout = &page.layout;
+    let end = offset.checked_add(commits.len()).ok_or_else(malformed)?;
+    let goes_on = page
+        .history
+        .next
+        .is_none_or(|next| !commits.is_empty() && next == end);
+    let lanes = layout.max_lanes <= MAX_GRAPH_LANES
+        && layout.rows.iter().all(|row| {
+            row.column < layout.max_lanes
+                && row.input.len() <= layout.max_lanes
+                && row.output.len() <= layout.max_lanes
+        });
+    let laid = layout.rows.len() <= commits.len() + MARKER_ROWS
+        && layout
+            .rows
+            .iter()
+            .filter_map(|row| row.id.as_deref())
+            .eq(commits.iter().map(|commit| commit.commit.id.as_str()));
+    match commits.len() <= limit && goes_on && lanes && laid {
+        true => Ok(page),
+        false => Err(malformed()),
+    }
 }
 
 /// Runs `job`: what the engine's process does with a request.
@@ -1721,6 +1764,8 @@ mod tests {
 
     use super::*;
     use crate::fs::tree::GitMark;
+    use crate::scm::graph::{GraphLayout, GraphRow, Lane, LaneColor, RowKind};
+    use crate::scm::repo::{HistoryCommit, HistoryPage};
 
     const TIP: &[u8] = b"tip";
     const SMALL_BASE: u64 = 1024;
@@ -1813,5 +1858,91 @@ mod tests {
         assert!(cut(&mut changes, usize::MAX));
         assert_eq!(changes.len(), MAX_STATUS_CHANGES);
         assert!(!cut(&mut changes, usize::MAX));
+    }
+
+    const OFFSET: usize = 10;
+    const FIRST: &str = "1111111111111111111111111111111111111111";
+    const SECOND: &str = "2222222222222222222222222222222222222222";
+    const OTHER: &str = "3333333333333333333333333333333333333333";
+
+    fn lane(id: &str) -> Lane {
+        Lane {
+            id: id.to_owned(),
+            color: LaneColor::Current,
+            remote_only: false,
+        }
+    }
+
+    fn row(id: &str, parent: &str) -> GraphRow {
+        GraphRow {
+            id: Some(id.to_owned()),
+            kind: RowKind::Node,
+            column: 0,
+            color: LaneColor::Current,
+            input: vec![lane(id)],
+            output: vec![lane(parent)],
+        }
+    }
+
+    fn history_commit(id: &str, parent: &str) -> HistoryCommit {
+        HistoryCommit {
+            commit: Commit {
+                id: id.to_owned(),
+                summary: String::new(),
+                body: None,
+                author: String::new(),
+                email: String::new(),
+                committed: 0,
+                parents: vec![parent.to_owned()],
+            },
+            refs: Vec::new(),
+            boundary: false,
+            remote_only: false,
+        }
+    }
+
+    /// Two commits from [`OFFSET`] on one lane, the walk going on past them.
+    fn page() -> GraphPage {
+        GraphPage {
+            history: HistoryPage {
+                commits: vec![history_commit(FIRST, SECOND), history_commit(SECOND, OTHER)],
+                next: Some(OFFSET + 2),
+                head: None,
+                shallow: false,
+            },
+            layout: GraphLayout {
+                rows: vec![row(FIRST, SECOND), row(SECOND, OTHER)],
+                max_lanes: 1,
+            },
+            upstream: None,
+        }
+    }
+
+    #[test]
+    fn a_page_that_holds_together_is_taken() {
+        assert_eq!(
+            checked_page(page(), OFFSET, GRAPH_PAGE_LIMIT).unwrap(),
+            page()
+        );
+    }
+
+    #[test_case(|_| (), 1 ; "more_commits_than_asked_for")]
+    #[test_case(|page| { page.history.commits.clear(); page.layout.rows.clear(); page.history.next = Some(OFFSET) }, GRAPH_PAGE_LIMIT ; "an_empty_page_that_goes_on")]
+    #[test_case(|page| page.history.next = Some(OFFSET + 1), GRAPH_PAGE_LIMIT ; "a_next_page_inside_this_one")]
+    #[test_case(|page| page.history.next = Some(OFFSET + 3), GRAPH_PAGE_LIMIT ; "a_next_page_past_a_gap")]
+    #[test_case(|page| page.layout.rows[0].column = usize::MAX, GRAPH_PAGE_LIMIT ; "a_node_off_every_lane")]
+    #[test_case(|page| page.layout.rows[0].column = 1, GRAPH_PAGE_LIMIT ; "a_node_past_the_widest_row")]
+    #[test_case(|page| { page.layout.max_lanes = MAX_GRAPH_LANES + 1 }, GRAPH_PAGE_LIMIT ; "more_lanes_than_a_walk_reaches")]
+    #[test_case(|page| page.layout.rows[1].output.push(lane(OTHER)), GRAPH_PAGE_LIMIT ; "a_row_wider_than_the_page_says")]
+    #[test_case(|page| page.layout.rows[1].id = Some(OTHER.to_owned()), GRAPH_PAGE_LIMIT ; "a_row_for_another_commit")]
+    #[test_case(|page| { page.layout.rows.pop(); }, GRAPH_PAGE_LIMIT ; "a_commit_without_a_row")]
+    #[test_case(|page| page.layout.rows.extend((0..=MARKER_ROWS).map(|_| GraphRow { id: None, kind: RowKind::Incoming, ..row(FIRST, SECOND) })), GRAPH_PAGE_LIMIT ; "more_rows_than_commits_and_markers")]
+    fn a_page_that_does_not_hold_together_is_refused(spoil: fn(&mut GraphPage), limit: usize) {
+        let mut page = page();
+        spoil(&mut page);
+        assert!(matches!(
+            checked_page(page, OFFSET, limit),
+            Err(ScmError::Read(why)) if why == MALFORMED
+        ));
     }
 }

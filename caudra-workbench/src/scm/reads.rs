@@ -15,7 +15,7 @@ use caudra_files::scm::engine::{Checked, Engine, GRAPH_PAGE_LIMIT, SidesOf, Stat
 use caudra_files::scm::repo::{GraphPage, HistorySource};
 #[cfg(test)]
 use smol::channel::{self, Receiver, Sender};
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use super::graph::History;
 use super::repo::{BlobSides, Change, Repo, ScmError};
@@ -33,8 +33,9 @@ pub(crate) type SidesAnswer = (Change, Result<BlobSides, ScmError>);
 
 /// What a read of the commit graph answers.
 pub(crate) enum GraphAnswer {
-    /// The history from its first commit, and the local branches it could walk instead.
-    Listed(Result<(History, Vec<String>), ScmError>),
+    /// The history from its first commit, and the local branches it could walk instead, `None`
+    /// when they could not be read.
+    Listed(Result<(History, Option<Vec<String>>), ScmError>),
     /// The page from the commit `next`.
     Page {
         next: usize,
@@ -215,7 +216,7 @@ fn listed(
     source: &HistorySource,
     count: usize,
     stop: &dyn Fn() -> bool,
-) -> Result<(History, Vec<String>), ScmError> {
+) -> Result<(History, Option<Vec<String>>), ScmError> {
     let checked = Checked::worktree(repo)?;
     let engine = Engine::current();
     let mut history = History::default();
@@ -227,11 +228,19 @@ fn listed(
         history.extend(engine.graph(&checked, source, offset, limit, stop)?);
         next = history.next();
     }
-    let branches = engine.refs(&checked, stop)?.branches;
-    Ok((
-        history,
-        branches.into_iter().map(|branch| branch.name).collect(),
-    ))
+    let branches = match engine.refs(&checked, stop) {
+        Ok(refs) => Some(
+            refs.branches
+                .into_iter()
+                .map(|branch| branch.name)
+                .collect(),
+        ),
+        Err(error) => {
+            warn!(%error, workdir = %repo.workdir().display(), "could not list the branches the graph can walk");
+            None
+        }
+    };
+    Ok((history, branches))
 }
 
 /// Who runs a lane's reads: a thread of its own, or, in tests, the asking thread at once, the

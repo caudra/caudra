@@ -450,7 +450,9 @@ impl Scm {
         match answer {
             GraphAnswer::Listed(Ok((history, branches))) => {
                 self.history = history;
-                self.branches = branches;
+                if let Some(branches) = branches {
+                    self.branches = branches;
+                }
                 self.forget_unlisted();
             }
             GraphAnswer::Page {
