@@ -129,10 +129,11 @@ function screenPixels(): number {
 
 /** Shows `deck`, a drawing file, a slide at a time over the whole page,
  * from `start`, and to each other place `addressed` names, as going back and forward through the
- * page's history does: keys, swipes and taps move by a step or a slide, a held pointer draws a
- * fading laser trail that only the screen shows, and `addSlide`, when given, adds the slide shown to
- * the chat. It holds the focus while open, so no control under it takes a key, and gives it back once
- * it closes.
+ * page's history does, and to the place `addressed` names whenever `historyEntry`, the page's place
+ * in its history, changes, even when that is where Present was before its last move.
+ * Keys, swipes and taps move by a step or a slide, a held pointer draws a fading laser trail that
+ * only the screen shows, and `addSlide`, when given, adds the slide shown to the chat. It holds the
+ * focus while open, so no control under it takes a key, and gives it back once it closes.
  * The overview, a box to find a slide, a blank screen, and the key help open over the slide.
  * A changed `deck` keeps the slide shown by its frame. `moved` hears where Present settles, and
  * `close` where it was left. The Export menu downloads the slide shown as a PNG, and with
@@ -151,6 +152,7 @@ export function DrawingPresent({
   deck,
   start,
   addressed,
+  historyEntry,
   close,
   moved,
   addSlide,
@@ -162,6 +164,7 @@ export function DrawingPresent({
   deck: { file: Fields; slides: Slide[] }
   start?: Place | null
   addressed?: Place | null
+  historyEntry?: number
   close: (place: Place) => void
   moved?: (place: Place) => void
   addSlide?: (slide: Slide, title: string, ids: string[]) => void
@@ -344,6 +347,20 @@ export function DrawingPresent({
     told.current = place
     moved?.(place)
   })
+  const settling = useRef<ReturnType<typeof setTimeout>>(undefined)
+  /** Takes the place the history entry the page went back or forward to names, dropping a move not
+   * yet told, which would otherwise land in that entry. */
+  const enterEntry = useEffectEvent(() => {
+    clearTimeout(settling.current)
+    told.current = addressed ?? null
+    if (addressed) go(locate(slides, addressed, stepsAt))
+  })
+  const entered = useRef(historyEntry)
+  useEffect(() => {
+    if (entered.current === historyEntry) return
+    entered.current = historyEntry
+    enterEntry()
+  }, [historyEntry])
   const followAddress = useEffectEvent((place: Place) => {
     if (told.current === null || !samePosition(told.current, place)) go(locate(slides, place, stepsAt))
   })
@@ -351,8 +368,8 @@ export function DrawingPresent({
     if (addressed) followAddress(addressed)
   }, [addressed?.slide, addressed?.step])
   useEffect(() => {
-    const timer = setTimeout(settle, PLACE_WRITE_MS)
-    return () => clearTimeout(timer)
+    settling.current = setTimeout(settle, PLACE_WRITE_MS)
+    return () => clearTimeout(settling.current)
   }, [slide.id, at.slide, at.step])
   useEffect(
     () => () => {

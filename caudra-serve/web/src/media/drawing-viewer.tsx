@@ -7,7 +7,7 @@ import { useResolvedTheme } from "#web/components/theme"
 import { DocsLinks, docsLinkPlace } from "#web/docs/links"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useSnippetParser } from "#web/hooks/use-snippet-parser"
-import { usePanel, useReplaceSearch, useSearchHref } from "#web/router"
+import { useHistoryEntry, usePanel, useReplaceSearch, useSearchHref } from "#web/router"
 import { WorkbenchDialog, type ActionDialog } from "#web/workbench/dialogs"
 import { useAddToChat } from "#web/workbench/open"
 import { keyOf as treeKeyOf, useWorktree } from "#web/workbench/use-worktree"
@@ -176,9 +176,12 @@ export default function DrawingViewer({
   const [presenting, setPresenting] = useState<{ hash: string; deck: NonNullable<typeof deck>; start: Place | null } | null>(null)
   const placeKey = source && deckKey(source)
   const sessionTree = useWorktree()
-  /** Where the address presents this drawing, when it does and the viewer is a Files tab's of the
-   * worktree the address opens files in. */
-  const linked = source !== null && tab !== undefined && search.file !== undefined && fileLocation(search.file).path === source.path && inTree(source, sessionTree === null ? null : treeKeyOf(sessionTree)) ? linkedPlace(search) : null
+  /** The file, when the viewer is a Files tab's of the worktree the address opens files in, so the
+   * address can name it by its path. */
+  const addressable = source !== null && tab !== undefined && inTree(source, sessionTree === null ? null : treeKeyOf(sessionTree)) ? source : null
+  /** Where the address presents this drawing, when it does and names this file. */
+  const linked = addressable !== null && search.file !== undefined && fileLocation(search.file).path === addressable.path ? linkedPlace(search) : null
+  const historyEntry = useHistoryEntry()
   const linkTaken = useRef(false)
   const exports = useExports()
   const drawing = opened && "scene" in opened ? opened : null
@@ -438,20 +441,21 @@ export default function DrawingViewer({
     setPresenting(null)
     if (linked) replaceSearch({ file: undefined, ...NOT_PRESENTING })
   }
-  /** Keeps where Present settled for the next time the drawing presents, and in a Files tab's
-   * address, which a reload or a shared link opens Present at. */
+  /** Keeps where Present settled for the next time the drawing presents, and in the address of a
+   * Files tab of the address's worktree, which a reload or a shared link opens Present at. */
   const presentMoved = (place: Place) => {
     if (placeKey) rememberPlace(localStorage, placeKey, place)
-    if (source !== null && tab !== undefined) replaceSearch({ file: source.path, ...presentSearch(place) })
+    if (addressable !== null) replaceSearch({ file: addressable.path, ...presentSearch(place) })
   }
-  /** A Files tab's Present runs a talk across windows, each of which its address names. */
+  /** Present in a Files tab of the address's worktree runs a talk across windows, each of which its
+   * address names. */
   const talk: Talk | undefined =
-    source !== null && tab !== undefined && placeKey !== null
+    addressable !== null && placeKey !== null
       ? {
           role: linked ? (search.role ?? null) : null,
           id: linked ? (search.talk ?? null) : null,
-          become: (role, talk) => replaceSearch({ file: source.path, present: 1, role, talk }),
-          audienceHref: (place, talk) => searchHref({ file: source.path, ...presentSearch(place), role: "audience", talk }),
+          become: (role, talk) => replaceSearch({ file: addressable.path, present: 1, role, talk }),
+          audienceHref: (place, talk) => searchHref({ file: addressable.path, ...presentSearch(place), role: "audience", talk }),
           deck: placeKey,
         }
       : undefined
@@ -527,7 +531,7 @@ export default function DrawingViewer({
         {deck && deck.slides.length > 0 && exportDeck && <DrawingExportMenu exports={exports} exportDeck={exportDeck} />}
         {!editing && !canEdit && url !== undefined && <ZoomControls zoom={zoom} setZoom={setZoom} />}
       </div>
-      {presenting && <DrawingPresent deck={presenting.deck} start={presenting.start} addressed={linked} close={closePresenting} moved={presentMoved} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} talk={talk} changeDeck={deckEditable ? changeDeck : undefined} />}
+      {presenting && <DrawingPresent deck={presenting.deck} start={presenting.start} addressed={linked} historyEntry={historyEntry} close={closePresenting} moved={presentMoved} addSlide={filePath !== undefined && sessionId ? addSlide : undefined} exports={exports} exportDeck={exportDeck} talk={talk} changeDeck={deckEditable ? changeDeck : undefined} />}
       {conflict && (
         <HeldEdits
           testId="drawing-conflict"

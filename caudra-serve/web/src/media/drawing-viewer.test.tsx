@@ -43,6 +43,7 @@ import {
   PAINT_FAILED,
   LEAVE_PRESENTING,
   PRESENT,
+  PRESENTER,
   readOnlyText,
   RESTORE_CUTS,
   RETRY,
@@ -1540,6 +1541,47 @@ test("going back through the page's history moves the open Present to the place 
   await settled(() => presentCaption() === "1 / 2 1")
   await back()
   await settled(() => presentCaption() === undefined)
+})
+
+test("a move not yet in the address stays out of the entry going back or forward reaches, even one naming the same slide, which Present shows", async () => {
+  const first = `/sessions/${SESSION}?panel=files&file=${NAME}&present=1&slide=1`
+  router = appRouter(createMemoryHistory({ initialEntries: [first, first], initialIndex: 1 }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={snapshot(DECK_TEXT)} editable={false} tab="tab" />)))
+  await settled(() => presentCaption() !== undefined)
+  for (const travel of [() => router.history.back(), () => router.history.forward()]) {
+    await presentSettled(async () => {
+      await pressKey("ArrowDown")
+      expect(presentCaption()).toBe("2 / 2 2")
+      await act(async () => {
+        travel()
+        await router.load()
+      })
+    })
+    expect([presentCaption(), router.state.location.search.slide]).toEqual(["1 / 2 1", 1])
+  }
+})
+
+test("Present in a Files tab of another worktree than the address's writes no place into the address and offers no presenter view", async () => {
+  const placeIn = (worktree: string) => store.setState({ projectTree: [{ id: "app", root: PROJECT, name: "app", worktrees: [{ id: worktree, root: PROJECT, branch: "main", main: true, sessions: [] }], sessions: [] }] })
+  act(() => {
+    placeIn("w2")
+    store.setState({ sessions: { [SESSION]: emptySession(SESSION, PROJECT) } })
+  })
+  router = appRouter(createMemoryHistory({ initialEntries: [`/sessions/${SESSION}?panel=files`] }))
+  await router.load()
+  const root = createRoot(document.body.appendChild(document.createElement("div")))
+  mounted.push(root)
+  act(() => root.render(inApp(<DrawingViewer item={FILE_ITEM} snapshot={snapshot(DECK_TEXT)} editable={false} tab="tab" />)))
+  await settled(() => buttons().includes(PRESENT))
+  await act(async () => button(PRESENT).click())
+  await settled(() => presentCaption() !== undefined)
+  await presentSettled(() => pressKey("ArrowDown"))
+  expect([presentCaption(), router.state.location.search.file, router.state.location.search.present, buttons().includes(PRESENTER)]).toEqual(["2 / 2 2", undefined, undefined, false])
+  act(() => placeIn("w1"))
+  expect(buttons().includes(PRESENTER), "in the address's worktree").toBe(true)
 })
 
 test("Present opens a drawing at the slide it last left", async () => {

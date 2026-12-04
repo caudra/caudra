@@ -249,6 +249,13 @@ export function useShowPanel() {
   return (panel: PanelSelection, details: Omit<PanelSearch, "panel"> = {}) => { if (router) showPanel(router, panel, details) }
 }
 
+/** The page's place in its history, which going back or forward changes, as each push writes the
+ * next, and a replace keeps. A subscriber to the history instead would stop a router outside
+ * `RouterProvider`, as in tests, from loading what it navigates to. */
+export function useHistoryEntry(): number {
+  return useRouterState({ select: (state) => state.location.state.__TSR_index })
+}
+
 /** Changes `details` in the workspace's address in place, from a component that may render outside
  * the router, as in its own tests, where it changes nothing. A fleet page keeps its address. */
 export function useReplaceSearch(): (details: Omit<PanelSearch, "panel">) => void {
