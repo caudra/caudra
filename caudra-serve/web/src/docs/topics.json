@@ -37,5 +37,9 @@
   "connect": "connect#set-up",
   "pair-node": "serve#run-a-node",
   "pair-device": "serve#another-device",
-  "server-pages": "serve#server-pages"
+  "server-pages": "serve#server-pages",
+  "node-mcp": "serve#node-mcp-servers",
+  "hub-mcp": "serve#node-mcp-servers",
+  "mcp-sign-in": "mcp#headless-machines",
+  "mcp-project-trust": "mcp#project-server-trust"
 }

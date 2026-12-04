@@ -1,5 +1,6 @@
 import { readingAge } from "@/accounts/usage"
 import type { HubAccountKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaReading } from "@/hub-accounts/api"
+import { nodeRefusedMcp, unlendableText } from "@/mcp-servers/text"
 import type { ModelClass } from "@/models/api"
 
 const MS_PER_SECOND = 1000
@@ -81,7 +82,7 @@ export const endpointRefusedBecause = (name: string, code: string) => `The node 
 
 /** Why a node refused `resource`, from the node's own code, for a row about that node. */
 export const nodeRefused = (resource: HubResource, code: string) =>
-  `The node refused it: ${(resource.kind === "account" ? REFUSALS : ENDPOINT_REFUSALS)[code] ?? code}.`
+  resource.kind === "mcp" ? nodeRefusedMcp(code) : `The node refused it: ${(resource.kind === "account" ? REFUSALS : ENDPOINT_REFUSALS)[code] ?? code}.`
 
 export const OUTCOME_LABELS: Record<NodeOutcome["outcome"], string> = {
   assigned: "Assigned",
@@ -95,6 +96,7 @@ const OUTCOME_REFUSALS: Record<string, string> = {
   unknown_node: "The node is no longer paired with this server.",
   unknown_account: "This server no longer stores this account.",
   unknown_endpoint: "This server changed this model after the list was read. Close the dialog and open it again.",
+  unknown_mcp_server: "This server removed this MCP server, or changed how it signs in, after the list was read. Close the dialog and open it again.",
   too_many_accounts: "The node's list would no longer fit in one link message. Take something else off the node first.",
 }
 const ENDPOINT_KEPT = "This server keeps this model to itself."
@@ -104,7 +106,10 @@ export function outcomeReason(result: NodeOutcome): string | null {
   if (result.outcome !== "refused") return null
   const code = result.code ?? ""
   if (code === "node_refused") return nodeRefused(result.resource, result.reason ?? "")
-  if (code === "not_leasable") return result.resource.kind === "account" ? unlendableDetail(result.reason) : ENDPOINT_KEPT
+  if (code === "not_leasable") {
+    if (result.resource.kind === "mcp") return unlendableText(result.reason, undefined)
+    return result.resource.kind === "account" ? unlendableDetail(result.reason) : ENDPOINT_KEPT
+  }
   return OUTCOME_REFUSALS[code] ?? code
 }
 

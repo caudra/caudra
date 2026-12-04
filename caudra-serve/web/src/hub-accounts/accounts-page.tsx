@@ -37,7 +37,7 @@ const ManageNodesDialog = lazy(() => import("#web/hub-accounts/manage-nodes").th
 const ENDPOINT_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
 
 /** A node's label, or the start of its id once it is no longer paired. Lists the nodes as the page opens. */
-function useNodeLabel() {
+export function useNodeLabel() {
   const listed = useApp(listedNodes)
   const refresh = useApp((state) => state.refreshNodes)
   useEffect(() => {
@@ -48,7 +48,7 @@ function useNodeLabel() {
 
 /** Opens the Manage nodes dialog, loaded the first time it opens and kept so closing it returns focus here. `onOpened`
  * hears it open, so a card keeps it after a save takes the last node off a resource this server cannot lend. */
-function ManageNodes({ onOpened, ...managed }: ManagedResource & { onOpened: () => void }) {
+export function ManageNodes({ onOpened, ...managed }: ManagedResource & { onOpened: () => void }) {
   const [open, setOpen] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const opener = useRef<HTMLButtonElement>(null)

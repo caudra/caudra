@@ -36,9 +36,10 @@ export const selectedCount = (count: number) => `${count} selected`
 const SECTION_LINK =
   "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
+const McpServersPage = lazy(() => import("#web/mcp-servers/servers-page").then((module) => ({ default: module.McpServersPage })))
 const SettingsPage = lazy(() => import("#web/settings/settings-page").then((module) => ({ default: module.SettingsPage })))
 const AccountPools = lazy(() => import("#web/accounts/pools").then((module) => ({ default: module.AccountPools })))
-const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "node-accounts", models: "node-models", settings: "node-settings" }
+const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", accounts: "node-accounts", models: "node-models", mcp: "node-mcp", settings: "node-settings" }
 
 /** Where `section` of a node's pages lives. */
 function sectionPath(section: NodeSection) {
@@ -269,6 +270,16 @@ export function NodeModelsPage() {
   return (
     <Suspense fallback={null}>
       <ModelsPage key={id} node={id} />
+    </Suspense>
+  )
+}
+
+export function NodeMcpPage() {
+  const { id } = useRoutedNode()
+  if (id === null) return null
+  return (
+    <Suspense fallback={null}>
+      <McpServersPage key={id} node={id} />
     </Suspense>
   )
 }

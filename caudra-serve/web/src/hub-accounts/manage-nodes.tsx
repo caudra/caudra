@@ -31,6 +31,8 @@ export const HAS_IT_KEYLESS = "Has it now, without its key."
 export const ASSIGNED_KEYLESS = "Assigned without its key."
 export const LEND_KEY_ON_MODELS = "Lend the key from the node's Models tab"
 export const HAS_IT_KEYED = "Has it with a key this server no longer stores."
+export const HAS_IT_UNSIGNED = "Has it without the sign-in this server added since. Take it off and give it again to lend the sign-in."
+export const HAS_IT_SIGNED = "Has it with a sign-in this server no longer uses."
 export const WHEN_ONLINE = "Offline now. It gets it when it reconnects."
 export const REVIEW = "Review"
 export const BACK = "Back"
@@ -66,6 +68,7 @@ const keptKeyless = (result: NodeOutcome) =>
 
 /** What a node holds of `resource`, said apart from what this server offers now when the two differ by the key. */
 function heldDetail(row: NodeRow, resource: HubResource): string {
+  if (resource.kind === "mcp") return row.keyless === (resource.keyless === true) ? HAS_IT : row.keyless ? HAS_IT_UNSIGNED : HAS_IT_SIGNED
   if (row.keyless === (resource.keyless === true)) return row.keyless ? HAS_IT_KEYLESS : HAS_IT
   return row.keyless ? `${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.` : HAS_IT_KEYED
 }
@@ -263,7 +266,8 @@ function Results({ results, label }: { results: readonly NodeOutcome[]; label: (
                 <StatusPill size="sm" tone={result.outcome === "refused" ? "error" : "ok"} label={OUTCOME_LABELS[result.outcome]} />
               </div>
               {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
-              {keptKeyless(result) && (
+              {keptKeyless(result) && result.resource.kind === "mcp" && <p className="text-xs text-muted-foreground" data-testid="manage-nodes-kept-keyless">{HAS_IT_UNSIGNED}</p>}
+              {keptKeyless(result) && result.resource.kind !== "mcp" && (
                 <p className="text-xs text-muted-foreground" data-testid="manage-nodes-kept-keyless">
                   {`${ASSIGNED_KEYLESS} `}
                   <Link to="/nodes/$node/models" params={{ node: result.node }} className="text-primary underline-offset-2 hover:underline">{LEND_KEY_ON_MODELS}</Link>
