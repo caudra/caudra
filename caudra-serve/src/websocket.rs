@@ -207,7 +207,6 @@ pub(crate) fn as_upgrade(request: &mut Request) -> Result<bool, getrandom::Error
     getrandom::fill(&mut nonce)?;
     request.extensions_mut().remove::<Protocol>();
     *request.method_mut() = Method::GET;
-    *request.version_mut() = Version::HTTP_11;
     let headers = request.headers_mut();
     headers.insert(PROTOCOL_HEADER, protocol);
     headers.insert(UPGRADE, HeaderValue::from_static(WEBSOCKET));
