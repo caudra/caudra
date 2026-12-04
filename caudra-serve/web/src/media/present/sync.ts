@@ -29,21 +29,20 @@ export interface PresentState {
   cursor: SlidePoint | null
 }
 
-/** Where ink the presenter sends belongs: the slide of the frame `slide` at step `step`, from the
- * presenter's page `presenter`, numbered by `revision` as its states are. */
+/** Where ink the presenter sends belongs: the slide of the frame `slide`, from the presenter's page
+ * `presenter`, numbered by `revision` as its states are. */
 interface InkPlace {
   presenter: string
   revision: number
   slide: string
-  step: number
 }
 
-/** The strokes over a slide at a step. */
+/** The strokes over a slide. */
 export interface PageInk extends InkPlace {
   strokes: readonly Stroke[]
 }
 
-/** The stroke the presenter draws over a slide at a step, or null once it went without being kept. */
+/** The stroke the presenter draws over a slide, or null once it went without being added. */
 export interface LiveInk extends InkPlace {
   stroke: Stroke | null
 }
@@ -126,7 +125,8 @@ export function presenterSync(port: Port, presenter: string, command: (command: 
 
 /** The audience's end of the sync: it says hello, hears each state newer than the last of its kind
  * through `follow`, and each ink and stroke through `listeners`, and forwards commands, never a state
- * of its own. */
+ * of its own. Ink of a slide newer than the stroke drawn over it ends that stroke, as the stroke was
+ * added, so undo never brings it back. */
 export function audienceSync(port: Port, follow: (state: PresentState) => void, listeners: InkListeners = {}) {
   let last: PresentState | null = null
   let lastInk: PageInk | null = null
@@ -139,6 +139,11 @@ export function audienceSync(port: Port, follow: (state: PresentState) => void, 
     } else if (message?.type === "ink" && newer(lastInk, message.ink)) {
       lastInk = message.ink
       listeners.ink?.(message.ink)
+      const { presenter, revision, slide } = message.ink
+      if (lastLive?.stroke && lastLive.slide === slide && newer(lastLive, message.ink)) {
+        lastLive = { presenter, revision, slide, stroke: null }
+        listeners.live?.(lastLive)
+      }
     } else if (message?.type === "live" && newer(lastLive, message.live)) {
       lastLive = message.live
       listeners.live?.(message.live)
@@ -172,7 +177,7 @@ function isState(value: unknown): value is PresentState {
 }
 
 function isInkPlace(value: unknown): value is InkPlace & Record<string, unknown> {
-  return isRecord(value) && typeof value.presenter === "string" && whole(value.revision) && typeof value.slide === "string" && whole(value.step)
+  return isRecord(value) && typeof value.presenter === "string" && whole(value.revision) && typeof value.slide === "string"
 }
 
 function isPageInk(value: unknown): value is PageInk {

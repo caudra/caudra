@@ -64,6 +64,7 @@ export const STYLUS_DRAWS_HINT = "A stylus draws even when Draw is off."
 export const KEEP_INK = "Keep on slide"
 export const KEEPING_INK = "Keeping…"
 export const INK_NOT_KEPT = "Could not keep the ink"
+export const TALK_INK_FULL = "This talk holds all the ink it can. Clear a slide to draw more."
 
 const INK_COLOR_NAMES = { red: "Red", blue: "Blue", green: "Green", yellow: "Yellow" } as const
 const INK_NAMES = { light: "Black", dark: "White" } as const

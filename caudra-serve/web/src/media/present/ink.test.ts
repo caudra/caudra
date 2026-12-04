@@ -104,16 +104,17 @@ test("a stroke kept on a slide is a freehand element in its frame, in scene unit
   expect(freedrawOf(stroke("s", [0, 0]), { left: 0, top: 0, width: 10, height: 10 }, "f", 2).customData).toEqual({ slide: { step: 2 } })
 })
 
-test("ink kept on a slide goes on top of the drawing where its frame is now, shows from the step it was drawn at, and the drawing still opens whole", () => {
+test("ink kept on a slide goes on top of the drawing where its frame is now, shows from the step each stroke was drawn at, and the drawing still opens whole", () => {
   const moved = { ...frame, x: 1_000 }
-  const text = fileWithInk(fileOf(moved), "f", [stroke("a", [0, 0, 1, 1]), stroke("b", [0.5, 0.5])], 1, NOW)!
+  const drawnAt = new Map([["a", 1], ["b", 0]])
+  const text = fileWithInk(fileOf(moved), "f", [stroke("a", [0, 0, 1, 1]), stroke("b", [0.5, 0.5])], ({ id }) => drawnAt.get(id)!, NOW)!
   const elements = (JSON.parse(text) as { elements: Fields[] }).elements
   expect(elements.map(({ type, x, frameId }) => [type, x, frameId ?? null])).toEqual([
     ["frame", 1_000, null],
     ["freedraw", 1_000, "f"],
     ["freedraw", 1_200, "f"],
   ])
-  expect(elements.slice(1).map(stepOf)).toEqual([1, 1])
+  expect(elements.slice(1).map(stepOf), "a stroke drawn at step 0 shows from the slide's start").toEqual([1, null])
   expect(elements[2]!.points, "a dot holds its point twice").toEqual([
     [0, 0],
     [0, 0],
@@ -124,5 +125,5 @@ test("ink kept on a slide goes on top of the drawing where its frame is now, sho
 })
 
 test("ink is not kept on a slide whose frame the file no longer holds", () => {
-  expect([fileWithInk(fileOf(), "f", [stroke("a", [0, 0])], 0), fileWithInk(fileOf({ ...frame, isDeleted: true }), "f", [stroke("a", [0, 0])], 0)]).toEqual([null, null])
+  expect([fileWithInk(fileOf(), "f", [stroke("a", [0, 0])], () => 0), fileWithInk(fileOf({ ...frame, isDeleted: true }), "f", [stroke("a", [0, 0])], () => 0)]).toEqual([null, null])
 })

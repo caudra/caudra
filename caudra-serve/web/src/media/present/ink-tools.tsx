@@ -1,9 +1,9 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { EraserIcon, HighlighterIcon, PenIcon, PenToolIcon, PinIcon, Redo2Icon, Trash2Icon, Undo2Icon } from "lucide-react"
 import { toast } from "sonner"
 
-import { CLEAR_INK, INK_TOOL_NAMES, INK_TOOLBAR, inkColorName, inkFull, KEEP_INK, KEEPING_INK, REDO_INK, STYLUS_DRAWS, STYLUS_DRAWS_HINT, UNDO_INK } from "../drawing-words"
-import { cleared, EMPTY_PAGE, erased, forgotten, INK_COLORS, inkColor, MAX_PAGE_STROKES, redone, undone, withStroke, type InkColor, type InkMode, type InkPage, type InkTool, type Stroke } from "./ink"
+import { CLEAR_INK, INK_TOOL_NAMES, INK_TOOLBAR, inkColorName, inkFull, KEEP_INK, KEEPING_INK, REDO_INK, STYLUS_DRAWS, STYLUS_DRAWS_HINT, TALK_INK_FULL, UNDO_INK } from "../drawing-words"
+import { cleared, EMPTY_PAGE, erased, forgotten, INK_COLORS, inkColor, inkPoints, MAX_PAGE_STROKES, MAX_TALK_POINTS, redone, undone, withStroke, type InkColor, type InkMode, type InkPage, type InkTool, type Stroke } from "./ink"
 import type { InkPen } from "./ink-layer"
 
 const ACTION = "media-action text-white"
@@ -13,23 +13,26 @@ const MODES: readonly InkMode[] = ["pen", "highlighter", "eraser"]
 
 export type Ink = ReturnType<typeof useInk>
 
-/** The ink of a talk, kept for each slide and step while Present runs, the ink over the slide and
- * step `key` names, and the tools that draw it. `live` hears each stroke as it grows, and null for
- * one that goes without being added. */
-export function useInk(key: string, live: (stroke: Stroke | null) => void) {
+/** The ink of a talk, kept for each slide while Present runs, the ink over the slide of the frame
+ * `slide`, shown at step `step`, and the tools that draw it. `live` hears each stroke as it grows, at
+ * most once a frame, and null for one that goes without being added. */
+export function useInk(slide: string, step: number, live: (stroke: Stroke | null) => void) {
   const [pages, setPages] = useState<ReadonlyMap<string, InkPage>>(() => new Map())
   const [active, setActive] = useState(false)
   const [tool, setTool] = useState<InkTool>("pen")
   const [erasing, setErasing] = useState(false)
   const [color, setColor] = useState(INITIAL_COLOR)
   const [stylus, setStylus] = useState(true)
-  const page = pages.get(key) ?? EMPTY_PAGE
-  const change = (next: (page: InkPage) => InkPage, at = key) =>
+  const drawnAt = useRef(new Map<string, number>())
+  const growing = useLiveStroke(live)
+  const page = pages.get(slide) ?? EMPTY_PAGE
+  const change = (next: (page: InkPage) => InkPage, at = slide) =>
     setPages((current) => {
       const was = current.get(at) ?? EMPTY_PAGE
       const now = next(was)
       return now === was ? current : new Map(current).set(at, now)
     })
+  const refusal = (stroke: Stroke) => (page.strokes.length >= MAX_PAGE_STROKES ? inkFull(MAX_PAGE_STROKES) : inkPoints(pages.values()) + stroke.points.length > MAX_TALK_POINTS ? TALK_INK_FULL : null)
   const pen: InkPen = {
     active,
     tool,
@@ -37,18 +40,23 @@ export function useInk(key: string, live: (stroke: Stroke | null) => void) {
     color,
     stylus,
     add: (stroke) => {
-      if (page.strokes.length >= MAX_PAGE_STROKES) {
-        toast.info(inkFull(MAX_PAGE_STROKES))
-        return live(null)
+      const refused = refusal(stroke)
+      if (refused !== null) {
+        toast.info(refused)
+        return growing.send(null)
       }
+      growing.settle()
+      drawnAt.current.set(stroke.id, step)
       change((was) => withStroke(was, stroke))
     },
     erase: (ids) => change((was) => erased(was, ids)),
-    live,
+    live: growing.send,
   }
   return {
     page,
     pen,
+    /** The step the stroke was drawn at. */
+    stepOf: (stroke: Stroke) => drawnAt.current.get(stroke.id) ?? 0,
     toggle: () => setActive(!active),
     stop: () => setActive(false),
     /** Draws with `mode`, or erases, from now on. */
@@ -70,8 +78,35 @@ export function useInk(key: string, live: (stroke: Stroke | null) => void) {
     undo: () => change(undone),
     redo: () => change(redone),
     clear: () => change(cleared),
-    /** Drops the strokes `ids` names from the ink over the slide and step `at`, once the slide shows them. */
+    /** Drops the strokes `ids` names from the ink over the slide of the frame `at`, once the slide shows them. */
     forget: (at: string, ids: ReadonlySet<string>) => change((was) => forgotten(was, ids), at),
+  }
+}
+
+/** Sends the stroke being drawn to `live` once a frame at most, the latest points it holds by then,
+ * and null at once. `settle` drops a send still waiting, as the stroke it would send was added. */
+function useLiveStroke(live: (stroke: Stroke | null) => void) {
+  const frame = useRef(0)
+  const latest = useRef<Stroke | null>(null)
+  const settle = () => {
+    cancelAnimationFrame(frame.current)
+    frame.current = 0
+  }
+  useEffect(() => settle, [])
+  return {
+    send: (stroke: Stroke | null) => {
+      latest.current = stroke
+      if (stroke === null) {
+        settle()
+        return live(null)
+      }
+      if (frame.current !== 0) return
+      frame.current = requestAnimationFrame(() => {
+        frame.current = 0
+        if (latest.current) live(latest.current)
+      })
+    },
+    settle,
   }
 }
 

@@ -6,8 +6,10 @@ export const INK_TOOLS = ["pen", "highlighter"] as const
 export const INK_COLORS = ["red", "blue", "green", "yellow", "ink"] as const
 /** The most points one stroke keeps, well within what a freehand stroke in a drawing holds. */
 export const MAX_STROKE_POINTS = 2_000
-/** The most strokes one slide at one step holds. */
+/** The most strokes one slide holds. */
 export const MAX_PAGE_STROKES = 300
+/** The most coordinates the strokes of every slide of a talk hold together. */
+export const MAX_TALK_POINTS = 500_000
 /** How many changes to a page's ink undo reaches back. */
 const MAX_UNDO = 100
 /** The least gap between the points a stroke keeps, in slide widths: nearer moves are dropped. */
@@ -49,8 +51,8 @@ export interface Stroke {
   points: number[]
 }
 
-/** The ink over one slide at one step, and the strokes it held before each change undo reaches and
- * after each it undid. */
+/** The ink over one slide, and the strokes it held before each change undo reaches and after each it
+ * undid. */
 export interface InkPage {
   strokes: readonly Stroke[]
   past: readonly (readonly Stroke[])[]
@@ -59,9 +61,11 @@ export interface InkPage {
 
 export const EMPTY_PAGE: InkPage = { strokes: [], past: [], future: [] }
 
-/** The key of the ink over the slide of the frame `slide` at step `step`. */
-export function inkKey(slide: string, step: number): string {
-  return `${slide}@${step}`
+/** How many coordinates the strokes of `pages` hold. */
+export function inkPoints(pages: Iterable<InkPage>): number {
+  let count = 0
+  for (const { strokes } of pages) for (const { points } of strokes) count += points.length
+  return count
 }
 
 /** The colour `color` draws in on a slide of `theme`. */
@@ -212,16 +216,16 @@ export function freedrawOf(stroke: Stroke, box: Pick<Box, "left" | "top" | "widt
   }
 }
 
-/** The drawing file `text` with `strokes`, drawn over the slide of the frame `frame` at step `step`,
- * added on top as freehand elements in that frame where the file has it now, or null when it holds
- * no live frame `frame`. */
-export function fileWithInk(text: string, frame: string, strokes: readonly Stroke[], step: number, now = Date.now()): string | null {
+/** The drawing file `text` with `strokes`, drawn over the slide of the frame `frame`, added on top as
+ * freehand elements in that frame where the file has it now, each shown from the step `stepOf` says
+ * it was drawn at, or null when the file holds no live frame `frame`. */
+export function fileWithInk(text: string, frame: string, strokes: readonly Stroke[], stepOf: (stroke: Stroke) => number, now = Date.now()): string | null {
   const file: unknown = JSON.parse(text)
   if (!isFields(file) || !Array.isArray(file.elements)) return null
   const holder = file.elements.find((element): element is Fields => isFields(element) && element.id === frame && !element.isDeleted)
   if (holder === undefined) return null
   const box = boxOf(holder)
-  return JSON.stringify({ ...file, elements: [...file.elements, ...strokes.map((stroke) => freedrawOf(stroke, box, frame, step, now))] }, null, JSON_INDENT)
+  return JSON.stringify({ ...file, elements: [...file.elements, ...strokes.map((stroke) => freedrawOf(stroke, box, frame, stepOf(stroke), now))] }, null, JSON_INDENT)
 }
 
 function round(value: number): number {

@@ -27,8 +27,8 @@ function channel() {
 
 const SHOWN: Omit<PresentState, "presenter" | "revision"> = { slide: { id: "intro", index: 0 }, step: 1, blank: null, timer: STOPPED, cursor: { x: 0.5, y: 0.25 } }
 const STROKE: Stroke = { id: "s1", tool: "pen", color: "blue", points: [0.1, 0.2, 0.3, 0.4] }
-const INK: PageInk = { presenter: "p", revision: 1, slide: "intro", step: 0, strokes: [STROKE] }
-const LIVE: LiveInk = { presenter: "p", revision: 1, slide: "intro", step: 0, stroke: STROKE }
+const INK: PageInk = { presenter: "p", revision: 1, slide: "intro", strokes: [STROKE] }
+const LIVE: LiveInk = { presenter: "p", revision: 1, slide: "intro", stroke: STROKE }
 
 test("an audience that opens after the presenter asks for the state and gets the latest", () => {
   const { open } = channel()
@@ -74,7 +74,7 @@ test.each<[unknown, SyncMessage | null]>([
   [{ type: "live", live: LIVE }, { type: "live", live: LIVE }],
   [{ type: "live", live: { ...LIVE, stroke: null } }, { type: "live", live: { ...LIVE, stroke: null } }],
   [{ type: "live", live: { ...LIVE, stroke: { ...STROKE, tool: "spray" } } }, null],
-  [{ type: "live", live: { ...LIVE, step: -1 } }, null],
+  [{ type: "live", live: { ...LIVE, revision: -1 } }, null],
   ["hello", null],
   [null, null],
 ])("%o reads as %o", (data, message) => {
@@ -109,17 +109,29 @@ test("each deck has its own channel", () => {
 test("the audience hears the presenter's ink and the stroke being drawn, each newer than the last of its kind, and an audience that opens late hears the latest ink", () => {
   const { open } = channel()
   const presenter = presenterSync(open(), "p1", () => {})
-  presenter.publishInk({ slide: "intro", step: 0, strokes: [] })
-  presenter.publishInk({ slide: "intro", step: 0, strokes: [STROKE] })
+  presenter.publishInk({ slide: "intro", strokes: [] })
+  presenter.publishInk({ slide: "intro", strokes: [STROKE] })
   const inks: PageInk[] = []
   const lives: (Stroke | null)[] = []
   audienceSync(open(), () => {}, { ink: (ink) => inks.push(ink), live: (live) => lives.push(live.stroke) })
   expect(inks.map(({ strokes, presenter }) => [strokes, presenter])).toEqual([[[STROKE], "p1"]])
-  presenter.publishLive({ slide: "intro", step: 0, stroke: STROKE })
-  presenter.publishLive({ slide: "intro", step: 0, stroke: null })
+  presenter.publishLive({ slide: "intro", stroke: STROKE })
+  presenter.publishLive({ slide: "intro", stroke: null })
   presenter.publish(SHOWN)
-  presenter.publishInk({ slide: "intro", step: 1, strokes: [] })
-  expect([lives, inks.map(({ step }) => step)]).toEqual([[STROKE, null], [0, 1]])
+  presenter.publishInk({ slide: "next", strokes: [] })
+  expect([lives, inks.map(({ slide }) => slide)]).toEqual([[STROKE, null], ["intro", "next"]])
+})
+
+test("ink of a slide newer than the stroke drawn over it ends the stroke, and a later send of the stroke never brings it back", () => {
+  const { open } = channel()
+  const lives: (Stroke | null)[] = []
+  audienceSync(open(), () => {}, { live: (live) => lives.push(live.stroke) })
+  const presenter = open()
+  presenter.postMessage({ type: "live", live: { ...LIVE, revision: 1 } })
+  presenter.postMessage({ type: "ink", ink: { ...INK, revision: 2, slide: "other" } })
+  presenter.postMessage({ type: "ink", ink: { ...INK, revision: 3 } })
+  presenter.postMessage({ type: "live", live: { ...LIVE, revision: 2 } })
+  expect(lives).toEqual([STROKE, null])
 })
 
 test("an audience takes no ink older than the last it took from a presenter", () => {

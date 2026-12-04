@@ -40,7 +40,7 @@ import {
 import { openAudience, type AudienceOpened } from "./present/audience"
 import { GoTo } from "./present/goto"
 import { KeyHelp } from "./present/help"
-import { fileWithInk, inkKey } from "./present/ink"
+import { fileWithInk } from "./present/ink"
 import { InkLayer } from "./present/ink-layer"
 import { InkBar, useInk } from "./present/ink-tools"
 import { commandOf, isDigit, overviewMove, typedNumber, type Command } from "./present/keys"
@@ -122,7 +122,7 @@ function screenPixels(): number {
  * `exports`.
  *
  * Draw, or D, turns on ink mode, in which a drag draws over the slide, and a stylus draws without
- * it. The ink stays with its slide and step while Present runs, and Keep on slide puts it into the
+ * it. The ink stays with its slide while Present runs, and Keep on slide puts it into the
  * drawing through `changeDeck`, which also saves the notes the presenter's view edits; without it
  * neither changes the file.
  *
@@ -203,8 +203,7 @@ export function DrawingPresent({
    * shares the picture of the whole slide. */
   const pictureStep = ({ slide, step }: Position) => (step < stepsAt(slide) ? step : undefined)
   const options: PictureOptions = { theme, pixels }
-  const inkPlace = inkKey(slide.id, at.step)
-  const ink = useInk(inkPlace, (stroke) => publish.current?.publishLive({ slide: slide.id, step: at.step, stroke }))
+  const ink = useInk(slide.id, at.step, (stroke) => publish.current?.publishLive({ slide: slide.id, stroke }))
   const aspect = slide.box.width / slide.box.height
   const upcoming = [...(at.step < steps ? [{ slide: at.slide, step: at.step + 1 }] : []), ...(at.slide < count - 1 ? [{ slide: at.slide + 1, step: 0 }] : [])]
 
@@ -231,7 +230,7 @@ export function DrawingPresent({
 
   const shownState = { slide: { id: slide.id, index: at.slide }, step: at.step, blank, timer, cursor }
   const published = useEffectEvent(() => publish.current?.publish(shownState))
-  const publishedInk = useEffectEvent(() => publish.current?.publishInk({ slide: slide.id, step: at.step, strokes: ink.page.strokes }))
+  const publishedInk = useEffectEvent(() => publish.current?.publishInk({ slide: slide.id, strokes: ink.page.strokes }))
   const forwarded = useEffectEvent((command: Command) => {
     if (blank === null) runCommand(command)
     else setBlank(command !== blank && (command === "black" || command === "white") ? command : null)
@@ -264,7 +263,7 @@ export function DrawingPresent({
     }
   }, [talk?.deck, role])
   useEffect(() => published(), [slide.id, at.slide, at.step, blank, timer, cursor])
-  useEffect(() => publishedInk(), [inkPlace, ink.page.strokes])
+  useEffect(() => publishedInk(), [slide.id, ink.page.strokes])
 
   useEffect(() => {
     setCaptioned(true)
@@ -422,21 +421,21 @@ export function DrawingPresent({
   const audienceView = role === "audience"
   const forward = (command: Command) => toPresenter.current?.(command)
   const saveNotes = changeDeck && ((frame: string, notes: string) => changeDeck((text) => fileWithNotes(text, frame, notes)))
-  /** Puts the ink over the slide and step shown into the drawing, and drops it from the ink layer
-   * once it is there, as the slide's picture then shows it. */
+  /** Puts the ink over the slide shown into the drawing, each stroke from the step it was drawn at,
+   * and drops it from the ink layer once it is there, as the slide's picture then shows it. */
   const keepInk =
     changeDeck &&
     (() => {
       const strokes = ink.page.strokes
-      const [frame, step, place] = [slide.id, at.step, inkPlace]
+      const frame = slide.id
       setKeeping(true)
-      changeDeck((text) => fileWithInk(text, frame, strokes, step))
-        .then(() => ink.forget(place, new Set(strokes.map(({ id }) => id))))
+      changeDeck((text) => fileWithInk(text, frame, strokes, ink.stepOf))
+        .then(() => ink.forget(frame, new Set(strokes.map(({ id }) => id))))
         .catch((error: unknown) => toast.error(INK_NOT_KEPT, { description: mediaError(error) }))
         .finally(() => setKeeping(false))
     })
-  const heard = heardInk?.slide === slide.id && heardInk.step === at.step ? heardInk.strokes : []
-  const heardStroke = heardLive?.slide === slide.id && heardLive.step === at.step ? heardLive.stroke : null
+  const heard = heardInk?.slide === slide.id ? heardInk.strokes : []
+  const heardStroke = heardLive?.slide === slide.id ? heardLive.stroke : null
   const inkLayer = audienceView ? <InkLayer strokes={heard} live={heardStroke} aspect={aspect} theme={theme} /> : <InkLayer strokes={ink.page.strokes} aspect={aspect} theme={theme} pen={ink.pen} />
   return createPortal(
     <div role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white select-none" data-testid="drawing-present" data-role={role ?? undefined}>

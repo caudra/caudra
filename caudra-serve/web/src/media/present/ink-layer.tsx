@@ -31,11 +31,13 @@ export interface InkPen {
 
 /** `strokes`, and a `live` stroke someone else draws, over the picture of the slide shown in the
  * positioned element around the layer, on a slide `aspect` times as wide as tall. With `pen` the layer
- * draws, as `InkPen` says, and passes any other pointer on to the element around it. */
+ * draws, as `InkPen` says, and passes any other pointer on to the element around it. Once a stylus
+ * has drawn, a touch never draws, as it is the hand that holds the stylus. */
 export function InkLayer({ strokes, live = null, aspect, theme, pen }: { strokes: readonly Stroke[]; live?: Stroke | null; aspect: number; theme: Theme; pen?: InkPen }) {
   const layer = useRef<HTMLDivElement>(null)
   const surface = useRef<SVGSVGElement>(null)
   const drag = useRef<Drag | null>(null)
+  const stylusSeen = useRef(false)
   const [, redraw] = useReducer((count: number) => count + 1, 0)
   const area = usePictureArea(layer)
 
@@ -77,6 +79,11 @@ export function InkLayer({ strokes, live = null, aspect, theme, pen }: { strokes
       onPointerDown={(event) => {
         if (!pen || drag.current) return
         const stylus = event.pointerType === "pen"
+        if (stylus) stylusSeen.current = true
+        else if (event.pointerType === "touch" && stylusSeen.current) {
+          if (pen.active) event.stopPropagation()
+          return
+        }
         if (!pen.active && !(stylus && pen.stylus)) return
         if (event.pointerType === "mouse" && event.button !== 0) return
         const bounds = surface.current?.getBoundingClientRect()

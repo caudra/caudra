@@ -240,7 +240,7 @@ test("D turns on ink mode and its tools, E erases and draws again, and Escape st
   expect(closed.count).toBe(1)
 })
 
-test("a drag in ink mode draws over the slide and step, which the audience sees as it grows and once drawn, and Z, Shift Z, Ctrl Z and C undo, redo and clear it", async () => {
+test("a drag in ink mode draws over the slide, which keeps it through its steps, the audience sees it as it grows and once drawn, and Z, Shift Z, Ctrl Z and C undo, redo and clear it", async () => {
   layOut()
   const audience = onChannel()
   await show({ talk: talkAs("presenter") })
@@ -250,10 +250,15 @@ test("a drag in ink mode draws over the slide and step, which the audience sees 
   const lastInk = () => inks().at(-1)!
   expect([strokes(), lastInk().strokes.length, lastInk().slide, audience.heard.some((message) => message.type === "live" && message.live.stroke !== null)]).toEqual([1, 1, "s0", true])
   expect(lastInk().strokes[0]!.points).toEqual([0.1, 0.1, 0.5, 0.5, 0.9, 0.2])
+  await settle()
+  const sent = audience.heard.map(({ type }) => type)
+  expect(sent.lastIndexOf("live"), "no stroke is sent once it was added").toBeLessThan(sent.lastIndexOf("ink"))
 
   await press("ArrowRight")
-  expect([strokes(), lastInk().step, lastInk().strokes]).toEqual([0, 1, []])
-  await press("ArrowLeft")
+  expect([strokes(), lastInk().strokes.length]).toEqual([1, 1])
+  await press("ArrowDown")
+  expect([strokes(), lastInk().slide, lastInk().strokes]).toEqual([0, "s1", []])
+  await press("ArrowUp")
   expect([strokes(), lastInk().strokes.length]).toEqual([1, 1])
 
   await press("z")
@@ -288,21 +293,32 @@ test("a stylus draws while ink mode is off until Stylus draws is turned off, and
   await act(async () => button(STYLUS_DRAWS)!.click())
   await press("d")
   await drag({ pointerType: "pen" }, [95, 50], [95, 50])
-  expect(strokes()).toBe(0)
+  expect(strokes(), "only the stroke drawn before").toBe(1)
   await drag({}, [95, 50], [95, 50])
   expect(testId("slide-step")?.textContent).toBe(stepPosition(2, 2))
 })
 
-test("the audience shows the presenter's ink over the slide and step it was drawn on, and the stroke being drawn until it is drawn", async () => {
+test("once a stylus touched the slide, a touch in ink mode draws nothing, as it is the hand that holds the stylus", async () => {
+  layOut()
+  await show({})
+  await press("d")
+  await drag({ pointerType: "pen" }, [10, 10], [40, 40])
+  await drag({ pointerType: "touch", pointerId: 2 }, [10, 90], [90, 90])
+  expect(strokes()).toBe(1)
+})
+
+test("the audience shows the presenter's ink over the slide it was drawn on, and the stroke being drawn until it is added, which undo does not bring back", async () => {
   const presenter = onChannel()
   await show({ talk: talkAs("audience") })
-  const ink: PageInk = { presenter: "p", revision: 1, slide: "s0", step: 0, strokes: [] }
-  await presenter.send({ type: "live", live: { presenter: "p", revision: 2, slide: "s0", step: 0, stroke: STROKE } })
+  const ink: PageInk = { presenter: "p", revision: 1, slide: "s0", strokes: [] }
+  await presenter.send({ type: "live", live: { presenter: "p", revision: 2, slide: "s0", stroke: STROKE } })
   expect([strokes(), testId("ink-live") !== null]).toEqual([0, true])
   await presenter.send({ type: "ink", ink: { ...ink, revision: 3, strokes: [STROKE] } })
   expect([strokes(), testId("ink-live")]).toEqual([1, null])
-  await presenter.send({ type: "ink", ink: { ...ink, revision: 4, step: 1, strokes: [STROKE] } })
-  expect(strokes(), "ink drawn on another step").toBe(0)
+  await presenter.send({ type: "ink", ink: { ...ink, revision: 4 } })
+  expect([strokes(), testId("ink-live")], "undone").toEqual([0, null])
+  await presenter.send({ type: "ink", ink: { ...ink, revision: 5, slide: "s1", strokes: [STROKE] } })
+  expect(strokes(), "ink drawn on another slide").toBe(0)
   expect(testId("ink-layer")!.className).toContain("pointer-events-none")
   await press("d")
   expect([drawing(), testId("ink-bar")]).toEqual([null, null])
