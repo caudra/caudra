@@ -9,12 +9,13 @@ use std::ops::Range;
 use caudra_diff::wire::content_hash;
 use caudra_diff::{DiffHunk, DiffLine};
 use gix::Repository;
-use gix::index::entry::{Mode, Stage, Stat};
+use gix::index::entry::{Mode, Stat};
 use serde::Deserialize;
 
-use super::{Repo, ScmError, bounded_blob, file_mode, is_conflicted, read_error};
-use crate::fs::confined::{self, Root};
+use super::{Repo, ScmError, file_mode, is_conflicted};
+use crate::fs::confined::{self, MAX_FILE_BYTES, Root};
 use crate::fs::read::SaveError;
+use crate::scm::engine::EntryAt;
 
 const NEWLINE: char = '\n';
 const CARRIAGE_RETURN: char = '\r';
@@ -193,12 +194,14 @@ impl Repo {
         let before = edit.from.as_deref().unwrap_or(&edit.path);
         let (old, new) = match edit.action {
             HunkAction::Stage | HunkAction::Revert => {
-                (index_side(&repo, before)?, working_side(root, &edit.path)?)
+                let [old] = self.hunk_sides([(EntryAt::Index, before)])?;
+                (old, working_side(root, &edit.path)?)
             }
-            HunkAction::Unstage => (
-                self.head_side(&repo, before)?,
-                index_side(&repo, &edit.path)?,
-            ),
+            HunkAction::Unstage => {
+                let [old, new] =
+                    self.hunk_sides([(EntryAt::Head, before), (EntryAt::Index, &edit.path)])?;
+                (old, new)
+            }
         };
         if content_hash(&old.bytes) != edit.old_hash || content_hash(&new.bytes) != edit.new_hash {
             return Err(HunkError::Stale);
@@ -248,26 +251,22 @@ impl Repo {
         Ok(self.update_index(repo, relative, entry)?)
     }
 
-    fn head_side(&self, repo: &Repository, relative: &str) -> Result<Side, ScmError> {
-        let Some((id, mode)) = self.head_entry(repo, relative)? else {
-            return Ok(Side::default());
-        };
-        Ok(Side {
-            bytes: bounded_blob(repo, id)?,
-            mode: Some(mode),
-        })
+    /// The sides `asks` names, read in the git engine.
+    fn hunk_sides<const N: usize>(
+        &self,
+        asks: [(EntryAt, &str); N],
+    ) -> Result<[Side; N], ScmError> {
+        let mut entries = self.entries(&asks, Some(MAX_FILE_BYTES))?.into_iter();
+        Ok(asks.map(|_| {
+            entries
+                .next()
+                .flatten()
+                .map_or_else(Side::default, |entry| Side {
+                    bytes: entry.bytes.unwrap_or_default(),
+                    mode: Some(entry.mode),
+                })
+        }))
     }
-}
-
-fn index_side(repo: &Repository, relative: &str) -> Result<Side, ScmError> {
-    let index = repo.index_or_empty().map_err(read_error)?;
-    let Some(entry) = index.entry_by_path_and_stage(relative.into(), Stage::Unconflicted) else {
-        return Ok(Side::default());
-    };
-    Ok(Side {
-        bytes: bounded_blob(repo, entry.id)?,
-        mode: Some(entry.mode),
-    })
 }
 
 fn working_side(root: &Root, relative: &str) -> Result<Side, HunkError> {

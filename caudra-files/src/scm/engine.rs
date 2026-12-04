@@ -31,6 +31,7 @@ use caudra_engine::{
     self as engine, EngineError, EngineProcess, MEBIBYTE, Slot, Slots, Spec, process,
 };
 use gix::ObjectId;
+use gix::index::entry::{Mode, Stage};
 use serde::{Deserialize, Serialize};
 
 pub use caudra_engine::Limits;
@@ -42,11 +43,12 @@ use super::repo::{
     ConflictStages, Diverged, FileLog, GraphPage, HISTORY_WALK_LIMIT, HistorySource, KnownApart,
     LINE_CUT, MAX_DIVERGENCE, MAX_GRAPH_PAGE_BYTES, MAX_PAGE_LINE_BYTES,
     MAX_REMEMBERED_COMPARISONS, Mergeability, Operation, Ref, Refs, Repo, Resolved, RevisionReader,
-    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream, bounded_blob, detail_of,
-    diverged_of, file_log_in, json_bytes, log_of, object_sources_of, read_error, remember,
-    remembered, shorten,
+    ScmError, SideAt, Stash, Template, TemplatePaths, Upstream, blob_within, bounded_blob,
+    detail_of, diverged_of, file_log_in, head_entry, json_bytes, log_of, object_sources_of,
+    read_error, remember, remembered, shorten,
 };
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
+use crate::fs::tree::GitMark;
 use flights::Flights;
 
 /// The hidden subcommand that runs the engine.
@@ -114,6 +116,8 @@ const MAX_FILES_BYTES: usize = if MAX_GRAPH_BYTES > 2 * 3 * MAX_FILE_BYTES {
 } else {
     2 * 3 * MAX_FILE_BYTES as usize
 };
+/// The most bytes of one file a write restores from git: all one frame carries.
+pub const MAX_RESTORED_BYTES: u64 = MAX_FILES_BYTES as u64;
 /// The most regions a conflicted path's merge answers with. Each takes under a hundred bytes of
 /// the head, and the page that shows them holds every one.
 pub const MAX_MERGE_REGIONS: usize = 50_000;
@@ -429,6 +433,60 @@ impl StatusRead {
     }
 }
 
+/// What the whole status of a worktree holds, as a write checks it before it runs, however many
+/// changes a status would list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    /// Whether a change is staged.
+    pub staged: bool,
+    /// Whether a tracked file changed, staged or not.
+    pub tracked: bool,
+    /// Whether a path is conflicted.
+    pub conflicted: bool,
+}
+
+impl Pending {
+    fn of(changes: &[Change]) -> Self {
+        Self {
+            staged: changes.iter().any(|change| change.staged),
+            tracked: changes
+                .iter()
+                .any(|change| change.mark != GitMark::Untracked),
+            conflicted: changes
+                .iter()
+                .any(|change| change.mark == GitMark::Conflicted),
+        }
+    }
+}
+
+/// Where a write reads the entry it starts from: `HEAD`, or a stage of the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryAt {
+    Head,
+    /// The index's own entry, of a path not conflicted.
+    Index,
+    /// Ours, of a conflicted path.
+    Current,
+    /// Theirs, of a conflicted path.
+    Incoming,
+}
+
+/// An entry a write starts from, as [`Engine::entries`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub id: ObjectId,
+    pub mode: Mode,
+    /// The blob's bytes, when they were asked for.
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// An [`Entry`] as the engine answers it, its bytes among the frame's files.
+#[derive(Debug, Serialize, Deserialize)]
+struct Found {
+    id: String,
+    mode: u32,
+}
+
 /// Cuts `changes` to [`MAX_STATUS_CHANGES`] and to those whose JSON fits `bytes`. Answers
 /// whether it cut any.
 fn cut(changes: &mut Vec<Change>, bytes: usize) -> bool {
@@ -733,6 +791,15 @@ enum Job {
     /// Reads the worktree's status, the branch `HEAD` names, the remote's page and the operation
     /// git stopped partway through.
     Status { repository: Checked },
+    /// Tells what the worktree's whole status holds.
+    Pending { repository: Checked },
+    /// Reads the entry each of `asks` names, and with `limit`, its blob, refused past `limit`.
+    /// Gives the blob of each entry found, in order, for as many entries as one frame carries.
+    Entries {
+        repository: Checked,
+        asks: Vec<(EntryAt, String)>,
+        limit: Option<u64>,
+    },
     /// Lists the page from `offset` of at most `limit` commits `HEAD` reaches that wrote the file
     /// at `relative` new bytes.
     FileLog {
@@ -817,6 +884,9 @@ enum Answer {
     Conflict(Option<Conflict>),
     Mergeability(Mergeability),
     Status(StatusRead),
+    Pending(Pending),
+    /// Gives the blob of each entry found when they were asked for, in order.
+    Entries(Vec<Option<Found>>),
     FileLog(FileLog),
     Graph(GraphPage),
     Refs(Refs),
@@ -850,7 +920,9 @@ impl Job {
             | Self::Compare { .. }
             | Self::Resolve { .. }
             | Self::Templates { .. }
-            | Self::Conflict { .. } => Class::Interactive,
+            | Self::Conflict { .. }
+            | Self::Pending { .. }
+            | Self::Entries { .. } => Class::Interactive,
             Self::Status { .. } => Class::Status,
             Self::Mergeability { .. } | Self::MergePreview { .. } => Class::Merge,
             Self::FileLog { .. }
@@ -1182,6 +1254,74 @@ impl Engine {
                 _ => Err(mismatched()),
             },
         )
+    }
+
+    /// What the whole status of the worktree `repository` holds, read however many changes it
+    /// lists. Refused once `stop` answers true.
+    pub fn pending(
+        &self,
+        repository: &Checked,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Pending, ScmError> {
+        let job = Job::Pending {
+            repository: repository.clone(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Pending(pending), files) if files.is_empty() => Ok(pending),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The entry each of `asks` names in the worktree `repository`, `None` where there is none,
+    /// and with `limit`, the bytes of its blob, refused past `limit`. Reads in as many engines as
+    /// the blobs take frames, so the process that writes them never reads an object itself.
+    /// Refused once `stop` answers true.
+    pub fn entries(
+        &self,
+        repository: &Checked,
+        asks: &[(EntryAt, &str)],
+        limit: Option<u64>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Option<Entry>>, ScmError> {
+        let mut entries = Vec::with_capacity(asks.len());
+        self.entries_each(repository, asks, limit, stop, |frame| {
+            entries.extend(frame);
+            Ok::<_, ScmError>(())
+        })?;
+        Ok(entries)
+    }
+
+    /// [`Self::entries`], handing `each` the entries of one frame at a time, in order, so no
+    /// more than one frame of blobs is held at once.
+    pub fn entries_each<E: From<ScmError>>(
+        &self,
+        repository: &Checked,
+        asks: &[(EntryAt, &str)],
+        limit: Option<u64>,
+        stop: &dyn Fn() -> bool,
+        mut each: impl FnMut(Vec<Option<Entry>>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let limit = limit.map(|limit| limit.min(MAX_RESTORED_BYTES));
+        let mut answered = 0;
+        while let Some(rest) = asks.get(answered..).filter(|rest| !rest.is_empty()) {
+            let job = Job::Entries {
+                repository: repository.clone(),
+                asks: rest
+                    .iter()
+                    .map(|(at, path)| (*at, (*path).to_owned()))
+                    .collect(),
+                limit,
+            };
+            let entries = match self.run(job, stop)? {
+                (Answer::Entries(found), files) => {
+                    checked_entries(found, files, rest.len(), limit)?
+                }
+                _ => return Err(mismatched().into()),
+            };
+            answered += entries.len();
+            each(entries)?;
+        }
+        Ok(())
     }
 
     /// One page, from `offset` and at most `limit` long, of the commits `HEAD` reaches in
@@ -1602,6 +1742,79 @@ fn checked_branches(read: BranchesRead) -> Result<BranchesRead, ScmError> {
     })
 }
 
+/// The entries `found` names, with the blobs `files` holds once `limit` asked for them, as long
+/// as they answer at least one and at most `asked` entries, one blob each found, none past
+/// `limit`, and each a valid id and mode.
+fn checked_entries(
+    found: Vec<Option<Found>>,
+    files: Vec<Vec<u8>>,
+    asked: usize,
+    limit: Option<u64>,
+) -> Result<Vec<Option<Entry>>, ScmError> {
+    let blobs = found.iter().flatten().count();
+    let holds = (1..=asked).contains(&found.len())
+        && match limit {
+            Some(limit) => {
+                files.len() == blobs && files.iter().all(|file| file.len() as u64 <= limit)
+            }
+            None => files.is_empty(),
+        };
+    let found = held(found, holds)?;
+    let mut files = files.into_iter();
+    found
+        .into_iter()
+        .map(|found| {
+            found
+                .map(|found| {
+                    Ok(Entry {
+                        id: ObjectId::from_hex(found.id.as_bytes()).map_err(|_| malformed())?,
+                        mode: Mode::from_bits(found.mode).ok_or_else(malformed)?,
+                        bytes: limit.and_then(|_| files.next()),
+                    })
+                })
+                .transpose()
+        })
+        .collect()
+}
+
+/// What [`Engine::entries`] answers in the engine: the entry each of `asks` names, and with
+/// `limit`, its blob, for as many entries as the frame's files hold, never fewer than one.
+fn entries_of(repository: &Checked, asks: &[(EntryAt, String)], limit: Option<u64>) -> Response {
+    let repo = repository.open()?;
+    let index = repo.index_or_empty().map_err(read_error)?;
+    let (mut found, mut files, mut room) = (Vec::new(), Vec::new(), MAX_FILES_BYTES);
+    for (at, path) in asks {
+        let stage = match at {
+            EntryAt::Head => None,
+            EntryAt::Index => Some(Stage::Unconflicted),
+            EntryAt::Current => Some(Stage::Ours),
+            EntryAt::Incoming => Some(Stage::Theirs),
+        };
+        let entry = match stage {
+            None => head_entry(&repo, path)?,
+            Some(stage) => index
+                .entry_by_path_and_stage(path.as_str().into(), stage)
+                .map(|entry| (entry.id, entry.mode)),
+        };
+        if let (Some(limit), Some((id, _))) = (limit, entry) {
+            if files.len() == usize::from(MAX_FILES) {
+                break;
+            }
+            let blob = blob_within(&repo, id, limit)?;
+            if blob.len() > room && !found.is_empty() {
+                break;
+            }
+            room = room.saturating_sub(blob.len());
+            files.push(blob);
+        }
+        found.push(entry.map(|(id, mode)| Found {
+            id: id.to_string(),
+            mode: mode.bits(),
+        }));
+    }
+    Ok((Answer::Entries(found), files))
+}
+
 /// `refs` cut to [`MAX_LISTED_REFS`] names that take at most [`MAX_REFS_BYTES`] of JSON:
 /// branches first, then remote branches, then tags.
 fn listed_refs(mut refs: Refs) -> Refs {
@@ -1880,6 +2093,15 @@ fn answer(job: Job) -> Response {
             Answer::Status(StatusRead::of(&repository.repo()?)?),
             Vec::new(),
         )),
+        Job::Pending { repository } => {
+            let changes = repository.repo()?.status_on(Some(STATUS_THREADS))?;
+            Ok((Answer::Pending(Pending::of(&changes)), Vec::new()))
+        }
+        Job::Entries {
+            repository,
+            asks,
+            limit,
+        } => entries_of(&repository, &asks, limit),
         Job::FileLog {
             repository,
             relative,

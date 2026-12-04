@@ -53,8 +53,10 @@ use workcell_git::{MAX_DELTA_CHAIN, MAX_OBJECT_ALLOCATION_BYTES};
 
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use crate::fs::tree::GitMark;
+use crate::scm::engine::{Checked, Engine, Entry, EntryAt, MAX_RESTORED_BYTES};
 use crate::scm::graph::{self, GraphCommit, GraphContext, GraphLayout, GraphRow};
 use crate::scm::remote::{NamedWebRemote, WebRemote};
+use conflict::index_kind;
 
 mod compare;
 mod conflict;
@@ -1249,20 +1251,15 @@ impl Repo {
         Ok(())
     }
 
-    pub fn indexed_file(&self, relative: &str) -> Result<Option<IndexedFile>, ScmError> {
+    pub(super) fn indexed_file(&self, relative: &str) -> Result<Option<IndexedFile>, ScmError> {
         let repo = self.open()?;
         let index = self.open_index(&repo)?;
         index
             .entry_by_path_and_stage(relative.into(), Stage::Unconflicted)
             .map(|entry| {
-                let kind = match entry.mode {
-                    Mode::SYMLINK => IndexKind::Symlink,
-                    Mode::FILE_EXECUTABLE => IndexKind::Executable,
-                    _ => IndexKind::File,
-                };
                 Ok(IndexedFile {
                     bytes: bounded_blob(&repo, entry.id)?,
-                    kind,
+                    kind: index_kind(entry.mode),
                 })
             })
             .transpose()
@@ -1293,7 +1290,7 @@ impl Repo {
     /// The path's bytes at `HEAD`, `None` when `HEAD` has no such file.
     pub fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
         let repo = self.open()?;
-        optional_blob(&repo, self.head_entry(&repo, relative)?.map(|(id, _)| id))
+        optional_blob(&repo, head_entry(&repo, relative)?.map(|(id, _)| id))
     }
 
     /// Whether `.gitattributes` keep the path out of text diffs: `binary`,
@@ -1355,12 +1352,57 @@ impl Repo {
     /// is zeroed so the next status re-reads the file rather than trusting a
     /// stat that described the staged content.
     pub fn unstage(&self, relative: &str) -> Result<(), ScmError> {
+        self.unstage_all(&[relative])
+    }
+
+    /// [`Self::unstage`] for each of `paths`, their `HEAD` entries read in the git engine first,
+    /// so nothing is written when reading one fails.
+    pub fn unstage_all(&self, paths: &[&str]) -> Result<(), ScmError> {
+        let asks: Vec<_> = paths.iter().map(|path| (EntryAt::Head, *path)).collect();
+        let heads = self.entries(&asks, None)?;
         let repo = self.open()?;
-        let head = self.head_entry(&repo, relative)?;
-        self.update_index(
-            &repo,
-            relative,
-            head.map(|(id, mode)| (id, mode, Stat::default())),
+        for (relative, head) in paths.iter().zip(heads) {
+            let file = head.map(|head| (head.id, head.mode, Stat::default()));
+            self.update_index(&repo, relative, file)?;
+        }
+        Ok(())
+    }
+
+    /// The entries `asks` names, read in the git engine, with the bytes of their blobs up to
+    /// `limit` when it is given.
+    pub(super) fn entries(
+        &self,
+        asks: &[(EntryAt, &str)],
+        limit: Option<u64>,
+    ) -> Result<Vec<Option<Entry>>, ScmError> {
+        Engine::current().entries(&Checked::worktree(self)?, asks, limit, &|| false)
+    }
+
+    /// Hands `each` every one of `paths` with the index's own entry for it and its bytes, `None`
+    /// for a path the index has no entry of its own for. They are read in the git engine, a frame
+    /// at a time, so that what a discard writes never makes this process read an object.
+    pub fn each_indexed_file<E: From<ScmError>>(
+        &self,
+        paths: &[&str],
+        mut each: impl FnMut(&str, Option<IndexedFile>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let asks: Vec<_> = paths.iter().map(|path| (EntryAt::Index, *path)).collect();
+        let mut paths = paths.iter();
+        Engine::current().entries_each(
+            &Checked::worktree(self)?,
+            &asks,
+            Some(MAX_RESTORED_BYTES),
+            &|| false,
+            |entries| {
+                for (entry, path) in entries.into_iter().zip(paths.by_ref()) {
+                    let file = entry.map(|entry| IndexedFile {
+                        kind: index_kind(entry.mode),
+                        bytes: entry.bytes.unwrap_or_default(),
+                    });
+                    each(path, file)?;
+                }
+                Ok(())
+            },
         )
     }
 
@@ -1375,22 +1417,23 @@ impl Repo {
 
     pub fn discard(&self, relative: &str) -> Result<(), ScmError> {
         self.refuse_repository(relative)?;
-        let repo = self.open()?;
-        let path = self.workdir.join(relative);
-        match self.index_blob_bytes(&repo, relative.into())? {
-            Some(bytes) => {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|error| ScmError::Write(error.to_string()))?;
+        self.each_indexed_file(&[relative], |relative, indexed| {
+            let path = self.workdir.join(relative);
+            match indexed.map(|file| file.bytes) {
+                Some(bytes) => {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|error| ScmError::Write(error.to_string()))?;
+                    }
+                    fs::write(&path, bytes).map_err(|error| ScmError::Write(error.to_string()))
                 }
-                fs::write(&path, bytes).map_err(|error| ScmError::Write(error.to_string()))
+                None => match fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(ScmError::Write(error.to_string())),
+                },
             }
-            None => match fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(ScmError::Write(error.to_string())),
-            },
-        }
+        })
     }
 
     fn open_index(&self, repo: &Repository) -> Result<gix::index::File, ScmError> {
@@ -1407,31 +1450,8 @@ impl Repo {
         Ok(index)
     }
 
-    fn head_entry(
-        &self,
-        repo: &Repository,
-        relative: &str,
-    ) -> Result<Option<(gix::ObjectId, Mode)>, ScmError> {
-        let Ok(head) = repo.head_commit() else {
-            return Ok(None);
-        };
-        let mut tree = head.tree().map_err(read_error)?;
-        let Some(entry) = tree
-            .peel_to_entry_by_path(Path::new(relative))
-            .map_err(read_error)?
-        else {
-            return Ok(None);
-        };
-        let mode = match entry.mode().kind() {
-            gix::object::tree::EntryKind::BlobExecutable => Mode::FILE_EXECUTABLE,
-            gix::object::tree::EntryKind::Link => Mode::SYMLINK,
-            _ => Mode::FILE,
-        };
-        Ok(Some((entry.id().detach(), mode)))
-    }
-
     fn head_blob(&self, repo: &Repository, relative: &str) -> Result<Option<String>, ScmError> {
-        let Some((id, _)) = self.head_entry(repo, relative)? else {
+        let Some((id, _)) = head_entry(repo, relative)? else {
             return Ok(None);
         };
         Ok(Some(text_of(repo, id)?))
@@ -1456,6 +1476,30 @@ impl Repo {
         let object = repo.find_object(entry.id).map_err(read_error)?;
         Ok(Some(object.data.clone()))
     }
+}
+
+/// The blob and mode of the file at `relative` in `HEAD` of `repo`, `None` when `HEAD` has no
+/// such file or no commit yet.
+pub(super) fn head_entry(
+    repo: &Repository,
+    relative: &str,
+) -> Result<Option<(ObjectId, Mode)>, ScmError> {
+    let Ok(head) = repo.head_commit() else {
+        return Ok(None);
+    };
+    let mut tree = head.tree().map_err(read_error)?;
+    let Some(entry) = tree
+        .peel_to_entry_by_path(Path::new(relative))
+        .map_err(read_error)?
+    else {
+        return Ok(None);
+    };
+    let mode = match entry.mode().kind() {
+        gix::object::tree::EntryKind::BlobExecutable => Mode::FILE_EXECUTABLE,
+        gix::object::tree::EntryKind::Link => Mode::SYMLINK,
+        _ => Mode::FILE,
+    };
+    Ok(Some((entry.id().detach(), mode)))
 }
 
 /// Where `HEAD` of `repo` stands against the ref `reference` names in full: the commits each

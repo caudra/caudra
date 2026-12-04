@@ -1059,28 +1059,34 @@ async fn mutate(
                 repo.refuse_repository(path)?;
             }
         }
-        for path in request.paths {
-            match mutation {
-                Mutation::Stage => repo.stage_bytes(&path, working_file(root, &path)?)?,
-                Mutation::Unstage => repo.unstage(&path)?,
-                Mutation::Discard => match repo.indexed_file(&path)? {
+        let paths: Vec<&str> = request.paths.iter().map(String::as_str).collect();
+        match mutation {
+            Mutation::Stage => {
+                for path in paths {
+                    repo.stage_bytes(path, working_file(root, path)?)?;
+                }
+            }
+            Mutation::Unstage => repo.unstage_all(&paths)?,
+            Mutation::Discard => repo.each_indexed_file(&paths, |path, indexed| {
+                let restored = match indexed {
                     Some(file) => match file.kind {
                         IndexKind::Symlink => root.restore_symlink(
-                            &path,
+                            path,
                             str::from_utf8(&file.bytes).map_err(ApiError::bad)?,
-                        )?,
-                        kind => {
-                            root.restore(&path, &file.bytes)?;
-                            root.executable(&path, matches!(kind, IndexKind::Executable))?;
+                        ),
+                        kind => root.restore(path, &file.bytes).and_then(|()| {
+                            root.executable(path, matches!(kind, IndexKind::Executable))
+                        }),
+                    },
+                    None => match root.delete(path) {
+                        Err(confined::Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
+                            Ok(())
                         }
+                        deleted => deleted,
                     },
-                    None => match root.delete(&path) {
-                        Ok(()) => (),
-                        Err(confined::Error::Io(error)) if error.kind() == ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    },
-                },
-            }
+                };
+                Ok::<_, ApiError>(restored?)
+            })?,
         }
         Ok(StatusCode::NO_CONTENT)
     })

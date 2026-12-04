@@ -23,6 +23,7 @@ use super::{
     head_label, read_error,
 };
 use crate::fs::confined::{self, MAX_FILE_BYTES, Root};
+use crate::scm::engine::{Entry, EntryAt};
 
 const REBASE_HEAD: &str = "REBASE_HEAD";
 const CHERRY_PICK_HEAD: &str = "CHERRY_PICK_HEAD";
@@ -222,12 +223,12 @@ impl Repo {
                     kind: index_kind(mode),
                 })
             }
-            Resolution::Choice(Choice::Current) => {
-                current.map(|stage| blob(&repo, stage)).transpose()?
-            }
-            Resolution::Choice(Choice::Incoming) => {
-                incoming.map(|stage| blob(&repo, stage)).transpose()?
-            }
+            Resolution::Choice(Choice::Current) => current
+                .map(|stage| self.stage_file(relative, EntryAt::Current, stage))
+                .transpose()?,
+            Resolution::Choice(Choice::Incoming) => incoming
+                .map(|stage| self.stage_file(relative, EntryAt::Incoming, stage))
+                .transpose()?,
             Resolution::Choice(Choice::Delete) => None,
         };
         write(root, relative, kept.as_ref())?;
@@ -235,6 +236,31 @@ impl Repo {
             self.stage_bytes(relative, kept)?;
         }
         Ok(())
+    }
+
+    /// The file the stage `at` of `relative` holds, read in the git engine, refused as stale
+    /// unless that stage still holds `stage`'s blob.
+    fn stage_file(
+        &self,
+        relative: &str,
+        at: EntryAt,
+        stage: StageEntry,
+    ) -> Result<IndexedFile, ResolveError> {
+        match self
+            .entries(&[(at, relative)], Some(MAX_FILE_BYTES))?
+            .pop()
+            .flatten()
+        {
+            Some(Entry {
+                id,
+                mode,
+                bytes: Some(bytes),
+            }) if id == stage.id => Ok(IndexedFile {
+                bytes,
+                kind: index_kind(mode),
+            }),
+            _ => Err(ResolveError::Stale),
+        }
     }
 
     /// Leaves `relative` the way a merge that stopped on it does: no entry of
@@ -342,14 +368,7 @@ fn stage_text(repo: &Repository, stage: StageEntry) -> Result<Option<String>, Sc
     Ok(String::from_utf8(blob.data.clone()).ok())
 }
 
-fn blob(repo: &Repository, stage: StageEntry) -> Result<IndexedFile, ScmError> {
-    Ok(IndexedFile {
-        bytes: super::bounded_blob(repo, stage.id)?,
-        kind: index_kind(stage.mode),
-    })
-}
-
-fn index_kind(mode: Mode) -> IndexKind {
+pub(super) fn index_kind(mode: Mode) -> IndexKind {
     match mode {
         Mode::SYMLINK => IndexKind::Symlink,
         Mode::FILE_EXECUTABLE => IndexKind::Executable,
