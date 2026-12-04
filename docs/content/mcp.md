@@ -401,7 +401,7 @@ A hub can lend remote servers from its own global `mcp.toml` to the nodes it [ma
 
 ### What a hub lends
 
-A hub lends a remote HTTP server whose URL is written out in `mcp.toml`, with `http` or `https`, a host, and no user name, password, query, or fragment. Lending works for a server with any of these sign-ins:
+A hub lends a remote HTTP server whose URL has `http` or `https`, a host, and no user name, password, query, or fragment. Lending works for a server with any of these sign-ins:
 
 - None.
 - Up to 16 headers, whose values are written out or read `{env:NAME}` or `{file:PATH}`.
@@ -409,11 +409,13 @@ A hub lends a remote HTTP server whose URL is written out in `mcp.toml`, with `h
 
 The hub reads a header's `{env:NAME}` or `{file:PATH}` again each time a node asks for the value. `{env:NAME}` reads the environment of the `caudra serve` process on the hub, then the `.env` beside the hub's global `mcp.toml`. Change the variable or the file, and each node gets the new value the next time it asks, within 15 minutes. When a reference reads nothing, because the variable is not set or the file is missing, unreadable, or larger than 1 MiB, the hub lends nothing for the server. Its **MCP servers** page names the header and never shows the value. A value read this way must pass the same checks as one written out.
 
+A URL can read `{env:NAME}` or `{file:PATH}` too. The hub reads it again about every 15 seconds and sends each node the URL it read. The node connects to it with the same checks as any lent server, but never shows it or writes it to a log, and its **MCP** tab says **Address hidden by the hub**. The hub's **MCP servers** page shows the URL as `mcp.toml` writes it. When the variable or the file changes, nodes drop the server and take it back at the new URL. When the reference reads nothing, the hub keeps the server to itself until it does.
+
 The hub keeps these servers to itself, and its **MCP servers** page says why:
 
 - A stdio server. Its command runs only on the machine whose `mcp.toml` holds it. Add it on each node's **MCP** tab instead.
 - A server turned off in the hub's `mcp.toml`. Its nodes drop it and get it back when you turn it on again.
-- A server whose URL reads `{env:NAME}` or `{file:PATH}`, because a node gets the URL with the server.
+- A server whose URL reads `{env:NAME}` or `{file:PATH}` that the hub cannot read now.
 - A server that sends headers and signs in with OAuth too.
 - A server with a header that the MCP transport sets itself, such as `Host` or `Content-Length`, a header value that HTTP cannot carry, or headers too long for one link message.
 

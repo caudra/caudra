@@ -19,6 +19,8 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use caudra_agent::mcp::config::{RawServerConfig, RawTransport};
 use caudra_agent::mcp::file::{McpFile, McpFileError};
 use caudra_agent::mcp::oauth::silent_refresh;
@@ -45,7 +47,6 @@ use super::hub_accounts::{
     LEASE_SIGNED_OUT, LEASE_TOO_LARGE, managed_in, tenures, unreadable,
 };
 use super::hub_leases::LEASE_TERM;
-use super::hub_providers::REFERENCE_KIND;
 use super::lease_work::Lent;
 use super::{LinkHub, blocking};
 use crate::routes::AppState;
@@ -58,6 +59,9 @@ pub(crate) const UNKNOWN_MCP_KIND: &str = "unknown_mcp_server";
 pub(crate) const STDIO_KIND: &str = "stdio";
 /// Why a server may not leave the hub: `mcp.toml` turns it off.
 pub(crate) const DISABLED_KIND: &str = "disabled";
+/// Why a server may not leave the hub now: its URL reads a variable that is
+/// not set on the hub, or a file it cannot read.
+pub(crate) const URL_UNRESOLVED_KIND: &str = "url_unresolved";
 /// Why the hub lends no header values now: one reads a variable that is not
 /// set on the hub, or a file it cannot read.
 pub(crate) const HEADER_UNRESOLVED_KIND: &str = "header_unresolved";
@@ -69,7 +73,7 @@ pub(crate) const SIGNS_IN_TWICE_KIND: &str = "headers_and_oauth";
 pub(crate) const HEADER_VALUES_KIND: &str = "header_values";
 const STDIO: &str =
     "It runs as a process on the hub, which never leaves it. A hub lends only remote HTTP servers";
-const REFERENCE: &str = "Its URL reads a variable or a file, which never leaves the hub. Write the URL out in mcp.toml to lend it";
+const URL_UNRESOLVED: &str = "Its URL reads a variable that is not set on the hub, or a file the hub cannot read. Set it, or write the URL out in mcp.toml, to lend it";
 const DISABLED: &str = "It is turned off, so no node gets it until you turn it on";
 const SIGNS_IN_TWICE: &str =
     "It sends headers and signs in with OAuth too. A hub lends a server that signs in one way only";
@@ -88,6 +92,9 @@ const UNNAMED_SIGN_IN: &str = "unnamed";
 /// How long the hub leaves a sign-in be after its server refused to renew
 /// it for now, as busy or failing, before it asks again.
 const RENEWAL_BACKOFF: Duration = Duration::from_secs(30);
+/// What the hub's keyed digest of a hidden URL is for, so it matches no
+/// other digest the hub makes with its secret.
+const URL_MARK_PURPOSE: &str = "hub-mcp-url";
 
 const _: () = assert!(MAX_HUB_MCP_TIMEOUT_MS == MAX_TIMEOUT_MS);
 
@@ -126,6 +133,8 @@ fn is_false(value: &bool) -> bool {
 struct Exported {
     transport: &'static str,
     auth: Option<HubMcpAuth>,
+    /// The URL as `mcp.toml` writes it, for a remote server.
+    written_url: Option<String>,
     definition: Result<HubMcpServer, &'static str>,
     header_values: BTreeMap<String, String>,
 }
@@ -256,7 +265,7 @@ pub(super) struct McpExports {
 }
 
 impl McpExports {
-    pub(super) fn read(state_dir: &StateDir) -> Result<Self, McpFileError> {
+    pub(super) fn read(links: &LinkHub) -> Result<Self, McpFileError> {
         let Some(file) = hub_mcp_file() else {
             return Ok(Self::default());
         };
@@ -264,7 +273,7 @@ impl McpExports {
             .servers()?
             .into_iter()
             .map(|(name, server)| {
-                let exported = exported(&name, server, state_dir);
+                let exported = exported(&name, server, &file, links);
                 (name, exported)
             })
             .collect();
@@ -308,18 +317,41 @@ fn hub_mcp_file() -> Option<PathBuf> {
     Some(global_config_dir()?.join(MCP_FILE))
 }
 
-fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Exported {
+/// Where a server whose URL `mcp.toml` at `file` writes as `written` sends
+/// now, with the mark that stands in for it while a reference hides it, or
+/// the code that says the hub cannot read the reference now.
+fn resolved_url(
+    written: &str,
+    file: &Path,
+    links: &LinkHub,
+) -> Result<(String, Option<String>), &'static str> {
+    if !holds_reference(written) {
+        return Ok((written.to_owned(), None));
+    }
+    let sent = expand_str(written, Lookup::Global(file)).map_err(|_| URL_UNRESOLVED_KIND)?;
+    let written_len = (written.len() as u64).to_be_bytes();
+    let marked = [&written_len, written.as_bytes(), sent.as_bytes()].concat();
+    let mark = URL_SAFE_NO_PAD.encode(links.auth.keyed_digest(URL_MARK_PURPOSE, &marked));
+    Ok((sent, Some(mark)))
+}
+
+fn exported(name: &str, server: RawServerConfig, file: &Path, links: &LinkHub) -> Exported {
     let RawTransport::Http(http) = server.transport else {
         return Exported {
             transport: STDIO_KIND,
             auth: None,
+            written_url: None,
             definition: Err(STDIO_KIND),
             header_values: BTreeMap::new(),
         };
     };
+    let resolved = resolved_url(&http.url, file, links);
+    let sent_url = resolved
+        .as_ref()
+        .map_or(http.url.as_str(), |(sent, _)| sent);
     let sign_in = McpServerName::new(name)
         .ok()
-        .and_then(|server| load_mcp_auth(state_dir, &server, &http.url))
+        .and_then(|server| load_mcp_auth(&links.store, &server, sent_url))
         .filter(|stored| stored.tokens.is_some())
         .map(|stored| named(&stored));
     let signs_in_with_oauth = http.oauth.is_some() || sign_in.is_some();
@@ -333,8 +365,6 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
     let header_values: BTreeMap<String, String> = http.headers.into_iter().collect();
     let definition = if !server.enabled {
         Err(DISABLED_KIND)
-    } else if [name, http.url.as_str()].into_iter().any(holds_reference) {
-        Err(REFERENCE_KIND)
     } else if auth == HubMcpAuth::Headers && signs_in_with_oauth {
         Err(SIGNS_IN_TWICE_KIND)
     } else if !header_values
@@ -345,27 +375,32 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
     {
         Err(HEADER_VALUES_KIND)
     } else {
-        let mut headers: Vec<String> = header_values.keys().cloned().collect();
-        headers.sort_by_key(|header| header.to_ascii_lowercase());
-        let server = HubMcpServer {
-            version: HUB_MCP_VERSION,
-            name: name.to_owned(),
-            url: http.url,
-            timeout: server.timeout,
-            auth,
-            allow_private: http.allow_private,
-            headers,
-            sign_in: sign_in.filter(|_| auth == HubMcpAuth::Oauth),
-            unknown: BTreeMap::new(),
-        };
-        match server.problem() {
-            Some(code) => Err(code),
-            None => Ok(server),
-        }
+        resolved.and_then(|(sent, url_mark)| {
+            let mut headers: Vec<String> = header_values.keys().cloned().collect();
+            headers.sort_by_key(|header| header.to_ascii_lowercase());
+            let lent = HubMcpServer {
+                version: HUB_MCP_VERSION,
+                name: name.to_owned(),
+                url: sent,
+                timeout: server.timeout,
+                auth,
+                allow_private: http.allow_private,
+                headers,
+                sign_in: sign_in.filter(|_| auth == HubMcpAuth::Oauth),
+                url_hidden: url_mark.is_some(),
+                url_mark,
+                unknown: BTreeMap::new(),
+            };
+            match lent.problem() {
+                Some(code) => Err(code),
+                None => Ok(lent),
+            }
+        })
     };
     Exported {
         transport: caudra_agent::mcp::config::HTTP_TRANSPORT,
         auth: Some(auth),
+        written_url: Some(http.url),
         definition,
         header_values,
     }
@@ -375,7 +410,7 @@ fn exported(name: &str, server: RawServerConfig, state_dir: &StateDir) -> Export
 pub(super) fn unlendable_message(reason: &str) -> &'static str {
     match reason {
         STDIO_KIND => STDIO,
-        REFERENCE_KIND => REFERENCE,
+        URL_UNRESOLVED_KIND => URL_UNRESOLVED,
         DISABLED_KIND => DISABLED,
         SIGNS_IN_TWICE_KIND => SIGNS_IN_TWICE,
         HEADER_VALUES_KIND => HEADER_VALUES,
@@ -506,7 +541,7 @@ fn may_lend(
     if !links.hub_accounts.allows_mcp(id, &tenure, name) {
         return Err(LEASE_NOT_ASSIGNED);
     }
-    let mut exports = McpExports::read(&links.store).map_err(|_| LEASE_FAILED)?;
+    let mut exports = McpExports::read(links).map_err(|_| LEASE_FAILED)?;
     let Some(exported) = exports.servers.remove(name) else {
         return Err(LEASE_NOT_LEASABLE);
     };
@@ -687,7 +722,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
     };
     let answered = blocking(move || -> Result<FleetMcpReply, Failure> {
         let lent = links.hub_accounts.current_mcp(&tenures(&links)?)?;
-        let exports = McpExports::read(&links.store)?;
+        let exports = McpExports::read(&links)?;
         let servers = exports
             .servers
             .iter()
@@ -749,7 +784,7 @@ fn listed(
     FleetMcpServer {
         name: name.to_owned(),
         transport: exported.transport.to_owned(),
-        url: definition.map(|server| server.url.clone()),
+        url: definition.and(exported.written_url.clone()),
         auth: exported.auth,
         allow_private: definition.is_some_and(|server| server.allow_private),
         lendable: unlendable.is_none(),
@@ -796,6 +831,7 @@ mod tests {
         Exported {
             transport: HTTP_TRANSPORT,
             auth: Some(auth),
+            written_url: Some(URL.to_owned()),
             definition: Ok(HubMcpServer {
                 version: HUB_MCP_VERSION,
                 name: NAME.to_owned(),
@@ -808,6 +844,8 @@ mod tests {
                     HubMcpAuth::None | HubMcpAuth::Oauth => Vec::new(),
                 },
                 sign_in: None,
+                url_hidden: false,
+                url_mark: None,
                 unknown: BTreeMap::new(),
             }),
             header_values: BTreeMap::new(),

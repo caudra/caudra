@@ -54,9 +54,8 @@ use crate::link::headless::reread_lent_mcp;
 use crate::link::hub_accounts::{LEASE_SIGNED_OUT, LEASE_TOO_LARGE, Pause, lent_to, tenures};
 use crate::link::hub_mcp::{
     DISABLED_KIND, HEADER_UNRESOLVED_KIND, HEADER_VALUES_KIND, HUB_MCP_FILE, SIGNS_IN_TWICE_KIND,
-    STDIO_KIND, UNKNOWN_MCP_KIND, lend,
+    STDIO_KIND, UNKNOWN_MCP_KIND, URL_UNRESOLVED_KIND, lend,
 };
-use crate::link::hub_providers::REFERENCE_KIND;
 use crate::test_logs::capture_logs;
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
 use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose};
@@ -133,6 +132,15 @@ const DEFINITION: &str = "the definition a node gets";
 const REFUSAL: &str = "the lease's refusal";
 const LINE_BREAK: &str = "first\nsecond";
 const FILLER: &str = "a";
+const URL_VARIABLE: &str = "CAUDRA_TEST_HUB_MCP_URL";
+const URL_REFERENCE: &str = "{env:CAUDRA_TEST_HUB_MCP_URL}";
+const FIRST_HIDDEN_URL: &str = "https://first-hidden-canary.example.com/mcp";
+const SECOND_HIDDEN_URL: &str = "https://second-hidden-canary.example.com/mcp";
+const HIDDEN_HOST: &str = "hidden-canary";
+const SHOWN_URL: &str = "a hidden URL reached";
+/// The HTTP client's own debug and trace lines, which name the address each
+/// connection dials and which Caudra's default `info` log level leaves out.
+const CONNECTION_POOL_TARGET: &str = " hyper_util::";
 /// One byte past the most a `{file:PATH}` reference reads.
 const OVER_FILE_LIMIT: usize = (1 << 20) + 1;
 
@@ -219,7 +227,7 @@ fn a_hub_lends_a_keyless_or_header_remote_server_and_its_node_refuses_its_own_na
         reasons[2..5],
         [
             &json!(STDIO_KIND),
-            &json!(REFERENCE_KIND),
+            &json!(URL_UNRESOLVED_KIND),
             &json!(SIGNS_IN_TWICE_KIND),
         ]
     );
@@ -268,7 +276,7 @@ fn a_hub_lends_a_keyless_or_header_remote_server_and_its_node_refuses_its_own_na
     assert_eq!(keyed["shared_identity"], false, "{keyed}");
     for (name, unlendable) in [
         (LOCAL, STDIO_KIND),
-        (REFERENCED, REFERENCE_KIND),
+        (REFERENCED, URL_UNRESOLVED_KIND),
         (TWICE, SIGNS_IN_TWICE_KIND),
     ] {
         let server = listed(&listing, name);
@@ -518,6 +526,151 @@ fn a_server_the_hub_turns_off_leaves_its_node_until_it_is_turned_on() {
     assert_eq!(listed["unlendable"], DISABLED_KIND, "{listed}");
     assert_eq!(listed["nodes"], json!([linked.id]), "{listed}");
     assert_eq!(on, [OPEN]);
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// Writes `url` to [`URL_VARIABLE`] in the `.env` beside the hub's
+/// `mcp.toml` at `hub_file`, or removes it.
+fn place_url(hub_file: &Path, url: Option<&str>) {
+    let dotenv = hub_file.with_file_name(DOTENV);
+    match url {
+        Some(url) => {
+            fs::create_dir_all(hub_file.parent().unwrap()).unwrap();
+            fs::write(dotenv, format!("{URL_VARIABLE}={url}\n")).unwrap();
+        }
+        None => fs::remove_file(dotenv).unwrap(),
+    }
+}
+
+/// A URL that reads a variable is lent as the hub reads it now, marked
+/// hidden, under a digest that moves with what it reads and never holds it.
+/// The hub's list shows the URL as written, and once the variable reads
+/// nothing the server stays on the hub with `url_unresolved`. No URL it read
+/// reaches a log, an audit line, or a reply.
+#[test]
+fn a_url_reference_lends_what_it_reads_on_the_hub_and_hides_it() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(thread::current().name().unwrap(), &[]);
+        return;
+    }
+    let logs = capture_logs();
+    let hub_config = TempDir::new().unwrap();
+    let hub_file = hub_config.path().join(MCP_FILE);
+    place_url(&hub_file, Some(FIRST_HIDDEN_URL));
+    write_mcp(
+        &hub_file,
+        &format!("[mcp.{OPEN}]\nurl = \"{URL_REFERENCE}\"\n"),
+    );
+    HUB_MCP_FILE.set(hub_file.clone()).unwrap();
+    let linked = managed(TestNode::local(Arc::default()));
+    let given = change_now(
+        &linked.rig,
+        json!([{ "resource": mcp(OPEN, true), "add": nodes(&[&linked.id]) }]),
+    );
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let lent_now = || lent_to(&links, &linked.id).ok().unwrap().mcp;
+
+    let first = lent_now().remove(0);
+    place_url(&hub_file, Some(SECOND_HIDDEN_URL));
+    let second = lent_now().remove(0);
+    let page = linked.rig.send(Method::GET, HUB_MCP_PATH, None);
+    place_url(&hub_file, None);
+    let gone = lent_now();
+    let unresolved_page = linked.rig.send(Method::GET, HUB_MCP_PATH, None);
+
+    assert_eq!(outcomes(&given), [outcome(&linked.id, ASSIGNED, None)]);
+    assert_eq!(
+        [first.url.as_str(), second.url.as_str()],
+        [FIRST_HIDDEN_URL, SECOND_HIDDEN_URL]
+    );
+    assert!(first.url_hidden && second.url_hidden);
+    assert_ne!(first.url_mark, second.url_mark);
+    assert_ne!(first.digest(), second.digest());
+    let listing: Value = serde_json::from_str(&page.body).unwrap();
+    let listed_now = listed(&listing, OPEN);
+    assert_eq!(listed_now["lendable"], true, "{listed_now}");
+    assert_eq!(listed_now["url"], URL_REFERENCE, "{listed_now}");
+    assert!(gone.is_empty());
+    let listing: Value = serde_json::from_str(&unresolved_page.body).unwrap();
+    let unresolved = listed(&listing, OPEN);
+    assert_eq!(
+        unresolved["unlendable"], URL_UNRESOLVED_KIND,
+        "{unresolved}"
+    );
+    assert_eq!(unresolved["nodes"], json!([linked.id]), "{unresolved}");
+    let marks = format!(
+        "{} {} {:?} {:?}",
+        first.digest(),
+        second.digest(),
+        first.url_mark,
+        second.url_mark
+    );
+    let text = logs.text();
+    for (surface, shown) in [
+        (LOGS, &text),
+        (HUB_REPLY, &given.body),
+        (HUB_REPLY, &page.body),
+        (HUB_REPLY, &unresolved_page.body),
+        (DEFINITION, &marks),
+    ] {
+        assert!(!shown.contains(HIDDEN_HOST), "{SHOWN_URL}: {surface}");
+    }
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// A session on the node runs the tools of a server at a URL the hub
+/// hides, and the node never shows it: the session's status, errors and
+/// logs, the hub's list, and the node's files hold no trace of where it
+/// sends.
+#[test]
+fn a_session_reaches_a_url_the_hub_hides_and_never_shows_it() {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(thread::current().name().unwrap(), &[]);
+        return;
+    }
+    let logs = capture_logs();
+    let project = TempDir::new().unwrap();
+    let lent = LentSession::lending(project.path(), Lending::HiddenUrl);
+
+    let called = future::block_on(lent.lookup().call(&json!({}), &CallScope::none()));
+
+    assert!(called.is_ok(), "{called:?}");
+    assert_eq!(lent.calls.try_iter().count(), 1);
+    let snapshot = lent.session.reader().load();
+    let info = snapshot
+        .infos
+        .iter()
+        .find(|info| info.name == OPEN)
+        .unwrap();
+    assert_eq!(info.url, None);
+    assert!(info.resolved_addresses.is_empty());
+    let page = lent.linked.rig.send(Method::GET, HUB_MCP_PATH, None);
+    let listing: Value = serde_json::from_str(&page.body).unwrap();
+    assert_eq!(listed(&listing, OPEN)["url"], URL_REFERENCE);
+    let authority = lent
+        .url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.strip_suffix(ENDPOINT_PATH))
+        .unwrap();
+    let logged = logs.text();
+    let text = logged
+        .lines()
+        .filter(|line| !line.contains(CONNECTION_POOL_TARGET))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (errors, status) = (lent.errors.to_string(), format!("{info:?}"));
+    for (surface, shown) in [
+        (LOGS, &text),
+        (HUB_REPLY, &page.body),
+        (SESSION_ERRORS, &errors),
+        (SESSION_STATUS, &status),
+    ] {
+        assert!(!shown.contains(authority), "{SHOWN_URL}: {surface}");
+    }
+    assert_eq!(
+        files_holding(lent.linked.node.root(), authority),
+        Vec::<PathBuf>::new()
+    );
     println!("{OWN_CONFIG_DONE}");
 }
 
@@ -942,6 +1095,9 @@ fn an_mcp_assignment_checked_before_a_removal_is_gone_once_the_node_pairs_again(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lending {
     Keyless,
+    /// Without a sign-in, at a URL the hub's `mcp.toml` reads from
+    /// [`URL_VARIABLE`] in the `.env` beside it.
+    HiddenUrl,
     /// With an `Authorization` header of [`HEADER_SECRET`].
     Headers,
     /// With the hub's own OAuth sign-in, whose access token is
@@ -958,6 +1114,8 @@ enum Lending {
 /// each time those the node takes change.
 struct LentSession {
     linked: Linked,
+    /// Where `OPEN` is served.
+    url: String,
     session: McpHandle,
     errors: McpConfigErrors,
     calls: Receiver<()>,
@@ -976,7 +1134,7 @@ impl LentSession {
     fn lending(project: &Path, lending: Lending) -> Self {
         let served = serve_mcp(Gate {
             takes: Mutex::new(match lending {
-                Lending::Keyless => None,
+                Lending::Keyless | Lending::HiddenUrl => None,
                 Lending::Headers => Some(HEADER_SECRET.to_owned()),
                 Lending::OAuth { .. } => Some(format!("{BEARER}{RENEWED_SECRET}")),
             }),
@@ -989,12 +1147,15 @@ impl LentSession {
             Lending::Headers => format!("headers = {{ {AUTHORIZATION} = \"{HEADER_SECRET}\" }}\n"),
             _ => String::new(),
         };
+        let written = if lending == Lending::HiddenUrl {
+            place_url(&hub_file, Some(&served.url));
+            URL_REFERENCE.to_owned()
+        } else {
+            served.url.clone()
+        };
         write_mcp(
             &hub_file,
-            &format!(
-                "[mcp.{OPEN}]\nurl = \"{}\"\nallow_private = true\n{headers}",
-                served.url
-            ),
+            &format!("[mcp.{OPEN}]\nurl = \"{written}\"\nallow_private = true\n{headers}"),
         );
         HUB_MCP_FILE.set(hub_file).unwrap();
         let linked = managed(TestNode::local(Arc::default()).with_store());
@@ -1007,7 +1168,7 @@ impl LentSession {
         let runtime = Runtime::new().unwrap();
         change_now(
             &linked.rig,
-            json!([{ "resource": mcp(OPEN, lending == Lending::Keyless), "add": nodes(&[&linked.id]) }]),
+            json!([{ "resource": mcp(OPEN, matches!(lending, Lending::Keyless | Lending::HiddenUrl)), "add": nodes(&[&linked.id]) }]),
         );
         runtime
             .block_on(async { time::timeout(WAIT, lent_changes.changed()).await })
@@ -1029,6 +1190,7 @@ impl LentSession {
         ));
         let lent = Self {
             linked,
+            url: served.url,
             session,
             errors,
             calls: served.calls,

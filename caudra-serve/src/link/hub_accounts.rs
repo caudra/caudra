@@ -994,7 +994,7 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
         }
     }
     if !mcp.is_empty() {
-        lending.mcp = match McpExports::read(&links.store) {
+        lending.mcp = match McpExports::read(links) {
             Ok(exports) => exports.lendable_all(&mcp),
             Err(error) => {
                 tracing::warn!(node = %id, %error, "lent no MCP server: the hub's mcp.toml did not load");
@@ -1016,7 +1016,7 @@ pub(super) fn lent_mcp(
     if held.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(McpExports::read(&links.store)?.lendable_all(&held))
+    Ok(McpExports::read(links)?.lendable_all(&held))
 }
 
 /// Why the hub may not lend `account`: a Copilot token its own GitHub

@@ -225,7 +225,12 @@ struct LentListed {
 #[derive(Serialize)]
 struct LentServer {
     name: String,
-    url: String,
+    /// Absent while the hub hides it, as it reads it from a variable or a
+    /// file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    url_hidden: bool,
     timeout: u64,
     live: Live,
 }
@@ -758,7 +763,8 @@ fn lent_listed(lent: LentMcp, live: &HashMap<String, Live>) -> Option<LentListed
             .into_iter()
             .map(|server| LentServer {
                 live: live.get(&server.name).cloned().unwrap_or_default(),
-                url: shown_url(&server.url),
+                url: (!server.url_hidden).then(|| shown_url(&server.url)),
+                url_hidden: server.url_hidden,
                 timeout: server.timeout_ms,
                 name: server.name,
             })
@@ -1984,6 +1990,7 @@ mod tests {
     use caudra_config::PROJECT_DIR;
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE, MCP_VERSION};
+    use caudra_providers::accounts::hub::{LentMcp, LentMcpAuth, LentMcpServer};
     use caudra_storage::StateDir;
     use caudra_storage::auth::{
         McpAuthData, McpServerName, OAuthTokens, load_mcp_auth, save_mcp_auth,
@@ -2005,7 +2012,7 @@ mod tests {
         REFERENCE_REFUSED_KIND, RETRY_KIND, Refusal, SECRET_REQUIRED_KIND, SERVER_CHANGED_KIND,
         SERVER_PATH, SIGN_IN_FAILED_KIND, SPENT_KIND, STATIC_AUTHORIZATION_KIND, TOO_MANY_KIND,
         UNKNOWN_SERVER_KIND, UNKNOWN_SIGN_IN_KIND, URL_HAS_CREDENTIALS_KIND, URL_REQUIRED,
-        WRITE_OPERATION, command_summary, project_server,
+        WRITE_OPERATION, command_summary, lent_listed, project_server,
     };
     use crate::manage::settings::INVALID_KIND;
     use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
@@ -3228,5 +3235,32 @@ mod tests {
         assert_eq!(refused_kind(sign_ins.begin(HTTP)), Some(TOO_MANY_KIND));
         drop(others);
         assert!(sign_ins.begin(HTTP).is_ok());
+    }
+
+    /// A lent server whose URL the hub hides is listed without it, marked
+    /// hidden, and one the hub shows is listed with it.
+    #[test_case(true ; "hidden")]
+    #[test_case(false ; "shown")]
+    fn a_lent_url_the_hub_hides_is_never_listed(hidden: bool) {
+        let lent = LentMcp {
+            hub: HTTP.to_owned(),
+            servers: vec![LentMcpServer {
+                name: HTTP.to_owned(),
+                url: REMOTE_URL.to_owned(),
+                url_hidden: hidden,
+                timeout_ms: DEFAULT_TIMEOUT_MS,
+                allow_private: false,
+                auth: LentMcpAuth::None,
+                definition: String::new(),
+            }],
+            refused: Vec::new(),
+        };
+
+        let listed = serde_json::to_value(lent_listed(lent, &HashMap::new())).unwrap();
+
+        let server = &listed["servers"][0];
+        assert_eq!(server.get("url_hidden").is_some(), hidden, "{server}");
+        assert_eq!(server.get("url").is_none(), hidden, "{server}");
+        assert_eq!(listed.to_string().contains(REMOTE_URL), !hidden, "{listed}");
     }
 }

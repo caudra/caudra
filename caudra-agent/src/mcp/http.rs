@@ -222,9 +222,17 @@ impl HttpTransport {
         timeout: Duration,
         source: Option<AuthSource>,
     ) -> Result<Self, McpError> {
-        let start_failed = |reason: String| McpError::StartFailed {
-            server: name.into(),
-            reason,
+        let hides_url = matches!(&source, Some(AuthSource::Lent(_, lend)) if lend.hides_url());
+        let start_failed = |reason: String| {
+            let error = McpError::StartFailed {
+                server: name.into(),
+                reason,
+            };
+            if hides_url {
+                error.without_url(url)
+            } else {
+                error
+            }
         };
         let mut headers = headers.clone();
         let configured = headers
@@ -362,15 +370,20 @@ impl Shared {
         }
     }
 
-    /// What `error` may show of what the server said: for a server that
-    /// signs in with what the hub lends, its status and a known JSON-RPC
-    /// code, and only the data a client acts on, never its words, which
-    /// could echo what it was sent.
+    /// What `error` may show of what the server said: nothing of a URL
+    /// the hub hides, and for a server that signs in with what the hub
+    /// lends, its status and a known JSON-RPC code, and only the data a
+    /// client acts on, never its words, which could echo what it was sent.
     fn shown(&self, error: McpError) -> McpError {
-        if self
-            .revocation()
-            .is_none_or(|revocation| revocation.auth() == LentMcpAuth::None)
-        {
+        let Some(revocation) = self.revocation() else {
+            return error;
+        };
+        let error = if revocation.hides_url() {
+            error.without_url(&self.url)
+        } else {
+            error
+        };
+        if revocation.auth() == LentMcpAuth::None {
             return error;
         }
         match error {
@@ -953,6 +966,7 @@ impl Shared {
                 }
                 Err(error) => {
                     failures += 1;
+                    let error = self.shown(error);
                     debug!(server = %self.name, %error, failures, "MCP GET stream failed");
                 }
             }
@@ -1030,7 +1044,10 @@ impl McpTransport for HttpTransport {
             let body = self
                 .shared
                 .encode(&JsonRpcNotification::new(method, params))?;
-            self.shared.post(body).await
+            self.shared
+                .post(body)
+                .await
+                .map_err(|error| self.shared.shown(error))
         })
     }
 
@@ -1951,7 +1968,7 @@ mod tests {
             current: SyncMutex::new(current),
             renewed,
             rejected: SyncMutex::default(),
-            revocation: Revocation::new(LENT_BINDING, LentMcpAuth::OAuth),
+            revocation: Revocation::new(LENT_BINDING, LentMcpAuth::OAuth, false),
         });
         let source = AuthSource::Lent(
             Arc::clone(&lender) as Arc<dyn TokenLender>,

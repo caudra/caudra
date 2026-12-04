@@ -75,7 +75,7 @@ use self::config::{
     resolve_http_addresses, review_summary, risky_ip, security_digest, transport_kind,
 };
 use self::elicitor::ElicitorFactory;
-use self::error::McpError;
+use self::error::{HIDDEN_URL, McpError};
 use self::http::HttpTransport;
 use self::inbound::ListKind;
 use self::kind::{McpCallFacts, McpServerKind, PausedRuns};
@@ -2273,7 +2273,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
         let transport_kind = transport_kind(&raw.transport);
         let origin = origins.get(&name).cloned().unwrap_or_default();
         let source = sources.get(&name).copied().unwrap_or_default();
-        let review = review_summary(&raw.transport, source);
+        let mut review = review_summary(&raw.transport, source);
         let config_digest = security_digest(&raw);
         let authority_digest = authority_digest(source, &raw);
         let resolved = resolve_http_addresses(&raw.transport);
@@ -2300,7 +2300,7 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
             bindings
                 .get(&name)
                 .cloned()
-                .unwrap_or_else(|| Revocation::new("", LentMcpAuth::None))
+                .unwrap_or_else(|| Revocation::new("", LentMcpAuth::None, false))
         });
         let refused = lent
             .then(|| {
@@ -2313,6 +2313,13 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
                 )
             })
             .flatten();
+        let hidden_url = match &raw.transport {
+            RawTransport::Http(http) if lend.as_ref().is_some_and(Revocation::hides_url) => {
+                review.url = Some(HIDDEN_URL.into());
+                Some(http.url.clone())
+            }
+            _ => None,
+        };
         let parsed = match refused {
             Some(reason) => Err(McpError::Config(reason)),
             None => parse_server(name.clone(), raw),
@@ -2321,6 +2328,10 @@ fn parse_entries(config: McpConfig, state_dir: Option<StateDir>) -> McpManagerIn
             server.local_execution = local_execution;
             server.lent = lend;
             server
+        })
+        .map_err(|error| match &hidden_url {
+            Some(url) => error.without_url(url),
+            None => error,
         });
         let (config, status) = match parsed {
             Ok(mut sc) if disabled => {
@@ -2505,9 +2516,15 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &Publi
     let mut pids = Vec::new();
 
     for entry in &inner.entries {
+        let hides_url = entry
+            .config
+            .as_ref()
+            .and_then(|config| config.lent.as_ref())
+            .is_some_and(Revocation::hides_url);
         let url = entry
             .config
             .as_ref()
+            .filter(|_| !hides_url)
             .and_then(|c| transport_url(&c.transport));
         let oauth = entry
             .config
@@ -2517,6 +2534,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &Publi
             entry
                 .config
                 .as_ref()
+                .filter(|_| !hides_url)
                 .map_or_else(Vec::new, |config| match &config.transport {
                     Transport::Http { resolved, .. } => resolved.clone(),
                     Transport::Stdio { .. } => Vec::new(),
@@ -4815,7 +4833,7 @@ mod tests {
     fn a_withdrawal_ends_every_call_bound_to_the_lent_server(in_flight: bool) {
         smol::block_on(async {
             let fake = FakeTransport::new();
-            let revocation = Revocation::new(LENT_BINDING, LentMcpAuth::None);
+            let revocation = Revocation::new(LENT_BINDING, LentMcpAuth::None, false);
             let (mut inner, session) = setup(vec![lent_entry(&fake, &revocation)]);
             let binding = session.bind_tool(TOOL_NAME).unwrap();
             let held = fake.call_gate.lock().await;
@@ -4849,11 +4867,11 @@ mod tests {
     fn a_new_tenure_is_a_new_lend() {
         let running = lent_entry(
             &FakeTransport::new(),
-            &Revocation::new(LENT_BINDING, LentMcpAuth::None),
+            &Revocation::new(LENT_BINDING, LentMcpAuth::None, false),
         );
         let moved = lent_entry(
             &FakeTransport::new(),
-            &Revocation::new(MOVED_BINDING, LentMcpAuth::None),
+            &Revocation::new(MOVED_BINDING, LentMcpAuth::None, false),
         );
 
         assert!(same_definition(&running, &running));
@@ -4876,7 +4894,7 @@ mod tests {
             )
             .unwrap();
             let fake = FakeTransport::new();
-            let revocation = Revocation::new(LENT_BINDING, LentMcpAuth::None);
+            let revocation = Revocation::new(LENT_BINDING, LentMcpAuth::None, false);
             let local = ServerEntry {
                 source: McpConfigSource::Global,
                 ..fake_entry(OTHER_SERVER, FakeTransport::new())

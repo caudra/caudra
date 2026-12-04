@@ -26,20 +26,22 @@ struct Revoked {
 }
 
 /// The lend of one server: its definition and the tenure the hub lent it
-/// in, as `binding` names them, how it signs in, and whether the hub took
-/// it back.
+/// in, as `binding` names them, how it signs in, whether its URL is hidden,
+/// and whether the hub took it back.
 #[derive(Clone)]
 pub struct Revocation {
     binding: Arc<str>,
     auth: LentMcpAuth,
+    url_hidden: bool,
     state: Arc<Revoked>,
 }
 
 impl Revocation {
-    pub fn new(binding: &str, auth: LentMcpAuth) -> Self {
+    pub fn new(binding: &str, auth: LentMcpAuth, url_hidden: bool) -> Self {
         Self {
             binding: Arc::from(binding),
             auth,
+            url_hidden,
             state: Arc::default(),
         }
     }
@@ -50,6 +52,12 @@ impl Revocation {
 
     pub fn auth(&self) -> LentMcpAuth {
         self.auth
+    }
+
+    /// Whether the hub read the server's URL from a variable or a file, so
+    /// this process never shows or logs it.
+    pub fn hides_url(&self) -> bool {
+        self.url_hidden
     }
 
     /// Takes the lend back: every request through a transport it guards

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, Value};
 use url::{Host, Url};
 
-use super::error::McpError;
+use super::error::{HIDDEN_URL, McpError};
 use super::kind::McpServerKind;
 use super::protocol::ServerDiscovery;
 use super::revocation::Revocation;
@@ -355,6 +355,14 @@ impl McpConfig {
                 } else {
                     McpServerStatus::Connecting
                 };
+                let hides_url = self
+                    .lent_bindings
+                    .get(name)
+                    .is_some_and(Revocation::hides_url);
+                let mut review = review_summary(&raw.transport, source);
+                if hides_url {
+                    review.url = Some(HIDDEN_URL.into());
+                }
                 McpServerInfo {
                     name: name.clone(),
                     transport_kind: transport_kind(&raw.transport),
@@ -363,7 +371,7 @@ impl McpConfig {
                     status,
                     config_path: self.origins.get(name).cloned().unwrap_or_default(),
                     url: match &raw.transport {
-                        RawTransport::Http(h) => Some(h.url.clone()),
+                        RawTransport::Http(h) if !hides_url => Some(h.url.clone()),
                         _ => None,
                     },
                     oauth: match &raw.transport {
@@ -371,7 +379,7 @@ impl McpConfig {
                         _ => None,
                     },
                     resolved_addresses: Vec::new(),
-                    review: review_summary(&raw.transport, source),
+                    review,
                     kind: None,
                     discovery: None,
                 }
@@ -846,7 +854,7 @@ pub(super) fn merge_lent(merged: &mut McpConfig, errors: &mut McpConfigErrors, l
             .insert(server.name.clone(), McpConfigSource::Hub);
         merged.lent_bindings.insert(
             server.name.clone(),
-            Revocation::new(&server.definition, server.auth),
+            Revocation::new(&server.definition, server.auth, server.url_hidden),
         );
         merged.mcp.insert(
             server.name,
@@ -1211,6 +1219,7 @@ timeout = 5000
         LentMcpServer {
             name: name.to_string(),
             url: LENT_URL.to_string(),
+            url_hidden: false,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             allow_private: true,
             auth: LentMcpAuth::None,

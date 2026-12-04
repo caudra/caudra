@@ -127,6 +127,9 @@ const RESERVED_MCP_HEADERS: [&str; 15] = [
 const RESERVED_MCP_HEADER_PREFIX: &str = "mcp-";
 /// The longest [`HubMcpServer::sign_in`].
 pub const MAX_HUB_MCP_SIGN_IN_CHARS: usize = 64;
+/// The length of [`HubMcpServer::url_mark`]: a SHA-256 MAC in unpadded
+/// URL-safe base64.
+pub const HUB_MCP_URL_MARK_CHARS: usize = 43;
 /// A locator as long as any other, which measures a message.
 const MEASURED_LOCATOR: Locator = Encoded([0; 16]);
 /// The codes a node refuses a [`HubMcpServer`] with, beside
@@ -753,6 +756,12 @@ pub enum HubMcpAuth {
 /// lends now, and moves with each new sign-in or sign-out, so the node
 /// drops what it was lent of the one before. It holds no secret. `unknown`
 /// holds each field this build does not read, which refuses it.
+///
+/// `url_hidden` marks a URL the hub read from a variable or a file, which
+/// the node sends to but never shows or logs. `url_mark`, a MAC only the hub
+/// can compute of the URL as written and as read, then stands in for the
+/// URL in the digest, so the digest moves with the URL and reveals nothing
+/// of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubMcpServer {
     pub version: u32,
@@ -766,8 +775,16 @@ pub struct HubMcpServer {
     pub headers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub url_hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_mark: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unknown: BTreeMap<String, Value>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl HubMcpServer {
@@ -785,6 +802,7 @@ impl HubMcpServer {
             || !(1..=MAX_HUB_MCP_TIMEOUT_MS).contains(&self.timeout)
             || !self.headers_take()
             || !self.sign_in_takes()
+            || !self.url_mark_takes()
         {
             Some(REFUSED_DEFINITION)
         } else if McpServerName::new(&self.name).is_err() {
@@ -824,11 +842,30 @@ impl HubMcpServer {
         })
     }
 
+    /// Whether `url_mark` comes with a hidden URL alone, as the hub makes
+    /// it.
+    fn url_mark_takes(&self) -> bool {
+        match &self.url_mark {
+            None => !self.url_hidden,
+            Some(mark) => {
+                self.url_hidden
+                    && mark.len() == HUB_MCP_URL_MARK_CHARS
+                    && mark
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            }
+        }
+    }
+
     /// A digest of every field, which both ends compute alike, so a lease
     /// goes only with the definition the node sends it to. It holds no
-    /// secret.
+    /// secret, and of a hidden URL only its `url_mark`.
     pub fn digest(&self) -> String {
-        let encoded = serde_json::to_vec(self).unwrap_or_default();
+        let mut hashed = self.clone();
+        if self.url_hidden {
+            hashed.url.clear();
+        }
+        let encoded = serde_json::to_vec(&hashed).unwrap_or_default();
         BASE64_URL_SAFE_NO_PAD.encode(digest(&SHA256, &encoded))
     }
 }

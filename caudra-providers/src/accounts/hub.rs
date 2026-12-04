@@ -299,10 +299,13 @@ pub enum LentMcpAuth {
 /// private address, how it signs in, and `definition`, which binds it to
 /// its lend: the tenure the hub lent it in and the digest of its
 /// definition, which whatever it signs in with is leased for alone.
+/// `url_hidden` marks a URL the hub read from a variable or a file, which
+/// this process sends to but never shows or logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LentMcpServer {
     pub name: String,
     pub url: String,
+    pub url_hidden: bool,
     pub timeout_ms: u64,
     pub allow_private: bool,
     pub auth: LentMcpAuth,
