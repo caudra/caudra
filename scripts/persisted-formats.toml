@@ -54,6 +54,10 @@ const = "NODES_VERSION"
 # v2 stores the scopes a hub grants each node, `mail` and `mail:wake` among
 # them. Loading a v1 file grants its nodes both mail scopes and drops `tui`.
 # v3 adds the `memory` scope, which loading a v1 or v2 file grants every node.
+# v4 adds the ids of removed nodes, whose links the hub refuses as removed
+# until a new invitation pairs them, with whether the hub still has to take
+# back what it lent one and when the hub revoked one during its removal.
+# Loading a v3 file removes none.
 kind = "record"
 
 [[tracked]]
@@ -404,6 +408,11 @@ reason = "The nodes.json version before scopes, which loading upgrades, fixed hi
 path = "caudra-serve/src/link/registry.rs"
 const = "PRE_MEMORY_NODES_VERSION"
 reason = "The nodes.json version before the memory scope, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-serve/src/link/registry.rs"
+const = "PRE_REMOVAL_NODES_VERSION"
+reason = "The nodes.json version before removed nodes, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-link/src/trust.rs"

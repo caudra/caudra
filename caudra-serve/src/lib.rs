@@ -186,7 +186,8 @@ pub use link::{
     collection_lines, create_mail_subscription, create_mail_token, grant_node, hub_lines,
     hub_reach, hub_status, invite_node, leave_collection, limit_lines, mail_command,
     mail_subscriptions, mail_tokens, manage_hub, node_lines, pair_hub, pause_mail, remove_hub,
-    remove_mail_subscription, revoke_mail_token, revoke_node, services_in_force, share_collection,
+    remove_mail_subscription, remove_node, reset_key, reset_key_preview, revoke_mail_token,
+    revoke_node, services_in_force, share_collection,
 };
 pub use pairing::settled_pairing;
 pub use projects::Projects;
@@ -439,6 +440,10 @@ pub enum ServeError {
         "no node with id {id} is paired with this server; list them with: caudra serve nodes list"
     )]
     NoSuchNode { id: String },
+    #[error(
+        "node {id} is revoked, which removing never undoes. Pair the machine as a new node instead"
+    )]
+    RevokedNode { id: String },
     #[error("{name} is not a scope. The scopes are {known}")]
     UnknownScope { name: String, known: String },
     /// The running server links no process, for the reason it answered.

@@ -234,6 +234,7 @@ struct Authority {
     invitations: Mutex<Invitations>,
     nodes: Mutex<Vec<PublicIdentity>>,
     revoked: AtomicBool,
+    removed: AtomicBool,
     fail_persistence: AtomicBool,
 }
 
@@ -261,6 +262,7 @@ impl HubAuthenticator for Arc<Authority> {
                         return Err(LinkError::Authentication);
                     }
                     self.nodes.lock().unwrap().push(peer.clone());
+                    self.removed.store(false, Ordering::Release);
                     Ok(())
                 })
         })
@@ -270,6 +272,9 @@ impl HubAuthenticator for Arc<Authority> {
         Box::pin(async move {
             if self.revoked.load(Ordering::Acquire) {
                 return Err(LinkError::Closed(CloseCode::Revoked));
+            }
+            if self.removed.load(Ordering::Acquire) {
+                return Err(LinkError::Closed(CloseCode::Removed));
             }
             if self.nodes.lock().unwrap().contains(peer) {
                 Ok(())
@@ -656,6 +661,72 @@ async fn a_hub_drops_a_key_it_never_paired_without_a_word(transport: TransportCa
         );
         let dropped = node.err().map(|error| error.close_code());
         assert_eq!(dropped, Some(CloseCode::LinkLost));
+    })
+    .await
+    .unwrap();
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn a_hub_tells_a_node_it_removed_and_a_new_invitation_pairs_it_again(
+    transport: TransportCase,
+) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        fixture.pair(&transport).await.unwrap();
+        fixture.authority.removed.store(true, Ordering::Release);
+        let hub_key = fixture.acceptor.identity().clone();
+        let pin = hub_key.fingerprint().to_string();
+        let (node_frames, hub_frames) = transport.pair().await.unwrap();
+
+        let (node, hub) = futures::join!(
+            Session::reconnect(node_frames, &fixture.node, &fixture.trust, &pin, NOW_MS),
+            fixture.acceptor.accept(hub_frames)
+        );
+        fixture
+            .trust
+            .mark_removed(&hub_key.ed25519_public, NOW_MS, NOW_MS)
+            .unwrap();
+        let removed = fixture.trust.list().unwrap().remove(0);
+        let invitation =
+            Invitation::generate(Url::parse(TEST_ADDRESS).unwrap(), hub_key.fingerprint()).unwrap();
+        fixture
+            .authority
+            .invitations
+            .lock()
+            .unwrap()
+            .insert(&invitation, Instant::now())
+            .unwrap();
+        let (node_frames, hub_frames) = transport.pair().await.unwrap();
+        futures::try_join!(
+            Session::pair(
+                node_frames,
+                &fixture.node,
+                &invitation,
+                &fixture.trust,
+                NOW_MS
+            ),
+            fixture.acceptor.accept(hub_frames)
+        )
+        .unwrap();
+
+        assert!(
+            matches!(node, Err(LinkError::Closed(CloseCode::Removed))),
+            "{:?}",
+            node.err()
+        );
+        assert!(matches!(hub, Err(LinkError::Closed(CloseCode::Removed))));
+        assert_eq!(removed.removed_at, Some(NOW_MS));
+        assert_eq!(
+            removed.authorize(NOW_MS).unwrap_err().close_code(),
+            CloseCode::Removed
+        );
+        let paired = fixture.trust.list().unwrap();
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].removed_at, None);
+        assert_eq!(paired[0].authorize(NOW_MS).unwrap(), &hub_key);
     })
     .await
     .unwrap();
@@ -1575,6 +1646,7 @@ fn hub_pin(id: &str) -> HubPin {
         created_at: NOW_MS,
         expires_at: None,
         revoked_at: None,
+        removed_at: None,
         management: Default::default(),
     }
 }
@@ -1799,6 +1871,7 @@ fn persisted_identity_and_hubs_are_private_and_versioned() {
         created_at: NOW_MS,
         expires_at: None,
         revoked_at: None,
+        removed_at: None,
         management: Default::default(),
     };
     trust.save(&pin).unwrap();

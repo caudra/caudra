@@ -121,7 +121,7 @@ impl Call {
                         None,
                     )
                     .await
-                    .is_some()
+                    .is_ok()
                 );
                 assert_eq!(registry.list().unwrap()[0].label(), SELF_NAMED);
             }

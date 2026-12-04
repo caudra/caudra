@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { LINK_DISABLED_CLOSE, LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
+import { LINK_DISABLED_CLOSE, LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_REMOVED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
 import { linkEndedText } from "@/chat/machine/selectors"
 import { NEW_SESSIONS_OFF, SESSION_NOT_SERVED } from "@/nodes/routing"
 import { RETRY_FIRST_MS, RETRY_MAX_MS, type ChatModel } from "@/chat/machine/model"
@@ -266,6 +266,7 @@ test("a retry that comes due while signed out waits again", () => {
 test.each([
   [LINK_REFUSED_CLOSE, "refused" as const],
   [LINK_VERSION_CLOSE, "version" as const],
+  [LINK_REMOVED_CLOSE, "removed" as const],
 ])("a linked socket closed with %d says why and stays closed until its session is opened again", (code, end) => {
   chatStory(
     given({}, LINKED_LISTING),
