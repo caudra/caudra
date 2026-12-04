@@ -552,9 +552,15 @@ pub(super) async fn graph(
         ),
     };
     let node = Arc::clone(&state);
-    run(state, id, Access::Read, move |root, _| {
+    run_while_asked(state, id, move |root, stop| {
         let repo = repository(root)?;
-        let page = repo.graph(&source, query.offset, query.limit)?;
+        let page = Engine::current().graph(
+            &Checked::worktree(&repo)?,
+            &source,
+            query.offset,
+            query.limit,
+            stop,
+        )?;
         let commits: Vec<&str> = page
             .history
             .commits
@@ -637,13 +643,14 @@ pub(super) async fn refs(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<RefsReply>, ApiError> {
-    run(state, id, Access::Read, |root, _| {
+    run_while_asked(state, id, |root, stop| {
         let repo = repository(root)?;
+        let read = Engine::current().branches(&Checked::worktree(&repo)?, stop)?;
         Ok(Json(RefsReply {
-            refs: repo.refs()?,
-            upstream: repo.upstream()?,
+            refs: read.refs,
+            upstream: read.upstream,
             remote_names: repo.remote_names()?,
-            branch_states: repo.branch_states()?,
+            branch_states: read.states,
             fetched_at: repo.fetched_at()?,
         }))
     })
@@ -710,9 +717,9 @@ pub(super) async fn stashes(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<StashesReply>, ApiError> {
-    run(state, id, Access::Read, |root, _| {
+    run_while_asked(state, id, |root, stop| {
         Ok(Json(StashesReply {
-            stashes: repository(root)?.stashes()?,
+            stashes: Engine::current().stashes(&checked(root)?, stop)?,
         }))
     })
     .await

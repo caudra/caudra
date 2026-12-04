@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::repo::Upstream;
 
@@ -28,7 +28,7 @@ const FNV_OFFSET: u32 = 0x811c_9dc5;
 const FNV_PRIME: u32 = 0x0100_0193;
 
 /// The colour a lane is drawn in, which a frontend maps to its theme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LaneColor {
     /// The checked-out branch's line, from `HEAD` down.
@@ -52,18 +52,18 @@ impl LaneColor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lane {
     /// The commit this lane runs down to.
     pub id: String,
     pub color: LaneColor,
     /// Whether only remote-tracking branches reach that commit. Left out when
     /// false, as nearly every lane is, to keep a page small.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_only: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RowKind {
     Node,
@@ -79,7 +79,7 @@ pub enum RowKind {
     Outgoing,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphRow {
     /// The commit on this row; `None` for an incoming or outgoing row.
     pub id: Option<String>,
@@ -93,7 +93,7 @@ pub struct GraphRow {
     pub output: Vec<Lane>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphLayout {
     pub rows: Vec<GraphRow>,
     /// The widest any row of the window gets, node included.

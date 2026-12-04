@@ -35,10 +35,12 @@ pub use caudra_engine::Limits;
 
 use super::remote::WebRemote;
 use super::repo::{
-    BlobSides, Change, Commit, CommitFiles, CompareRequest, Compared, ConflictKind, ConflictLabels,
-    ConflictSides, ConflictStages, FileLog, Mergeability, Operation, Ref, Repo, Resolved,
-    RevisionReader, ScmError, SideAt, Template, TemplatePaths, bounded_blob, file_log_in,
-    object_sources_of, read_error,
+    BlobSides, BranchStates, Change, Commit, CommitDetail, CommitFiles, CommitSummary,
+    CompareRequest, Compared, ConflictKind, ConflictLabels, ConflictSides, ConflictStages,
+    Diverged, FileLog, GraphPage, HistorySource, KnownApart, Mergeability, Operation, Ref, Refs,
+    Repo, Resolved, RevisionReader, ScmError, SideAt, Stash, Template, TemplatePaths, Upstream,
+    bounded_blob, detail_of, diverged_of, file_log_in, log_of, object_sources_of, read_error,
+    remember, remembered,
 };
 use crate::fs::confined::{MAX_FILE_BYTES, MAX_GRAPH_BYTES};
 use flights::Flights;
@@ -190,6 +192,8 @@ impl Class {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Checked {
     git_dir: PathBuf,
+    /// The git directory every worktree of the repository shares, which holds its objects.
+    common_dir: PathBuf,
     workdir: Option<PathBuf>,
     /// `None` where the repository may read objects from wherever it reads them as a job starts.
     sources: Option<Vec<PathBuf>>,
@@ -212,7 +216,19 @@ impl Checked {
     pub fn worktree(repo: &Repo) -> Result<Self, ScmError> {
         Ok(Self {
             git_dir: repo.git_dir().to_path_buf(),
+            common_dir: repo.common_dir()?,
             workdir: Some(canonical(repo.workdir())?),
+            sources: None,
+        })
+    }
+
+    /// `repo` as found, a bare one included, to read objects from wherever the repository reads
+    /// them as each job starts. Reads none of the repository's files.
+    pub fn found(repo: &gix::Repository) -> Result<Self, ScmError> {
+        Ok(Self {
+            git_dir: repo.git_dir().to_path_buf(),
+            common_dir: canonical(repo.common_dir())?,
+            workdir: repo.workdir().map(canonical).transpose()?,
             sources: None,
         })
     }
@@ -225,6 +241,7 @@ impl Checked {
             .ok_or_else(|| ScmError::NotARepository(folder.to_path_buf()))?;
         Ok(Self {
             git_dir: repo.git_dir().to_path_buf(),
+            common_dir: canonical(repo.common_dir())?,
             workdir: Some(canonical(workdir)?),
             sources: Some(object_sources_of(&repo)?),
         })
@@ -235,6 +252,7 @@ impl Checked {
     fn of(repo: &Repo, approved: &[PathBuf]) -> Result<Self, ScmError> {
         Ok(Self {
             git_dir: repo.git_dir().to_path_buf(),
+            common_dir: repo.common_dir()?,
             workdir: Some(canonical(repo.workdir())?),
             sources: Some(approved.to_vec()),
         })
@@ -308,6 +326,15 @@ pub struct MergePreview {
     pub path: String,
     pub from: Option<String>,
     pub labels: ConflictLabels,
+}
+
+/// The refs of a repository, the branch the checked-out one tracks, and where each branch
+/// stands, as a branch list shows them.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BranchesRead {
+    pub refs: Refs,
+    pub upstream: Option<Upstream>,
+    pub states: BranchStates,
 }
 
 /// A commit as [`Engine::commit`] reads it.
@@ -663,6 +690,44 @@ enum Job {
         offset: usize,
         limit: usize,
     },
+    /// Reads one page, from `offset` and at most `limit` long, of the history `source` names,
+    /// with its graph laid out.
+    Graph {
+        repository: Checked,
+        source: HistorySource,
+        offset: usize,
+        limit: usize,
+    },
+    /// Lists every branch, remote branch and tag with the commit it names.
+    Refs { repository: Checked },
+    /// Reads the branch the checked-out one tracks, and how far the two moved apart.
+    Upstream { repository: Checked },
+    /// Reads the refs, the upstream, and where each branch stands, knowing the comparisons in
+    /// `known`. Gives the comparisons it made that `known` lacked.
+    Branches {
+        repository: Checked,
+        known: Vec<KnownApart>,
+    },
+    /// Lists the stash, newest first.
+    Stashes { repository: Checked },
+    /// Lists the newest `limit` commits on the `HEAD` of each repository, apart.
+    Logs {
+        repositories: Vec<Checked>,
+        limit: usize,
+    },
+    /// Reads where `HEAD` stands against the ref `reference` names in full, each count stopping
+    /// at `cap`.
+    Diverged {
+        repository: Checked,
+        reference: String,
+        cap: usize,
+    },
+    /// Lists the newest `limit` commits on `HEAD` of the repository holding `folder`, as a commit
+    /// mention searches them.
+    MentionLog { folder: PathBuf, limit: usize },
+    /// Reads the commit `revision` names in the repository holding `folder`, as a commit mention
+    /// shows it.
+    Mention { folder: PathBuf, revision: String },
     /// Computes as a job of the class given until a limit ends it.
     #[cfg(debug_assertions)]
     Spin(Class),
@@ -701,6 +766,18 @@ enum Answer {
     Mergeability(Mergeability),
     Status(StatusRead),
     FileLog(FileLog),
+    Graph(GraphPage),
+    Refs(Refs),
+    Upstream(Option<Upstream>),
+    Branches {
+        read: BranchesRead,
+        learned: Vec<KnownApart>,
+    },
+    Stashes(Vec<Stash>),
+    Logs(Vec<Result<Vec<Commit>, ScmError>>),
+    Diverged(Option<Diverged>),
+    MentionLog(Vec<CommitSummary>),
+    Mention(CommitDetail),
     #[cfg(debug_assertions)]
     Names(Vec<String>),
     #[cfg(debug_assertions)]
@@ -721,10 +798,19 @@ impl Job {
             | Self::Compare { .. }
             | Self::Resolve { .. }
             | Self::Templates { .. }
-            | Self::Conflict { .. } => Class::Interactive,
+            | Self::Conflict { .. }
+            | Self::Refs { .. }
+            | Self::Stashes { .. } => Class::Interactive,
             Self::Status { .. } => Class::Status,
             Self::Mergeability { .. } | Self::MergePreview { .. } => Class::Merge,
-            Self::FileLog { .. } => Class::Walk,
+            Self::FileLog { .. }
+            | Self::Graph { .. }
+            | Self::Upstream { .. }
+            | Self::Branches { .. }
+            | Self::Logs { .. }
+            | Self::Diverged { .. }
+            | Self::MentionLog { .. }
+            | Self::Mention { .. } => Class::Walk,
             #[cfg(debug_assertions)]
             Self::Spin(class) => *class,
             #[cfg(debug_assertions)]
@@ -1071,6 +1157,171 @@ impl Engine {
         }
     }
 
+    /// One page, from `offset` and at most `limit` long, of the history `source` names in
+    /// `repository`, as [`Repo::graph`] reads it, under a walk's limits. Refused once `stop`
+    /// answers true.
+    pub fn graph(
+        &self,
+        repository: &Checked,
+        source: &HistorySource,
+        offset: usize,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<GraphPage, ScmError> {
+        let job = Job::Graph {
+            repository: repository.clone(),
+            source: source.clone(),
+            offset,
+            limit,
+        };
+        match self.run(job, stop)? {
+            (Answer::Graph(page), files) if files.is_empty() => Ok(page),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// Every branch, remote branch and tag of `repository`, as [`Repo::refs`] reads them.
+    pub fn refs(&self, repository: &Checked, stop: &dyn Fn() -> bool) -> Result<Refs, ScmError> {
+        let job = Job::Refs {
+            repository: repository.clone(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Refs(refs), files) if files.is_empty() => Ok(refs),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The branch the checked-out branch of `repository` tracks, as [`Repo::upstream`] reads it,
+    /// under a walk's limits.
+    pub fn upstream(
+        &self,
+        repository: &Checked,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Upstream>, ScmError> {
+        let job = Job::Upstream {
+            repository: repository.clone(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Upstream(upstream), files) if files.is_empty() => Ok(upstream),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The refs of `repository`, the branch the checked-out one tracks, and where each branch
+    /// stands, as [`Repo::branch_states`] reads them, under a walk's limits. The comparisons of
+    /// earlier calls for any worktree of the same repository are handed to the engine, and those it makes
+    /// remembered here.
+    pub fn branches(
+        &self,
+        repository: &Checked,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<BranchesRead, ScmError> {
+        let job = Job::Branches {
+            repository: repository.clone(),
+            known: remembered(&repository.common_dir),
+        };
+        match self.run(job, stop)? {
+            (Answer::Branches { read, learned }, files) if files.is_empty() => {
+                remember(&repository.common_dir, learned)?;
+                Ok(read)
+            }
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The stash of `repository`, newest first, as [`Repo::stashes`] reads it.
+    pub fn stashes(
+        &self,
+        repository: &Checked,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Stash>, ScmError> {
+        let job = Job::Stashes {
+            repository: repository.clone(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Stashes(stashes), files) if files.is_empty() => Ok(stashes),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The newest `limit` commits on the `HEAD` of each of `repositories`, in their order, read
+    /// in one engine under a walk's limits. A repository that cannot be read answers its own
+    /// error.
+    pub fn logs(
+        &self,
+        repositories: Vec<Checked>,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Result<Vec<Commit>, ScmError>>, ScmError> {
+        let asked = repositories.len();
+        let job = Job::Logs {
+            repositories,
+            limit,
+        };
+        match self.run(job, stop)? {
+            (Answer::Logs(logs), files) if files.is_empty() && logs.len() == asked => Ok(logs),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// Where `HEAD` of `repository` stands against the ref `reference` names in full, each count
+    /// stopping at `cap`, `None` when there is no such ref. Walked under a walk's limits, its
+    /// time no longer than `within`, which also bounds the wait for a place.
+    pub fn diverged(
+        &self,
+        repository: &Checked,
+        reference: &str,
+        cap: usize,
+        within: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Diverged>, ScmError> {
+        let job = Job::Diverged {
+            repository: repository.clone(),
+            reference: reference.to_owned(),
+            cap,
+        };
+        match self.run_within(job, within, stop, &|| ())? {
+            (Answer::Diverged(diverged), files) if files.is_empty() => Ok(diverged),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The newest `limit` commits on `HEAD` of the repository holding `folder`, as a commit
+    /// mention searches them, found and walked by the engine.
+    pub fn mention_log(
+        &self,
+        folder: &Path,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<CommitSummary>, ScmError> {
+        let job = Job::MentionLog {
+            folder: folder.to_path_buf(),
+            limit,
+        };
+        match self.run(job, stop)? {
+            (Answer::MentionLog(log), files) if files.is_empty() => Ok(log),
+            _ => Err(mismatched()),
+        }
+    }
+
+    /// The commit `revision` names in the repository holding `folder`, as a commit mention shows
+    /// it, found and read by the engine.
+    pub fn mention(
+        &self,
+        folder: &Path,
+        revision: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<CommitDetail, ScmError> {
+        let job = Job::Mention {
+            folder: folder.to_path_buf(),
+            revision: revision.to_owned(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Mention(detail), files) if files.is_empty() => Ok(detail),
+            _ => Err(mismatched()),
+        }
+    }
+
     /// Computes in a job of `class` until a limit ends it or `stop` answers true. Debug builds
     /// only.
     #[cfg(debug_assertions)]
@@ -1121,6 +1372,17 @@ impl Engine {
 
     /// [`Self::run`], calling `begun` once the job took its place, just before it starts.
     fn run_begun(&self, job: Job, stop: &dyn Fn() -> bool, begun: &dyn Fn()) -> Response {
+        self.run_within(job, Duration::MAX, stop, begun)
+    }
+
+    /// [`Self::run_begun`], the job's time limit no longer than `within`.
+    fn run_within(
+        &self,
+        job: Job,
+        within: Duration,
+        stop: &dyn Fn() -> bool,
+        begun: &dyn Fn(),
+    ) -> Response {
         let class = job.class();
         let (command, limits) = match self {
             Self::Own => (lifted(process::own_command::<Git>()?), class.limits()),
@@ -1139,6 +1401,10 @@ impl Engine {
                 unbounded(process::arena_command::<Git>(binary, limits)),
                 limits.clone(),
             ),
+        };
+        let limits = Limits {
+            time: limits.time.min(within),
+            ..limits
         };
         let _slot = class.place(&limits, stop)?;
         begun();
@@ -1317,6 +1583,58 @@ fn answer(job: Job) -> Response {
             let log = file_log_in(&repository.open()?, &relative, offset, limit)?;
             Ok((Answer::FileLog(log), Vec::new()))
         }
+        Job::Graph {
+            repository,
+            source,
+            offset,
+            limit,
+        } => Ok((
+            Answer::Graph(repository.repo()?.graph(&source, offset, limit)?),
+            Vec::new(),
+        )),
+        Job::Refs { repository } => Ok((Answer::Refs(repository.repo()?.refs()?), Vec::new())),
+        Job::Upstream { repository } => {
+            Ok((Answer::Upstream(repository.repo()?.upstream()?), Vec::new()))
+        }
+        Job::Branches { repository, known } => {
+            let repo = repository.repo()?;
+            let (states, learned) = repo.branch_states_knowing(known)?;
+            let read = BranchesRead {
+                refs: repo.refs()?,
+                upstream: repo.upstream()?,
+                states,
+            };
+            Ok((Answer::Branches { read, learned }, Vec::new()))
+        }
+        Job::Stashes { repository } => {
+            Ok((Answer::Stashes(repository.repo()?.stashes()?), Vec::new()))
+        }
+        Job::Logs {
+            repositories,
+            limit,
+        } => {
+            let logs = repositories
+                .iter()
+                .map(|repository| repository.repo()?.log_page(0, limit))
+                .collect();
+            Ok((Answer::Logs(logs), Vec::new()))
+        }
+        Job::Diverged {
+            repository,
+            reference,
+            cap,
+        } => Ok((
+            Answer::Diverged(diverged_of(&repository.open()?, &reference, cap)?),
+            Vec::new(),
+        )),
+        Job::MentionLog { folder, limit } => Ok((
+            Answer::MentionLog(log_of(&mentioned(&folder)?, limit)?),
+            Vec::new(),
+        )),
+        Job::Mention { folder, revision } => Ok((
+            Answer::Mention(detail_of(&mentioned(&folder)?, &revision)?),
+            Vec::new(),
+        )),
         #[cfg(debug_assertions)]
         Job::Spin(_) => loop {
             hint::spin_loop();
@@ -1338,6 +1656,16 @@ fn answer(job: Job) -> Response {
         #[cfg(all(debug_assertions, target_os = "linux"))]
         Job::Descriptors => Ok((Answer::Names(descriptors()?), Vec::new())),
     }
+}
+
+/// The repository holding `folder`, found as a commit mention finds it, a bare one included.
+fn mentioned(folder: &Path) -> Result<gix::Repository, ScmError> {
+    let mut repo = workcell_git::discover(folder).map_err(|error| match error.is_not_found() {
+        true => ScmError::NotARepository(folder.to_path_buf()),
+        false => read_error(error),
+    })?;
+    repo.objects.refresh_never();
+    Ok(repo)
 }
 
 fn read_sides(repo: &Repo, sides: &SidesOf) -> Result<BlobSides, ScmError> {

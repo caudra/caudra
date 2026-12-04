@@ -293,7 +293,7 @@ impl Repo {
         let (base, head) = (commit_id(&repo, base)?, commit_id(&repo, head)?);
         let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
         let Some(apart) = Comparison::new(
-            repo.common_dir().to_owned(),
+            self.common_dir()?,
             repo.revision_graph(commit_graph.as_ref()),
             COMPARE_BUDGET,
         )

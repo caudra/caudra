@@ -6,10 +6,12 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use axum::Json;
 use axum::extract::{Query, State};
 use caudra_files::fs::confined::Root;
+use caudra_files::scm::engine::{Checked, Engine};
 use caudra_files::scm::repo::{Commit, Repo};
 use caudra_storage::id::{CardId, LaneId, SessionId};
 use caudra_storage::sessions::SessionDatabase;
@@ -18,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::git::{CommitOriginReply, origins_of, repository};
-use super::{ApiError, STOPPING};
+use super::{ApiError, Asked, STOPPING};
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
 use crate::projects::{Project, ProjectError, Worktree};
@@ -121,11 +123,14 @@ pub(super) async fn overview(
         .changing()
         .start()
         .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, STOPPING))?;
+    let asked = Asked::default();
+    let gone = Arc::clone(&asked.0);
     spawn_blocking(move || {
         let _change = change;
         let repositories = repositories(&state, checkouts(state.projects.listing()?, &scope)?);
+        let stop = || gone.load(Ordering::Relaxed);
         Ok(Json(OverviewReply {
-            commits: commits(&state, &repositories, query.commits),
+            commits: commits(&state, &repositories, query.commits, &stop),
             cards: cards(&state, &repositories, query.cards),
         }))
     })
@@ -218,29 +223,58 @@ fn open(root: &Path) -> Result<Repo, ApiError> {
 }
 
 /// The newest `limit` commits on the heads of the checkouts, each listed
-/// once per repository, under its most active checkout that has it.
-fn commits(node: &NodeState, repositories: &[Repository], limit: usize) -> Vec<OverviewCommit> {
-    let mut listed: Vec<Listed> = Vec::new();
+/// once per repository, under its most active checkout that has it. The git
+/// engine walks every checkout in one job, which ends once `stop` answers
+/// true.
+fn commits(
+    node: &NodeState,
+    repositories: &[Repository],
+    limit: usize,
+    stop: &dyn Fn() -> bool,
+) -> Vec<OverviewCommit> {
+    let mut walked = Vec::new();
+    let mut approved = Vec::new();
     for (repository_index, repository) in repositories.iter().enumerate() {
-        let mut seen = HashSet::new();
         for (checkout_index, (worktree, repo)) in repository.checkouts.iter().enumerate() {
-            let page = match repo.log_page(0, limit) {
-                Ok(page) => page,
+            match Checked::worktree(repo) {
+                Ok(checked) => {
+                    walked.push((repository_index, checkout_index));
+                    approved.push(checked);
+                }
                 Err(error) => {
                     warn!(worktree = %worktree.id, %error, "could not read a checkout's history");
-                    continue;
                 }
-            };
-            listed.extend(
-                page.into_iter()
-                    .filter(|commit| seen.insert(commit.id.clone()))
-                    .map(|commit| Listed {
-                        repository: repository_index,
-                        checkout: checkout_index,
-                        commit,
-                    }),
-            );
+            }
         }
+    }
+    let logs = match Engine::current().logs(approved, limit, stop) {
+        Ok(logs) => logs,
+        Err(error) => {
+            warn!(checkouts = walked.len(), %error, "could not read the checkouts' history");
+            return Vec::new();
+        }
+    };
+    let mut seen: HashMap<usize, HashSet<String>> = HashMap::new();
+    let mut listed: Vec<Listed> = Vec::new();
+    for ((repository_index, checkout_index), log) in walked.into_iter().zip(logs) {
+        let page = match log {
+            Ok(page) => page,
+            Err(error) => {
+                let (worktree, _) = &repositories[repository_index].checkouts[checkout_index];
+                warn!(worktree = %worktree.id, %error, "could not read a checkout's history");
+                continue;
+            }
+        };
+        let seen = seen.entry(repository_index).or_default();
+        listed.extend(
+            page.into_iter()
+                .filter(|commit| seen.insert(commit.id.clone()))
+                .map(|commit| Listed {
+                    repository: repository_index,
+                    checkout: checkout_index,
+                    commit,
+                }),
+        );
     }
     listed.sort_by_key(|listed| Reverse(listed.commit.committed));
     listed.truncate(limit);

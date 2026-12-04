@@ -59,6 +59,7 @@ mod compare;
 mod conflict;
 mod file_log;
 mod hunk;
+mod mention;
 mod merge;
 mod revision;
 mod templates;
@@ -76,6 +77,8 @@ pub use file_log::{FileLog, FileRevision};
 pub use hunk::{
     HUNK_OUTSIDE, HunkAction, HunkEdit, HunkError, LineRange, NO_HUNK_SIDE, STALE_HUNK,
 };
+pub use mention::{COMMIT_FILES, CommitDetail, CommitFile, CommitSummary};
+pub(in crate::scm) use mention::{detail_of, log_of};
 pub use merge::{MERGE_CONFLICT_FILES, MergeConflict, MergeConflictKind, Mergeability};
 pub(in crate::scm) use revision::RevisionReader;
 pub use templates::{MAX_TEMPLATE_BYTES, Template, TemplatePaths};
@@ -295,7 +298,7 @@ pub struct LineStats {
 }
 
 /// The tips a history walk starts from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HistorySource {
     /// `HEAD` and the branch the checked-out branch tracks, if any.
     Auto,
@@ -338,7 +341,7 @@ pub struct Ref {
     pub name: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryCommit {
     #[serde(flatten)]
     pub commit: Commit,
@@ -351,7 +354,7 @@ pub struct HistoryCommit {
     pub remote_only: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryPage {
     /// Children always before their parents, the newer commit first among
     /// those that could go next.
@@ -366,7 +369,7 @@ pub struct HistoryPage {
     pub shallow: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphPage {
     #[serde(flatten)]
     pub history: HistoryPage,
@@ -377,7 +380,7 @@ pub struct GraphPage {
 }
 
 /// The branch the checked-out branch tracks, and how the two have moved apart.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upstream {
     /// Short form, such as `origin/main`.
     pub name: String,
@@ -391,14 +394,14 @@ pub struct Upstream {
     pub merge_base: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefTarget {
     pub name: String,
     /// The commit the ref points at, an annotated tag peeled to it.
     pub target: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refs {
     pub branches: Vec<RefTarget>,
     pub remotes: Vec<RefTarget>,
@@ -410,7 +413,7 @@ pub struct Refs {
 
 /// Every branch and remote branch beside the branch it tracks and beside the
 /// repository's default branch.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchStates {
     /// The branch the others merge into, such as `origin/main`; `None` when
     /// nothing names one and neither `main` nor `master` exists.
@@ -418,7 +421,7 @@ pub struct BranchStates {
     pub branches: Vec<BranchState>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchState {
     pub name: String,
     /// [`RefKind::Branch`] or [`RefKind::Remote`].
@@ -431,7 +434,7 @@ pub struct BranchState {
     pub base: Option<BaseState>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Divergence {
     pub name: String,
     /// Each count stops past [`MAX_DIVERGENCE`].
@@ -439,7 +442,7 @@ pub struct Divergence {
     pub behind: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum BaseState {
     /// The default branch has every commit of the branch.
@@ -452,7 +455,7 @@ pub enum BaseState {
 }
 
 /// One entry of the stash.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stash {
     /// The `n` of `stash@{n}`, which shifts as newer entries come and go.
     pub index: usize,
@@ -463,6 +466,17 @@ pub struct Stash {
     pub branch: Option<String>,
     /// Seconds since the Unix epoch.
     pub committed: i64,
+}
+
+/// Where `HEAD` stands against another commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diverged {
+    pub head: String,
+    pub base: String,
+    /// Commits `HEAD` reaches that the other does not.
+    pub ahead: usize,
+    /// Commits the other reaches that `HEAD` does not.
+    pub behind: usize,
 }
 
 /// One commit of a walk, as much as ordering it needs.
@@ -484,6 +498,7 @@ struct Topology {
 #[derive(Clone)]
 pub struct Repo {
     git_dir: PathBuf,
+    common_dir: PathBuf,
     workdir: PathBuf,
 }
 
@@ -499,6 +514,7 @@ impl Repo {
     pub(super) fn at(repo: &Repository) -> Option<Self> {
         Some(Self {
             git_dir: repo.git_dir().to_path_buf(),
+            common_dir: repo.common_dir().to_path_buf(),
             workdir: repo.workdir()?.to_path_buf(),
         })
     }
@@ -522,7 +538,7 @@ impl Repo {
     /// The canonical git directory every worktree of the repository shares,
     /// which names the repository whichever worktree it is opened from.
     pub fn common_dir(&self) -> Result<PathBuf, ScmError> {
-        self.open()?.common_dir().canonicalize().map_err(read_error)
+        self.common_dir.canonicalize().map_err(read_error)
     }
 
     /// Whether the repository is a shallow clone, missing the history past
@@ -757,85 +773,27 @@ impl Repo {
     /// that have not moved are remembered from an earlier call.
     /// [`Repo::refs`] stays cheap for the operations that only need names.
     pub fn branch_states(&self) -> Result<BranchStates, ScmError> {
-        let mut repo = self.open()?;
-        repo.object_cache_size_if_unset(STATES_OBJECT_CACHE);
-        let default = default_branch(&repo);
-        let remotes: Vec<String> = repo
-            .remote_names()
-            .into_iter()
-            .map(|name| name.to_string())
-            .collect();
-        let named: Vec<_> = named_refs(&repo)?
-            .into_iter()
-            .filter(|(reference, _)| matches!(reference.kind, RefKind::Branch | RefKind::Remote))
-            .map(|(reference, tip)| {
-                let tracked = (reference.kind == RefKind::Branch)
-                    .then(|| local_name(&reference.name))
-                    .flatten()
-                    .and_then(|full| tracking(&repo, full.as_ref()));
-                (reference, tip, tracked)
-            })
-            .collect();
-        // The default branch, the local branch of its name, and the branch
-        // that one tracks all stand for the same line.
-        let copies: HashSet<&str> = default
+        states_of(self.open()?, self.common_dir()?)
+    }
+
+    /// [`Self::branch_states`] knowing the comparisons in `known` from an earlier call, and the
+    /// comparisons it made that `known` lacked, so the process that asked remembers them.
+    pub(super) fn branch_states_knowing(
+        &self,
+        known: Vec<KnownApart>,
+    ) -> Result<(BranchStates, Vec<KnownApart>), ScmError> {
+        let key = self.common_dir()?;
+        let before: HashSet<(String, String)> = known
             .iter()
-            .flat_map(|(default, _)| {
-                let local = split_remote_branch(default, remotes.iter().map(String::as_str))
-                    .map_or(default.as_str(), |(_, branch)| branch);
-                named
-                    .iter()
-                    .filter(move |(reference, _, _)| {
-                        reference.kind == RefKind::Branch && reference.name == local
-                    })
-                    .flat_map(|(reference, _, tracked)| {
-                        [
-                            Some(reference.name.as_str()),
-                            tracked.as_ref().map(|(name, _)| name.as_str()),
-                        ]
-                    })
-                    .flatten()
-                    .chain([default.as_str()])
-            })
+            .map(|pair| (pair.left.clone(), pair.right.clone()))
             .collect();
-        let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
-        let mut compare = Comparison::new(
-            repo.common_dir().to_owned(),
-            repo.revision_graph(commit_graph.as_ref()),
-            COMPARE_BUDGET,
-        );
-        let mut branches = Vec::with_capacity(named.len());
-        for (reference, tip, tracked) in &named {
-            let upstream = match tracked {
-                Some((name, Some(upstream))) => {
-                    compare.of(*tip, *upstream)?.map(|apart| Divergence {
-                        name: name.clone(),
-                        ahead: apart.left.min(MAX_DIVERGENCE + 1),
-                        behind: apart.right.min(MAX_DIVERGENCE + 1),
-                    })
-                }
-                _ => None,
-            };
-            let base = match &default {
-                Some((_, into)) if tip != into && !copies.contains(reference.name.as_str()) => {
-                    compare.of(*tip, *into)?.map(Apart::base)
-                }
-                _ => None,
-            };
-            branches.push(BranchState {
-                name: reference.name.clone(),
-                kind: reference.kind,
-                upstream,
-                base,
-            });
-        }
-        Ok(BranchStates {
-            default: default.map(|(name, id)| RefTarget {
-                name,
-                target: id.to_string(),
-            }),
-            branches,
-        })
+        remember(&key, known)?;
+        let states = states_of(self.open()?, key.clone())?;
+        let learned = remembered(&key)
+            .into_iter()
+            .filter(|pair| !before.contains(&(pair.left.clone(), pair.right.clone())))
+            .collect();
+        Ok((states, learned))
     }
 
     /// The checked-out branch, also before its first commit; `None` when
@@ -1474,6 +1432,118 @@ impl Repo {
     }
 }
 
+/// Where `HEAD` of `repo` stands against the ref `reference` names in full: the commits each
+/// reaches that the other does not, each count stopping at `cap`. `None` when there is no such
+/// ref.
+pub(super) fn diverged_of(
+    repo: &Repository,
+    reference: &str,
+    cap: usize,
+) -> Result<Option<Diverged>, ScmError> {
+    let Some(mut found) = repo.try_find_reference(reference).map_err(read_error)? else {
+        return Ok(None);
+    };
+    let base = found.peel_to_id().map_err(read_error)?.detach();
+    let head = repo.head_id().map_err(read_error)?.detach();
+    let count = |from, hidden| -> Result<usize, ScmError> {
+        let walk = repo.rev_walk([from]).with_hidden([hidden]).all();
+        walk.map_err(read_error)?
+            .take(cap)
+            .try_fold(0, |count, info| info.map(|_| count + 1))
+            .map_err(read_error)
+    };
+    let (ahead, behind) = match head == base {
+        true => (0, 0),
+        false => (count(head, base)?, count(base, head)?),
+    };
+    Ok(Some(Diverged {
+        head: head.to_string(),
+        base: base.to_string(),
+        ahead,
+        behind,
+    }))
+}
+
+/// [`Repo::branch_states`] of `repo`, its comparisons remembered under `key`.
+fn states_of(mut repo: Repository, key: PathBuf) -> Result<BranchStates, ScmError> {
+    repo.object_cache_size_if_unset(STATES_OBJECT_CACHE);
+    let default = default_branch(&repo);
+    let remotes: Vec<String> = repo
+        .remote_names()
+        .into_iter()
+        .map(|name| name.to_string())
+        .collect();
+    let named: Vec<_> = named_refs(&repo)?
+        .into_iter()
+        .filter(|(reference, _)| matches!(reference.kind, RefKind::Branch | RefKind::Remote))
+        .map(|(reference, tip)| {
+            let tracked = (reference.kind == RefKind::Branch)
+                .then(|| local_name(&reference.name))
+                .flatten()
+                .and_then(|full| tracking(&repo, full.as_ref()));
+            (reference, tip, tracked)
+        })
+        .collect();
+    // The default branch, the local branch of its name, and the branch
+    // that one tracks all stand for the same line.
+    let copies: HashSet<&str> = default
+        .iter()
+        .flat_map(|(default, _)| {
+            let local = split_remote_branch(default, remotes.iter().map(String::as_str))
+                .map_or(default.as_str(), |(_, branch)| branch);
+            named
+                .iter()
+                .filter(move |(reference, _, _)| {
+                    reference.kind == RefKind::Branch && reference.name == local
+                })
+                .flat_map(|(reference, _, tracked)| {
+                    [
+                        Some(reference.name.as_str()),
+                        tracked.as_ref().map(|(name, _)| name.as_str()),
+                    ]
+                })
+                .flatten()
+                .chain([default.as_str()])
+        })
+        .collect();
+    let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
+    let mut compare = Comparison::new(
+        key,
+        repo.revision_graph(commit_graph.as_ref()),
+        COMPARE_BUDGET,
+    );
+    let mut branches = Vec::with_capacity(named.len());
+    for (reference, tip, tracked) in &named {
+        let upstream = match tracked {
+            Some((name, Some(upstream))) => compare.of(*tip, *upstream)?.map(|apart| Divergence {
+                name: name.clone(),
+                ahead: apart.left.min(MAX_DIVERGENCE + 1),
+                behind: apart.right.min(MAX_DIVERGENCE + 1),
+            }),
+            _ => None,
+        };
+        let base = match &default {
+            Some((_, into)) if tip != into && !copies.contains(reference.name.as_str()) => {
+                compare.of(*tip, *into)?.map(Apart::base)
+            }
+            _ => None,
+        };
+        branches.push(BranchState {
+            name: reference.name.clone(),
+            kind: reference.kind,
+            upstream,
+            base,
+        });
+    }
+    Ok(BranchStates {
+        default: default.map(|(name, id)| RefTarget {
+            name,
+            target: id.to_string(),
+        }),
+        branches,
+    })
+}
+
 /// Whether git's config outside any repository sets `key`: the system's,
 /// the user's, or the environment's overrides. Config that cannot be read
 /// sets nothing.
@@ -1946,7 +2016,7 @@ fn default_branch(repo: &Repository) -> Option<(String, ObjectId)> {
 
 /// What two commits each reach that the other does not, and whether they
 /// share any history.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Apart {
     left: usize,
     right: usize,
@@ -1992,6 +2062,45 @@ type Remembered = HashMap<(PathBuf, ObjectId, ObjectId), Option<Apart>>;
 /// Comparisons of earlier calls, by repository and the two commits; `None`
 /// for one that ran out of budget.
 static REMEMBERED: LazyLock<Mutex<Remembered>> = LazyLock::new(Mutex::default);
+
+/// A comparison of two commits, by id, as [`Repo::branch_states`] remembers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct KnownApart {
+    left: String,
+    right: String,
+    apart: Option<Apart>,
+}
+
+/// The comparisons remembered of the repository `key` names.
+pub(super) fn remembered(key: &Path) -> Vec<KnownApart> {
+    REMEMBERED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|((repository, _, _), _)| repository == key)
+        .map(|((_, left, right), apart)| KnownApart {
+            left: left.to_string(),
+            right: right.to_string(),
+            apart: *apart,
+        })
+        .collect()
+}
+
+/// Remembers `known` as comparisons of the repository `key` names.
+pub(super) fn remember(key: &Path, known: Vec<KnownApart>) -> Result<(), ScmError> {
+    let mut remembered = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
+    for pair in known {
+        if remembered.len() >= MAX_REMEMBERED_COMPARISONS {
+            remembered.clear();
+        }
+        let id = |hex: &str| ObjectId::from_hex(hex.as_bytes()).map_err(read_error);
+        remembered.insert(
+            (key.to_owned(), id(&pair.left)?, id(&pair.right)?),
+            pair.apart,
+        );
+    }
+    Ok(())
+}
 
 /// Compares pairs of commits over one graph, so each commit is decoded once
 /// however many comparisons read it.
