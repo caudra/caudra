@@ -1,7 +1,7 @@
 //! What a change's diff tab does with its keys: stage or discard the working
 //! tree's hunk under the caret, or unstage the index's. Discarding asks first.
 //!
-//! Each writes on the UI thread, the way staging a whole file does, and the tab
+//! Each writes on the source control's write lane, one write at a time, and the tab
 //! reads its diff again on the source control's read thread. A hunk read from a
 //! diff that no longer matches the file is refused, and the tab reads the diff
 //! again rather than splicing it into text that moved.
@@ -9,6 +9,7 @@
 use crossterm::event::KeyEvent;
 
 use crate::editor::{Tab, TabKind};
+use crate::scm::Write;
 use crate::scm::hunk::ChangeDiff;
 use crate::scm::repo::{BlobSides, HunkAction, HunkEdit, HunkError};
 use crate::{
@@ -91,19 +92,36 @@ impl Workbench {
         Some((tab.change_diff()?.edit(span, action), span.index))
     }
 
-    /// Does `edit`, then reads the diff of the tab at `index` again with the
-    /// caret on the hunk that took the place of hunk `near`.
+    /// Asks for `edit` to be done, which [`Self::land_hunk`] follows up once it is, unless
+    /// another write is under way.
     fn apply_hunk(&mut self, index: Option<usize>, edit: &HunkEdit, near: usize) {
         let shown = index
             .and_then(|index| self.editor.tabs().get(index))
-            .and_then(|tab| Some((tab.path.clone(), tab.change_diff()?.clone())));
+            .and_then(|tab| Some(Box::new((tab.path.clone(), tab.change_diff()?.clone()))));
+        self.ask_write(Write::Hunk {
+            edit: edit.clone(),
+            shown,
+            near,
+        });
+    }
+
+    /// Follows up `edit` once it is done: reads the diff the tab filed at `shown` shows again
+    /// with the caret on the hunk that took the place of hunk `near`.
+    pub(crate) fn land_hunk(
+        &mut self,
+        edit: &HunkEdit,
+        shown: Option<Box<(WorkbenchPath, ChangeDiff)>>,
+        near: usize,
+        result: Result<(), HunkError>,
+    ) {
         let reread = |workbench: &mut Self| {
-            if let Some((tab, diff)) = shown.clone() {
+            if let Some(shown) = shown {
+                let (tab, diff) = *shown;
                 workbench.scm.ask_reread(tab, diff, near);
                 workbench.land_sides();
             }
         };
-        match self.scm.apply_hunk(edit) {
+        match result {
             Ok(()) => {
                 reread(self);
                 if edit.action == HunkAction::Revert {
@@ -165,7 +183,9 @@ mod tests {
     use crate::scm::reads::ScmReads;
     use crate::scm::syntax_diffs::SyntaxDiffs;
     use crate::tests::{click, paint, press};
-    use crate::{Ask, Focus, PointerShape, Workbench, WorkbenchStyles, keys};
+    use crate::{
+        Ask, Focus, PointerShape, STILL_WRITING, WRITING, Workbench, WorkbenchStyles, keys,
+    };
 
     const FILE: &str = "file.txt";
     /// A second change, listed after `FILE`.
@@ -195,6 +215,8 @@ mod tests {
     const NOT_CLICKABLE: &str = "a hunk hint is a control, and a click on it acts";
     const REREAD_EARLY: &str = "a diff read again after a hunk moved must wait for it to land";
     const REREAD_ELSEWHERE: &str = "a diff read again lands only in the tab it was read for";
+    const WROTE_ON_THE_UI_THREAD: &str = "a hunk key must not write before its write lane ran";
+    const NOT_BUSY: &str = "a write under way must say so and ignore the same key again";
     /// Writing a hunk asks for the status and the graph, then for the diff again.
     const REFRESH_AND_REREAD: usize = 3;
 
@@ -319,6 +341,8 @@ mod tests {
         *workbench.scm.reads_mut() = ScmReads::manual();
 
         workbench.handle_key(press(keys::STAGE_HUNK));
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
         assert_eq!(index(tmp.path()), FIRST_ONLY, "{NOT_STAGED}");
         assert!(!caret_on_second_hunk(&workbench), "{REREAD_EARLY}");
         match meanwhile {
@@ -350,6 +374,23 @@ mod tests {
                 assert_eq!(workbench.editor.tabs().len(), 1, "{REREAD_ELSEWHERE}");
             }
         }
+    }
+
+    #[test]
+    fn a_hunk_key_while_a_write_is_under_way_writes_nothing_more() {
+        let (tmp, mut workbench) = changed(false);
+        *workbench.scm.reads_mut() = ScmReads::manual();
+
+        workbench.handle_key(press(keys::STAGE_HUNK));
+        assert_eq!(index(tmp.path()), BASE, "{WROTE_ON_THE_UI_THREAD}");
+        assert_eq!(flash(&workbench), WRITING, "{NOT_BUSY}");
+        workbench.handle_key(press(keys::STAGE_HUNK));
+        assert_eq!(flash(&workbench), STILL_WRITING, "{NOT_BUSY}");
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(index(tmp.path()), FIRST_ONLY, "{NOT_STAGED}");
+        assert!(!workbench.scm.is_writing(), "{NOT_BUSY}");
     }
 
     #[test_case(DISCARD_ANSWER, SECOND_ONLY ; "discard")]

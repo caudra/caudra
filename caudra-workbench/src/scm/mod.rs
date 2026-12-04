@@ -34,15 +34,14 @@ use caudra_workspace::{
 };
 
 use crate::fs::backend::WorkbenchPath;
-use crate::fs::confined::Root;
 use crate::fs::tree::GitMark;
 use graph::{History, Range};
 use hunk::ChangeDiff;
-pub(crate) use reads::{ConflictAnswer, Conflicting, Opening, SidesAnswer};
+pub(crate) use reads::{ConflictAnswer, Conflicting, Opening, SidesAnswer, Write, Written};
 use reads::{FilesOf, GRAPH_PAGE, GraphAnswer, ScmReads};
 use repo::{
-    Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource, HunkEdit,
-    HunkError, Ref, RefKind, Repo, Resolution, ResolveError, ScmError, Upstream,
+    Change, Commit, CommitFiles, CommitPath, HistoryCommit, HistorySource, Ref, RefKind, Repo,
+    ScmError, Upstream,
 };
 use tree::{Dir, Layout, Node, SEPARATOR};
 
@@ -1415,37 +1414,27 @@ impl Scm {
         self.reads.landed_conflict()
     }
 
-    /// Writes `resolution` to `relative` and stages it, which ends the
-    /// conflict, unless the stages or the file moved since `expected` was read.
-    pub fn resolve(
-        &mut self,
-        relative: &str,
-        resolution: &Resolution,
-        expected: &Expected,
-    ) -> Result<(), ResolveError> {
+    /// Asks for `write`, a hunk moved or a conflict resolved, which [`Self::landed_write`]
+    /// answers. Answers whether it asked: not while another write is under way.
+    pub(crate) fn ask_write(&mut self, write: Write) -> bool {
         let Some(repo) = &self.repo else {
-            return Ok(());
+            return false;
         };
-        repo.resolve(
-            &Root::new(repo.workdir())?,
-            relative,
-            resolution,
-            expected,
-            true,
-        )?;
-        self.refresh();
-        Ok(())
+        self.reads.ask_write(repo, write)
     }
 
-    /// Moves one hunk between `HEAD`, the index and the working tree, unless
-    /// either side changed since the diff it was read from.
-    pub fn apply_hunk(&mut self, edit: &HunkEdit) -> Result<(), HunkError> {
-        let Some(repo) = &self.repo else {
-            return Ok(());
-        };
-        repo.apply_hunk(&Root::new(repo.workdir())?, edit)?;
-        self.refresh();
-        Ok(())
+    /// The write asked for last, once it is done, the repository read again when it wrote.
+    pub(crate) fn landed_write(&mut self) -> Option<Written> {
+        let written = self.reads.landed_write()?;
+        if written.wrote() {
+            self.refresh();
+        }
+        Some(written)
+    }
+
+    /// Whether a write is under way.
+    pub fn is_writing(&self) -> bool {
+        self.reads.is_writing()
     }
 
     /// The path under a commit the cursor is on, and the commit listing it.

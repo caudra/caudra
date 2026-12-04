@@ -2,7 +2,7 @@
 //! caret is in, step between conflicts, and write the result back, which
 //! stages it and ends the conflict.
 //!
-//! Resolving runs on the UI thread, the way staging and discarding do. It
+//! Resolving runs on the source control's write lane, one write at a time. It
 //! refuses a conflict that moved since the tab read it, and the tab reads it
 //! again rather than writing over what changed.
 
@@ -11,6 +11,7 @@ use crossterm::event::KeyEvent;
 use crate::editor::Tab;
 use crate::editor::buffer::Cursor;
 use crate::menu::{Action as MenuAction, Menu};
+use crate::scm::Write;
 use crate::scm::conflict::{Accept, Resolver, UNRESOLVED};
 use crate::scm::repo::{Change, Choice, Resolution, ResolveError};
 use crate::{CONFLICT, Drag, Focus, Workbench, WorkbenchAction, WorkbenchPath, keys};
@@ -159,36 +160,53 @@ impl Workbench {
         self.resolve_tab(index, &Resolution::Choice(choice));
     }
 
-    /// Settles the conflict the tab at `index` shows. Done, the tab closes and
-    /// the path moves to the staged changes. Refused as stale, the tab reads
-    /// the conflict again and says so.
+    /// Asks for the conflict the tab at `index` shows to be settled, which
+    /// [`Self::land_resolution`] follows up once it is.
     fn resolve_tab(&mut self, index: usize, resolution: &Resolution) {
-        let Some(resolver) = self.editor.tabs().get(index).and_then(Tab::resolver) else {
+        let Some(tab) = self.editor.tabs().get(index) else {
             return;
         };
-        let relative = resolver.relative().to_owned();
-        match self.scm.resolve(&relative, resolution, resolver.expected()) {
+        let Some(resolver) = tab.resolver() else {
+            return;
+        };
+        let write = Write::Resolve {
+            tab: tab.path.clone(),
+            relative: resolver.relative().to_owned(),
+            resolution: resolution.clone(),
+            expected: resolver.expected().clone(),
+        };
+        self.ask_write(write);
+    }
+
+    /// Follows up the conflict at `relative` the merge tab filed at `tab` settled. Done, the tab
+    /// closes and the path moves to the staged changes. Refused as stale, the tab reads the
+    /// conflict again and says so.
+    pub(crate) fn land_resolution(
+        &mut self,
+        tab: &WorkbenchPath,
+        relative: &str,
+        result: Result<(), ResolveError>,
+    ) {
+        let shows = |open: &Tab| open.path == *tab && open.resolver().is_some();
+        let index = self.editor.tabs().iter().position(shows);
+        match result {
             Ok(()) => {
-                self.close_conflict(index);
-                self.reload_tabs_for(&relative);
+                if let Some(index) = index {
+                    self.close_conflict(index);
+                }
+                self.reload_tabs_for(relative);
                 self.apply_marks();
             }
             Err(ResolveError::Stale) => {
-                self.reread_conflict(index, &relative);
+                if index.is_some() {
+                    self.scm
+                        .ask_conflict_reread(tab.clone(), relative.to_owned());
+                    self.land_conflict();
+                }
                 self.flash = Some(STALE_RELOADED.to_owned());
             }
             Err(error) => self.flash = Some(error.to_string()),
         }
-    }
-
-    /// Asks for the conflict at `relative` again for the merge tab at `index`.
-    fn reread_conflict(&mut self, index: usize, relative: &str) {
-        let Some(tab) = self.editor.tabs().get(index) else {
-            return;
-        };
-        self.scm
-            .ask_conflict_reread(tab.path.clone(), relative.to_owned());
-        self.land_conflict();
     }
 
     /// Reads `read`, a conflict read again, into the merge tab filed at `tab`
@@ -274,6 +292,9 @@ pub(crate) mod tests {
     const REREAD_ELSEWHERE: &str = "a conflict read again lands only in the tab it was read for";
     /// A second conflicted file, listed after `FILE`.
     const OTHER: &str = "other.txt";
+    /// Listed after [`FILE`].
+    const LATER: &str = "later.txt";
+    const OPENED_STALE: &str = "a read for an open the user moved on from opened anyway";
 
     fn run(dir: &Path, args: &[&str]) -> Output {
         Command::new("git")
@@ -522,6 +543,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_conflict_landing_after_another_change_was_opened_opens_nothing() {
+        let (tmp, mut workbench) = merged(Some(CURRENT));
+        fs::write(tmp.path().join(LATER), EDITED).expect("a later change");
+        workbench.handle_key(press(keys::REFRESH));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        workbench.focus = Focus::Sidebar;
+        workbench.scm.select(Section::Unstaged, Some(1));
+        assert_eq!(
+            workbench
+                .scm
+                .selected_change()
+                .map(|change| change.relative.as_str()),
+            Some(LATER),
+            "{OPENED_STALE}"
+        );
+        workbench.handle_key(press(keys::OPEN_DIFF));
+
+        workbench.scm.reads_mut().finish_next();
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(workbench.editor.tabs().len(), 1, "{OPENED_STALE}");
+        let tab = workbench.editor.active().expect(OPENED_STALE);
+        assert!(tab.resolver().is_none(), "{OPENED_STALE}");
+        assert!(tab.diff_rows().is_some(), "{OPENED_STALE}");
+    }
+
+    #[test]
     fn a_conflict_asked_before_the_workbench_closed_owes_nothing() {
         let (_tmp, mut workbench) = merged(Some(CURRENT));
         *workbench.scm.reads_mut() = ScmReads::manual();
@@ -542,7 +592,12 @@ pub(crate) mod tests {
         git(tmp.path(), &["add", FILE]);
 
         workbench.handle_key(press(keys::MARK_RESOLVED));
-        assert_eq!(flash(&workbench), STALE_RELOADED, "{NOT_RELOADED}");
+        workbench.scm.reads_mut().finish_next();
+        assert_eq!(
+            workbench.tick().1.as_deref(),
+            Some(STALE_RELOADED),
+            "{NOT_RELOADED}"
+        );
         assert!(workbench.editor.active().is_some(), "{REREAD_EARLY}");
         workbench.scm.reads_mut().finish_next();
         workbench.tick();
@@ -566,7 +621,12 @@ pub(crate) mod tests {
         workbench.handle_key(press(keys::NEXT_CONFLICT));
         workbench.handle_key(press(keys::ACCEPT_CURRENT));
         workbench.handle_key(press(keys::MARK_RESOLVED));
-        assert_eq!(flash(&workbench), STALE_RELOADED, "{NOT_RELOADED}");
+        workbench.scm.reads_mut().finish_next();
+        assert_eq!(
+            workbench.tick().1.as_deref(),
+            Some(STALE_RELOADED),
+            "{NOT_RELOADED}"
+        );
         workbench.editor.close_active();
         workbench.scm.reads_mut().finish_next();
         workbench.tick();
@@ -590,6 +650,8 @@ pub(crate) mod tests {
         fs::write(tmp.path().join(FILE), EDITED).expect("an edit");
 
         workbench.handle_key(press(keys::MARK_RESOLVED));
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
         assert_eq!(unresolved(&workbench), Some(0), "{REREAD_EARLY}");
         if replaced {
             workbench.editor.close_active();

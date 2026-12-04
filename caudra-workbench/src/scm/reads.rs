@@ -1,5 +1,6 @@
 //! Reads a local repository's status, two sides of a diff, a conflict, what a commit or range
-//! changed and the commit graph in the git engine, off the UI thread.
+//! changed and the commit graph in the git engine, off the UI thread, and writes hunks and
+//! conflict resolutions there too.
 //! Each kind of read runs one request at a time and keeps one more waiting: asking again stops
 //! the request before it, whose engine is killed, and takes the waiting one's place. Only the
 //! answer to the newest request lands.
@@ -15,7 +16,8 @@ use caudra_files::fs::backend::WorkbenchPath;
 use caudra_files::fs::confined::Root;
 use caudra_files::scm::engine::{Checked, Engine, GRAPH_PAGE_LIMIT, SidesOf, StatusRead};
 use caudra_files::scm::repo::{
-    Commit, CommitFiles, CommitPath, GraphPage, HistorySource, ResolveError,
+    Commit, CommitFiles, CommitPath, Expected, GraphPage, HistorySource, HunkEdit, HunkError,
+    Resolution, ResolveError,
 };
 #[cfg(test)]
 use smol::channel::{self, Receiver, Sender};
@@ -32,6 +34,7 @@ const SIDES_READ: &str = "sides";
 const CONFLICT_READ: &str = "conflict";
 const FILES_READ: &str = "files";
 const GRAPH_READ: &str = "graph";
+const WRITE: &str = "write";
 /// Commits a local graph reads at a time.
 pub(crate) const GRAPH_PAGE: usize = GRAPH_PAGE_LIMIT;
 const MILLIS_PER_SECOND: f64 = 1000.0;
@@ -103,6 +106,90 @@ impl Conflicting {
         match self {
             Self::Open(change) => &change.relative,
             Self::Reread { relative, .. } => relative,
+        }
+    }
+}
+
+/// A write to the repository, read and done in the git engine off the UI thread.
+pub(crate) enum Write {
+    /// `edit`, made from the diff the tab filed at `shown` shows, read again once it is done with
+    /// its caret near hunk `near`.
+    Hunk {
+        edit: HunkEdit,
+        shown: Option<Box<(WorkbenchPath, ChangeDiff)>>,
+        near: usize,
+    },
+    /// `resolution` of the conflict at `relative` the merge tab filed at `tab` shows, staged.
+    Resolve {
+        tab: WorkbenchPath,
+        relative: String,
+        resolution: Resolution,
+        expected: Expected,
+    },
+}
+
+/// A [`Write`] done, and what came of it.
+pub(crate) enum Written {
+    Hunk {
+        edit: HunkEdit,
+        shown: Option<Box<(WorkbenchPath, ChangeDiff)>>,
+        near: usize,
+        result: Result<(), HunkError>,
+    },
+    Resolve {
+        tab: WorkbenchPath,
+        relative: String,
+        result: Result<(), ResolveError>,
+    },
+}
+
+impl Written {
+    /// Whether the write went through.
+    pub(crate) fn wrote(&self) -> bool {
+        match self {
+            Self::Hunk { result, .. } => result.is_ok(),
+            Self::Resolve { result, .. } => result.is_ok(),
+        }
+    }
+}
+
+impl Write {
+    /// Does the write in `repo`, or answers `unstarted` when it never ran.
+    fn run(self, repo: &Repo, unstarted: Option<&io::Error>) -> Written {
+        let root = || Root::new(repo.workdir());
+        match self {
+            Self::Hunk { edit, shown, near } => {
+                let result = match unstarted {
+                    Some(error) => Err(unstarted_error(error).into()),
+                    None => root()
+                        .map_err(HunkError::from)
+                        .and_then(|root| repo.apply_hunk(&root, &edit)),
+                };
+                Written::Hunk {
+                    edit,
+                    shown,
+                    near,
+                    result,
+                }
+            }
+            Self::Resolve {
+                tab,
+                relative,
+                resolution,
+                expected,
+            } => {
+                let result = match unstarted {
+                    Some(error) => Err(unstarted_error(error).into()),
+                    None => root().map_err(ResolveError::from).and_then(|root| {
+                        repo.resolve(&root, &relative, &resolution, &expected, true)
+                    }),
+                };
+                Written::Resolve {
+                    tab,
+                    relative,
+                    result,
+                }
+            }
         }
     }
 }
@@ -303,11 +390,7 @@ fn conflict(
         return Ok(None);
     };
     let on_disk = repo.working_result(&Root::new(repo.workdir())?, relative)?;
-    Ok(Some(Resolver::new(
-        relative.to_owned(),
-        read.sides,
-        on_disk,
-    )))
+    Ok(Some(Resolver::new(relative.to_owned(), read, on_disk)))
 }
 
 /// The first `count` commits of the history `source` names in `repo`, or all of it when it is
@@ -386,6 +469,13 @@ pub(crate) struct ScmReads {
     conflict: Lane<ConflictAnswer>,
     files: Lane<FilesAnswer>,
     graph: Lane<GraphAnswer>,
+    /// One write at a time: none is asked while another is under way.
+    write: Lane<Written>,
+    /// Counts what the user asked to open, by diff or by merge, so only the newest opens.
+    opened: u64,
+    /// Which open the newest read of each lane is for, `None` for one that opens nothing new.
+    sides_open: Option<u64>,
+    conflict_open: Option<u64>,
 }
 
 impl Default for ScmReads {
@@ -412,7 +502,24 @@ impl ScmReads {
             conflict: Lane::new(CONFLICT_READ),
             files: Lane::new(FILES_READ),
             graph: Lane::new(GRAPH_READ),
+            write: Lane::new(WRITE),
+            opened: 0,
+            sides_open: None,
+            conflict_open: None,
         }
+    }
+
+    /// Counts a new open when `opens`, answering which open a read is for.
+    fn open(&mut self, opens: bool) -> Option<u64> {
+        opens.then(|| {
+            self.opened += 1;
+            self.opened
+        })
+    }
+
+    /// Whether a read for `open` may still open what it read: no open was asked since.
+    fn still_open(&self, open: Option<u64>) -> bool {
+        open.is_none_or(|open| open == self.opened)
     }
 
     #[cfg(test)]
@@ -445,6 +552,7 @@ impl ScmReads {
 
     /// Asks for both sides of what `opening` opens, as bytes.
     pub(crate) fn ask_sides(&mut self, repo: &Repo, opening: Opening) {
+        self.sides_open = self.open(!matches!(opening, Opening::Reread { .. }));
         let repo = repo.clone();
         self.sides.ask(&self.runner, move |run| {
             let read = match run {
@@ -462,6 +570,7 @@ impl ScmReads {
     /// Asks for the merge stages of the path `conflicting` names and the file on disk a
     /// resolution replaces.
     pub(crate) fn ask_conflict(&mut self, repo: &Repo, conflicting: Conflicting) {
+        self.conflict_open = self.open(matches!(conflicting, Conflicting::Open(_)));
         let repo = repo.clone();
         self.conflict.ask(&self.runner, move |run| {
             let read = match run {
@@ -530,25 +639,56 @@ impl ScmReads {
         self.status.landed()
     }
 
+    /// The sides asked for last, once they landed, unless what they open is no longer the newest
+    /// open asked.
     pub(crate) fn landed_sides(&mut self) -> Option<SidesAnswer> {
-        self.sides.landed()
+        let landed = self.sides.landed()?;
+        self.still_open(self.sides_open).then_some(landed)
     }
 
+    /// The conflict asked for last, once it landed, unless what it opens is no longer the newest
+    /// open asked.
     pub(crate) fn landed_conflict(&mut self) -> Option<ConflictAnswer> {
-        self.conflict.landed()
+        let landed = self.conflict.landed()?;
+        self.still_open(self.conflict_open).then_some(landed)
     }
 
     pub(crate) fn landed_files(&mut self) -> Option<FilesAnswer> {
         self.files.landed()
     }
 
-    /// Whether a read owes an answer.
+    /// Asks for `write` to be done in `repo`, unless another write is still under way. Answers
+    /// whether it asked.
+    pub(crate) fn ask_write(&mut self, repo: &Repo, write: Write) -> bool {
+        if self.write.pending {
+            return false;
+        }
+        let repo = repo.clone();
+        self.write.ask(&self.runner, move |run| match run {
+            Run::Until(_) => write.run(&repo, None),
+            Run::Unstarted(error) => write.run(&repo, Some(error)),
+        });
+        true
+    }
+
+    /// The write asked for last, once it is done.
+    pub(crate) fn landed_write(&mut self) -> Option<Written> {
+        self.write.landed()
+    }
+
+    /// Whether a write is under way.
+    pub(crate) fn is_writing(&self) -> bool {
+        self.write.pending
+    }
+
+    /// Whether a read or a write owes an answer.
     pub(crate) fn is_pending(&self) -> bool {
         self.status.pending
             || self.sides.pending
             || self.conflict.pending
             || self.files.pending
             || self.graph.pending
+            || self.write.pending
     }
 
     /// Whether a read of the commit graph owes an answer.
@@ -568,6 +708,7 @@ impl ScmReads {
         self.conflict.cancel();
         self.files.cancel();
         self.graph.cancel();
+        self.write.cancel();
     }
 
     /// Runs the oldest read asked on the calling thread, as its thread would.

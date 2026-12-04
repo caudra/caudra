@@ -78,7 +78,7 @@ use scm::media::MediaJob;
 use scm::remote::{RemoteOp, RemoteOps};
 use scm::repo::{BlobSides, Change, Commit, CommitPath, HunkEdit};
 use scm::syntax_diffs::SyntaxDiffs;
-use scm::{Conflicting, MIN_SECTION_ROWS, Opening, Scm, Section};
+use scm::{Conflicting, MIN_SECTION_ROWS, Opening, Scm, Section, Write, Written};
 use scroll::{Scrollbar, ScrollbarMouse};
 use search::Search;
 use view::{Control, TabHit, TabPart, Toggle};
@@ -127,6 +127,8 @@ const LISTING_INCOMPLETE: &str =
     "Remote file listing is incomplete; keeping previously loaded entries";
 const MAX_REMOTE_READS: usize = 8;
 const LOCAL_REMOTE_OPS: &str = "Fetch, pull and push need a repository on this machine";
+const WRITING: &str = "Writing the change";
+const STILL_WRITING: &str = "Still writing the last change. Try again once it is done";
 const LOCAL_GRAPH_SOURCE: &str = "Only a repository on this machine can switch the graph's history";
 /// Where a workspace session files the tabs it synthesises from the repository,
 /// which name no path the workspace itself would serve.
@@ -1333,7 +1335,43 @@ impl Workbench {
         let filed = self.land_files();
         let opened = self.land_sides();
         let conflicted = self.land_conflict();
-        listed || graphed || filed || opened || conflicted
+        let written = self.land_write();
+        listed || graphed || filed || opened || conflicted || written
+    }
+
+    /// Asks for `write`, saying it is under way unless it landed at once. Refused with a word while
+    /// another write is still under way, so a repeated key writes nothing twice.
+    pub(crate) fn ask_write(&mut self, write: Write) {
+        if !self.scm.ask_write(write) {
+            if self.scm.is_writing() {
+                self.flash = Some(STILL_WRITING.to_owned());
+            }
+            return;
+        }
+        if !self.land_write() {
+            self.flash = Some(WRITING.to_owned());
+        }
+    }
+
+    /// Follows up the write that landed, if one did.
+    fn land_write(&mut self) -> bool {
+        let Some(written) = self.scm.landed_write() else {
+            return false;
+        };
+        match written {
+            Written::Hunk {
+                edit,
+                shown,
+                near,
+                result,
+            } => self.land_hunk(&edit, shown, near, result),
+            Written::Resolve {
+                tab,
+                relative,
+                result,
+            } => self.land_resolution(&tab, &relative, result),
+        }
+        true
     }
 
     /// Opens what a commit or range changed once its read landed, and draws again a commit's
