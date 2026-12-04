@@ -14,6 +14,7 @@ export function GoTo({ labels, go, close }: { labels: readonly string[]; go: (in
   const shown = Math.min(highlight, ranked.length - 1)
   const onKeyDown = (event: KeyboardEvent) => {
     event.stopPropagation()
+    if (event.nativeEvent.isComposing) return
     const by = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0
     if (by !== 0) setHighlight(Math.max(0, Math.min(ranked.length - 1, shown + by)))
     else if (event.key === "Enter" && shown >= 0) go(ranked[shown]!)

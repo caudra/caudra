@@ -5,6 +5,7 @@ import type { Fields } from "@/drawing/restore"
 import type { Slide } from "@/drawing/slides"
 import type { PictureOptions } from "../drawing-render"
 import { OVERVIEW, slideTitle } from "../drawing-words"
+import { useFocusInside } from "./focus"
 import { NearSlide, SlideImage, type Turn } from "./picture"
 
 /** The columns of the overview's grid as the page lays it out, 1 where it lays out none. */
@@ -14,7 +15,7 @@ export function overviewColumns(grid: HTMLElement | null): number {
 }
 
 /** Every slide of the deck as a grid of pictures, each with its number and title, `selected` marked,
- * which keys move and Enter opens, and a click opens the slide clicked. Pictures draw as they come
+ * which keys move and Enter opens, holding the focus while open, and a click opens the slide clicked. Pictures draw as they come
  * near the grid's visible part, one at a time through `turn`. */
 export function Overview({
   hash,
@@ -36,6 +37,7 @@ export function Overview({
   open: (index: number) => void
 }) {
   const [view, setView] = useState<HTMLElement | null>(null)
+  useFocusInside(view)
   useEffect(() => {
     grid.current = view
   }, [view])
@@ -45,8 +47,9 @@ export function Overview({
   return (
     <nav
       ref={setView}
+      tabIndex={-1}
       aria-label={OVERVIEW}
-      className="absolute inset-0 z-10 grid auto-rows-min grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] gap-3 overflow-y-auto bg-black p-4"
+      className="absolute inset-0 z-10 grid auto-rows-min grid-cols-[repeat(auto-fill,minmax(12rem,1fr))] gap-3 overflow-y-auto bg-black p-4 outline-none"
       data-testid="slide-overview"
     >
       <NearRoot.Provider value={view}>

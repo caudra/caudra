@@ -1,12 +1,16 @@
+import { useState } from "react"
 import { XIcon } from "lucide-react"
 
 import { CLOSE, PRESENT_GESTURES, PRESENT_KEYS, PRESENT_KEYS_TITLE } from "../drawing-words"
+import { useFocusInside } from "./focus"
 
-/** Present's keys and gestures. A click anywhere closes it. */
+/** Present's keys and gestures, which hold the focus while open. A click anywhere closes it. */
 export function KeyHelp({ close }: { close: () => void }) {
+  const [shown, setShown] = useState<HTMLElement | null>(null)
+  useFocusInside(shown)
   return (
     <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/60 p-4" onClick={close}>
-      <section role="dialog" aria-label={PRESENT_KEYS_TITLE} className="flex max-h-full w-full max-w-md flex-col gap-3 overflow-y-auto rounded-lg border bg-popover p-4 text-sm text-popover-foreground shadow-lg" data-testid="present-keys">
+      <section ref={setShown} tabIndex={-1} role="dialog" aria-label={PRESENT_KEYS_TITLE} className="flex outline-none max-h-full w-full max-w-md flex-col gap-3 overflow-y-auto rounded-lg border bg-popover p-4 text-sm text-popover-foreground shadow-lg" data-testid="present-keys">
         <header className="flex items-center justify-between">
           <h2 className="font-medium">{PRESENT_KEYS_TITLE}</h2>
           <button type="button" className="media-action" onClick={close} aria-label={CLOSE} title={CLOSE}>

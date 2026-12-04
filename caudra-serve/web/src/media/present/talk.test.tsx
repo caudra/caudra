@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { resetShownDrawings } from "#web/test/excalidraw"
 import { deckOf, DrawingPresent, type Talk } from "../drawing-present"
-import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, KEEP_INK, PRESENTER, SAVE_NOTES, stepMarker, stepPosition, STYLUS_DRAWS } from "../drawing-words"
+import { AUDIENCE_BLOCKED, EDIT_NOTES, END_OF_DECK, GO_TO_SLIDE, KEEP_INK, PRESENTER, SAVE_NOTES, SLIDES, STEP_SCRUBBER, stepMarker, stepPosition, STYLUS_DRAWS } from "../drawing-words"
 import { images } from "../image-store"
 import { NOTES_FONT_KEY, type DeckChange } from "./notes"
 import type { Stroke } from "./ink"
@@ -339,4 +339,59 @@ test("Keep on slide puts the slide's ink into its frame through changeDeck and t
   await show({})
   await press("d")
   expect(button(KEEP_INK)).toBeUndefined()
+})
+
+async function pressOn(target: Element, key: string, init: KeyboardEventInit = {}) {
+  await act(async () => {
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }))
+  })
+}
+
+test("a clicker's Page Down moves the talk while the step slider or the minutes field has focus, and digits still type the minutes", async () => {
+  await show({ talk: talkAs("presenter") })
+  const slider = document.querySelector(`input[aria-label="${STEP_SCRUBBER}"]`)!
+  await pressOn(slider, "PageDown")
+  expect(segments()).toEqual(["past", "current", "future"])
+  const minutes = document.querySelector('input[type="number"]')!
+  await pressOn(minutes, "PageDown")
+  expect(segments()).toEqual(["past", "past", "current"])
+  const typed = new KeyboardEvent("keydown", { key: "5", bubbles: true, cancelable: true })
+  await act(async () => void minutes.dispatchEvent(typed))
+  expect([typed.defaultPrevented, testId("slide-caption")!.textContent]).toEqual([false, "1 / 2 1"])
+})
+
+test("Space presses a button that has focus, and a button a pointer clicked lets the focus go", async () => {
+  await show({})
+  const strip = button(SLIDES)!
+  strip.focus()
+  const space = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true })
+  await act(async () => void strip.dispatchEvent(space))
+  expect([space.defaultPrevented, testId("slide-step")!.textContent]).toEqual([false, stepPosition(0, 2)])
+  await act(async () => void strip.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 })))
+  expect(document.activeElement).not.toBe(strip)
+})
+
+test("the key help and the overview take the focus while open and give it back once closed", async () => {
+  await show({})
+  const strip = button(SLIDES)!
+  strip.focus()
+  await press("?")
+  expect(document.activeElement).toBe(testId("present-keys"))
+  await press("Escape")
+  expect(document.activeElement).toBe(strip)
+  await press("o")
+  expect(document.activeElement).toBe(testId("slide-overview"))
+  await press("Escape")
+  expect(document.activeElement).toBe(strip)
+})
+
+test("Enter that ends a composition in the go-to box goes nowhere, and Escape that ends one leaves the box open", async () => {
+  await show({})
+  await press("g")
+  const box = document.querySelector(`input[aria-label="${GO_TO_SLIDE}"]`)!
+  await pressOn(box, "Enter", { isComposing: true })
+  await pressOn(box, "Escape", { isComposing: true })
+  expect(testId("slide-go-to")).not.toBeNull()
+  await pressOn(box, "Enter")
+  expect(testId("slide-go-to")).toBeNull()
 })

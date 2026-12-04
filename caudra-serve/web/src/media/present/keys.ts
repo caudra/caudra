@@ -26,7 +26,7 @@ export type Command =
   | "clear-ink"
   | Digit
 
-export type KeyPress = Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "metaKey" | "altKey">
+export type KeyPress = Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "metaKey" | "altKey"> & Partial<Pick<KeyboardEvent, "code">>
 
 const PLAIN: Readonly<Record<string, Command>> = {
   ArrowRight: "next-step",
@@ -65,6 +65,22 @@ const SHIFTED: Readonly<Record<string, Command>> = {
 const CONTROL: Readonly<Record<string, Command>> = { z: "undo", y: "redo" }
 const CONTROL_SHIFTED: Readonly<Record<string, Command>> = { Z: "redo", z: "redo" }
 const ANY_SHIFT: Readonly<Record<string, Command>> = { "?": "help", ...Object.fromEntries(DIGITS.map((digit) => [digit, digit])) }
+/** Where a key types text. Sliders are left out, so a clicker's keys move the talk while one has focus. */
+const TEXT_ENTRY = [
+  "textarea",
+  "select",
+  "[contenteditable]:not([contenteditable='false'])",
+  "input:not([type])",
+  ...["text", "search", "number", "email", "url", "tel", "password"].map((type) => `input[type='${type}']`),
+].join(", ")
+const MULTILINE = "textarea, [contenteditable]"
+const CLICKER_KEYS: ReadonlySet<string> = new Set(["PageUp", "PageDown"])
+const CONTROL_ELEMENT = "button, [role='button'], a[href], summary"
+const ACTIVATING_KEYS: ReadonlySet<string> = new Set([" ", "Enter"])
+const LATIN_LETTER = /^[a-z]$/i
+/** The `code` of a letter key, which names the key a US layout puts that letter on. */
+const LETTER_CODE = /^Key([A-Z])$/
+const ASCII_END = 0x7f
 const OVERVIEW_MOVES: Partial<Record<Command, { across: number; down: number }>> = {
   "next-step": { across: 1, down: 0 },
   "previous-step": { across: -1, down: 0 },
@@ -76,8 +92,36 @@ const OVERVIEW_MOVES: Partial<Record<Command, { across: number; down: number }>>
  * Ctrl or Meta but undo and redo while `inking`. */
 export function commandOf(press: KeyPress, inking = false): Command | null {
   if (press.altKey) return null
-  if (press.ctrlKey || press.metaKey) return inking ? ((press.shiftKey ? CONTROL_SHIFTED : CONTROL)[press.key] ?? null) : null
-  return ANY_SHIFT[press.key] ?? (press.shiftKey ? SHIFTED : PLAIN)[press.key] ?? null
+  const key = keyOf(press)
+  if (press.ctrlKey || press.metaKey) return inking ? ((press.shiftKey ? CONTROL_SHIFTED : CONTROL)[key] ?? null) : null
+  return ANY_SHIFT[key] ?? (press.shiftKey ? SHIFTED : PLAIN)[key] ?? null
+}
+
+/** The key `press` names, a letter in the case Shift gives it whatever Caps Lock says, and on a
+ * layout that types no Latin letters, the letter a US layout puts on the key. */
+function keyOf({ key, code, shiftKey }: KeyPress): string {
+  const letter = LATIN_LETTER.test(key) ? key : key.length === 1 && key.charCodeAt(0) > ASCII_END ? LETTER_CODE.exec(code ?? "")?.[1] : undefined
+  if (letter === undefined) return key
+  return shiftKey ? letter.toUpperCase() : letter.toLowerCase()
+}
+
+/** Whether `key` pressed in `target` edits the text there rather than moving the talk: any key in a
+ * text field but Page Up and Page Down, which a clicker sends and a field of one line has no use for. */
+export function typesText(target: Element | null, key: string): boolean {
+  const field = target?.closest(TEXT_ENTRY)
+  return field != null && (field.matches(MULTILINE) || !CLICKER_KEYS.has(key))
+}
+
+/** Whether `key` pressed on `target` activates the control there, as Space and Enter do on a button. */
+export function activatesControl(target: Element | null, key: string): boolean {
+  return ACTIVATING_KEYS.has(key) && target?.closest(CONTROL_ELEMENT) != null
+}
+
+/** Takes focus off a control a pointer clicked, `detail` clicks in a row, so Space and Enter go on
+ * moving the talk rather than pressing it again. A click a key made, whose `detail` is 0, keeps it. */
+export function releaseClicked(target: EventTarget | null, detail: number) {
+  const control = detail > 0 && target instanceof Element ? target.closest(CONTROL_ELEMENT) : null
+  if (control instanceof HTMLElement) control.blur()
 }
 
 export function isDigit(command: Command): command is Digit {

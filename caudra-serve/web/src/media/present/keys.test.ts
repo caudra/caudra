@@ -40,6 +40,11 @@ test.each<[KeyPress, Command | null]>([
   [press("Z", SHIFT), "redo"],
   [press("c"), "clear-ink"],
   [press("z", { ctrlKey: true }), null],
+  [press("F"), "fullscreen"],
+  [press("z", SHIFT), "redo"],
+  [press("а", { code: "KeyF" }), "fullscreen"],
+  [press("Я", { code: "KeyZ", shiftKey: true }), "redo"],
+  [press("u", { code: "KeyF" }), null],
 ])("%o gives %p", (pressed, command) => {
   expect(commandOf(pressed)).toBe(command)
 })

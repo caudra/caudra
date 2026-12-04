@@ -43,7 +43,7 @@ import { KeyHelp } from "./present/help"
 import { fileWithInk } from "./present/ink"
 import { InkLayer } from "./present/ink-layer"
 import { InkBar, useInk } from "./present/ink-tools"
-import { commandOf, isDigit, overviewMove, typedNumber, type Command } from "./present/keys"
+import { activatesControl, commandOf, isDigit, overviewMove, releaseClicked, typedNumber, typesText, type Command } from "./present/keys"
 import { LaserDot } from "./present/laser"
 import type { PresentRole } from "./present/link"
 import { FIRST, jumpTo, locate, nextStep, placed, previousStep, slideAway, type Place, type Position } from "./present/navigation"
@@ -70,7 +70,6 @@ export const PLACE_WRITE_MS = 250
 const MAX_TYPED = String(MAX_SLIDE_NUMBER).length
 /** An open menu, whose keys move between its items rather than between slides. */
 const MENU = '[role="menu"]'
-const TYPING = "input, textarea, select, [contenteditable]"
 const MODIFIER_KEYS: ReadonlySet<string> = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"])
 const LAYER = "absolute inset-0 flex items-center justify-center"
 const AT_START: Place = { ...FIRST, id: null }
@@ -379,12 +378,12 @@ export function DrawingPresent({
 
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     const target = event.target instanceof Element ? event.target : null
-    if (target?.closest(MENU)) return
+    if (event.isComposing || target?.closest(MENU)) return
     const consume = () => {
       event.preventDefault()
       event.stopPropagation()
     }
-    const typing = target?.closest(TYPING)
+    const typing = typesText(target, event.key)
     if (role === "audience") {
       const pressed = commandOf(event)
       if (pressed === "fullscreen") {
@@ -404,7 +403,7 @@ export function DrawingPresent({
       setLayer(null)
       return consume()
     }
-    if (typing) return
+    if (typing || activatesControl(target, event.key)) return
     const pressed = commandOf(event, ink.pen.active)
     if (pressed === null) return
     if (help) {
@@ -438,7 +437,7 @@ export function DrawingPresent({
   const heardStroke = heardLive?.slide === slide.id ? heardLive.stroke : null
   const inkLayer = audienceView ? <InkLayer strokes={heard} live={heardStroke} aspect={aspect} theme={theme} /> : <InkLayer strokes={ink.page.strokes} aspect={aspect} theme={theme} pen={ink.pen} />
   return createPortal(
-    <div role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white select-none" data-testid="drawing-present" data-role={role ?? undefined}>
+    <div role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white select-none" data-testid="drawing-present" data-role={role ?? undefined} onClick={(event) => releaseClicked(event.target, event.detail)}>
       {!(audienceView && fullscreen) && (
         <div className="flex shrink-0 items-center gap-1 p-1">
           <button type="button" className="media-action text-white" onClick={leave} aria-label={LEAVE_PRESENTING} title={LEAVE_PRESENTING}>
