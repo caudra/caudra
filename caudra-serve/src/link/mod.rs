@@ -59,7 +59,7 @@ use caudra_link::control::{
     QuotaWindowReading, StatusActivity, StatusShell, StatusSubagent,
 };
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::invitation::{INVITATION_TTL, Invitations};
+use caudra_link::invitation::Invitations;
 use caudra_link::todos::TodoSummary;
 use caudra_link::transport::{Frames, VerifiedLocalFrames};
 use caudra_link::{
@@ -145,7 +145,7 @@ pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
-use registry::{NodeRecord, NodeRegistry, node_id};
+use registry::{Grant, NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
 #[cfg(test)]
 pub(crate) use vault_quota::NodeDeadlines;
@@ -231,7 +231,7 @@ struct Pairing {
     registry: NodeRegistry,
     /// Held by each redemption, on a blocking thread, while it saves the
     /// node it trusts, so a worker that wants it awaits it instead.
-    invitations: AsyncMutex<Invitations>,
+    invitations: AsyncMutex<Invitations<Grant>>,
 }
 
 impl Pairing {
@@ -302,7 +302,9 @@ impl HubAuthenticator for Trust {
                 pairing
                     .invitations
                     .blocking_lock()
-                    .redeem(&locator, now, || pairing.registry.trust(&peer, now_ms()))
+                    .redeem(&locator, now, |grant| {
+                        pairing.registry.trust(&peer, now_ms(), grant)
+                    })
             })
             .await??;
             tracing::info!(node = %record.id, "paired a node");
@@ -510,9 +512,15 @@ impl LinkHub {
         Ok(hub)
     }
 
-    /// Mints an invitation that pairs one node, once, within five minutes,
-    /// with a URL for each of `addresses` the node may dial.
-    pub(crate) async fn invite(&self, addresses: &[Url]) -> Result<NodeInvitation, LinkError> {
+    /// Mints an invitation that pairs one node, once, within `ttl`, with a
+    /// URL for each of `addresses` the node may dial, and grants that node
+    /// `grant`, noted as paired with this invitation.
+    pub(crate) async fn invite(
+        &self,
+        addresses: &[Url],
+        ttl: Duration,
+        grant: Grant,
+    ) -> Result<NodeInvitation, LinkError> {
         self.set_addresses(addresses)?;
         let addresses = self.addresses.borrow().clone();
         let first = addresses.first().ok_or(LinkError::Invitation)?;
@@ -520,11 +528,16 @@ impl LinkHub {
             Url::parse(&first.url).map_err(|_| LinkError::Invitation)?,
             self.acceptor.identity().fingerprint(),
         )?;
+        let invitation_id = invitation.locator.to_string();
+        let grant = Grant {
+            invitation_id: Some(invitation_id.clone()),
+            ..grant
+        };
         self.pairing
             .invitations
             .lock()
             .await
-            .insert(&invitation, Instant::now())?;
+            .grant(&invitation, Instant::now(), ttl, grant)?;
         let pairing_url = invitation.pairing_url();
         let (_, fragment) = pairing_url
             .split_once(FRAGMENT)
@@ -543,7 +556,8 @@ impl LinkHub {
             .collect::<Result<_, _>>()?;
         Ok(NodeInvitation {
             urls,
-            expires_at: now_ms() + duration_ms(INVITATION_TTL),
+            expires_at: now_ms() + duration_ms(ttl),
+            invitation_id,
         })
     }
 
@@ -1968,6 +1982,7 @@ fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
         last_seen: Some(record.last_seen),
         revoked_at: record.revoked_at,
         scopes: record.scopes,
+        invitation_id: record.invitation_id,
         ..linked_view(
             record.id,
             label,
@@ -2025,6 +2040,7 @@ fn linked_view(
         managed: management == Management::Managing,
         no_manage: management == Management::OptedOut,
         incompatible: false,
+        invitation_id: None,
     }
 }
 

@@ -265,7 +265,7 @@ impl HubAuthenticator for Arc<Authority> {
             self.invitations
                 .lock()
                 .unwrap()
-                .redeem(locator, Instant::now(), || {
+                .redeem(locator, Instant::now(), |_| {
                     if self.fail_persistence.load(Ordering::Acquire) {
                         return Err(LinkError::Authentication);
                     }
@@ -2285,9 +2285,9 @@ async fn local_enrollment_requires_same_identity_verified_uid_and_policy() {
 fn expired_invitations_and_failed_redemption_are_not_successful() {
     let fixture = Fixture::new();
     let now = Instant::now();
-    let mut invitations = Invitations::new();
+    let mut invitations: Invitations = Invitations::new();
     invitations.insert(&fixture.invitation, now).unwrap();
-    let failed: Result<()> = invitations.redeem(&fixture.invitation.locator, now, || {
+    let failed: Result<()> = invitations.redeem(&fixture.invitation.locator, now, |_| {
         Err(LinkError::Authentication)
     });
     assert!(failed.is_err());

@@ -11,6 +11,7 @@ use caudra_link::control::{
     Counter, Hello, Holder, InventorySession, Message, Policy, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
+use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::testing::{awaiting_close_advisory, verified_local};
 use caudra_link::transport::memory_pair;
 use caudra_link::{
@@ -32,7 +33,7 @@ use url::Url;
 use super::native::{Echo, Shown};
 use super::{FIRST_EPOCH, POLL, WAIT, WEBSOCKET_SCHEME, link_hub};
 use crate::link::channels::open_native;
-use crate::link::registry::node_id;
+use crate::link::registry::{Grant, node_id};
 use crate::link::{LINK_PATH, LinkHub, hello, now_ms};
 use crate::route::tests::loopback;
 use crate::test_server::private_dir;
@@ -70,7 +71,10 @@ impl Paired {
         let identity = NodeIdentity::load_or_create(&root).unwrap();
         let pins = HubTrust::open(&root).unwrap();
         let address = Url::parse(&format!("{WEBSOCKET_SCHEME}{HUB_ADDRESS}{LINK_PATH}")).unwrap();
-        let invited = hub.invite(&[address]).await.unwrap();
+        let invited = hub
+            .invite(&[address], INVITATION_TTL, Grant::default())
+            .await
+            .unwrap();
         let invitation = Invitation::parse(&invited.urls[0]).unwrap();
         let (node_frames, hub_frames) = memory_pair();
         let (node_session, hub_session) = futures_util::try_join!(

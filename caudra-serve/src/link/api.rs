@@ -7,18 +7,22 @@ use std::collections::BTreeSet;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
-use caudra_link::control::{Policy, ProcessKind};
+use caudra_link::control::{NodeLabel, Policy, ProcessKind};
+use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{LinkError, Session};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::{Url, form_urlencoded};
 
+use super::registry::Grant;
 #[cfg(test)]
 use super::registry::node_id;
 use super::{
@@ -59,14 +63,56 @@ pub(crate) const REVOKED_NODE: &str =
 const NO_INVITATION: &str = "The server could not mint an invitation; see the server's log\n";
 const NO_REGISTRY: &str = "The server could not read its paired nodes; see the server's log\n";
 const NO_CHANGE: &str = "Send a label, scopes, or both\n";
+const BAD_TERMS: &str = "Send no body, or a JSON object with any of scopes, label, and ttl_secs";
+const MIN_INVITATION_SECS: u64 = 1;
 
-/// An invitation that pairs one node within five minutes: one URL for each
-/// address the node may dial, all for the same single use.
+/// An invitation that pairs one node within five minutes, or the time it
+/// was asked for: one URL for each address the node may dial, all for the
+/// same single use.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct NodeInvitation {
     pub urls: Vec<String>,
     /// UTC milliseconds.
     pub expires_at: u64,
+    /// What `GET /api/nodes` lists the node that pairs with it under. Not
+    /// a secret: it pairs nothing alone.
+    #[serde(default)]
+    pub invitation_id: String,
+}
+
+/// What `POST /api/nodes/invitations` may ask of the invitation, each part
+/// optional: the scopes the node gets instead of all of them, what the hub
+/// lists it as, and how many seconds it stays valid, at most five minutes.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvitationTerms {
+    scopes: Option<BTreeSet<Scope>>,
+    label: Option<NodeLabel>,
+    ttl_secs: Option<u64>,
+}
+
+impl InvitationTerms {
+    /// The terms `body` asks for, the defaults when it is empty.
+    fn read(body: &[u8]) -> serde_json::Result<Self> {
+        if body.trim_ascii().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_slice(body)
+    }
+
+    fn ttl(&self) -> Duration {
+        self.ttl_secs.map_or(INVITATION_TTL, |ttl| {
+            Duration::from_secs(ttl.clamp(MIN_INVITATION_SECS, INVITATION_TTL.as_secs()))
+        })
+    }
+
+    fn grant(self) -> Grant {
+        Grant {
+            invitation_id: None,
+            scopes: self.scopes.unwrap_or_else(Scope::all),
+            label: self.label.map(String::from),
+        }
+    }
 }
 
 /// The invitation, and for a browser, the interface of each URL and its QR
@@ -98,6 +144,11 @@ pub(crate) struct NodeView {
     pub created_at: Option<u64>,
     pub last_seen: Option<u64>,
     pub revoked_at: Option<u64>,
+    /// The invitation the node last paired with, as its mint answered it;
+    /// `None` for a process of this machine, or a node paired before the
+    /// hub noted it.
+    #[serde(default)]
+    pub invitation_id: Option<String>,
     /// The node lets this hub manage it, which a process of this machine
     /// always does.
     #[serde(default)]
@@ -207,21 +258,28 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
 
 /// `POST /api/nodes/invitations`: an invitation at each address the server
 /// answers at, the likeliest first and loopback, which pairs a node of this
-/// machine, last.
+/// machine, last. An optional JSON body asks for [`InvitationTerms`].
 async fn invite(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<Principal>,
+    body: Bytes,
 ) -> Response {
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,
+    };
+    let terms = match InvitationTerms::read(&body) {
+        Ok(terms) => terms,
+        Err(error) => {
+            return (StatusCode::BAD_REQUEST, format!("{BAD_TERMS}: {error}\n")).into_response();
+        }
     };
     let (interfaces, addresses): (Vec<PairInterface>, Vec<Url>) = state
         .pair_interfaces
         .iter()
         .filter_map(|interface| Some((interface.clone(), dial_url(interface.address)?)))
         .unzip();
-    let invitation = match links.invite(&addresses).await {
+    let invitation = match links.invite(&addresses, terms.ttl(), terms.grant()).await {
         Ok(invitation) => invitation,
         Err(error) => {
             tracing::error!(%error, "could not mint a node invitation");

@@ -15,6 +15,7 @@ use caudra_agent::peers::{
 use caudra_config::LinkService;
 use caudra_link::control::{Counter, Hello, Holder, LOCAL_CONTROL_SERVICE, Policy, ProcessKind};
 use caudra_link::identity::random_id;
+use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::UnixTransport;
 use caudra_link::{
     ChannelKind, CloseCode, Invitation, Link, LinkError, LinkOptions, NodeIdentity, OpenHeader,
@@ -46,7 +47,7 @@ use crate::link::channels::{HostedSessions, Served, open_native, serve_control};
 use crate::link::dial::{self, Hub, LinkStore};
 use crate::link::headless::{LinkedProcess, NodeParts};
 use crate::link::moves::{Holding, Moves, Releases};
-use crate::link::registry::node_id;
+use crate::link::registry::{Grant, node_id};
 use crate::link::{LINK_PATH, LinkHub, hello};
 use crate::node::{NODES_PREFIX, SELF_NODE};
 use crate::projects::PROJECTS_PATH;
@@ -437,7 +438,13 @@ async fn a_hub_that_does_not_share_the_state_cannot_move_a_session() {
         listener.local_addr().unwrap()
     ))
     .unwrap();
-    let invitation = Invitation::parse(&hub.invite(&[address]).await.unwrap().urls[0]).unwrap();
+    let invitation = Invitation::parse(
+        &hub.invite(&[address], INVITATION_TTL, Grant::default())
+            .await
+            .unwrap()
+            .urls[0],
+    )
+    .unwrap();
     let node_state = private_dir();
     let store = LinkStore::open(node_state.path()).unwrap();
     let (pin, accepted_pairing) =

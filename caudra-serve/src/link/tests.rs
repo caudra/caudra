@@ -20,6 +20,7 @@ use caudra_link::control::{
     Policy, ProcessKind,
 };
 use caudra_link::identity::{Locator, random_id};
+use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::todos::{TodoState, TodoSummary};
 use caudra_link::transport::{Frames, WebSocketTransport, memory_pair};
 use caudra_link::{
@@ -65,7 +66,7 @@ use super::headless::NodePolicy;
 use super::linked::{SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::lists::Watched;
 use super::moves::{Moves, Releases};
-use super::registry::node_id;
+use super::registry::{Grant, node_id};
 use super::{
     Announced, LINK_PATH, LinkHub, Linked as LinkedNode, NodeKind, hello, now_ms, parse_state,
     punchable, round_targets,
@@ -186,6 +187,13 @@ const REVOKED_AT_FIELD: &str = "revoked_at";
 const WORKTREES_FIELD: &str = "worktrees";
 const TICKET_FIELD: &str = "ticket";
 const LABEL_FIELD: &str = "label";
+const SCOPES_FIELD: &str = "scopes";
+const INVITATION_ID_FIELD: &str = "invitation_id";
+const EXPIRES_AT_FIELD: &str = "expires_at";
+const TTL_FIELD: &str = "ttl_secs";
+const MANAGE_FIELD: &str = "manage";
+const GRANTED_LABEL: &str = "vm-0042";
+const UNKNOWN_SCOPE: &str = "everything";
 const CURRENT_FIELD: &str = "current";
 const LOCAL_KIND: &str = "local";
 const HEADLESS_KIND: &str = "headless";
@@ -1508,6 +1516,83 @@ fn invitation_pairs_one_node_once() {
     assert!(rig.node(&second.id()).is_none(), "{REUSED_INVITATION}");
 }
 
+/// The node that redeems an invitation gets the scopes and the name it was
+/// minted with, or every scope and its own name without them, and is
+/// listed under the invitation's id.
+#[test_case(None, Scope::all(), None ; "no_terms")]
+#[test_case(Some(json!({})), Scope::all(), None ; "empty_terms")]
+#[test_case(
+    Some(json!({SCOPES_FIELD: [Scope::Sessions.name(), Scope::Mail.name()], LABEL_FIELD: GRANTED_LABEL})),
+    BTreeSet::from([Scope::Sessions, Scope::Mail]),
+    Some(GRANTED_LABEL)
+    ; "narrowed_and_named"
+)]
+fn an_invitation_grants_what_it_was_minted_with(
+    terms: Option<Value>,
+    scopes: BTreeSet<Scope>,
+    label: Option<&str>,
+) {
+    let rig = Rig::start();
+    let reply = rig.send(Method::POST, INVITATIONS_PATH, terms);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let invitation: Value = serde_json::from_str(&reply.body).unwrap();
+    let node = TestNode::local(Arc::default());
+
+    let _open = node
+        .pair(invitation[URLS_FIELD][0].as_str().unwrap())
+        .unwrap();
+
+    rig.until_online(&node.id(), true);
+    let listed = rig.node(&node.id()).unwrap();
+    let listed_scopes: BTreeSet<Scope> =
+        serde_json::from_value(listed[SCOPES_FIELD].clone()).unwrap();
+    assert_eq!(listed_scopes, scopes);
+    assert!(invitation[INVITATION_ID_FIELD].is_string());
+    assert_eq!(listed[INVITATION_ID_FIELD], invitation[INVITATION_ID_FIELD]);
+    if let Some(label) = label {
+        assert_eq!(listed[LABEL_FIELD], label);
+    }
+}
+
+/// An invitation lasts the seconds asked, within one second and five
+/// minutes, and five minutes when none are.
+#[test_case(None, INVITATION_TTL ; "default")]
+#[test_case(Some(0), Duration::from_secs(1) ; "raised_to_a_second")]
+#[test_case(Some(30), Duration::from_secs(30) ; "as_asked")]
+#[test_case(Some(3_600), INVITATION_TTL ; "cut_to_five_minutes")]
+fn an_invitation_lasts_the_time_asked_within_bounds(ttl_secs: Option<u64>, lasts: Duration) {
+    let rig = Rig::start();
+    let lasts = u64::try_from(lasts.as_millis()).unwrap();
+
+    let before = now_ms();
+    let reply = rig.send(
+        Method::POST,
+        INVITATIONS_PATH,
+        Some(json!({ TTL_FIELD: ttl_secs })),
+    );
+    let after = now_ms();
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let invitation: Value = serde_json::from_str(&reply.body).unwrap();
+    let expires_at = invitation[EXPIRES_AT_FIELD].as_u64().unwrap();
+    assert!(
+        (before + lasts..=after + lasts).contains(&expires_at),
+        "{expires_at} is not {lasts} ms after {before}..={after}"
+    );
+}
+
+#[test_case(json!({SCOPES_FIELD: [Scope::Sessions.name(), UNKNOWN_SCOPE]}) ; "unknown_scope")]
+#[test_case(json!({SCOPES_FIELD: [Scope::Manage.name()]}) ; "manage_scope")]
+#[test_case(json!({LABEL_FIELD: ""}) ; "blank_label")]
+#[test_case(json!({MANAGE_FIELD: true}) ; "unknown_field")]
+fn an_invitation_asked_for_what_the_hub_cannot_grant_is_refused(terms: Value) {
+    let rig = Rig::start();
+
+    let reply = rig.send(Method::POST, INVITATIONS_PATH, Some(terms));
+
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+}
+
 #[test]
 fn revoked_node_loses_its_link_and_cannot_link_again() {
     let Linked {
@@ -2032,7 +2117,10 @@ async fn hub_pushes_addresses_only_to_nodes_with_the_feature(supports: bool) {
     let identity = NodeIdentity::generate().unwrap();
     let pins = HubTrust::open(node_state.path()).unwrap();
     let direct = Url::parse(DIRECT_ADDRESS).unwrap();
-    let invited = hub.invite(&[direct]).await.unwrap();
+    let invited = hub
+        .invite(&[direct], INVITATION_TTL, Grant::default())
+        .await
+        .unwrap();
     let invitation = Invitation::parse(&invited.urls[0]).unwrap();
     let (node_frames, hub_frames) = memory_pair();
     let (node_session, hub_session) = futures_util::try_join!(
@@ -2115,7 +2203,11 @@ async fn hub_offers_its_direct_endpoint_only_to_nodes_with_the_feature(supports:
     let identity = NodeIdentity::generate().unwrap();
     let pins = HubTrust::open(node_state.path()).unwrap();
     let invited = hub
-        .invite(&[Url::parse(DIRECT_ADDRESS).unwrap()])
+        .invite(
+            &[Url::parse(DIRECT_ADDRESS).unwrap()],
+            INVITATION_TTL,
+            Grant::default(),
+        )
         .await
         .unwrap();
     let invitation = Invitation::parse(&invited.urls[0]).unwrap();
@@ -2196,7 +2288,10 @@ async fn invitation_includes_connect_and_classifies_tailnet(_: ()) {
         .into_iter()
         .map(|url| Url::parse(url).unwrap())
         .collect();
-    let invitation = hub.invite(&direct).await.unwrap();
+    let invitation = hub
+        .invite(&direct, INVITATION_TTL, Grant::default())
+        .await
+        .unwrap();
     let connect = Invitation::parse(invitation.urls.last().unwrap()).unwrap();
     assert_eq!(connect.kind(), &AddressKind::Connect);
     assert_eq!(connect.dial_address().as_str(), CONNECT_ADDRESS);
@@ -2236,7 +2331,12 @@ fn when_a_node_was_last_linked_is_saved(stopping: bool) {
     let stop = CancellationToken::new();
     let hub = link_hub_until(&state.path().canonicalize().unwrap(), stop.clone());
     let node = NodeIdentity::generate().unwrap().public().clone();
-    let id = hub.pairing.registry.trust(&node, PAIRED_AT).unwrap().id;
+    let id = hub
+        .pairing
+        .registry
+        .trust(&node, PAIRED_AT, &Grant::default())
+        .unwrap()
+        .id;
     let last_seen = || hub.pairing.registry.list().unwrap()[0].last_seen;
     if stopping {
         stop.cancel();
@@ -2454,7 +2554,13 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
         listener.local_addr().unwrap()
     ))
     .unwrap();
-    let invitation = Invitation::parse(&hub.invite(&[address]).await.unwrap().urls[0]).unwrap();
+    let invitation = Invitation::parse(
+        &hub.invite(&[address], INVITATION_TTL, Grant::default())
+            .await
+            .unwrap()
+            .urls[0],
+    )
+    .unwrap();
     let store = LinkStore::open(node_state.path()).unwrap();
     let (pin, paired) = futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
         hub.accept(accepted(&listener).await).await
@@ -2530,8 +2636,13 @@ async fn post_handshake_pin_errors_retry_unless_storage_refuses(fail_at: usize, 
         listener.local_addr().unwrap()
     ))
     .unwrap();
-    let invitation =
-        Invitation::parse(&hub.invite(slice::from_ref(&address)).await.unwrap().urls[0]).unwrap();
+    let invitation = Invitation::parse(
+        &hub.invite(slice::from_ref(&address), INVITATION_TTL, Grant::default())
+            .await
+            .unwrap()
+            .urls[0],
+    )
+    .unwrap();
     let store = LinkStore::open(node_state.path()).unwrap();
     let (pin, paired) = futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
         hub.accept(accepted(&listener).await).await
