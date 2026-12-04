@@ -1,9 +1,17 @@
 import { boxOf, containerIdOf, isFields, kindOf, numberOf, type Box, type Fields } from "./restore"
 
 const FRAMES: ReadonlySet<string> = new Set(["frame", "magicframe"])
-/** A frame name's slide number: the digits it starts with, as in "1 Intro" or "2. Goals". */
-const NUMBERED = /^\s*(\d+)/
+/** A frame name's slide number: the digits it starts with after any `\s`, as in "1 Intro",
+ * "2. Goals" or "1.2 Details", which counts as 1, when the name ends there or goes on with
+ * whitespace or one of `.):-–—`. So a leading year numbers a slide, as in "2025 Roadmap", while
+ * "3D printing" is unnumbered. */
+const NUMBERED = /^\s*(\d+)(?:$|[\s.):\-–—])/
+/** The highest slide number: a name that starts with a higher one is unnumbered. */
+export const MAX_SLIDE_NUMBER = 9999
+/** The highest step an element may wait for: a higher one reads as none. */
+export const MAX_STEP = 99
 const TRANSITIONS = ["fade", "slide", "zoom", "none"] as const
+const BINDINGS = ["startBinding", "endBinding"] as const
 
 export type Transition = (typeof TRANSITIONS)[number]
 
@@ -15,8 +23,6 @@ export interface Slide {
   box: Box
   /** The speaker notes. */
   notes: string | null
-  /** The highest step of what the slide shows, 0 when nothing on it waits for a step. */
-  steps: number
   /** Whether Present skips the slide. */
   hidden: boolean
   transition: Transition | null
@@ -35,7 +41,6 @@ export function slidesOf(elements: readonly Fields[]): Slide[] {
     seen.add(element.id)
     if (element.isDeleted || !FRAMES.has(kindOf(element)) || typeof element.id !== "string") continue
     const name = typeof element.name === "string" ? element.name : null
-    const number = Number(name?.match(NUMBERED)?.[1] ?? Number.POSITIVE_INFINITY)
     const { notes, hidden, transition } = settingsOf(element)
     slides.push({
       slide: {
@@ -43,17 +48,22 @@ export function slidesOf(elements: readonly Fields[]): Slide[] {
         name,
         box: boxOf(element),
         notes: typeof notes === "string" ? notes : null,
-        steps: 0,
         hidden: hidden === true,
         transition: TRANSITIONS.find((known) => known === transition) ?? null,
       },
-      number,
+      number: slideNumber(name) ?? Number.POSITIVE_INFINITY,
     })
   }
-  const byId = firstById(elements)
   return slides
     .sort((a, b) => a.number - b.number || a.slide.box.top - b.slide.box.top || a.slide.box.left - b.slide.box.left)
-    .map(({ slide }) => ({ ...slide, steps: shownOnSlide(elements, slide).reduce((steps, element) => Math.max(steps, shownFrom(element, byId)), 0) }))
+    .map(({ slide }) => slide)
+}
+
+/** The slide number a frame's name starts with, or null when it starts with none. */
+export function slideNumber(name: string | null): number | null {
+  const digits = name?.match(NUMBERED)?.[1]
+  const number = digits === undefined ? null : Number(digits)
+  return number !== null && number <= MAX_SLIDE_NUMBER ? number : null
 }
 
 /** The slides Present shows: all but the hidden ones. */
@@ -61,11 +71,17 @@ export function visibleSlides(slides: readonly Slide[]): Slide[] {
   return slides.filter(({ hidden }) => !hidden)
 }
 
+/** The highest step of what `slide` shows, 0 when nothing on it waits for a step. */
+export function stepsOf(elements: readonly Fields[], slide: Slide): number {
+  const byId = firstById(elements)
+  return shownOnSlide(elements, slide).reduce((steps, element) => Math.max(steps, shownFrom(element, byId)), 0)
+}
+
 /** The step at which `element` appears: its `customData.slide.step` when that is a whole number
- * above 0, else null for an element that shows from the start. */
+ * from 1 to `MAX_STEP`, else null for an element that shows from the start. */
 export function stepOf(element: Fields): number | null {
   const { step } = settingsOf(element)
-  return typeof step === "number" && Number.isInteger(step) && step > 0 ? step : null
+  return typeof step === "number" && Number.isInteger(step) && step > 0 && step <= MAX_STEP ? step : null
 }
 
 /** The elements of `elements` that `slide` shows: its frame and every element whose area, turned by
@@ -84,13 +100,16 @@ export function shownOnSlide(elements: readonly Fields[], slide: Slide): Fields[
       .filter((element) => element.id === slide.id || element.frameId === slide.id || (!element.frameId && !element.containerId && !FRAMES.has(kindOf(element))))
       .map(({ id }) => id)
   )
-  return elements.filter((element) => !element.isDeleted && (shown.has(element.id) || (element.containerId != null && shown.has(element.containerId))))
+  return elements.filter((element) => {
+    const container = containerIdOf(element)
+    return !element.isDeleted && (shown.has(element.id) || (container !== null && shown.has(container)))
+  })
 }
 
 /** What `slide` shows once Present reaches `step`: what `shownOnSlide` shows but the elements whose
  * step comes later. An element without a step always shows, and a label shows with its container.
- * An arrow goes by its own step alone, so an arrow bound to a shape that waits for a step shows
- * from the start unless it has a step too. */
+ * An arrow without a step of its own shows with the latest of the elements its ends are bound to,
+ * so it never points at nothing. */
 export function shownAtStep(elements: readonly Fields[], slide: Slide, step: number): Fields[] {
   const byId = firstById(elements)
   return shownOnSlide(elements, slide).filter((element) => shownFrom(element, byId) <= step)
@@ -129,10 +148,23 @@ function settingsOf(element: Fields): Fields {
   return isFields(custom) && isFields(custom.slide) ? custom.slide : {}
 }
 
-/** The step from which `element` shows: its container's for a label, else its own, 0 for none. */
+/** The step from which `element` shows, 0 for none: its container's for a label, else its own, and
+ * for an arrow without one, the latest of the elements its ends are bound to. */
 function shownFrom(element: Fields, byId: ReadonlyMap<string, Fields>): number {
+  const owner = ownerOf(element, byId)
+  const own = stepOf(owner)
+  if (own !== null || kindOf(owner) !== "arrow") return own ?? 0
+  return BINDINGS.reduce((latest, key) => {
+    const binding = owner[key]
+    const bound = isFields(binding) && typeof binding.elementId === "string" ? byId.get(binding.elementId) : undefined
+    return bound === undefined || bound.isDeleted ? latest : Math.max(latest, stepOf(ownerOf(bound, byId)) ?? 0)
+  }, 0)
+}
+
+/** The element whose step `element` goes by: its container for a label, else itself. */
+function ownerOf(element: Fields, byId: ReadonlyMap<string, Fields>): Fields {
   const container = containerIdOf(element)
-  return stepOf((container !== null && byId.get(container)) || element) ?? 0
+  return (container !== null && byId.get(container)) || element
 }
 
 /** The first element holding each id, which keeps it when restore renames the rest. */

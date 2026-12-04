@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs"
 import { byteLength } from "@/composer/draft"
 import type { Fields } from "./restore"
 import { drawingFileOf, openDrawing, readOnlyReasons } from "./scene"
-import { shownAtStep, shownOnSlide, slideElements, slideFile, slidesOf, visibleSlides, type Transition } from "./slides"
+import { shownAtStep, shownOnSlide, slideElements, slideFile, slidesOf, stepsOf, visibleSlides, type Transition } from "./slides"
 
 const SIDE = 100
 /** As many shapes as one slide draws, and twice as many are too much work to draw. */
@@ -27,7 +27,9 @@ describe("shared slide cases", () => {
   for (const { name, elements, slides } of SHARED) {
     test(name, () => {
       const read = slidesOf(elements)
-      expect(read.map(({ id, notes, steps, hidden, transition }) => ({ id, notes, steps, hidden, transition }))).toEqual(slides.map(({ shown: _, ...settings }) => settings))
+      expect(read.map((slide) => ({ id: slide.id, notes: slide.notes, steps: stepsOf(elements, slide), hidden: slide.hidden, transition: slide.transition }))).toEqual(
+        slides.map(({ shown: _, ...settings }) => settings)
+      )
       for (const [index, { shown }] of slides.entries()) {
         expect(shown.map((_, step) => ids(shownAtStep(elements, read[index], step)))).toEqual(shown)
       }
@@ -38,7 +40,7 @@ describe("shared slide cases", () => {
 describe("slidesOf", () => {
   test("a slide keeps its frame's name and area", () => {
     expect(slidesOf([frame("f", "1 Intro", 10, 20)])).toEqual([
-      { id: "f", name: "1 Intro", box: { left: 10, top: 20, width: SIDE, height: SIDE, points: [] }, notes: null, steps: 0, hidden: false, transition: null },
+      { id: "f", name: "1 Intro", box: { left: 10, top: 20, width: SIDE, height: SIDE, points: [] }, notes: null, hidden: false, transition: null },
     ])
   })
 
@@ -115,7 +117,7 @@ describe("slideFile", () => {
       files: { late: { id: "late" } },
     }
     const [deck] = slidesOf(file.elements)
-    expect(deck.steps).toBe(2)
+    expect(stepsOf(file.elements, deck)).toBe(2)
     const first = JSON.parse(slideFile(file, deck, 1))
     expect(ids(first.elements)).toEqual(["f", "now"])
     expect(first.files).toEqual({})

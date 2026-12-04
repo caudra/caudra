@@ -1,6 +1,7 @@
 //! A drawing as a compact list for the model: what each element is, where it is, its text, its
-//! colors and what each arrow connects. Every string from the file is capped and stays a JSON
-//! string value, quoted again where it is joined into `connects`, so it reads as data.
+//! colors and what each arrow connects. Every string from the file stays a JSON string value,
+//! quoted again where it is joined into `connects`, so it reads as data, and all but a slide's
+//! notes, which a write already bounds, are capped.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -115,7 +116,8 @@ pub struct Summary {
     pub frame: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
-    /// Its slide settings: a frame's `notes`, `hidden` and `transition`, and any element's `step`.
+    /// Its slide settings: a frame's `notes`, whole as written, `hidden` and `transition`, and any
+    /// element's `step`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slide: Option<Settings>,
 }
@@ -188,12 +190,7 @@ fn summary(element: &Element, elements: &Elements) -> Summary {
             .filter_map(|group| group.as_str())
             .map(capped)
             .collect(),
-        slide: Some(Settings::of(element))
-            .filter(|settings| *settings != Settings::default())
-            .map(|settings| Settings {
-                notes: settings.notes.as_deref().map(capped),
-                ..settings
-            }),
+        slide: Some(Settings::of(element)).filter(|settings| *settings != Settings::default()),
     }
 }
 

@@ -42,39 +42,86 @@
     ]
   },
   {
-    "name": "steps hold elements back until Present reaches them, labels follow their containers, and settings of the wrong kind read as none",
+    "name": "steps hold elements back until Present reaches them, labels follow their containers, an unbound arrow goes by its own step, and settings of the wrong kind or past the highest step read as none",
     "elements": [
-      { "id": "a", "type": "rectangle", "x": 100, "y": 100, "width": 200, "height": 100, "frameId": "f", "customData": { "slide": { "step": 1 } } },
+      { "id": "a", "type": "rectangle", "x": 100, "y": 100, "width": 200, "height": 100, "frameId": "f", "customData": {"slide": {"step": 1}} },
       { "id": "la", "type": "text", "x": 110, "y": 110, "width": 50, "height": 20, "containerId": "a" },
-      { "id": "b", "type": "rectangle", "x": 600, "y": 100, "width": 200, "height": 100, "frameId": "f", "customData": { "slide": { "step": 3 } } },
-      { "id": "lb", "type": "text", "x": 610, "y": 110, "width": 50, "height": 20, "containerId": "b", "customData": { "slide": { "step": 1 } } },
+      { "id": "b", "type": "rectangle", "x": 600, "y": 100, "width": 200, "height": 100, "frameId": "f", "customData": {"slide": {"step": 3}} },
+      { "id": "lb", "type": "text", "x": 610, "y": 110, "width": 50, "height": 20, "containerId": "b", "customData": {"slide": {"step": 1}} },
       { "id": "ab", "type": "arrow", "x": 300, "y": 150, "width": 300, "height": 0, "points": [[0, 0], [300, 0]], "frameId": "f" },
-      { "id": "c", "type": "ellipse", "x": 100, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": { "slide": { "step": 1.5 } } },
-      { "id": "d", "type": "rectangle", "x": 400, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": { "slide": { "step": "2" } } },
-      { "id": "e", "type": "rectangle", "x": 700, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": { "slide": { "step": -1 } } },
-      { "id": "g", "type": "text", "x": 100, "y": 800, "width": 100, "height": 20, "frameId": "f", "customData": { "slide": { "step": 2 } } },
-      { "id": "f", "type": "frame", "name": "1 Steps", "x": 0, "y": 0, "width": 1920, "height": 1080, "customData": { "slide": { "notes": "Hello [step] world", "transition": "fade" } } },
-      { "id": "h", "type": "frame", "name": "2 Backup", "x": 2200, "y": 0, "width": 1920, "height": 1080, "customData": { "slide": { "hidden": true, "notes": 5, "transition": "spin" } } },
-      { "id": "k", "type": "frame", "name": "3 Odd", "x": 4400, "y": 0, "width": 100, "height": 100, "customData": { "slide": "x" } },
-      { "id": "m", "type": "frame", "name": "4 Odder", "x": 4600, "y": 0, "width": 100, "height": 100, "customData": { "slide": { "hidden": "yes", "transition": "none" } } }
+      { "id": "c", "type": "ellipse", "x": 100, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": {"slide": {"step": 1.5}} },
+      { "id": "d", "type": "rectangle", "x": 400, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": {"slide": {"step": "2"}} },
+      { "id": "e", "type": "rectangle", "x": 700, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": {"slide": {"step": -1}} },
+      { "id": "g", "type": "text", "x": 100, "y": 800, "width": 100, "height": 20, "frameId": "f", "customData": {"slide": {"step": 2}} },
+      { "id": "z", "type": "rectangle", "x": 1000, "y": 500, "width": 100, "height": 100, "frameId": "f", "customData": {"slide": {"step": 100}} },
+      { "id": "f", "type": "frame", "name": "1 Steps", "x": 0, "y": 0, "width": 1920, "height": 1080, "customData": {"slide": {"notes": "Hello [step] world", "transition": "fade"}} },
+      { "id": "h", "type": "frame", "name": "2 Backup", "x": 2200, "y": 0, "width": 1920, "height": 1080, "customData": {"slide": {"hidden": true, "notes": 5, "transition": "spin"}} },
+      { "id": "k", "type": "frame", "name": "3 Odd", "x": 4400, "y": 0, "width": 100, "height": 100, "customData": {"slide": "x"} },
+      { "id": "m", "type": "frame", "name": "4 Odder", "x": 4600, "y": 0, "width": 100, "height": 100, "customData": {"slide": {"hidden": "yes", "transition": "none"}} }
     ],
     "slides": [
-      {
-        "id": "f",
-        "notes": "Hello [step] world",
-        "steps": 3,
-        "hidden": false,
-        "transition": "fade",
-        "shown": [
-          ["ab", "c", "d", "e", "f"],
-          ["a", "la", "ab", "c", "d", "e", "f"],
-          ["a", "la", "ab", "c", "d", "e", "g", "f"],
-          ["a", "la", "b", "lb", "ab", "c", "d", "e", "g", "f"]
-        ]
-      },
+      { "id": "f", "notes": "Hello [step] world", "steps": 3, "hidden": false, "transition": "fade", "shown": [["ab", "c", "d", "e", "z", "f"], ["a", "la", "ab", "c", "d", "e", "z", "f"], ["a", "la", "ab", "c", "d", "e", "g", "z", "f"], ["a", "la", "b", "lb", "ab", "c", "d", "e", "g", "z", "f"]] },
       { "id": "h", "notes": null, "steps": 0, "hidden": true, "transition": null, "shown": [["h"]] },
       { "id": "k", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["k"]] },
       { "id": "m", "notes": null, "steps": 0, "hidden": false, "transition": "none", "shown": [["m"]] }
+    ]
+  },
+  {
+    "name": "a name is numbered only by digits that end it or stand before whitespace or a separator, up to 9999, after JavaScript's whitespace; ties go top to bottom; a truthy isDeleted leaves a frame out",
+    "elements": [
+      { "id": "3d", "type": "frame", "name": "3D printing", "x": 0, "y": 0, "width": 100, "height": 100 },
+      { "id": "sub", "type": "frame", "name": "1.2 Details", "x": 200, "y": 0, "width": 100, "height": 100 },
+      { "id": "big", "type": "frame", "name": "10000 Big", "x": 400, "y": 0, "width": 100, "height": 100 },
+      { "id": "tieHigh", "type": "frame", "name": "5 High", "x": 600, "y": 0, "width": 100, "height": 100 },
+      { "id": "year", "type": "frame", "name": "2025 Roadmap", "x": 800, "y": 0, "width": 100, "height": 100 },
+      { "id": "bom", "type": "frame", "name": "\ufeff2 Marked", "x": 1000, "y": 0, "width": 100, "height": 100 },
+      { "id": "nel", "type": "frame", "name": "\u00852 Next line", "x": 1200, "y": 0, "width": 100, "height": 100 },
+      { "id": "tieLow", "type": "frame", "name": "5 Low", "x": 0, "y": 300, "width": 100, "height": 100 },
+      { "id": "deleted", "type": "frame", "name": "3 Deleted", "x": 200, "y": 300, "width": 100, "height": 100, "isDeleted": "yes" },
+      { "id": "kept", "type": "frame", "name": "Kept", "x": 400, "y": 300, "width": 100, "height": 100, "isDeleted": 0 }
+    ],
+    "slides": [
+      { "id": "sub", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["sub"]] },
+      { "id": "bom", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["bom"]] },
+      { "id": "tieHigh", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["tieHigh"]] },
+      { "id": "tieLow", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["tieLow"]] },
+      { "id": "year", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["year"]] },
+      { "id": "3d", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["3d"]] },
+      { "id": "big", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["big"]] },
+      { "id": "nel", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["nel"]] },
+      { "id": "kept", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["kept"]] }
+    ]
+  },
+  {
+    "name": "an empty frameId or containerId counts as none, and a negative size reaches back from x and y",
+    "elements": [
+      { "id": "f", "type": "frame", "name": "1", "x": 0, "y": 0, "width": 100, "height": 100 },
+      { "id": "blankFrame", "type": "rectangle", "x": 10, "y": 10, "width": 10, "height": 10, "frameId": "" },
+      { "id": "noContainer", "type": "text", "x": 20, "y": 20, "width": 5, "height": 5, "containerId": "" },
+      { "id": "negative", "type": "rectangle", "x": 150, "y": 50, "width": -80, "height": -20 },
+      { "id": "negativeAway", "type": "rectangle", "x": -10, "y": 50, "width": -50, "height": 10 }
+    ],
+    "slides": [
+      { "id": "f", "notes": null, "steps": 0, "hidden": false, "transition": null, "shown": [["f", "blankFrame", "noContainer", "negative"]] }
+    ]
+  },
+  {
+    "name": "an arrow without a step of its own shows with the latest of the live elements its ends are bound to, a label counting as its shape, and its label with it",
+    "elements": [
+      { "id": "f", "type": "frame", "name": "1 Arrows", "x": 0, "y": 0, "width": 1920, "height": 1080 },
+      { "id": "a", "type": "rectangle", "x": 100, "y": 100, "width": 200, "height": 100, "frameId": "f", "customData": {"slide": {"step": 1}} },
+      { "id": "b", "type": "rectangle", "x": 600, "y": 100, "width": 200, "height": 100, "frameId": "f", "customData": {"slide": {"step": 3}} },
+      { "id": "bl", "type": "text", "x": 610, "y": 110, "width": 50, "height": 20, "containerId": "b" },
+      { "id": "ab", "type": "arrow", "x": 300, "y": 150, "width": 300, "height": 0, "points": [[0, 0], [300, 0]], "frameId": "f", "startBinding": {"elementId": "a"}, "endBinding": {"elementId": "b"} },
+      { "id": "abl", "type": "text", "x": 400, "y": 140, "width": 50, "height": 20, "containerId": "ab" },
+      { "id": "ao", "type": "arrow", "x": 300, "y": 150, "width": 300, "height": 0, "points": [[0, 0], [300, 0]], "frameId": "f", "endBinding": {"elementId": "b"}, "customData": {"slide": {"step": 1}} },
+      { "id": "half", "type": "arrow", "x": 300, "y": 150, "width": 300, "height": 0, "points": [[0, 0], [300, 0]], "frameId": "f", "startBinding": {"elementId": "a"} },
+      { "id": "gone", "type": "rectangle", "x": 100, "y": 500, "width": 100, "height": 100, "frameId": "f", "isDeleted": true, "customData": {"slide": {"step": 2}} },
+      { "id": "toGone", "type": "arrow", "x": 300, "y": 150, "width": 300, "height": 0, "points": [[0, 0], [300, 0]], "frameId": "f", "startBinding": {"elementId": "gone"} },
+      { "id": "toLabel", "type": "arrow", "x": 300, "y": 150, "width": 300, "height": 0, "points": [[0, 0], [300, 0]], "frameId": "f", "endBinding": {"elementId": "bl"} }
+    ],
+    "slides": [
+      { "id": "f", "notes": null, "steps": 3, "hidden": false, "transition": null, "shown": [["f", "toGone"], ["f", "a", "ao", "half", "toGone"], ["f", "a", "ao", "half", "toGone"], ["f", "a", "b", "bl", "ab", "abl", "ao", "half", "toGone", "toLabel"]] }
     ]
   }
 ]

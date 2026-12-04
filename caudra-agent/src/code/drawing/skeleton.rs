@@ -204,10 +204,16 @@ pub fn expand(
     for label_id in unmeasured {
         text::redraw(elements, metrics, &label_id)?;
     }
-    for (id, skeleton) in &created {
-        if matches!(kind_of(skeleton), FRAME | MAGIC_FRAME) {
-            size_frame(elements, id, skeleton, &unbound)?;
-        }
+    let frames: Vec<&(String, &Map<String, Value>)> = created
+        .iter()
+        .filter(|(_, skeleton)| matches!(kind_of(skeleton), FRAME | MAGIC_FRAME))
+        .collect();
+    let held: HashSet<&str> = frames
+        .iter()
+        .flat_map(|&&(_, skeleton)| children_of(skeleton))
+        .collect();
+    for (id, skeleton) in frames {
+        size_frame(elements, id, skeleton, &unbound, &held)?;
     }
     Ok(unbound)
 }
@@ -720,23 +726,28 @@ fn sized(skeleton: &Map<String, Value>) -> bool {
     truthy(skeleton, "width").is_some() && truthy(skeleton, "height").is_some()
 }
 
+fn children_of(skeleton: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    skeleton
+        .get("children")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
 /// Puts the frame's children in it, with their labels and the arrows bound to them, and sizes it
 /// around them unless the skeleton gave its box. A frame given its width and height keeps them and
-/// the `x` and `y` it was given.
+/// the `x` and `y` it was given. An element some frame of the call names among its children, in
+/// `held`, stays with that frame whatever it is bound to.
 fn size_frame(
     elements: &mut Elements,
     frame_id: &str,
     skeleton: &Map<String, Value>,
     unbound: &[Unbound],
+    held: &HashSet<&str>,
 ) -> Result<(), DrawingError> {
-    let children = skeleton
-        .get("children")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str);
     let mut members = Vec::new();
-    for child_id in children {
+    for child_id in children_of(skeleton) {
         let child = elements
             .get_mut(child_id)
             .ok_or_else(|| DrawingError::UnknownId(child_id.to_owned()))?;
@@ -753,6 +764,9 @@ fn size_frame(
                 .map(|end| end.arrow.clone()),
         );
         for id in attached {
+            if held.contains(id.as_str()) {
+                continue;
+            }
             if let Some(element) = elements.get_mut(&id) {
                 element.set("frameId", Value::from(frame_id));
                 members.push(id);

@@ -18,7 +18,7 @@ use super::index::sync_invalid_indices;
 use super::measure::{Metrics, metrics};
 use super::scene::Scene;
 use super::skeleton::{self, CONTAINERS, Placed, Unbound, bounded_text, numbers, points_of};
-use super::slides::{SETTINGS, check_custom_data, check_setting, set_setting};
+use super::slides::{SETTINGS, apply_settings};
 use super::text::{self, LABEL_POSITION, Placement};
 use super::{DrawingError, MAX_ELEMENTS, MAX_SKELETONS, deck, linear};
 
@@ -157,10 +157,12 @@ impl Scene {
     /// gives the view to show, and a `delete` entry's `ids` are deleted before anything is added.
     pub fn add(&mut self, skeletons: &[Value]) -> Result<Change, DrawingError> {
         self.writable()?;
-        if skeletons.len() > MAX_SKELETONS {
-            return Err(DrawingError::TooManySkeletons {
-                count: skeletons.len(),
-            });
+        let count = skeletons
+            .iter()
+            .map(|skeleton| skeleton.as_object().map_or(1, deck::count))
+            .sum();
+        if count > MAX_SKELETONS {
+            return Err(DrawingError::TooManySkeletons { count });
         }
         let metrics = metrics()?;
         let mut camera = None;
@@ -235,10 +237,11 @@ impl Scene {
                         element.set(TEXT_FIELD, value.clone());
                         element.set("originalText", value.clone());
                     }
-                    key if SETTINGS.contains(&key) => set_setting(element.as_map_mut(), key, value),
+                    key if key == CUSTOM_DATA || SETTINGS.contains(&key) => {}
                     _ => element.set(key, value.clone()),
                 }
             }
+            apply_settings(element.as_map_mut(), props).map_err(DrawingError::Props)?;
         }
         if SIZE.iter().any(|key| props.contains_key(*key)) {
             text::fit_label(&mut elements, metrics, id)?;
@@ -358,13 +361,6 @@ fn check(
         }
     }
     numbers(props).map_err(DrawingError::Props)?;
-    for (key, value) in props
-        .iter()
-        .filter(|(key, _)| SETTINGS.contains(&key.as_str()))
-    {
-        check_custom_data(target.get(CUSTOM_DATA)).map_err(DrawingError::Props)?;
-        check_setting(target.kind(), key, value).map_err(DrawingError::Props)?;
-    }
     if target.kind() == STICKY_NOTE
         && (props.contains_key(LABEL) || SIZE.iter().any(|key| props.contains_key(*key)))
     {
@@ -566,6 +562,10 @@ mod tests {
     use test_case::test_case;
 
     use super::super::MAX_TEXT_BYTES;
+    use super::super::slides::{
+        BAD_CUSTOM_DATA, BAD_HIDDEN, BAD_SLIDE_DATA, BAD_STEP, NOT_A_FRAME, STEP_ON_A_FRAME,
+        STEP_ON_A_LABEL,
+    };
     use super::*;
 
     const GOLDEN: &str = include_str!("testdata/golden.json");
@@ -1075,18 +1075,44 @@ mod tests {
         assert_eq!(element(&scene, "r").get(CUSTOM_DATA), None);
     }
 
-    #[test_case("r", json!({ "notes": "Hi" }); "notes_on_a_shape")]
-    #[test_case("f", json!({ "hidden": "yes" }); "hidden_not_a_flag")]
-    #[test_case("r", json!({ "step": 0 }); "step_zero")]
-    fn wrong_slide_settings_are_refused(id: &str, given: Value) {
+    #[test_case(json!({ "customData": { "owner": "me" }, "step": 2 }); "custom_data_first")]
+    #[test_case(json!({ "step": 2, "customData": { "owner": "me" } }); "settings_first")]
+    fn settings_land_in_the_custom_data_given_beside_them(given: Value) {
+        let mut scene = drawing(json!([{ "type": "rectangle", "id": "r" }]));
+        scene
+            .update("r", &props(given))
+            .expect("the settings are set");
+        assert_eq!(
+            element(&scene, "r").get(CUSTOM_DATA),
+            Some(&json!({ "owner": "me", "slide": { "step": 2 } }))
+        );
+    }
+
+    #[test_case("r", json!({ "notes": "Hi" }) => format!("notes {NOT_A_FRAME}"); "notes_on_a_shape")]
+    #[test_case("f", json!({ "hidden": "yes" }) => BAD_HIDDEN.to_owned(); "hidden_not_a_flag")]
+    #[test_case("r", json!({ "step": 0 }) => BAD_STEP.to_owned(); "step_zero")]
+    #[test_case("f", json!({ "step": 1 }) => STEP_ON_A_FRAME.to_owned(); "step_on_a_frame")]
+    #[test_case("l", json!({ "step": 1 }) => STEP_ON_A_LABEL.to_owned(); "step_on_a_label")]
+    #[test_case("s", json!({ "step": 1 }) => BAD_SLIDE_DATA.to_owned(); "slide_data_not_an_object")]
+    #[test_case("r", json!({ "customData": { "slide": 3 } }) => BAD_SLIDE_DATA.to_owned(); "given_slide_data_not_an_object")]
+    #[test_case("r", json!({ "step": 1, "customData": "mine" }) => BAD_CUSTOM_DATA.to_owned(); "custom_data_not_an_object")]
+    fn wrong_slide_settings_are_refused(id: &str, given: Value) -> String {
         let mut scene = drawing(json!([
             { "type": "frame", "id": "f", "x": 0, "y": 0, "width": 160, "height": 90, "children": [] },
-            { "type": "rectangle", "id": "r" },
+            { "type": "rectangle", "id": "r", "label": { "text": "Hi" } },
+            { "type": "rectangle", "id": "s", "x": 500 },
         ]));
-        assert!(matches!(
-            scene.update(id, &props(given)),
-            Err(DrawingError::Props(_))
-        ));
+        scene
+            .elements
+            .get_mut("s")
+            .expect("s is there")
+            .set(CUSTOM_DATA, json!({ "slide": "x" }));
+        let label = element(&scene, "r").bound_text_id().expect("r has a label");
+        let id = if id == "l" { label.as_str() } else { id };
+        match scene.update(id, &props(given)).map(|_| ()) {
+            Err(DrawingError::Props(problem)) => problem,
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
