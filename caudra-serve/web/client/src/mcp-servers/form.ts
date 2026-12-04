@@ -115,7 +115,8 @@ export function movesSecrets(fields: ServerFields, target: ServerTarget): boolea
   return fields.transport === "stdio" ? !keepsCommand(fields, target) : fields.url.trim() !== (saved.url ?? "")
 }
 
-/** Whether `url` is the address the node saved, a reference included, which the form may send back as it is. */
+/** Whether `url` still reads as the address the node showed, a reference included, so a save keeps the saved one as
+ * written. */
 const keepsUrl = (fields: ServerFields, target: ServerTarget) => {
   const saved = savedOf(target)?.url
   return saved !== undefined && !hidesPart(saved) && fields.url.trim() === saved
@@ -203,7 +204,8 @@ function timeoutOf(fields: ServerFields, target: ServerTarget): number | undefin
 }
 
 /** The draft a save sends. A command left empty on an edit goes as `null`, which keeps the saved one, and the
- * summary the node shows is never sent back. A saved client secret goes as `null` to keep it, and is left out once
+ * summary the node shows is never sent back. An address left as shown goes as `null` too, since the node shows it
+ * normalized. A saved client secret goes as `null` to keep it, and is left out once
  * removed. */
 export function draftOf(fields: ServerFields, target: ServerTarget): McpDraft {
   const timeout = timeoutOf(fields, target)
@@ -224,7 +226,7 @@ export function draftOf(fields: ServerFields, target: ServerTarget): McpDraft {
     : undefined
   return {
     ...timed,
-    url: fields.url.trim(),
+    url: keepsUrl(fields, target) ? null : fields.url.trim(),
     headers: valuesOf(fields.headers),
     ...(oauth && { oauth }),
     ...(asksConsent(fields) && { allow_http: fields.allowHttp }),

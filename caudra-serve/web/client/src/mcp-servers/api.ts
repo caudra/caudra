@@ -109,13 +109,13 @@ const begunSchema = z.object({ flow: z.string(), authorize_url: z.string(), redi
 export type Begun = z.infer<typeof begunSchema>
 
 /** A server as the form sends it. A value sent as `null` keeps the saved one while the command or URL stays, and a
- * `command` of `null` keeps the saved command. `enabled` and `timeout` left out keep what is saved. */
+ * `command` or `url` of `null` keeps the saved one as written. `enabled` and `timeout` left out keep what is saved. */
 export interface McpDraft {
   enabled?: boolean
   timeout?: number
   command?: string[] | null
   environment?: Record<string, string | null>
-  url?: string
+  url?: string | null
   headers?: Record<string, string | null>
   oauth?: { client_id: string; client_secret?: string | null; callback_port?: number; callback_path?: string; callback_hostname?: string }
   allow_http?: boolean

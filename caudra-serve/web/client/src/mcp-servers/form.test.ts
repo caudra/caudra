@@ -45,12 +45,12 @@ test("a new command asks for every saved value again", () => {
   expect(draftOf({ ...fields, args: "server\n\n--stdio", environment: [{ ...fields.environment[0]!, value: "secret" }] }, edit(STDIO))).toEqual({ command: ["uvx", "server", "--stdio"], environment: { TOKEN: "secret" } })
 })
 
-test("an edit keeps saved headers, the client secret and the callback, and resets a cleared timeout", () => {
+test("an edit keeps the saved address as written, saved headers, the client secret and the callback, and resets a cleared timeout", () => {
   const fields = { ...fieldsOf(edit(HTTP)), timeout: "" }
 
   expect(draftOf(fields, edit(HTTP))).toEqual({
     timeout: DEFAULT_TIMEOUT_MS,
-    url: HTTP.url,
+    url: null,
     headers: { "X-Team": null },
     oauth: { client_id: "caudra", client_secret: null, callback_port: 8123 },
   })
@@ -78,7 +78,13 @@ test("an unchanged plain HTTP address asks for consent again and sends it", () =
   const fields = { ...fieldsOf(lan), timeout: "90" }
 
   expect(problemsOf(fields, lan, []).allowHttp).toBe(CONSENT_NEEDED)
-  expect(draftOf({ ...fields, allowHttp: true }, lan)).toMatchObject({ url: "http://mcp.lan/mcp", allow_http: true })
+  expect(draftOf({ ...fields, allowHttp: true }, lan)).toMatchObject({ url: null, allow_http: true })
+})
+
+test("an address typed anew goes as typed", () => {
+  const fields = withUrl(fieldsOf(edit(HTTP)), "https://elsewhere.example.com/mcp")
+
+  expect(draftOf(fields, edit(HTTP)).url).toBe("https://elsewhere.example.com/mcp")
 })
 
 test("an address the node refused for plain HTTP asks for consent until the address changes, which drops it", () => {
