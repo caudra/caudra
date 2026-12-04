@@ -79,6 +79,9 @@ pub struct Deck {
 pub struct SlideReport {
     /// The number the frame's name starts with.
     pub number: Option<u64>,
+    /// Where Present shows the slide, counting from 1, which `render` and `export` take in
+    /// `slides`. A hidden slide has none.
+    pub position: Option<usize>,
     pub id: String,
     /// The frame's name after its number.
     pub title: Option<String>,
@@ -99,10 +102,17 @@ impl Scene {
         let slides = slides_of(list);
         let by_id = first_by_id(list);
         let boxes = turned_boxes(list);
+        let positions = slides.iter().scan(0, |shown, slide| {
+            Some((!slide.settings.hidden).then(|| {
+                *shown += 1;
+                *shown
+            }))
+        });
         let reports = slides
             .iter()
+            .zip(positions)
             .take(MAX_LISTED_SLIDES)
-            .map(|slide| report(list, &boxes, slide, &by_id))
+            .map(|(slide, position)| report(list, &boxes, slide, position, &by_id))
             .collect::<Result<Vec<_>, _>>()?;
         let mut issues = deck_issues(list, &boxes, &slides);
         let more_issues = issues.len().saturating_sub(MAX_DECK_ISSUES);
@@ -116,12 +126,21 @@ impl Scene {
             more_issues,
         })
     }
+
+    /// How many slides Present shows, every one past what [`Self::slides`] lists counted too.
+    pub fn shown_slides(&self) -> usize {
+        slides_of(self.elements().list())
+            .iter()
+            .filter(|slide| !slide.settings.hidden)
+            .count()
+    }
 }
 
 fn report(
     list: &[Element],
     boxes: &[Bounds],
     slide: &Slide<'_>,
+    position: Option<usize>,
     by_id: &HashMap<&str, &Element>,
 ) -> Result<SlideReport, DrawingError> {
     let shown = shown_on(list, boxes, slide);
@@ -212,6 +231,7 @@ fn report(
     }
     Ok(SlideReport {
         number: slide.number,
+        position,
         id: capped(frame_id),
         title: slide.frame.str("name").and_then(title).map(capped),
         area: Area::of(slide.bounds),
@@ -481,6 +501,22 @@ mod tests {
                 .map(|slide| slide.title.as_deref())
                 .collect::<Vec<_>>(),
             [Some("Intro"), Some("Goals")]
+        );
+    }
+
+    #[test]
+    fn a_slide_names_where_present_shows_it_and_a_hidden_one_nowhere() {
+        let deck = deck(json!([
+            slide("1 Intro", 0.0, json!([title_text()])),
+            { "type": "slide", "name": "2 Backup", "x": 2200, "y": 0, "hidden": true, "elements": [title_text()] },
+            slide("3 Goals", 4400.0, json!([title_text()])),
+        ]));
+        assert_eq!(
+            deck.slides
+                .iter()
+                .map(|slide| slide.position)
+                .collect::<Vec<_>>(),
+            [Some(1), None, Some(2)]
         );
     }
 

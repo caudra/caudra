@@ -8,13 +8,13 @@
 
 ```js-fragment
 const deck = "talks/why-we-cache.excalidraw";
-const firstTwenty = await drawing.render(deck);
+const every = await drawing.render(deck);
 const before = await drawing.render(deck, { slides: [4], step: 0 });
 const dark = await drawing.render(deck, { slides: [1, 2], theme: "dark" });
-return [...firstTwenty, ...before, ...dark].map(({ number, step, path }) => `${number} step ${step}: ${path}`);
+return [...every, ...before, ...dark].map(({ number, step, path }) => `${number} step ${step}: ${path}`);
 ```
 
-Each result is `{ number, title, step, path, width, height }`, one PNG in the scratch directory, where `number` is the slide's place in the deck. A call draws at most 20 slides, so pass `slides` in batches for a longer deck. `step` draws each slide as it looks at that step, from 0, and `theme: "dark"` draws the dark theme. Call `view_image` on each `path`, fix what looks wrong, and render again.
+Each result is `{ number, title, step, path, width, height }`, one PNG in the scratch directory, where `number` is the slide's place in Present. `slides` takes those places, which `drawing.slides` lists as each slide's `position`; a hidden slide has none and never draws. A call draws at most 20 slides and refuses a longer deck without `slides`, so pass `slides` in batches for one. `step` draws each slide as it looks at that step, from 0, and `theme: "dark"` draws the dark theme. Call `view_image` on each `path`, fix what looks wrong, and render again.
 
 What to look for in each picture:
 

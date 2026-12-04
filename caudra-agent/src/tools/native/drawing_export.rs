@@ -363,10 +363,8 @@ fn destination(
 fn deck_text(path: &Path, rendering_all: bool) -> Result<String, ToolError> {
     let bytes = read_drawing(path).map_err(tool_error)?;
     if rendering_all {
-        let deck = Scene::load(&bytes)
-            .and_then(|scene| scene.slides())
-            .map_err(tool_error)?;
-        if deck.slides.iter().filter(|slide| !slide.hidden).count() > MAX_RENDERED {
+        let scene = Scene::load(&bytes).map_err(tool_error)?;
+        if scene.shown_slides() > MAX_RENDERED {
             return Err(ToolError::new(
                 ToolFailure::InvalidInput,
                 TOO_MANY_RENDERED.as_str(),
@@ -621,6 +619,8 @@ mod tests {
     use crate::types::ToolDoneEvent;
 
     const DRAWING: &str = "/project/deck.excalidraw";
+    /// As many slides as `drawing.slides` lists.
+    const LISTED_SLIDES: u32 = 100;
     const DECK: &str = "deck.excalidraw";
     const DECK_FILE: &str =
         r#"{"type": "excalidraw", "version": 2, "elements": [], "appState": {}, "files": {}}"#;
@@ -754,6 +754,29 @@ mod tests {
             panic!("{input} parsed");
         };
         assert!(error.to_string().contains(refusal), "{error}");
+    }
+
+    #[test]
+    fn rendering_every_slide_counts_shown_slides_past_the_listed_ones() {
+        let hidden = LISTED_SLIDES;
+        let frames: Vec<Value> = (1..=hidden + MAX_RENDERED as u32 + 1)
+            .map(|number| {
+                json!({
+                    "id": format!("f{number}"), "type": "frame", "name": number.to_string(),
+                    "x": number * 2000, "y": 0, "width": 1920, "height": 1080,
+                    "customData": {"slide": {"hidden": number <= hidden}},
+                })
+            })
+            .collect();
+        let folder = TempDir::new().unwrap();
+        let path = folder.path().join(DECK);
+        let deck = json!({"type": "excalidraw", "version": 2, "elements": frames, "appState": {}, "files": {}});
+        fs::write(&path, deck.to_string()).unwrap();
+
+        let refused = deck_text(&path, true).unwrap_err();
+
+        assert_eq!(refused.message, TOO_MANY_RENDERED.as_str());
+        assert!(deck_text(&path, false).is_ok());
     }
 
     #[test]
