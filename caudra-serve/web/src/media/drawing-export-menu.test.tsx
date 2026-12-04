@@ -59,8 +59,7 @@ test.each([
 })
 
 test("a slide's PNG downloads by the name the server gives it", () => {
-  const unstepped = PNG_NAMES.filter(({ step }) => step === null)
-  expect(unstepped.map(({ number, title }) => slidePngName(number, title))).toEqual(unstepped.map(({ name }) => name))
+  expect(PNG_NAMES.map(({ number, title, step }) => slidePngName(number, title, step))).toEqual(PNG_NAMES.map(({ name }) => name))
 })
 
 test.each<[DeckExport, Record<string, unknown>]>([

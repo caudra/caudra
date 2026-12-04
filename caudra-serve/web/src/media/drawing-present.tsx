@@ -506,6 +506,8 @@ export function DrawingPresent({
         }
       )
     })
+  /** Downloads the slide as shown, at its step, named as an export of the deck's steps names it. */
+  const savePng = () => slidePicture(file, slide, { ...shownOptions, pixels: VIEW_PIXELS }).then((png) => downloadBlob(png, slidePngName(at.slide + 1, title, steps > 0 ? at.step : null)))
   const heard = heardInk?.slide === slide.id ? heardInk.strokes : []
   const heardStroke = heardLive?.slide === slide.id ? heardLive.stroke : null
   const fullscreenButton = fullscreen !== null && (
@@ -570,7 +572,7 @@ export function DrawingPresent({
               {ADD_SLIDE}
             </button>
           )}
-          <DrawingExportMenu className="media-action text-white" exports={exports} exportDeck={exportDeck} slidePng={() => slidePicture(file, slide, { theme, pixels: VIEW_PIXELS }).then((png) => downloadBlob(png, slidePngName(at.slide + 1, title)))} />
+          <DrawingExportMenu className="media-action text-white" exports={exports} exportDeck={exportDeck} slidePng={savePng} />
           {fullscreenButton}
           <button type="button" className="media-action text-white" aria-pressed={help} onClick={() => setHelp(!help)} aria-label={PRESENT_KEYS_TITLE} title={PRESENT_KEYS_TITLE}>
             <KeyboardIcon className="size-4" />

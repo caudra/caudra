@@ -135,9 +135,9 @@ export async function printInPage(text: string, options: PrintOptions, name: str
   }
 }
 
-/** The name a PNG of slide `number`, titled `title`, downloads as, as the server names the PNG of a
- * slide without steps, which `fixtures/slide-png-names.json` holds both to. */
-export function slidePngName(number: number, title: string): string {
+/** The name a PNG of slide `number`, titled `title`, at `step` when the slide has steps, downloads
+ * as, as the server names it, which `fixtures/slide-png-names.json` holds both to. */
+export function slidePngName(number: number, title: string, step: number | null): string {
   let slug = ""
   for (const character of title.toLowerCase()) {
     if (/^[a-z0-9]$/.test(character)) slug += character
@@ -145,7 +145,7 @@ export function slidePngName(number: number, title: string): string {
     if (slug.length === MAX_SLUG) break
   }
   slug = slug.replace(/-+$/, "")
-  return `${String(number).padStart(2, "0")}-${slug || UNTITLED}.png`
+  return `${String(number).padStart(2, "0")}-${slug || UNTITLED}${step === null ? "" : `-${step}`}.png`
 }
 
 /** The exports of an open drawing, which its menus share: whether one runs, and how a menu starts
