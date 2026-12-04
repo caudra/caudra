@@ -1322,13 +1322,15 @@ impl Workbench {
         self.discarding = None;
     }
 
-    /// Lists a status and opens a change's diff once their reads landed.
+    /// Lists a status, lays out the graph and opens a change's diff once
+    /// their reads landed.
     fn land_scm_reads(&mut self) -> bool {
         let listed = self.scm.land_status();
         if listed {
             self.apply_marks();
         }
-        self.land_change_diff() || listed
+        let graphed = self.scm.land_graph();
+        self.land_change_diff() || listed || graphed
     }
 
     /// Reports a fetch, pull or push that finished, and reads what it moved.
@@ -1360,12 +1362,11 @@ impl Workbench {
             self.flash = Some(LOCAL_GRAPH_SOURCE.to_owned());
             return;
         }
-        match self.scm.branches() {
-            Ok(branches) => {
-                self.menu = Some(Menu::for_source(at, branches, self.scm.source()));
-            }
-            Err(error) => self.flash = Some(error.to_string()),
-        }
+        self.menu = Some(Menu::for_source(
+            at,
+            self.scm.branches().to_vec(),
+            self.scm.source(),
+        ));
     }
 
     /// Where a menu the keyboard opens over the pane hangs from: the graph's
@@ -5554,6 +5555,9 @@ mod tests {
     const DIFF_NOT_LANDED: &str = "the diff of the change asked for last must open once it lands";
     const CLOSED_READ_LANDED: &str =
         "closing the workbench must stop its git reads and drop what they would answer";
+    /// The diff's sides asked before the close, then the status and the graph
+    /// of the pane reopened.
+    const REOPENED_READS: usize = 3;
     const EDITS_DROPPED: &str = "a diff that landed late must leave the edited file's tab alone";
     const TYPED: char = 'q';
     const STATUS_NOT_LANDED: &str = "the change sections must list a status once it lands";
@@ -8746,8 +8750,9 @@ mod tests {
         workbench.close();
         assert!(!workbench.is_reading_git(), "{CLOSED_READ_LANDED}");
         workbench.open(dir.path());
-        workbench.scm.reads_mut().finish_next();
-        workbench.scm.reads_mut().finish_next();
+        for _ in 0..REOPENED_READS {
+            workbench.scm.reads_mut().finish_next();
+        }
         workbench.tick();
 
         assert!(diff_titles(&workbench).is_empty(), "{CLOSED_READ_LANDED}");

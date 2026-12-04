@@ -1,4 +1,5 @@
-//! Reads a local repository's status and a change's sides in the git engine, off the UI thread.
+//! Reads a local repository's status, a change's sides and the commit graph in the git engine, off
+//! the UI thread.
 //! Each kind of read runs one request at a time and keeps one more waiting: asking again stops
 //! the request before it, whose engine is killed, and takes the waiting one's place. Only the
 //! answer to the newest request lands.
@@ -11,19 +12,35 @@ use std::thread;
 use std::time::Instant;
 
 use caudra_files::scm::engine::{Checked, Engine, SidesOf, StatusRead};
+use caudra_files::scm::repo::{GraphPage, HistorySource};
 #[cfg(test)]
 use smol::channel::{self, Receiver, Sender};
 use tracing::{debug, error};
 
+use super::graph::History;
 use super::repo::{BlobSides, Change, Repo, ScmError};
 
 const THREAD_NAME: &str = "workbench-git";
 const STATUS_READ: &str = "status";
 const SIDES_READ: &str = "sides";
+const GRAPH_READ: &str = "graph";
+/// The most commits one engine job lays out of a graph.
+pub(crate) const GRAPH_PAGE: usize = 200;
 const MILLIS_PER_SECOND: f64 = 1000.0;
 
 pub(crate) type StatusAnswer = Result<StatusRead, ScmError>;
 pub(crate) type SidesAnswer = (Change, Result<BlobSides, ScmError>);
+
+/// What a read of the commit graph answers.
+pub(crate) enum GraphAnswer {
+    /// The history from its first commit, and the local branches it could walk instead.
+    Listed(Result<(History, Vec<String>), ScmError>),
+    /// The page from the commit `next`.
+    Page {
+        next: usize,
+        page: Result<GraphPage, ScmError>,
+    },
+}
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 type ReadFn<T> = Box<dyn FnOnce(Run<'_>) -> T + Send + 'static>;
@@ -191,6 +208,32 @@ fn unstarted_error(error: &io::Error) -> ScmError {
     ScmError::Read(error.to_string())
 }
 
+/// The first `count` commits of the history `source` names in `repo`, or all of it when it is
+/// shorter, read a page at a time, and the local branches.
+fn listed(
+    repo: &Repo,
+    source: &HistorySource,
+    count: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<(History, Vec<String>), ScmError> {
+    let checked = Checked::worktree(repo)?;
+    let engine = Engine::current();
+    let mut history = History::default();
+    let mut next = Some(0);
+    while let Some(offset) = next
+        && history.len() < count
+    {
+        let limit = (count - history.len()).min(GRAPH_PAGE);
+        history.extend(engine.graph(&checked, source, offset, limit, stop)?);
+        next = history.next();
+    }
+    let branches = engine.refs(&checked, stop)?.branches;
+    Ok((
+        history,
+        branches.into_iter().map(|branch| branch.name).collect(),
+    ))
+}
+
 /// Who runs a lane's reads: a thread of its own, or, in tests, the asking thread at once, the
 /// test by hand, or nobody, as when no thread can start.
 enum Runner {
@@ -230,6 +273,7 @@ pub(crate) struct ScmReads {
     runner: Runner,
     status: Lane<StatusAnswer>,
     sides: Lane<SidesAnswer>,
+    graph: Lane<GraphAnswer>,
 }
 
 impl Default for ScmReads {
@@ -253,6 +297,7 @@ impl ScmReads {
             runner,
             status: Lane::new(STATUS_READ),
             sides: Lane::new(SIDES_READ),
+            graph: Lane::new(GRAPH_READ),
         }
     }
 
@@ -305,6 +350,41 @@ impl ScmReads {
         });
     }
 
+    /// Asks for the first `count` commits of the history `source` names, and the local branches,
+    /// in place of any graph read asked before.
+    pub(crate) fn ask_history(&mut self, repo: &Repo, source: &HistorySource, count: usize) {
+        let (repo, source) = (repo.clone(), source.clone());
+        self.graph.ask(&self.runner, move |run| {
+            GraphAnswer::Listed(match run {
+                Run::Until(stop) => listed(&repo, &source, count, stop),
+                Run::Unstarted(error) => Err(unstarted_error(error)),
+            })
+        });
+    }
+
+    /// Asks for the page of the history `source` names from the commit `next`, unless a graph
+    /// read already owes an answer, which this would stop. Answers whether it asked.
+    pub(crate) fn ask_page(&mut self, repo: &Repo, source: &HistorySource, next: usize) -> bool {
+        if self.is_graph_pending() {
+            return false;
+        }
+        let (repo, source) = (repo.clone(), source.clone());
+        self.graph.ask(&self.runner, move |run| GraphAnswer::Page {
+            next,
+            page: match run {
+                Run::Until(stop) => Checked::worktree(&repo).and_then(|checked| {
+                    Engine::current().graph(&checked, &source, next, GRAPH_PAGE, stop)
+                }),
+                Run::Unstarted(error) => Err(unstarted_error(error)),
+            },
+        });
+        true
+    }
+
+    pub(crate) fn landed_graph(&mut self) -> Option<GraphAnswer> {
+        self.graph.landed()
+    }
+
     pub(crate) fn landed_status(&mut self) -> Option<StatusAnswer> {
         self.status.landed()
     }
@@ -315,13 +395,19 @@ impl ScmReads {
 
     /// Whether a read owes an answer.
     pub(crate) fn is_pending(&self) -> bool {
-        self.status.pending || self.sides.pending
+        self.status.pending || self.sides.pending || self.graph.pending
+    }
+
+    /// Whether a read of the commit graph owes an answer.
+    pub(crate) fn is_graph_pending(&self) -> bool {
+        self.graph.pending
     }
 
     /// Stops every read and forgets what they would answer, without waiting for them.
     pub(crate) fn cancel(&mut self) {
         self.status.cancel();
         self.sides.cancel();
+        self.graph.cancel();
     }
 
     /// Runs the oldest read asked on the calling thread, as its thread would.

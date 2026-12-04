@@ -39,7 +39,7 @@ use conflict::Resolver;
 use diff::DiffSides;
 use graph::{History, Range};
 use hunk::ChangeDiff;
-use reads::{ScmReads, SidesAnswer};
+use reads::{GRAPH_PAGE, GraphAnswer, ScmReads, SidesAnswer};
 use repo::{
     BlobSides, Change, Commit, CommitFiles, CommitPath, Expected, HistoryCommit, HistorySource,
     HunkEdit, HunkError, Ref, RefKind, Repo, Resolution, ResolveError, ScmError, Upstream,
@@ -67,8 +67,6 @@ const EMPTY_COMMIT: &str = "no files changed";
 const CUT_SHORT: &str = "more files not listed";
 /// What the graph says after the last commit of a shallow clone's history.
 const SHALLOW: &str = "history is shallow: older commits were not cloned";
-/// Commits a local graph reads at a time.
-const GRAPH_PAGE: usize = 200;
 /// How close to the end of the loaded graph the cursor or the scroll gets
 /// before the next page is read.
 const GRAPH_PREFETCH: usize = 20;
@@ -231,6 +229,14 @@ struct GraphSearch {
     needle: String,
     /// The loaded commits that answer to it, by index into the log.
     matches: Vec<usize>,
+    /// The next match looked for in pages still to read.
+    seeking: Option<Seeking>,
+}
+
+/// A match looked for below the commit `after`, with `pages` more pages left to read for it.
+struct Seeking {
+    after: Option<usize>,
+    pages: usize,
 }
 
 #[derive(Default)]
@@ -242,6 +248,8 @@ pub struct Scm {
     /// Whether the status listed more changes than `changes` holds.
     changes_cut_short: bool,
     history: History,
+    /// The local branches the last read of the graph found, which it can walk instead.
+    branches: Vec<String>,
     view: GraphView,
     sections: [SectionState; Section::COUNT],
     cursor: Cursor,
@@ -396,8 +404,8 @@ impl Scm {
         self.reread(false);
     }
 
-    /// Asks for the worktree's status, which the lists keep showing until it
-    /// lands, and rereads the log at once when `graph` is set.
+    /// Asks for the worktree's status, and for the log when `graph` is set,
+    /// which the pane keeps showing as they were until they land.
     fn reread(&mut self, graph: bool) {
         let Some(repo) = &self.repo else {
             return;
@@ -405,22 +413,67 @@ impl Scm {
         self.reads.ask_status(repo);
         self.error = None;
         if graph && !self.sections[Section::Graph.index()].collapsed {
-            // Read before the lists are replaced: the rows index into them, so a
-            // cursor read afterwards would name whatever slid into its slot.
-            let previous = self.anchor();
             // As many commits as were showing, so a refresh never takes back
             // the pages the reader scrolled into.
-            match read_history(repo, &self.view.source, self.history.len().max(GRAPH_PAGE)) {
-                Ok(history) => self.history = history,
-                Err(error) => {
-                    self.history = History::default();
-                    self.error = Some(error.to_string());
-                }
-            }
-            self.forget_unlisted();
-            self.rebuild(previous);
+            let count = self.history.len().max(GRAPH_PAGE);
+            self.reads.ask_history(repo, &self.view.source, count);
         }
         self.land_status();
+        self.land_graph();
+    }
+
+    /// Lays out the log or the page asked for last once it landed, and goes
+    /// on looking for a search's match in it. Answers whether it had. A read
+    /// refused as busy leaves the graph as it was.
+    pub fn land_graph(&mut self) -> bool {
+        if !self.land_graph_read() {
+            return false;
+        }
+        if self
+            .view
+            .search
+            .as_ref()
+            .is_some_and(|search| search.seeking.is_some())
+        {
+            self.seek();
+        }
+        true
+    }
+
+    fn land_graph_read(&mut self) -> bool {
+        let Some(answer) = self.reads.landed_graph() else {
+            return false;
+        };
+        // Read before the lists are replaced: the rows index into them, so a
+        // cursor read afterwards would name whatever slid into its slot.
+        let previous = self.anchor();
+        match answer {
+            GraphAnswer::Listed(Ok((history, branches))) => {
+                self.history = history;
+                self.branches = branches;
+                self.forget_unlisted();
+            }
+            GraphAnswer::Page {
+                next,
+                page: Ok(page),
+            } if self.history.next() == Some(next) => self.history.extend(page),
+            GraphAnswer::Page { page: Ok(_), .. }
+            | GraphAnswer::Listed(Err(ScmError::Busy))
+            | GraphAnswer::Page {
+                page: Err(ScmError::Busy),
+                ..
+            } => return true,
+            GraphAnswer::Listed(Err(error)) => {
+                self.history = History::default();
+                self.forget_unlisted();
+                self.error = Some(error.to_string());
+            }
+            GraphAnswer::Page {
+                page: Err(error), ..
+            } => self.error = Some(error.to_string()),
+        }
+        self.rebuild(previous);
+        true
     }
 
     /// Lists the status asked for last once it landed. Answers whether it
@@ -489,24 +542,18 @@ impl Scm {
         if state.collapsed || reach.saturating_add(GRAPH_PREFETCH) < state.rows.len() {
             return;
         }
-        self.read_page();
+        if self.read_page() {
+            self.land_graph();
+        }
     }
 
-    /// Reads the next page of a local graph. Answers whether there was one.
+    /// Asks for the next page of a local graph, unless a read of the graph
+    /// owes an answer. Answers whether it asked.
     fn read_page(&mut self) -> bool {
         let (Some(repo), Some(next)) = (&self.repo, self.history.next()) else {
             return false;
         };
-        match repo.graph(&self.view.source, next, GRAPH_PAGE) {
-            Ok(page) => self.history.extend(page),
-            Err(error) => {
-                self.error = Some(error.to_string());
-                return false;
-            }
-        }
-        let previous = self.anchor();
-        self.rebuild(previous);
-        true
+        self.reads.ask_page(repo, &self.view.source, next)
     }
 
     pub fn source(&self) -> &HistorySource {
@@ -523,17 +570,10 @@ impl Scm {
         self.refresh();
     }
 
-    /// The local branches the graph can walk on their own.
-    pub fn branches(&self) -> Result<Vec<String>, ScmError> {
-        let Some(repo) = &self.repo else {
-            return Ok(Vec::new());
-        };
-        Ok(repo
-            .refs()?
-            .branches
-            .into_iter()
-            .map(|branch| branch.name)
-            .collect())
+    /// The local branches the graph can walk on their own, as its last read
+    /// found them.
+    pub fn branches(&self) -> &[String] {
+        &self.branches
     }
 
     /// Looks for `query` in the loaded commits' messages and authors, and at
@@ -548,6 +588,7 @@ impl Scm {
         self.view.search = Some(GraphSearch {
             needle,
             matches: Vec::new(),
+            seeking: None,
         });
         self.match_search();
         let after = self
@@ -627,21 +668,46 @@ impl Scm {
         found.is_some_and(|commit| self.land_on_commit(commit))
     }
 
-    /// The first match below `after`, reading up to [`SEARCH_PAGES`] more
-    /// pages for one, and else the first match of all.
+    /// The first match below `after`, else, once up to [`SEARCH_PAGES`] more
+    /// pages were read for one, the first match of all. `None` while those
+    /// pages are read, which lands on the match once they are.
     fn next_match(&mut self, after: Option<usize>) -> Option<usize> {
-        let below = |matches: &[usize]| {
-            matches
-                .iter()
-                .copied()
-                .find(|found| after.is_none_or(|after| *found > after))
-        };
-        for _ in 0..SEARCH_PAGES {
-            if below(self.matches()).is_some() || !self.read_page() {
-                break;
-            }
+        if let Some(found) = match_below(self.matches(), after) {
+            return Some(found);
         }
-        below(self.matches()).or_else(|| self.matches().first().copied())
+        if let Some(search) = &mut self.view.search {
+            search.seeking = Some(Seeking {
+                after,
+                pages: SEARCH_PAGES,
+            });
+        }
+        self.seek()
+    }
+
+    /// Reads pages for the match a search is seeking, as long as each lands
+    /// at once, and lands on it, or on the first match of all once the pages
+    /// ran out. `None` while a read of the graph owes an answer, which goes
+    /// on seeking once it lands.
+    fn seek(&mut self) -> Option<usize> {
+        loop {
+            let search = self.view.search.as_mut()?;
+            let seeking = search.seeking.as_mut()?;
+            let found = match_below(&search.matches, seeking.after);
+            if found.is_none() && seeking.pages > 0 && self.history.next().is_some() {
+                if self.reads.is_graph_pending() {
+                    return None;
+                }
+                seeking.pages -= 1;
+                self.read_page();
+                if !self.land_graph_read() {
+                    return None;
+                }
+                continue;
+            }
+            search.seeking = None;
+            let found = found.or_else(|| search.matches.first().copied())?;
+            return self.land_on_commit(found).then_some(found);
+        }
     }
 
     fn land_on_commit(&mut self, commit: usize) -> bool {
@@ -1929,17 +1995,12 @@ impl Scm {
     }
 }
 
-/// The first `count` commits of the history `source` names, or all of it when
-/// it is shorter, read a page at a time.
-fn read_history(repo: &Repo, source: &HistorySource, count: usize) -> Result<History, ScmError> {
-    let mut history = History::default();
-    history.extend(repo.graph(source, 0, count)?);
-    while let Some(next) = history.next()
-        && history.len() < count
-    {
-        history.extend(repo.graph(source, next, count - history.len())?);
-    }
-    Ok(history)
+/// The first of `matches` below the commit `after`.
+fn match_below(matches: &[usize], after: Option<usize>) -> Option<usize> {
+    matches
+        .iter()
+        .copied()
+        .find(|found| after.is_none_or(|after| *found > after))
 }
 
 /// Whether `commit` answers to a search for `needle`: in its message or its
@@ -2120,6 +2181,7 @@ mod tests {
     const NOT_REVEALED: &str = "the cursor must land on the change for the path revealed";
     const CURSOR_MOVED: &str = "the cursor must stay where the reader left it";
     const STALE_LISTED: &str = "the lists must show the newest status that landed";
+    const GRAPH_LANDED_EARLY: &str = "the graph must keep what it showed until its walk lands";
     const ONE: &str = "one";
     const TWO: &str = "two";
     const NO_MESSAGE: &str = "the commit does not say what its message says";
@@ -3131,6 +3193,29 @@ mod tests {
         assert_eq!(listed(&scm), [ONE, TWO], "{STALE_LISTED}");
     }
 
+    /// Opening the graph asks for its walk and returns before it ran: the
+    /// graph shows what it held until the read, run by hand, lands.
+    #[test]
+    fn opening_the_graph_walks_it_off_the_asking_thread() {
+        let (dir, mut scm) = read_by_hand();
+        let repo = gix::open(dir.path()).expect("a repository");
+        let tree = repo.write_object(Tree::empty()).expect("a tree").detach();
+        let head = repo.head_id().expect("a commit").detach();
+        repo.commit_as(signature(), signature(), "HEAD", TWO, tree, [head])
+            .expect("a commit");
+        scm.set_collapsed(Section::Graph, true);
+
+        scm.set_collapsed(Section::Graph, false);
+        assert_eq!(scm.log().len(), 1, "{GRAPH_LANDED_EARLY}");
+        assert!(scm.is_reading());
+
+        scm.reads_mut().finish_next();
+        scm.reads_mut().finish_next();
+        assert!(scm.land_graph());
+        assert_eq!(scm.log().len(), 2, "{GRAPH_LANDED_EARLY}");
+        assert!(!scm.reads_mut().is_graph_pending());
+    }
+
     fn signature() -> SignatureRef<'static> {
         SignatureRef {
             name: "Workbench Test".into(),
@@ -3255,6 +3340,27 @@ mod tests {
         assert_eq!(selected_summary(&scm), Some(oldest), "{FOUND}");
     }
 
+    /// A search whose match lies past the loaded pages returns before they are
+    /// read, and lands on the match once they are.
+    #[test]
+    fn a_search_lands_on_a_match_in_pages_read_after_it_returned() {
+        let (dir, _) = committed((0..PAGED_COMMITS).map(|index| format!("{PAGED_MESSAGE}{index}")));
+        let mut scm = Scm::default();
+        scm.open(dir.path());
+        *scm.reads_mut() = ScmReads::manual();
+        let oldest = format!("{PAGED_MESSAGE}0");
+
+        assert!(!scm.search(&oldest), "{FOUND}");
+        assert_ne!(selected_summary(&scm).as_ref(), Some(&oldest), "{FOUND}");
+        while scm.reads_mut().is_graph_pending() {
+            scm.reads_mut().finish_next();
+            assert!(scm.land_graph());
+        }
+
+        assert_eq!(scm.log().len(), PAGED_COMMITS, "{WRONG_PAGES}");
+        assert_eq!(selected_summary(&scm), Some(oldest), "{FOUND}");
+    }
+
     #[test]
     fn clearing_a_search_stops_counting() {
         let (_dir, _, mut scm) = searched();
@@ -3285,12 +3391,7 @@ mod tests {
         .expect("a commit");
         let mut scm = Scm::default();
         scm.open(dir.path());
-        assert!(
-            scm.branches()
-                .expect("the branches")
-                .contains(&TOPIC.to_owned()),
-            "{WRONG_SOURCE}"
-        );
+        assert!(scm.branches().contains(&TOPIC.to_owned()), "{WRONG_SOURCE}");
 
         scm.set_source(source.clone());
 
