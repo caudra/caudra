@@ -108,7 +108,7 @@ The presenter view shows:
 - The timer, which counts up. Set **Minutes** to count down instead, and a bar shows whether you are **On pace**, **Behind pace** or **Over time** for the slides reached.
 - The time of day, the slide's place such as `3 / 12`, and a slider over the slide's steps.
 
-**Edit** above the notes turns them into text. **Save** writes them into the frame's `customData.slide.notes`, and **Cancel** or Esc leaves them as they were. Notes hold at most 64 KiB. Editing is offered only when the drawing can be edited.
+**Edit** above the notes turns them into text. **Save** writes them into the frame's `customData.slide.notes`, and **Cancel** or Esc leaves them as they were. Notes hold at most 64 KiB. When the notes changed in the file while you edited them, Present asks before saving: **Use theirs** drops your draft, and **Save mine** overwrites them. Editing is offered only when the drawing can be edited.
 
 The audience window follows the presenter's slide, step, blank screen, laser and ink. Keys that move the talk in the audience window move it in the presenter view too. Esc in the audience window only leaves full screen. When you leave Present in the presenter view, the audience window shows that the talk ended, or closes.
 
@@ -124,9 +124,9 @@ The two windows talk through the browser's `BroadcastChannel`, so both must run 
 - **Stylus draws**, on by default, which lets a stylus draw while ink mode is off. Fingers and the mouse still move the talk.
 - **Keep on slide**.
 
-`e` switches to the eraser, `z` undoes, Shift+`z` redoes, and `c` clears the slide. In ink mode, Ctrl+`z` and Ctrl+`y` also undo and redo, and Esc stops drawing. A slide holds up to 300 strokes.
+`e` switches to the eraser, `z` undoes, Shift+`z` redoes, and `c` clears the slide. In ink mode, Ctrl+`z` and Ctrl+`y` also undo and redo, and Esc stops drawing. A slide holds up to 300 strokes, and a talk up to 500,000 ink points.
 
-Ink stays on its slide across the slide's steps until you leave Present, and the audience window shows it. It never touches the file unless you select **Keep on slide**, which saves the slide's ink into its frame as freehand strokes. Keeping refuses, and says why, when the drawing is read-only or when the strokes would take it past the limits on a drawing's size.
+Ink stays on its slide until you leave Present, and the audience window shows it too. A stroke shows from the step it was drawn at, so stepping back hides it. Ink never touches the file unless you select **Keep on slide**, which saves the slide's ink into its frame as freehand strokes. Keeping refuses, and says why, when the drawing is read-only or when the strokes would take it past the limits on a drawing's size.
 
 ## Export
 
