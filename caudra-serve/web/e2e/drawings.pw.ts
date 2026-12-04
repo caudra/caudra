@@ -1914,46 +1914,6 @@ const EXPORT_UNAVAILABLE = "export_unavailable"
  * `white-space: pre;` (this hash) of each text, which stays in the markup the slide's image reads. */
 const IN_PAGE_SVG_REFUSALS = [/^Skipped glyph subsetting EvalError/, /^CSP violation script-src eval/, /^Applying inline style violates.*'sha256-z8KTzswc4v8taSUJ\/JTguDMagJvum9ej3m3yXld36bE='/, /^CSP violation style-src-attr inline/]
 
-test.beforeEach(async ({ page }, info) => {
-  if (!info.title.startsWith("Export")) return
-  const start = Date.now()
-  const out: string[] = []
-  ;(info as unknown as { dbg: string[] }).dbg = out
-  page.on("request", (r) => { if (r.url().includes("/drawing/export")) out.push(`${Date.now() - start} REQ ${r.method()} ${r.url()}`) })
-  page.on("response", (r) => { if (r.url().includes("/drawing/export")) out.push(`${Date.now() - start} RES ${r.status()} ${r.url()}`) })
-  page.on("requestfailed", (r) => out.push(`${Date.now() - start} FAIL ${r.url()} ${r.failure()?.errorText}`))
-  page.on("download", (d) => out.push(`${Date.now() - start} DOWNLOAD ${d.suggestedFilename()} ${d.url().slice(0, 60)}`))
-  page.on("console", (m) => out.push(`${Date.now() - start} CONSOLE ${m.type()} ${m.text().slice(0, 200)}`))
-  await page.addInitScript(() => {
-    const log: string[] = ((window as unknown as { __dbg: string[] }).__dbg = [])
-    const t = () => Math.round(performance.now())
-    const desc = (n: EventTarget | null) => (n instanceof Element ? `${n.tagName}#${n.id}[${n.getAttribute("data-testid") ?? ""}][${n.getAttribute("role") ?? ""}].${String(n.className).slice(0, 30)}` : String(n))
-    document.addEventListener("focusin", (e) => log.push(`${t()} focusin ${desc(e.target)}`), true)
-    document.addEventListener("focusout", (e) => log.push(`${t()} focusout ${desc(e.target)} -> ${desc(e.relatedTarget)}`), true)
-    document.addEventListener("pointerdown", (e) => log.push(`${t()} pointerdown ${desc(e.target)}`), true)
-    document.addEventListener("click", (e) => log.push(`${t()} click ${desc(e.target)}`), true)
-    const watch = (n: Node, what: string) => {
-      if (!(n instanceof Element)) return
-      if (n.matches("[role=menu]") || n.querySelector("[role=menu]")) log.push(`${t()} menu ${what}`)
-      if (n.matches("[data-testid=drawing-editor]") || n.querySelector("[data-testid=drawing-editor]")) log.push(`${t()} editor ${what}`)
-      if (n.matches("[data-testid=drawing-viewer]") || n.querySelector("[data-testid=drawing-viewer]")) log.push(`${t()} viewer ${what}`)
-    }
-    new MutationObserver((records) => {
-      for (const record of records) {
-        for (const n of record.addedNodes) watch(n, "added")
-        for (const n of record.removedNodes) watch(n, "removed")
-      }
-    }).observe(document, { childList: true, subtree: true })
-  })
-})
-
-test.afterEach(async ({ page }, info) => {
-  const out = (info as unknown as { dbg?: string[] }).dbg
-  if (!out) return
-  const inPage = await page.evaluate(() => (window as unknown as { __dbg?: string[] }).__dbg ?? []).catch(() => ["(page gone)"])
-  console.log(`=== DBG ${info.title.slice(0, 40)} ${info.status}\n${out.filter((l) => !l.includes("CONSOLE") || /export|error/i.test(l)).join("\n")}\n--- page\n${inPage.join("\n")}`)
-})
-
 test("Export saves a deck as a PDF the server prints, a page of its frame's size per slide, with an outline", async ({ page, context }, info) => {
   test.skip(info.project.name !== "desktop", "the toolbar's menu is the same on a phone")
   const { root, errors } = await drawFlow(page, context, info, "drawing-export")

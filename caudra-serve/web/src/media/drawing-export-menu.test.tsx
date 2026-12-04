@@ -157,6 +157,21 @@ test.each([
   expect(items().map((item) => item.textContent)).toEqual(labels)
 })
 
+test("the menu stays open when the page moves focus out of it, as the editor does once it loads", async () => {
+  const exportDeck = mock(async (_kind: DeckExport) => {})
+  render({ exportDeck })
+  const editor = document.body.appendChild(document.createElement("div"))
+  editor.tabIndex = -1
+  await open()
+
+  await act(async () => editor.focus())
+  await settled(() => document.activeElement === editor)
+
+  expect(items().map((item) => item.textContent)).toEqual([EXPORT_PDF, EXPORT_PDF_STEPS, EXPORT_HANDOUT, EXPORT_PNGS])
+  await act(async () => items()[0]!.click())
+  expect(exportDeck.mock.calls).toEqual([["pdf"]])
+})
+
 test("the menu waits while an export runs, then offers exports again", async () => {
   let finish = () => {}
   const exportDeck = mock((_kind: DeckExport) => new Promise<void>((resolve) => (finish = resolve)))

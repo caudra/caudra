@@ -1,4 +1,10 @@
+#[cfg(unix)]
+use std::fs::Permissions;
 use std::fs::{self, File};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::time::Duration;
 
 use caudra_agent::media_diff::{MediaKind, summarize};
 use caudra_browser::deck_export::{self, HANDOUT_IS_PDF, SLIDE_NUMBERS};
@@ -12,12 +18,16 @@ use test_case::test_case;
 use super::super::drawing::{CHANGED, EXPORT_BUSY, EXPORT_UNAVAILABLE, NOT_TEXT};
 use super::super::files::hash;
 use super::super::git::NO_SUMMARY;
+#[cfg(unix)]
+use super::EXECUTABLE;
 use super::write_bytes::write_bytes;
 use super::{FILE, Fixture, git};
 #[cfg(not(feature = "web-ui"))]
 use crate::browser::NO_PRINT_PAGE;
 use crate::projects::project_id;
 use crate::test_server::Reply;
+#[cfg(unix)]
+use crate::{DRAIN_BUDGET, Limits, SERVE_LIMITS};
 
 const DRAWING: &str = "flow.excalidraw";
 const SUMMARY: &str = "git/summary";
@@ -29,6 +39,15 @@ const HASH_HEADER: &str = "x-caudra-content-hash";
 const EXPORT: &str = "drawing/export";
 /// A browser executable that is not there.
 const NO_BROWSER: &str = "missing-chrome";
+/// A browser executable that takes [`SLOW_START`] to start, then fails to.
+#[cfg(unix)]
+const SLOW_BROWSER: &str = "slow-chrome";
+#[cfg(unix)]
+const SHORT_LIFETIME: Duration = Duration::from_millis(100);
+/// Past [`SHORT_LIFETIME`] and the drain budget after it, when a connection that holds nothing
+/// open is dropped.
+#[cfg(unix)]
+const SLOW_START: Duration = DRAIN_BUDGET.saturating_mul(2);
 /// A character JSON writes as `\u0001`.
 const ESCAPED: &str = "\u{1}";
 /// Between the bound of other files and the bound of drawings.
@@ -235,6 +254,44 @@ fn a_server_with_nothing_to_print_in_leaves_the_print_to_the_page() {
     assert_eq!(body["reason"], EXPORT_UNAVAILABLE);
     #[cfg(not(feature = "web-ui"))]
     assert_eq!(body["error"], NO_PRINT_PAGE);
+}
+
+/// A browser that takes past the connection's lifetime and its drain budget to start, as a cold
+/// start does, still gets the export its answer rather than a dropped connection.
+#[cfg(unix)]
+#[test]
+fn an_export_holds_its_connection_open_while_the_browser_starts() {
+    let cache = TempDir::new().unwrap();
+    let browser = cache.path().join(SLOW_BROWSER);
+    fs::write(
+        &browser,
+        format!("#!/bin/sh\nsleep {}\n", SLOW_START.as_secs()),
+    )
+    .unwrap();
+    fs::set_permissions(&browser, Permissions::from_mode(EXECUTABLE)).unwrap();
+    let browsing = BrowserConfig {
+        executable: Some(browser),
+        allow_unsandboxed: true,
+        filter_lists: Some(Vec::new()),
+        ..BrowserConfig::default()
+    };
+    let held = cache.path().to_owned();
+    let limits = Limits {
+        lifetime: SHORT_LIFETIME,
+        ..SERVE_LIMITS
+    };
+    let fixture =
+        Fixture::configured_within(limits, move |projects| projects.browsing(browsing, held));
+    fs::write(fixture.root.path().join(DRAWING), scene(BEFORE)).unwrap();
+
+    let reply = fixture.post(EXPORT, json!({"path": DRAWING}));
+
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
 }
 
 #[test]

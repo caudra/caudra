@@ -3,10 +3,11 @@
 use std::io::{Cursor, Write};
 use std::path::Path as FilePath;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::deck_export::{self, ExportFormat, ExportOptions, Exported};
@@ -19,6 +20,7 @@ use zip::{CompressionMethod, ZipWriter};
 use super::files::hash;
 use super::{Access, ApiError, run};
 use crate::browser::ExportError;
+use crate::lifetime::Lifetime;
 use crate::node::NodeState;
 use crate::projects::project_id;
 use crate::routes::{NO_SNIFF, attachment};
@@ -39,6 +41,10 @@ const PDF_EXTENSION: &str = "pdf";
 const ZIP_EXTENSION: &str = "zip";
 const UNNAMED: &str = "drawing";
 const NO_STORE: &str = "no-store";
+/// How long an export holds the connection open: past [`deck_export::EXPORT_DEADLINE`], so a cold
+/// browser start and a long deck answer within the export's own deadline, and the reply reports it.
+const EXPORT_LIFETIME: Duration = Duration::from_secs(95);
+const _: () = assert!(EXPORT_LIFETIME.as_secs() > deck_export::EXPORT_DEADLINE.as_secs());
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,8 +64,10 @@ pub(super) struct ExportRequest {
 pub(super) async fn export(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
+    Extension(lifetime): Extension<Lifetime>,
     Json(request): Json<ExportRequest>,
 ) -> Result<Response, ApiError> {
+    let _hold = lifetime.hold(EXPORT_LIFETIME);
     let ExportRequest {
         path,
         hash: expected,

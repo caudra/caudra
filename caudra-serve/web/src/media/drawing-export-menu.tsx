@@ -173,6 +173,12 @@ export function useExports(): Exports {
   return { busy, run }
 }
 
+/** Keeps the menu open when the page moves focus out of it, as the editor does once it loads. Its
+ * keys never move focus out, and a click elsewhere still closes it. */
+function keepOpen(event: Event) {
+  event.preventDefault()
+}
+
 /** The Export menu of a deck: `exportDeck`, when given, makes a PDF or PNGs of the slides, and
  * `slidePng`, when given, downloads the slide shown. While an export of the drawing runs, from this
  * menu or another, the menu waits. */
@@ -185,7 +191,7 @@ export function DrawingExportMenu({ exports: { busy, run }, exportDeck, slidePng
           {busy ? EXPORTING : EXPORT}
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuContent align="end" onFocusOutside={keepOpen}>
         {exportDeck &&
           DECK_EXPORTS.map(({ kind, label }) => (
             <DropdownMenuItem key={kind} onSelect={() => run(() => exportDeck(kind))}>
