@@ -60,8 +60,15 @@ test("an audience takes no state older than the last from one presenter, and any
 
 test.each<[unknown, SyncMessage | null]>([
   [{ type: "hello" }, { type: "hello" }],
-  [{ type: "command", command: "next-slide" }, { type: "command", command: "next-slide" }],
-  [{ type: "command", command: "go-to" }, null],
+  [{ type: "command", command: "next-slide", presenter: "p" }, { type: "command", command: "next-slide", presenter: "p" }],
+  [{ type: "command", command: "next-slide" }, null],
+  [{ type: "command", command: "go-to", presenter: "p" }, null],
+  [{ type: "end", presenter: "p", left: true }, { type: "end", presenter: "p", left: true }],
+  [{ type: "end", presenter: "p" }, null],
+  [{ type: "state", state: { ...SHOWN, presenter: "p".repeat(65), revision: 1 } }, null],
+  [{ type: "state", state: { ...SHOWN, presenter: "p", revision: 2 ** 53 } }, null],
+  [{ type: "state", state: { ...SHOWN, presenter: "p", revision: 1, step: 100 } }, null],
+  [{ type: "state", state: { ...SHOWN, presenter: "p", revision: 1, slide: { id: "f".repeat(257), index: 0 } } }, null],
   [{ type: "state", state: { ...SHOWN, presenter: "p", revision: 1 } }, { type: "state", state: { ...SHOWN, presenter: "p", revision: 1 } }],
   [{ type: "state", state: { ...SHOWN, presenter: "p", revision: 1, cursor: { x: 2, y: 0 } } }, null],
   [{ type: "state", state: { ...SHOWN, presenter: "p", revision: 1, blank: "grey" } }, null],
@@ -102,8 +109,39 @@ test.each<[number, number, { x: number; y: number } | null]>([
   expect(slidePoint({ left: 100, top: 100, width: 100, height: 100 }, x, y)).toEqual(point)
 })
 
-test("each deck has its own channel", () => {
-  expect(channelName("a")).not.toBe(channelName("b"))
+test("each talk about each deck has its own channel", () => {
+  expect(new Set([channelName("a", "t"), channelName("b", "t"), channelName("a", "u")]).size).toBe(3)
+})
+
+test("an audience follows the first presenter it hears and forwards commands to it alone, until that presenter ends the talk", () => {
+  const { open, sent } = channel()
+  const steps: [string, number][] = []
+  const ends: boolean[] = []
+  const audience = audienceSync(open(), (state) => steps.push([state.presenter, state.step]), { end: (left) => ends.push(left) })
+  const first = presenterSync(open(), "p1", () => {})
+  const second = presenterSync(open(), "p2", () => {})
+  first.publish(SHOWN)
+  second.publish({ ...SHOWN, step: 3 })
+  audience.command("next-step")
+  second.end(true)
+  first.end(false)
+  second.publish({ ...SHOWN, step: 2 })
+  expect([steps, ends]).toEqual([[["p1", 1], ["p2", 2]], [false]])
+  expect(sent.filter(({ type }) => type === "command")).toEqual([{ type: "command", command: "next-step", presenter: "p1" }])
+})
+
+test("a presenter hears another presenter of the same talk until it ends, and takes only the commands sent to it", () => {
+  const { open } = channel()
+  const rivals: boolean[] = []
+  const commands: Command[] = []
+  presenterSync(open(), "p1", (command) => commands.push(command), (present) => rivals.push(present))
+  const second = presenterSync(open(), "p2", () => {})
+  second.publish(SHOWN)
+  second.end(false)
+  const stranger = open()
+  stranger.postMessage({ type: "command", command: "next-step", presenter: "p2" })
+  stranger.postMessage({ type: "command", command: "previous-step", presenter: "p1" })
+  expect([rivals, commands]).toEqual([[true, false], ["previous-step"]])
 })
 
 test("the audience hears the presenter's ink and the stroke being drawn, each newer than the last of its kind, and an audience that opens late hears the latest ink", () => {

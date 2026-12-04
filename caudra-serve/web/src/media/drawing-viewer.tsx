@@ -445,8 +445,9 @@ export default function DrawingViewer({
     source !== null && tab !== undefined && placeKey !== null
       ? {
           role: linked ? (search.role ?? null) : null,
-          become: (role) => replaceSearch({ file: source.path, present: 1, role }),
-          audienceHref: (place) => searchHref({ file: source.path, ...presentSearch(place), role: "audience" }),
+          id: linked ? (search.talk ?? null) : null,
+          become: (role, talk) => replaceSearch({ file: source.path, present: 1, role, talk }),
+          audienceHref: (place, talk) => searchHref({ file: source.path, ...presentSearch(place), role: "audience", talk }),
           deck: placeKey,
         }
       : undefined

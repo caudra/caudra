@@ -16,6 +16,7 @@ const DECK = "talk"
 const SIDE = 100
 const NOTES = "Open with the goal.[step]First point[step]Second point"
 const AUDIENCE_HREF = "/audience"
+const TALK = "t1"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -67,7 +68,7 @@ const FILE_TEXT = JSON.stringify({ type: "excalidraw", version: 2, elements: ELE
 const deck = deckOf(FILE_TEXT)!
 
 function talkAs(role: Talk["role"], become: Talk["become"] = () => {}): Talk {
-  return { role, become, audienceHref: () => AUDIENCE_HREF, deck: DECK }
+  return { role, id: TALK, become, audienceHref: () => AUDIENCE_HREF, deck: DECK }
 }
 
 /** Presents the deck, which counts how often it is closed. */
@@ -98,7 +99,7 @@ const segments = () => [...document.querySelectorAll('[data-testid="notes-segmen
 
 /** A window on the talk's channel that is not Present, which records what Present sends. */
 function onChannel() {
-  const port = new FakeChannel(channelName(DECK))
+  const port = new FakeChannel(channelName(DECK, TALK))
   const heard: SyncMessage[] = []
   port.addEventListener("message", (event) => heard.push((event as MessageEvent<SyncMessage>).data))
   const states = () => heard.flatMap((message) => (message.type === "state" ? [message.state] : []))
@@ -142,8 +143,10 @@ test("the presenter answers an audience's hello with where the talk is, publishe
   audience.heard.length = 0
   await audience.send({ type: "hello" })
   expect(audience.states().map(({ slide, step }) => [slide.id, step])).toEqual([["s0", 0]])
-  await audience.send({ type: "command", command: "next-step" })
-  await audience.send({ type: "command", command: "black" })
+  const { presenter } = audience.states()[0]!
+  await audience.send({ type: "command", command: "next-step", presenter })
+  await audience.send({ type: "command", command: "black", presenter })
+  await audience.send({ type: "command", command: "next-slide", presenter: "another" })
   const [, moved, blanked] = audience.states()
   expect([moved?.step, blanked?.blank, testId("present-blank")]).toEqual([1, "black", null])
   expect(new Set(audience.states().map(({ presenter }) => presenter)).size).toBe(1)
@@ -160,12 +163,49 @@ test("the audience follows the presenter, points its laser, and passes on only t
   expect([testId("present-blank"), testId("laser-dot")]).toEqual([null, null])
   for (const key of ["ArrowRight", "o", "g", "?", "w"]) await press(key)
   expect(presenter.heard.slice(1)).toEqual([
-    { type: "command", command: "next-step" },
-    { type: "command", command: "white" },
+    { type: "command", command: "next-step", presenter: "p" },
+    { type: "command", command: "white", presenter: "p" },
   ])
   expect([testId("slide-caption")!.textContent, closed.count]).toEqual(["2 / 2 2", 0])
   await press("Escape")
-  expect(closed.count).toBe(1)
+  expect(closed.count, "Escape in the audience's window only leaves full screen").toBe(0)
+})
+
+test("the audience shows that the talk ended, closes its window once the presenter leaves, and follows a presenter that comes back", async () => {
+  const presenter = onChannel()
+  const closing = spyOn(window, "close").mockImplementation(() => {})
+  Object.defineProperty(window, "opener", { value: {}, configurable: true })
+  await show({ talk: talkAs("audience") })
+  const state: PresentState = { presenter: "p", revision: 1, slide: { id: "s0", index: 0 }, step: 0, blank: null, timer: STOPPED, cursor: null }
+  await presenter.send({ type: "state", state })
+  await presenter.send({ type: "end", presenter: "p", left: false })
+  expect([testId("talk-ended") !== null, closing.mock.calls.length]).toEqual([true, 0])
+  await presenter.send({ type: "state", state: { ...state, presenter: "q", slide: { id: "s1", index: 1 } } })
+  expect([testId("talk-ended"), testId("slide-caption")!.textContent]).toEqual([null, "2 / 2 2"])
+  await presenter.send({ type: "end", presenter: "q", left: true })
+  expect(closing.mock.calls.length).toBe(1)
+  Object.defineProperty(window, "opener", { value: null, configurable: true })
+})
+
+test("the presenter tells the audience the talk ended when it leaves, and warns while another window presents the same talk", async () => {
+  const audience = onChannel()
+  const closed = await show({ talk: talkAs("presenter") })
+  const { presenter } = audience.states()[0]!
+  await audience.send({ type: "state", state: { ...audience.states()[0]!, presenter: "another" } })
+  expect(testId("rival-presenter")).not.toBeNull()
+  await audience.send({ type: "end", presenter: "another", left: true })
+  expect(testId("rival-presenter")).toBeNull()
+  await press("Escape")
+  expect([closed.count, audience.heard.filter(({ type }) => type === "end")[0]]).toEqual([1, { type: "end", presenter, left: true }])
+})
+
+test("Open audience window brings the audience's window forward while it is open rather than opening it again", async () => {
+  const focus = jest.fn()
+  const opened = spyOn(window, "open").mockReturnValue({ closed: false, focus, moveTo: () => {}, resizeTo: () => {} } as unknown as Window)
+  await show({ talk: talkAs("presenter") })
+  await press("p")
+  await press("p")
+  expect([opened.mock.calls.length, focus.mock.calls.length]).toEqual([1, 1])
 })
 
 /** The notes of each frame of the file once `change` changed it. */

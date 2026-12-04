@@ -13,6 +13,8 @@ test.each<[Record<string, unknown>, PresentSearch]>([
   [{ present: 1, role: "audience" }, { present: 1, role: "audience" }],
   [{ present: 1, role: "speaker" }, { present: 1 }],
   [{ role: "presenter" }, {}],
+  [{ present: 1, role: "audience", talk: "t-1" }, { present: 1, role: "audience", talk: "t-1" }],
+  [{ present: 1, talk: "a b" }, { present: 1 }],
 ])("the address %o presents as %o", (search, parsed) => {
   expect(presentSearchOf(search)).toEqual(parsed)
 })

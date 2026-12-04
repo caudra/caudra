@@ -31,13 +31,15 @@ import {
   PRESENTER,
   PRESENTING,
   PREVIOUS,
+  RIVAL_PRESENTER,
   slidePosition,
   SLIDES,
   slideTitle,
   stepPosition,
+  TALK_ENDED,
   typedSlide,
 } from "./drawing-words"
-import { openAudience, type AudienceOpened } from "./present/audience"
+import { openAudience, type AudienceOpened, type AudienceWindow } from "./present/audience"
 import { GoTo } from "./present/goto"
 import { KeyHelp } from "./present/help"
 import { fileWithInk } from "./present/ink"
@@ -83,13 +85,14 @@ interface Leaving {
   key: number
 }
 
-/** What lets Present run a talk across windows: the window it is, none for Present alone, how it
- * becomes the presenter's, the address of the audience's window at a place, and the deck the
- * windows share. */
+/** What lets Present run a talk across windows: the window it is, none for Present alone, the talk
+ * its address names, how it becomes the presenter's window of a talk, the address of the audience's
+ * window of a talk at a place, and the deck the windows share. */
 export interface Talk {
   role: PresentRole | null
-  become: (role: PresentRole) => void
-  audienceHref: (place: Place) => string | null
+  id: string | null
+  become: (role: PresentRole, talk: string) => void
+  audienceHref: (place: Place, talk: string) => string | null
   deck: string
 }
 
@@ -171,6 +174,9 @@ export function DrawingPresent({
   const [cursor, setCursor] = useState<SlidePoint | null>(null)
   const [audience, setAudience] = useState<AudienceOpened | null>(null)
   const [presenterId] = useState(randomId)
+  const [ownTalk] = useState(randomId)
+  const [rival, setRival] = useState(false)
+  const [ended, setEnded] = useState(false)
   const [heardInk, setHeardInk] = useState<PageInk | null>(null)
   const [heardLive, setHeardLive] = useState<LiveInk | null>(null)
   const [keeping, setKeeping] = useState(false)
@@ -178,11 +184,13 @@ export function DrawingPresent({
   const moves = useRef(0)
   const toPresenter = useRef<((command: Command) => void) | null>(null)
   const publish = useRef<ReturnType<typeof presenterSync> | null>(null)
+  const audienceWindow = useRef<AudienceWindow | null>(null)
   const role = talk?.role ?? null
+  const talkId = talk?.id ?? ownTalk
   useWakeLock()
 
+  const elements = useMemo(() => (Array.isArray(file.elements) ? file.elements.filter(isFields) : []), [file])
   const stepsAt = useMemo(() => {
-    const elements = Array.isArray(file.elements) ? file.elements.filter(isFields) : []
     const known = new Map<string, number>()
     return (index: number) => {
       const slide = slides[index]
@@ -191,7 +199,7 @@ export function DrawingPresent({
       known.set(slide.id, steps)
       return steps
     }
-  }, [file, slides])
+  }, [elements, slides])
   const count = slides.length
   const at = locate(slides, place, stepsAt)
   const steps = stepsAt(at.slide)
@@ -214,17 +222,27 @@ export function DrawingPresent({
     setPlace(placed(slides, to))
   }
   const stepBy = (by: number) => go(by > 0 ? nextStep(at, count, stepsAt) : previousStep(at, stepsAt))
-  const leave = () => close(placed(slides, at))
+  const leave = () => {
+    publish.current?.end(true)
+    close(placed(slides, at))
+  }
   const openSlide = (index: number) => {
     setLayer(null)
     go(jumpTo(index, count))
   }
-  /** Turns the page into the presenter's view and opens the audience's window at the slide shown. */
+  /** Turns the page into the presenter's view and opens the audience's window at the slide shown, or
+   * brings it forward while it is open. */
   const openPresenter = () => {
     if (!talk) return
-    if (role !== "presenter") talk.become("presenter")
-    const href = talk.audienceHref(placed(slides, at))
-    if (href !== null) void openAudience(href, window).then(setAudience)
+    if (role !== "presenter") talk.become("presenter", talkId)
+    const open = audienceWindow.current
+    if (open && !open.closed) return open.focus()
+    const href = talk.audienceHref(placed(slides, at), talkId)
+    if (href === null) return
+    const { shown, placed: moved } = openAudience(href, window)
+    audienceWindow.current = shown
+    setAudience(shown ? "opened" : "blocked")
+    void moved.then((done) => done && setAudience("placed"))
   }
 
   const shownState = { slide: { id: slide.id, index: at.slide }, step: at.step, blank, timer, cursor }
@@ -235,32 +253,45 @@ export function DrawingPresent({
     else setBlank(command !== blank && (command === "black" || command === "white") ? command : null)
   })
   const follow = useEffectEvent((state: PresentState) => {
+    setEnded(false)
     setBlank(state.blank)
     setCursor(state.cursor)
     go(locate(slides, { id: state.slide.id, slide: state.slide.index, step: state.step }, stepsAt))
   })
+  /** Shows the audience that the talk ended, or closes its window when the presenter left the talk and
+   * the presenter's page opened the window. */
+  const talkEnded = useEffectEvent((left: boolean) => {
+    setEnded(true)
+    setHeardInk(null)
+    setHeardLive(null)
+    if (left && window.opener) window.close()
+  })
   useEffect(() => {
     if (talk === undefined || role === null) return
-    const port = new BroadcastChannel(channelName(talk.deck))
+    const port = new BroadcastChannel(channelName(talk.deck, talkId))
     if (role === "presenter") {
-      const sync = presenterSync(port, presenterId, forwarded)
+      const sync = presenterSync(port, presenterId, forwarded, setRival)
+      const gone = () => sync.end(false)
       publish.current = sync
       published()
       publishedInk()
+      window.addEventListener("pagehide", gone)
       return () => {
+        window.removeEventListener("pagehide", gone)
         publish.current = null
+        gone()
         sync.close()
         port.close()
       }
     }
-    const sync = audienceSync(port, follow, { ink: setHeardInk, live: setHeardLive })
+    const sync = audienceSync(port, follow, { ink: setHeardInk, live: setHeardLive, end: talkEnded })
     toPresenter.current = sync.command
     return () => {
       toPresenter.current = null
       sync.close()
       port.close()
     }
-  }, [talk?.deck, role])
+  }, [talk?.deck, role, talkId])
   useEffect(() => published(), [slide.id, at.slide, at.step, blank, timer, cursor])
   useEffect(() => publishedInk(), [slide.id, ink.page.strokes])
 
@@ -285,6 +316,10 @@ export function DrawingPresent({
     },
     []
   )
+
+  const toggleScreen = () => {
+    if (document.fullscreenEnabled) toggleFullscreen()
+  }
 
   /** Runs `command` while no layer covers the slide, and answers whether it took the key. */
   const runCommand = (command: Command): boolean => {
@@ -322,7 +357,7 @@ export function DrawingPresent({
         else if (pending === "") leave()
         break
       case "fullscreen":
-        if (document.fullscreenEnabled) toggleFullscreen()
+        toggleScreen()
         break
       case "overview":
         setSelected(at.slide)
@@ -386,10 +421,10 @@ export function DrawingPresent({
     const typing = typesText(target, event.key)
     if (role === "audience") {
       const pressed = commandOf(event)
-      if (pressed === "fullscreen") {
-        if (document.fullscreenEnabled) toggleFullscreen()
-      } else if (pressed === "escape") leave()
-      else if (pressed !== null && FORWARDED.has(pressed)) toPresenter.current?.(pressed)
+      if (pressed === "fullscreen") toggleScreen()
+      else if (pressed === "escape") {
+        if (document.fullscreenElement) void document.exitFullscreen().catch(() => {})
+      } else if (pressed !== null && FORWARDED.has(pressed)) toPresenter.current?.(pressed)
       else return
       return consume()
     }
@@ -435,10 +470,22 @@ export function DrawingPresent({
     })
   const heard = heardInk?.slide === slide.id ? heardInk.strokes : []
   const heardStroke = heardLive?.slide === slide.id ? heardLive.stroke : null
+  const fullscreenButton = fullscreen !== null && (
+    <button type="button" className="media-action text-white" aria-pressed={fullscreen} onClick={toggleFullscreen} aria-label={fullscreen ? LEAVE_FULL_SCREEN : FULL_SCREEN} title={fullscreen ? LEAVE_FULL_SCREEN : FULL_SCREEN}>
+      {fullscreen ? <MinimizeIcon className="size-4" /> : <MaximizeIcon className="size-4" />}
+    </button>
+  )
   const inkLayer = audienceView ? <InkLayer strokes={heard} live={heardStroke} aspect={aspect} theme={theme} /> : <InkLayer strokes={ink.page.strokes} aspect={aspect} theme={theme} pen={ink.pen} />
   return createPortal(
     <div role="dialog" aria-modal="true" aria-label={PRESENTING} className="fixed inset-0 z-50 flex flex-col bg-black text-white select-none" data-testid="drawing-present" data-role={role ?? undefined} onClick={(event) => releaseClicked(event.target, event.detail)}>
-      {!(audienceView && fullscreen) && (
+      {audienceView ? (
+        <>
+          <span className="sr-only" data-testid="slide-caption">
+            {slidePosition(at.slide, count)} {title}
+          </span>
+          {fullscreen === false && <div className="absolute top-0 right-0 z-40 p-1 opacity-0 transition-opacity focus-within:opacity-100 hover:opacity-100">{fullscreenButton}</div>}
+        </>
+      ) : (
         <div className="flex shrink-0 items-center gap-1 p-1">
           <button type="button" className="media-action text-white" onClick={leave} aria-label={LEAVE_PRESENTING} title={LEAVE_PRESENTING}>
             <XIcon className="size-4" />
@@ -447,54 +494,49 @@ export function DrawingPresent({
             <span className="opacity-70">{slidePosition(at.slide, count)}</span>{" "}
             <span className={`transition-opacity duration-500 ${captioned || typed !== "" ? "opacity-100" : "opacity-0"}`}>{typed === "" ? title : typedSlide(typed)}</span>
           </span>
-          {!audienceView && (
-            <>
-              {audience === "placed" || audience === "blocked" ? (
-                <span className="shrink-0 px-1 text-xs" role="status" data-testid="audience-status">
-                  {audience === "placed" ? AUDIENCE_PLACED : AUDIENCE_BLOCKED}
-                </span>
-              ) : null}
-              {steps > 0 && role !== "presenter" && (
-                <span className="shrink-0 px-1 text-xs opacity-70" data-testid="slide-step">
-                  {stepPosition(at.step, steps)}
-                </span>
-              )}
-              {talk && (
-                <button type="button" className="media-action text-white" onClick={openPresenter}>
-                  <MonitorUpIcon className="size-4" />
-                  {role === "presenter" ? OPEN_AUDIENCE : PRESENTER}
-                </button>
-              )}
-              <button type="button" className="media-action text-white" aria-pressed={strip} onClick={() => setStrip(!strip)}>
-                <GalleryHorizontalIcon className="size-4" />
-                {SLIDES}
-              </button>
-              <button type="button" className="media-action text-white" aria-pressed={layer === "overview"} onClick={() => (layer === "overview" ? setLayer(null) : runCommand("overview"))} aria-label={OVERVIEW} title={OVERVIEW}>
-                <LayoutGridIcon className="size-4" />
-              </button>
-              <button type="button" className="media-action text-white" aria-pressed={ink.pen.active} onClick={ink.toggle}>
-                <PencilLineIcon className="size-4" />
-                {DRAW}
-              </button>
-              {addSlide && (
-                <button type="button" className="media-action text-white" onClick={() => addSlide(slide, title, shownOnSlide(file.elements as Fields[], slide).flatMap(({ id }) => (typeof id === "string" ? [id] : [])))}>
-                  <AtSignIcon className="size-4" />
-                  {ADD_SLIDE}
-                </button>
-              )}
-              <DrawingExportMenu className="media-action text-white" exports={exports} exportDeck={exportDeck} slidePng={() => slidePicture(hash, file, slide, { theme, pixels: VIEW_PIXELS }).then((png) => downloadBlob(png, slidePngName(at.slide + 1, title)))} />
-            </>
+          {rival && (
+            <span className="shrink-0 px-1 text-xs text-amber-300" role="status" data-testid="rival-presenter">
+              {RIVAL_PRESENTER}
+            </span>
           )}
-          {fullscreen !== null && (
-            <button type="button" className="media-action text-white" aria-pressed={fullscreen} onClick={toggleFullscreen} aria-label={fullscreen ? LEAVE_FULL_SCREEN : FULL_SCREEN} title={fullscreen ? LEAVE_FULL_SCREEN : FULL_SCREEN}>
-              {fullscreen ? <MinimizeIcon className="size-4" /> : <MaximizeIcon className="size-4" />}
+          {audience === "placed" || audience === "blocked" ? (
+            <span className="shrink-0 px-1 text-xs" role="status" data-testid="audience-status">
+              {audience === "placed" ? AUDIENCE_PLACED : AUDIENCE_BLOCKED}
+            </span>
+          ) : null}
+          {steps > 0 && role !== "presenter" && (
+            <span className="shrink-0 px-1 text-xs opacity-70" data-testid="slide-step">
+              {stepPosition(at.step, steps)}
+            </span>
+          )}
+          {talk && (
+            <button type="button" className="media-action text-white" onClick={openPresenter}>
+              <MonitorUpIcon className="size-4" />
+              {role === "presenter" ? OPEN_AUDIENCE : PRESENTER}
             </button>
           )}
-          {!audienceView && (
-            <button type="button" className="media-action text-white" aria-pressed={help} onClick={() => setHelp(!help)} aria-label={PRESENT_KEYS_TITLE} title={PRESENT_KEYS_TITLE}>
-              <KeyboardIcon className="size-4" />
+          <button type="button" className="media-action text-white" aria-pressed={strip} onClick={() => setStrip(!strip)}>
+            <GalleryHorizontalIcon className="size-4" />
+            {SLIDES}
+          </button>
+          <button type="button" className="media-action text-white" aria-pressed={layer === "overview"} onClick={() => (layer === "overview" ? setLayer(null) : runCommand("overview"))} aria-label={OVERVIEW} title={OVERVIEW}>
+            <LayoutGridIcon className="size-4" />
+          </button>
+          <button type="button" className="media-action text-white" aria-pressed={ink.pen.active} onClick={ink.toggle}>
+            <PencilLineIcon className="size-4" />
+            {DRAW}
+          </button>
+          {addSlide && (
+            <button type="button" className="media-action text-white" onClick={() => addSlide(slide, title, shownOnSlide(elements, slide).flatMap(({ id }) => (typeof id === "string" ? [id] : [])))}>
+              <AtSignIcon className="size-4" />
+              {ADD_SLIDE}
             </button>
           )}
+          <DrawingExportMenu className="media-action text-white" exports={exports} exportDeck={exportDeck} slidePng={() => slidePicture(hash, file, slide, { theme, pixels: VIEW_PIXELS }).then((png) => downloadBlob(png, slidePngName(at.slide + 1, title)))} />
+          {fullscreenButton}
+          <button type="button" className="media-action text-white" aria-pressed={help} onClick={() => setHelp(!help)} aria-label={PRESENT_KEYS_TITLE} title={PRESENT_KEYS_TITLE}>
+            <KeyboardIcon className="size-4" />
+          </button>
         </div>
       )}
       {ink.pen.active && !audienceView && <InkBar ink={ink} theme={theme} keep={keepInk} keeping={keeping} />}
@@ -554,6 +596,11 @@ export function DrawingPresent({
       {help && <KeyHelp close={() => setHelp(false)} />}
       {blank !== null && role !== "presenter" && (
         <div className={`absolute inset-0 z-30 ${blank === "black" ? "bg-black" : "bg-white"}`} data-testid="present-blank" data-blank={blank} onClick={audienceView ? undefined : () => setBlank(null)} />
+      )}
+      {audienceView && ended && (
+        <p className="absolute inset-0 z-30 flex items-center justify-center bg-black text-sm text-white/60" role="status" data-testid="talk-ended">
+          {TALK_ENDED}
+        </p>
       )}
     </div>,
     document.body
