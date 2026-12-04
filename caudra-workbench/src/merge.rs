@@ -572,6 +572,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_diff_landing_after_a_conflict_was_opened_opens_nothing() {
+        let (tmp, mut workbench) = merged(Some(CURRENT));
+        fs::write(tmp.path().join(LATER), EDITED).expect("a later change");
+        workbench.handle_key(press(keys::REFRESH));
+        *workbench.scm.reads_mut() = ScmReads::manual();
+        workbench.scm.select(Section::Unstaged, Some(1));
+        workbench.handle_key(press(keys::OPEN_DIFF));
+        workbench.focus = Focus::Sidebar;
+        workbench.scm.select(Section::Unstaged, Some(0));
+        workbench.handle_key(press(keys::OPEN_DIFF));
+
+        workbench.scm.reads_mut().finish_next();
+        workbench.scm.reads_mut().finish_next();
+        workbench.tick();
+
+        assert_eq!(workbench.editor.tabs().len(), 1, "{OPENED_STALE}");
+        assert_eq!(unresolved(&workbench), Some(2), "{OPENED_STALE}");
+    }
+
+    #[test]
     fn a_conflict_asked_before_the_workbench_closed_owes_nothing() {
         let (_tmp, mut workbench) = merged(Some(CURRENT));
         *workbench.scm.reads_mut() = ScmReads::manual();
