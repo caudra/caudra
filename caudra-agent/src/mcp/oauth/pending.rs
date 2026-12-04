@@ -15,7 +15,7 @@ use super::registration::{self, ClientRegistration};
 use super::{
     AUTH_TIMEOUT, ClientChoice, HTTP_TIMEOUT, OAuthError, build_authorization_url,
     build_http_client, check_response_issuer, choose_client, lock_tokens, pkce, probe_challenge,
-    require_pkce, token,
+    require_pkce, shown_issuer, stored_name, token,
 };
 use crate::mcp::config::OauthClientConfig;
 use crate::mcp::error::McpError;
@@ -68,6 +68,8 @@ pub enum FinishError {
     Expired,
     #[error("the sign-in already used its code; start it again")]
     Spent,
+    #[error("the server's sign-in changed while this one finished; start it again")]
+    Superseded,
     #[error(transparent)]
     Failed(#[from] McpError),
 }
@@ -119,7 +121,8 @@ pub async fn begin(
     )
     .map_err(|e| target.failed(e))?;
 
-    let stored = load_mcp_auth(storage, &target.name, &target.url);
+    let name = stored_name(&target.name).map_err(|e| target.failed(e))?;
+    let stored = load_mcp_auth(storage, &name, &target.url);
     let own_redirect_uri = server_redirect_uri(&redirect_uri, &target.name, &target.url);
     let choice = choose_client(
         target.static_client.clone(),
@@ -141,7 +144,7 @@ pub async fn begin(
             (client, own_redirect_uri)
         }
     };
-    info!(server = %target.name, %issuer, client_id = %client.client_id, "using OAuth client");
+    info!(server = %target.name, issuer = shown_issuer(&issuer).as_deref(), client_id = %client.client_id, "using OAuth client");
 
     let pkce = pkce::generate().map_err(|e| target.failed(e))?;
     let state = random_state().map_err(|e| target.failed(e))?;
@@ -203,25 +206,31 @@ impl PendingAuth {
     }
 
     /// Finishes the sign-in with the URL the browser was sent back to,
-    /// pasted from its address bar, and stores the tokens.
+    /// pasted from its address bar, and stores the tokens while `current`
+    /// still holds.
     pub async fn finish(
         &self,
         pasted: &str,
         storage: &StateDir,
+        current: impl FnOnce() -> bool,
     ) -> Result<McpAuthData, FinishError> {
         if self.expired() {
             return Err(FinishError::Expired);
         }
         let callback = read_redirect(pasted, &self.redirect_uri, &self.state)?;
-        self.exchange(callback, storage).await
+        self.exchange(callback, storage, current).await
     }
 
     /// Trades the code `callback` carries for tokens and stores them, once:
-    /// the first call spends the sign-in, whatever its outcome.
+    /// the first call spends the sign-in, whatever its outcome. `current`
+    /// answers under the server's token lock, just before they are stored,
+    /// whether this sign-in still speaks for the server; once it does not,
+    /// they are dropped.
     pub(super) async fn exchange(
         &self,
         callback: CallbackResult,
         storage: &StateDir,
+        current: impl FnOnce() -> bool,
     ) -> Result<McpAuthData, FinishError> {
         if self.spent.swap(true, Ordering::AcqRel) {
             return Err(FinishError::Spent);
@@ -263,10 +272,15 @@ impl PendingAuth {
             token_endpoint: Some(self.token_endpoint.clone()),
             issuer: Some(self.issuer.clone()),
         };
-        let _lock = lock_tokens(storage, &target.name)
+        let name = stored_name(&target.name).map_err(|e| target.failed(e))?;
+        let _lock = lock_tokens(storage, &name)
             .await
             .map_err(|e| target.failed(e))?;
-        save_mcp_auth(storage, &target.name, &data).map_err(|e| target.failed(e))?;
+        if !current() {
+            info!(server = %target.name, "MCP sign-in superseded; dropping its tokens");
+            return Err(FinishError::Superseded);
+        }
+        save_mcp_auth(storage, &name, &data).map_err(|e| target.failed(e))?;
         info!(server = %target.name, "OAuth authentication complete");
         Ok(data)
     }
@@ -282,7 +296,7 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use caudra_storage::StateDir;
-    use caudra_storage::auth::load_mcp_auth;
+    use caudra_storage::auth::{McpAuthData, McpServerName, load_mcp_auth};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use test_case::test_case;
@@ -434,6 +448,14 @@ mod tests {
         smol::block_on(begin(target, None, redirect_uri, storage)).unwrap()
     }
 
+    fn stored(storage: &StateDir, base: &str) -> Option<McpAuthData> {
+        load_mcp_auth(
+            storage,
+            &McpServerName::new(SERVER).unwrap(),
+            &format!("{base}/mcp"),
+        )
+    }
+
     fn param(pairs: impl Iterator<Item = (String, String)>, name: &str) -> String {
         let mut values = pairs.filter(|(key, _)| key == name);
         let (_, value) = values.next().unwrap_or_else(|| panic!("no {name}"));
@@ -475,7 +497,8 @@ mod tests {
                 .contains(&format!("client_id={CLIENT_ID}"))
         );
 
-        let stray = smol::block_on(pending.finish(&redirect(&pending, "other", ""), &storage));
+        let stray =
+            smol::block_on(pending.finish(&redirect(&pending, "other", ""), &storage, || true));
         assert!(matches!(
             stray,
             Err(FinishError::Redirect(RedirectError::StateMismatch))
@@ -483,13 +506,15 @@ mod tests {
         assert!(token_requests(&seen).is_empty());
 
         let data =
-            smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage)).unwrap();
+            smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage, || true))
+                .unwrap();
         assert_eq!(data.tokens.unwrap().access, ACCESS);
-        let stored = load_mcp_auth(&storage, SERVER, &format!("{base}/mcp")).unwrap();
+        let stored = stored(&storage, &base).unwrap();
         assert_eq!(stored.tokens.unwrap().access, ACCESS);
         assert_eq!(stored.client_id, CLIENT_ID);
 
-        let again = smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage));
+        let again =
+            smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage, || true));
         assert!(matches!(again, Err(FinishError::Spent)));
         let [exchange] = token_requests(&seen).try_into().unwrap();
         let verifier = form_param(&exchange, "code_verifier");
@@ -507,6 +532,24 @@ mod tests {
         );
         assert_eq!(form_param(&exchange, "resource"), format!("{base}/mcp"));
         assert_eq!(form_param(&exchange, "code"), CODE);
+    }
+
+    /// A sign-in that no longer speaks for the server, checked under its
+    /// token lock, stores nothing.
+    #[test]
+    fn a_superseded_sign_in_stores_nothing() {
+        let (base, seen) = spawn_auth_server(false, false, minted());
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let pending = begun(&base, &storage, Some(client()));
+        let state = state_of(&pending);
+
+        let result =
+            smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage, || false));
+
+        assert!(matches!(result, Err(FinishError::Superseded)), "{result:?}");
+        assert_eq!(token_requests(&seen).len(), 1);
+        assert!(stored(&storage, &base).is_none());
     }
 
     /// A client Caudra registers returns to a path of its own for this
@@ -534,10 +577,10 @@ mod tests {
         let state = state_of(&pending);
         let on_shared = format!("{shared}?code={CODE}&state={state}");
         assert!(matches!(
-            smol::block_on(pending.finish(&on_shared, &storage)),
+            smol::block_on(pending.finish(&on_shared, &storage, || true)),
             Err(FinishError::Redirect(RedirectError::Elsewhere { .. }))
         ));
-        smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage)).unwrap();
+        smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage, || true)).unwrap();
 
         let again = begun(&base, &storage, None);
 
@@ -557,14 +600,15 @@ mod tests {
         let pending = begun(&base, &storage, Some(client()));
         let state = state_of(&pending);
 
-        let result = smol::block_on(pending.finish(&redirect(&pending, &state, extra), &storage));
+        let result =
+            smol::block_on(pending.finish(&redirect(&pending, &state, extra), &storage, || true));
 
         let Err(FinishError::Failed(error @ McpError::OAuthFailed { .. })) = result else {
             panic!("expected a failed sign-in, got {result:?}");
         };
         assert!(!error.to_string().contains(OTHER_ISSUER), "{error}");
         assert!(token_requests(&seen).is_empty());
-        assert!(load_mcp_auth(&storage, SERVER, &format!("{base}/mcp")).is_none());
+        assert!(stored(&storage, &base).is_none());
     }
 
     /// A token endpoint that repeats what it was sent, and more, leaves no
@@ -588,7 +632,8 @@ mod tests {
         let pending = begun(&base, &storage, Some(client()));
         let state = state_of(&pending);
 
-        let result = smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage));
+        let result =
+            smol::block_on(pending.finish(&redirect(&pending, &state, ""), &storage, || true));
 
         let Err(FinishError::Failed(error)) = result else {
             panic!("expected a failed exchange, got {result:?}");

@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use caudra_config::ProxyRoute;
 use caudra_config::client::{self, Body, HttpClient, Response as HttpResponse, TransportError};
-use caudra_storage::auth::load_mcp_auth;
+use caudra_storage::auth::{McpServerName, load_mcp_auth};
 use futures_lite::io::BufReader;
 use futures_lite::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, future};
 use http::header::{
@@ -175,7 +175,8 @@ impl HttpTransport {
             }
             Some(AuthSource::Lent(_)) => None,
             Some(AuthSource::Stored(storage)) => configured.or_else(|| {
-                let tokens = load_mcp_auth(storage, name, url)?.tokens?;
+                let name = McpServerName::new(name).ok()?;
+                let tokens = load_mcp_auth(storage, &name, url)?.tokens?;
                 Some(bearer(&tokens.access))
             }),
             None => configured,
@@ -1084,7 +1085,7 @@ mod tests {
     use test_case::test_case;
 
     use caudra_storage::StateDir;
-    use caudra_storage::auth::{McpAuthData, OAuthTokens, save_mcp_auth};
+    use caudra_storage::auth::{McpAuthData, McpServerName, OAuthTokens, save_mcp_auth};
     use std::io::{BufRead, BufReader as StdBufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::sync::atomic::AtomicUsize;
@@ -1280,6 +1281,10 @@ mod tests {
                 respond(stream, status, &[], &body);
             }
         })
+    }
+
+    fn srv() -> McpServerName {
+        McpServerName::new("srv").unwrap()
     }
 
     fn stored_auth(server_url: &str, access: &str, refresh: &str) -> McpAuthData {
@@ -1522,13 +1527,13 @@ mod tests {
         });
 
         let url = format!("{base}/mcp");
-        save_mcp_auth(&storage, "srv", &stored_auth(&url, "old-token", "r1")).unwrap();
+        save_mcp_auth(&storage, &srv(), &stored_auth(&url, "old-token", "r1")).unwrap();
 
         let transport = transport_with(&url, HashMap::new(), Some(storage.clone()));
         let result = send(&transport, TOOLS_LIST_METHOD).unwrap();
         assert_eq!(result, json!({"ok": true}));
 
-        let saved = load_mcp_auth(&storage, "srv", &url).unwrap();
+        let saved = load_mcp_auth(&storage, &srv(), &url).unwrap();
         let tokens = saved.tokens.unwrap();
         assert_eq!(tokens.access, "new-token");
         assert_eq!(tokens.refresh, "r1");
@@ -1545,7 +1550,7 @@ mod tests {
             move |req: &Req| oauth_routes(&base, req).unwrap_or((401, String::new()))
         });
         let url = format!("{base}/mcp");
-        save_mcp_auth(&storage, "srv", &stored_auth(&url, "old-token", "r1")).unwrap();
+        save_mcp_auth(&storage, &srv(), &stored_auth(&url, "old-token", "r1")).unwrap();
 
         let transport = transport_with(&url, HashMap::new(), Some(storage));
         let err = send(&transport, TOOLS_LIST_METHOD).unwrap_err();
@@ -1615,7 +1620,7 @@ mod tests {
             }
         });
         let url = format!("{base}/mcp");
-        save_mcp_auth(&storage, "srv", &stored_auth(&url, "old-token", "r1")).unwrap();
+        save_mcp_auth(&storage, &srv(), &stored_auth(&url, "old-token", "r1")).unwrap();
 
         let transport = transport_with(&url, HashMap::new(), Some(storage));
         let result = send(&transport, TOOLS_LIST_METHOD).unwrap();
@@ -1658,7 +1663,7 @@ mod tests {
             }
         });
         let url = format!("{base}/mcp");
-        save_mcp_auth(&storage, "srv", &stored_auth(&url, "old-token", "r1")).unwrap();
+        save_mcp_auth(&storage, &srv(), &stored_auth(&url, "old-token", "r1")).unwrap();
 
         let holders: Vec<_> = (0..2)
             .map(|_| {
@@ -1677,7 +1682,7 @@ mod tests {
         }
 
         assert_eq!(refreshes.load(Ordering::SeqCst), 1);
-        let saved = load_mcp_auth(&storage, "srv", &url).unwrap();
+        let saved = load_mcp_auth(&storage, &srv(), &url).unwrap();
         assert_eq!(saved.tokens.unwrap().refresh, "r2");
     }
 

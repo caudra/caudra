@@ -27,6 +27,8 @@ const EXPIRES_FIELD: &str = "expires";
 const REFRESH_FIELD: &str = "refresh";
 const REDACTED: &str = "<redacted>";
 const WORKCELL_AUTH_DIR: &str = "workcell";
+const JSON_EXTENSION: &str = "json";
+const LOCK_EXTENSION: &str = "lock";
 const DECISION_AUTH_DIR: &str = "decisions";
 const EMBEDDING_AUTH_DIR: &str = "embeddings";
 const IMAGE_AUTH_DIR: &str = "images";
@@ -36,8 +38,48 @@ const WORKCELL_CREDENTIAL_FILE_MAX_BYTES: usize = MAX_WORKCELL_BEARER_TOKEN_BYTE
 pub const MAX_WORKCELL_CREDENTIAL_NAME_BYTES: usize = 64;
 pub const MAX_WORKCELL_BEARER_TOKEN_BYTES: usize = 16 * 1024;
 pub const MAX_NAME_BYTES: usize = 64;
+pub const MAX_MCP_SERVER_NAME_BYTES: usize = 64;
 /// Long enough for another process to finish one MCP token renewal.
 pub const MCP_AUTH_LOCK_WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "an MCP server name is 1 to {MAX_MCP_SERVER_NAME_BYTES} ASCII letters, digits, and hyphens"
+)]
+pub struct InvalidMcpServerName;
+
+/// An MCP server's name as `mcp.toml` takes it. It keys the server's token
+/// and lock files, so it only ever names a file in the auth directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct McpServerName(String);
+
+impl McpServerName {
+    pub fn new(name: &str) -> Result<Self, InvalidMcpServerName> {
+        if is_valid_mcp_server_name(name) {
+            Ok(Self(name.to_owned()))
+        } else {
+            Err(InvalidMcpServerName)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for McpServerName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+pub fn is_valid_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_MCP_SERVER_NAME_BYTES
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
@@ -383,12 +425,6 @@ pub fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
-fn auth_path(dir: &StateDir, filename: &str) -> PathBuf {
-    dir.persistent_path()
-        .join(AUTH_DIR)
-        .join(format!("{filename}.json"))
-}
-
 fn workcell_auth_path(dir: &StateDir, name: &WorkcellCredentialName) -> PathBuf {
     dir.persistent_path()
         .join(AUTH_DIR)
@@ -644,8 +680,18 @@ pub fn delete_workcell_credential(
     delete_auth(&workcell_auth_path(dir, name))
 }
 
-pub fn load_mcp_auth(dir: &StateDir, server_name: &str, expected_url: &str) -> Option<McpAuthData> {
-    let data: McpAuthData = load_auth(&auth_path(dir, &format!("mcp-{server_name}")))?;
+fn mcp_auth_path(dir: &StateDir, server_name: &McpServerName, extension: &str) -> PathBuf {
+    dir.persistent_path()
+        .join(AUTH_DIR)
+        .join(format!("mcp-{server_name}.{extension}"))
+}
+
+pub fn load_mcp_auth(
+    dir: &StateDir,
+    server_name: &McpServerName,
+    expected_url: &str,
+) -> Option<McpAuthData> {
+    let data: McpAuthData = load_auth(&mcp_auth_path(dir, server_name, JSON_EXTENSION))?;
     if data.server_url != expected_url {
         return None;
     }
@@ -659,22 +705,22 @@ pub fn load_mcp_auth(dir: &StateDir, server_name: &str, expected_url: &str) -> O
 
 pub fn save_mcp_auth(
     dir: &StateDir,
-    server_name: &str,
+    server_name: &McpServerName,
     data: &McpAuthData,
 ) -> Result<(), StorageError> {
-    save_auth(&auth_path(dir, &format!("mcp-{server_name}")), data)
+    save_auth(&mcp_auth_path(dir, server_name, JSON_EXTENSION), data)
 }
 
 /// Deletes `server_name`'s MCP tokens under its lock, so a renewal in flight
 /// finishes first and cannot store them again.
-pub fn delete_mcp_auth(dir: &StateDir, server_name: &str) -> Result<bool, StorageError> {
+pub fn delete_mcp_auth(dir: &StateDir, server_name: &McpServerName) -> Result<bool, StorageError> {
     let _lock = hold_mcp_auth(dir, server_name)?;
-    delete_auth(&auth_path(dir, &format!("mcp-{server_name}")))
+    delete_auth(&mcp_auth_path(dir, server_name, JSON_EXTENSION))
 }
 
 /// [`lock_mcp_auth`] for up to [`MCP_AUTH_LOCK_WAIT`], or
 /// [`StorageError::McpAuthBusy`] while another holder still has it.
-pub fn hold_mcp_auth(dir: &StateDir, server_name: &str) -> Result<File, StorageError> {
+pub fn hold_mcp_auth(dir: &StateDir, server_name: &McpServerName) -> Result<File, StorageError> {
     lock_mcp_auth(dir, server_name, MCP_AUTH_LOCK_WAIT)?.ok_or(StorageError::McpAuthBusy)
 }
 
@@ -684,14 +730,14 @@ pub fn hold_mcp_auth(dir: &StateDir, server_name: &str) -> Result<File, StorageE
 /// holder still has it.
 pub fn lock_mcp_auth(
     dir: &StateDir,
-    server_name: &str,
+    server_name: &McpServerName,
     wait: Duration,
 ) -> Result<Option<File>, StorageError> {
-    let path = dir
-        .persistent_path()
-        .join(AUTH_DIR)
-        .join(format!("mcp-{server_name}.lock"));
-    exclusive_state_lock_within(&path, AUTH_FILE_MODE, wait)
+    exclusive_state_lock_within(
+        &mcp_auth_path(dir, server_name, LOCK_EXTENSION),
+        AUTH_FILE_MODE,
+        wait,
+    )
 }
 
 pub fn load_decision_credentials(
@@ -784,6 +830,33 @@ mod tests {
             token_endpoint: None,
             issuer: None,
         }
+    }
+
+    fn auth_path(dir: &StateDir, filename: &str) -> PathBuf {
+        dir.persistent_path()
+            .join(AUTH_DIR)
+            .join(format!("{filename}.{JSON_EXTENSION}"))
+    }
+
+    fn server(name: &str) -> McpServerName {
+        McpServerName::new(name).unwrap()
+    }
+
+    /// A name only ever keys a file of its own in the auth directory.
+    #[test_case("" ; "empty")]
+    #[test_case(".." ; "parent")]
+    #[test_case("a/b" ; "slash")]
+    #[test_case("a\\b" ; "backslash")]
+    #[test_case("a\0b" ; "nul")]
+    #[test_case("a.b" ; "dot")]
+    fn mcp_server_names_hold_no_path(name: &str) {
+        assert_eq!(McpServerName::new(name), Err(InvalidMcpServerName));
+    }
+
+    #[test]
+    fn mcp_server_names_are_bounded() {
+        assert!(McpServerName::new(&"x".repeat(MAX_MCP_SERVER_NAME_BYTES)).is_ok());
+        assert!(McpServerName::new(&"x".repeat(MAX_MCP_SERVER_NAME_BYTES + 1)).is_err());
     }
 
     #[test_case(0,                              true  ; "epoch_is_expired")]
@@ -1097,8 +1170,8 @@ mod tests {
             }),
             ..test_mcp_data()
         };
-        save_mcp_auth(&dir, "srv", &data).unwrap();
-        let loaded = load_mcp_auth(&dir, "srv", TEST_URL).unwrap();
+        save_mcp_auth(&dir, &server("srv"), &data).unwrap();
+        let loaded = load_mcp_auth(&dir, &server("srv"), TEST_URL).unwrap();
         assert_eq!(loaded.client_id, "client-123");
         assert_eq!(loaded.tokens.unwrap().access, "acc");
     }
@@ -1120,8 +1193,8 @@ mod tests {
     fn mcp_auth_load_returns_none(data: McpAuthData, lookup_url: &str) {
         let tmp = TempDir::new().unwrap();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
-        save_mcp_auth(&dir, "srv", &data).unwrap();
-        assert!(load_mcp_auth(&dir, "srv", lookup_url).is_none());
+        save_mcp_auth(&dir, &server("srv"), &data).unwrap();
+        assert!(load_mcp_auth(&dir, &server("srv"), lookup_url).is_none());
     }
 
     /// Two holders on one state directory, as two processes would be: the
@@ -1131,22 +1204,22 @@ mod tests {
     fn mcp_auth_lock_holders_exclude_each_other() {
         let tmp = TempDir::new().unwrap();
         let dir = StateDir::from_path(tmp.path().to_path_buf());
-        let held = lock_mcp_auth(&dir, "srv", Duration::ZERO).unwrap();
+        let held = lock_mcp_auth(&dir, &server("srv"), Duration::ZERO).unwrap();
         assert!(held.is_some());
 
         assert!(
-            lock_mcp_auth(&dir, "srv", Duration::ZERO)
+            lock_mcp_auth(&dir, &server("srv"), Duration::ZERO)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            lock_mcp_auth(&dir, "other", Duration::ZERO)
+            lock_mcp_auth(&dir, &server("other"), Duration::ZERO)
                 .unwrap()
                 .is_some()
         );
         drop(held);
         assert!(
-            lock_mcp_auth(&dir, "srv", Duration::ZERO)
+            lock_mcp_auth(&dir, &server("srv"), Duration::ZERO)
                 .unwrap()
                 .is_some()
         );
