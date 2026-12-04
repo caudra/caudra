@@ -29,8 +29,8 @@ use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use super::hub_accounts::{
-    Failure, LEASE_BUSY, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING,
-    LEASE_SIGNED_OUT, fits, known_node, lent_mcp, managed_in, tenures, unreadable,
+    Failure, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING, fits,
+    known_node, lent_mcp, managed_in, tenures, unreadable,
 };
 use super::hub_providers::{Exports, REFERENCE_KIND};
 use super::{LinkHub, blocking};
@@ -40,9 +40,9 @@ use crate::routes::AppState;
 
 pub(crate) const HUB_MODELS_PATH: &str = "/api/hub-models";
 pub(crate) const NODE_HUB_MODELS_PATH: &str = "/api/nodes/{id}/hub-models";
-/// Why an endpoint may not leave the hub: its key is read from a variable
-/// of the hub's environment, which the hub never lends.
-pub(crate) const ENV_KEY_KIND: &str = "env_key";
+/// Why an endpoint may not leave the hub now: its key comes from a
+/// variable that is not set on the hub.
+pub(crate) const KEY_UNSET_KIND: &str = "key_unset";
 /// Why an endpoint may not leave the hub: its key could not be read.
 const KEY_UNREADABLE_KIND: &str = "key_unreadable";
 /// Why the hub lends a node an endpoint it was given no more: the hub's
@@ -50,7 +50,7 @@ const KEY_UNREADABLE_KIND: &str = "key_unreadable";
 const REMOVED_KIND: &str = "removed";
 const REMOVED: &str = "The hub no longer defines this endpoint, so the node cannot use it";
 const REFERENCE: &str = "Its base URL or model reads a variable or a file, which never leaves the hub. Write them out in providers.toml to lend it";
-const ENV_KEY: &str = "Its key comes from an environment variable on the hub, which the hub never lends. Save the key on the hub's Models page to lend it";
+const KEY_UNSET: &str = "Its key comes from a variable that is not set where the hub runs. Set it there, or save the key on the hub's Models page, to lend it";
 const KEY_UNREADABLE: &str = "The hub could not read its key; see the server's log";
 const UNSAFE: &str = "Its base URL or model is not one a node takes: the base URL must be http or https with no user name, password, query, or fragment";
 const REVISION_REQUIRED: &str = "Send the ETag the list was read with in If-Match";
@@ -82,6 +82,8 @@ struct Exported {
     protocol: &'static str,
     model: String,
     lent: Result<(HubEndpoint, Option<String>), &'static str>,
+    /// The key the digest was read from, in memory only.
+    key: Option<String>,
 }
 
 /// What the hub may lend of each of its own decision and embedding
@@ -130,6 +132,18 @@ impl EndpointExports {
         (endpoint.keyed != held.keyless).then_some((endpoint, digest.as_deref()))
     }
 
+    /// The definition and key a node is lent for `held`, while it may leave
+    /// the hub keyed.
+    fn lendable_key(&self, held: &EndpointAssignment) -> Option<(&HubEndpoint, &str)> {
+        let (endpoint, _) = self.lendable(held)?;
+        let key = self
+            .0
+            .get(&(held.class, held.name.clone()))?
+            .key
+            .as_deref()?;
+        Some((endpoint, key))
+    }
+
     /// Whether `class`'s endpoint `name` may leave the hub, and keyed, or
     /// why it stays; `None` when the hub defines no such endpoint.
     pub(super) fn offered(
@@ -171,20 +185,28 @@ fn exported<C: EndpointClass>(
     shape: Shape,
     state_dir: &StateDir,
 ) -> ((ModelClass, String), Exported) {
-    let lent = lent::<C>(class, name, def, &shape, state_dir);
+    let (lent, key) = match lent::<C>(class, name, def, &shape, state_dir) {
+        Ok((endpoint, key)) => {
+            let digest = key.as_deref().map(|key| key_digest(key, None));
+            (Ok((endpoint, digest)), key)
+        }
+        Err(code) => (Err(code), None),
+    };
     (
         (class, name.to_owned()),
         Exported {
             protocol: def.destination().protocol,
             model: shape.model,
             lent,
+            key,
         },
     )
 }
 
-/// What a node gets of `def`, the table `name` as written, with its key's
-/// digest, or why it stays on the hub: a reference, a shape a node refuses,
-/// or a key read from a variable or not read at all.
+/// What a node gets of `def`, the table `name` as written, with its key,
+/// or why it stays on the hub: a reference, a shape a node refuses, or a
+/// key the hub cannot read now. The key is the one saved on the hub, else
+/// the value its `api_key_env` names, read on the hub each time.
 fn lent<C: EndpointClass>(
     class: ModelClass,
     name: &str,
@@ -214,23 +236,27 @@ fn lent<C: EndpointClass>(
     if let Some(code) = endpoint.problem() {
         return Err(code);
     }
-    C::resolve(def, name).map_err(|_| REFUSED_DEFINITION)?;
-    let key = C::load_key(state_dir, name).map_err(|error| {
+    let resolved = C::resolve(def, name).map_err(|_| REFUSED_DEFINITION)?;
+    let stored = C::load_key(state_dir, name).map_err(|error| {
         tracing::warn!(class = class.as_str(), endpoint = %name, %error, "could not read a model endpoint's key to lend it");
         KEY_UNREADABLE_KIND
     })?;
+    let key = C::api_key(&resolved, stored).map_err(|error| {
+        tracing::warn!(class = class.as_str(), endpoint = %name, %error, "a model endpoint's key on the hub is not one it sends");
+        KEY_UNREADABLE_KIND
+    })?;
     if key.is_none() && def.api_key_env().is_some() {
-        return Err(ENV_KEY_KIND);
+        return Err(KEY_UNSET_KIND);
     }
     endpoint.keyed = key.is_some();
-    Ok((endpoint, key.map(|key| key_digest(&key, None))))
+    Ok((endpoint, key.map(|key| key.value)))
 }
 
 /// What a user reads of why the hub keeps an endpoint to itself.
 pub(super) fn unlendable_message(reason: &str) -> &'static str {
     match reason {
         REFERENCE_KIND => REFERENCE,
-        ENV_KEY_KIND => ENV_KEY,
+        KEY_UNSET_KIND => KEY_UNSET,
         KEY_UNREADABLE_KIND => KEY_UNREADABLE,
         REMOVED_KIND => REMOVED,
         _ => UNSAFE,
@@ -298,22 +324,13 @@ fn may_lend(
         name: name.to_owned(),
         keyless: false,
     };
-    let Some((endpoint, Some(read_with))) = exports.lendable(&held) else {
+    let Some((endpoint, key)) = exports.lendable_key(&held) else {
         return Err(LEASE_NOT_LEASABLE);
     };
     if definition != Some(endpoint.digest().as_str()) {
         return Err(REFUSED_STALE_DEFINITION);
     }
-    let key = match class {
-        ModelClass::Decisions => DecisionEndpoints::load_key(&links.store, name),
-        ModelClass::Embeddings => EmbeddingEndpoints::load_key(&links.store, name),
-    };
-    match key {
-        Ok(Some(key)) if key_digest(&key, None) == read_with => Ok((key, tenure)),
-        Ok(Some(_)) => Err(LEASE_BUSY),
-        Ok(None) => Err(LEASE_SIGNED_OUT),
-        Err(_) => Err(LEASE_FAILED),
-    }
+    Ok((key.to_owned(), tenure))
 }
 
 /// One of the hub's endpoints, as the hub's own list shows it.
