@@ -28,8 +28,8 @@ use caudra_serve::{
     PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, RestartQuestion, Restarts,
     Running, SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
     VERSION, erase, find_interface, grant_node, invite_node, no_interface_line, no_pair_line,
-    node_lines, pair_lines, pair_screen, pid_line, print_line, revoke_node, sessions_may_run,
-    settled_pairing,
+    node_lines, pair_lines, pair_screen, pid_line, print_line, remove_node, revoke_node,
+    sessions_may_run, settled_pairing,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -910,6 +910,7 @@ pub fn nodes(action: NodesAction) -> Result<ExitCode> {
     let printed = match action {
         NodesAction::List => node_lines(&running)?,
         NodesAction::Grant { id, scopes, .. } => grant_node(&running, &id, &scopes)?,
+        NodesAction::Remove { id } => remove_node(&running, &id)?,
         NodesAction::Revoke { id } => revoke_node(&running, &id)?,
     };
     println!("{printed}");

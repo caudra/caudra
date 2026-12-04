@@ -1,7 +1,7 @@
 //! A node's side of linking: it pairs once with an invitation, then dials
 //! each hub it links to whenever its link is down, waiting longer after
 //! each try, until it stops, a hub's pin is removed here, or a hub tells it
-//! that it revoked the node. A handshake that fails in any other way is
+//! that it revoked or removed the node. A handshake that fails in any other way is
 //! dialed again, however often it fails. A refusal of the node's own link
 //! storage ends every dial at once, since waiting never clears it.
 
@@ -264,15 +264,20 @@ impl LinkStore {
         LimitsStore::open(&self.root)
     }
 
-    /// Notes hub `id` as revoked, so the node never dials it again.
-    fn revoke(&self, id: &str) -> Result<(), LinkError> {
+    /// Notes that hub `id` revoked this node, or with `removed` removed
+    /// it, so the node no longer dials it.
+    fn note_ended(&self, id: &str, removed: bool) -> Result<(), LinkError> {
         let Some(pin) = self.pin(id)? else {
             return Ok(());
         };
+        let key = &pin.identity.ed25519_public;
         when_unlocked(|| {
-            self.pins
-                .trust()?
-                .revoke(&pin.identity.ed25519_public, now_ms())
+            let trust = self.pins.trust()?;
+            if removed {
+                trust.mark_removed(key, now_ms())
+            } else {
+                trust.revoke(key, now_ms())
+            }
         })
     }
 }
@@ -285,7 +290,11 @@ impl HubPins for LinkStore {
     }
 
     fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
-        self.saving(pin.clone())
+        self.saving(pin.clone(), false)
+    }
+
+    fn pair_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
+        self.saving(pin.clone(), true)
     }
 }
 
@@ -307,10 +316,21 @@ impl LinkStore {
         .await?
     }
 
-    fn saving(&self, pin: HubPin) -> BoxFuture<'_, Result<(), LinkError>> {
+    /// Saves `pin`, as a new invitation pairs it with `pairing`.
+    fn saving(&self, pin: HubPin, pairing: bool) -> BoxFuture<'_, Result<(), LinkError>> {
         let pins = Arc::clone(&self.pins);
         async move {
-            blocking(move || when_unlocked(|| pins.trust()?.save(&pin))).await??;
+            blocking(move || {
+                when_unlocked(|| {
+                    let trust = pins.trust()?;
+                    if pairing {
+                        trust.pair(&pin)
+                    } else {
+                        trust.save(&pin)
+                    }
+                })
+            })
+            .await??;
             self.pins_saved.send_replace(());
             Ok(())
         }
@@ -332,10 +352,17 @@ impl HubPins for Enrolling<'_> {
     }
 
     fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
-        self.store.saving(HubPin {
-            management: self.management,
-            ..pin.clone()
-        })
+        self.store.save_pin(pin)
+    }
+
+    fn pair_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
+        self.store.saving(
+            HubPin {
+                management: self.management,
+                ..pin.clone()
+            },
+            true,
+        )
     }
 }
 
@@ -422,8 +449,21 @@ pub(crate) enum HubEnd {
     Stopped,
     /// The hub told the node it revoked it, and the node noted so.
     Revoked,
-    /// `caudra link remove` took the hub's pin away.
+    /// The hub told the node it removed it, and the node noted so.
     Removed,
+    /// `caudra link remove` took the hub's pin away.
+    Forgotten,
+}
+
+impl HubEnd {
+    /// How a link to the hub `pin` names, which no longer allows one, ended.
+    fn of(pin: &HubPin) -> Self {
+        if pin.revoked_at.is_none() && pin.removed_at.is_some() {
+            Self::Removed
+        } else {
+            Self::Revoked
+        }
+    }
 }
 
 /// [`enroll`], where a hub new to this node does not manage it.
@@ -795,8 +835,8 @@ impl Dialer {
         let end = loop {
             tokio::select! {
                 ended = &mut driven => break match (ended, hub) {
-                    (Ok(Err(LinkError::Closed(CloseCode::Revoked))), Hub::Paired { id, .. }) => {
-                        revoked(&self.store, id).await.map(|end| Serving::Ended(Some(end)))
+                    (Ok(Err(LinkError::Closed(code @ (CloseCode::Revoked | CloseCode::Removed)))), Hub::Paired { id, .. }) => {
+                        ended_by(&self.store, id, &code).await.map(|end| Serving::Ended(Some(end)))
                     }
                     _ => Ok(Serving::Ended(None)),
                 },
@@ -969,8 +1009,8 @@ impl Dialer {
                         }
                     }
                 }
-                Ok(Some(_)) => return Ok(HubEnd::Revoked),
-                Ok(None) => return Ok(HubEnd::Removed),
+                Ok(Some((pin, _))) => return Ok(HubEnd::of(&pin)),
+                Ok(None) => return Ok(HubEnd::Forgotten),
                 Err(error) if error.is_storage_refusal() => return Err(error),
                 Err(error) => tracing::debug!(%hub, %error, "could not read a hub's pin"),
             }
@@ -1099,11 +1139,11 @@ pub(super) async fn dial(store: &Arc<LinkStore>, hub: &Hub) -> Result<Tried, Lin
 pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Tried, LinkError> {
     let pin = match store.load_pin(id).await {
         Ok(Some(pin)) => pin,
-        Ok(None) => return Ok(Tried::Ended(HubEnd::Removed)),
+        Ok(None) => return Ok(Tried::Ended(HubEnd::Forgotten)),
         Err(error) => return unreachable(error),
     };
     if pin.authorize(now_ms()).is_err() {
-        return Ok(Tried::Ended(HubEnd::Revoked));
+        return Ok(Tried::Ended(HubEnd::of(&pin)));
     }
     let mut result = Err(LinkError::Closed(CloseCode::LinkLost));
     for address in dial_order(&pin) {
@@ -1114,7 +1154,7 @@ pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Trie
         match &result {
             Ok(_) => match dial_first(store, id, address).await {
                 Ok(true) => break,
-                Ok(false) => return Ok(Tried::Ended(HubEnd::Removed)),
+                Ok(false) => return Ok(Tried::Ended(HubEnd::Forgotten)),
                 Err(error) => return unreachable(error),
             },
             Err(error) if ends_the_dial(error) => break,
@@ -1122,7 +1162,9 @@ pub(super) async fn dial_paired(store: &Arc<LinkStore>, id: &str) -> Result<Trie
         }
     }
     match result {
-        Err(LinkError::Closed(CloseCode::Revoked)) => revoked(store, id).await.map(Tried::Ended),
+        Err(LinkError::Closed(code @ (CloseCode::Revoked | CloseCode::Removed))) => {
+            ended_by(store, id, &code).await.map(Tried::Ended)
+        }
         result => handshaken(
             result,
             &Hub::Paired {
@@ -1149,9 +1191,13 @@ async fn dial_first(store: &LinkStore, id: &str, address: HubAddress) -> Result<
 
 /// Whether `error` ends a dial rather than leaving the next address or
 /// transport to try: the node's own storage refused, or the hub said it
-/// revoked the node.
+/// revoked or removed the node.
 fn ends_the_dial(error: &LinkError) -> bool {
-    error.is_storage_refusal() || matches!(error, LinkError::Closed(CloseCode::Revoked))
+    error.is_storage_refusal()
+        || matches!(
+            error,
+            LinkError::Closed(CloseCode::Revoked | CloseCode::Removed)
+        )
 }
 
 /// Whether `error` ends a pairing rather than leaving it another try: it
@@ -1488,17 +1534,28 @@ fn handshaken(linked: Result<Linked, LinkError>, hub: &Hub) -> Result<Tried, Lin
     }
 }
 
-/// Notes hub `id` as revoked here, off the runtime's workers, so the node
-/// never dials it again and `caudra link status` says so. Fails only when
-/// the node's link storage refuses: the link ends either way.
-async fn revoked(store: &Arc<LinkStore>, id: &str) -> Result<HubEnd, LinkError> {
+/// Notes here, off the runtime's workers, that hub `id` revoked or removed
+/// this node, as `code` says, so the node no longer dials it and `caudra
+/// link status` says so. Fails only when the node's link storage refuses:
+/// the link ends either way.
+async fn ended_by(store: &Arc<LinkStore>, id: &str, code: &CloseCode) -> Result<HubEnd, LinkError> {
+    let removed = *code == CloseCode::Removed;
     let (store, hub) = (Arc::clone(store), id.to_owned());
-    match blocking(move || store.revoke(&hub)).await.flatten() {
+    match blocking(move || store.note_ended(&hub, removed))
+        .await
+        .flatten()
+    {
         Err(error) if error.is_storage_refusal() => return Err(error),
-        Err(error) => tracing::warn!(hub = id, %error, "could not note a hub as revoked"),
+        Err(error) => {
+            tracing::warn!(hub = id, %error, ?code, "could not note how a hub ended this node's link")
+        }
         Ok(()) => {}
     }
-    Ok(HubEnd::Revoked)
+    Ok(if removed {
+        HubEnd::Removed
+    } else {
+        HubEnd::Revoked
+    })
 }
 
 fn dial_order(pin: &HubPin) -> Vec<HubAddress> {
@@ -1738,6 +1795,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: None,
+            removed_at: None,
             management: Default::default(),
         };
         let ordered = dial_order(&pin);
@@ -2250,6 +2308,7 @@ mod tests {
                     created_at: 0,
                     expires_at: None,
                     revoked_at: None,
+                    removed_at: None,
                     management: Management::Operational,
                 })
                 .unwrap();

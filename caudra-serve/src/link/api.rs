@@ -1,7 +1,7 @@
 //! The hub's routes for linked nodes: `GET /link`, where a node dials
 //! in, and `/api/nodes`, where the command line and any signed-in device list
 //! the paired nodes, invite one more, rename one or change the scopes the
-//! hub grants it, and revoke one.
+//! hub grants it, and remove or revoke one.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -21,7 +21,7 @@ use url::{Url, form_urlencoded};
 
 #[cfg(test)]
 use super::registry::node_id;
-use super::{LinkHub, NodeKind, hub_accounts, hub_assignments, hub_endpoints, memory_api};
+use super::{LinkHub, NodeKind, Removal, hub_accounts, hub_assignments, hub_endpoints, memory_api};
 use crate::Peer;
 use crate::access::Scope;
 use crate::auth::Principal;
@@ -30,13 +30,18 @@ use crate::interfaces::PairInterface;
 use crate::lifetime::Lifetime;
 use crate::qr::{self, QrView};
 use crate::route::{Route, RoutePath, RouteTransport};
-use crate::routes::AppState;
+use crate::routes::{AppState, MANAGED_A_NODE};
 use crate::websocket::{self, Socket};
 
 pub(crate) const LINK_PATH: &str = "/link";
 pub(crate) const NODES_PATH: &str = "/api/nodes";
 pub(crate) const INVITATIONS_PATH: &str = "/api/nodes/invitations";
 pub(crate) const NODE_PATH: &str = "/api/nodes/{id}";
+pub(crate) const NODE_REMOVE_PATH: &str = "/api/nodes/{id}/remove";
+/// What the hub's audit log names a removal and a revocation.
+pub(crate) const REMOVE_OPERATION: &str = "node.remove";
+pub(crate) const REVOKE_OPERATION: &str = "node.revoke";
+const REMOVE_SEGMENT: &str = "remove";
 /// What a process on this machine asks the server's socket to switch to
 /// before it sends link records.
 pub(crate) const LINK_PROTOCOL: &str = "caudra-link/1";
@@ -45,6 +50,9 @@ const NO_LINK_UPGRADE: &str =
     "Open this route as a WebSocket, or upgrade it to caudra-link/1 on the server's socket\n";
 const NOT_SAVED: &str =
     "The node is denied until the server can save its revocation; see the server's log\n";
+const NOT_REMOVED: &str = "The server could not save the node's removal; see the server's log\n";
+pub(crate) const REVOKED_NODE: &str =
+    "This node is revoked, which removing never undoes. Pair the machine as a new node instead\n";
 const NO_INVITATION: &str = "The server could not mint an invitation; see the server's log\n";
 const NO_REGISTRY: &str = "The server could not read its paired nodes; see the server's log\n";
 const NO_CHANGE: &str = "Send a label, scopes, or both\n";
@@ -164,6 +172,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(NODES_PATH, get(list))
         .route(INVITATIONS_PATH, post(invite))
         .route(NODE_PATH, patch(change).delete(revoke))
+        .route(NODE_REMOVE_PATH, post(remove))
         .merge(memory_api::routes())
         .merge(hub_accounts::routes())
         .merge(hub_endpoints::routes())
@@ -240,6 +249,11 @@ pub(crate) fn node_path(id: &str) -> String {
     format!("{NODES_PATH}/{encoded}")
 }
 
+/// The route that removes node `id`.
+pub(crate) fn node_remove_path(id: &str) -> String {
+    format!("{}/{REMOVE_SEGMENT}", node_path(id))
+}
+
 fn dial_url(address: SocketAddr) -> Option<Url> {
     Url::parse(&format!("{HTTP_SCHEME}{address}")).ok()
 }
@@ -269,19 +283,62 @@ async fn change(
 
 /// `DELETE /api/nodes/{id}`: answers once the revocation is saved. Every
 /// link of the node closes either way, and none opens again.
-async fn revoke(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+async fn revoke(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Response {
     let links = match links(&state) {
         Ok(links) => links,
         Err(refusal) => return *refusal,
     };
-    match links.revoke(&id).await {
+    let response = match links.revoke(&id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
         Err(error) => {
             tracing::error!(node = %id, %error, "could not save a node's revocation");
             (StatusCode::INTERNAL_SERVER_ERROR, NOT_SAVED).into_response()
         }
-    }
+    };
+    audit(&principal, &id, REVOKE_OPERATION, response.status());
+    response
+}
+
+/// `POST /api/nodes/{id}/remove`: answers once the removal is saved. Every
+/// link of the node closes, and a new invitation pairs it again. A revoked
+/// node stays revoked.
+async fn remove(
+    State(state): State<Arc<AppState>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let links = match links(&state) {
+        Ok(links) => links,
+        Err(refusal) => return *refusal,
+    };
+    let response = match links.remove(&id).await {
+        Ok(Removal::Removed) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Removal::Unknown) => (StatusCode::NOT_FOUND, NO_NODE).into_response(),
+        Ok(Removal::Revoked) => (StatusCode::CONFLICT, REVOKED_NODE).into_response(),
+        Err(error) => {
+            tracing::error!(node = %id, %error, "could not save a node's removal");
+            (StatusCode::INTERNAL_SERVER_ERROR, NOT_REMOVED).into_response()
+        }
+    };
+    audit(&principal, &id, REMOVE_OPERATION, response.status());
+    response
+}
+
+/// The hub's audit line for a request that removed or revoked a node: who
+/// asked, of which node, what, and how it ended.
+fn audit(principal: &Principal, node: &str, operation: &str, status: StatusCode) {
+    tracing::info!(
+        acting = ?principal.acting(),
+        node,
+        operation,
+        status = status.as_u16(),
+        "{MANAGED_A_NODE}"
+    );
 }
 
 /// `GET /link`: a WebSocket on the server's port, or on its socket an

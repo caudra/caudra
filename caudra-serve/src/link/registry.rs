@@ -1,6 +1,7 @@
 //! `serve/nodes.json`: the nodes this hub paired, each by the keys it proved
 //! at pairing, which it must prove again on every reconnect. A revoked node
-//! keeps its record, so it never links again.
+//! keeps its record, so it never links again. A removed node leaves only its
+//! id and when, so it is told so until a new invitation pairs it again.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -19,10 +20,11 @@ use crate::access::Scope;
 /// v2 types each node's scopes and grants `mail` and `mail:wake`, which a
 /// node paired under v1 gets on upgrade, as it messaged and woke then. v3
 /// adds `memory`, which every node paired before gets, as a node paired now
-/// does.
-pub(crate) const NODES_VERSION: u32 = 3;
+/// does. v4 keeps the nodes removed, which an older build would not know.
+pub(crate) const NODES_VERSION: u32 = 4;
 const UNSCOPED_NODES_VERSION: u32 = 1;
 const PRE_MEMORY_NODES_VERSION: u32 = 2;
+const PRE_REMOVAL_NODES_VERSION: u32 = 3;
 const NODES_FILE: &str = "nodes.json";
 const NODES_FILE_NAME: &str = "serve/nodes.json";
 const REGISTRY_LIMIT: usize = 1024 * 1024;
@@ -88,11 +90,30 @@ impl NodeRecord {
     }
 }
 
+/// What the hub keeps of a node it removed: enough to tell the node so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RemovedNode {
+    id: String,
+    removed_at: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Registry {
     version: u32,
     nodes: Vec<NodeRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<RemovedNode>,
+}
+
+/// What [`NodeRegistry::remove`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Removed,
+    /// No node has that id.
+    Unknown,
+    /// The node was revoked, which removing never undoes.
+    Revoked,
 }
 
 /// The paired nodes, and the revocations not yet saved, which deny every
@@ -126,7 +147,7 @@ impl NodeRegistry {
 
     /// Trusts the node `identity` proved at pairing, once saved, and answers
     /// its record. A node paired before keeps its record; a revoked one
-    /// stays revoked.
+    /// stays revoked; a removed one starts a new record.
     pub(crate) fn trust(
         &self,
         identity: &PublicIdentity,
@@ -135,7 +156,9 @@ impl NodeRegistry {
         identity.verify()?;
         self.save_revocations(now_ms)?;
         let id = node_id(identity);
-        self.update(|nodes| {
+        self.update(|registry| {
+            registry.removed.retain(|removed| removed.id != id);
+            let nodes = &mut registry.nodes;
             if let Some(known) = nodes.iter_mut().find(|node| node.id == id) {
                 known.trusts(identity, now_ms)?;
                 known.last_seen = now_ms;
@@ -161,7 +184,7 @@ impl NodeRegistry {
 
     /// The record of the node `identity` names while it may link: the very
     /// keys it paired with, neither revoked nor expired, and no revocation
-    /// left unsaved.
+    /// left unsaved. A node removed is told so.
     pub(crate) fn authorize(
         &self,
         identity: &PublicIdentity,
@@ -169,8 +192,12 @@ impl NodeRegistry {
     ) -> Result<NodeRecord, LinkError> {
         self.save_revocations(now_ms)?;
         let id = node_id(identity);
-        let record = self
-            .list()?
+        let registry = decode(self.load()?.data.as_deref())?;
+        if registry.removed.iter().any(|removed| removed.id == id) {
+            return Err(LinkError::Closed(CloseCode::Removed));
+        }
+        let record = registry
+            .nodes
             .into_iter()
             .find(|node| node.id == id)
             .ok_or(LinkError::Authentication)?;
@@ -180,7 +207,7 @@ impl NodeRegistry {
 
     /// Notes when node `id` last linked.
     pub(crate) fn seen(&self, id: &str, now_ms: u64) -> Result<(), LinkError> {
-        self.update(|nodes| {
+        self.update(|Registry { nodes, .. }| {
             if let Some(node) = nodes.iter_mut().find(|node| node.id == id) {
                 node.last_seen = now_ms;
             }
@@ -197,7 +224,7 @@ impl NodeRegistry {
         label: Option<&str>,
         scopes: Option<&BTreeSet<Scope>>,
     ) -> Result<Option<NodeRecord>, LinkError> {
-        self.update(|nodes| {
+        self.update(|Registry { nodes, .. }| {
             Ok(nodes.iter_mut().find(|node| node.id == id).map(|node| {
                 if let Some(label) = label {
                     node.label = Some(label.to_owned());
@@ -221,7 +248,7 @@ impl NodeRegistry {
         management: Management,
         tenure: Option<&Locator>,
     ) -> Result<(), LinkError> {
-        self.update(|nodes| {
+        self.update(|Registry { nodes, .. }| {
             if let Some(node) = nodes.iter_mut().find(|node| node.id == id) {
                 if let Some(label) = label {
                     node.label.get_or_insert_with(|| label.to_owned());
@@ -248,6 +275,30 @@ impl NodeRegistry {
         Ok(true)
     }
 
+    /// Removes node `id`: forgets its record, keeping only that it was
+    /// removed, so it is told so until a new invitation pairs it again. A
+    /// revoked node stays revoked.
+    pub(crate) fn remove(&self, id: &str, now_ms: u64) -> Result<Removal, LinkError> {
+        self.save_revocations(now_ms)?;
+        if self.unsaved().contains(id) {
+            return Ok(Removal::Revoked);
+        }
+        self.update(|registry| {
+            let Some(index) = registry.nodes.iter().position(|node| node.id == id) else {
+                return Ok(Removal::Unknown);
+            };
+            if registry.nodes[index].revoked_at.is_some() {
+                return Ok(Removal::Revoked);
+            }
+            registry.nodes.remove(index);
+            registry.removed.push(RemovedNode {
+                id: id.to_owned(),
+                removed_at: now_ms,
+            });
+            Ok(Removal::Removed)
+        })
+    }
+
     /// Whether node `id` was revoked, saved or not.
     pub(crate) fn revoked(&self, id: &str) -> bool {
         self.unsaved().contains(id)
@@ -263,7 +314,7 @@ impl NodeRegistry {
         if unsaved.is_empty() {
             return Ok(());
         }
-        self.update(|nodes| {
+        self.update(|Registry { nodes, .. }| {
             for node in nodes.iter_mut().filter(|node| unsaved.contains(&node.id)) {
                 node.revoked_at.get_or_insert(now_ms);
                 node.management = Management::Operational;
@@ -277,13 +328,13 @@ impl NodeRegistry {
 
     fn update<T>(
         &self,
-        mut change: impl FnMut(&mut Vec<NodeRecord>) -> Result<T, LinkError>,
+        mut change: impl FnMut(&mut Registry) -> Result<T, LinkError>,
     ) -> Result<T, LinkError> {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             let snapshot = self.load()?;
             let mut registry = decode(snapshot.data.as_deref())?;
-            let changed = change(&mut registry.nodes)?;
+            let changed = change(&mut registry)?;
             match self
                 .file
                 .compare_exchange(&snapshot.revision, Some(&serde_json::to_vec(&registry)?))
@@ -320,6 +371,7 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
         return Ok(Registry {
             version: NODES_VERSION,
             nodes: Vec::new(),
+            removed: Vec::new(),
         });
     };
     let mut stored: Value = serde_json::from_slice(data).map_err(corrupt)?;
@@ -332,6 +384,8 @@ fn decode(data: Option<&[u8]>) -> Result<Registry, LinkError> {
     }
     if (UNSCOPED_NODES_VERSION..=PRE_MEMORY_NODES_VERSION).contains(&version) {
         grant_memory(&mut stored).ok_or_else(|| corrupt(()))?;
+    } else if version == PRE_REMOVAL_NODES_VERSION {
+        stored[VERSION_FIELD] = Value::from(NODES_VERSION);
     } else if version != NODES_VERSION {
         return Err(LinkError::StoreVersion {
             file: NODES_FILE_NAME,
@@ -476,6 +530,62 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_node_is_told_so_until_a_new_invitation_pairs_it_afresh() {
+        let (_directory, registry) = registry();
+        let node = identity();
+        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        registry
+            .change(
+                &record.id,
+                Some(LABEL),
+                Some(&BTreeSet::from([Scope::Mail])),
+            )
+            .unwrap();
+        registry
+            .told(&record.id, None, Management::Managing, None)
+            .unwrap();
+
+        let removed = registry.remove(&record.id, LATER).unwrap();
+        let refused = registry.authorize(&node, LATER).unwrap_err();
+        let listed = registry.list().unwrap();
+        let paired = registry.trust(&node, LATER).unwrap();
+
+        assert_eq!(removed, Removal::Removed);
+        assert_eq!(refused.close_code(), CloseCode::Removed);
+        assert!(listed.is_empty());
+        assert_eq!(paired.label, None);
+        assert_eq!(paired.scopes, Scope::all());
+        assert_eq!(paired.management, Management::Operational);
+        assert_eq!(paired.created_at, LATER);
+        assert_eq!(registry.authorize(&node, LATER).unwrap(), paired);
+    }
+
+    #[test_case(true ; "revoked")]
+    #[test_case(false ; "unknown")]
+    fn removing_never_clears_a_revocation_nor_finds_a_stranger(revoked: bool) {
+        let (_directory, registry) = registry();
+        let node = identity();
+        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let id = if revoked {
+            registry.revoke(&record.id, LATER).unwrap();
+            record.id
+        } else {
+            node_id(&identity())
+        };
+
+        let removal = registry.remove(&id, LATER).unwrap();
+
+        let expected = if revoked {
+            Removal::Revoked
+        } else {
+            Removal::Unknown
+        };
+        assert_eq!(removal, expected);
+        assert_eq!(registry.list().unwrap().len(), 1);
+        assert_eq!(registry.revoked(&registry.list().unwrap()[0].id), revoked);
+    }
+
+    #[test]
     fn unknown_node_is_neither_revoked_nor_relabelled() {
         let (_directory, registry) = registry();
         let unknown = node_id(&identity());
@@ -532,6 +642,7 @@ mod tests {
     #[test_case(PRE_MEMORY_NODES_VERSION, V2_SCOPES, &Scope::ALL ; "a_v2_node_gains_memory")]
     #[test_case(PRE_MEMORY_NODES_VERSION, NARROWED_NAMES, NARROWED ; "a_narrowed_v2_node_keeps_its_scopes")]
     #[test_case(PRE_MEMORY_NODES_VERSION, &[], &[] ; "a_v2_node_granted_nothing_gains_nothing")]
+    #[test_case(PRE_REMOVAL_NODES_VERSION, NARROWED_NAMES, NARROWED ; "a_v3_node_keeps_its_scopes")]
     fn an_older_registry_grants_what_its_nodes_held_then(
         version: u32,
         scopes: &[&str],

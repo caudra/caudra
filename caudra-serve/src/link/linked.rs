@@ -346,9 +346,10 @@ pub(crate) fn close_code(error: &io::Error) -> CloseCode {
 /// What a request hears when no channel to its node opened, for `code`.
 fn refused(code: &CloseCode) -> Response {
     match code {
-        CloseCode::PolicyDenied | CloseCode::Revoked | CloseCode::LinkDisabled => {
-            (StatusCode::FORBIDDEN, NODE_REFUSED).into_response()
-        }
+        CloseCode::PolicyDenied
+        | CloseCode::Revoked
+        | CloseCode::Removed
+        | CloseCode::LinkDisabled => (StatusCode::FORBIDDEN, NODE_REFUSED).into_response(),
         _ => (StatusCode::SERVICE_UNAVAILABLE, LINK_LOST).into_response(),
     }
 }
@@ -459,6 +460,7 @@ mod tests {
 
     #[test_case(CloseCode::LinkDisabled; "off")]
     #[test_case(CloseCode::Revoked; "revoked")]
+    #[test_case(CloseCode::Removed; "removed")]
     #[test_case(CloseCode::PolicyDenied; "policy")]
     fn websocket_relay_keeps_the_typed_channel_close(code: CloseCode) {
         Builder::new_current_thread()

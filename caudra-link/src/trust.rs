@@ -5,7 +5,7 @@ use std::path::Path;
 use url::Url;
 
 use crate::{
-    Invitation, LinkError, Result,
+    CloseCode, Invitation, LinkError, Result,
     identity::{Locator, PublicIdentity, PublicKey, random_id},
 };
 
@@ -117,6 +117,10 @@ pub struct HubPin {
     pub expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<u64>,
+    /// When the hub said it removed this node, which a new invitation from
+    /// it undoes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Management::is_operational")]
     pub management: Management,
 }
@@ -124,7 +128,10 @@ pub struct HubPin {
 impl HubPin {
     pub fn authorize(&self, now_ms: u64) -> Result<&PublicIdentity> {
         if self.revoked_at.is_some() || self.expires_at.is_some_and(|expiry| expiry <= now_ms) {
-            return Err(LinkError::Closed(crate::CloseCode::Revoked));
+            return Err(LinkError::Closed(CloseCode::Revoked));
+        }
+        if self.removed_at.is_some() {
+            return Err(LinkError::Closed(CloseCode::Removed));
         }
         self.identity.verify()?;
         Ok(&self.identity)
@@ -183,6 +190,8 @@ impl Registry {
 pub trait HubPins: Send + Sync {
     fn load_pin<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<HubPin>>>;
     fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<()>>;
+    /// Saves `pin` as a new invitation pairs it, as [`HubTrust::pair`] does.
+    fn pair_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<()>>;
 }
 
 pub struct HubTrust {
@@ -200,6 +209,10 @@ impl HubPins for HubTrust {
 
     fn save_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<()>> {
         future::ready(self.save(pin)).boxed()
+    }
+
+    fn pair_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<()>> {
+        future::ready(self.pair(pin)).boxed()
     }
 }
 
@@ -256,14 +269,32 @@ impl HubTrust {
     /// enrolls as its own management asks, in the same write, except that
     /// one asking to manage while another hub manages stays operational.
     pub fn save(&self, pin: &HubPin) -> Result<()> {
+        self.store(pin, false)
+    }
+
+    /// Saves `pin` as [`Self::save`] does, as a new invitation pairs it: a
+    /// pin of a hub that removed this node starts over as a new one.
+    pub fn pair(&self, pin: &HubPin) -> Result<()> {
+        self.store(pin, true)
+    }
+
+    fn store(&self, pin: &HubPin, pairing: bool) -> Result<()> {
         pin.identity.verify()?;
         self.update(|registry| {
+            if pairing && pin.removed_at.is_none() {
+                registry
+                    .hubs
+                    .retain(|old| old.id != pin.id || old.removed_at.is_none());
+            }
             if let Some(old) = registry.hubs.iter_mut().find(|old| old.id == pin.id) {
                 if old.identity != pin.identity {
                     return Err(LinkError::Authentication);
                 }
                 if old.revoked_at.is_some() && pin.revoked_at.is_none() {
-                    return Err(LinkError::Closed(crate::CloseCode::Revoked));
+                    return Err(LinkError::Closed(CloseCode::Revoked));
+                }
+                if old.removed_at.is_some() && pin.removed_at.is_none() {
+                    return Err(LinkError::Closed(CloseCode::Removed));
                 }
                 *old = HubPin {
                     management: old.management,
@@ -396,19 +427,60 @@ impl HubTrust {
     /// Notes every hub with the key `key` as revoked, and in the same write
     /// takes management from it.
     pub fn revoke(&self, key: &PublicKey, now_ms: u64) -> Result<()> {
+        self.end(key, |pin| pin.revoked_at = Some(now_ms))
+    }
+
+    /// Notes every hub with the key `key` as having removed this node, and
+    /// in the same write takes management from it.
+    pub fn mark_removed(&self, key: &PublicKey, now_ms: u64) -> Result<()> {
+        self.end(key, |pin| {
+            pin.removed_at.get_or_insert(now_ms);
+        })
+    }
+
+    fn end(&self, key: &PublicKey, ended: impl Fn(&mut HubPin)) -> Result<()> {
         self.update(|registry| {
             for pin in registry
                 .hubs
                 .iter_mut()
                 .filter(|pin| &pin.identity.ed25519_public == key)
             {
-                pin.revoked_at = Some(now_ms);
+                ended(pin);
                 if pin.management == Management::Managing {
                     pin.management = Management::Operational;
                 }
             }
             Ok(())
         })
+    }
+
+    /// Forgets every hub, once `back_up` kept the file as it was, and
+    /// answers the pins forgotten.
+    pub fn forget_all(&self, mut back_up: impl FnMut(&[u8]) -> Result<()>) -> Result<Vec<HubPin>> {
+        loop {
+            let snapshot = self.file.load()?;
+            let Some(data) = snapshot.data.as_deref() else {
+                return Ok(Vec::new());
+            };
+            let registry = Self::decode(Some(data))?;
+            if registry.hubs.is_empty() {
+                return Ok(Vec::new());
+            }
+            back_up(data)?;
+            let emptied = Registry {
+                version: HUBS_VERSION,
+                management_tenure: None,
+                hubs: Vec::new(),
+            };
+            match self
+                .file
+                .compare_exchange(&snapshot.revision, Some(&serde_json::to_vec(&emptied)?))
+            {
+                Ok(_) => return Ok(registry.hubs),
+                Err(PrivateFileError::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
 
@@ -425,7 +497,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{AddressKind, HUBS_FILE, HUBS_VERSION, HubPin, HubTrust, Management, TrustState};
-    use crate::{LinkError, NodeIdentity};
+    use crate::{CloseCode, LinkError, NodeIdentity};
 
     const FIRST: &str = "first";
     const SECOND: &str = "second";
@@ -456,6 +528,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: None,
+            removed_at: None,
             management,
         }
     }
@@ -559,6 +632,56 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_hub_that_removed_this_node_stays_removed_until_a_new_pairing() {
+        let directory = private_directory();
+        let trust = HubTrust::open(directory.path()).unwrap();
+        let managing = pin(FIRST, Management::Managing);
+        trust.save(&managing).unwrap();
+
+        trust
+            .mark_removed(&managing.identity.ed25519_public, NOW_MS)
+            .unwrap();
+        let removed = trust.list().unwrap().remove(0);
+        let resaved = trust.save(&managing).unwrap_err();
+        trust.pair(&managing).unwrap();
+
+        assert_eq!(removed.removed_at, Some(NOW_MS));
+        assert_eq!(removed.management, Management::Operational);
+        assert_eq!(
+            removed.authorize(NOW_MS).unwrap_err().close_code(),
+            CloseCode::Removed
+        );
+        assert_eq!(resaved.close_code(), CloseCode::Removed);
+        let paired = trust.list().unwrap().remove(0);
+        assert_eq!(paired.removed_at, None);
+        assert_eq!(paired.management, Management::Managing);
+    }
+
+    #[test]
+    fn forgetting_every_hub_keeps_a_copy_first() {
+        let (directory, trust) = trusting(&[FIRST, SECOND]);
+        let before = fs::read(directory.path().join(HUBS_FILE)).unwrap();
+        let mut kept = Vec::new();
+
+        let forgotten = trust
+            .forget_all(|data| {
+                kept = data.to_vec();
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            forgotten
+                .iter()
+                .map(|pin| pin.id.as_str())
+                .collect::<Vec<_>>(),
+            [FIRST, SECOND]
+        );
+        assert_eq!(kept, before);
+        assert!(trust.list().unwrap().is_empty());
     }
 
     #[test]

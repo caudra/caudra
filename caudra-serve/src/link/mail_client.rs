@@ -301,6 +301,7 @@ async fn paired_command(
     let session = match dial_paired(&store, id).await.map_err(NodeError::from)? {
         Tried::Linked(linked) => linked.session,
         Tried::Ended(HubEnd::Revoked) => return Err(NodeError::RevokedHub(label).into()),
+        Tried::Ended(HubEnd::Removed) => return Err(NodeError::RemovedHub(label).into()),
         Tried::Ended(_) => return Err(NodeError::NoSuchHub(label).into()),
         Tried::Unreachable(source) => {
             return Err(MailHubError::Unreachable { hub: label, source });
@@ -623,6 +624,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: None,
+            removed_at: None,
             management: Default::default(),
         }
     }

@@ -11,7 +11,7 @@ use snow::{
     params::DHChoice,
     resolvers::{CryptoResolver, DefaultResolver},
 };
-use std::{fmt, path::Path};
+use std::{fmt, fs::File, path::Path};
 
 use crate::{LinkError, Result};
 
@@ -137,6 +137,9 @@ impl PublicIdentity {
 pub struct NodeIdentity {
     stored: StoredIdentity,
     public: PublicIdentity,
+    /// A shared lease on the key's file while this process uses the key it
+    /// loaded, which [`Self::replace`] waits for no process to hold.
+    _in_use: Option<File>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,32 +184,80 @@ impl NodeIdentity {
         })
     }
 
+    /// The key of the state at `state_dir`, made when missing, held in use
+    /// until dropped. Fails `Busy` while [`Self::replace`] writes a new one.
     pub fn load_or_create(state_dir: &Path) -> Result<Self> {
-        let file = PrivateFile::new(state_dir.join(IDENTITY_FILE), IDENTITY_LIMIT)?;
+        let file = key_file(state_dir)?;
         loop {
             let snapshot = file.load()?;
-            if let Some(bytes) = snapshot.data {
-                let stored: StoredIdentity = serde_json::from_slice(&bytes)
-                    .map_err(|_| LinkError::CorruptStore(IDENTITY_FILE))?;
-                if stored.version != IDENTITY_VERSION {
-                    return Err(LinkError::StoreVersion {
-                        file: IDENTITY_FILE,
-                        version: stored.version,
-                    });
+            let (identity, revision) = match snapshot.data {
+                Some(bytes) => (Self::decode(&bytes)?, snapshot.revision),
+                None => {
+                    let identity = Self::generate()?;
+                    match file.compare_exchange(
+                        &FileRevision::Missing,
+                        Some(&serde_json::to_vec(&identity.stored)?),
+                    ) {
+                        Ok(revision) => (identity, revision),
+                        Err(PrivateFileError::Conflict) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
                 }
-                return Self::from_stored(stored)
-                    .map_err(|_| LinkError::CorruptStore(IDENTITY_FILE));
+            };
+            let in_use = file.try_lease(false)?;
+            if file.load()?.revision == revision {
+                return Ok(Self {
+                    _in_use: Some(in_use),
+                    ..identity
+                });
             }
+        }
+    }
+
+    /// Replaces the key of the state at `state_dir` with a new one, which
+    /// processes load from then on, and answers the public half of the key
+    /// it replaced, if it could read one. The old key is not kept. Fails
+    /// `Busy` while a process uses the key.
+    pub fn replace(state_dir: &Path) -> Result<Option<PublicIdentity>> {
+        let file = key_file(state_dir)?;
+        loop {
+            let snapshot = file.load()?;
             let identity = Self::generate()?;
             match file.compare_exchange(
-                &FileRevision::Missing,
+                &snapshot.revision,
                 Some(&serde_json::to_vec(&identity.stored)?),
             ) {
-                Ok(_) => return Ok(identity),
+                Ok(_) => {
+                    return Ok(snapshot
+                        .data
+                        .and_then(|bytes| Self::decode(&bytes).ok())
+                        .map(|old| old.public));
+                }
                 Err(PrivateFileError::Conflict) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// Whether a process uses the key of the state at `state_dir` now.
+    pub fn in_use(state_dir: &Path) -> Result<bool> {
+        match key_file(state_dir)?.try_lease(true) {
+            Ok(_) => Ok(false),
+            Err(PrivateFileError::Busy) => Ok(true),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let stored: StoredIdentity =
+            serde_json::from_slice(bytes).map_err(|_| LinkError::CorruptStore(IDENTITY_FILE))?;
+        if stored.version != IDENTITY_VERSION {
+            return Err(LinkError::StoreVersion {
+                file: IDENTITY_FILE,
+                version: stored.version,
+            });
+        }
+        Self::from_stored(stored).map_err(|_| LinkError::CorruptStore(IDENTITY_FILE))
     }
 
     fn from_stored(stored: StoredIdentity) -> Result<Self> {
@@ -240,7 +291,11 @@ impl NodeIdentity {
                     .map_err(|_| LinkError::Authentication)?,
             ),
         };
-        Ok(Self { stored, public })
+        Ok(Self {
+            stored,
+            public,
+            _in_use: None,
+        })
     }
 
     pub fn public(&self) -> &PublicIdentity {
@@ -252,10 +307,75 @@ impl NodeIdentity {
     }
 }
 
+fn key_file(state_dir: &Path) -> Result<PrivateFile> {
+    Ok(PrivateFile::new(
+        state_dir.join(IDENTITY_FILE),
+        IDENTITY_LIMIT,
+    )?)
+}
+
 pub fn random_id() -> Result<Locator> {
     let mut bytes = [0; 16];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| LinkError::Authentication)?;
     Ok(Encoded(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    use caudra_storage::private_file::PrivateFileError;
+    use tempfile::{Builder, TempDir};
+
+    use super::NodeIdentity;
+    use crate::LinkError;
+
+    const PRIVATE_MODE: u32 = 0o700;
+
+    fn private_directory() -> TempDir {
+        Builder::new()
+            .permissions(Permissions::from_mode(PRIVATE_MODE))
+            .tempdir()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_key_in_use_is_never_replaced() {
+        let directory = private_directory();
+        let used = NodeIdentity::load_or_create(directory.path()).unwrap();
+
+        let refused = NodeIdentity::replace(directory.path()).unwrap_err();
+
+        assert!(
+            matches!(refused, LinkError::Storage(PrivateFileError::Busy)),
+            "{refused:?}"
+        );
+        assert!(NodeIdentity::in_use(directory.path()).unwrap());
+        assert_eq!(
+            NodeIdentity::load_or_create(directory.path())
+                .unwrap()
+                .public(),
+            used.public()
+        );
+    }
+
+    #[test]
+    fn a_replaced_key_is_the_one_loaded_from_then_on() {
+        let directory = private_directory();
+        let old = NodeIdentity::load_or_create(directory.path())
+            .unwrap()
+            .public()
+            .clone();
+
+        let in_use = NodeIdentity::in_use(directory.path()).unwrap();
+        let replaced = NodeIdentity::replace(directory.path()).unwrap();
+        let loaded = NodeIdentity::load_or_create(directory.path()).unwrap();
+
+        assert!(!in_use);
+        assert_eq!(replaced.as_ref(), Some(&old));
+        assert_ne!(loaded.public(), &old);
+    }
 }

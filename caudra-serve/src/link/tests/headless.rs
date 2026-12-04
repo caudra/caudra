@@ -44,7 +44,8 @@ use crate::link::LinkPhase;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
-    NodePolicy, host_label, hub_lines, hub_status, pair_hub, remove_hub,
+    NodePolicy, host_label, hub_lines, hub_status, pair_hub, remove_hub, reset_key,
+    reset_key_preview,
 };
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
@@ -73,6 +74,8 @@ const TRAVERSAL: &str = "root/project/../../elsewhere";
 #[cfg(unix)]
 const ESCAPE: &str = "root/escape";
 const REVOKED_STATUS: &str = "revoked";
+const REMOVED_STATUS: &str = "removed";
+const LINK_BACKUPS: &str = "backups/link";
 const ERROR_FIELD: &str = "error";
 const POLICY_FIELD: &str = "policy";
 const ROOTS_FIELD: &str = "roots";
@@ -768,6 +771,52 @@ fn a_node_its_hub_revoked_stops_and_says_so() {
         status.starts_with(&format!("{HUB_LABEL}  {REVOKED_STATUS} ")),
         "{status}"
     );
+}
+
+#[test]
+fn a_node_its_hub_removed_stops_and_a_new_invitation_links_it_again() {
+    let mut node = RunningNode::start(LinkService::ALL.into());
+
+    assert_eq!(node.rig.remove(&node.id), StatusCode::NO_CONTENT);
+
+    assert!(node.ended().is_ok());
+    let status = hub_status(&node.store(), Some(HUB_LABEL)).unwrap();
+    assert!(
+        status.starts_with(&format!("{HUB_LABEL}  {REMOVED_STATUS} ")),
+        "{status}"
+    );
+    pair_hub(&node.store(), &node.rig.invite(), Some(HUB_LABEL), true).unwrap();
+    let again = parts(
+        &state_dir(&node.state),
+        &node.at(ROOT_DIRECTORY),
+        LinkService::ALL.into(),
+        false,
+    );
+    (node.stop, node.ready, node.ended) = run(node.store(), again);
+    node.rig.until_online(&node.id, true);
+}
+
+#[test]
+fn a_new_key_waits_for_the_node_to_stop_then_forgets_every_hub() {
+    let node = RunningNode::start(LinkService::ALL.into());
+    let storage = state_dir(&node.state);
+
+    let busy = reset_key_preview(&storage);
+    node.stop.0.cancel();
+    assert!(node.ended().is_ok(), "{NEVER_STOPPED}");
+    let preview = reset_key_preview(&storage).unwrap();
+    let printed = reset_key(&storage).unwrap();
+
+    assert!(matches!(busy, Err(NodeError::KeyInUse)), "{busy:?}");
+    assert!(preview.contains(HUB_LABEL), "{preview}");
+    assert!(printed.contains(HUB_LABEL), "{printed}");
+    let store = node.store();
+    assert_ne!(node_id(store.identity().public()), node.id);
+    assert_eq!(hub_lines(&store).unwrap(), NO_PAIRED_HUB_LINE);
+    let backups: Vec<_> = fs::read_dir(node.at(LINK_BACKUPS)).unwrap().collect();
+    assert_eq!(backups.len(), 1);
+    pair_hub(&store, &node.rig.invite(), Some(HUB_LABEL), true).unwrap();
+    assert!(hub_lines(&store).unwrap().contains(HUB_LABEL));
 }
 
 #[test]

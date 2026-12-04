@@ -95,7 +95,7 @@ use crate::route::{Route, RoutePath};
 pub(crate) use api::InstanceView;
 pub(crate) use api::{
     INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeChange, NodeInvitation, NodeView, node_path,
-    routes, upgrade,
+    node_remove_path, routes, upgrade,
 };
 use api::{PolicyView, SessionCounts};
 pub use caudra_link::control::NodeLabel;
@@ -103,7 +103,7 @@ pub(crate) use channels::HostedSessions;
 use channels::NativeHost;
 pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, grant_node, invite_node,
-    node_lines, revoke_node,
+    node_lines, remove_node, revoke_node,
 };
 pub use controls::{
     AttachError, LinkPath, LinkPhase, LinkWatch, LinkedControl, LinkedHubStatus, NOT_ON_HUB,
@@ -114,7 +114,8 @@ use directory::announced_name;
 pub(crate) use headless::machine_name;
 pub use headless::{
     HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
-    NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub,
+    NodePolicy, hub_lines, hub_status, manage_hub, pair_hub, remove_hub, reset_key,
+    reset_key_preview,
 };
 use hub_accounts::{Assignment, HubAccountsStore, Lending, NodeReading};
 use lease_work::{InFlight, LeaseWork, LinkWork};
@@ -139,6 +140,7 @@ pub(crate) use policy::POLICY_CHANGED;
 pub(crate) use policy::{ChannelPolicy, PolicyAdmission, spawn, spawn_blocking};
 pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
+pub(crate) use registry::Removal;
 use registry::{NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
 #[cfg(test)]
@@ -232,16 +234,17 @@ impl Pairing {
     /// The scopes node `id` holds while it may link, and whether it lets
     /// this hub manage it, as its record holds once `label`, the name it
     /// gives itself when it has none yet, and `management` and `tenure`,
-    /// what it tells, are saved; `None` once it may not.
+    /// what it tells, are saved; once it may not, the code its link closes
+    /// with: `Removed` once its record went.
     fn admit(
         &self,
         id: &str,
         label: Option<&NodeLabel>,
         management: Management,
         tenure: Option<&Locator>,
-    ) -> Option<(BTreeSet<Scope>, Management)> {
+    ) -> Result<(BTreeSet<Scope>, Management), CloseCode> {
         if self.registry.revoked(id) {
-            return None;
+            return Err(CloseCode::Revoked);
         }
         if let Err(error) = self
             .registry
@@ -251,13 +254,14 @@ impl Pairing {
         }
         self.registry
             .list()
-            .inspect_err(
-                |error| tracing::warn!(node = %id, %error, "could not read a node's scopes"),
-            )
-            .ok()?
+            .map_err(|error| {
+                tracing::warn!(node = %id, %error, "could not read a node's scopes");
+                CloseCode::Revoked
+            })?
             .into_iter()
             .find(|record| record.id == id)
             .map(|record| (record.scopes, record.management))
+            .ok_or(CloseCode::Removed)
     }
 }
 
@@ -1032,13 +1036,49 @@ impl LinkHub {
             }
             self.note_presence(id, None, true);
             drop(linked);
-            self.drop_memory_node(id);
-            if let Err(error) = self.hub_accounts.forget(id) {
-                tracing::warn!(node = %id, %error, "could not take a revoked node's hub accounts away");
-            }
-            self.changed.notify_one();
+            self.take_back(id);
         }
         revoked
+    }
+
+    /// Removes node `id`: once that is saved, every link of the node closes
+    /// and the hub takes back all it lent the node. The node is told it was
+    /// removed until a new invitation pairs it again. A revoked node stays
+    /// revoked. It runs to its end even when its caller is dropped.
+    pub(crate) async fn remove(self: &Arc<Self>, id: &str) -> Result<Removal, LinkError> {
+        let (hub, id) = (Arc::clone(self), id.to_owned());
+        blocking(move || hub.remove_now(&id)).await?
+    }
+
+    /// A link that read the node's record before the removal was saved sees
+    /// `grants` move under `linked`, and reads it again.
+    fn remove_now(&self, id: &str) -> Result<Removal, LinkError> {
+        let removal = self.pairing.registry.remove(id, now_ms())?;
+        if removal == Removal::Removed {
+            let mut linked = self.linked();
+            self.grants.fetch_add(1, Ordering::Relaxed);
+            if let Some(node) = linked.remove(id) {
+                for attached in node.instances {
+                    attached.link.close(CloseCode::Removed);
+                }
+            }
+            self.note_removed(id);
+            drop(linked);
+            self.take_back(id);
+            tracing::info!(node = %id, "removed a node");
+        }
+        Ok(removal)
+    }
+
+    /// Takes node `id`'s memory memberships and every hub account, custom
+    /// provider, and model endpoint it was given off it, which withdraws
+    /// each lease, once the node was revoked or removed.
+    fn take_back(&self, id: &str) {
+        self.drop_memory_node(id);
+        if let Err(error) = self.hub_accounts.forget(id) {
+            tracing::warn!(node = %id, %error, "could not take hub accounts away from a node");
+        }
+        self.changed.notify_one();
     }
 
     /// Names node `id` `label` and grants it `scopes`, each when given, and
@@ -1248,7 +1288,7 @@ impl LinkHub {
         let (admitted, mut linked) = loop {
             let grants = self.grants.load(Ordering::Relaxed);
             let admitted = match kind {
-                NodeKind::Local => Some((Scope::all(), Management::Managing)),
+                NodeKind::Local => Ok((Scope::all(), Management::Managing)),
                 NodeKind::Remote => {
                     self.admit(
                         id,
@@ -1264,9 +1304,19 @@ impl LinkHub {
                 break (admitted, linked);
             }
         };
-        let Some((scopes, management)) = admitted.filter(|_| !self.noted_revoked(id)) else {
-            link.close(CloseCode::Revoked);
-            return false;
+        let admitted = admitted.and_then(|admitted| {
+            if self.noted_revoked(id) {
+                Err(CloseCode::Revoked)
+            } else {
+                Ok(admitted)
+            }
+        });
+        let (scopes, management) = match admitted {
+            Ok(admitted) => admitted,
+            Err(code) => {
+                link.close(code);
+                return false;
+            }
         };
         let node = linked.entry(id.to_owned()).or_insert_with(|| Linked {
             kind,
@@ -1321,12 +1371,11 @@ impl LinkHub {
         label: Option<NodeLabel>,
         management: Management,
         tenure: Option<Locator>,
-    ) -> Option<(BTreeSet<Scope>, Management)> {
+    ) -> Result<(BTreeSet<Scope>, Management), CloseCode> {
         let (pairing, id) = (Arc::clone(&self.pairing), id.to_owned());
         blocking(move || pairing.admit(&id, label.as_ref(), management, tenure.as_ref()))
             .await
-            .ok()
-            .flatten()
+            .unwrap_or(Err(CloseCode::Revoked))
     }
 
     /// Takes the link of `epoch` off node `id`. Unless a later link of the
@@ -1641,11 +1690,28 @@ impl LinkHub {
             node: id.to_owned(),
             online: node.is_some_and(|node| node.serving().next().is_some()),
             revoked,
+            removed: false,
             instances: instance_views(node),
             management: node.map(|node| node.management),
             incompatible,
         };
         presences.insert(presence.node.clone(), presence);
+    }
+
+    /// Notes that node `id` was removed, for the streams to tell. Called
+    /// with `linked` held, as [`Self::note_presence`] is.
+    fn note_removed(&self, id: &str) {
+        let presence = NodePresence {
+            node: id.to_owned(),
+            online: false,
+            revoked: false,
+            removed: true,
+            instances: Vec::new(),
+            management: None,
+            incompatible: false,
+        };
+        self.noted_presences()
+            .insert(presence.node.clone(), presence);
     }
 
     /// Notes whether a process of remote node `id` last tried to link

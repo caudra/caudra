@@ -1579,6 +1579,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: None,
+            removed_at: None,
             management: Management::Operational,
         }
     }
