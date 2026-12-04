@@ -21,7 +21,7 @@ use std::process::{Command, ExitCode};
 use std::sync::Arc;
 #[cfg(debug_assertions)]
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use caudra_diff::{Merge, MergeRegion, merge3};
 use caudra_engine::frame::{Layout, MAGIC_START};
@@ -1285,8 +1285,8 @@ impl Engine {
     }
 
     /// Where `HEAD` of `repository` stands against the ref `reference` names in full, each count
-    /// stopping at `cap`, `None` when there is no such ref. Walked under a walk's limits, its
-    /// time no longer than `within`, which also bounds the wait for a place.
+    /// stopping at `cap`, `None` when there is no such ref. Walked under a walk's limits, its wait
+    /// for a place and its walk together no longer than `within`.
     pub fn diverged(
         &self,
         repository: &Checked,
@@ -1351,6 +1351,19 @@ impl Engine {
         self.run(Job::Spin(class), stop).map(|_| ())
     }
 
+    /// [`Self::spin`], its wait for a place and its run together no longer than `within`. Debug
+    /// builds only.
+    #[cfg(debug_assertions)]
+    pub fn spin_within(
+        &self,
+        class: Class,
+        within: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), ScmError> {
+        self.run_within(Job::Spin(class), within, stop, &|| ())
+            .map(|_| ())
+    }
+
     /// The limits the engine of [`Self::Binary`] holds its job to when the request asks for
     /// `asked`, sent as asked, through none of the places. Debug builds only.
     #[cfg(debug_assertions)]
@@ -1397,7 +1410,7 @@ impl Engine {
         self.run_within(job, Duration::MAX, stop, begun)
     }
 
-    /// [`Self::run_begun`], the job's time limit no longer than `within`.
+    /// [`Self::run_begun`], its wait for a place and its run together no longer than `within`.
     fn run_within(
         &self,
         job: Job,
@@ -1405,6 +1418,7 @@ impl Engine {
         stop: &dyn Fn() -> bool,
         begun: &dyn Fn(),
     ) -> Response {
+        let deadline = Instant::now().checked_add(within);
         let class = job.class();
         let (command, limits) = match self {
             Self::Own => (lifted(process::own_command::<Git>()?), class.limits()),
@@ -1429,6 +1443,14 @@ impl Engine {
             ..limits
         };
         let _slot = class.place(&limits, stop)?;
+        let limits = Limits {
+            time: deadline.map_or(limits.time, |deadline| {
+                limits
+                    .time
+                    .min(deadline.saturating_duration_since(Instant::now()))
+            }),
+            ..limits
+        };
         begun();
         process::held_with::<Git>(at_root(command), &limits, job, &[], stop)
     }

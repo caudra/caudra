@@ -81,6 +81,15 @@ const SHORT: Limits = Limits {
     time: Duration::from_secs(1),
     memory: INTERACTIVE_LIMITS.memory,
 };
+/// The time a job is given, its wait for a place included.
+#[cfg(target_os = "linux")]
+const GIVEN: Duration = Duration::from_secs(3);
+/// Walks that hold the places for most of [`GIVEN`], more than [`TIME_LIMIT_GRACE`] of it.
+#[cfg(target_os = "linux")]
+const HOLDING: Limits = Limits {
+    time: Duration::from_secs(2),
+    memory: WALK_LIMITS.memory,
+};
 /// How long past its time limit a job may take to be refused, its start included.
 const TIME_LIMIT_GRACE: Duration = Duration::from_secs(1);
 /// How long a stopped job may take to end its engine: far less than its time limit.
@@ -1273,6 +1282,27 @@ fn a_divergence_is_walked_only_within_the_time_given() {
     );
     assert!(
         started.elapsed() < BRIEF.time + TIME_LIMIT_GRACE,
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A job given a time spends its wait for a place out of that time: once walks that held every
+/// place end by their own limit, it runs only for what is left.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wait_for_a_place_counts_against_the_time_given() {
+    let holding = engine(HOLDING);
+    let waiting = engine(WALK_LIMITS);
+    let end = AtomicBool::new(false);
+    let started = Instant::now();
+    let spun = thread::scope(|scope| {
+        let _held = held_places(scope, &holding, &end);
+        waiting.spin_within(Class::Walk, GIVEN, &never)
+    });
+    assert!(matches!(spun, Err(ScmError::TimeLimit(_))), "{spun:?}");
+    assert!(
+        started.elapsed() < GIVEN + TIME_LIMIT_GRACE,
         "{:?}",
         started.elapsed()
     );
