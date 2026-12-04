@@ -31,9 +31,9 @@ export { OFFLINE, ONLINE, PAUSED }
 export const REVOKED = "Revoked"
 export const NEEDS_UPDATE = "Needs update"
 export const REVOKE_DETAIL =
-  "Its links and sockets close, and it can never link again, even with a new invitation. To pair it again later, remove it instead. Its sessions keep running where it runs."
+  "For a lost machine or a key that may be compromised. Its links and sockets close, and it can never link again, even with a new invitation. To pair it again later, remove it instead. Its sessions keep running where it runs."
 export const REMOVE_DETAIL =
-  "Its links and sockets close and this server forgets it. A new invitation pairs it again. Its sessions keep running where it runs."
+  "Its links and sockets close, and this server takes back the accounts, models and memory collections it shared with the node. A new invitation pairs it again as a new node, without them. Its sessions keep running where it runs."
 export const GRANTS_DETAIL = "What this server may use on the node. The node's link limits can still narrow it."
 export const SCOPE_TEXT: Record<NodeScope, { label: string; detail: string }> = {
   sessions: { label: "Sessions", detail: "Open, start and attach to its sessions" },
