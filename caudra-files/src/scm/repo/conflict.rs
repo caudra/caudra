@@ -534,6 +534,8 @@ pub(super) fn short(id: ObjectId) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::{Command, Output};
 
@@ -574,6 +576,10 @@ mod tests {
         [Some(BASE_TEXT), Some(INCOMING_TEXT), Some(CURRENT_TEXT)];
     /// `.git` and [`FILE`].
     const CHECKOUT_ENTRIES: usize = 2;
+    #[cfg(unix)]
+    const EXECUTABLE_MODE: u32 = 0o755;
+    #[cfg(unix)]
+    const EXECUTABLE_BITS: u32 = 0o111;
 
     #[derive(Clone, Copy)]
     enum Operation {
@@ -842,6 +848,39 @@ mod tests {
         );
 
         assert!(matches!(refused, Err(ResolveError::Stale)), "{NOT_STALE}");
+    }
+
+    #[cfg(unix)]
+    #[test_case(Choice::Current, false ; "current")]
+    #[test_case(Choice::Incoming, true ; "incoming")]
+    fn a_side_keeps_its_executable_bit(choice: Choice, executable: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", MAIN]);
+        fs::write(dir.join(FILE), BASE_TEXT).unwrap();
+        commit(dir, "base");
+        git(dir, &["checkout", "-q", "-b", FEATURE]);
+        fs::write(dir.join(FILE), INCOMING_TEXT).unwrap();
+        fs::set_permissions(dir.join(FILE), fs::Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
+        commit(dir, "incoming");
+        git(dir, &["checkout", "-q", MAIN]);
+        fs::write(dir.join(FILE), CURRENT_TEXT).unwrap();
+        commit(dir, "current");
+        assert!(
+            !run(dir, &["merge", "-q", FEATURE]).status.success(),
+            "{DID_NOT_CONFLICT}"
+        );
+        let repo = Repo::discover(dir).unwrap();
+
+        resolve(
+            &repo,
+            &Root::new(dir).unwrap(),
+            Resolution::Choice(choice),
+            true,
+        );
+
+        let mode = fs::metadata(dir.join(FILE)).unwrap().permissions().mode();
+        assert_eq!(mode & EXECUTABLE_BITS != 0, executable, "{WRONG_RESULT}");
     }
 
     fn stage_ids(repo: &Repo) -> Option<ConflictStages> {

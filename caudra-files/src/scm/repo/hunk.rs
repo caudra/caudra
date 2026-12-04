@@ -371,6 +371,8 @@ fn line_ending(text: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
 
@@ -403,6 +405,10 @@ mod tests {
     const NOT_STALE: &str = "a hunk of a diff that changed must be refused as stale";
     const OVERWRITTEN: &str = "a refused hunk must leave the index as the other write left it";
     const FILE_OVERWRITTEN: &str = "a refused hunk must leave the file as the other write left it";
+    #[cfg(unix)]
+    const NOT_EXECUTABLE: &str = "a reverted hunk must keep the file executable";
+    #[cfg(unix)]
+    const EXECUTABLE_MODE: u32 = 0o755;
     const CONFLICT_STAGES: [Option<&str>; 3] =
         [Some(TWELVE), Some(FIRST_CHANGE), Some(LAST_CHANGE)];
     const NOT_REFUSED: &str = "a hunk outside its file must be refused";
@@ -689,6 +695,39 @@ mod tests {
 
         assert!(matches!(refused, Err(HunkError::Stale)), "{NOT_STALE}");
         assert_eq!(fixture.index(FILE), TWO_CHANGES.as_bytes(), "{OVERWRITTEN}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reverting_a_hunk_keeps_the_file_executable() {
+        let fixture = Fixture::committed(FILE, TWELVE);
+        let path = fixture.tmp.path().join(FILE);
+        fs::set_permissions(&path, fs::Permissions::from_mode(EXECUTABLE_MODE)).unwrap();
+        git(fixture.tmp.path(), &["add", FILE]);
+        fixture.write(FILE, TWO_CHANGES);
+
+        fixture.apply(HunkAction::Revert, FILE, None, 0);
+
+        assert_eq!(
+            fixture.working(FILE),
+            LAST_CHANGE.as_bytes(),
+            "{MOVED_WRONG}"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & EXECUTABLE_MODE,
+            EXECUTABLE_MODE,
+            "{NOT_EXECUTABLE}"
+        );
+    }
+
+    #[test]
+    fn reverting_the_only_hunk_of_an_untracked_file_removes_it() {
+        let fixture = Fixture::committed(MOVED, TWELVE);
+        fixture.write(FILE, TERMINATED);
+
+        fixture.apply(HunkAction::Revert, FILE, None, 0);
+
+        assert!(!fixture.tmp.path().join(FILE).exists(), "{MOVED_WRONG}");
     }
 
     #[test]
