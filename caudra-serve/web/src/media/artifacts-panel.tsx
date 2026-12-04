@@ -34,7 +34,7 @@ export const ATTACH_TO_CHAT = "Attach to chat"
 export const SHOW_LATEST = "Show latest"
 export const NO_ARTIFACTS = "Pages, images, and files from this conversation show here."
 /** The most a project copy holds, as the workbench writes files; a drawing may hold more. */
-const SAVE_BYTES = 8 * 1024 * 1024
+export const SAVE_BYTES = 8 * 1024 * 1024
 const MIB = 1024 * 1024
 const TOO_LARGE_TO_ATTACH = "This file is too large to attach. Download it instead."
 const NO_TRANSCRIPTS: never[] = []

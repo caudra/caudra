@@ -477,6 +477,9 @@ pub async fn run(
         devtools: viewer.browser.devtools(),
     });
     viewer.send_tabs();
+    for download in viewer.browser.viewer_downloads(&viewer.view.project) {
+        viewer.send(&download);
+    }
     let mut stats = time::interval(STATS_INTERVAL);
     let mut settle = time::interval(SETTLE_CHECK);
     loop {
@@ -1462,6 +1465,7 @@ mod tests {
                 state: DownloadState::InProgress,
                 bytes: None,
             },
+            path: None,
             project: project.to_owned(),
         }
     }

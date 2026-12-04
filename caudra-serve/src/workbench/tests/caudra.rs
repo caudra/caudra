@@ -9,13 +9,16 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::{CHANGED, Fixture, ORIGINAL, hash};
+use crate::browser::project_downloads;
 use crate::node::SELF_PREFIX;
-use crate::projects::PROJECTS_PATH;
+use crate::projects::{PROJECTS_PATH, project_id};
 use crate::test_server::{Reply, TEST_CONFIG_DIRECTORY, TEST_SCRATCH_DIRECTORY, self_path};
+use crate::workbench::caudra::DOWNLOADS_READ_ONLY;
 
 const PLAN: &str = "quiet-plan.md";
 const CONFIG_FILE: &str = "caudra.toml";
-const KINDS: [&str; 4] = ["config", "plans", "memories", "scratch"];
+const KINDS: [&str; 5] = ["config", "plans", "memories", "scratch", "downloads"];
+const DOWNLOAD: &str = "5c1d.txt";
 #[cfg(unix)]
 const OWNER_ONLY: u32 = 0o700;
 const UNKNOWN_WORKTREE: &str = "unknown";
@@ -77,6 +80,7 @@ fn caudra_lists_the_projects_own_directories_and_makes_them_owner_only() {
         .path()
         .join(TEST_SCRATCH_DIRECTORY)
         .join(project_scratch_name(&project_root(&root)));
+    let downloads = project_downloads(&fixture.server.state_dir, &project_id(&root).unwrap());
 
     let mounts = fixture.mounts();
 
@@ -85,6 +89,7 @@ fn caudra_lists_the_projects_own_directories_and_makes_them_owner_only() {
         ("plans", fixture.mount_id("plans"), plans),
         ("memories", fixture.mount_id("memories"), memories),
         ("scratch", fixture.mount_id("scratch"), scratch),
+        ("downloads", fixture.mount_id("downloads"), downloads),
     ];
     let listed: Vec<_> = mounts
         .iter()
@@ -160,6 +165,40 @@ fn files_in_a_caudra_directory_are_read_and_written_there() {
     );
     assert_eq!(written.status, StatusCode::OK, "{}", written.body);
     assert_eq!(fs::read_to_string(plans.join(PLAN)).unwrap(), CHANGED);
+}
+
+#[test]
+fn browser_downloads_are_read_there_and_never_written() {
+    let fixture = Fixture::new();
+    fixture.mounts();
+    let downloads = project_downloads(
+        &fixture.server.state_dir,
+        &project_id(&fixture.listed_root()).unwrap(),
+    );
+    fs::write(downloads.join(DOWNLOAD), ORIGINAL).unwrap();
+    let id = fixture.mount_id("downloads");
+
+    let read = fixture.caudra_get(&id, &format!("read?path={DOWNLOAD}"));
+    let written = fixture.caudra_post(
+        &id,
+        "write",
+        json!({"path": DOWNLOAD, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())}),
+    );
+
+    assert_eq!(
+        (read.status, read.body.as_str()),
+        (StatusCode::OK, ORIGINAL)
+    );
+    assert_eq!(written.status, StatusCode::FORBIDDEN, "{}", written.body);
+    assert!(
+        written.body.contains(DOWNLOADS_READ_ONLY),
+        "{}",
+        written.body
+    );
+    assert_eq!(
+        fs::read_to_string(downloads.join(DOWNLOAD)).unwrap(),
+        ORIGINAL
+    );
 }
 
 #[test_case("../hello.txt" ; "parent")]

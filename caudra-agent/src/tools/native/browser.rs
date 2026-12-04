@@ -55,12 +55,20 @@ const BYTES_FIELD: &str = "bytes";
 const TAB_FIELD: &str = "tab";
 const HOLD_FIELD: &str = "hold";
 const SCREENSHOT_ACTION: &str = "screenshot";
+const SAVE_ACTION: &str = "save";
 const PATH_REQUIRED: &str = "screenshot needs `path`, where to save the PNG";
-const PATH_ONLY_FOR_SCREENSHOT: &str = "`path` is for screenshot only";
+const SAVE_PATH_REQUIRED: &str = "save needs `path`, where in the project to copy the download";
+const PATH_ONLY_FOR_FILES: &str = "`path` is for screenshot and save only";
 const NO_IMAGE: &str = "the browser answered a screenshot without an image";
 const NO_LOCAL_SCRATCH: &str = "observe saves marks and crops to this machine's scratch directory, and this session's tools run on another machine";
-const PDF_TOO_LARGE: &str = "the download is larger than read takes";
-const NOT_A_PDF: &str = "read takes PDF downloads only";
+const TOO_LARGE_TO_READ: &str = "the download is larger than read takes";
+const NOT_READABLE: &str = "read takes PDF, CSV, JSON, text and Markdown downloads only";
+const NOT_UTF8: &str = "the download is not UTF-8 text";
+/// The extensions of the downloads `read` returns as they are, by the name the page gave them.
+const TEXT_EXTENSIONS: &[&str] = &["csv", "json", "txt", "md", "markdown"];
+const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown"];
+const DOWNLOADS_FIELD: &str = "downloads";
+const DOWNLOADS_HINT: &str = "Once a download's `state` is `completed`, `browser.save(download, path)` copies it into the project, and `browser.read({ download })` reads a PDF, CSV, JSON, text or Markdown one.";
 const PDF_UNREADABLE: &str = "the PDF text could not be extracted";
 const PDF_TOO_SLOW: &str = "the PDF text was not extracted";
 /// Webfetch's default deadline for a whole fetch.
@@ -112,6 +120,7 @@ const ACTIONS: &[&str] = &[
     "perform",
     READ_ACTION,
     SCREENSHOT_ACTION,
+    SAVE_ACTION,
     "evaluate",
     "console",
     "network",
@@ -192,7 +201,7 @@ static FORMAT_PARAM: ParamSchema = ParamSchema::Enum {
 };
 static DOWNLOAD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Guid of a finished PDF download from status, for read in place of a tab.",
+    description: "Guid of a finished download from status: for read in place of a tab, and the one save copies.",
 };
 static EXPRESSION_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -282,7 +291,7 @@ static ACCEPT_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static PATH_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Where screenshot saves the PNG, relative to the project unless absolute.",
+    description: "Where screenshot saves the PNG, or save copies the download, relative to the project unless absolute.",
 };
 static PROFILE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -400,15 +409,15 @@ impl Tool for BrowserTool {
         let path = fields
             .remove(PATH_FIELD)
             .and_then(|path| path.as_str().map(str::to_owned));
-        let screenshot =
-            fields.get(ACTION_FIELD).and_then(Value::as_str) == Some(SCREENSHOT_ACTION);
-        let save_to = match (screenshot, path) {
-            (true, Some(path)) => Some(path),
-            (true, None) => return Err(ParseError::custom(PATH_REQUIRED)),
-            (false, Some(_)) => return Err(ParseError::custom(PATH_ONLY_FOR_SCREENSHOT)),
-            (false, None) => None,
-        };
-        let request = match fields.get(ACTION_FIELD).and_then(Value::as_str) {
+        let action = fields
+            .get(ACTION_FIELD)
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let needs_path = |missing: &str| path.clone().ok_or_else(|| ParseError::custom(missing));
+        if path.is_some() && !matches!(action.as_deref(), Some(SCREENSHOT_ACTION | SAVE_ACTION)) {
+            return Err(ParseError::custom(PATH_ONLY_FOR_FILES));
+        }
+        let request = match action.as_deref() {
             Some(READ_ACTION) => {
                 fields.remove(ACTION_FIELD);
                 let read: Read = parsed(fields)?;
@@ -416,6 +425,16 @@ impl Tool for BrowserTool {
                     return Err(ParseError::custom(SELECTOR_ONLY_FOR_PAGES));
                 }
                 Request::Read(read)
+            }
+            Some(SCREENSHOT_ACTION) => Request::Screenshot {
+                path: needs_path(PATH_REQUIRED)?,
+                request: parsed(fields)?,
+            },
+            Some(SAVE_ACTION) => {
+                let path = needs_path(SAVE_PATH_REQUIRED)?;
+                fields.remove(ACTION_FIELD);
+                let Save { download } = parsed(fields)?;
+                Request::Save { download, path }
             }
             Some(action @ (RUN_ACTION | STEP_ACTION)) => {
                 let once = action == STEP_ACTION;
@@ -427,7 +446,7 @@ impl Tool for BrowserTool {
             }
             _ => Request::Agent(parsed(fields)?),
         };
-        Ok(Box::new(BrowserCall { request, save_to }))
+        Ok(Box::new(BrowserCall { request }))
     }
 }
 
@@ -438,6 +457,10 @@ fn parsed<T: DeserializeOwned>(fields: Map<String, Value>) -> Result<T, ParseErr
 
 enum Request {
     Agent(AgentRequest),
+    /// A screenshot the agent saves to `path`.
+    Screenshot { request: AgentRequest, path: String },
+    /// Copies finished download `download` to `path`.
+    Save { download: String, path: String },
     Read(Read),
     /// `run`, or `step` when `once`: the decision engine drives the page toward a goal.
     Run { spec: RunSpec, once: bool },
@@ -457,6 +480,12 @@ struct Read {
     selector: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Save {
+    download: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Format {
@@ -467,8 +496,16 @@ enum Format {
 
 struct BrowserCall {
     request: Request,
-    /// Where a screenshot goes, and only a screenshot has one.
-    save_to: Option<String>,
+}
+
+impl BrowserCall {
+    /// Where in the project the call writes a file, which only a screenshot and a save do.
+    fn writes(&self) -> Option<&str> {
+        match &self.request {
+            Request::Screenshot { path, .. } | Request::Save { path, .. } => Some(path),
+            Request::Agent(_) | Request::Read(_) | Request::Run { .. } => None,
+        }
+    }
 }
 
 impl ToolInvocation for BrowserCall {
@@ -478,9 +515,9 @@ impl ToolInvocation for BrowserCall {
 
     fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
         let read_only = match &self.request {
-            Request::Agent(request) => request.is_read_only() && self.save_to.is_none(),
+            Request::Agent(request) => request.is_read_only(),
             Request::Read(_) => true,
-            Request::Run { .. } => false,
+            Request::Screenshot { .. } | Request::Save { .. } | Request::Run { .. } => false,
         };
         match read_only {
             true => ToolEffect::ReadOnly,
@@ -493,12 +530,16 @@ impl ToolInvocation for BrowserCall {
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(std::future::ready(
-            self.save_to.clone().map(PermissionScopes::single),
+            self.writes()
+                .map(|path| PermissionScopes::single(path.to_owned())),
         ))
     }
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
+            let written = self
+                .writes()
+                .map(|path| ctx.permissions.project_cwd().join(path));
             let answer = match self.request {
                 Request::Agent(request @ AgentRequest::Observe { .. }) => {
                     observe(ctx, request).await
@@ -512,6 +553,18 @@ impl ToolInvocation for BrowserCall {
                     },
                 ) => approve(ctx, request).await,
                 Request::Agent(request) => ask(ctx, request).await,
+                Request::Screenshot { request, .. } => {
+                    let path = written.clone().unwrap_or_default();
+                    match ask(ctx, request).await {
+                        Ok(shot) => smol::unblock(move || save(shot, &path))
+                            .await
+                            .map_err(AgentError::from),
+                        Err(error) => Err(error),
+                    }
+                }
+                Request::Save { download, .. } => {
+                    save_download(ctx, download, written.clone().unwrap_or_default()).await
+                }
                 Request::Read(read) => self::read(ctx, read).await,
                 Request::Run { spec, once } => match drive(ctx, spec, once).await {
                     Ok(result) if result[STATUS_FIELD] == WAITING_STATUS => {
@@ -523,19 +576,9 @@ impl ToolInvocation for BrowserCall {
             let answer = match answer {
                 Err(AgentError::Held(held)) => Err(waits_on(ctx, held).await),
                 Err(AgentError::Refused(refusal)) => Err(refusal),
-                Ok(answer) => Ok(answer),
+                Ok(answer) => Ok(with_download_hint(answer)),
             };
-            let (answer, written) = match (answer, self.save_to) {
-                (Ok(shot), Some(path)) => {
-                    let saving = ctx.permissions.project_cwd().join(path);
-                    let written = saving.to_string_lossy().into_owned();
-                    (
-                        smol::unblock(move || save(shot, &saving)).await,
-                        Some(written),
-                    )
-                }
-                (answer, _) => (answer, None),
-            };
+            let written = written.map(|path| path.to_string_lossy().into_owned());
             match answer {
                 Ok(value) => {
                     if let Some(hosted) = &ctx.hosted {
@@ -937,6 +980,48 @@ fn save(shot: Value, path: &Path) -> Result<Value, String> {
     Ok(Value::Object(fields))
 }
 
+/// Copies finished download `guid` to `path`, answering with where it went, never where the browser
+/// keeps it.
+async fn save_download(
+    ctx: &ToolContext,
+    guid: String,
+    path: PathBuf,
+) -> Result<Value, AgentError> {
+    let file: DownloadedFile =
+        serde_json::from_value(ask(ctx, AgentRequest::Download { guid }).await?)
+            .map_err(|error| error.to_string())?;
+    Ok(smol::unblock(move || copy_download(file, &path)).await?)
+}
+
+fn copy_download(file: DownloadedFile, path: &Path) -> Result<Value, String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(failed)?;
+    }
+    let bytes = fs::copy(&file.path, path).map_err(failed)?;
+    Ok(json!({
+        "download": file.guid,
+        "name": file.name,
+        "url": file.url,
+        PATH_FIELD: path,
+        BYTES_FIELD: bytes,
+    }))
+}
+
+/// Tells the agent what it can do with the downloads an answer lists.
+fn with_download_hint(mut answer: Value) -> Value {
+    let lists_downloads = answer
+        .get(DOWNLOADS_FIELD)
+        .and_then(Value::as_array)
+        .is_some_and(|downloads| !downloads.is_empty());
+    if let (true, Some(fields)) = (lists_downloads, answer.as_object_mut()) {
+        fields
+            .entry(HINT_FIELD)
+            .or_insert_with(|| json!(DOWNLOADS_HINT));
+    }
+    answer
+}
+
 /// Observes, and saves the images the observation holds to the scratch directory, answering with
 /// where each went in place of its bytes.
 async fn observe(ctx: &ToolContext, request: AgentRequest) -> Result<Value, AgentError> {
@@ -1010,7 +1095,7 @@ async fn read(ctx: &ToolContext, read: Read) -> Result<Value, AgentError> {
                     PDF_READ_TIMEOUT.as_secs()
                 ))
             };
-            Ok(future::or(smol::unblock(move || read_pdf(file)), deadline).await?)
+            Ok(future::or(smol::unblock(move || read_download(file)), deadline).await?)
         }
         None => {
             let request = AgentRequest::Html {
@@ -1042,21 +1127,48 @@ fn read_page(page: PageHtml, format: Format) -> Value {
     })
 }
 
-fn read_pdf(file: DownloadedFile) -> Result<Value, String> {
-    let unreadable = |error: std::io::Error| format!("{}: {error}", file.path.display());
+/// Reads a PDF download's text, or a text download as it is, picking by the name the page gave it.
+fn read_download(file: DownloadedFile) -> Result<Value, String> {
+    let unreadable = |error: std::io::Error| format!("{}: {error}", file.name);
     let size = fs::metadata(&file.path).map_err(unreadable)?.len();
     if size > MAX_PDF_RESPONSE_BYTES as u64 {
         return Err(format!(
-            "{PDF_TOO_LARGE}: {} MiB at most",
+            "{TOO_LARGE_TO_READ}: {} MiB at most",
             MAX_PDF_RESPONSE_BYTES / MIB
         ));
     }
     let bytes = fs::read(&file.path).map_err(unreadable)?;
-    if !bytes.starts_with(PDF_MAGIC) {
-        return Err(NOT_A_PDF.to_owned());
+    if bytes.starts_with(PDF_MAGIC) {
+        return read_pdf(file, &bytes);
     }
+    let extension = Path::new(&file.name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !TEXT_EXTENSIONS.contains(&extension.as_str()) {
+        return Err(NOT_READABLE.to_owned());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| NOT_UTF8.to_owned())?;
+    let format = match MARKDOWN_EXTENSIONS.contains(&extension.as_str()) {
+        true => Format::Markdown,
+        false => Format::Text,
+    };
+    let bounded = truncate_model_output(&text, None);
+    Ok(json!({
+        "download": file.guid,
+        "name": file.name,
+        "url": file.url,
+        "content": bounded.text,
+        "format": format,
+        "truncated": bounded.truncated,
+        "untrusted": true,
+    }))
+}
+
+fn read_pdf(file: DownloadedFile, bytes: &[u8]) -> Result<Value, String> {
     let extracted = IsolatedPdfExtractor
-        .extract(&bytes)
+        .extract(bytes)
         .map_err(|error| format!("{PDF_UNREADABLE}: {error}"))?;
     let bounded = truncate_model_output(
         &normalize_pdf_text(&extracted.text),
@@ -1077,7 +1189,10 @@ fn read_pdf(file: DownloadedFile) -> Result<Value, String> {
 
 fn header(request: &Request) -> String {
     let value = match request {
-        Request::Agent(request) => serde_json::to_value(request).unwrap_or_default(),
+        Request::Agent(request) | Request::Screenshot { request, .. } => {
+            serde_json::to_value(request).unwrap_or_default()
+        }
+        Request::Save { path, .. } => json!({ ACTION_FIELD: SAVE_ACTION, PATH_FIELD: path }),
         Request::Read(read) => {
             json!({ ACTION_FIELD: READ_ACTION, TAB_FIELD: read.tab, "download": read.download })
         }
@@ -1088,9 +1203,19 @@ fn header(request: &Request) -> String {
         }),
     };
     let action = value[ACTION_FIELD].as_str().unwrap_or(NAME);
-    match ["goal", "resume", "url", "element", "label", "expression", "download", TAB_FIELD]
-        .iter()
-        .find_map(|field| value[*field].as_str())
+    match [
+        "goal",
+        "resume",
+        "url",
+        "element",
+        "label",
+        "expression",
+        "download",
+        TAB_FIELD,
+        PATH_FIELD,
+    ]
+    .iter()
+    .find_map(|field| value[*field].as_str())
     {
         Some(detail) => format!("{action} {detail}"),
         None => action.to_owned(),
@@ -1196,6 +1321,7 @@ mod tests {
     use workcell_mcp_web::UrlPolicy;
 
     use caudra_browser::BrowserError;
+    use caudra_browser::agent::NO_DOWNLOAD;
     use caudra_browser::approval::APPROVED_NOT_RUN;
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
@@ -1226,6 +1352,8 @@ mod tests {
     const STORY_HEADING: &str = "# Rendered story";
     const NAV_ONLY: &str = "<html><head><title>Menu</title></head><body><nav><a href=\"/a\">A</a> <a href=\"/b\">B</a></nav></body></html>";
     const PDF_WORDS: &str = "Quarterly figures";
+    const SAVED_FILE: &str = "figures.csv";
+    const CSV_TEXT: &str = "quarter,revenue\nQ1,12\n";
     const PNG_BYTES: &[u8] = b"\x89PNG marks";
     const JPEG_BYTES: &[u8] = b"\xFF\xD8 crop";
     const RENDER_MILLIS: u64 = 3_000;
@@ -1712,8 +1840,9 @@ mod tests {
     }
 
     #[test_case(json!({"action": "screenshot"}), PATH_REQUIRED ; "screenshot_without_path")]
-    #[test_case(json!({"action": "observe", "path": SHOT_FILE}), PATH_ONLY_FOR_SCREENSHOT ; "path_off_screenshot")]
-    fn only_a_screenshot_takes_a_path(input: Value, error: &str) {
+    #[test_case(json!({"action": "save", "download": GUID}), SAVE_PATH_REQUIRED ; "save_without_path")]
+    #[test_case(json!({"action": "observe", "path": SHOT_FILE}), PATH_ONLY_FOR_FILES ; "path_off_screenshot")]
+    fn only_a_screenshot_and_a_save_take_a_path(input: Value, error: &str) {
         let Err(refusal) = BrowserTool.parse(&input) else {
             panic!("{input} parsed");
         };
@@ -1740,10 +1869,132 @@ mod tests {
     #[test_case(json!({"action": "evaluate", "expression": "1"}), ToolEffect::Mutating ; "evaluate_changes")]
     #[test_case(json!({"action": "perform", "op": "click", "element": "e1", "guard": "g"}), ToolEffect::Mutating ; "perform_changes")]
     #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), ToolEffect::Mutating ; "screenshot_writes")]
+    #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), ToolEffect::Mutating ; "save_writes")]
     fn calls_that_change_something_ask_like_any_change(input: Value, effect: ToolEffect) {
         let call = BrowserTool.parse(&input).unwrap();
 
         assert_eq!(call.call_effect(ToolEffect::Mutating), effect);
+    }
+
+    #[test_case(json!({"action": "screenshot", "path": SHOT_FILE}), Some(SHOT_FILE) ; "screenshot")]
+    #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), Some(SAVED_FILE) ; "save")]
+    #[test_case(json!({"action": "read", "download": GUID}), None ; "read")]
+    fn a_call_asks_for_the_path_it_writes(input: Value, scope: Option<&str>) {
+        let ctx = served_ctx(true);
+        let call = BrowserTool.parse(&input).unwrap();
+
+        let scopes = smol::block_on(call.permission_scopes(&ctx));
+
+        assert_eq!(
+            scopes.map(|scopes| scopes.scopes),
+            scope.map(|scope| vec![scope.to_owned()])
+        );
+    }
+
+    fn downloaded(directory: &TempDir, name: &str, bytes: &[u8]) -> DownloadedFile {
+        let path = directory.path().join(GUID);
+        fs::write(&path, bytes).unwrap();
+        DownloadedFile {
+            guid: GUID.to_owned(),
+            name: name.to_owned(),
+            url: URL.to_owned(),
+            path,
+            untrusted: true,
+        }
+    }
+
+    #[test]
+    fn a_save_copies_the_download_into_the_project_and_keeps_its_place_hidden() {
+        let downloads = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let saved = project.path().join("reports").join(SAVED_FILE);
+        let file = downloaded(&downloads, SAVED_FILE, CSV_TEXT.as_bytes());
+        let (fake, _turn) = installed(None, AgentReply::Ok(json!(file)));
+        let mut ctx = served_ctx(true);
+        let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
+        ctx.hosted = Some(hosted.clone());
+        let call = BrowserTool
+            .parse(&json!({"action": "save", "download": GUID, "path": saved}))
+            .unwrap();
+
+        let result = smol::block_on(call.execute(&ctx));
+
+        assert!(!result.is_error, "{:?}", result.output);
+        assert_eq!(fs::read_to_string(&saved).unwrap(), CSV_TEXT);
+        let answer = hosted.take().unwrap();
+        assert_eq!(
+            answer,
+            json!({"download": GUID, "name": SAVED_FILE, "url": URL, PATH_FIELD: saved, BYTES_FIELD: CSV_TEXT.len()})
+        );
+        assert!(
+            !answer
+                .to_string()
+                .contains(&*downloads.path().to_string_lossy()),
+            "{answer}"
+        );
+        assert_eq!(
+            fake.calls.lock().unwrap()[0].request,
+            AgentRequest::Download {
+                guid: GUID.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_save_of_an_unfinished_download_fails_in_the_servers_words() {
+        let project = TempDir::new().unwrap();
+        let saved = project.path().join(SAVED_FILE);
+        let (_fake, _turn) = installed(None, AgentReply::Error(NO_DOWNLOAD.to_owned()));
+        let ctx = served_ctx(true);
+        let call = BrowserTool
+            .parse(&json!({"action": "save", "download": GUID, "path": saved}))
+            .unwrap();
+
+        let result = smol::block_on(call.execute(&ctx));
+
+        assert_eq!(result.output.unwrap_err(), NO_DOWNLOAD);
+        assert!(!saved.exists());
+    }
+
+    #[test_case(json!({"tab": TAB, "downloads": [{"guid": GUID}]}), Some(DOWNLOADS_HINT) ; "with_downloads")]
+    #[test_case(json!({"tab": TAB, "downloads": []}), None ; "no_downloads")]
+    #[test_case(json!({"tab": TAB, "downloads": [{"guid": GUID}], "hint": APPROVAL_WAITS}), Some(APPROVAL_WAITS) ; "keeps_another_hint")]
+    fn an_answer_listing_downloads_says_what_to_do_with_them(answer: Value, hint: Option<&str>) {
+        assert_eq!(with_download_hint(answer)[HINT_FIELD].as_str(), hint);
+    }
+
+    #[test_case("table.csv", CSV_TEXT, "text" ; "csv")]
+    #[test_case("data.JSON", "{\"a\": 1}", "text" ; "json")]
+    #[test_case("notes.txt", "plain words", "text" ; "txt")]
+    #[test_case("readme.md", "# Heading", "markdown" ; "markdown")]
+    fn read_of_a_text_download_returns_its_text(name: &str, text: &str, format: &str) {
+        let downloads = TempDir::new().unwrap();
+        let file = downloaded(&downloads, name, text.as_bytes());
+
+        let (read, _) = read_with(
+            AgentReply::Ok(json!(file)),
+            json!({"action": "read", "download": GUID}),
+        );
+
+        assert_eq!(
+            (
+                &read["content"],
+                &read["format"],
+                &read["name"],
+                &read["untrusted"]
+            ),
+            (&json!(text), &json!(format), &json!(name), &json!(true))
+        );
+    }
+
+    #[test_case("archive.zip", b"PK\x03\x04", NOT_READABLE ; "other_type")]
+    #[test_case("table.csv", b"\xff\xfe", NOT_UTF8 ; "not_utf8")]
+    fn read_refuses_a_download_it_cannot_show(name: &str, bytes: &[u8], refusal: &str) {
+        let downloads = TempDir::new().unwrap();
+
+        let failed = read_download(downloaded(&downloads, name, bytes)).unwrap_err();
+
+        assert_eq!(failed, refusal);
     }
 
     #[test]

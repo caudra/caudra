@@ -34,6 +34,7 @@ use crate::origin::sources::{RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
 use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
 use crate::profile::ProfileLock;
+use crate::shown;
 use crate::wire::{
     BlockedRequest, ConsoleEntry, Dialog, Download, DownloadState, FileChooser, NetworkEntry,
     Owner, Picker, ServerMessage, TabSummary, UploadFile,
@@ -146,6 +147,8 @@ struct Started {
     context: TabContext,
     /// Whether the agent may see it: the user did not control its tab when it started.
     agents: bool,
+    /// Its link in the project's folder of downloads, once it finished.
+    shown: Option<PathBuf>,
 }
 
 /// What a tab [`Browser::open`] creates is called.
@@ -741,6 +744,9 @@ pub struct Files {
     /// One directory per incognito context for what its pages download, removed with the
     /// context, and all of them as the browser starts.
     pub incognito: PathBuf,
+    /// One folder per project, which every profile shares, where each finished download also
+    /// appears for Caudra's viewers.
+    pub shown: PathBuf,
 }
 
 /// Chromium's process and the profile lock it runs under, which goes once the process is reaped.
@@ -830,6 +836,9 @@ impl Browser {
     async fn prepare(self: &Arc<Self>) -> Result<(), BrowserError> {
         let failed = |error: io::Error| BrowserError::Launch(error.to_string());
         remove_directory(&self.files.incognito).map_err(failed)?;
+        if let Err(error) = shown::prune(&self.files.shown) {
+            tracing::warn!(%error, "could not remove the links of downloads that are gone");
+        }
         for directory in [&self.files.downloads, &self.files.uploads] {
             fs::create_dir_all(directory).map_err(failed)?;
         }
@@ -1526,11 +1535,16 @@ impl Browser {
                             project: project.clone(),
                             context,
                             agents,
+                            shown: None,
                         },
                     );
                     project
                 };
-                self.publish(ServerMessage::Download { download, project });
+                self.publish(ServerMessage::Download {
+                    download,
+                    path: None,
+                    project,
+                });
             }
             "Browser.downloadProgress" => {
                 let state = match params["state"].as_str() {
@@ -1545,11 +1559,28 @@ impl Browser {
                     .map(|started| {
                         started.download.state = state;
                         started.download.bytes = params["receivedBytes"].as_u64();
-                        (started.download.clone(), started.project.clone())
+                        (
+                            started.download.clone(),
+                            self.file_of(started),
+                            started.project.clone(),
+                        )
                     });
-                if let Some((download, project)) = download {
-                    self.publish(ServerMessage::Download { download, project });
+                let Some((download, file, project)) = download else {
+                    return;
+                };
+                let shown = file
+                    .as_ref()
+                    .and_then(|file| self.show(file, &download, &project));
+                if let Some(shown) = &shown
+                    && let Some(started) = locked(&self.registry).downloads.get_mut(guid)
+                {
+                    started.shown = Some(shown.clone());
                 }
+                self.publish(ServerMessage::Download {
+                    download,
+                    path: shown.or(file),
+                    project,
+                });
             }
             _ => {}
         }
@@ -1563,6 +1594,21 @@ impl Browser {
             .values()
             .filter(|started| started.project == project && started.agents)
             .map(|started| started.download.clone())
+            .collect()
+    }
+
+    /// Every download of project `project`, the user's too, as a viewer that connects hears of
+    /// them, with the file of each finished one.
+    pub fn viewer_downloads(&self, project: &str) -> Vec<ServerMessage> {
+        locked(&self.registry)
+            .downloads
+            .values()
+            .filter(|started| started.project == project)
+            .map(|started| ServerMessage::Download {
+                download: started.download.clone(),
+                path: started.shown.clone().or_else(|| self.file_of(started)),
+                project: started.project.clone(),
+            })
             .collect()
     }
 
@@ -1583,16 +1629,37 @@ impl Browser {
         project: &str,
         seen: impl FnOnce(&Started) -> bool,
     ) -> Option<(Download, PathBuf)> {
-        let (download, context) = locked(&self.registry)
+        locked(&self.registry)
             .downloads
             .get(guid)
             .filter(|started| started.project == project && seen(started))
-            .map(|started| (started.download.clone(), started.context.clone()))?;
-        let directory = match context {
-            TabContext::Default => self.files.downloads.clone(),
-            TabContext::Incognito(context) => self.files.incognito.join(context),
-        };
-        (download.state == DownloadState::Completed).then(|| (download, directory.join(guid)))
+            .and_then(|started| Some((started.download.clone(), self.file_of(started)?)))
+    }
+
+    /// Links finished download `file` into the folder of project `project`, where it appears for
+    /// Caudra's viewers, and says where.
+    fn show(&self, file: &Path, download: &Download, project: &str) -> Option<PathBuf> {
+        let link = shown::link_path(&self.files.shown, project, &download.guid, &download.name)?;
+        match shown::link(file, &link) {
+            Ok(()) => Some(link),
+            Err(error) => {
+                tracing::warn!(%error, guid = download.guid, project, "a download could not appear in its project's folder");
+                None
+            }
+        }
+    }
+
+    /// The file a download wrote, once it finished: in the profile's downloads, or in its
+    /// incognito context's own directory.
+    fn file_of(&self, started: &Started) -> Option<PathBuf> {
+        if started.download.state != DownloadState::Completed {
+            return None;
+        }
+        let guid = &started.download.guid;
+        Some(match &started.context {
+            TabContext::Default => self.files.downloads.join(guid),
+            TabContext::Incognito(context) => self.files.incognito.join(context).join(guid),
+        })
     }
 
     /// Takes page `id` out of the tab list, and out of the list for good when `hide`. Its
@@ -1671,14 +1738,29 @@ impl Browser {
     /// Disposes incognito context `id`, which closes its pages and forgets their cookies, then
     /// deletes what they downloaded.
     fn dispose_context(&self, id: &str) {
-        {
+        let deleted = {
             let mut registry = locked(&self.registry);
             registry.contexts.remove(id);
             registry.policies.remove(id);
             let incognito = TabContext::Incognito(id.to_owned());
             registry
                 .downloads
-                .retain(|_, started| started.context != incognito);
+                .extract_if(|_, started| started.context == incognito)
+                .map(|(_, started)| started)
+                .collect::<Vec<_>>()
+        };
+        for mut started in deleted {
+            if let Some(link) = &started.shown
+                && let Err(error) = shown::unlink(link)
+            {
+                tracing::warn!(%error, context = id, "could not delete an incognito download's link");
+            }
+            started.download.state = DownloadState::Deleted;
+            self.publish(ServerMessage::Download {
+                download: started.download,
+                path: None,
+                project: started.project,
+            });
         }
         let cdp = Arc::clone(&self.cdp);
         let (context, directory) = (id.to_owned(), self.files.incognito.join(id));

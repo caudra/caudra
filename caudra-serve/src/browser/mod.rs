@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -35,7 +35,7 @@ use caudra_browser::wire::{
 use caudra_storage::StateDir;
 use http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY,
-    CONTENT_TYPE,
+    CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use serde::Serialize;
@@ -45,10 +45,11 @@ use tokio::task;
 use crate::auth::{Principal, request_host};
 use crate::instance::{served_elsewhere, serves_here};
 use crate::lifetime::Lifetime;
-use crate::link::spawn_blocking;
+use crate::link::{Selection, spawn_blocking};
+use crate::media::{self, PLAYBACK_CACHE, PlayTicketReply, TicketQuery};
 use crate::node::NodeState;
 use crate::projects::project_id;
-use crate::routes::attachment;
+use crate::routes::{NO_SNIFF, attachment};
 use crate::websocket;
 
 pub use command::{
@@ -59,7 +60,7 @@ pub use command::{
 };
 pub use reach::over_socket_reach;
 use service::ServingError;
-pub(crate) use service::{BrowserState, Browsers};
+pub(crate) use service::{BrowserState, Browsers, project_downloads};
 
 use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket};
 
@@ -73,6 +74,10 @@ const DEVTOOLS_TICKET_PATH: &str = "/browser/{project}/devtools-ticket";
 const DEVTOOLS_PATH: &str = "/browser/{project}/devtools/{tab}/{ticket}";
 const DEVTOOLS_UI_PATH: &str = "/browser/{project}/devtools-ui/{*path}";
 const DOWNLOAD_PATH: &str = "/browser/{project}/downloads/{guid}";
+const DOWNLOAD_TICKET_PATH: &str = "/browser/{project}/downloads/{guid}/ticket";
+const GUID_PARAMETER: &str = "{guid}";
+/// A download link opens a file of the server, so it gets no script and no subresource.
+const DOWNLOAD_CSP: &str = "sandbox; default-src 'none'";
 /// DevTools runs with an opaque origin wherever it is framed, so it never reaches the device
 /// token or `/api`: its own socket's ticket is all it holds.
 pub(crate) const DEVTOOLS_CSP: &str =
@@ -92,6 +97,7 @@ pub(crate) const NOT_RUNNING: &str = "This project's browser is not running";
 const NO_SUCH_TAB: &str = "No such tab in this project's browser";
 pub(crate) const DEVTOOLS_OUTSIDE_ROOTS: &str = "DevTools can open any file on this machine, so it does not open for a hub held to the roots of the link limits";
 const NO_SUCH_DOWNLOAD: &str = "No finished download by that id";
+const NO_TICKET: &str = "This download link has expired or was never issued";
 const NOT_A_PROJECT: &str = "the session's directory is in no project";
 pub(crate) const SERVED_ELSEWHERE: &str =
     "This machine's browser runs in `caudra serve`. Link that server to the hub to use it.";
@@ -152,6 +158,7 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route(DEVTOOLS_TICKET_PATH, post(devtools_ticket))
         .route(dom::FRAME_TICKET_PATH, post(dom::frame_ticket))
         .route(DOWNLOAD_PATH, get(download))
+        .route(DOWNLOAD_TICKET_PATH, post(download_ticket))
         .merge(profiles::routes())
 }
 
@@ -209,6 +216,7 @@ pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
         .route(DEVTOOLS_UI_PATH, get(devtools_asset))
         .route(dom::FRAME_PATH, get(dom::frame))
         .route(dom::RESOURCE_PATH, get(dom::resource))
+        .route(DOWNLOAD_PATH, get(ticketed_download))
 }
 
 fn devtools_scope(project: &str, tab: &str) -> String {
@@ -370,6 +378,78 @@ async fn download(
         Body::from_stream(tokio_util::io::ReaderStream::new(file)),
     )
         .into_response())
+}
+
+/// Where a link fetches finished download `guid` of project `project`, which a ticket opens.
+fn download_scope(prefix: &str, project: &str, guid: &str) -> String {
+    let path = DOWNLOAD_PATH
+        .replace(PROJECT_PARAMETER, project)
+        .replace(GUID_PARAMETER, guid);
+    format!("{prefix}{path}")
+}
+
+/// A ticket that fetches a finished download for a link, which sends no bearer token.
+async fn download_ticket(
+    State(state): State<Arc<NodeState>>,
+    Path((project, guid)): Path<(String, String)>,
+    Extension(holder): Extension<Principal>,
+    Query(selection): Query<Selection>,
+) -> Result<Json<PlayTicketReply>, ApiError> {
+    state
+        .projects
+        .browsers()
+        .download(&project, &guid)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_DOWNLOAD))?;
+    let scope = download_scope(&state.frame_prefix, &project, &guid);
+    media::play_ticket_reply(&state.auth, scope, holder, selection.instance.as_deref())
+        .map(Json)
+        .map_err(|status| ApiError::new(status, NO_TICKET))
+}
+
+/// A finished download as an attachment, in the ranges a link asks for, until the ticket's device
+/// signs out.
+async fn ticketed_download(
+    State(state): State<Arc<NodeState>>,
+    Path((project, guid)): Path<(String, String)>,
+    Query(ticket): Query<TicketQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let closed = state
+        .auth
+        .admit_playback_ticket(
+            ticket.ticket(),
+            &download_scope(&state.frame_prefix, &project, &guid),
+            Instant::now(),
+        )
+        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, NO_TICKET))?;
+    let (download, path) = state
+        .projects
+        .browsers()
+        .download(&project, &guid)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, NO_SUCH_DOWNLOAD))?;
+    let file = spawn_blocking(move || std::fs::File::open(path))
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map_err(|error| ApiError::new(StatusCode::NOT_FOUND, error))?;
+    let size = file
+        .metadata()
+        .map_err(|error| ApiError::new(StatusCode::NOT_FOUND, error))?
+        .len();
+    let mut response = media::ranged(file, size, None, &headers, closed.cancelled_owned())
+        .await
+        .map_err(|status| ApiError::new(status, NO_SUCH_DOWNLOAD))?;
+    let disposition = attachment(&download.name)
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let sent = response.headers_mut();
+    sent.insert(CONTENT_TYPE, HeaderValue::from_static(OCTET_STREAM));
+    sent.insert(CONTENT_DISPOSITION, disposition);
+    sent.insert(CACHE_CONTROL, HeaderValue::from_static(PLAYBACK_CACHE));
+    sent.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static(NO_SNIFF));
+    sent.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(DOWNLOAD_CSP),
+    );
+    Ok(response)
 }
 
 /// The ports this user listens on, but the one the page reached this server at.

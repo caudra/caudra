@@ -111,7 +111,7 @@ const REASON_FIELD: &str = "reason";
 const POLICY_CLOSE_CODE: u16 = 1008;
 const CAUDRA_CONFIG: &str = "caudra.config";
 const MOUNTS_FIELD: &str = "mounts";
-const SERVED_WITHOUT_TERMINALS: [&str; 3] = ["plans", "memories", "scratch"];
+const SERVED_WITHOUT_TERMINALS: [&str; 4] = ["plans", "memories", "scratch", "downloads"];
 
 #[test]
 fn a_live_policy_reaches_http_nodes_and_status_without_reconnecting() {
