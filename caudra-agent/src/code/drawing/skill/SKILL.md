@@ -51,7 +51,7 @@ return await drawing.slides("talks/kickoff.excalidraw");
 
 ## Presenting and files
 
-The user shows a deck with **Present** and the **Export** menu in the web UI of `caudra serve`, which needs `[experimental] serve`.
+The user shows a deck with **Present** and the **Export** menu in the web UI of `caudra serve`, which needs `[experimental] serve`. Present reveals one step per key press and skips hidden slides. Its presenter view shows the next slide, a timer and the notes, with the part for the current step highlighted. The speaker can draw over a slide, and **Keep on slide** saves that ink in the frame as `freedraw` elements.
 
 `drawing.export` writes into the project. A `to` ending in `.pdf` gets a PDF, and one ending in `.png` gets one page. A folder gets a PNG per slide named `<nn>-<title>.png`, or per step named `<nn>-<title>-<step>.png` with `steps: true`. A folder is a path that exists as one, ends in `/`, or has no extension. `notes: true` makes a PDF handout with the notes under each slide.
 

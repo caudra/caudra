@@ -11,7 +11,7 @@ Four settings control how a deck plays. Caudra keeps them in each element's `cus
 
 ## Speaker notes
 
-Write the notes as the script of the talk: what the speaker says while the slide is up. A handout export prints them under each slide.
+Write the notes as the script of the talk: what the speaker says while the slide is up. Present's presenter view shows them beside the slide, and a handout export prints them under each slide.
 
 - Two to five sentences, about 30 to 80 words a slide.
 - Say what the slide does not: the reason, the story, the number spoken aloud, the answer to the question it raises.
