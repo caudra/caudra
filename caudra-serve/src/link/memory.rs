@@ -119,16 +119,13 @@ impl LinkHub {
     }
 
     /// Drops node `id`'s memberships and the answers kept for its changes,
-    /// as its revocation does.
-    pub(super) fn drop_memory_node(&self, id: &str) {
-        let dropped = match self.memory.get() {
+    /// as its revocation or removal does.
+    pub(super) fn drop_memory_node(&self, id: &str) -> Result<(), SyncError> {
+        match self.memory.get() {
             Some(memory) => memory.sync.drop_node(id),
             None => MemoryJournal::open(&self.store)
                 .and_then(|journal| journal.drop_sync_node(id))
                 .map_err(SyncError::from),
-        };
-        if let Err(error) = dropped {
-            tracing::warn!(node = %id, %error, "a revoked node's memory memberships stay");
         }
     }
 

@@ -1705,6 +1705,14 @@ pub enum LinkAction {
         /// The hub's id or label, as caudra link list prints it
         hub: String,
     },
+    /// Make a new link key for this machine and forget every hub it paired
+    /// with, which then needs a new invitation. Stop caudra serve, caudra
+    /// node, and TUIs that link first
+    ResetKey {
+        /// Confirm without prompting
+        #[arg(long)]
+        yes: bool,
+    },
     /// Hand management of this machine to a paired hub, or stop every hub
     /// managing it. The managing hub reads this machine's accounts. The
     /// others still reach its sessions, files, and terminals
@@ -1829,7 +1837,14 @@ pub enum NodesAction {
         #[arg(long, conflicts_with = "scopes")]
         none: bool,
     },
-    /// Close every link of a node and refuse it from then on
+    /// Close every link of a node and take back what the server lent it. A
+    /// new invitation pairs it again
+    Remove {
+        /// The node's id, as caudra serve nodes list prints it
+        id: String,
+    },
+    /// Close every link of a node and refuse it from then on, even with a new
+    /// invitation, as for a lost or compromised machine
     Revoke {
         /// The node's id, as caudra serve nodes list prints it
         id: String,
@@ -2680,6 +2695,11 @@ mod tests {
     #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true, interface: None } ; "pair_node")]
     #[test_case(&["caudra", "serve", "nodes", "list"], ServeAction::Nodes { action: NodesAction::List } ; "list_nodes")]
     #[test_case(&["caudra", "serve", "restart"], ServeAction::Restart ; "restart")]
+    #[test_case(
+        &["caudra", "serve", "nodes", "remove", NODE_ID],
+        ServeAction::Nodes { action: NodesAction::Remove { id: NODE_ID.to_owned() } } ;
+        "remove_node"
+    )]
     #[test_case(
         &["caudra", "serve", "nodes", "revoke", NODE_ID],
         ServeAction::Nodes { action: NodesAction::Revoke { id: NODE_ID.to_owned() } } ;

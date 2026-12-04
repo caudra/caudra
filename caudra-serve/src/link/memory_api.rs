@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use tokio::task;
 
 use super::LinkHub;
+#[cfg(test)]
+use super::hub_accounts::Pause;
 use crate::routes::AppState;
 
 pub(crate) const COLLECTIONS_PATH: &str = "/api/memory/collections";
@@ -193,9 +195,12 @@ async fn change(
     let (links, sync) = hub_sync(state)?;
     let collection = named(collection)?;
     read(move || {
+        let _turn = links.granting();
         if member && !links.pairs(&node) {
             return Ok(Err(refusal(StatusCode::NOT_FOUND, NO_NODE)));
         }
+        #[cfg(test)]
+        links.hub_accounts.paused(Pause::Checked);
         let changed = match member {
             true => sync.share(&collection, &node),
             false => sync.unshare(&collection, &node),

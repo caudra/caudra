@@ -52,6 +52,14 @@ function heardNode(node: LinkedNode, presence: NodePresence | undefined): Linked
   return { ...heard, managed: presence.management === "managing", no_manage: presence.management === "opted_out" }
 }
 
+/** `nodes` as `told` tells each, leaving out those the hub removed. */
+function heardNodes(nodes: LinkedNode[], told: Map<NodeId, NodePresence>): LinkedNode[] {
+  return nodes.flatMap((node) => {
+    const presence = told.get(node.id)
+    return presence?.removed === true ? [] : [heardNode(node, presence)]
+  })
+}
+
 /** The paired machines other than the server's own, revoked ones aside. A
  * process of this machine shares the server's state directory, so its
  * projects are the server's own. */
@@ -196,6 +204,9 @@ export interface NodesState {
   grantNode: (id: NodeId, scopes: string[]) => Promise<boolean>
   /** Closes every link and socket of the node; it cannot link again. */
   revokeNode: (id: NodeId) => Promise<void>
+  /** Closes every link of the node and forgets it, which a new invitation
+   * pairs again; false when the hub refused, which `nodesError` then names. */
+  removeNode: (id: NodeId) => Promise<boolean>
   /** Mints an invitation that pairs one node once; throws what the hub said. */
   inviteNode: () => Promise<Invitation>
 }
@@ -226,7 +237,7 @@ export function createNodesSlice(
       try {
         const nodes = await api.list()
         if (attempt === listing) {
-          set({ nodeListing: { kind: "listed", nodes: nodes.map((node) => heardNode(node, heard.get(node.id))) }, nodesError: null })
+          set({ nodeListing: { kind: "listed", nodes: heardNodes(nodes, heard) }, nodesError: null })
         }
       } catch (error) {
         if (attempt === listing) {
@@ -237,14 +248,14 @@ export function createNodesSlice(
 
     function hearNodes(presences: NodePresence[]) {
       const told = new Map(presences.map((presence) => [presence.node, presence]))
-      const changed = presences.some(({ node, online }) => {
+      const changed = presences.some(({ node, online, removed }) => {
         const listed = listedNode(get(), node)
-        return listed === undefined || (online && !listed.online)
+        return removed !== true && (listed === undefined || (online && !listed.online))
       })
       for (const presence of presences) heard.set(presence.node, presence)
       const listing = get().nodeListing
       if (listing?.kind === "listed") {
-        set({ nodeListing: { kind: "listed", nodes: listing.nodes.map((node) => heardNode(node, told.get(node.id))) } })
+        set({ nodeListing: { kind: "listed", nodes: heardNodes(listing.nodes, told) } })
       }
       if (changed) {
         void refreshNodes()
@@ -292,6 +303,16 @@ export function createNodesSlice(
           refused(error)
         }
         await refreshNodes()
+      },
+      removeNode: async (id) => {
+        try {
+          await api.remove(id)
+        } catch (error) {
+          refused(error)
+          return false
+        }
+        await refreshNodes()
+        return true
       },
       inviteNode: () => api.invite(),
     }

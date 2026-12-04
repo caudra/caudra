@@ -4233,6 +4233,7 @@ impl<'t> EventLoop<'t> {
         for runtime in &mut self.sessions {
             dirty |= Dirty::from(runtime.app.observe_terminal_saves());
             runtime.commit_selection();
+            runtime.app.log_background_wait(Instant::now());
         }
         let storing = self.tab_saves.is_some();
         for runtime in &self.sessions {

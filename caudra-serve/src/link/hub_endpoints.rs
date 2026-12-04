@@ -482,6 +482,7 @@ async fn replace(
     };
     answer(
         blocking(move || {
+            let _turn = links.granting();
             known_node(&links, &id)?;
             let tenure = managed_in(&links, &id)?;
             if !assigned.is_empty() && tenure.is_none() {

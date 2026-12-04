@@ -19,6 +19,8 @@ use caudra_providers::accounts::hub::vault;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use super::hub_accounts::Pause;
 use super::hub_accounts::{
     Assignment, Failure, Held, NO_NODE_KIND, NOT_LEASABLE_KIND, NOT_MANAGING_KIND, Refusals,
     TOO_MANY_KIND, UNKNOWN_ACCOUNT_KIND, UNKNOWN_ENDPOINT_KIND, fits, tenures, unlendable,
@@ -351,6 +353,7 @@ async fn change(
     };
     answer(
         blocking(move || {
+            let _turn = links.granting();
             let tenures = tenures(&links)?;
             let (exports, endpoints, mcp) = if request.adds() {
                 (
@@ -369,6 +372,8 @@ async fn change(
                 &mcp,
                 principal.acting(),
             )?;
+            #[cfg(test)]
+            links.hub_accounts.paused(Pause::Checked);
             let mut results = Vec::new();
             links
                 .hub_accounts

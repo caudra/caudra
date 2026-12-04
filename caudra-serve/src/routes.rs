@@ -170,7 +170,7 @@ const MANAGE_PREFIX: &str = "manage/";
 const AUDITED_KEYS_SEPARATOR: &str = ",";
 /// The most keys the audit names, and counts, of one write.
 const MAX_AUDITED_KEYS: usize = 64;
-const MANAGED_A_NODE: &str = "a request managed a node";
+pub(crate) const MANAGED_A_NODE: &str = "a request managed a node";
 
 #[derive(Clone, Serialize)]
 #[cfg_attr(test, derive(Default))]

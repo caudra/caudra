@@ -1,11 +1,13 @@
 //! `caudra node`, a process with no server of its own that serves its
 //! sessions, files, terminals and browser to the hubs it links to, and the
-//! `caudra link` commands that pair this machine with a hub and forget one.
+//! `caudra link` commands that pair this machine with a hub, forget one, and
+//! replace its key.
 
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(unix))]
 use std::env;
 use std::io;
+use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,9 +19,13 @@ use caudra_config::LinkService;
 use caudra_config::link_limits::LimitsError;
 use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
-use caudra_link::{HubPin, Invitation, LinkError, Management, TrustState};
+use caudra_link::{
+    HubPin, HubTrust, Invitation, LinkError, Management, NodeIdentity, PublicIdentity, TrustState,
+};
 use caudra_providers::accounts::hub::{HubCredentials, install_hub_credentials};
 use caudra_storage::StateDir;
+use caudra_storage::backups::back_up_link;
+use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::sessions::PermissionMode;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -38,7 +44,7 @@ use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
 use super::policy::LiveNodePolicy;
-use super::registry::node_id;
+use super::registry::{NodeRegistry, node_id};
 use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
@@ -69,10 +75,22 @@ const WORKER_THREADS: usize = 2;
 const LINKING_LINE: &str = "Linking to";
 const ROOTS_LINE: &str = "Hubs reach sessions, files, and terminals under";
 const REVOKED_LINE: &str = "revoked this machine, so caudra node no longer dials it";
-const REMOVED_LINE: &str = "was removed with caudra link remove, so its link closed";
+const REMOVED_LINE: &str = "removed this machine, so caudra node no longer dials it. A new invitation from it pairs it again";
+const FORGOTTEN_LINE: &str = "was removed with caudra link remove, so its link closed";
 const PAIRED: &str = "paired";
 const PENDING: &str = "pending";
 const REVOKED: &str = "revoked";
+const REMOVED: &str = "removed";
+const HUBS_FILE_NAME: &str = "hubs.json";
+const NEW_KEY_LINE: &str = "Made a new link key for this machine.";
+const KEY_RESET_LINE: &str = "This makes a new link key for this machine and deletes the old one.";
+const NO_HUBS_TO_FORGET_LINE: &str = "No hub is paired with this machine.";
+const FORGETS_LINE: &str =
+    "This machine forgets these hubs. To link to one again, pair with a new invitation from it:";
+const OLD_KEY_LINE: &str = "These hubs still trust the old key. If it may be compromised, revoke this machine on each one.";
+const NEEDS_INVITATION: &str = "needs a new invitation";
+const BACKUP_LINE: &str = "The list of hubs it forgot is saved at";
+const SERVER_SHARES_KEY: &str = "This machine's server uses the same key, so";
 const EXPIRED: &str = "expired";
 const MANAGING: &str = "manages this machine";
 const OPERATIONAL: &str = "does not manage this machine";
@@ -104,6 +122,14 @@ pub enum NodeError {
         "hub {0} revoked this machine. Run caudra link remove {0}, then pair again with a new invitation"
     )]
     RevokedHub(String),
+    #[error(
+        "hub {0} removed this machine. Pair again with a new invitation: on the hub, run caudra serve pair --node"
+    )]
+    RemovedHub(String),
+    #[error(
+        "a Caudra process on this machine uses its link key: caudra serve, caudra node, or a TUI with [experimental] serve on. Stop it, then run caudra link reset-key again"
+    )]
+    KeyInUse,
     #[error(
         "hub {0} manages this machine and sets its link limits. Change them on the hub, or run caudra link manage --none first"
     )]
@@ -205,7 +231,7 @@ pub fn manage_hub(store: &LinkStore, name: Option<&str>) -> Result<String, NodeE
     };
     let pin = named(&pins, name)?;
     if pin.authorize(now_ms()).is_err() {
-        return Err(NodeError::RevokedHub(pin.label.clone()));
+        return Err(refusal(pin));
     }
     if !store.set_management(&pin.id, Management::Managing)? {
         return Err(NodeError::NoSuchHub(name.to_owned()));
@@ -271,6 +297,97 @@ pub fn remove_hub(store: &LinkStore, name: &str) -> Result<String, NodeError> {
     ))
 }
 
+/// What `caudra link reset-key` tells before it asks: what a new key
+/// changes here.
+pub fn reset_key_preview(state_dir: &StateDir) -> Result<String, NodeError> {
+    let root = state_dir.persistent_path().canonicalize()?;
+    if NodeIdentity::in_use(&root)? {
+        return Err(NodeError::KeyInUse);
+    }
+    let pins = HubTrust::open(&root)?.list()?;
+    let mut lines = vec![KEY_RESET_LINE.to_owned()];
+    if pins.is_empty() {
+        lines.push(NO_HUBS_TO_FORGET_LINE.to_owned());
+    } else {
+        lines.push(FORGETS_LINE.to_owned());
+        lines.extend(
+            pins.iter()
+                .map(|pin| format!("  {}  {}", pin.label, pin.url)),
+        );
+        lines.push(OLD_KEY_LINE.to_owned());
+    }
+    lines.extend(served_nodes_line(&root, None)?);
+    Ok(lines.join("\n"))
+}
+
+/// Replaces this machine's link key with a new one and forgets every hub
+/// it paired with, which knows only the old key: a copy of their list
+/// first, then the key, then the pins, while no process may open the key,
+/// so a failure before the key is written leaves both as they were.
+/// Refuses while a process uses the key. Answers what `caudra link
+/// reset-key` prints.
+pub fn reset_key(state_dir: &StateDir) -> Result<String, NodeError> {
+    let root = state_dir.persistent_path().canonicalize()?;
+    let held = NodeIdentity::hold_for_replacement(&root).map_err(|error| match error {
+        LinkError::Storage(PrivateFileError::Busy) => NodeError::KeyInUse,
+        error => error.into(),
+    })?;
+    let (mut backup, mut old) = (None, None);
+    let forgotten = HubTrust::open(&root)?.forget_all(|data| {
+        if let Some(data) = data {
+            let path = back_up_link(state_dir, HUBS_FILE_NAME, data, Timestamp::now())
+                .map_err(|error| LinkError::Io(io::Error::other(error)))?;
+            backup = Some(path);
+        }
+        if old.is_none() {
+            old = Some(held.replace()?);
+        }
+        Ok(())
+    })?;
+    drop(held);
+    let old = old.flatten();
+    let mut lines = vec![NEW_KEY_LINE.to_owned()];
+    lines.extend(
+        forgotten
+            .iter()
+            .map(|pin| format!("  {}  {}  {NEEDS_INVITATION}", pin.label, pin.url)),
+    );
+    if let Some(backup) = backup {
+        lines.push(format!("{BACKUP_LINE} {}", backup.display()));
+    }
+    lines.extend(served_nodes_line(&root, old.as_ref())?);
+    Ok(lines.join("\n"))
+}
+
+/// What the nodes paired with this machine's own server must do once its
+/// key, which they pinned, changes, `None` while none is paired. `old`, the
+/// key replaced, names the hub they must forget.
+fn served_nodes_line(
+    root: &Path,
+    old: Option<&PublicIdentity>,
+) -> Result<Option<String>, NodeError> {
+    let served = NodeRegistry::open(&root.join(SERVE_DIRECTORY))?
+        .list()?
+        .iter()
+        .filter(|node| node.revoked_at.is_none())
+        .count();
+    Ok((served > 0).then(|| {
+        let nodes = if served == 1 {
+            "the node paired with it needs".to_owned()
+        } else {
+            format!("the {served} nodes paired with it need")
+        };
+        let told = format!("{SERVER_SHARES_KEY} {nodes} a new invitation too.");
+        match old {
+            Some(old) => format!(
+                "{told} On each, run caudra link remove {}, then pair it again with caudra serve pair --node.",
+                old.fingerprint()
+            ),
+            None => told,
+        }
+    }))
+}
+
 fn lines(pins: Vec<HubPin>, line: impl Fn(&HubPin) -> String) -> Result<String, NodeError> {
     if pins.is_empty() {
         return Ok(NO_PAIRED_HUB_LINE.to_owned());
@@ -291,7 +408,19 @@ pub(super) fn named<'a>(pins: &'a [HubPin], name: &str) -> Result<&'a HubPin, No
     }
 }
 
+/// Why hub `pin`, which no longer allows a link, refuses one.
+fn refusal(pin: &HubPin) -> NodeError {
+    if pin.revoked_at.is_none() && pin.removed_at.is_some() {
+        NodeError::RemovedHub(pin.label.clone())
+    } else {
+        NodeError::RevokedHub(pin.label.clone())
+    }
+}
+
 fn trust_state(pin: &HubPin, now: u64) -> String {
+    if let (None, Some(removed)) = (pin.revoked_at, pin.removed_at) {
+        return format!("{REMOVED} {}", timestamp(removed));
+    }
     match (pin.revoked_at, pin.expires_at, &pin.state) {
         (Some(revoked), _, _) => format!("{REVOKED} {}", timestamp(revoked)),
         (None, Some(expiry), _) if expiry <= now => format!("{EXPIRED} {}", timestamp(expiry)),
@@ -674,7 +803,7 @@ pub(super) fn chosen(
             .map(|name| {
                 let pin = named(&pins, name)?;
                 if pin.authorize(now).is_err() {
-                    return Err(NodeError::RevokedHub(pin.label.clone()));
+                    return Err(refusal(pin));
                 }
                 Ok((pin.id.clone(), pin.label.clone()))
             })
@@ -759,6 +888,7 @@ async fn ended(links: DialTasks, stop: CancellationToken) -> Result<(), LinkErro
         match end {
             Ok(Ok(HubEnd::Revoked)) => print_line(format!("{hub} {REVOKED_LINE}")),
             Ok(Ok(HubEnd::Removed)) => print_line(format!("{hub} {REMOVED_LINE}")),
+            Ok(Ok(HubEnd::Forgotten)) => print_line(format!("{hub} {FORGOTTEN_LINE}")),
             Ok(Ok(HubEnd::Stopped)) => {}
             Ok(Err(refusal)) => {
                 stop.cancel();
@@ -805,6 +935,7 @@ mod tests {
             created_at: 0,
             expires_at: None,
             revoked_at: (label == REVOKED_HUB).then_some(0),
+            removed_at: None,
             management: Default::default(),
         }
     }

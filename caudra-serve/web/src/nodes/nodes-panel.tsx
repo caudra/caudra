@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react"
-import { CircleAlertIcon, CloudOffIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, UnlinkIcon } from "lucide-react"
+import { CircleAlertIcon, CloudOffIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
 import { NODE_INCOMPATIBLE, type NodeAccounts } from "@/accounts/fleet"
 import { ConfirmAction, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
@@ -31,7 +31,9 @@ export { OFFLINE, ONLINE, PAUSED }
 export const REVOKED = "Revoked"
 export const NEEDS_UPDATE = "Needs update"
 export const REVOKE_DETAIL =
-  "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
+  "For a lost machine or a key that may be compromised. Its links and sockets close, and it can never link again, even with a new invitation. To pair it again later, remove it instead. Its sessions keep running where it runs."
+export const REMOVE_DETAIL =
+  "Its links and sockets close, and this server takes back the accounts, models and memory collections it shared with the node. A new invitation pairs it again as a new node, without them. Its sessions keep running where it runs."
 export const GRANTS_DETAIL = "What this server may use on the node. The node's link limits can still narrow it."
 export const SCOPE_TEXT: Record<NodeScope, { label: string; detail: string }> = {
   sessions: { label: "Sessions", detail: "Open, start and attach to its sessions" },
@@ -226,6 +228,14 @@ function RevokeNode({ node, ...props }: { node: LinkedNode } & Pick<ConfirmActio
   return <ConfirmAction title={`Revoke ${node.label}?`} detail={REVOKE_DETAIL} confirm="Revoke" onConfirm={() => void revoke(node.id)} testId="confirm-revoke-node" {...props} />
 }
 
+function RemoveNode({ node, onRemoved, ...props }: { node: LinkedNode; onRemoved?: () => void } & Pick<ConfirmActionProps, "open" | "onOpenChange" | "children">) {
+  const remove = useApp((state) => state.removeNode)
+  const confirm = async () => {
+    if (await remove(node.id)) onRemoved?.()
+  }
+  return <ConfirmAction title={`Remove ${node.label}?`} detail={REMOVE_DETAIL} confirm="Remove" onConfirm={() => void confirm()} testId="confirm-remove-node" {...props} />
+}
+
 /** How far the hub manages a paired node, with what that means on hover. */
 function ManagementPill({ node }: { node: LinkedNode }) {
   const managed = management(node)
@@ -299,11 +309,13 @@ function NodeCard({ node, accounts, onOpen, selection }: { node: LinkedNode; acc
   const { summary, reasons } = quotaOf(accounts, skew)
   const [renaming, setRenaming] = useState(false)
   const [revoking, setRevoking] = useState(false)
+  const [removing, setRemoving] = useState(false)
   const actions: RowAction[] = [
     { label: "Details…", icon: InfoIcon, onSelect: onOpen, movesFocus: true },
     ...(paired(node)
       ? [
           { label: "Rename", icon: PencilIcon, onSelect: () => setRenaming(true), movesFocus: true, testId: "rename-node" },
+          { label: "Remove…", icon: Trash2Icon, onSelect: () => setRemoving(true), destructive: true, movesFocus: true, testId: "remove-node" },
           { label: "Revoke…", icon: UnlinkIcon, onSelect: () => setRevoking(true), destructive: true, movesFocus: true, testId: "revoke-node" },
         ]
       : []),
@@ -338,6 +350,7 @@ function NodeCard({ node, accounts, onOpen, selection }: { node: LinkedNode; acc
       menu={<RowMenu label={nodeActions(node.label)} actions={actions} />}
     >
       {renaming && <Rename initial={node.label} field="Node name" testId="rename-node-form" save={(label) => renameNode(node.id, label)} done={() => setRenaming(false)} />}
+      <RemoveNode node={node} open={removing} onOpenChange={setRemoving} />
       <RevokeNode node={node} open={revoking} onOpenChange={setRevoking} />
     </ListCard>
   )
@@ -389,8 +402,9 @@ export function NodeList({ accounts, onOpen, selection }: { accounts?: NodeAccou
   )
 }
 
-/** A paired node's processes with their policies, what the hub grants it, its name, and its revocation. */
-export function NodeOverview({ node }: { node: LinkedNode }) {
+/** A paired node's processes with their policies, what the hub grants it, its name, and its removal or
+ * revocation. `onRemoved` runs once the hub took a removal. */
+export function NodeOverview({ node, onRemoved }: { node: LinkedNode; onRemoved?: () => void }) {
   const renameNode = useApp((state) => state.renameNode)
   const [renaming, setRenaming] = useState(false)
   const managed = management(node)
@@ -414,6 +428,17 @@ export function NodeOverview({ node }: { node: LinkedNode }) {
       {paired(node) && <Grants node={node} />}
       {paired(node) && <NodeLimits node={node.id} managed={managed} />}
       <Processes nodes={[node]} />
+      {paired(node) && (
+        <section aria-label="Remove" className="flex flex-col items-start gap-2 border-t pt-4">
+          <p className="text-sm text-muted-foreground">{REMOVE_DETAIL}</p>
+          <RemoveNode node={node} onRemoved={onRemoved}>
+            <Button size="sm" variant="outline" className="text-destructive hover:text-destructive" data-testid="node-details-remove">
+              <Trash2Icon />
+              Remove
+            </Button>
+          </RemoveNode>
+        </section>
+      )}
       {paired(node) && (
         <section aria-label="Revoke" className="flex flex-col items-start gap-2 border-t pt-4">
           <p className="text-sm text-muted-foreground">{REVOKE_DETAIL}</p>

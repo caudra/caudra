@@ -1170,6 +1170,10 @@ mod tests {
             }
             .boxed()
         }
+
+        fn pair_pin<'a>(&'a self, pin: &'a HubPin) -> BoxFuture<'a, Result<(), LinkError>> {
+            self.save_pin(pin)
+        }
     }
 
     async fn connect_endpoint(hub: Arc<LinkHub>) -> (Url, JoinHandle<Session>) {

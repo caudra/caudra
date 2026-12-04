@@ -201,6 +201,7 @@ function closed(flow: Flow, why: Closed): [Flow, FlowEffect[]] {
     case "dropped":
       return [{ ...gone, held: null, socket: "backoff" }, [{ kind: "backoff" }]]
     case "refused":
+    case "removed":
     case "version":
       return [{ ...gone, held: null, socket: "stopped" }, [{ kind: "stopped", why }]]
   }

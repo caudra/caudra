@@ -376,6 +376,9 @@ pub(crate) struct NodePresence {
     pub node: String,
     pub online: bool,
     pub revoked: bool,
+    /// The hub removed the node, which a new invitation pairs again.
+    #[serde(skip_serializing_if = "Not::not")]
+    pub removed: bool,
     pub instances: Vec<InstanceView>,
     /// `None` once the server holds nothing of the node, as after a revoke.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2388,6 +2391,7 @@ mod tests {
                         node: node.clone(),
                         online: true,
                         revoked: false,
+                        removed: false,
                         instances: Vec::new(),
                         management: None,
                         incompatible: false,

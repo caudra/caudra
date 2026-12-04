@@ -441,7 +441,7 @@ impl LinkedControl {
                 let result = Arc::clone(&dialer).link(dialing.clone()).await;
                 let phase = match &result {
                     Ok(HubEnd::Revoked) => LinkPhase::Revoked,
-                    Ok(HubEnd::Removed) => LinkPhase::Removed,
+                    Ok(HubEnd::Removed | HubEnd::Forgotten) => LinkPhase::Removed,
                     Ok(HubEnd::Stopped) => LinkPhase::Disabled,
                     Err(error) => LinkPhase::Failed(error.to_string()),
                 };

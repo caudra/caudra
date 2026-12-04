@@ -127,6 +127,8 @@ const nodePresenceSchema = z.object({
   node: nodeIdSchema,
   online: z.boolean(),
   revoked: z.boolean(),
+  /** The hub forgot the node, which a new invitation pairs again. */
+  removed: z.boolean().optional(),
   instances: z.array(instanceSchema),
   /** Absent once the server holds nothing of the node, as after a revoke. */
   management: z.enum(["managing", "operational", "opted_out"]).optional(),

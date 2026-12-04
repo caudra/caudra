@@ -5,6 +5,7 @@ use thiserror::Error;
 
 const LINK_DISABLED_REASON: &str = "linking turned off in the TUI";
 const REVOKED_REASON: &str = "this hub revoked the machine";
+const REMOVED_REASON: &str = "this hub removed the machine";
 const POLICY_DENIED_REASON: &str = "the link policy refused this connection";
 
 pub type Result<T> = std::result::Result<T, LinkError>;
@@ -16,6 +17,8 @@ pub enum CloseCode {
     LinkLost,
     LinkDisabled,
     Revoked,
+    /// The hub took the node off until a new invitation pairs it again.
+    Removed,
     PolicyDenied,
     VersionMismatch,
     Oversized,
@@ -32,6 +35,7 @@ impl CloseCode {
             Self::LinkLost | Self::SlowConsumer | Self::Superseded => 4001,
             Self::Revoked | Self::PolicyDenied => 4003,
             Self::VersionMismatch => 4006,
+            Self::Removed => 4007,
             Self::Oversized => 1009,
             Self::ProtocolError => 1002,
         }
@@ -41,6 +45,7 @@ impl CloseCode {
         match self {
             Self::LinkDisabled => LINK_DISABLED_REASON,
             Self::Revoked => REVOKED_REASON,
+            Self::Removed => REMOVED_REASON,
             Self::PolicyDenied => POLICY_DENIED_REASON,
             _ => "",
         }

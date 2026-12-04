@@ -279,6 +279,10 @@ pub(crate) enum Pause {
     Saved,
     /// A lease is made and not yet noted as granted.
     Granting,
+    /// A grant found its node paired and has yet to save.
+    Checked,
+    /// A removal has yet to take its turn.
+    Removing,
 }
 
 #[cfg(test)]
@@ -345,7 +349,7 @@ impl HubAccountsStore {
     }
 
     #[cfg(test)]
-    fn paused(&self, at: Pause) {
+    pub(super) fn paused(&self, at: Pause) {
         let hold = {
             let mut pauses = self.pauses.lock().unwrap_or_else(PoisonError::into_inner);
             pauses
@@ -1572,6 +1576,7 @@ async fn replace(
     };
     answer(
         blocking(move || {
+            let _turn = links.granting();
             known_node(&links, &id)?;
             let tenure = managed_in(&links, &id)?;
             if !assigned.is_empty() && tenure.is_none() {

@@ -1,3 +1,5 @@
+use caudra_storage::background::JobOwner;
+
 use crate::TaskCard;
 
 use super::{BackgroundTasks, deliverable, eligible, wakes_held};
@@ -10,6 +12,21 @@ pub struct SessionWork {
     /// Results that wait to be delivered.
     pub undelivered: bool,
     pub unavailable: bool,
+}
+
+/// What the main session's undelivered results wait on, for logs: the inputs of
+/// [`BackgroundTasks::has_pending`] that [`SessionWork::undelivered`] leaves out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeliveryHold {
+    pub open: bool,
+    pub wakes_paused: bool,
+    pub owner_closed: bool,
+    pub transition: bool,
+    pub failed: bool,
+    /// Results a claim already holds.
+    pub claimed: usize,
+    /// Results nothing claimed.
+    pub unclaimed: usize,
 }
 
 impl SessionWork {
@@ -84,6 +101,36 @@ impl BackgroundTasks {
                         && record.events.iter().any(|event| deliverable(record, event))
                 }),
             unavailable: state.failure.is_some(),
+        }
+    }
+
+    pub fn delivery_hold(&self) -> DeliveryHold {
+        let state = self.lock();
+        let (claimed, unclaimed) = state
+            .records
+            .values()
+            .filter(|record| record.owner == JobOwner::Main && eligible(record, state.generation))
+            .flat_map(|record| {
+                record
+                    .events
+                    .iter()
+                    .filter(move |event| deliverable(record, event))
+            })
+            .fold((0, 0), |(claimed, unclaimed), event| {
+                if state.claims.contains_key(&event.event_id) {
+                    (claimed + 1, unclaimed)
+                } else {
+                    (claimed, unclaimed + 1)
+                }
+            });
+        DeliveryHold {
+            open: state.open,
+            wakes_paused: state.wakes_paused,
+            owner_closed: state.closed_owners.contains(&JobOwner::Main),
+            transition: state.transition.is_some(),
+            failed: state.failure.is_some(),
+            claimed,
+            unclaimed,
         }
     }
 }
