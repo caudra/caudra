@@ -6,7 +6,10 @@ import { createServer, type Server } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { SELF_NODE } from "../client/src/lib/node"
+import { authPath, mcpPath, serverPath } from "../client/src/mcp-servers/api"
 import { EDIT, REMOVE, SHARED_IDENTITY, SIGN_OUT, SIGNED_IN, STDIO_RUNS_HERE, timeoutText } from "../client/src/mcp-servers/text"
+import { loggedSince } from "./actions"
 import { openServerPage } from "./settings"
 
 const exec = promisify(execFile)
@@ -52,14 +55,30 @@ async function openNodeMcp(page: Page) {
   return main
 }
 
-/** Keeps the text of every JSON answer from `/api`, to check no secret came back. */
-function answers(page: Page): Promise<string>[] {
-  const bodies: Promise<string>[] = []
+interface Answer { method: string; path: string; body: string }
+
+/** Keeps every JSON answer from `/api` from now on, to check no secret came back. A body that cannot be read fails
+ * the test rather than passing unexamined. */
+function answers(page: Page): () => Promise<Answer[]> {
+  const kept: Promise<Answer>[] = []
   page.on("response", (response) => {
+    const path = new URL(response.url()).pathname
     const json = response.headers()["content-type"]?.startsWith("application/json") ?? false
-    if (json && new URL(response.url()).pathname.startsWith("/api/")) bodies.push(response.text().catch(() => ""))
+    if (json && path.startsWith("/api/")) kept.push(response.text().then((body) => ({ method: response.request().method(), path, body })))
   })
-  return bodies
+  return () => Promise.all(kept)
+}
+
+/** Checks `answers` held the ones the test is about, so a check of them examined something. */
+function expectAnswered(answered: Answer[], method: string, path: string | RegExp, holding: string) {
+  const at = (answer: Answer) => (typeof path === "string" ? answer.path === path : path.test(answer.path))
+  expect(answered.some((answer) => answer.method === method && at(answer) && answer.body.includes(holding)), `${method} ${path} with ${holding}`).toBe(true)
+}
+
+/** Checks that none of `secrets` stayed in the page: its address, its storage, or its action log. */
+async function expectForgotten(page: Page, secrets: readonly string[]) {
+  const kept = [page.url(), await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }])), JSON.stringify(await loggedSince(page, 0))]
+  for (const secret of secrets) expect(kept.filter((text) => text.includes(secret)), secret).toEqual([])
 }
 
 async function choose(page: Page, card: ReturnType<Page["getByTestId"]>, action: string) {
@@ -94,10 +113,10 @@ async function authServer(): Promise<{ server: Server; url: string }> {
 
 test("the node tab adds a remote server, edits it without its header value, and removes it", async ({ page }) => {
   const file = await globalMcp()
-  const bodies = answers(page)
   try {
     await signIn(page)
     const main = await openNodeMcp(page)
+    const answered = answers(page)
     await expect(main.getByTestId("mcp-empty")).toBeVisible()
 
     await main.getByTestId("mcp-add").click()
@@ -111,6 +130,7 @@ test("the node tab adds a remote server, edits it without its header value, and 
     await form.getByTestId("mcp-headers-name").fill("X-Api-Key")
     await form.getByTestId("mcp-headers-value").fill(HEADER_CANARY)
     await form.getByTestId("mcp-form-save").click()
+    await expectForgotten(page, [HEADER_CANARY])
 
     await expect(main.getByTestId("mcp-notice")).toContainText("Saved wiki.")
     const card = main.locator('[data-testid="mcp-server"][data-server="wiki"]')
@@ -132,10 +152,11 @@ test("the node tab adds a remote server, edits it without its header value, and 
     await expect(main.getByTestId("mcp-notice")).toContainText("Removed wiki.")
     await expect(main.getByTestId("mcp-empty")).toBeVisible()
 
-    const shown = await Promise.all(bodies)
-    expect(shown.some((body) => body.includes(HEADER_CANARY))).toBe(false)
-    const kept = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]))
-    expect(kept.includes(HEADER_CANARY)).toBe(false)
+    const shown = await answered()
+    expectAnswered(shown, "PUT", serverPath(SELF_NODE, "wiki"), "revision")
+    expectAnswered(shown, "GET", mcpPath(SELF_NODE), "X-Api-Key")
+    expect(shown.filter((answer) => answer.body.includes(HEADER_CANARY))).toEqual([])
+    await expectForgotten(page, [HEADER_CANARY])
   } finally {
     await rm(file, { force: true })
   }
@@ -144,10 +165,10 @@ test("the node tab adds a remote server, edits it without its header value, and 
 test("a pasted redirect signs the node in to a server, and signing out forgets it", async ({ page }) => {
   const file = await globalMcp()
   const { server, url } = await authServer()
-  const bodies = answers(page)
   try {
     await signIn(page)
     const main = await openNodeMcp(page)
+    const answered = answers(page)
     await main.getByTestId("mcp-add").click()
     const form = main.getByTestId("mcp-form")
     await form.getByTestId("mcp-name").fill("issues")
@@ -166,8 +187,10 @@ test("a pasted redirect signs the node in to a server, and signing out forgets i
     landed.searchParams.set("state", authorize.searchParams.get("state")!)
     await dialog.getByTestId("mcp-sign-in-pasted").fill(landed.href)
     await dialog.getByTestId("mcp-sign-in-finish").click()
+    await expectForgotten(page, [CODE, landed.href, ACCESS_CANARY])
 
     await expect(dialog).toBeHidden()
+    await expectForgotten(page, [CODE, landed.href, ACCESS_CANARY])
     await expect(main.getByTestId("mcp-notice")).toContainText("Signed in to issues.")
     await expect(card.getByTestId("mcp-signed-in")).toHaveText(SIGNED_IN)
     await expect(card.getByTestId("mcp-sign-in")).toHaveCount(0)
@@ -180,8 +203,11 @@ test("a pasted redirect signs the node in to a server, and signing out forgets i
     await choose(page, card, REMOVE)
     await page.getByTestId("mcp-remove-confirm").click()
     await expect(main.getByTestId("mcp-empty")).toBeVisible()
-    const shown = await Promise.all(bodies)
-    expect(shown.some((body) => body.includes(ACCESS_CANARY) || body.includes(CODE))).toBe(false)
+    const shown = await answered()
+    expectAnswered(shown, "POST", authPath(SELF_NODE, "issues"), "authorize_url")
+    expectAnswered(shown, "POST", new RegExp(`^${authPath(SELF_NODE, "issues")}/[^/]+/finish$`), "signed_in")
+    expect(shown.filter((answer) => [ACCESS_CANARY, CODE, landed.href].some((secret) => answer.body.includes(secret)))).toEqual([])
+    await expectForgotten(page, [CODE, landed.href, ACCESS_CANARY])
   } finally {
     server.close()
     await rm(file, { force: true })
