@@ -151,6 +151,33 @@
   pointer-events: none;
   background: var(--muted);
 }
+.media-frame-fill {
+  flex: 1 1 0;
+  height: auto;
+  max-height: none;
+  resize: none;
+}
+.media-page-stage {
+  width: 100%;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.media-page-stage iframe:not([data-viewport="fit"]) {
+  display: block;
+  max-width: none;
+  margin-inline: auto;
+  border-inline: 1px solid var(--border);
+}
+.media-remote-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--muted);
+  font-size: 0.75rem;
+}
 .media-touch-cover {
   display: none;
 }

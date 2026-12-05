@@ -15,17 +15,30 @@ import { FollowOutput } from "#web/chat/follow-output"
 import { useMediaTarget } from "./context"
 import { frameTicket, mediaError, mediaRequest, UNAVAILABLE } from "./client"
 import { CLEARED_ARTIFACT_CHOICE } from "@/media/artifacts"
-import { previewLink, type HtmlMedia } from "@/media/model"
+import { previewLink, type HtmlMedia, type StoredSource } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
-import { frameHeight, frameTheme, FRAME_DEFAULT_HEIGHT } from "./frame-messages"
+import { frameHeight, frameTheme, FRAME_DEFAULT_HEIGHT, RESIZE_CORNER } from "./frame-messages"
 import { useCopied } from "#web/hooks/use-copied"
-
-const RESIZE_CORNER = 24
+import PageFrame, { type PageFrameProps } from "./page-frame"
 
 type FrameState =
   { status: "loading" } | { status: "ready"; url: string } | { status: "failed"; message: string }
+type StoredPage = HtmlMedia & { source: StoredSource }
 
-export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; panel?: boolean }) {
+/** An HTML page: one an agent rendered and the media store keeps, or a worktree file, which a
+ * page frame serves with what it loads from the worktree. */
+export default function HtmlPreview({
+  item,
+  panel = false,
+  ...shown
+}: Omit<PageFrameProps, "item" | "panel"> & { item: HtmlMedia; panel?: boolean }) {
+  const { source } = item
+  return source.type === "media"
+    ? <StoredHtmlPreview item={{ ...item, source }} panel={panel} />
+    : <PageFrame {...shown} item={{ ...item, source }} panel={panel} />
+}
+
+function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }) {
   const { setPanel, sessionId } = usePanel()
   const target = useMediaTarget(sessionId)
   const node = item.source.node ?? target.node

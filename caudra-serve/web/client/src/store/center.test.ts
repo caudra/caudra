@@ -121,6 +121,16 @@ test("opening a file at a line scrolls there again each time, and opening it pla
   expect(center.getState().reveal[id]).toEqual({ line: 12, nonce: 2 })
 })
 
+test("a file preview scrolls to a fragment again each time it is asked to", () => {
+  const center = store(memoryStorage())
+  const id = tabId({ kind: "file", ...WORKTREE, path: FILE })
+
+  center.getState().revealFragment(id, "install")
+  center.getState().revealFragment(id, "install")
+
+  expect(center.getState().previewFragment[id]).toEqual({ fragment: "install", nonce: 2 })
+})
+
 test("a file a terminal asks for opens kept and shown beside it, at its line and column", () => {
   const center = store(memoryStorage())
   center.getState().openCenterTab(TERMINAL, { focus: true })

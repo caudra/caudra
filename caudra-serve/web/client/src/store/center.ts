@@ -120,6 +120,15 @@ export interface ConflictReveal {
   nonce: number
 }
 
+/** How a file tab shows a text format with a preview: the preview alone, it beside its editor, or the editor alone. */
+export type TextView = "preview" | "split" | "source"
+
+/** The place in a file's preview, by its fragment, that the preview scrolls to: a new `nonce` does it again. */
+export interface FragmentReveal {
+  fragment: string
+  nonce: number
+}
+
 /** The file the worktree's Files tree expands to, selects and scrolls to: a new `nonce` does it again. */
 export interface PathReveal {
   path: string
@@ -133,6 +142,10 @@ export interface CenterState {
   reveal: Record<TabId, Reveal>
   /** The file tabs that show their text in the editor rather than its preview. */
   sourceOpen: Record<TabId, boolean>
+  /** How each file tab of a text format with a preview shows it, once the person chose. */
+  textView: Record<TabId, TextView>
+  /** The fragment each file tab's preview scrolls to. */
+  previewFragment: Record<TabId, FragmentReveal>
   /** The `.typ` file tabs whose PDF preview is hidden; it shows beside the editor by default. */
   typstPreviewHidden: Record<TabId, boolean>
   /** A nonce per file tab that opens its editor's find panel whenever it changes. */
@@ -186,6 +199,9 @@ export interface CenterState {
   /** Asks the worktree's Files tree to show `path`. */
   revealInFiles: (worktree: WorktreeRef, path: string) => void
   setSourceOpen: (id: TabId, open: boolean) => void
+  setTextView: (id: TabId, view: TextView) => void
+  /** Scrolls the preview of file tab `id` to `fragment`, again each call. */
+  revealFragment: (id: TabId, fragment: string) => void
   setTypstPreviewHidden: (id: TabId, hidden: boolean) => void
   openFind: (id: TabId) => void
   keepCenterTab: (id: TabId) => void
@@ -349,6 +365,8 @@ export function createCenterSlice(
       center,
       reveal: {},
       sourceOpen: {},
+      textView: {},
+      previewFragment: {},
       typstPreviewHidden: {},
       find: {},
       revealCommit: {},
@@ -440,6 +458,8 @@ export function createCenterSlice(
         set({ revealPath: { ...get().revealPath, [key]: { path, nonce } } })
       },
       setSourceOpen: (id, open) => set({ sourceOpen: { ...get().sourceOpen, [id]: open } }),
+      setTextView: (id, view) => set({ textView: { ...get().textView, [id]: view } }),
+      revealFragment: (id, fragment) => set({ previewFragment: { ...get().previewFragment, [id]: { fragment, nonce: (get().previewFragment[id]?.nonce ?? 0) + 1 } } }),
       setTypstPreviewHidden: (id, hidden) => set({ typstPreviewHidden: { ...get().typstPreviewHidden, [id]: hidden } }),
       openFind: (id) => set({ find: { ...get().find, [id]: (get().find[id] ?? 0) + 1 } }),
       keepCenterTab: (id) => update((layout) => keepTab(layout, id)),

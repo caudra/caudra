@@ -1,6 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
 
-import { worktreeKey, type TabId, type WorktreeTab } from "@/center/model"
+import { tabId, worktreeKey, worktreeRef, type TabId, type WorktreeTab } from "@/center/model"
+import { PreviewFragment } from "#web/media/markdown-links"
+import { SplitPane, useScrollSync } from "./text-view"
+import { useTextView, viewFamily } from "./text-view-setting"
 import { intelRuntime } from "#web/intel/runtime"
 import { nextProblem, problems } from "#web/intel/problems"
 import type { Position, Symbol } from "@/intel/schema"
@@ -112,10 +115,23 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const preview = useTypstPreview({ client, workbench }, path, saved, previewShown && shown)
   const draft = document !== null && !dirty(document) ? document.draft : null
   const typstMarks = useMemo(() => previewShown && draft !== null ? { source: TYPST_SOURCE, items: typstProblems(preview.diagnostics, path, draft) } : undefined, [previewShown, draft, preview.diagnostics, path])
+  const view = useTextView(id, media)
+  const family = viewFamily(media)
+  const split = view === "split"
+  const scroll = useScrollSync(split && document ? document.draft : "")
+  const fragment = useApp(state => state.previewFragment[id]) ?? null
+  const revealFragment = useApp(state => state.revealFragment)
+  const openLinked = (target: string, at: string | null) => {
+    if (at !== null) revealFragment(tabId({ kind: "file", ...worktreeRef(tab), path: target }), at)
+    open.file(tab, target, { keep: true, side: false })
+  }
   if (isGraphFile(path) && !sourceOpen) return <Suspense fallback={<p className="wb-empty">Loading graph…</p>}>
     <GraphView tab={id} path={graphPath(worktree.root, path)} client={client} version={document?.snapshot?.kind === "text" ? document.snapshot.hash : undefined} focused={focused} openSource={() => setSourceOpen(id, true)} />
   </Suspense>
-  const editing = document?.snapshot?.kind === "text" && <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} problems={typstMarks} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={readOnly ? undefined : draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} /></>
+  const editing = document?.snapshot?.kind === "text" && <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} problems={typstMarks} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={readOnly ? undefined : draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} onTopLine={split ? scroll.onTopLine : undefined} scrollTo={split ? scroll.scrollTo : undefined} /></>
+  const viewed = media && document && shown && <PreviewFragment value={fragment}>
+    <Preview key={path} item={media} contents={document.draft} panel sync={split ? scroll.sync : undefined} onOpenFile={openLinked} />
+  </PreviewFragment>
   return <>
     {document?.issue && <div role="status" className="shrink-0 border-b bg-muted px-3 py-2 text-xs">
       <p>{document.issue === "conflict" ? "Save conflict. The file changed on disk. Your edits are safe in this tab." : document.issue === "removed" ? "The file was removed or this worktree is unavailable. Your edits are still in this tab." : streamed ? CHANGED_ON_DISK : "The file changed on disk. Your unsaved edits have been kept."}</p>
@@ -148,7 +164,8 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
       {comparison !== null ? <>
         <div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div>
         <DiffView path={path} old={comparison} next={document.draft} />
-      </> : media && (!sourceOpen || !textPreview) ? media.kind === "drawing" ? <DrawingViewer key={path} item={media} snapshot={document.snapshot} reread={() => workbench.read(path, true)} editable={!dirty(document)} filePath={resolvePath(path, worktree.root) ?? undefined} tab={id} />
+      </> : family !== null && view !== "source" ? split ? <SplitPane family={family} editor={editing} preview={viewed} /> : viewed
+        : media && family === null && (!sourceOpen || !textPreview) ? media.kind === "drawing" ? <DrawingViewer key={path} item={media} snapshot={document.snapshot} reread={() => workbench.read(path, true)} editable={!dirty(document)} filePath={resolvePath(path, worktree.root) ?? undefined} tab={id} />
         : shown && (takesNotes(media, "pdf")
         ? <PdfNotes key={`${path}:${document.snapshot.hash}`} item={media} path={path} client={client} workbench={workbench} />
         : <Preview key={media.kind === "svg" ? `${path}:${document.snapshot.hash}` : path} item={media} contents={document.draft} />)

@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "react"
 
 import { tabId, type CenterTab } from "@/center/model"
 import { errorMessage } from "@/lib/error-message"
+import { fileMedia, type PreviewKind } from "@/media/model"
 import { saveWorkbook } from "@/media/sheet"
 import { useApp } from "@/store"
 import type { CreatingFile } from "@/store/center"
@@ -20,6 +21,8 @@ const LOADING_TEMPLATES = "Loading templates…"
 const WRITES = "Create writes these files:"
 export const SOURCE_LABELS: Record<TypstSource, string> = { builtin: "Built in", user: "Your template", project: "This project's template" }
 const TYPST_EXTENSION = "typ"
+/** The formats whose new files open with the editor beside the preview. */
+const OPENS_SPLIT: ReadonlySet<string> = new Set<PreviewKind>(["markdown", "html"])
 
 /** A Typst document to start: its template, and the plan of it the person saw. */
 export type TypstStart = { template: string; plan: TypstPlan }
@@ -41,12 +44,12 @@ export async function writeNewFile(kind: NewFileKind, client: SaveClient, path: 
 }
 
 /** Asks where a new file of `creating.kind` goes, and for a Typst document which template it
- * starts from, makes it there, and opens it in its pane, a Markdown file in its editor rather
- * than its preview. A Typst document starts only once its plan is shown, and only as shown. */
+ * starts from, makes it there, and opens it in its pane, a Markdown or HTML file in its editor
+ * beside its preview. A Typst document starts only once its plan is shown, and only as shown. */
 export default function CreateFileDialog({ creating: { kind, group, worktree } }: { creating: CreatingFile }) {
   const setCreatingFile = useApp(state => state.setCreatingFile)
   const openTab = useApp(state => state.openCenterTab)
-  const setSourceOpen = useApp(state => state.setSourceOpen)
+  const setTextView = useApp(state => state.setTextView)
   const [template, setTemplate] = useState<string | null>(null)
   const [planned, setPlanned] = useState<Planned | null>(null)
   /** Counts each time the plan must be asked for again, as when it changed before Create. */
@@ -72,7 +75,7 @@ export default function CreateFileDialog({ creating: { kind, group, worktree } }
     saved={(target, path) => {
       setCreatingFile(null)
       const tab: CenterTab = { kind: "file", ...worktreeRefOf(target), path }
-      if (kind === "markdown") setSourceOpen(tabId(tab), true)
+      if (OPENS_SPLIT.has(fileMedia(path)?.kind ?? "")) setTextView(tabId(tab), "split")
       openTab(tab, { group, focus: true })
     }}
     close={() => setCreatingFile(null)}
