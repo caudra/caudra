@@ -6,7 +6,9 @@
 //! renews, is leased per request and never written down. `GET /api/hub-mcp` lists every server with the nodes it is lent
 //! to and whether the hub is signed in to it, and `/api/hub-assignments`
 //! gives and takes them, in the file [`super::hub_accounts`] keeps. A stdio
-//! server never leaves the hub.
+//! server never leaves the hub. `enabled` in `mcp.toml` says only whether
+//! the hub's own sessions use a server: a node gets one it is assigned
+//! either way.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -57,8 +59,6 @@ pub(crate) const HUB_MCP_PATH: &str = "/api/hub-mcp";
 pub(crate) const UNKNOWN_MCP_KIND: &str = "unknown_mcp_server";
 /// Why a server may not leave the hub: it runs as a process on the hub.
 pub(crate) const STDIO_KIND: &str = "stdio";
-/// Why a server may not leave the hub: `mcp.toml` turns it off.
-pub(crate) const DISABLED_KIND: &str = "disabled";
 /// Why a server may not leave the hub now: its URL reads a variable that is
 /// not set on the hub, or a file it cannot read.
 pub(crate) const URL_UNRESOLVED_KIND: &str = "url_unresolved";
@@ -74,7 +74,6 @@ pub(crate) const HEADER_VALUES_KIND: &str = "header_values";
 const STDIO: &str =
     "It runs as a process on the hub, which never leaves it. A hub lends only remote HTTP servers";
 const URL_UNRESOLVED: &str = "Its URL reads a variable that is not set on the hub, or a file the hub cannot read. Set it, or write the URL out in mcp.toml, to lend it";
-const DISABLED: &str = "It is turned off, so no node gets it until you turn it on";
 const SIGNS_IN_TWICE: &str =
     "It sends headers and signs in with OAuth too. A hub lends a server that signs in one way only";
 const HEADER_VALUES: &str = "A header value holds a line break or a character HTTP does not carry, or the headers are too long to lend";
@@ -363,9 +362,7 @@ fn exported(name: &str, server: RawServerConfig, file: &Path, links: &LinkHub) -
         HubMcpAuth::None
     };
     let header_values: BTreeMap<String, String> = http.headers.into_iter().collect();
-    let definition = if !server.enabled {
-        Err(DISABLED_KIND)
-    } else if auth == HubMcpAuth::Headers && signs_in_with_oauth {
+    let definition = if auth == HubMcpAuth::Headers && signs_in_with_oauth {
         Err(SIGNS_IN_TWICE_KIND)
     } else if !header_values
         .values()
@@ -411,7 +408,6 @@ pub(super) fn unlendable_message(reason: &str) -> &'static str {
     match reason {
         STDIO_KIND => STDIO,
         URL_UNRESOLVED_KIND => URL_UNRESOLVED,
-        DISABLED_KIND => DISABLED,
         SIGNS_IN_TWICE_KIND => SIGNS_IN_TWICE,
         HEADER_VALUES_KIND => HEADER_VALUES,
         REFUSED_DEFINITION => DEFINITION,

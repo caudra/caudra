@@ -54,8 +54,8 @@ use crate::link::LinkHub;
 use crate::link::headless::reread_lent_mcp;
 use crate::link::hub_accounts::{LEASE_SIGNED_OUT, LEASE_TOO_LARGE, Pause, lent_to, tenures};
 use crate::link::hub_mcp::{
-    DISABLED_KIND, HEADER_UNRESOLVED_KIND, HEADER_VALUES_KIND, HUB_MCP_FILE, SIGNS_IN_TWICE_KIND,
-    STDIO_KIND, UNKNOWN_MCP_KIND, URL_UNRESOLVED_KIND, lend,
+    HEADER_UNRESOLVED_KIND, HEADER_VALUES_KIND, HUB_MCP_FILE, SIGNS_IN_TWICE_KIND, STDIO_KIND,
+    UNKNOWN_MCP_KIND, URL_UNRESOLVED_KIND, lend,
 };
 use crate::test_logs::capture_logs;
 use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, in_own_config};
@@ -93,6 +93,8 @@ const LOCAL: &str = "local";
 const REFERENCED: &str = "referenced";
 const MISSING: &str = "missing";
 const OPEN_URL: &str = "https://manuals.example.com/mcp";
+/// What turns a server off for the hub's own sessions in its `mcp.toml`.
+const OFF_ON_HUB: &str = "enabled = false\n";
 const HEADER_SECRET: &str = "Bearer sk-canary-mcp-header";
 const NOT_LEASABLE: &str = "not_leasable";
 const MCP_LINE: &str = "changed which hub MCP servers a node may use";
@@ -484,48 +486,53 @@ fn a_header_file_the_hub_cannot_send_lends_nothing(contents: &str, times: usize,
     println!("{OWN_CONFIG_DONE}");
 }
 
-/// A server the hub's `mcp.toml` turns off leaves the node it is assigned
-/// to, which keeps the assignment, and comes back once it is turned on
-/// again.
+/// A server the hub's `mcp.toml` turns off stays lent to the node it is
+/// assigned to, as `enabled` is only the hub's own use of it: the hub's
+/// list shows it lendable to that node, and the hub's own sessions leave it
+/// off.
 #[test]
-fn a_server_the_hub_turns_off_leaves_its_node_until_it_is_turned_on() {
+fn a_server_the_hub_turns_off_for_itself_stays_lent_to_its_node() {
     if env::var_os(OWN_CONFIG_ENV).is_none() {
         in_own_config(thread::current().name().unwrap(), &[]);
         return;
     }
-    let file = global_config_dir().unwrap().join(MCP_FILE);
-    let server = format!("[mcp.{OPEN}]\nurl = \"{OPEN_URL}\"\n");
-    write_mcp(&file, &server);
+    write_mcp(
+        &global_config_dir().unwrap().join(MCP_FILE),
+        &format!("[mcp.{OPEN}]\nurl = \"{OPEN_URL}\"\n{OFF_ON_HUB}"),
+    );
     let linked = managed(TestNode::local(Arc::default()));
+    let project = TempDir::new().unwrap();
+
     let given = change_now(
         &linked.rig,
         json!([{ "resource": mcp(OPEN, true), "add": nodes(&[&linked.id]) }]),
     );
-    assert_eq!(outcomes(&given), [outcome(&linked.id, ASSIGNED, None)]);
     let links = Arc::clone(linked.rig.hub.server.links().unwrap());
-    let lent_names = || -> Vec<String> {
-        lent_to(&links, &linked.id)
-            .ok()
-            .unwrap()
-            .mcp
-            .into_iter()
-            .map(|server| server.name)
-            .collect()
-    };
-
-    write_mcp(&file, &format!("{server}enabled = false\n"));
-    let off = lent_names();
+    let lent: Vec<String> = lent_to(&links, &linked.id)
+        .ok()
+        .unwrap()
+        .mcp
+        .into_iter()
+        .map(|server| server.name)
+        .collect();
     let page = linked.rig.send(Method::GET, HUB_MCP_PATH, None);
-    write_mcp(&file, &server);
-    let on = lent_names();
+    let (own, _) = future::block_on(start_with_extra(project.path(), Vec::new()));
 
-    assert_eq!(off, Vec::<String>::new());
+    assert_eq!(outcomes(&given), [outcome(&linked.id, ASSIGNED, None)]);
+    assert_eq!(lent, [OPEN]);
     let listing: Value = serde_json::from_str(&page.body).unwrap();
     let listed = listed(&listing, OPEN);
-    assert_eq!(listed["lendable"], false, "{listed}");
-    assert_eq!(listed["unlendable"], DISABLED_KIND, "{listed}");
+    assert_eq!(listed["lendable"], true, "{listed}");
+    assert_eq!(listed.get("unlendable"), None, "{listed}");
     assert_eq!(listed["nodes"], json!([linked.id]), "{listed}");
-    assert_eq!(on, [OPEN]);
+    let status = own
+        .reader()
+        .load()
+        .infos
+        .iter()
+        .find(|info| info.name == OPEN)
+        .map(|info| info.status.clone());
+    assert_eq!(status, Some(McpServerStatus::Disabled));
     println!("{OWN_CONFIG_DONE}");
 }
 
@@ -671,11 +678,11 @@ fn a_session_reaches_a_url_the_hub_hides_and_never_shows_it() {
     println!("{OWN_CONFIG_DONE}");
 }
 
-/// A server the hub turns off leaves the node at once, even while the
-/// hub's `providers.toml` does not load, and a call bound to it before
-/// never reaches it.
+/// A server the hub removes leaves the node at once, even while the hub's
+/// `providers.toml` does not load, and a call bound to it before never
+/// reaches it.
 #[test]
-fn a_server_the_hub_turns_off_withdraws_a_bound_call_while_its_providers_do_not_load() {
+fn a_server_the_hub_removes_withdraws_a_bound_call_while_its_providers_do_not_load() {
     if env::var_os(OWN_CONFIG_ENV).is_none() {
         in_own_config(thread::current().name().unwrap(), &[]);
         return;
@@ -689,13 +696,7 @@ fn a_server_the_hub_turns_off_withdraws_a_bound_call_while_its_providers_do_not_
     )
     .unwrap();
 
-    write_mcp(
-        HUB_MCP_FILE.get().unwrap(),
-        &format!(
-            "[mcp.{OPEN}]\nurl = \"{}\"\nallow_private = true\nenabled = false\n",
-            lent.url
-        ),
-    );
+    write_mcp(HUB_MCP_FILE.get().unwrap(), "");
     let links = lent.linked.rig.hub.server.links().unwrap();
     links.hub_accounts().mcp_servers_changed();
     lent.until(NEVER_DROPPED, |source| source.is_none());
@@ -844,6 +845,40 @@ fn a_session_renews_the_hubs_token_once_the_server_turns_it_away() {
             files_holding(lent.linked.node.root(), secret),
             Vec::<PathBuf>::new()
         );
+    }
+    println!("{OWN_CONFIG_DONE}");
+}
+
+/// A server the hub turns off for itself still signs its node in: the hub
+/// lends its header, or renews its own OAuth sign-in once the server turns
+/// the lent token away and lends the new one, though no session of the hub
+/// connects to it.
+#[test_case(Lending::Headers ; "headers")]
+#[test_case(Lending::OAuth { expired: false } ; "oauth")]
+fn a_server_off_on_the_hub_still_signs_its_node_in(lending: Lending) {
+    if env::var_os(OWN_CONFIG_ENV).is_none() {
+        in_own_config(thread::current().name().unwrap(), &[]);
+        return;
+    }
+    let project = TempDir::new().unwrap();
+    let lent = LentSession::lending_with(project.path(), lending, OFF_ON_HUB);
+
+    let called = future::block_on(lent.lookup().call(&json!({}), &CallScope::none()));
+
+    assert!(called.is_ok(), "{called:?}");
+    assert_eq!(lent.calls.try_iter().count(), 1);
+    let last = lent.seen.try_iter().last();
+    let page = lent.linked.rig.send(Method::GET, HUB_MCP_PATH, None);
+    let listing: Value = serde_json::from_str(&page.body).unwrap();
+    let listed = listed(&listing, OPEN);
+    assert_eq!(listed["lendable"], true, "{listed}");
+    match lending {
+        Lending::OAuth { .. } => {
+            assert_eq!(last, Some(format!("{BEARER}{RENEWED_SECRET}")));
+            assert_eq!(lent.renewals.try_iter().count(), 1);
+            assert_eq!(listed["sign_in"], SIGNED_IN, "{listed}");
+        }
+        _ => assert_eq!(last.as_deref(), Some(HEADER_SECRET)),
     }
     println!("{OWN_CONFIG_DONE}");
 }
@@ -1167,6 +1202,12 @@ impl LentSession {
     }
 
     fn lending(project: &Path, lending: Lending) -> Self {
+        Self::lending_with(project, lending, "")
+    }
+
+    /// Lends `OPEN` as [`Self::lending`] does, with `more` written in its
+    /// table of the hub's `mcp.toml`.
+    fn lending_with(project: &Path, lending: Lending, more: &str) -> Self {
         let served = serve_mcp(Gate {
             takes: Mutex::new(match lending {
                 Lending::Keyless | Lending::HiddenUrl => None,
@@ -1194,7 +1235,7 @@ impl LentSession {
         };
         write_mcp(
             &hub_file,
-            &format!("[mcp.{OPEN}]\nurl = \"{written}\"\nallow_private = true\n{headers}"),
+            &format!("[mcp.{OPEN}]\nurl = \"{written}\"\nallow_private = true\n{headers}{more}"),
         );
         HUB_MCP_FILE.set(hub_file).unwrap();
         let linked = managed(TestNode::local(Arc::default()).with_store());

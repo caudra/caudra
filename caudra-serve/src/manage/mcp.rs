@@ -2745,6 +2745,25 @@ mod tests {
         }
     }
 
+    /// A server turned off for this machine's own sessions still signs in,
+    /// as a hub lends it with that sign-in to the nodes it is assigned to.
+    #[test]
+    fn a_server_turned_off_still_signs_in() {
+        let url = auth_server(minted(), None);
+        let node = Node::serving(&format!(
+            "[mcp.{HTTP}]\nurl = \"{url}\"\nenabled = false\n[mcp.{HTTP}.oauth]\nclient_id = \"{CLIENT_ID}\"\n"
+        ));
+        let (flow, redirect) = begin(&node);
+
+        let finished = finish(&node, &flow, redirect.as_str());
+
+        assert_eq!(finished.status, StatusCode::OK, "{}", finished.body);
+        assert_eq!(
+            stored(&node, &url).unwrap().tokens.unwrap().access,
+            ACCESS_CANARY
+        );
+    }
+
     #[test]
     fn a_sign_in_whose_code_was_used_answers_spent() {
         let (node, _url) = signing_in((BAD_REQUEST, r#"{"error":"invalid_grant"}"#.to_owned()));
