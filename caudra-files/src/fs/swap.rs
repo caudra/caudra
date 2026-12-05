@@ -5,7 +5,7 @@
 
 #[cfg(unix)]
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempPath};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::confined::{Error, NOT_A_FILE, Root, TEMPORARY_PREFIX, open_no_follow};
 use super::read::SaveError;
@@ -106,7 +106,9 @@ impl Root {
             };
             staged.push((path, swap.expected, temporary));
         }
+        let mut held = Vec::with_capacity(staged.len());
         for (path, expected, temporary) in staged {
+            held.push(hold(&path)?);
             let aside = move_aside(&path)?;
             let found = match &aside {
                 Some(aside) => present_at(aside)?,
@@ -270,6 +272,26 @@ fn stage_link(path: &Path, target: &[u8]) -> Result<TempPath, Error> {
 #[cfg(not(unix))]
 fn stage_link(_: &Path, _: &[u8]) -> Result<TempPath, Error> {
     Err(io::Error::from(io::ErrorKind::Unsupported).into())
+}
+
+/// The file at `path`, locked as an editor's save locks it, so neither replaces it while the other
+/// does. `None` when no regular file is there or the file system refuses the lock, and
+/// [`SaveError::Busy`] while another save or program holds it.
+fn hold(path: &Path) -> Result<Option<File>, Error> {
+    let Ok(file) = open_no_follow(path) else {
+        return Ok(None);
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        #[cfg(unix)]
+        Err(TryLockError::WouldBlock) => Err(Error::Save(SaveError::Busy(path.to_path_buf()))),
+        #[cfg(not(unix))]
+        Err(TryLockError::WouldBlock) => Err(io::Error::from(io::ErrorKind::WouldBlock).into()),
+        Err(TryLockError::Error(error)) => {
+            debug!(path = %path.display(), %error, "replacing without the lock the file system refused");
+            Ok(None)
+        }
+    }
 }
 
 /// Moves the entry at `path` aside in its own folder, answering where, `None` when there was none.

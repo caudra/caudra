@@ -3597,6 +3597,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn discarding_paths_one_of_which_another_program_holds_discards_none_of_them() {
+        let (tmp, repo) = repository();
+        fs::write(tmp.path().join(ADDED_FILE), BASE_TEXT).unwrap();
+        repo.stage(ADDED_FILE).unwrap();
+        fs::write(tmp.path().join("tracked.txt"), OURS_TEXT).unwrap();
+        fs::write(tmp.path().join(ADDED_FILE), OURS_TEXT).unwrap();
+        let held = fs::File::open(tmp.path().join(ADDED_FILE)).unwrap();
+        held.lock().unwrap();
+
+        let refused = repo.discard(&["tracked.txt", ADDED_FILE]);
+
+        assert!(matches!(refused, Err(ScmError::Write(_))), "{refused:?}");
+        for path in ["tracked.txt", ADDED_FILE] {
+            assert_eq!(
+                fs::read_to_string(tmp.path().join(path)).unwrap(),
+                OURS_TEXT
+            );
+        }
+        assert_eq!(leftovers(tmp.path()), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn discarding_a_file_made_executable_meanwhile_keeps_it() {
         let (tmp, repo) = repository();
         let edited = tmp.path().join("tracked.txt");

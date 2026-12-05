@@ -381,7 +381,11 @@ mod tests {
     use test_case::test_case;
 
     use super::{HunkAction, HunkEdit, HunkError, LineRange, splice};
+    #[cfg(unix)]
+    use crate::fs::confined::Error;
     use crate::fs::confined::Root;
+    #[cfg(unix)]
+    use crate::fs::read::SaveError;
     use crate::scm::repo::{MEANWHILE, Repo};
 
     const FILE: &str = "file.txt";
@@ -695,6 +699,30 @@ mod tests {
 
         assert!(matches!(refused, Err(HunkError::Stale)), "{NOT_STALE}");
         assert_eq!(fixture.index(FILE), TWO_CHANGES.as_bytes(), "{OVERWRITTEN}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reverting_a_hunk_over_a_file_another_program_holds_is_busy_and_keeps_it() {
+        let fixture = Fixture::new(TWELVE, TWELVE, TWO_CHANGES);
+        let edit = fixture.edit(HunkAction::Revert, FILE, None, 0).unwrap();
+        let held = fs::File::open(fixture.tmp.path().join(FILE)).unwrap();
+        held.lock().unwrap();
+
+        let refused = fixture.repo.apply_hunk(&fixture.root, &edit);
+
+        assert!(
+            matches!(
+                refused,
+                Err(HunkError::File(Error::Save(SaveError::Busy(_))))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fixture.working(FILE),
+            TWO_CHANGES.as_bytes(),
+            "{FILE_OVERWRITTEN}"
+        );
     }
 
     #[cfg(unix)]

@@ -546,7 +546,11 @@ mod tests {
         Choice, ConflictKind, ConflictLabels, ConflictStages, Expected, ID_LENGTH, Repo,
         Resolution, ResolveError, STASHED, ScmError,
     };
+    #[cfg(unix)]
+    use crate::fs::confined::Error;
     use crate::fs::confined::Root;
+    #[cfg(unix)]
+    use crate::fs::read::SaveError;
     use crate::scm::repo::{FAIL_INDEX_WRITE, INDEX_WRITE_FAILED, MEANWHILE};
 
     const FILE: &str = "file.txt";
@@ -848,6 +852,40 @@ mod tests {
         );
 
         assert!(matches!(refused, Err(ResolveError::Stale)), "{NOT_STALE}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resolution_over_a_file_another_program_holds_is_busy_and_keeps_it() {
+        let (tmp, repo, _) = conflicted(Operation::Merge, Edit::Text);
+        let root = Root::new(tmp.path()).unwrap();
+        let expected = expected(&repo, &root);
+        let on_disk = fs::read(tmp.path().join(FILE)).unwrap();
+        let stages = stage_ids(&repo);
+        let held = fs::File::open(tmp.path().join(FILE)).unwrap();
+        held.lock().unwrap();
+
+        let refused = repo.resolve(
+            &root,
+            FILE,
+            &Resolution::Choice(Choice::Incoming),
+            &expected,
+            true,
+        );
+
+        assert!(
+            matches!(
+                refused,
+                Err(ResolveError::File(Error::Save(SaveError::Busy(_))))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join(FILE)).unwrap(),
+            on_disk,
+            "{NOT_KEPT}"
+        );
+        assert_eq!(stage_ids(&repo), stages, "{NOT_KEPT}");
     }
 
     #[cfg(unix)]
