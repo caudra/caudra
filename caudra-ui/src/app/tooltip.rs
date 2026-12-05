@@ -207,7 +207,7 @@ mod tests {
     };
     use super::{ChordTopic, TIP_DOCS, TIP_PLAN, TIP_TASKS};
     use crate::app::{App, Msg};
-    use crate::components::accounts_modal;
+    use crate::components::credentials_modal;
     use crate::components::docs_link::DocsTopic;
     use crate::components::input::CLICK_OR_PRESS;
     use crate::components::keybindings::{key as kb, leader};
@@ -647,7 +647,7 @@ mod tests {
     }
 
     fn accounts_footer_hint(app: &mut App) -> Rect {
-        app.accounts_modal.open(accounts_modal::tests::pool());
+        app.credentials_modal.open(credentials_modal::tests::pool());
         drawn(app, ACCOUNTS_FOOTER_HINT)
     }
 

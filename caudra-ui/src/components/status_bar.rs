@@ -413,7 +413,7 @@ pub struct DecisionsChip<'a> {
 
 /// The provider account the main agent's requests go to, shown once the
 /// provider has more than one.
-pub struct AccountChip<'a> {
+pub struct CredentialChip<'a> {
     pub name: &'a str,
     pub auto: bool,
     pub left_percent: Option<u8>,
@@ -445,7 +445,7 @@ pub struct StatusBarContext<'a> {
     pub permission_mode: PermissionMode,
     /// `None` while decisions are off.
     pub decisions: Option<DecisionsChip<'a>>,
-    pub account: Option<AccountChip<'a>>,
+    pub account: Option<CredentialChip<'a>>,
     /// Deferred questions waiting off the dock.
     pub waiting_questions: usize,
     /// Config files the session runs without because they failed to load.
@@ -2099,7 +2099,7 @@ fn usage_tip(stats: &UsageStats) -> Option<String> {
 
 /// A control rather than a label: the click opens `/accounts`. An account
 /// running low draws as a warning, a spent one as an error.
-fn account_style(ctx: &StatusBarContext<'_>, chip: &AccountChip<'_>) -> Style {
+fn account_style(ctx: &StatusBarContext<'_>, chip: &CredentialChip<'_>) -> Style {
     match chip.tier {
         CredentialTier::Healthy => control_style(ctx, StatusBarHitTarget::Account),
         CredentialTier::Low => theme::current().tool_warning,
@@ -2107,7 +2107,7 @@ fn account_style(ctx: &StatusBarContext<'_>, chip: &AccountChip<'_>) -> Style {
     }
 }
 
-fn account_label(chip: &AccountChip<'_>) -> String {
+fn account_label(chip: &CredentialChip<'_>) -> String {
     let mode = if chip.auto { ACCOUNT_AUTO_PREFIX } else { "" };
     match account_share(chip) {
         Some(share) => format!("[{mode}{} {share}]", chip.name),
@@ -2116,7 +2116,7 @@ fn account_label(chip: &AccountChip<'_>) -> String {
 }
 
 /// What is left and the window it is left in, as `41% wk`.
-fn account_share(chip: &AccountChip<'_>) -> Option<String> {
+fn account_share(chip: &CredentialChip<'_>) -> Option<String> {
     let left = chip.left_percent?;
     Some(match chip.window {
         Some(window) => format!("{left}% {}", window.short_label()),
@@ -2124,7 +2124,7 @@ fn account_share(chip: &AccountChip<'_>) -> Option<String> {
     })
 }
 
-fn account_tip(chip: &AccountChip<'_>) -> String {
+fn account_tip(chip: &CredentialChip<'_>) -> String {
     let mut tip = format!("{TIP_ACCOUNT}{}", chip.name);
     if let Some(left) = chip.left_percent {
         let window = chip
@@ -2983,7 +2983,7 @@ mod tests {
         show_global: bool,
         permission_mode: PermissionMode,
         decisions: Option<DecisionsChip<'a>>,
-        account: Option<AccountChip<'a>>,
+        account: Option<CredentialChip<'a>>,
         waiting_questions: usize,
         config_problems: &'a [ConfigProblem],
         pending_trust: PendingTrust,
@@ -5732,13 +5732,13 @@ mod tests {
         Box::leak(Box::new(WindowKind::WeeklyScoped(OPUS_SCOPE.into())))
     }
 
-    fn account_chip(
+    fn credential_chip(
         auto: bool,
         left_percent: Option<u8>,
         window: Option<&'static WindowKind>,
         tier: CredentialTier,
-    ) -> AccountChip<'static> {
-        AccountChip {
+    ) -> CredentialChip<'static> {
+        CredentialChip {
             name: ACCOUNT_NAME,
             auto,
             left_percent,
@@ -5758,7 +5758,7 @@ mod tests {
         expected: &str,
     ) {
         let (text, hits, _) = render_at(Fixture {
-            account: Some(account_chip(
+            account: Some(credential_chip(
                 auto,
                 left_percent,
                 window,
@@ -5778,7 +5778,7 @@ mod tests {
     #[test_case(CredentialTier::Spent ; "spent")]
     fn an_account_running_out_is_not_drawn_as_a_plain_control(tier: CredentialTier) {
         let drawn = render_rows(Fixture {
-            account: Some(account_chip(true, Some(3), Some(&FIVE_HOUR), tier)),
+            account: Some(credential_chip(true, Some(3), Some(&FIVE_HOUR), tier)),
             ..Default::default()
         });
         let hit = drawn.hit(StatusBarHitTarget::Account);
@@ -5801,7 +5801,7 @@ mod tests {
         let tip = tip_for(
             StatusBarHitTarget::Account,
             Fixture {
-                account: Some(account_chip(
+                account: Some(credential_chip(
                     auto,
                     Some(41),
                     Some(&WEEKLY),
@@ -6095,7 +6095,7 @@ mod tests {
     fn the_account_gives_way_before_the_price(width: u16, expected: Option<&str>) {
         let drawn = render_rows(Fixture {
             width,
-            account: Some(account_chip(
+            account: Some(credential_chip(
                 true,
                 Some(ACCOUNT_LEFT),
                 Some(&WEEKLY),

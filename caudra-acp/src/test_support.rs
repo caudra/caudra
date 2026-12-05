@@ -63,7 +63,7 @@ use crate::session::{LiveMode, SessionState};
 use crate::structured;
 use crate::translate::META_NAMESPACE;
 use crate::turn::{Delivery, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity};
-use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
+use crate::{AcpCredentials, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 pub(crate) const ANSWERED_ID: i64 = 1001;
 pub(crate) const UNKNOWN_ID: i64 = 1002;
@@ -599,7 +599,7 @@ pub(crate) fn project_dir() -> &'static str {
 }
 
 /// Accounts that are signed in or out as the test says, never the machine's.
-pub(crate) struct TestAccounts {
+pub(crate) struct TestCredentials {
     signed_in: AtomicBool,
     /// A model with an account even while signed out, which resolution names
     /// once set, as a keyless custom provider's listing does.
@@ -608,7 +608,7 @@ pub(crate) struct TestAccounts {
     held: Mutex<Option<Receiver<()>>>,
 }
 
-impl TestAccounts {
+impl TestCredentials {
     pub(crate) fn new(signed_in: bool) -> Arc<Self> {
         Arc::new(Self {
             signed_in: AtomicBool::new(signed_in),
@@ -633,7 +633,7 @@ impl TestAccounts {
     }
 }
 
-impl AcpAccounts for TestAccounts {
+impl AcpCredentials for TestCredentials {
     fn check(&self, model: &Model) -> Result<(), String> {
         if self.signed_in.load(Ordering::SeqCst) || *locked(&self.found) == Some(&*model.spec()) {
             Ok(())
@@ -656,7 +656,7 @@ impl AcpAccounts for TestAccounts {
     }
 }
 
-pub(crate) fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
+pub(crate) fn test_params(accounts: Arc<TestCredentials>) -> AcpParams {
     let resolver: AcpRuntimeResolver = Arc::new(|_| Ok(AcpRuntime::default()));
     AcpParams {
         model: Model::from_spec(SELECTED_SPEC).unwrap(),
@@ -666,7 +666,7 @@ pub(crate) fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
         permission_mode: None,
         model_policy: Arc::new(ModelPolicy::default()),
         runtime_resolver: resolver,
-        accounts,
+        credentials: accounts,
         stored_tools: Arc::default(),
         start_steps: None,
         start_threads: None,
@@ -740,7 +740,7 @@ pub(crate) struct TestServer {
     pub(crate) answers: PendingAnswer,
     pub(crate) sid: SessionId,
     pub(crate) permissions: Arc<PermissionManager>,
-    pub(crate) accounts: Arc<TestAccounts>,
+    pub(crate) credentials: Arc<TestCredentials>,
     inbox: Receiver<Incoming>,
     /// Keeps the server's weak sender alive, as the reader task does.
     _events: Sender<Incoming>,
@@ -748,15 +748,15 @@ pub(crate) struct TestServer {
 
 impl TestServer {
     pub(crate) fn initialized() -> Self {
-        Self::with_accounts(TestAccounts::new(true))
+        Self::with_accounts(TestCredentials::new(true))
     }
 
     /// A server whose every provider lacks credentials.
     pub(crate) fn signed_out() -> Self {
-        Self::with_accounts(TestAccounts::new(false))
+        Self::with_accounts(TestCredentials::new(false))
     }
 
-    fn with_accounts(accounts: Arc<TestAccounts>) -> Self {
+    fn with_accounts(accounts: Arc<TestCredentials>) -> Self {
         let (outbound, frames) = Outbound::channel();
         let (events, inbox) = flume::unbounded();
         let params = test_params(Arc::clone(&accounts));
@@ -799,7 +799,7 @@ impl TestServer {
             answers: pending_answer(&AnswerBroker::default()),
             sid: SessionId::from(String::new()),
             permissions: permission_manager(),
-            accounts,
+            credentials: accounts,
             inbox,
             _events: events,
         }

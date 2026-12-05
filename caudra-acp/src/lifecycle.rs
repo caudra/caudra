@@ -1788,7 +1788,7 @@ pub(crate) async fn require_credentials(ctx: &StartContext, model: &Model) -> Re
     {
         return Ok(());
     }
-    let accounts = Arc::clone(&ctx.params.accounts);
+    let accounts = Arc::clone(&ctx.params.credentials);
     let model = model.clone();
     smol::unblock(move || accounts.check(&model))
         .await

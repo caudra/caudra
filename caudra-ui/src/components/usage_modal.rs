@@ -24,7 +24,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::components::accounts_modal::account_detail;
+use crate::components::credentials_modal::credential_detail;
 use crate::components::docs_link::DocsTopic;
 use crate::components::input::control_tip;
 use crate::components::keybindings::{Bind, key};
@@ -1649,7 +1649,7 @@ fn account_lines(accounts: &[CredentialStatus], theme: &crate::theme::Theme) -> 
         lines.push(Line::from(vec![
             Span::styled(format!("{PREFIX}{:<width$}", account.name), fg),
             Span::styled(
-                format!("  {}", account_detail(account, now_ms)),
+                format!("  {}", credential_detail(account, now_ms)),
                 theme.status_dim,
             ),
         ]));

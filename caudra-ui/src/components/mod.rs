@@ -1,4 +1,3 @@
-pub(crate) mod accounts_modal;
 pub(crate) mod attach_picker;
 pub(crate) mod audit_log;
 pub(crate) mod automation_inspector;
@@ -14,6 +13,7 @@ pub mod commission_watch;
 pub(crate) mod commit_popup;
 pub(crate) mod completion;
 pub(crate) mod context_modal;
+pub(crate) mod credentials_modal;
 pub(crate) mod decision_view;
 pub(crate) mod decisions_modal;
 pub mod docs_link;

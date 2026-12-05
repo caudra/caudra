@@ -607,7 +607,7 @@ impl SessionWriter {
 
     /// Keeps an account-switch transcript row for `session_id`, on the same
     /// terms as [`Self::record_engine_decision`].
-    pub fn record_account_switch(&self, session_id: SessionId, switch: StoredCredentialSwitch) {
+    pub fn record_credential_switch(&self, session_id: SessionId, switch: StoredCredentialSwitch) {
         self.queue_row(
             &self.credential_switches,
             session_id,

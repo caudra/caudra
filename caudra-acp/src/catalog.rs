@@ -200,7 +200,7 @@ impl Server {
         if !self.model_specs.begin_read() {
             return;
         }
-        let accounts = Arc::clone(&self.params.accounts);
+        let accounts = Arc::clone(&self.params.credentials);
         let events = self.events.clone();
         smol::spawn(async move {
             let specs = smol::unblock(move || accounts.model_specs()).await;
@@ -512,7 +512,7 @@ mod tests {
     fn a_held_read_holds_only_what_needs_the_models() {
         let mut test = TestServer::with_session();
         test.server.model_specs = ModelSpecs::default();
-        let release = test.accounts.hold_models();
+        let release = test.credentials.hold_models();
         let (other, other_frames) = test.connect();
 
         test.server.server.handle_message(

@@ -30,7 +30,7 @@ use test_case::test_case;
 use super::native::{PROJECT, PROMPT, REPLY, open_tab, queue, texts_until_reply};
 use super::{Host, Reply, isolated, params};
 use crate::server::{CONNECTION_BUDGET_BYTES, Open, TabAutomations, TabParams};
-use crate::test_support::{SELECTED_SPEC, TestAccounts};
+use crate::test_support::{SELECTED_SPEC, TestCredentials};
 use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
 
 const TAB_TURNS_PER_HOUR: u32 = 7;
@@ -365,7 +365,7 @@ fn a_tab_session_runs_autopilot_under_the_tabs_limits() {
 fn a_signed_out_host_attaches_a_session_on_the_model_its_tab_hands_over(handed: bool) {
     isolated(|| {
         let host = Host::tabs_on(|models| AcpParams {
-            accounts: TestAccounts::new(false),
+            credentials: TestCredentials::new(false),
             ..params(SELECTED_SPEC, models)
         });
         let client = host.connect();

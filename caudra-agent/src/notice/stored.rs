@@ -15,8 +15,8 @@ use caudra_storage::sessions::{SessionDatabase, SessionError};
 use tracing::warn;
 
 use super::SessionNotice;
-use super::accounts::stored_switch_notice;
 use super::autopilot::{ENGAGED_ROW, autopilot_row, decision_notice, ended_row};
+use super::credentials::stored_switch_notice;
 use super::goal::{cleared_notice, stored_evaluation_notice};
 
 /// How much older than a log row the item its count points at may be before the count is

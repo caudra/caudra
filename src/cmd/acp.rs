@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use caudra_acp::native::{FORK_ADOPTION_INTENT, HostPlanHandoff, IMPLEMENT_INTENT, Resolving};
 use caudra_acp::{
-    AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, ForkRunner, HostLua,
+    AcpCredentials, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, ForkRunner, HostLua,
 };
 use color_eyre::Result;
 use color_eyre::eyre::Context;
@@ -129,7 +129,7 @@ pub(super) fn accounts(
     model_arg: Option<&str>,
     provider: &ProviderConfig,
     storage: &StateDir,
-) -> Arc<dyn AcpAccounts> {
+) -> Arc<dyn AcpCredentials> {
     Arc::new(CliAccounts {
         model_arg: model_arg.map(str::to_owned),
         provider: provider.clone(),
@@ -137,7 +137,7 @@ pub(super) fn accounts(
     })
 }
 
-impl AcpAccounts for CliAccounts {
+impl AcpCredentials for CliAccounts {
     fn check(&self, model: &Model) -> std::result::Result<(), String> {
         caudra_acp::check_credentials(model)
     }
@@ -391,7 +391,7 @@ pub(super) fn prepare(
             system_prompt_profile_override: cli.system_prompt_profile.clone(),
             permission_mode: cli.permission_mode_override(),
             model_policy: Arc::new(config.provider.model_policy.clone()),
-            accounts,
+            credentials: accounts,
             stored_tools,
             runtime_resolver: runtime_resolver(
                 storage.clone(),

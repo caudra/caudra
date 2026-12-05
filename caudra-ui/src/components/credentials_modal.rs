@@ -1,6 +1,6 @@
-//! `/accounts`: where every provider's accounts stand, which one requests go
+//! `/credentials`: where every provider's accounts stand, which one requests go
 //! to, the order Auto moves conversations across providers in, and the card a
-//! spent account raises so the user can move elsewhere instead of waiting for
+//! spent credential raises so the user can move elsewhere instead of waiting for
 //! it to refill.
 
 use std::mem;
@@ -39,7 +39,7 @@ const IN_USE_MARK: &str = "●";
 const IDLE_MARK: &str = "○";
 const MARK_CHARS: usize = 1;
 const SEPARATOR: &str = " · ";
-/// What a hub account's name shows with, as `work (hub)`.
+/// What a hub credential's name shows with, as `work (hub)`.
 const HUB_SUFFIX: &str = " (hub)";
 const HUB_SUBSCRIPTION: &str = "hub subscription";
 const HUB_KEY: &str = "hub key";
@@ -137,20 +137,20 @@ const fn letter(char: char, label: &'static str) -> Bind {
 
 /// What the user asked of the selected provider's accounts, or of the order
 /// across providers. The modal changes nothing itself: the app applies it and
-/// hands back a fresh [`AccountsView`].
+/// hands back a fresh [`CredentialsView`].
 #[derive(Debug, PartialEq, Eq)]
-pub enum AccountsAction {
+pub enum CredentialsAction {
     Consumed,
     Closed,
     Copy(String),
-    /// `retry` cuts the wait of a request a spent account holds up.
+    /// `retry` cuts the wait of a request a spent credential holds up.
     Select {
         selection: CredentialSelection,
         retry: bool,
     },
-    /// For the rest of this process only, as `--account` would.
+    /// For the rest of this process only, as `--credential` would.
     UseForRun(CredentialName),
-    /// `None` adds an account; a name signs in to that one again.
+    /// `None` adds a credential; a name signs in to that one again.
     SignIn(Option<CredentialName>),
     Rename {
         from: CredentialName,
@@ -171,24 +171,24 @@ pub enum AccountsAction {
     Refresh,
     /// The card's way to the full list.
     Browse,
-    /// The card's way to the model picker, for the chat the spent account holds up.
+    /// The card's way to the model picker, for the chat the spent credential holds up.
     PickModel,
 }
 
-/// One provider's pool as `/accounts` lists it.
+/// One provider's pool as `/credentials` lists it.
 #[derive(Debug, Clone)]
-pub struct ProviderAccounts {
+pub struct ProviderCredentials {
     pub provider: String,
     pub display: String,
     pub pool: PoolStatus,
-    /// The account this session's last request to it went to.
+    /// The credential this session's last request to it went to.
     pub current: Option<String>,
 }
 
-/// Every provider with an account, the model's first.
+/// Every provider with a credential, the model's first.
 #[derive(Debug, Clone)]
-pub struct AccountsView {
-    pub providers: Vec<ProviderAccounts>,
+pub struct CredentialsView {
+    pub providers: Vec<ProviderCredentials>,
     /// The providers Auto moves a conversation across, empty while it keeps
     /// every conversation on its provider.
     pub order: Vec<String>,
@@ -196,8 +196,8 @@ pub struct AccountsView {
     pub clock: ClockFormat,
 }
 
-impl AccountsView {
-    fn pool(&self, provider: &str) -> Option<&ProviderAccounts> {
+impl CredentialsView {
+    fn pool(&self, provider: &str) -> Option<&ProviderCredentials> {
         self.providers.iter().find(|pool| pool.provider == provider)
     }
 
@@ -213,7 +213,7 @@ struct RowKey {
     name: String,
 }
 
-struct AccountRow {
+struct CredentialRow {
     key: RowKey,
     label: String,
     detail: String,
@@ -222,7 +222,7 @@ struct AccountRow {
     signed_out: bool,
 }
 
-impl PickerItem for AccountRow {
+impl PickerItem for CredentialRow {
     fn label(&self) -> &str {
         &self.label
     }
@@ -282,12 +282,12 @@ enum Stage {
 }
 
 struct Flow {
-    view: AccountsView,
+    view: CredentialsView,
     stage: Stage,
 }
 
-pub struct AccountsModal {
-    picker: ListPicker<AccountRow>,
+pub struct CredentialsModal {
+    picker: ListPicker<CredentialRow>,
     card: ListPicker<CardRow>,
     flow: Option<Flow>,
     /// The spell of exhaustion whose card the user put away: every retry of
@@ -295,7 +295,7 @@ pub struct AccountsModal {
     waiting: Option<Box<CredentialExhaustion>>,
 }
 
-impl AccountsModal {
+impl CredentialsModal {
     pub fn new() -> Self {
         Self {
             picker: ListPicker::new()
@@ -307,7 +307,7 @@ impl AccountsModal {
         }
     }
 
-    pub fn open(&mut self, view: AccountsView) {
+    pub fn open(&mut self, view: CredentialsView) {
         self.card.close();
         self.flow = Some(Flow {
             view,
@@ -320,7 +320,7 @@ impl AccountsModal {
 
     /// Fresh readings for the list on screen, keeping the selection, or for
     /// the next open while the card or a rename has the modal.
-    pub fn refresh(&mut self, view: AccountsView, error: Option<String>) {
+    pub fn refresh(&mut self, view: CredentialsView, error: Option<String>) {
         let Some(flow) = &mut self.flow else {
             return;
         };
@@ -346,10 +346,10 @@ impl AccountsModal {
         self.picker.set_error_text(Some(error));
     }
 
-    /// The card a spent account raises. Each retry of the request reports the
+    /// The card a spent credential raises. Each retry of the request reports the
     /// same spell again, which changes nothing while the card is up or after
     /// the user chose to wait it out.
-    pub fn show_exhaustion(&mut self, view: AccountsView, exhaustion: CredentialExhaustion) {
+    pub fn show_exhaustion(&mut self, view: CredentialsView, exhaustion: CredentialExhaustion) {
         let shown = match &self.flow {
             Some(Flow {
                 stage: Stage::Card(shown),
@@ -373,7 +373,7 @@ impl AccountsModal {
         self.card.open(rows, title);
     }
 
-    /// The provider a key acts on: the selected account's, the one being
+    /// The provider a key acts on: the selected credential's, the one being
     /// edited, or the spent one the card is about.
     pub fn provider(&self) -> Option<&str> {
         match &self.flow.as_ref()?.stage {
@@ -437,9 +437,9 @@ impl AccountsModal {
         }
     }
 
-    pub fn handle_key(&mut self, event: KeyEvent) -> AccountsAction {
+    pub fn handle_key(&mut self, event: KeyEvent) -> CredentialsAction {
         let Some(flow) = &mut self.flow else {
-            return AccountsAction::Consumed;
+            return CredentialsAction::Consumed;
         };
         match &mut flow.stage {
             Stage::Card(_) => {
@@ -456,18 +456,18 @@ impl AccountsModal {
             } if event.code == KeyCode::Enter => self.finish_thresholds(),
             Stage::Edit { .. } if event.code == KeyCode::Esc => {
                 self.back_to_list();
-                AccountsAction::Consumed
+                CredentialsAction::Consumed
             }
             Stage::Edit { field, .. } => {
                 let edit = field.handle_key(event);
                 self.picker.mirror_search(field);
                 match edit {
-                    TextKey::Copy(text) | TextKey::Cut(text) => AccountsAction::Copy(text),
+                    TextKey::Copy(text) | TextKey::Cut(text) => CredentialsAction::Copy(text),
                     TextKey::Ignored if key::QUIT.matches(event) => {
                         self.close();
-                        AccountsAction::Closed
+                        CredentialsAction::Closed
                     }
-                    _ => AccountsAction::Consumed,
+                    _ => CredentialsAction::Consumed,
                 }
             }
             Stage::List { pending_remove } => {
@@ -496,16 +496,16 @@ impl AccountsModal {
         }
     }
 
-    pub fn handle_mouse(&mut self, event: MouseEvent) -> AccountsAction {
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> CredentialsAction {
         match self.flow.as_ref().map(|flow| &flow.stage) {
-            None => AccountsAction::Consumed,
+            None => CredentialsAction::Consumed,
             Some(Stage::Card(_)) => {
                 let action = self.card.handle_mouse(event);
                 self.map_card_action(action)
             }
             Some(Stage::Edit { .. }) => match self.picker.handle_footer_mouse(event) {
                 Some(key) => self.handle_key(key),
-                None => AccountsAction::Consumed,
+                None => CredentialsAction::Consumed,
             },
             Some(Stage::List { .. }) => {
                 let action = self.picker.handle_mouse(event);
@@ -536,19 +536,19 @@ impl AccountsModal {
         )
     }
 
-    fn list_key(&mut self, event: KeyEvent, confirming: Option<String>) -> AccountsAction {
-        let selected = self.selected_account().cloned();
+    fn list_key(&mut self, event: KeyEvent, confirming: Option<String>) -> CredentialsAction {
+        let selected = self.selected_credential().cloned();
         if key::REFRESH.matches(event) {
-            return AccountsAction::Refresh;
+            return CredentialsAction::Refresh;
         }
         if AUTO_KEY.matches(event) {
-            return AccountsAction::Select {
+            return CredentialsAction::Select {
                 selection: CredentialSelection::Auto,
                 retry: false,
             };
         }
         if ADD_KEY.matches(event) {
-            return AccountsAction::SignIn(None);
+            return CredentialsAction::SignIn(None);
         }
         if STRATEGY_KEY.matches(event) {
             let strategy = match self.selected_pool().map(|pool| pool.pool.strategy) {
@@ -556,7 +556,7 @@ impl AccountsModal {
                 Some(SwitchStrategy::Ordered) => SwitchStrategy::Paced,
                 Some(SwitchStrategy::Paced) => SwitchStrategy::Drain,
             };
-            return AccountsAction::Strategy(strategy);
+            return CredentialsAction::Strategy(strategy);
         }
         if ORDER_KEY.matches(event) {
             return self.answer_order(toggled_order);
@@ -566,51 +566,51 @@ impl AccountsModal {
                 return self.answer_order(|view, provider| moved_order(view, provider, offset));
             }
         }
-        let Some(account) = selected else {
+        let Some(credential) = selected else {
             return self.forward_to_list(event);
         };
         let row = RowKey {
             provider: self.provider().unwrap_or_default().to_owned(),
-            name: account.name.clone(),
+            name: credential.name.clone(),
         };
         if THRESHOLDS_KEY.matches(event) {
             return self.start_edit(EditKind::Thresholds, row);
         }
         if RENAME_KEY.matches(event) {
-            return match orderable(&account) {
+            return match orderable(&credential) {
                 true => self.start_edit(EditKind::Rename, row),
-                false => self.refuse(&account),
+                false => self.refuse(&credential),
             };
         }
         if REMOVE_KEY.matches(event) {
-            if !orderable(&account) {
-                return self.refuse(&account);
+            if !orderable(&credential) {
+                return self.refuse(&credential);
             }
-            if confirming.as_deref() == Some(account.name.as_str()) {
-                return parse_name(&account.name).map_or(AccountsAction::Consumed, |name| {
-                    AccountsAction::Remove(name)
+            if confirming.as_deref() == Some(credential.name.as_str()) {
+                return parse_name(&credential.name).map_or(CredentialsAction::Consumed, |name| {
+                    CredentialsAction::Remove(name)
                 });
             }
             self.picker.set_error_text(Some(format!(
                 "Press d again to sign out of {} and forget it.",
-                account.name
+                credential.name
             )));
             if let Some(Flow {
                 stage: Stage::List { pending_remove },
                 ..
             }) = &mut self.flow
             {
-                *pending_remove = Some(account.name);
+                *pending_remove = Some(credential.name);
             }
-            return AccountsAction::Consumed;
+            return CredentialsAction::Consumed;
         }
         for (bind, offset) in [(MOVE_UP_KEY, -1), (MOVE_DOWN_KEY, 1)] {
             if bind.matches(event) {
-                if !orderable(&account) {
-                    return self.refuse(&account);
+                if !orderable(&credential) {
+                    return self.refuse(&credential);
                 }
-                return parse_name(&account.name).map_or(AccountsAction::Consumed, |name| {
-                    AccountsAction::Move { name, offset }
+                return parse_name(&credential.name).map_or(CredentialsAction::Consumed, |name| {
+                    CredentialsAction::Move { name, offset }
                 });
             }
         }
@@ -619,7 +619,7 @@ impl AccountsModal {
 
     /// The list has nothing to search, so it hears only the keys that move
     /// or answer it.
-    fn forward_to_list(&mut self, event: KeyEvent) -> AccountsAction {
+    fn forward_to_list(&mut self, event: KeyEvent) -> CredentialsAction {
         let for_list = matches!(
             event.code,
             KeyCode::Enter
@@ -632,7 +632,7 @@ impl AccountsModal {
             || list_end(event, true).is_some()
             || key::QUIT.matches(event);
         if !for_list {
-            return AccountsAction::Consumed;
+            return CredentialsAction::Consumed;
         }
         let action = self.picker.handle_key(event);
         let action = self.map_list_action(action);
@@ -640,96 +640,96 @@ impl AccountsModal {
         action
     }
 
-    fn map_list_action(&mut self, action: PickerAction<AccountRow>) -> AccountsAction {
+    fn map_list_action(&mut self, action: PickerAction<CredentialRow>) -> CredentialsAction {
         match action {
             PickerAction::Close => {
                 self.close();
-                AccountsAction::Closed
+                CredentialsAction::Closed
             }
             PickerAction::Select(row) => {
                 let Some(name) = parse_name(&row.key.name) else {
-                    return AccountsAction::Consumed;
+                    return CredentialsAction::Consumed;
                 };
                 match row.signed_out {
-                    true => AccountsAction::SignIn(Some(name)),
-                    false => AccountsAction::Select {
+                    true => CredentialsAction::SignIn(Some(name)),
+                    false => CredentialsAction::Select {
                         selection: CredentialSelection::Pinned(name),
                         retry: false,
                     },
                 }
             }
             PickerAction::Key(key) => self.handle_key(key),
-            PickerAction::Copy(text) => AccountsAction::Copy(text),
-            PickerAction::Consumed | PickerAction::Toggle(..) => AccountsAction::Consumed,
+            PickerAction::Copy(text) => CredentialsAction::Copy(text),
+            PickerAction::Consumed | PickerAction::Toggle(..) => CredentialsAction::Consumed,
         }
     }
 
-    fn map_card_action(&mut self, action: PickerAction<CardRow>) -> AccountsAction {
+    fn map_card_action(&mut self, action: PickerAction<CardRow>) -> CredentialsAction {
         match action {
             PickerAction::Close => {
                 self.close();
-                AccountsAction::Closed
+                CredentialsAction::Closed
             }
             PickerAction::Select(row) => {
                 if matches!(row.choice, CardChoice::Browse) {
                     self.card.close();
                     self.back_to_list();
-                    return AccountsAction::Browse;
+                    return CredentialsAction::Browse;
                 }
                 self.close();
                 match row.choice {
-                    CardChoice::Pin(name) => AccountsAction::Select {
+                    CardChoice::Pin(name) => CredentialsAction::Select {
                         selection: CredentialSelection::Pinned(name),
                         retry: true,
                     },
-                    CardChoice::Auto => AccountsAction::Select {
+                    CardChoice::Auto => CredentialsAction::Select {
                         selection: CredentialSelection::Auto,
                         retry: true,
                     },
-                    CardChoice::ForRun(name) => AccountsAction::UseForRun(name),
-                    CardChoice::OtherModel => AccountsAction::PickModel,
-                    CardChoice::Wait | CardChoice::Browse => AccountsAction::Closed,
+                    CardChoice::ForRun(name) => CredentialsAction::UseForRun(name),
+                    CardChoice::OtherModel => CredentialsAction::PickModel,
+                    CardChoice::Wait | CardChoice::Browse => CredentialsAction::Closed,
                 }
             }
             PickerAction::Key(key) => self.handle_key(key),
-            PickerAction::Copy(text) => AccountsAction::Copy(text),
-            PickerAction::Consumed | PickerAction::Toggle(..) => AccountsAction::Consumed,
+            PickerAction::Copy(text) => CredentialsAction::Copy(text),
+            PickerAction::Consumed | PickerAction::Toggle(..) => CredentialsAction::Consumed,
         }
     }
 
-    fn selected_pool(&self) -> Option<&ProviderAccounts> {
+    fn selected_pool(&self) -> Option<&ProviderCredentials> {
         let provider = &self.picker.selected_item()?.key.provider;
         self.flow.as_ref()?.view.pool(provider)
     }
 
-    fn selected_account(&self) -> Option<&CredentialStatus> {
+    fn selected_credential(&self) -> Option<&CredentialStatus> {
         let name = &self.picker.selected_item()?.key.name;
         self.selected_pool()?
             .pool
             .credentials
             .iter()
-            .find(|account| &account.name == name)
+            .find(|credential| &credential.name == name)
     }
 
     /// The order a key asks for, or why it cannot have one.
     fn answer_order(
         &mut self,
-        change: impl FnOnce(&AccountsView, &str) -> Result<Vec<String>, String>,
-    ) -> AccountsAction {
+        change: impl FnOnce(&CredentialsView, &str) -> Result<Vec<String>, String>,
+    ) -> CredentialsAction {
         let (Some(flow), Some(row)) = (&self.flow, self.picker.selected_item()) else {
-            return AccountsAction::Consumed;
+            return CredentialsAction::Consumed;
         };
         match change(&flow.view, &row.key.provider) {
-            Ok(order) => AccountsAction::ProviderOrder(order),
+            Ok(order) => CredentialsAction::ProviderOrder(order),
             Err(error) => {
                 self.picker.set_error_text(Some(error));
-                AccountsAction::Consumed
+                CredentialsAction::Consumed
             }
         }
     }
 
-    fn refuse(&mut self, account: &CredentialStatus) -> AccountsAction {
-        let source = match (&account.kind, &account.env_var) {
+    fn refuse(&mut self, credential: &CredentialStatus) -> CredentialsAction {
+        let source = match (&credential.kind, &credential.env_var) {
             (CredentialKind::EnvKey, Some(var)) => format!(", it comes from {var}"),
             (CredentialKind::ConfigKey, _) => {
                 ", it is the provider's api_key in providers.toml".into()
@@ -737,13 +737,13 @@ impl AccountsModal {
             _ => String::new(),
         };
         self.picker
-            .set_error_text(Some(format!("{} {NOT_SAVED}{source}.", account.name)));
-        AccountsAction::Consumed
+            .set_error_text(Some(format!("{} {NOT_SAVED}{source}.", credential.name)));
+        CredentialsAction::Consumed
     }
 
-    fn start_edit(&mut self, kind: EditKind, key: RowKey) -> AccountsAction {
+    fn start_edit(&mut self, kind: EditKind, key: RowKey) -> CredentialsAction {
         let Some(flow) = &mut self.flow else {
-            return AccountsAction::Consumed;
+            return CredentialsAction::Consumed;
         };
         let (text, title, info, footer): (String, String, String, FooterBuilder) = match kind {
             EditKind::Rename => (
@@ -754,7 +754,7 @@ impl AccountsModal {
             ),
             EditKind::Thresholds => {
                 let Some(pool) = flow.view.pool(&key.provider) else {
-                    return AccountsAction::Consumed;
+                    return CredentialsAction::Consumed;
                 };
                 (
                     format!("{} {}", pool.pool.switch_below, pool.pool.prefer_below),
@@ -777,16 +777,16 @@ impl AccountsModal {
         {
             self.picker.mirror_search(field);
         }
-        AccountsAction::Consumed
+        CredentialsAction::Consumed
     }
 
-    fn finish_thresholds(&mut self) -> AccountsAction {
+    fn finish_thresholds(&mut self) -> CredentialsAction {
         let Some(Flow {
             view,
             stage: Stage::Edit { key, field, .. },
         }) = &self.flow
         else {
-            return AccountsAction::Consumed;
+            return CredentialsAction::Consumed;
         };
         let current = view
             .pool(&key.provider)
@@ -794,23 +794,23 @@ impl AccountsModal {
         match parse_thresholds(&field.text(), &key.provider) {
             Ok(typed) if Some(typed) == current => {
                 self.back_to_list();
-                AccountsAction::Consumed
+                CredentialsAction::Consumed
             }
             Ok((switch_below, prefer_below)) => {
                 self.back_to_list();
-                AccountsAction::Thresholds {
+                CredentialsAction::Thresholds {
                     switch_below,
                     prefer_below,
                 }
             }
             Err(error) => {
                 self.picker.set_error_text(Some(error));
-                AccountsAction::Consumed
+                CredentialsAction::Consumed
             }
         }
     }
 
-    fn finish_rename(&mut self) -> AccountsAction {
+    fn finish_rename(&mut self) -> CredentialsAction {
         let Some(Flow {
             stage: Stage::Edit {
                 key: from, field, ..
@@ -818,24 +818,24 @@ impl AccountsModal {
             ..
         }) = &self.flow
         else {
-            return AccountsAction::Consumed;
+            return CredentialsAction::Consumed;
         };
         let typed = field.text().trim().to_owned();
         let from = from.name.clone();
         if typed == from {
             self.back_to_list();
-            return AccountsAction::Consumed;
+            return CredentialsAction::Consumed;
         }
         match (CredentialName::new(&from), CredentialName::new(&typed)) {
             (Ok(from), Ok(to)) => {
                 self.back_to_list();
-                AccountsAction::Rename { from, to }
+                CredentialsAction::Rename { from, to }
             }
             (_, Err(error)) => {
                 self.picker.set_error_text(Some(error.to_string()));
-                AccountsAction::Consumed
+                CredentialsAction::Consumed
             }
-            (Err(_), _) => AccountsAction::Consumed,
+            (Err(_), _) => CredentialsAction::Consumed,
         }
     }
 
@@ -865,14 +865,14 @@ impl AccountsModal {
         };
         let view = &flow.view;
         let several = view.providers.len() > 1;
-        let rows: Vec<AccountRow> = view
+        let rows: Vec<CredentialRow> = view
             .providers
             .iter()
             .flat_map(|pool| {
                 pool.pool
                     .credentials
                     .iter()
-                    .map(move |account| account_row(view, pool, account, several))
+                    .map(move |credential| credential_row(view, pool, credential, several))
             })
             .collect();
         let target = keep.cloned().or_else(|| {
@@ -907,19 +907,19 @@ impl AccountsModal {
         let lines = view
             .pool(&row.key.provider)
             .and_then(|pool| {
-                let account = pool
+                let credential = pool
                     .pool
                     .credentials
                     .iter()
-                    .find(|account| account.name == row.key.name)?;
-                Some(info_lines(view, pool, account))
+                    .find(|credential| credential.name == row.key.name)?;
+                Some(info_lines(view, pool, credential))
             })
             .unwrap_or_default();
         self.picker.set_info_lines(Some(lines));
     }
 }
 
-impl Overlay for AccountsModal {
+impl Overlay for CredentialsModal {
     fn docs_topic(&self) -> Option<DocsTopic> {
         Some(DocsTopic::Accounts)
     }
@@ -959,15 +959,15 @@ fn same_spell(left: &CredentialExhaustion, right: &CredentialExhaustion) -> bool
 
 /// What `providers.toml` and the credential store hold, so what a rename, a
 /// removal or a move can act on.
-fn orderable(account: &CredentialStatus) -> bool {
-    account.configured
+fn orderable(credential: &CredentialStatus) -> bool {
+    credential.configured
         || matches!(
-            account.kind,
+            credential.kind,
             CredentialKind::Subscription | CredentialKind::StoredKey
         )
 }
 
-fn in_use(pool: &ProviderAccounts) -> Option<&str> {
+fn in_use(pool: &ProviderCredentials) -> Option<&str> {
     match &pool.pool.selection {
         CredentialSelection::Pinned(name) => Some(name.as_str()),
         CredentialSelection::Auto => pool.current.as_deref(),
@@ -976,7 +976,7 @@ fn in_use(pool: &ProviderAccounts) -> Option<&str> {
 
 /// `provider` joins the order last, or leaves it. The first provider to join
 /// comes after the model's, so its conversations have somewhere to go.
-fn toggled_order(view: &AccountsView, provider: &str) -> Result<Vec<String>, String> {
+fn toggled_order(view: &CredentialsView, provider: &str) -> Result<Vec<String>, String> {
     let mut order = view.order.clone();
     if let Some(index) = order.iter().position(|entry| entry == provider) {
         order.remove(index);
@@ -995,7 +995,11 @@ fn toggled_order(view: &AccountsView, provider: &str) -> Result<Vec<String>, Str
     Ok(order)
 }
 
-fn moved_order(view: &AccountsView, provider: &str, offset: isize) -> Result<Vec<String>, String> {
+fn moved_order(
+    view: &CredentialsView,
+    provider: &str,
+    offset: isize,
+) -> Result<Vec<String>, String> {
     let mut order = view.order.clone();
     let index = order
         .iter()
@@ -1015,7 +1019,7 @@ fn moved_order(view: &AccountsView, provider: &str, offset: isize) -> Result<Vec
 }
 
 /// Shown only once there is another provider to move to.
-fn order_line(view: &AccountsView) -> Option<String> {
+fn order_line(view: &CredentialsView) -> Option<String> {
     if view.order.is_empty() {
         let home = view.providers.first()?;
         return (view.providers.len() > 1).then(|| {
@@ -1106,57 +1110,57 @@ fn parse_thresholds(text: &str, provider: &str) -> Result<(u8, u8), String> {
     .map_err(|error| error.to_string())
 }
 
-fn account_row(
-    view: &AccountsView,
-    pool: &ProviderAccounts,
-    account: &CredentialStatus,
+fn credential_row(
+    view: &CredentialsView,
+    pool: &ProviderCredentials,
+    credential: &CredentialStatus,
     several: bool,
-) -> AccountRow {
-    let mark = match in_use(pool) == Some(account.name.as_str()) {
+) -> CredentialRow {
+    let mark = match in_use(pool) == Some(credential.name.as_str()) {
         true => IN_USE_MARK,
         false => IDLE_MARK,
     };
-    let info = info_lines(view, pool, account)
+    let info = info_lines(view, pool, credential)
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    let name = match &account.hub_credential {
-        Some(hub_account) => format!("{hub_account}{HUB_SUFFIX}"),
-        None => account.name.clone(),
+    let name = match &credential.hub_credential {
+        Some(hub_credential) => format!("{hub_credential}{HUB_SUFFIX}"),
+        None => credential.name.clone(),
     };
     let label = match several {
         true => format!("{mark} {}{SEPARATOR}{name}", pool.display),
         false => format!("{mark} {name}"),
     };
-    AccountRow {
+    CredentialRow {
         key: RowKey {
             provider: pool.provider.clone(),
-            name: account.name.clone(),
+            name: credential.name.clone(),
         },
         label,
-        detail: account_detail(account, view.now_ms),
+        detail: credential_detail(credential, view.now_ms),
         info,
-        tier: account.tier,
-        signed_out: !pinnable(account),
+        tier: credential.tier,
+        signed_out: !pinnable(credential),
     }
 }
 
-pub(crate) fn account_detail(account: &CredentialStatus, now_ms: u64) -> String {
-    let masked = account.masked_key.as_deref().unwrap_or_default();
+pub(crate) fn credential_detail(credential: &CredentialStatus, now_ms: u64) -> String {
+    let masked = credential.masked_key.as_deref().unwrap_or_default();
     let AccountIdentity {
         email,
         organization,
         plan,
         ..
-    } = &account.identity;
-    let mut details = match account.kind {
+    } = &credential.identity;
+    let mut details = match credential.kind {
         CredentialKind::Subscription => vec![plan.clone().unwrap_or_else(|| "subscription".into())],
         CredentialKind::StoredKey => vec![format!("key {masked}")],
         CredentialKind::ConfigKey => vec![format!("key {masked} from providers.toml")],
         CredentialKind::EnvKey => vec![format!(
             "via {}",
-            account.env_var.as_deref().unwrap_or_default()
+            credential.env_var.as_deref().unwrap_or_default()
         )],
         CredentialKind::Keyless => vec!["no key needed".into()],
         CredentialKind::SignedOut => vec!["signed out".into()],
@@ -1167,26 +1171,26 @@ pub(crate) fn account_detail(account: &CredentialStatus, now_ms: u64) -> String 
         CredentialKind::HubUnreachable => vec![HUB_UNREACHABLE.into()],
     };
     details.extend(email.as_ref().or(organization.as_ref()).cloned());
-    if account.fallback {
+    if credential.fallback {
         details.push("fallback".into());
     }
-    if account.lend_only {
+    if credential.lend_only {
         details.push(LEND_ONLY.into());
     }
-    details.extend(account.windows.iter().map(|window| {
+    details.extend(credential.windows.iter().map(|window| {
         format!(
             "{} {}% left",
             window.kind.short_label(),
             left_percent(window, now_ms)
         )
     }));
-    match account.blocked_until {
+    match credential.blocked_until {
         Some(until_ms) => details.push(format!(
             "blocked for {}",
             format_elapsed(until_ms.saturating_sub(now_ms) / MILLIS_PER_SECOND)
         )),
-        None if account.tier == CredentialTier::Spent
-            && account.kind != CredentialKind::SignedOut =>
+        None if credential.tier == CredentialTier::Spent
+            && credential.kind != CredentialKind::SignedOut =>
         {
             details.push("spent".into());
         }
@@ -1200,23 +1204,23 @@ fn left_percent(window: &QuotaWindow, now_ms: u64) -> u8 {
 }
 
 fn info_lines(
-    view: &AccountsView,
-    pool: &ProviderAccounts,
-    account: &CredentialStatus,
+    view: &CredentialsView,
+    pool: &ProviderCredentials,
+    credential: &CredentialStatus,
 ) -> Vec<Line<'static>> {
     let theme = theme::current();
     let dim = theme.status_dim;
     let mut lines = vec![Line::from(policy_line(&pool.pool))];
     lines.extend(order_line(view).map(Line::from));
     let note = |text: &str| Line::from(Span::styled(format!("{INDENT}{text}"), dim));
-    if account.kind == CredentialKind::SignedOut {
+    if credential.kind == CredentialKind::SignedOut {
         lines.push(note(SIGNED_OUT_HINT));
         return lines;
     }
-    if account.lend_only {
+    if credential.lend_only {
         lines.push(note(LEND_ONLY_HINT));
     }
-    if let Some(until_ms) = account.blocked_until {
+    if let Some(until_ms) = credential.blocked_until {
         lines.push(Line::from(Span::styled(
             format!(
                 "{INDENT}Rate limited until {}.",
@@ -1225,27 +1229,27 @@ fn info_lines(
             theme.tool_warning,
         )));
     }
-    match (account.billing, account.kind) {
+    match (credential.billing, credential.kind) {
         (_, CredentialKind::Keyless) => lines.push(note(KEYLESS_HINT)),
         (Billing::Api, _) => {
             lines.push(note(METERED_HINT));
-            lines.push(note(match account.fallback {
+            lines.push(note(match credential.fallback {
                 true => FALLBACK_HINT,
                 false => NOT_FALLBACK_HINT,
             }));
         }
-        (Billing::Subscription, _) if account.windows.is_empty() => {
+        (Billing::Subscription, _) if credential.windows.is_empty() => {
             lines.push(note(NO_READING_HINT));
         }
         (Billing::Subscription, _) => {
-            let width = account
+            let width = credential
                 .windows
                 .iter()
                 .map(|window| window.kind.label().chars().count())
                 .max()
                 .unwrap_or_default();
             lines.extend(
-                account
+                credential
                     .windows
                     .iter()
                     .map(|window| quota_line(window, width, view, &pool.pool)),
@@ -1258,7 +1262,7 @@ fn info_lines(
 fn quota_line(
     window: &QuotaWindow,
     width: usize,
-    view: &AccountsView,
+    view: &CredentialsView,
     pool: &PoolStatus,
 ) -> Line<'static> {
     let theme = theme::current();
@@ -1425,7 +1429,7 @@ pub(crate) mod tests {
     const HOUR_MS: u64 = 3_600_000;
     const DEFAULT_THRESHOLDS: &str = "5 20";
 
-    fn account(name: &str, kind: CredentialKind, billing: Billing) -> CredentialStatus {
+    fn credential(name: &str, kind: CredentialKind, billing: Billing) -> CredentialStatus {
         CredentialStatus {
             name: name.into(),
             hub_credential: None,
@@ -1449,16 +1453,16 @@ pub(crate) mod tests {
     }
 
     fn subscription(name: &str) -> CredentialStatus {
-        account(name, CredentialKind::Subscription, Billing::Subscription)
+        credential(name, CredentialKind::Subscription, Billing::Subscription)
     }
 
     fn provider(
         provider: &str,
         display: &str,
         selection: CredentialSelection,
-        accounts: Vec<CredentialStatus>,
-    ) -> ProviderAccounts {
-        ProviderAccounts {
+        credentials: Vec<CredentialStatus>,
+    ) -> ProviderCredentials {
+        ProviderCredentials {
             provider: provider.into(),
             display: display.into(),
             pool: PoolStatus {
@@ -1469,16 +1473,16 @@ pub(crate) mod tests {
                 switch_below: 5,
                 prefer_below: 20,
                 windows: None,
-                credentials: accounts,
+                credentials,
                 next: None,
             },
             current: None,
         }
     }
 
-    fn view(selection: CredentialSelection, accounts: Vec<CredentialStatus>) -> AccountsView {
-        AccountsView {
-            providers: vec![provider(PROVIDER, DISPLAY, selection, accounts)],
+    fn view(selection: CredentialSelection, credentials: Vec<CredentialStatus>) -> CredentialsView {
+        CredentialsView {
+            providers: vec![provider(PROVIDER, DISPLAY, selection, credentials)],
             order: Vec::new(),
             now_ms: NOW_MS,
             clock: ClockFormat::default(),
@@ -1486,7 +1490,7 @@ pub(crate) mod tests {
     }
 
     /// Anthropic's pool, then OpenAI's, in `order`.
-    fn two_providers(order: &[&str]) -> AccountsView {
+    fn two_providers(order: &[&str]) -> CredentialsView {
         let mut shown = pool();
         shown.providers.push(provider(
             OPENAI,
@@ -1501,15 +1505,15 @@ pub(crate) mod tests {
         shown
     }
 
-    fn to_openai(modal: &mut AccountsModal) {
+    fn to_openai(modal: &mut CredentialsModal) {
         for _ in 0..3 {
             down(modal);
         }
         assert_eq!(modal.provider(), Some(OPENAI));
     }
 
-    fn order(providers: &[&str]) -> AccountsAction {
-        AccountsAction::ProviderOrder(
+    fn order(providers: &[&str]) -> CredentialsAction {
+        CredentialsAction::ProviderOrder(
             providers
                 .iter()
                 .map(|provider| (*provider).to_owned())
@@ -1524,7 +1528,7 @@ pub(crate) mod tests {
     fn a_key_changes_the_order_across_providers(
         current: &[&str],
         bind: Bind,
-        expected: AccountsAction,
+        expected: CredentialsAction,
     ) {
         let mut modal = opened(two_providers(current));
         to_openai(&mut modal);
@@ -1537,7 +1541,7 @@ pub(crate) mod tests {
     fn an_order_change_that_cannot_apply_is_refused(bind: Bind) {
         let mut modal = opened(two_providers(&[]));
 
-        assert_eq!(press(&mut modal, bind), AccountsAction::Consumed);
+        assert_eq!(press(&mut modal, bind), CredentialsAction::Consumed);
     }
 
     #[test]
@@ -1563,13 +1567,13 @@ pub(crate) mod tests {
         assert_eq!(order_line(&pool()), None);
     }
 
-    pub(crate) fn pool() -> AccountsView {
+    pub(crate) fn pool() -> CredentialsView {
         view(
             CredentialSelection::Auto,
             vec![
                 subscription(PERSONAL),
                 subscription(WORK),
-                account(ENV, CredentialKind::EnvKey, Billing::Api),
+                credential(ENV, CredentialKind::EnvKey, Billing::Api),
             ],
         )
     }
@@ -1578,16 +1582,16 @@ pub(crate) mod tests {
         CredentialName::new(name).unwrap()
     }
 
-    fn press(modal: &mut AccountsModal, bind: Bind) -> AccountsAction {
+    fn press(modal: &mut CredentialsModal, bind: Bind) -> CredentialsAction {
         modal.handle_key(bind.to_key_event())
     }
 
-    fn down(modal: &mut AccountsModal) {
+    fn down(modal: &mut CredentialsModal) {
         modal.handle_key(KeyEvent::from(KeyCode::Down));
     }
 
-    fn opened(view: AccountsView) -> AccountsModal {
-        let mut modal = AccountsModal::new();
+    fn opened(view: CredentialsView) -> CredentialsModal {
+        let mut modal = CredentialsModal::new();
         modal.open(view);
         modal
     }
@@ -1608,7 +1612,7 @@ pub(crate) mod tests {
 
     /// Where `text` was drawn, searched from the bottom up so the footer is
     /// found before any body line that happens to share a word with it.
-    fn drawn_at(modal: &mut AccountsModal, text: &str) -> Position {
+    fn drawn_at(modal: &mut CredentialsModal, text: &str) -> Position {
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(
             SCREEN.width,
             SCREEN.height,
@@ -1652,13 +1656,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn enter_pins_the_selected_account() {
+    fn enter_pins_the_selected_credential() {
         let mut modal = opened(pool());
         down(&mut modal);
 
         assert_eq!(
             press(&mut modal, key::ENTER),
-            AccountsAction::Select {
+            CredentialsAction::Select {
                 selection: CredentialSelection::Pinned(name(WORK)),
                 retry: false,
             }
@@ -1666,20 +1670,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn enter_on_a_signed_out_account_signs_in_to_it() {
+    fn enter_on_a_signed_out_credential_signs_in_to_it() {
         let mut modal = opened(view(
             CredentialSelection::Auto,
-            vec![account(PERSONAL, CredentialKind::SignedOut, Billing::Api)],
+            vec![credential(
+                PERSONAL,
+                CredentialKind::SignedOut,
+                Billing::Api,
+            )],
         ));
 
         assert_eq!(
             press(&mut modal, key::ENTER),
-            AccountsAction::SignIn(Some(name(PERSONAL)))
+            CredentialsAction::SignIn(Some(name(PERSONAL)))
         );
     }
 
     #[test]
-    fn the_list_opens_on_the_pinned_account() {
+    fn the_list_opens_on_the_pinned_credential() {
         let modal = opened(view(
             CredentialSelection::Pinned(name(WORK)),
             vec![subscription(PERSONAL), subscription(WORK)],
@@ -1688,11 +1696,11 @@ pub(crate) mod tests {
         assert_eq!(modal.selected_name(), Some(WORK));
     }
 
-    #[test_case(AUTO_KEY, AccountsAction::Select { selection: CredentialSelection::Auto, retry: false } ; "a_turns_auto_on")]
-    #[test_case(ADD_KEY, AccountsAction::SignIn(None) ; "n_adds_an_account")]
-    #[test_case(key::REFRESH, AccountsAction::Refresh ; "ctrl_r_refreshes")]
-    #[test_case(MOVE_DOWN_KEY, AccountsAction::Move { name: name(PERSONAL), offset: 1 } ; "ctrl_down_moves_later")]
-    fn a_key_asks_for_its_change(bind: Bind, expected: AccountsAction) {
+    #[test_case(AUTO_KEY, CredentialsAction::Select { selection: CredentialSelection::Auto, retry: false } ; "a_turns_auto_on")]
+    #[test_case(ADD_KEY, CredentialsAction::SignIn(None) ; "n_adds_a_credential")]
+    #[test_case(key::REFRESH, CredentialsAction::Refresh ; "ctrl_r_refreshes")]
+    #[test_case(MOVE_DOWN_KEY, CredentialsAction::Move { name: name(PERSONAL), offset: 1 } ; "ctrl_down_moves_later")]
+    fn a_key_asks_for_its_change(bind: Bind, expected: CredentialsAction) {
         let mut modal = opened(pool());
 
         assert_eq!(press(&mut modal, bind), expected);
@@ -1708,11 +1716,11 @@ pub(crate) mod tests {
 
         assert_eq!(
             press(&mut modal, STRATEGY_KEY),
-            AccountsAction::Strategy(next)
+            CredentialsAction::Strategy(next)
         );
     }
 
-    fn typed_thresholds(text: &str) -> (AccountsModal, AccountsAction) {
+    fn typed_thresholds(text: &str) -> (CredentialsModal, CredentialsAction) {
         let mut modal = opened(pool());
         press(&mut modal, THRESHOLDS_KEY);
         for _ in DEFAULT_THRESHOLDS.chars() {
@@ -1727,7 +1735,10 @@ pub(crate) mod tests {
     fn t_opens_the_thresholds_on_their_current_values() {
         let mut modal = opened(pool());
 
-        assert_eq!(press(&mut modal, THRESHOLDS_KEY), AccountsAction::Consumed);
+        assert_eq!(
+            press(&mut modal, THRESHOLDS_KEY),
+            CredentialsAction::Consumed
+        );
         assert!(modal.text_input_active());
         assert_eq!(modal.picker.search_text(), DEFAULT_THRESHOLDS);
         assert!(
@@ -1746,7 +1757,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             action,
-            AccountsAction::Thresholds {
+            CredentialsAction::Thresholds {
                 switch_below,
                 prefer_below,
             }
@@ -1758,7 +1769,7 @@ pub(crate) mod tests {
     fn unchanged_thresholds_save_nothing() {
         let (modal, action) = typed_thresholds(DEFAULT_THRESHOLDS);
 
-        assert_eq!(action, AccountsAction::Consumed);
+        assert_eq!(action, CredentialsAction::Consumed);
         assert!(!modal.text_input_active());
     }
 
@@ -1769,7 +1780,7 @@ pub(crate) mod tests {
     fn bad_thresholds_are_refused_in_place(text: &str, expected: String) {
         let (modal, action) = typed_thresholds(text);
 
-        assert_eq!(action, AccountsAction::Consumed);
+        assert_eq!(action, CredentialsAction::Consumed);
         assert!(modal.text_input_active());
         assert_eq!(modal.picker.error_text(), Some(expected.as_str()));
     }
@@ -1780,7 +1791,7 @@ pub(crate) mod tests {
         press(&mut modal, THRESHOLDS_KEY);
         modal.handle_text("0", false);
 
-        assert_eq!(press(&mut modal, key::ESC), AccountsAction::Consumed);
+        assert_eq!(press(&mut modal, key::ESC), CredentialsAction::Consumed);
         assert!(!modal.text_input_active());
         assert_eq!(modal.selected_name(), Some(PERSONAL));
     }
@@ -1789,10 +1800,10 @@ pub(crate) mod tests {
     fn removal_takes_a_second_press() {
         let mut modal = opened(pool());
 
-        assert_eq!(press(&mut modal, REMOVE_KEY), AccountsAction::Consumed);
+        assert_eq!(press(&mut modal, REMOVE_KEY), CredentialsAction::Consumed);
         assert_eq!(
             press(&mut modal, REMOVE_KEY),
-            AccountsAction::Remove(name(PERSONAL))
+            CredentialsAction::Remove(name(PERSONAL))
         );
     }
 
@@ -1804,18 +1815,18 @@ pub(crate) mod tests {
         down(&mut modal);
         modal.handle_key(KeyEvent::from(KeyCode::Up));
 
-        assert_eq!(press(&mut modal, REMOVE_KEY), AccountsAction::Consumed);
+        assert_eq!(press(&mut modal, REMOVE_KEY), CredentialsAction::Consumed);
     }
 
     #[test_case(REMOVE_KEY ; "remove")]
     #[test_case(RENAME_KEY ; "rename")]
     #[test_case(MOVE_UP_KEY ; "move")]
-    fn an_account_from_the_environment_is_left_alone(bind: Bind) {
+    fn a_credential_from_the_environment_is_left_alone(bind: Bind) {
         let mut modal = opened(pool());
         down(&mut modal);
         down(&mut modal);
 
-        assert_eq!(press(&mut modal, bind), AccountsAction::Consumed);
+        assert_eq!(press(&mut modal, bind), CredentialsAction::Consumed);
         assert!(!modal.text_input_active());
     }
 
@@ -1831,7 +1842,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             press(&mut modal, key::ENTER),
-            AccountsAction::Rename {
+            CredentialsAction::Rename {
                 from: name(PERSONAL),
                 to: name(WORK),
             }
@@ -1890,7 +1901,7 @@ pub(crate) mod tests {
         alternatives: Vec<CredentialAlternative>,
         expected: &[&str],
     ) {
-        let mut modal = AccountsModal::new();
+        let mut modal = CredentialsModal::new();
         modal.show_exhaustion(pool(), exhaustion(mode, alternatives));
 
         assert_eq!(modal.card_labels(), expected);
@@ -1898,7 +1909,7 @@ pub(crate) mod tests {
 
     #[test]
     fn choosing_a_card_switch_retries_at_once() {
-        let mut modal = AccountsModal::new();
+        let mut modal = CredentialsModal::new();
         modal.show_exhaustion(
             pool(),
             exhaustion(
@@ -1909,7 +1920,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             press(&mut modal, key::ENTER),
-            AccountsAction::Select {
+            CredentialsAction::Select {
                 selection: CredentialSelection::Pinned(name(WORK)),
                 retry: true,
             }
@@ -1920,10 +1931,10 @@ pub(crate) mod tests {
     #[test]
     fn a_card_put_away_stays_down_until_a_request_goes_through() {
         let spent = || exhaustion(SelectionMode::Pinned, Vec::new());
-        let mut modal = AccountsModal::new();
+        let mut modal = CredentialsModal::new();
         modal.show_exhaustion(pool(), spent());
 
-        assert_eq!(press(&mut modal, key::ESC), AccountsAction::Closed);
+        assert_eq!(press(&mut modal, key::ESC), CredentialsAction::Closed);
         modal.show_exhaustion(pool(), spent());
         assert!(!modal.is_open());
 
@@ -1933,17 +1944,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn browsing_from_the_card_lists_the_accounts() {
-        let mut modal = AccountsModal::new();
+    fn browsing_from_the_card_lists_the_credentials() {
+        let mut modal = CredentialsModal::new();
         modal.show_exhaustion(pool(), exhaustion(SelectionMode::Auto, Vec::new()));
         modal.handle_key(KeyEvent::from(KeyCode::Down));
 
-        assert_eq!(press(&mut modal, key::ENTER), AccountsAction::Browse);
+        assert_eq!(press(&mut modal, key::ENTER), CredentialsAction::Browse);
         assert!(modal.is_open());
         assert_eq!(modal.selected_name(), Some(PERSONAL));
     }
 
-    #[test_case(None, "One account: every request goes to it. n adds another." ; "a_single_account")]
+    #[test_case(None, "One account: every request goes to it. n adds another." ; "a_single_credential")]
     #[test_case(Some(SwitchStrategy::Paced), "Auto, paced: uses the one furthest ahead of its quota, moves below 5% left, or below 20% once the prompt cache is cold." ; "paced")]
     #[test_case(Some(SwitchStrategy::Drain), "Auto, drain: uses the one whose quota resets soonest, moves below 5% left, or below 20% once the prompt cache is cold." ; "drain")]
     fn the_policy_line_says_how_requests_are_routed(
@@ -1982,23 +1993,23 @@ pub(crate) mod tests {
 
     #[test]
     fn the_detail_names_the_quota_left_and_a_block() {
-        let mut account = subscription(PERSONAL);
-        account.identity.plan = Some("Max".into());
-        account.identity.email = Some("me@example.com".into());
-        account.windows = vec![QuotaWindow::new(WindowKind::FiveHour, 59.0, None)];
-        account.blocked_until = Some(NOW_MS + 2 * HOUR_MS);
+        let mut credential = subscription(PERSONAL);
+        credential.identity.plan = Some("Max".into());
+        credential.identity.email = Some("me@example.com".into());
+        credential.windows = vec![QuotaWindow::new(WindowKind::FiveHour, 59.0, None)];
+        credential.blocked_until = Some(NOW_MS + 2 * HOUR_MS);
 
         assert_eq!(
-            account_detail(&account, NOW_MS),
+            credential_detail(&credential, NOW_MS),
             "Max · me@example.com · 5h 41% left · blocked for 2h00m"
         );
     }
 
     #[test]
-    fn the_detail_says_an_account_is_lend_only() {
-        let mut account = subscription(PERSONAL);
-        account.lend_only = true;
+    fn the_detail_says_a_credential_is_lend_only() {
+        let mut credential = subscription(PERSONAL);
+        credential.lend_only = true;
 
-        assert!(account_detail(&account, NOW_MS).ends_with(LEND_ONLY));
+        assert!(credential_detail(&credential, NOW_MS).ends_with(LEND_ONLY));
     }
 }

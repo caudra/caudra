@@ -3,8 +3,8 @@
 //! the conversation. A front end maps a [`SessionNotice`] onto its own rows and keeps only the
 //! side effects of the event to itself.
 
-pub mod accounts;
 pub mod autopilot;
+pub mod credentials;
 mod format;
 pub mod goal;
 mod injected;
@@ -126,7 +126,7 @@ pub fn session_notice(event: &AgentEvent, now_ms: u64) -> Option<SessionNotice> 
         AgentEvent::Autopilot(event) => autopilot::autopilot_notice(event),
         AgentEvent::AccountRouted { .. }
         | AgentEvent::ModelRerouted(_)
-        | AgentEvent::AccountExhausted(_) => accounts::account_notice(event, now_ms),
+        | AgentEvent::AccountExhausted(_) => credentials::credential_notice(event, now_ms),
         event => goal::goal_notice(event),
     }
 }
