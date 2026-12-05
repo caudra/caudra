@@ -299,6 +299,19 @@ impl Removals {
             .any(|claimed| overlaps(root, &claimed.resolved))
     }
 
+    /// Claims `root` once no request reads or writes it any more.
+    #[cfg(test)]
+    pub(crate) async fn claim_once_unused(self: &Arc<Self>, root: &Path) -> Removing {
+        loop {
+            let mut woken = pin!(self.ended.notified());
+            woken.as_mut().enable();
+            if let Some(removing) = self.claim(root) {
+                return removing;
+            }
+            woken.await;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn wait_for_writer(&self, root: &Path) {
         let root = judged(root);
