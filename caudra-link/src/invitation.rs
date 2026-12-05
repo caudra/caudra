@@ -142,44 +142,67 @@ impl Invitation {
     }
 }
 
-pub struct Invitations {
-    entries: HashMap<Locator, Entry>,
+/// The invitations a hub issued and no node redeemed yet, each with what
+/// it grants the node that redeems it.
+pub struct Invitations<G = ()> {
+    entries: HashMap<Locator, Entry<G>>,
 }
-struct Entry {
+struct Entry<G> {
     psk: [u8; 32],
     expires: Instant,
+    grant: G,
 }
 
-impl Default for Invitations {
+impl<G> Default for Invitations<G> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Invitations {
+impl<G: Default> Invitations<G> {
+    /// Admits `invitation` for [`INVITATION_TTL`] from `now`, granting what
+    /// `G` grants by default.
+    pub fn insert(&mut self, invitation: &Invitation, now: Instant) -> Result<()> {
+        self.grant(invitation, now, INVITATION_TTL, G::default())
+    }
+}
+
+impl<G> Invitations<G> {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
         }
     }
 
-    pub fn insert(&mut self, invitation: &Invitation, now: Instant) -> Result<()> {
+    /// Admits `invitation` for `ttl` from `now`, and hands `grant` to the
+    /// redemption that spends it.
+    pub fn grant(
+        &mut self,
+        invitation: &Invitation,
+        now: Instant,
+        ttl: Duration,
+        grant: G,
+    ) -> Result<()> {
         self.entries.retain(|_, entry| entry.expires > now);
         self.entries.insert(
             invitation.locator.clone(),
             Entry {
                 psk: invitation.psk()?,
-                expires: now + INVITATION_TTL,
+                expires: now + ttl,
+                grant,
             },
         );
         Ok(())
     }
 
     pub fn lookup(&self, locator: &Locator, now: Instant) -> Result<[u8; 32]> {
+        self.live(locator, now).map(|entry| entry.psk)
+    }
+
+    fn live(&self, locator: &Locator, now: Instant) -> Result<&Entry<G>> {
         self.entries
             .get(locator)
             .filter(|entry| entry.expires > now)
-            .map(|entry| entry.psk)
             .ok_or(LinkError::Authentication)
     }
 
@@ -187,11 +210,52 @@ impl Invitations {
         &mut self,
         locator: &Locator,
         now: Instant,
-        persist: impl FnOnce() -> Result<T>,
+        persist: impl FnOnce(&G) -> Result<T>,
     ) -> Result<T> {
-        self.lookup(locator, now)?;
-        let result = persist()?;
+        let result = persist(&self.live(locator, now)?.grant)?;
         self.entries.remove(locator);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use url::Url;
+
+    use super::{Invitation, Invitations};
+    use crate::NodeIdentity;
+
+    const ADDRESS: &str = "ws://192.168.1.2/link";
+    const GRANT: &str = "granted";
+    const TTL: Duration = Duration::from_secs(1);
+
+    fn invitation() -> Invitation {
+        let hub = NodeIdentity::generate().unwrap().public().fingerprint();
+        Invitation::generate(Url::parse(ADDRESS).unwrap(), hub).unwrap()
+    }
+
+    #[test]
+    fn a_redemption_gets_the_grant_once_within_the_ttl() {
+        let (invitation, now) = (invitation(), Instant::now());
+        let mut invitations = Invitations::new();
+        invitations.grant(&invitation, now, TTL, GRANT).unwrap();
+
+        let redeemed = invitations.redeem(&invitation.locator, now, |grant| Ok(*grant));
+        let again = invitations.redeem(&invitation.locator, now, |grant| Ok(*grant));
+
+        assert_eq!(redeemed.unwrap(), GRANT);
+        assert!(again.is_err());
+    }
+
+    #[test]
+    fn an_invitation_expires_after_its_ttl() {
+        let (invitation, now) = (invitation(), Instant::now());
+        let mut invitations = Invitations::new();
+        invitations.grant(&invitation, now, TTL, GRANT).unwrap();
+
+        assert!(invitations.lookup(&invitation.locator, now).is_ok());
+        assert!(invitations.lookup(&invitation.locator, now + TTL).is_err());
     }
 }

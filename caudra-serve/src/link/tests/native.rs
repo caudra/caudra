@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{Control, Counter, Hello, Holder, Message, ProcessKind};
 use caudra_link::identity::random_id;
+use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
     Channel, ChannelKind, CloseCode, HubTrust, Invitation, Link, LinkError, LinkOptions,
@@ -36,7 +37,7 @@ use super::{Agent, CWD, FIRST_EPOCH, MODEL, NoSessions, WAIT, WEBSOCKET_SCHEME, 
 use crate::acp_socket::{NativeJoin, NativeServing};
 use crate::link::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link};
 use crate::link::moves::Moves;
-use crate::link::registry::node_id;
+use crate::link::registry::{Grant, node_id};
 use crate::link::{LINK_PATH, hello, now_ms};
 use crate::node::{AcpClient, Node};
 use crate::sessions::tests::Message as StoredMessage;
@@ -157,7 +158,10 @@ impl NativeLink {
         let identity = NodeIdentity::load_or_create(&node_root).unwrap();
         let pins = HubTrust::open(&node_root).unwrap();
         let address = Url::parse(&format!("{WEBSOCKET_SCHEME}{HUB_ADDRESS}{LINK_PATH}")).unwrap();
-        let invited = hub.invite(&[address]).await.unwrap();
+        let invited = hub
+            .invite(&[address], INVITATION_TTL, Grant::default())
+            .await
+            .unwrap();
         let invitation = Invitation::parse(&invited.urls[0]).unwrap();
         let (node_frames, hub_frames) = memory_pair();
         let (node_session, hub_session) = futures_util::try_join!(

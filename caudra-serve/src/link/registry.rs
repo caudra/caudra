@@ -64,6 +64,30 @@ pub(crate) struct NodeRecord {
     /// while it lets this hub manage it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenure: Option<Locator>,
+    /// The invitation the node last paired with, `None` for a node paired
+    /// before the hub noted it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitation_id: Option<String>,
+}
+
+/// What the invitation a node pairs with grants it: by default every
+/// scope, under the name the node gives itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Grant {
+    pub invitation_id: Option<String>,
+    pub scopes: BTreeSet<Scope>,
+    /// What the hub lists the node as, over the name the node gives itself.
+    pub label: Option<String>,
+}
+
+impl Default for Grant {
+    fn default() -> Self {
+        Self {
+            invitation_id: None,
+            scopes: Scope::all(),
+            label: None,
+        }
+    }
 }
 
 impl NodeRecord {
@@ -158,14 +182,16 @@ impl NodeRegistry {
         Ok(self.read()?.nodes)
     }
 
-    /// Trusts the node `identity` proved at pairing, once saved, and answers
-    /// its record. A node paired before keeps its record; a revoked one
-    /// stays revoked; a removed one starts a new record, once the hub took
-    /// back what it lent it, and fails `Busy` until then.
+    /// Trusts the node `identity` proved at pairing with `grant`, once
+    /// saved, and answers its record. A node paired before keeps its record
+    /// and notes the invitation; a revoked one stays revoked; a removed one
+    /// starts a new record, once the hub took back what it lent it, and
+    /// fails `Busy` until then.
     pub(crate) fn trust(
         &self,
         identity: &PublicIdentity,
         now_ms: u64,
+        grant: &Grant,
     ) -> Result<NodeRecord, LinkError> {
         identity.verify()?;
         self.save_revocations(now_ms)?;
@@ -184,20 +210,24 @@ impl NodeRegistry {
             if let Some(known) = nodes.iter_mut().find(|node| node.id == id) {
                 known.trusts(identity, now_ms)?;
                 known.last_seen = now_ms;
+                if grant.invitation_id.is_some() {
+                    known.invitation_id.clone_from(&grant.invitation_id);
+                }
                 return Ok(known.clone());
             }
             let record = NodeRecord {
                 id: id.clone(),
-                label: None,
+                label: grant.label.clone(),
                 identity: identity.clone(),
                 credential_sha256: identity.credential_sha256(),
-                scopes: Scope::all(),
+                scopes: grant.scopes.clone(),
                 created_at: now_ms,
                 last_seen: now_ms,
                 expires_at: None,
                 revoked_at: None,
                 management: Management::Operational,
                 tenure: None,
+                invitation_id: grant.invitation_id.clone(),
             };
             nodes.push(record.clone());
             Ok(record)
@@ -541,6 +571,8 @@ mod tests {
     const LABEL: &str = "Build box";
     const SELF_NAMED: &str = "gpu-01";
     const OTHER_NAME: &str = "gpu-02";
+    const FIRST_INVITATION: &str = "first-invitation";
+    const SECOND_INVITATION: &str = "second-invitation";
     const PRIVATE_MODE: u32 = 0o700;
     const V1_SCOPES: &[&str] = &["sessions", "workbench", "terminal", "browser", "tui"];
     const V2_SCOPES: &[&str] = &[
@@ -577,12 +609,40 @@ mod tests {
         let (directory, registry) = registry();
         let node = identity();
 
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
         let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
 
         assert_eq!(record.id, node_id(&node));
         assert_eq!(record.credential_sha256, node.credential_sha256());
         assert_eq!(reopened.authorize(&node, LATER).unwrap(), record);
+    }
+
+    /// A new node takes what its invitation grants, which a reopened
+    /// registry still holds; pairing again only notes the new invitation.
+    #[test]
+    fn an_invitations_grant_holds_across_reopening() {
+        let (directory, registry) = registry();
+        let node = identity();
+        let grant = Grant {
+            invitation_id: Some(FIRST_INVITATION.to_owned()),
+            scopes: NARROWED.iter().copied().collect(),
+            label: Some(LABEL.to_owned()),
+        };
+        let again = Grant {
+            invitation_id: Some(SECOND_INVITATION.to_owned()),
+            ..Grant::default()
+        };
+
+        registry.trust(&node, PAIRED_AT, &grant).unwrap();
+        let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
+        let first = reopened.authorize(&node, LATER).unwrap();
+        let repaired = reopened.trust(&node, LATER, &again).unwrap();
+
+        assert_eq!(first.invitation_id.as_deref(), Some(FIRST_INVITATION));
+        assert_eq!(first.scopes, grant.scopes);
+        assert_eq!(first.label(), LABEL);
+        assert_eq!(repaired.invitation_id.as_deref(), Some(SECOND_INVITATION));
+        assert_eq!(repaired.scopes, grant.scopes);
     }
 
     #[test]
@@ -599,11 +659,11 @@ mod tests {
     fn revoked_node_never_links_again(pair_again: bool) {
         let (_directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
 
         assert!(registry.revoke(&record.id, LATER).unwrap());
         let refused = if pair_again {
-            registry.trust(&node, LATER).unwrap_err()
+            registry.trust(&node, LATER, &Grant::default()).unwrap_err()
         } else {
             registry.authorize(&node, LATER).unwrap_err()
         };
@@ -617,7 +677,7 @@ mod tests {
     fn a_removed_node_is_told_so_until_a_new_invitation_pairs_it_afresh() {
         let (_directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
         registry
             .change(
                 &record.id,
@@ -633,7 +693,7 @@ mod tests {
         registry.taken_back(&record.id).unwrap();
         let refused = registry.authorize(&node, LATER).unwrap_err();
         let listed = registry.list().unwrap();
-        let paired = registry.trust(&node, LATER).unwrap();
+        let paired = registry.trust(&node, LATER, &Grant::default()).unwrap();
 
         assert_eq!(removed, Removal::Removed);
         assert_eq!(refused.close_code(), CloseCode::Removed);
@@ -666,7 +726,7 @@ mod tests {
     fn a_revocation_racing_a_removal_bans_the_key_for_good(removal_inside: bool) {
         let (directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
         let held = Arc::new(Barrier::new(2));
         let checked = Arc::new(Barrier::new(2));
         if removal_inside {
@@ -711,7 +771,10 @@ mod tests {
         assert!(reopened.list().unwrap().is_empty());
         assert!(reopened.revoked(&record.id));
         assert_eq!(
-            reopened.trust(&node, LATER).unwrap_err().close_code(),
+            reopened
+                .trust(&node, LATER, &Grant::default())
+                .unwrap_err()
+                .close_code(),
             CloseCode::Revoked
         );
         assert_eq!(
@@ -731,12 +794,12 @@ mod tests {
     fn a_removed_node_pairs_again_only_once_its_lends_were_taken_back() {
         let (directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
 
         let removal = registry.remove(&record.id, LATER).unwrap();
         let reopened = NodeRegistry::open(&directory.path().canonicalize().unwrap()).unwrap();
         let pending = reopened.taking_back().unwrap();
-        let refused = reopened.trust(&node, LATER).unwrap_err();
+        let refused = reopened.trust(&node, LATER, &Grant::default()).unwrap_err();
         let again = reopened.remove(&record.id, LATER).unwrap();
         reopened.taken_back(&record.id).unwrap();
 
@@ -752,7 +815,13 @@ mod tests {
             reopened.remove(&record.id, LATER).unwrap(),
             Removal::Unknown
         );
-        assert_eq!(reopened.trust(&node, LATER).unwrap().created_at, LATER);
+        assert_eq!(
+            reopened
+                .trust(&node, LATER, &Grant::default())
+                .unwrap()
+                .created_at,
+            LATER
+        );
     }
 
     #[test_case(true ; "revoked")]
@@ -760,7 +829,7 @@ mod tests {
     fn removing_never_clears_a_revocation_nor_finds_a_stranger(revoked: bool) {
         let (_directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
         let id = if revoked {
             registry.revoke(&record.id, LATER).unwrap();
             record.id
@@ -793,7 +862,7 @@ mod tests {
     fn relabelled_node_keeps_its_new_label() {
         let (_directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
 
         registry.change(&record.id, Some(LABEL), None).unwrap();
 
@@ -805,7 +874,7 @@ mod tests {
     fn a_node_is_named_once_by_itself(names: &[&str], expected: &str) {
         let (_directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
 
         for name in names {
             registry
@@ -820,7 +889,7 @@ mod tests {
     fn a_rename_wins_over_the_name_a_node_gives_itself() {
         let (_directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
 
         registry
             .told(&record.id, Some(SELF_NAMED), Management::Operational, None)
@@ -844,7 +913,9 @@ mod tests {
         granted: &[Scope],
     ) {
         let (_directory, registry) = registry();
-        registry.trust(&identity(), PAIRED_AT).unwrap();
+        registry
+            .trust(&identity(), PAIRED_AT, &Grant::default())
+            .unwrap();
         let snapshot = registry.load().unwrap();
         let mut stored: Value = serde_json::from_slice(snapshot.data.as_deref().unwrap()).unwrap();
         stored[VERSION_FIELD] = Value::from(version);
@@ -874,7 +945,7 @@ mod tests {
     fn a_node_keeps_the_scopes_it_was_granted() {
         let (directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
         let granted = BTreeSet::from([Scope::Sessions, Scope::Mail]);
 
         let changed = registry
@@ -893,7 +964,7 @@ mod tests {
     fn a_node_keeps_the_management_it_last_told(management: Management) {
         let (directory, registry) = registry();
         let node = identity();
-        let record = registry.trust(&node, PAIRED_AT).unwrap();
+        let record = registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
 
         registry
             .told(&record.id, None, Management::Managing, None)
@@ -910,7 +981,9 @@ mod tests {
     #[test]
     fn revoking_a_node_takes_its_management_for_good() {
         let (_directory, registry) = registry();
-        let record = registry.trust(&identity(), PAIRED_AT).unwrap();
+        let record = registry
+            .trust(&identity(), PAIRED_AT, &Grant::default())
+            .unwrap();
         registry
             .told(&record.id, None, Management::Managing, None)
             .unwrap();
@@ -935,7 +1008,7 @@ mod tests {
     fn other_keys_under_a_paired_fingerprint_are_refused() {
         let (_directory, registry) = registry();
         let node = identity();
-        registry.trust(&node, PAIRED_AT).unwrap();
+        registry.trust(&node, PAIRED_AT, &Grant::default()).unwrap();
         let impostor = PublicIdentity {
             x25519_public: identity().x25519_public,
             ..node
