@@ -24,6 +24,7 @@ use crate::{StateClass, StateDir};
 /// estimate. Fewer leave the estimate uncalibrated rather than guessed.
 pub const MIN_BASELINE_PAIRS: u64 = 20;
 const STARTED_AT_FIELD: &str = "cache_warm_episodes.started_at";
+const MILLIS_PER_SECOND: i64 = 1000;
 const ENDED_AT_FIELD: &str = "cache_warm_episodes.ended_at";
 const GAP_FIELD: &str = "cache_warm_episodes.gap_ms";
 const COUNT_FIELD: &str = "cache_warm_episodes.count";
@@ -240,7 +241,7 @@ pub struct HitSamples {
 }
 
 /// One kind and mode's totals.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct WarmingTotals {
     pub episodes: u64,
     pub warms: u64,
@@ -370,13 +371,32 @@ impl CacheWarmLedger {
 
     /// Totals per kind and mode, for one session or for every episode.
     pub fn summary(&self, session_id: Option<&str>) -> Result<WarmingSummary, SessionError> {
+        self.summary_in(session_id, None, None, None)
+    }
+
+    /// Bounds are epoch seconds; episodes are stored in milliseconds.
+    pub fn summary_in(
+        &self,
+        session_id: Option<&str>,
+        from: Option<i64>,
+        to: Option<i64>,
+        cwd: Option<&str>,
+    ) -> Result<WarmingSummary, SessionError> {
+        if from.is_some_and(|s| s > i64::MAX / MILLIS_PER_SECOND) {
+            return Ok(WarmingSummary::new());
+        }
+        let lower = from.map(|s| s.saturating_mul(MILLIS_PER_SECOND));
+        let upper = to
+            .filter(|s| *s <= i64::MAX / MILLIS_PER_SECOND)
+            .map(|s| s.saturating_mul(MILLIS_PER_SECOND));
         let mut statement = self.database.connection().prepare(
             "SELECT kind, mode, outcome, provider, model, boundary, count(*), sum(warms), \
              sum(warm_cost), sum(saved_cost) FROM cache_warm_episodes \
-             WHERE ?1 IS NULL OR session_id = ?1 \
+             WHERE (?1 IS NULL OR session_id = ?1) AND (?2 IS NULL OR started_at >= ?2) \
+             AND (?3 IS NULL OR started_at < ?3) AND (?4 IS NULL OR cwd = ?4) \
              GROUP BY kind, mode, outcome, provider, model, boundary",
         )?;
-        let mut rows = statement.query(params![session_id])?;
+        let mut rows = statement.query(params![session_id, lower, upper, cwd])?;
         let mut summary = WarmingSummary::new();
         while let Some(row) = rows.next()? {
             let (Some(kind), Some(outcome)) = (
@@ -420,7 +440,12 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        Boundary, CacheWarmEpisode, CacheWarmLedger, EpisodeKind, EpisodeOutcome, HitSamples,
+        MIN_BASELINE_PAIRS, WarmingSummary, WarmingTotals,
+    };
+    use crate::StateDir;
+    use crate::sessions::SessionError;
 
     const SESSION: &str = "session-a";
     const OTHER_SESSION: &str = "session-b";
@@ -440,6 +465,36 @@ mod tests {
         "a shadow saving without enough baseline pairs stays out of the estimate";
     const SESSION_FILTER: &str = "a session summary counts only that session's episodes";
     const BASELINE_ACCUMULATES: &str = "samples add to the baseline instead of replacing it";
+
+    #[test_case(Some(CWD), 2 ; "only_this_project")]
+    #[test_case(None, 3 ; "every_project")]
+    fn summary_in_filters_started_milliseconds_and_cwd(
+        cwd: Option<&str>,
+        expected: u64,
+    ) -> Result<(), SessionError> {
+        let (_temp, ledger) = ledger();
+        let mut ep = episode(SESSION, EpisodeKind::Real, EpisodeOutcome::Saved);
+        for (start, project) in [
+            (999, CWD),
+            (1000, CWD),
+            (1999, CWD),
+            (2000, CWD),
+            (1500, OTHER_SESSION),
+        ] {
+            ep.started_at = start;
+            ep.cwd = project.into();
+            ledger.record_episode(&ep)?;
+        }
+        assert_eq!(
+            totals(
+                &ledger.summary_in(None, Some(1), Some(2), cwd)?,
+                EpisodeKind::Real
+            )
+            .episodes,
+            expected
+        );
+        Ok(())
+    }
 
     fn ledger() -> (TempDir, CacheWarmLedger) {
         let temp = TempDir::new().unwrap();

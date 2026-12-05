@@ -12,12 +12,13 @@
 //! most the last turn's accounting.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use serde::Serialize;
+use jiff::{Span, Timestamp};
+use serde::{Deserialize, Serialize};
 
+use crate::id::SessionId;
 use crate::sessions::{
     LedgerEntry, SessionDatabase, SessionError, StoredTokenUsage, UsageBucket, cache_hit_rate,
 };
@@ -25,6 +26,249 @@ use crate::{StateClass, StateDir, now_epoch};
 
 pub const BUCKET_SECONDS: u64 = 60 * 60;
 const MONTH_FORMAT: &str = "%Y-%m";
+const MAX_KEYS: usize = 50;
+
+#[derive(Debug, Default, Clone)]
+pub struct UsageFilters {
+    pub provider: Option<String>,
+    pub credential: Option<(String, String)>,
+    pub model: Option<(String, String)>,
+    pub cwd: Option<String>,
+    pub purpose: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageQuery {
+    pub from: Option<i64>,
+    pub to: i64,
+    pub filters: UsageFilters,
+}
+
+impl UsageFilters {
+    pub(crate) fn sql_values(&self) -> [Option<&str>; 7] {
+        [
+            self.provider.as_deref(),
+            self.cwd.as_deref(),
+            self.purpose.as_deref(),
+            self.credential.as_ref().map(|(p, _)| p.as_str()),
+            self.credential.as_ref().map(|(_, c)| c.as_str()),
+            self.model.as_ref().map(|(p, _)| p.as_str()),
+            self.model.as_ref().map(|(_, m)| m.as_str()),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Hour,
+    #[default]
+    Day,
+    Week,
+    Month,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Split {
+    Provider,
+    Credential,
+    #[default]
+    Model,
+    Project,
+    Purpose,
+    TokenType,
+}
+
+impl Split {
+    fn label(&self, bucket: &UsageBucket) -> Option<String> {
+        Some(match self {
+            Self::Provider => bucket.provider.clone(),
+            Self::Credential if !bucket.credential.is_empty() => {
+                format!("{}/{}", bucket.provider, bucket.credential)
+            }
+            Self::Model => format!("{}/{}", bucket.provider, bucket.model),
+            Self::Project => bucket.cwd.clone(),
+            Self::Purpose => bucket.purpose.clone(),
+            Self::TokenType | Self::Credential => return None,
+        })
+    }
+}
+
+impl Step {
+    fn start(&self, second: i64, tz: &TimeZone) -> Result<i64, jiff::Error> {
+        let local = Timestamp::from_second(second)?.to_zoned(tz.clone());
+        let date = local.date();
+        let start = match self {
+            Self::Hour => local.with().minute(0).second(0).build()?,
+            Self::Day => local.start_of_day()?,
+            Self::Week => date
+                .checked_sub(Span::new().days(date.weekday().to_monday_zero_offset()))?
+                .to_zoned(tz.clone())?
+                .start_of_day()?,
+            Self::Month => date.first_of_month().to_zoned(tz.clone())?.start_of_day()?,
+        };
+        Ok(start.timestamp().as_second())
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct UsageTotals {
+    pub input: u64,
+    pub output: u64,
+    pub cache_creation: u64,
+    pub cache_read: u64,
+    pub cost: f64,
+    pub subscription_cost: f64,
+    pub ephemeral_cost: f64,
+    pub priced_turns: u64,
+    pub unpriced_turns: u64,
+}
+
+impl UsageTotals {
+    fn of(buckets: &[UsageBucket]) -> Self {
+        let mut totals = Self::default();
+        for b in buckets {
+            totals.input += b.input;
+            totals.output += b.output;
+            totals.cache_creation += b.cache_creation;
+            totals.cache_read += b.cache_read;
+            if b.subscription {
+                totals.subscription_cost += b.cost;
+            } else {
+                totals.cost += b.cost;
+            }
+            if b.ephemeral {
+                totals.ephemeral_cost += b.cost;
+            }
+            totals.priced_turns += b.priced_turns;
+            totals.unpriced_turns += b.unpriced_turns;
+        }
+        totals
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Breakdown {
+    pub rows: Vec<UsageSlice>,
+    pub other: Option<UsageSlice>,
+}
+
+impl Breakdown {
+    fn capped(mut rows: Vec<UsageSlice>) -> Self {
+        let other = (rows.len() > MAX_KEYS).then(|| {
+            let mut other = UsageSlice::default();
+            for row in rows.drain(MAX_KEYS..) {
+                other.input += row.input;
+                other.output += row.output;
+                other.cache_creation += row.cache_creation;
+                other.cache_read += row.cache_read;
+                other.cost += row.cost;
+                other.subscription_cost += row.subscription_cost;
+                other.tokens += row.tokens;
+                other.turns += row.turns;
+            }
+            other
+        });
+        Self { rows, other }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Breakdowns {
+    pub provider: Breakdown,
+    pub credential: Breakdown,
+    pub model: Breakdown,
+    pub project: Breakdown,
+    pub purpose: Breakdown,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Part {
+    pub cost: f64,
+    pub subscription_cost: f64,
+    pub tokens: u64,
+    pub turns: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SeriesPoint {
+    pub start: i64,
+    pub parts: BTreeMap<String, Part>,
+    pub other: Option<Part>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Series {
+    pub step: Step,
+    pub split: Split,
+    pub points: Vec<SeriesPoint>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageReport {
+    pub since: Option<i64>,
+    pub totals: UsageTotals,
+    pub previous: Option<UsageTotals>,
+    pub breakdowns: Breakdowns,
+    pub series: Series,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionIdentity {
+    pub id: SessionId,
+    pub title: String,
+    pub cwd: String,
+    pub model: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct SessionAmounts {
+    pub input: u64,
+    pub output: u64,
+    pub cache_creation: u64,
+    pub cache_read: u64,
+    pub cost: Option<f64>,
+    pub subscription_cost: Option<f64>,
+}
+
+impl From<StoredTokenUsage> for SessionAmounts {
+    fn from(u: StoredTokenUsage) -> Self {
+        Self {
+            input: u.input,
+            output: u.output,
+            cache_creation: u.cache_creation,
+            cache_read: u.cache_read,
+            cost: u.cost,
+            subscription_cost: u.subscription_cost,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionRow {
+    #[serde(flatten)]
+    pub session: SessionIdentity,
+    #[serde(flatten)]
+    pub totals: SessionAmounts,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionSlice {
+    pub label: String,
+    #[serde(flatten)]
+    pub amounts: SessionAmounts,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionUsage {
+    #[serde(flatten)]
+    pub session: SessionIdentity,
+    pub totals: SessionAmounts,
+    pub by_model: Vec<SessionSlice>,
+    pub by_purpose: Vec<SessionSlice>,
+}
 
 /// Why a model was called. Chat is the conversation itself; the rest is what
 /// Caudra spends on the user's behalf without being asked, which is exactly the
@@ -193,18 +437,70 @@ impl UsageLedger {
     pub fn lifetime(&self) -> Result<LifetimeUsage, SessionError> {
         Ok(summarize(&self.buckets(None)?))
     }
+
+    pub fn report(
+        &self,
+        query: &UsageQuery,
+        tz: &TimeZone,
+        step: Step,
+        split: Split,
+    ) -> Result<UsageReport, SessionError> {
+        let snapshot = self.database.connection().unchecked_transaction()?;
+        let since = self.database.usage_since(&query.filters)?;
+        let previous = if let Some(from) = query.from {
+            let lower = i128::from(from) * 2 - i128::from(query.to);
+            Some(UsageTotals::of(&self.database.usage_buckets_in(
+                &UsageQuery {
+                    from: Some(i64::try_from(lower).unwrap_or(i64::MIN)),
+                    to: from,
+                    filters: query.filters.clone(),
+                },
+            )?))
+        } else {
+            None
+        };
+        let buckets = self.database.usage_buckets_in(query)?;
+        snapshot.commit()?;
+        let capped = |dim| Breakdown::capped(dimension(&buckets, dim));
+        let breakdowns = Breakdowns {
+            provider: capped(Split::Provider),
+            credential: capped(Split::Credential),
+            model: capped(Split::Model),
+            project: capped(Split::Project),
+            purpose: capped(Split::Purpose),
+        };
+        let ranked = match split {
+            Split::Provider => &breakdowns.provider.rows,
+            Split::Credential => &breakdowns.credential.rows,
+            Split::Model => &breakdowns.model.rows,
+            Split::Project => &breakdowns.project.rows,
+            Split::Purpose => &breakdowns.purpose.rows,
+            Split::TokenType => &[][..],
+        };
+        let kept = ranked.iter().map(|row| row.label.as_str()).collect();
+        let series = series(&buckets, tz, step, split, kept)?;
+        Ok(UsageReport {
+            since,
+            totals: UsageTotals::of(&buckets),
+            previous,
+            breakdowns,
+            series,
+        })
+    }
 }
 
 /// One line of a lifetime breakdown: a provider, a model, a project, a purpose,
 /// or a month.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct UsageSlice {
     pub label: String,
     pub cost: f64,
     pub subscription_cost: f64,
     pub input: u64,
+    pub output: u64,
     pub cache_creation: u64,
     pub cache_read: u64,
+    #[serde(skip)]
     pub tokens: u64,
     pub turns: u64,
 }
@@ -285,57 +581,89 @@ impl LifetimeUsage {
 }
 
 fn summarize(buckets: &[UsageBucket]) -> LifetimeUsage {
-    let mut summary = LifetimeUsage::default();
-    let mut by_provider: BTreeMap<String, UsageSlice> = BTreeMap::new();
-    let mut by_credential: BTreeMap<String, UsageSlice> = BTreeMap::new();
-    let mut by_model: BTreeMap<String, UsageSlice> = BTreeMap::new();
-    let mut by_project: BTreeMap<String, UsageSlice> = BTreeMap::new();
-    let mut by_purpose: BTreeMap<String, UsageSlice> = BTreeMap::new();
     let mut by_month: BTreeMap<String, UsageSlice> = BTreeMap::new();
     for bucket in buckets {
-        summary.input += bucket.input;
-        summary.output += bucket.output;
-        summary.cache_creation += bucket.cache_creation;
-        summary.cache_read += bucket.cache_read;
-        if bucket.subscription {
-            summary.subscription_cost += bucket.cost;
-        } else {
-            summary.cost += bucket.cost;
-        }
-        summary.priced_turns += bucket.priced_turns;
-        summary.unpriced_turns += bucket.unpriced_turns;
-        if bucket.ephemeral {
-            summary.ephemeral_cost += bucket.cost;
-        }
-        summary.since = Some(
-            summary
-                .since
-                .map_or(bucket.bucket_start, |since| since.min(bucket.bucket_start)),
-        );
-        add_slice(&mut by_provider, bucket.provider.clone(), bucket);
-        if !bucket.credential.is_empty() {
-            add_slice(
-                &mut by_credential,
-                format!("{}/{}", bucket.provider, bucket.credential),
-                bucket,
-            );
-        }
-        add_slice(
-            &mut by_model,
-            format!("{}/{}", bucket.provider, bucket.model),
-            bucket,
-        );
-        add_slice(&mut by_project, bucket.cwd.clone(), bucket);
-        add_slice(&mut by_purpose, bucket.purpose.clone(), bucket);
         add_slice(&mut by_month, month_label(bucket.bucket_start), bucket);
     }
-    summary.by_provider = ranked(by_provider);
-    summary.by_credential = ranked(by_credential);
-    summary.by_model = ranked(by_model);
-    summary.by_project = ranked(by_project);
-    summary.by_purpose = ranked(by_purpose);
-    summary.by_month = by_month.into_values().rev().collect();
-    summary
+    let t = UsageTotals::of(buckets);
+    LifetimeUsage {
+        input: t.input,
+        output: t.output,
+        cache_creation: t.cache_creation,
+        cache_read: t.cache_read,
+        cost: t.cost,
+        subscription_cost: t.subscription_cost,
+        ephemeral_cost: t.ephemeral_cost,
+        priced_turns: t.priced_turns,
+        unpriced_turns: t.unpriced_turns,
+        since: buckets.iter().map(|b| b.bucket_start).min(),
+        by_provider: dimension(buckets, Split::Provider),
+        by_credential: dimension(buckets, Split::Credential),
+        by_model: dimension(buckets, Split::Model),
+        by_project: dimension(buckets, Split::Project),
+        by_purpose: dimension(buckets, Split::Purpose),
+        by_month: by_month.into_values().rev().collect(),
+    }
+}
+
+fn dimension(buckets: &[UsageBucket], split: Split) -> Vec<UsageSlice> {
+    let mut rows = BTreeMap::new();
+    for bucket in buckets {
+        if let Some(key) = split.label(bucket) {
+            add_slice(&mut rows, key, bucket);
+        }
+    }
+    ranked(rows)
+}
+
+fn series(
+    buckets: &[UsageBucket],
+    tz: &TimeZone,
+    step: Step,
+    split: Split,
+    kept: BTreeSet<&str>,
+) -> Result<Series, SessionError> {
+    let mut points = BTreeMap::new();
+    for bucket in buckets {
+        let start = step.start(bucket.bucket_start, tz).map_err(|error| {
+            SessionError::CorruptDatabaseValue {
+                field: "usage_ledger.bucket_start",
+                reason: error.to_string(),
+            }
+        })?;
+        let point = points.entry(start).or_insert_with(|| SeriesPoint {
+            start,
+            parts: BTreeMap::new(),
+            other: None,
+        });
+        if matches!(split, Split::TokenType) {
+            for (key, tokens) in [
+                ("input", bucket.input),
+                ("output", bucket.output),
+                ("cache_creation", bucket.cache_creation),
+                ("cache_read", bucket.cache_read),
+            ] {
+                point.parts.entry(key.to_owned()).or_default().tokens += tokens;
+            }
+        } else {
+            let part = match split.label(bucket) {
+                Some(key) if kept.contains(key.as_str()) => point.parts.entry(key).or_default(),
+                _ => point.other.get_or_insert_default(),
+            };
+            if bucket.subscription {
+                part.subscription_cost += bucket.cost;
+            } else {
+                part.cost += bucket.cost;
+            }
+            part.turns += bucket.priced_turns + bucket.unpriced_turns;
+            part.tokens += bucket.input + bucket.output + bucket.cache_creation + bucket.cache_read;
+        }
+    }
+    Ok(Series {
+        step,
+        split,
+        points: points.into_values().collect(),
+    })
 }
 
 fn add_slice(slices: &mut BTreeMap<String, UsageSlice>, label: String, bucket: &UsageBucket) {
@@ -349,6 +677,7 @@ fn add_slice(slices: &mut BTreeMap<String, UsageSlice>, label: String, bucket: &
         slice.cost += bucket.cost;
     }
     slice.input += bucket.input;
+    slice.output += bucket.output;
     slice.cache_creation += bucket.cache_creation;
     slice.cache_read += bucket.cache_read;
     slice.tokens += bucket.input + bucket.output + bucket.cache_creation + bucket.cache_read;
@@ -384,9 +713,17 @@ fn month_label(bucket_start: i64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::sessions::{ProjectUsageRelocation, Session};
+    use super::{
+        BUCKET_SECONDS, LedgerPurpose, MAX_KEYS, SessionAmounts, Split, Step, TurnUsage,
+        UsageFilters, UsageLedger, UsageQuery, bucket_for,
+    };
+    use crate::StateDir;
+    use crate::sessions::{
+        ProjectUsageRelocation, Session, SessionDatabase, SessionError, StoredTokenUsage,
+    };
+    use jiff::{Timestamp, tz::TimeZone};
     use serde_json::Value;
+    use std::error::Error;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -411,6 +748,210 @@ mod tests {
     const PERSONAL_CREDENTIAL: &str = "personal";
     const WORK_CREDENTIAL: &str = "work";
     const CREDENTIAL_SEPARATES: &str = "two credentials of one provider must keep separate rows";
+    const REPORT_COST: f64 = 0.25;
+    const BERLIN: &str = "Europe/Berlin";
+    const SLASH_MODEL: &str = "vendor/model";
+
+    #[test_case(Step::Day, "2026-03-29T21:00Z", "2026-03-28T23:00Z" ; "dst_sunday")]
+    #[test_case(Step::Day, "2026-03-29T22:00Z", "2026-03-29T22:00Z" ; "dst_monday")]
+    #[test_case(Step::Week, "2026-03-29T21:00Z", "2026-03-22T23:00Z" ; "week_crosses_dst")]
+    #[test_case(Step::Week, "2026-03-29T23:00Z", "2026-03-29T22:00Z" ; "week_starts_monday")]
+    #[test_case(Step::Month, "2026-03-31T23:00Z", "2026-03-31T22:00Z" ; "local_month")]
+    #[test_case(Step::Hour, "2026-10-25T01:00Z", "2026-10-25T01:00Z" ; "repeated_hour")]
+    fn report_bucket_starts(step: Step, when: &str, expected: &str) -> Result<(), jiff::Error> {
+        assert_eq!(
+            step.start(
+                when.parse::<Timestamp>()?.as_second(),
+                &TimeZone::get(BERLIN)?
+            )?,
+            expected.parse::<Timestamp>()?.as_second()
+        );
+        Ok(())
+    }
+
+    #[test_case(Split::Provider ; "provider")]
+    #[test_case(Split::Credential ; "credential")]
+    #[test_case(Split::Model ; "model")]
+    #[test_case(Split::Project ; "project")]
+    #[test_case(Split::Purpose ; "purpose")]
+    fn report_filters_both_periods_and_since(split: Split) -> Result<(), SessionError> {
+        let (_temp, dir) = state_dir();
+        let ledger = ledger(&dir);
+        let kept = TurnUsage {
+            credential: WORK_CREDENTIAL.into(),
+            ..turn(SLASH_MODEL, Some(REPORT_COST))
+        };
+        let mut excluded = kept.clone();
+        let mut filters = UsageFilters::default();
+        match split {
+            Split::Provider => {
+                filters.provider = Some(PROVIDER.into());
+                excluded.provider = OTHER_PROVIDER.into();
+            }
+            Split::Credential => {
+                filters.credential = Some((PROVIDER.into(), WORK_CREDENTIAL.into()));
+                ledger.record_at(
+                    &TurnUsage {
+                        credential: PERSONAL_CREDENTIAL.into(),
+                        ..kept.clone()
+                    },
+                    0,
+                )?;
+                excluded.provider = OTHER_PROVIDER.into();
+            }
+            Split::Model => {
+                filters.model = Some((PROVIDER.into(), SLASH_MODEL.into()));
+                ledger.record_at(
+                    &TurnUsage {
+                        model: OTHER_MODEL.into(),
+                        ..kept.clone()
+                    },
+                    0,
+                )?;
+                excluded.provider = OTHER_PROVIDER.into();
+            }
+            Split::Project => {
+                filters.cwd = Some(CWD.into());
+                excluded.cwd = RELOCATED_CWD.into();
+            }
+            Split::Purpose => {
+                filters.purpose = Some(LedgerPurpose::Chat.storage_name().into());
+                excluded.purpose = LedgerPurpose::Goal;
+            }
+            Split::TokenType => return Ok(()),
+        }
+        for at in [0, HOUR * 2, HOUR * 3] {
+            ledger.record_at(&excluded, at)?;
+        }
+        for at in [HOUR, HOUR * 2, HOUR * 3, HOUR * 4] {
+            ledger.record_at(&kept, at)?;
+        }
+        let report = ledger.report(
+            &UsageQuery {
+                from: Some((HOUR * 3) as i64),
+                to: (HOUR * 4) as i64,
+                filters,
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            split,
+        )?;
+        assert_eq!(report.since, Some(HOUR as i64));
+        assert_eq!(report.totals.cost, REPORT_COST);
+        assert_eq!(report.previous.map(|t| t.cost), Some(REPORT_COST));
+        assert_eq!(report.series.points[0].start, (HOUR * 3) as i64);
+        assert_eq!(report.breakdowns.model.rows[0].output, kept.output);
+        Ok(())
+    }
+
+    #[test_case(Split::Model ; "global_top_keys")]
+    #[test_case(Split::TokenType ; "token_parts")]
+    fn report_caps_keys_without_losing_usage(split: Split) -> Result<(), SessionError> {
+        let (_temp, dir) = state_dir();
+        let ledger = ledger(&dir);
+        for n in 0..=MAX_KEYS {
+            ledger.record_at(&turn(&format!("{n:02}"), Some(REPORT_COST)), 0)?;
+        }
+        let last = format!("{MAX_KEYS:02}");
+        ledger.record_at(&turn(&last, Some(REPORT_COST)), HOUR)?;
+        let report = ledger.report(
+            &UsageQuery {
+                from: None,
+                to: i64::MAX,
+                filters: UsageFilters::default(),
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            split,
+        )?;
+        let breakdown = report.breakdowns.model;
+        assert_eq!(breakdown.rows.len(), MAX_KEYS);
+        assert_eq!(breakdown.rows[0].label, format!("{PROVIDER}/{last}"));
+        assert_eq!(
+            breakdown.other.map(|s| (s.cost, s.label)),
+            Some((REPORT_COST, String::new()))
+        );
+        assert!(report.previous.is_none());
+        let points = report.series.points;
+        if matches!(report.series.split, Split::Model) {
+            assert_eq!(points[0].parts.len(), MAX_KEYS);
+            assert_eq!(points[0].other.as_ref().map(|p| p.cost), Some(REPORT_COST));
+            assert!(points[1].other.is_none());
+        } else {
+            let sample = turn(&last, None);
+            for (key, tokens) in [
+                ("input", sample.input),
+                ("output", sample.output),
+                ("cache_creation", sample.cache_creation),
+                ("cache_read", sample.cache_read),
+            ] {
+                let part = &points[1].parts[key];
+                assert_eq!(
+                    (part.tokens, part.turns, part.cost, part.subscription_cost),
+                    (tokens, 0, 0.0, 0.0)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test_case(Some(REPORT_COST), None ; "billed")]
+    #[test_case(Some(REPORT_COST), Some(REPORT_COST) ; "mixed")]
+    #[test_case(None, Some(REPORT_COST) ; "covered")]
+    #[test_case(None, None ; "legacy_unpriced")]
+    #[test_case(Some(0.0), Some(REPORT_COST) ; "free_and_covered")]
+    fn session_usage_rank_and_detail_use_only_model_rows(
+        cost: Option<f64>,
+        subscription_cost: Option<f64>,
+    ) -> Result<(), Box<dyn Error>> {
+        let (_temp, dir) = state_dir();
+        let db = SessionDatabase::open_state(&dir)?;
+        let usage = StoredTokenUsage {
+            input: 10,
+            output: 20,
+            cache_creation: 30,
+            cache_read: 40,
+            cost,
+            subscription_cost,
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        for cwd in [CWD, CWD, RELOCATED_CWD] {
+            let mut s: Session<Value, Value, Value> = Session::new(MODEL, cwd);
+            s.add_model_usage(MODEL, LedgerPurpose::Chat, usage);
+            s.add_model_usage(OTHER_MODEL, LedgerPurpose::Goal, usage);
+            s.save(&dir)?;
+            if cwd == CWD {
+                ids.push(s.id);
+            }
+        }
+        db.connection()
+            .execute("UPDATE sessions SET updated_at = ?1", [HOUR as i64])?;
+        ids.sort();
+        let rows = db.session_usage_ranking(Some(HOUR as i64), (HOUR + 1) as i64, Some(CWD), 1)?;
+        let mut total = usage;
+        total += usage;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session.id, ids[0]);
+        assert_eq!(rows[0].totals, SessionAmounts::from(total));
+        let detail = db
+            .session_usage(ids[0])?
+            .ok_or("seeded session is missing")?;
+        assert_eq!(detail.totals, rows[0].totals);
+        assert_eq!(detail.by_model.len(), 2);
+        assert_eq!(detail.by_purpose.len(), 2);
+        assert!(
+            detail
+                .by_purpose
+                .iter()
+                .all(|s| s.amounts == SessionAmounts::from(usage))
+        );
+        assert!(
+            db.session_usage_ranking(None, HOUR as i64, None, 1)?
+                .is_empty()
+        );
+        Ok(())
+    }
 
     fn turn(model: &str, cost: Option<f64>) -> TurnUsage {
         subscription_turn(model, cost, false)

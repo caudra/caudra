@@ -12,6 +12,7 @@ pub(crate) mod logins;
 pub(crate) mod mcp;
 pub(crate) mod models;
 pub(crate) mod settings;
+pub(crate) mod usage;
 
 use std::sync::Arc;
 
@@ -35,7 +36,7 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 18] = [
+const OPERATIONS: [&str; 19] = [
     credentials::READ_OPERATION,
     credentials::REFRESH_OPERATION,
     credentials::WRITE_OPERATION,
@@ -54,13 +55,17 @@ const OPERATIONS: [&str; 18] = [
     mcp::READ_OPERATION,
     mcp::WRITE_OPERATION,
     mcp::AUTH_OPERATION,
+    usage::READ_OPERATION,
 ];
 const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 28] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 31] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
+    (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
+    (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
+    (Method::GET, usage::SESSION_PATH, usage::READ_OPERATION),
     (
         Method::GET,
         credentials::CREDENTIALS_PATH,
@@ -266,6 +271,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
     Router::new()
         .route(CAPABILITIES_PATH, get(capabilities))
         .merge(credentials::routes())
+        .merge(usage::routes())
         .merge(logins::routes())
         .merge(settings::routes())
         .merge(limits::routes())
@@ -380,7 +386,7 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 18] = [
+    const OPERATIONS: [&str; 19] = [
         "credentials.read",
         "credentials.refresh",
         "credentials.write",
@@ -399,6 +405,7 @@ mod tests {
         "mcp.read",
         "mcp.write",
         "mcp.auth",
+        "usage.read",
     ];
     const MANAGING_HUB: &str = "managing";
     const OTHER_HUB: &str = "other";
@@ -449,6 +456,9 @@ mod tests {
     }
 
     #[test_case(Method::GET, "manage/capabilities", "capabilities.read" ; "capabilities")]
+    #[test_case(Method::GET, "manage/usage", "usage.read" ; "usage")]
+    #[test_case(Method::GET, "manage/usage/sessions", "usage.read" ; "usage_sessions")]
+    #[test_case(Method::GET, "manage/usage/sessions/abc", "usage.read" ; "usage_session")]
     #[test_case(Method::GET, "/manage/credentials", "credentials.read" ; "credentials")]
     #[test_case(Method::POST, "manage/credentials/refresh", "credentials.refresh" ; "refresh")]
     #[test_case(Method::PATCH, "manage/credentials/anthropic", "credentials.write" ; "credentials_change")]
