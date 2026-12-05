@@ -686,8 +686,11 @@ mod tests {
     use caudra_storage::accounts::AUTO_SELECTION;
 
     use super::*;
+    use crate::migration;
     use crate::providers::tests::parse_config;
-    use crate::providers::{PROVIDERS_FILE, ProvidersConfig, resolve_base_url};
+    use crate::providers::{
+        PROVIDERS_FILE, PROVIDERS_FORMAT, PROVIDERS_VERSION, ProvidersConfig, resolve_base_url,
+    };
 
     const PROVIDER: &str = "anthropic";
     const UNLISTED: &str = "xai";
@@ -714,7 +717,7 @@ mod tests {
     const API_COMMENT: &str = "# api note";
     const OTHER_TABLE: &str = "[openai]\nbase_url = \"https://openai.example/v1\"\n";
     const EDITED_FILE: &str = r#"# providers I use
-version = 2
+version = 3
 
 # my anthropic setup
 [anthropic]
@@ -946,10 +949,23 @@ base_url = "https://openai.example/v1"
     }
 
     #[test]
-    fn an_account_written_before_lend_only_is_used_here() {
+    fn a_version_2_file_upgrades_to_the_version_that_takes_lend_only() {
+        let version_2 =
+            EDITED_FILE.replace(&format!("version = {PROVIDERS_VERSION}"), "version = 2");
+        let loaded = migration::upgrade_text(version_2, &PROVIDERS_FORMAT).unwrap();
+        let file = ProvidersFile::parse(&loaded.text).unwrap();
+
+        assert_eq!((loaded.from, loaded.migrated), (2, true));
         assert!(
-            edited()
-                .get(PROVIDER)
+            loaded
+                .text
+                .contains(&format!("version = {PROVIDERS_VERSION}\n")),
+            "{}",
+            loaded.text
+        );
+        assert_survives(&loaded.text, &[PERSONAL_COMMENT, TEAM_COMMENT]);
+        assert!(
+            file.get(PROVIDER)
                 .unwrap()
                 .accounts
                 .iter()

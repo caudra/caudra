@@ -2030,7 +2030,7 @@ version = 2
 #
 # Full reference: https://caudra.ai/docs/providers/#providers-toml
 
-version = 2
+version = 3
 
 # [my-provider]
 # Each top-level table is one provider, named by its slug. A new slug, such as
