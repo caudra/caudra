@@ -1197,7 +1197,12 @@ fn pending(repo: &Repo) -> Result<Pending, ScmError> {
 /// The branches, remote branches and tags of `repo` named one of `names`, read in the git
 /// engine.
 fn refs(repo: &Repo, names: &[String]) -> Result<Refs, ScmError> {
-    Engine::current().refs_named(&Checked::worktree(repo)?, names, &|| false)
+    Engine::current().refs_named(
+        &Checked::worktree(repo)?,
+        names,
+        repo.object_hash()?,
+        &|| false,
+    )
 }
 
 /// The branch the checked-out branch of `repo` tracks, read in the git engine.

@@ -31,6 +31,7 @@ use gix::diff::Rewrites;
 use gix::diff::blob::Platform as DiffCache;
 use gix::dir::entry::Kind as DiskKind;
 use gix::fs::SharedPermissions;
+use gix::hash::Kind as HashKind;
 use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::lock::File as LockFile;
 use gix::lock::acquire::Fail;
@@ -599,6 +600,11 @@ impl Repo {
     /// which names the repository whichever worktree it is opened from.
     pub fn common_dir(&self) -> Result<PathBuf, ScmError> {
         self.common_dir.canonicalize().map_err(read_error)
+    }
+
+    /// The kind of hash the repository names its objects by.
+    pub(in crate::scm) fn object_hash(&self) -> Result<HashKind, ScmError> {
+        Ok(self.open()?.object_hash())
     }
 
     /// Whether the repository is a shallow clone, missing the history past

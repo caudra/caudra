@@ -31,6 +31,7 @@ use caudra_engine::{
     self as engine, EngineError, EngineProcess, MEBIBYTE, Slot, Slots, Spec, process,
 };
 use gix::ObjectId;
+use gix::hash::Kind as HashKind;
 use gix::index::entry::{Mode, Stage};
 use serde::{Deserialize, Serialize};
 
@@ -262,10 +263,7 @@ impl Checked {
     }
 
     /// The repository with a worktree that holds `folder`, as it stands now.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "runs in the __git-engine worker"
-    )]
+    #[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
     fn holding(folder: &Path) -> Result<Self, ScmError> {
         let repo = workcell_git::discover(folder).map_err(read_error)?;
         let workdir = repo
@@ -294,10 +292,7 @@ impl Checked {
     /// never looked up again, while its git directory, worktree and approved object stores are
     /// those checked. Opening by the worktree finds a git directory that names no worktree of
     /// its own, as `git init --separate-git-dir` leaves one.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "runs in the __git-engine worker"
-    )]
+    #[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
     fn open(&self) -> Result<gix::Repository, ScmError> {
         let at = self.workdir.as_deref().unwrap_or(&self.git_dir);
         let mut repo = workcell_git::open(at).map_err(read_error)?;
@@ -1419,11 +1414,12 @@ impl Engine {
     }
 
     /// The branches, remote branches and tags of `repository` named one of `names`, as
-    /// [`Repo::refs_named`] reads them.
+    /// [`Repo::refs_named`] reads them, each at a full object id of the `hash` kind.
     pub fn refs_named(
         &self,
         repository: &Checked,
         names: &[String],
+        hash: HashKind,
         stop: &dyn Fn() -> bool,
     ) -> Result<Refs, ScmError> {
         let job = Job::NamedRefs {
@@ -1431,7 +1427,9 @@ impl Engine {
             names: names.to_vec(),
         };
         match self.run(job, stop)? {
-            (Answer::Refs(refs), files) if files.is_empty() => checked_named_refs(refs, names),
+            (Answer::Refs(refs), files) if files.is_empty() => {
+                checked_named_refs(refs, names, hash)
+            }
             _ => Err(mismatched()),
         }
     }
@@ -1803,8 +1801,9 @@ fn checked_refs(refs: Refs) -> Result<Refs, ScmError> {
     held(refs, listed <= MAX_LISTED_REFS)
 }
 
-/// `refs` once each list holds only refs named one of `names`, each name at most once.
-fn checked_named_refs(refs: Refs, names: &[String]) -> Result<Refs, ScmError> {
+/// `refs` once each list holds only refs named one of `names`, each name at most once, each at a
+/// full object id of the `hash` kind.
+fn checked_named_refs(refs: Refs, names: &[String], hash: HashKind) -> Result<Refs, ScmError> {
     let holds = !refs.truncated
         && [&refs.branches, &refs.remotes, &refs.tags]
             .into_iter()
@@ -1815,8 +1814,18 @@ fn checked_named_refs(refs: Refs, names: &[String]) -> Result<Refs, ScmError> {
                     && distinct
                         .iter()
                         .all(|name| names.iter().any(|wanted| wanted == name))
+                    && listed.iter().all(|target| is_full_id(&target.target, hash))
             });
     held(refs, holds)
+}
+
+/// Whether `id` is a full object id of the `hash` kind as git writes one, so no option or
+/// revision expression passes for it.
+fn is_full_id(id: &str, hash: HashKind) -> bool {
+    id.len() == hash.len_in_hex()
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `read` once its refs and branches are no more than one answer holds, and each count of
@@ -2107,10 +2116,7 @@ fn checked_logs(logs: Logs, checkouts: &[usize], limit: usize) -> Result<Logs, S
 }
 
 /// Runs `job`: what the engine's process does with a request.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs in the __git-engine worker"
-)]
+#[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
 fn answer(job: Job) -> Response {
     match job {
         Job::Noop => Ok((Answer::Done, Vec::new())),
@@ -2346,10 +2352,7 @@ fn answer(job: Job) -> Response {
 }
 
 /// The repository holding `folder`, found as a commit mention finds it, a bare one included.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs in the __git-engine worker"
-)]
+#[expect(clippy::disallowed_methods, reason = "runs in the __git-engine worker")]
 fn mentioned(folder: &Path) -> Result<gix::Repository, ScmError> {
     let mut repo = workcell_git::discover(folder).map_err(|error| match error.is_not_found() {
         true => ScmError::NotARepository(folder.to_path_buf()),
@@ -2681,6 +2684,23 @@ mod tests {
         names(count).into_iter().map(|target| target.name).collect()
     }
 
+    /// The first of [`asked`] as a branch at `target`.
+    fn named_at(target: &str) -> Refs {
+        Refs {
+            branches: vec![RefTarget {
+                target: target.to_owned(),
+                ..names(1).remove(0)
+            }],
+            ..Refs::default()
+        }
+    }
+
+    #[test]
+    fn named_refs_at_full_ids_hold() {
+        let refs = checked_named_refs(named_at(FIRST), &asked(1), HashKind::Sha1).unwrap();
+        assert_eq!(refs.branches[0].target, FIRST);
+    }
+
     fn state(upstream: usize, ahead: usize) -> BranchState {
         BranchState {
             name: String::new(),
@@ -2873,9 +2893,14 @@ mod tests {
     }
 
     #[test_case(|| checked_refs(Refs { tags: names(MAX_LISTED_REFS + 1), ..Refs::default() }).map(drop) ; "more_refs_than_one_answer_lists")]
-    #[test_case(|| checked_named_refs(Refs { tags: names(2), ..Refs::default() }, &asked(1)).map(drop) ; "a_ref_not_named")]
-    #[test_case(|| checked_named_refs(Refs { remotes: [names(1), names(1)].concat(), ..Refs::default() }, &asked(1)).map(drop) ; "a_named_ref_listed_twice")]
-    #[test_case(|| checked_named_refs(Refs { truncated: true, ..Refs::default() }, &[]).map(drop) ; "named_refs_cut_short")]
+    #[test_case(|| checked_named_refs(Refs { tags: names(2), ..Refs::default() }, &asked(1), HashKind::Sha1).map(drop) ; "a_ref_not_named")]
+    #[test_case(|| checked_named_refs(Refs { remotes: [names(1), names(1)].concat(), ..Refs::default() }, &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_listed_twice")]
+    #[test_case(|| checked_named_refs(Refs { truncated: true, ..Refs::default() }, &[], HashKind::Sha1).map(drop) ; "named_refs_cut_short")]
+    #[test_case(|| checked_named_refs(named_at("HEAD~1"), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_a_revision_expression")]
+    #[test_case(|| checked_named_refs(named_at("--orphan"), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_an_option")]
+    #[test_case(|| checked_named_refs(named_at(&FIRST[1..]), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_a_shortened_id")]
+    #[test_case(|| checked_named_refs(named_at(&FIRST.repeat(2)), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_a_longer_id")]
+    #[test_case(|| checked_named_refs(named_at(&FIRST.replace('1', "A")), &asked(1), HashKind::Sha1).map(drop) ; "a_named_ref_at_an_uppercase_id")]
     #[test_case(|| checked_branches(branches(Vec::new(), MAX_LISTED_REFS + 1)).map(drop) ; "branches_listing_more_refs_than_one_answer_lists")]
     #[test_case(|| checked_branches(branches(vec![state(0, 0); MAX_LISTED_REFS + 1], 0)).map(drop) ; "more_branch_states_than_one_answer_lists")]
     #[test_case(|| checked_branches(branches(vec![BranchState { upstream: Some(Divergence { name: String::new(), ahead: MAX_DIVERGENCE + 2, behind: 0 }), ..state(0, 0) }], 0)).map(drop) ; "a_branch_further_ahead_of_its_upstream_than_counted")]
