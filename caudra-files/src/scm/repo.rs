@@ -4,10 +4,6 @@
 //! worktree file into the object database and points the index entry at it,
 //! unstaging points it back at `HEAD`, and both drop the cached tree extension
 //! so the next reader rebuilds it rather than trusting a stale one.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "Repo's object reads run in the __git-engine worker, whose job handler is their only caller outside tests; Repo::discover and the metadata helpers read refs, config and paths only"
-)]
 
 #[cfg(test)]
 use std::cell::{Cell, RefCell};
@@ -561,6 +557,10 @@ pub struct Repo {
 impl Repo {
     /// Walks up from `root` looking for a repository, so opening a workbench
     /// inside a subdirectory still finds it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a metadata helper: finds the repository's paths"
+    )]
     pub fn discover(root: &Path) -> Result<Self, ScmError> {
         let repo = workcell_git::discover(root).map_err(read_error)?;
         Self::at(&repo).ok_or_else(|| ScmError::NotARepository(root.to_path_buf()))
@@ -579,6 +579,10 @@ impl Repo {
     /// snapshot it keeps until the file's modification time moves on, and a
     /// pane that stages and then reads straight back beats that clock: a shared
     /// handle would report the index it staged against.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the open of the metadata helpers and index writes, which read no objects; the reads behind it run in the git engine"
+    )]
     fn open(&self) -> Result<Repository, ScmError> {
         workcell_git::open(&self.git_dir).map_err(read_error)
     }
@@ -615,12 +619,17 @@ impl Repo {
         head_label(&self.open().ok()?)
     }
 
-    pub fn status(&self) -> Result<Vec<Change>, ScmError> {
+    #[cfg(test)]
+    pub(in crate::scm) fn status(&self) -> Result<Vec<Change>, ScmError> {
         self.status_on(None)
     }
 
     /// [`Self::status`] checking tracked files for modification on at most `threads` threads,
     /// or on as many as gix picks for this system.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
     pub(super) fn status_on(&self, threads: Option<usize>) -> Result<Vec<Change>, ScmError> {
         let repo = self.open()?;
         let platform = repo
@@ -663,7 +672,8 @@ impl Repo {
         Ok(changes)
     }
 
-    pub fn log(&self) -> Result<Vec<Commit>, ScmError> {
+    #[cfg(test)]
+    pub(in crate::scm) fn log(&self) -> Result<Vec<Commit>, ScmError> {
         let mut commits = self.log_page(0, LOG_LIMIT)?;
         for commit in &mut commits {
             commit.id.truncate(ID_LENGTH);
@@ -674,7 +684,11 @@ impl Repo {
         Ok(commits)
     }
 
-    pub fn log_page(&self, offset: usize, limit: usize) -> Result<Vec<Commit>, ScmError> {
+    pub(in crate::scm) fn log_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<Commit>, ScmError> {
         let repo = self.open()?;
         let Ok(head) = repo.head_id() else {
             return Ok(Vec::new());
@@ -687,9 +701,10 @@ impl Repo {
             .collect()
     }
 
+    #[cfg(test)]
     /// One page of the history `source` reaches, in topological order, each
     /// commit with the refs that point at it whichever source asked.
-    pub fn history(
+    pub(in crate::scm) fn history(
         &self,
         source: &HistorySource,
         offset: usize,
@@ -702,7 +717,7 @@ impl Repo {
     /// A page of [`Repo::history`] with its graph laid out. The layout runs
     /// from the first commit whatever the page, so lanes and colours agree
     /// from one page to the next.
-    pub fn graph(
+    pub(in crate::scm) fn graph(
         &self,
         source: &HistorySource,
         offset: usize,
@@ -757,7 +772,11 @@ impl Repo {
 
     /// The branch the checked-out branch tracks. `None` when `HEAD` is
     /// detached or the branch tracks nothing.
-    pub fn upstream(&self) -> Result<Option<Upstream>, ScmError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
+    pub(in crate::scm) fn upstream(&self) -> Result<Option<Upstream>, ScmError> {
         let repo = self.open()?;
         let Some(branch) = repo.head_name().map_err(read_error)? else {
             return Ok(None);
@@ -787,13 +806,13 @@ impl Repo {
         }))
     }
 
-    pub fn refs(&self) -> Result<Refs, ScmError> {
+    pub(in crate::scm) fn refs(&self) -> Result<Refs, ScmError> {
         self.refs_where(|_| true)
     }
 
     /// The branches, remote branches and tags named one of `names`, as [`Self::refs`] lists
     /// them, peeling no other ref.
-    pub fn refs_named(&self, names: &[String]) -> Result<Refs, ScmError> {
+    pub(in crate::scm) fn refs_named(&self, names: &[String]) -> Result<Refs, ScmError> {
         self.refs_where(|name| names.iter().any(|wanted| wanted == name))
     }
 
@@ -820,7 +839,7 @@ impl Repo {
 
     /// The branches, remote branches and tags naming the commit `id`, the checked-out branch
     /// first.
-    pub fn refs_at(&self, id: &str) -> Result<Vec<Ref>, ScmError> {
+    pub(in crate::scm) fn refs_at(&self, id: &str) -> Result<Vec<Ref>, ScmError> {
         let id = ObjectId::from_hex(id.as_bytes()).map_err(read_error)?;
         let repo = self.open()?;
         let current = repo.head_name().map_err(read_error)?;
@@ -840,12 +859,13 @@ impl Repo {
         Ok(named)
     }
 
+    #[cfg(test)]
     /// Each branch and remote branch against its upstream and against the
     /// default branch. Each comparison reads at most [`COMPARE_BUDGET`]
     /// commits and leaves its state out past that, and comparisons of tips
     /// that have not moved are remembered from an earlier call.
     /// [`Repo::refs`] stays cheap for the operations that only need names.
-    pub fn branch_states(&self) -> Result<BranchStates, ScmError> {
+    pub(in crate::scm) fn branch_states(&self) -> Result<BranchStates, ScmError> {
         let repo = self.open()?;
         let lineage = lineage_of(&repo, self.common_dir()?)?;
         states_of(repo, lineage)
@@ -1019,7 +1039,11 @@ impl Repo {
 
     /// The commit `revision` names, which is a full or abbreviated id or any
     /// other revision git understands.
-    pub fn commit(&self, revision: &str) -> Result<Commit, ScmError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
+    pub(in crate::scm) fn commit(&self, revision: &str) -> Result<Commit, ScmError> {
         let repo = self.open()?;
         let id = repo
             .rev_parse_single(revision)
@@ -1032,7 +1056,7 @@ impl Repo {
     }
 
     /// The commit `HEAD` points at; `None` before the first commit.
-    pub fn head_commit(&self) -> Result<Option<Commit>, ScmError> {
+    pub(in crate::scm) fn head_commit(&self) -> Result<Option<Commit>, ScmError> {
         let repo = self.open()?;
         let Ok(head) = repo.head_id() else {
             return Ok(None);
@@ -1074,7 +1098,7 @@ impl Repo {
     /// Whether every commit of the local branch `name` is in its upstream, or
     /// in `HEAD` when it tracks nothing that exists, which is when
     /// `git branch -d` deletes it.
-    pub fn branch_merged(&self, name: &str) -> Result<bool, ScmError> {
+    pub(in crate::scm) fn branch_merged(&self, name: &str) -> Result<bool, ScmError> {
         let repo = self.open()?;
         let full = format!("{BRANCH_PREFIX}{name}");
         let reference = repo
@@ -1113,7 +1137,7 @@ impl Repo {
     ///
     /// A root commit is read against the empty tree, so the first commit of a
     /// repository lists its files rather than failing.
-    pub fn commit_files(&self, id: &str) -> Result<CommitFiles, ScmError> {
+    pub(in crate::scm) fn commit_files(&self, id: &str) -> Result<CommitFiles, ScmError> {
         let repo = self.open()?;
         let (tree, parent) = self.sides_of(&repo, id)?;
         tree_files(&repo, &parent, &tree)
@@ -1122,17 +1146,22 @@ impl Repo {
     /// Every path that differs between the trees of `base` and `head`, the
     /// way [`Repo::commit_files`] lists one commit's: what a branch brought
     /// in since it left `base`, when `base` is where the two met.
-    pub fn range_files(&self, base: &str, head: &str) -> Result<CommitFiles, ScmError> {
+    pub(in crate::scm) fn range_files(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<CommitFiles, ScmError> {
         let repo = self.open()?;
         let (old, _) = self.sides_of(&repo, base)?;
         let (new, _) = self.sides_of(&repo, head)?;
         tree_files(&repo, &old, &new)
     }
 
+    #[cfg(test)]
     /// The two sides of one path a commit touched. A path absent from a side
     /// reads as empty, which is what an addition and a deletion are. A renamed
     /// path's old side is read at `from`.
-    pub fn commit_sides(
+    pub(in crate::scm) fn commit_sides(
         &self,
         id: &str,
         relative: &str,
@@ -1148,6 +1177,10 @@ impl Repo {
     /// A commit's tree and the tree it is read against, which is its first
     /// parent's or the empty one. Past a shallow clone's edge the parent was
     /// never fetched, so the commit reads as adding every file it has.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
     fn sides_of<'a>(
         &self,
         repo: &'a Repository,
@@ -1171,12 +1204,13 @@ impl Repo {
         Ok((tree, parent))
     }
 
+    #[cfg(test)]
     /// The two sides of a change, as text. `staged` picks `HEAD` against the
     /// index; otherwise it is the index against what is on disk. A conflicted
     /// path has no index entry of its own, so what is on disk is read against
     /// `HEAD`, which is our side of the merge. A renamed path's old side is
     /// read at `from`.
-    pub fn sides(
+    pub(in crate::scm) fn sides(
         &self,
         relative: &str,
         from: Option<&str>,
@@ -1332,7 +1366,7 @@ impl Repo {
 
     /// The bytes of both sides of a change, read as [`Self::sides`] reads
     /// them, `None` for a side without the file.
-    pub fn side_bytes(
+    pub(in crate::scm) fn side_bytes(
         &self,
         relative: &str,
         from: Option<&str>,
@@ -1353,7 +1387,7 @@ impl Repo {
     }
 
     /// The path's bytes at `HEAD`, `None` when `HEAD` has no such file.
-    pub fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
+    pub(in crate::scm) fn head_bytes(&self, relative: &str) -> Result<Option<Vec<u8>>, ScmError> {
         let repo = self.open()?;
         optional_blob(&repo, head_entry(&repo, relative)?.map(|(id, _)| id))
     }
@@ -1361,7 +1395,7 @@ impl Repo {
     /// Whether `.gitattributes` keep the path out of text diffs: `binary`,
     /// or `diff` unset. A `diff=<driver>` names a textconv driver, which this
     /// never runs, so the file still diffs as its bytes decode.
-    pub fn diff_unset(&self, relative: &str) -> Result<bool, ScmError> {
+    pub(in crate::scm) fn diff_unset(&self, relative: &str) -> Result<bool, ScmError> {
         let repo = self.open()?;
         let index = repo.index_or_empty().map_err(read_error)?;
         let mut stack = repo
@@ -1379,7 +1413,7 @@ impl Repo {
 
     /// One path's side before and after `commit`, `None` for a side
     /// without the file.
-    pub fn commit_bytes(
+    pub(in crate::scm) fn commit_bytes(
         &self,
         commit: &str,
         relative: &str,
@@ -1396,7 +1430,7 @@ impl Repo {
 
     /// One path's side at `base` and at `head`, its `base` side read at
     /// `from` when it was renamed, `None` for a side without the file.
-    pub fn range_sides(
+    pub(in crate::scm) fn range_sides(
         &self,
         base: &str,
         head: &str,
@@ -1586,6 +1620,7 @@ impl Repo {
         Ok(index)
     }
 
+    #[cfg(test)]
     fn head_blob(&self, repo: &Repository, relative: &str) -> Result<Option<String>, ScmError> {
         let Some((id, _)) = head_entry(repo, relative)? else {
             return Ok(None);
@@ -1593,6 +1628,7 @@ impl Repo {
         Ok(Some(text_of(repo, id)?))
     }
 
+    #[cfg(test)]
     fn index_blob(&self, repo: &Repository, path: &BStr) -> Result<Option<String>, ScmError> {
         let Some(bytes) = self.index_blob_bytes(repo, path)? else {
             return Ok(None);
@@ -1600,6 +1636,11 @@ impl Repo {
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
+    #[cfg(test)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: reads the blob a test checks"
+    )]
     fn index_blob_bytes(
         &self,
         repo: &Repository,
@@ -1793,6 +1834,10 @@ pub(super) fn head_entry(
 }
 
 /// [`head_entry`] in the commit `commit` of `repo`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 pub(super) fn commit_entry(
     repo: &Repository,
     commit: ObjectId,
@@ -1819,6 +1864,10 @@ pub(super) fn commit_entry(
 /// Where `HEAD` of `repo` stands against the ref `reference` names in full: the commits each
 /// reaches that the other does not, each count stopping at `cap`. `None` when there is no such
 /// ref.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 pub(super) fn diverged_of(
     repo: &Repository,
     reference: &str,
@@ -2029,6 +2078,10 @@ pub(super) fn read_error(error: impl Error + 'static) -> ScmError {
     ScmError::Read(error.to_string())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn commit_of(repo: &Repository, id: ObjectId) -> Result<Commit, ScmError> {
     let commit = repo.find_commit(id).map_err(read_error)?;
     let message = commit.message().map_err(read_error)?;
@@ -2239,6 +2292,10 @@ fn topology(repo: &Repository, source: &HistorySource) -> Result<Topology, ScmEr
 /// reaches, nor any of `local`. A local tip the walk left out, as `Auto` and
 /// one ref leave out branches, is walked from too, back to the oldest commit
 /// still in question.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn remote_only(
     repo: &Repository,
     nodes: &[Node],
@@ -2302,6 +2359,10 @@ fn named_refs(repo: &Repository) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
 
 /// The branches, remote branches and tags whose short name `keep` keeps, each peeled to the
 /// commit it names. Peels no other ref.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn named_refs_where(
     repo: &Repository,
     keep: impl Fn(&str) -> bool,
@@ -2377,6 +2438,10 @@ pub fn lane_name<'a>(refs: &'a [Ref], remotes: &[String]) -> Option<&'a str> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn is_commit(repo: &Repository, id: ObjectId) -> bool {
     repo.find_header(id)
         .is_ok_and(|header| header.kind() == Kind::Commit)
@@ -2397,6 +2462,10 @@ fn head_branch(repo: &Repository) -> Option<FullName> {
 /// which is `None` when the tracking branch is gone. A branch whose upstream
 /// cannot be worked out, such as one naming a remote that was removed, tracks
 /// nothing.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn tracking(repo: &Repository, branch: &FullNameRef) -> Option<(String, Option<ObjectId>)> {
     let tracking = match repo.branch_remote_tracking_ref_name(branch, Direction::Fetch)? {
         Ok(tracking) => tracking,
@@ -2436,6 +2505,10 @@ fn local_name(branch: &str) -> Option<FullName> {
 /// `HEAD` of the remote the checked-out branch tracks names, else that of the
 /// default remote, else `init.defaultBranch`, else `main` or `master`, each
 /// only when that branch exists.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn default_branch(repo: &Repository) -> Option<(String, ObjectId)> {
     let tracked = repo
         .head_name()
@@ -2745,6 +2818,10 @@ impl<'find, 'cache> Comparison<'find, 'cache> {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn resolve(repo: &Repository, name: &str) -> Result<ObjectId, ScmError> {
     let mut reference = repo
         .try_find_reference(name)
@@ -2756,6 +2833,10 @@ fn resolve(repo: &Repository, name: &str) -> Result<ObjectId, ScmError> {
 /// The commits reachable from `tips`, newest commit first, up to
 /// [`HISTORY_WALK_LIMIT`]. The walk honours a shallow clone's edge, so its
 /// missing parents end the history rather than failing it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn walk(repo: &Repository, tips: Vec<ObjectId>) -> Result<Vec<Node>, ScmError> {
     let tips: Vec<ObjectId> = tips.into_iter().filter(|id| repo.has_object(id)).collect();
     if tips.is_empty() {
@@ -2818,6 +2899,10 @@ fn topological(nodes: Vec<Node>) -> Vec<Node> {
 }
 
 /// How many commits `from` reaches that `hidden` does not.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn count_hiding(repo: &Repository, from: ObjectId, hidden: ObjectId) -> Result<usize, ScmError> {
     repo.rev_walk([from])
         .with_hidden([hidden])
@@ -2941,6 +3026,10 @@ fn is_conflicted(repo: &Repository, path: &BStr) -> Result<bool, ScmError> {
 
 /// The file or link at `relative` in `tree`, `None` where a folder or a
 /// submodule stands there instead, as one does where a file turned into one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn entry_id(tree: &mut gix::Tree<'_>, relative: &str) -> Result<Option<ObjectId>, ScmError> {
     let entry = tree
         .peel_to_entry_by_path(Path::new(relative))
@@ -2950,6 +3039,7 @@ fn entry_id(tree: &mut gix::Tree<'_>, relative: &str) -> Result<Option<ObjectId>
         .map(|entry| entry.id().detach()))
 }
 
+#[cfg(test)]
 /// A side of a change, which is empty where the path did not exist yet or does
 /// not exist any more.
 fn blob_text(repo: &Repository, id: Option<ObjectId>) -> Result<String, ScmError> {
@@ -2991,6 +3081,10 @@ pub(super) fn blob_limit(relative: &str) -> u64 {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 pub(super) fn blob_within(
     repo: &Repository,
     id: ObjectId,
@@ -3006,6 +3100,10 @@ pub(super) fn blob_within(
 
 /// The header of `id`, refused when rebuilding the object takes more than
 /// [`MAX_DELTA_CHAIN`] deltas.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn checked_header(repo: &Repository, id: ObjectId) -> Result<Header, ScmError> {
     let header = repo.find_header(id).map_err(read_error)?;
     match workcell_git::chain_too_long(&header) {
@@ -3014,6 +3112,11 @@ fn checked_header(repo: &Repository, id: ObjectId) -> Result<Header, ScmError> {
     }
 }
 
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test-only: reads the blob a test checks"
+)]
 fn text_of(repo: &Repository, id: gix::ObjectId) -> Result<String, ScmError> {
     let object = repo.find_object(id).map_err(read_error)?;
     Ok(String::from_utf8_lossy(&object.data).into_owned())
@@ -3102,6 +3205,10 @@ fn worktree_mark(item: &WorktreeItem) -> Option<(GitMark, Option<&BStr>)> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests build and read the repositories they check in process"
+)]
 mod tests {
     use super::{
         Apart, BODY_CUT, BaseState, BranchState, COMMIT_DIFF_FILES, COMPARE_BUDGET, Comparison,

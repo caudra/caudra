@@ -159,7 +159,10 @@ pub(super) type Stages = [Option<StageEntry>; 3];
 impl Repo {
     /// What each stage of a conflicted path holds, or `None` when the path is
     /// not conflicted.
-    pub fn conflict_sides(&self, relative: &str) -> Result<Option<ConflictSides>, ScmError> {
+    pub(in crate::scm) fn conflict_sides(
+        &self,
+        relative: &str,
+    ) -> Result<Option<ConflictSides>, ScmError> {
         let repo = self.open()?;
         let stages = stages(&repo, relative)?;
         if stages.iter().all(Option::is_none) {
@@ -386,6 +389,10 @@ fn stage_ids(stages: &Stages) -> ConflictStages {
 
 /// A stage's text, or `None` when it is not a regular file, is past the size
 /// limit, or is not UTF-8 text.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn stage_text(repo: &Repository, stage: StageEntry) -> Result<Option<String>, ScmError> {
     if !matches!(stage.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
         || repo.find_header(stage.id).map_err(read_error)?.size() > MAX_FILE_BYTES
@@ -452,6 +459,10 @@ fn operation(repo: &Repository) -> Option<Operation> {
         .or_else(|| head(STASH_REF).map(|_| Operation::Stash))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn labels(repo: &Repository) -> ConflictLabels {
     let current = head_label(repo);
     let Some(operation) = operation(repo) else {
@@ -506,6 +517,10 @@ fn rebase_state(repo: &Repository, name: &str) -> Option<String> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn parent(repo: &Repository, id: ObjectId) -> Option<ObjectId> {
     let commit = repo.find_commit(id).ok()?;
     commit.parent_ids().next().map(|parent| parent.detach())

@@ -240,6 +240,7 @@ pub(crate) mod tests {
     use std::path::Path;
     use std::process::{Command, Output};
 
+    use caudra_files::scm::engine::{Checked, Engine};
     use ratatui::layout::Position;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -375,9 +376,13 @@ pub(crate) mod tests {
     }
 
     fn still_conflicted(dir: &Path) -> bool {
-        Repo::discover(dir)
-            .expect("a repository")
-            .conflict_sides(FILE)
+        let repo = Repo::discover(dir).expect("a repository");
+        Engine::current()
+            .conflict_sides(
+                &Checked::worktree(&repo).expect("a worktree"),
+                FILE,
+                &|| false,
+            )
             .expect("the index")
             .is_some()
     }

@@ -153,7 +153,7 @@ impl Repo {
     /// against where it left `base`, unless `direct`, and list the commits `head` has that `base`
     /// lacks, unless `files_only`. The working tree as `head` reads against where `HEAD` left
     /// `base`, which is what committing it would bring. Folders always compare as they are.
-    pub fn compare(&self, request: &CompareRequest) -> Result<Compared, ScmError> {
+    pub(in crate::scm) fn compare(&self, request: &CompareRequest) -> Result<Compared, ScmError> {
         let resolve = |spec: &Option<String>| {
             spec.as_deref()
                 .map(|spec| self.resolve_revision(spec))
@@ -212,7 +212,11 @@ impl Repo {
     /// The commit `spec` names: a ref by short or full name, peeled through
     /// tags, or anything else git reads as a commit. A full id is read as an
     /// id even where a ref has the same name, as git does.
-    pub fn resolve_revision(&self, spec: &str) -> Result<Resolved, ScmError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
+    pub(in crate::scm) fn resolve_revision(&self, spec: &str) -> Result<Resolved, ScmError> {
         if !valid_revision_spec(spec) {
             return Err(ScmError::InvalidRevision(spec.to_owned()));
         }
@@ -244,7 +248,15 @@ impl Repo {
 
     /// The best common ancestor of two commits, `None` when they share no
     /// history.
-    pub fn merge_base(&self, one: &str, two: &str) -> Result<Option<String>, ScmError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
+    pub(in crate::scm) fn merge_base(
+        &self,
+        one: &str,
+        two: &str,
+    ) -> Result<Option<String>, ScmError> {
         let repo = self.open()?;
         let (one, two) = (commit_id(&repo, one)?, commit_id(&repo, two)?);
         Ok(repo
@@ -258,7 +270,11 @@ impl Repo {
     /// path is another, as across two folders or a rename. Across two
     /// folders, an added file's `from` is where it would be on the old side,
     /// which holds nothing there.
-    pub fn compare_files(&self, old: &SideAt, new: &SideAt) -> Result<CommitFiles, ScmError> {
+    pub(in crate::scm) fn compare_files(
+        &self,
+        old: &SideAt,
+        new: &SideAt,
+    ) -> Result<CommitFiles, ScmError> {
         let repo = self.compare_repository()?;
         let old_tree = self.tree_of(&repo, old)?;
         let new_tree =
@@ -288,7 +304,15 @@ impl Repo {
     /// apart they are does, so they are listed only once that count stayed
     /// within [`COMPARE_BUDGET`]; past it, none are, and the list is marked
     /// truncated.
-    pub fn compare_commits(&self, base: &str, head: &str) -> Result<CommitRange, ScmError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
+    pub(in crate::scm) fn compare_commits(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<CommitRange, ScmError> {
         let repo = self.open()?;
         let (base, head) = (commit_id(&repo, base)?, commit_id(&repo, head)?);
         let commit_graph = repo.commit_graph_if_enabled().map_err(read_error)?;
@@ -325,11 +349,19 @@ impl Repo {
 
     /// One file's bytes on each side, `None` for a side without it. The
     /// working side is read from disk, never from inside another repository.
-    pub fn compare_bytes(&self, old: &SideAt, new: &SideAt) -> Result<BlobSides, ScmError> {
+    pub(in crate::scm) fn compare_bytes(
+        &self,
+        old: &SideAt,
+        new: &SideAt,
+    ) -> Result<BlobSides, ScmError> {
         let repo = self.open()?;
         Ok((self.bytes_at(&repo, old)?, self.bytes_at(&repo, new)?))
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
     fn bytes_at(&self, repo: &Repository, at: &SideAt) -> Result<Option<Vec<u8>>, ScmError> {
         let Side::Commit(id) = &at.side else {
             return self.working_bytes(&at.path);
@@ -362,6 +394,10 @@ impl Repo {
         Ok(repo)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
     fn tree_of(&self, repo: &Repository, at: &SideAt) -> Result<ObjectId, ScmError> {
         match &at.side {
             Side::Commit(id) => Ok(repo
@@ -381,6 +417,10 @@ impl Repo {
     /// but no filter driver, which `repo` names none of; where the filesystem keeps no
     /// executable bit or symlink, the index's mode stands. A nested
     /// repository, and whatever lies inside one, keeps what `HEAD` has.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
     fn working_tree(
         &self,
         repo: &Repository,
@@ -475,6 +515,10 @@ fn revision_kind(full: &BStr) -> RevisionKind {
 }
 
 /// The commit `revision` names, through any tag.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 pub(super) fn commit_id(repo: &Repository, revision: &str) -> Result<ObjectId, ScmError> {
     let unknown = || ScmError::UnknownCommit(revision.to_owned());
     Ok(repo
@@ -488,6 +532,10 @@ pub(super) fn commit_id(repo: &Repository, revision: &str) -> Result<ObjectId, S
 }
 
 /// The folder at `path` in `tree`, the whole tree for an empty path.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn folder_at<'repo>(
     repo: &'repo Repository,
     tree: ObjectId,
@@ -594,6 +642,10 @@ fn confined_error(error: confined::Error, too_large: ScmError) -> ScmError {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests build and read the repositories they check in process"
+)]
 mod tests {
     use std::fs;
     #[cfg(unix)]

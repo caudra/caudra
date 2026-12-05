@@ -18,6 +18,7 @@ disallowed-methods = [
   { path = "workcell_git::discover", reason = "opens a repository in this process; read objects in the git engine (caudra_files::scm::engine) and keep in-process opens to the metadata helpers", allow-invalid = true },
   { path = "gix::Repository::find_object", reason = "reads git objects in this process; read them in the git engine (caudra_files::scm::engine)", allow-invalid = true },
   { path = "gix::Repository::try_find_object", reason = "reads git objects in this process; read them in the git engine (caudra_files::scm::engine)", allow-invalid = true },
+  { path = "gix::Repository::find_header", reason = "reads git objects in this process; read them in the git engine (caudra_files::scm::engine)", allow-invalid = true },
   { path = "gix::Repository::find_commit", reason = "reads git objects in this process; read them in the git engine (caudra_files::scm::engine)", allow-invalid = true },
   { path = "gix::Repository::find_tree", reason = "reads git objects in this process; read them in the git engine (caudra_files::scm::engine)", allow-invalid = true },
   { path = "gix::Repository::find_blob", reason = "reads git objects in this process; read them in the git engine (caudra_files::scm::engine)", allow-invalid = true },

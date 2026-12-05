@@ -46,7 +46,7 @@ impl Repo {
     /// The templates `paths` finds on the branch `base`, local or else
     /// remote-tracking: the first file that exists, then each directory's
     /// templates, `preferred` first and the rest by name.
-    pub fn change_request_templates(
+    pub(in crate::scm) fn change_request_templates(
         &self,
         base: &str,
         paths: &TemplatePaths<'_>,
@@ -85,6 +85,10 @@ impl Repo {
 }
 
 /// The tree of the commit the branch `base` points at, here or on a remote.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn base_tree(repo: &Repository, base: &str) -> Result<ObjectId, ScmError> {
     if !valid_branch_name(base) {
         return Err(ScmError::UnknownRef(base.to_owned()));
@@ -136,6 +140,10 @@ impl<'r> Trees<'r> {
     }
 
     /// The entries of the tree `id`, none when it is no tree.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
     fn entries(&mut self, id: ObjectId) -> Result<&[Entry], ScmError> {
         if !self.read.contains_key(&id) {
             let entries = match self.repo.find_tree(id) {
@@ -231,6 +239,10 @@ fn markdown_files(entries: &[Entry], directory: &str) -> Vec<(String, String, Ob
         .collect()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn is_blob(repo: &Repository, id: ObjectId) -> bool {
     repo.find_header(id)
         .is_ok_and(|header| header.kind() == gix::object::Kind::Blob)
@@ -238,6 +250,10 @@ fn is_blob(repo: &Repository, id: ObjectId) -> bool {
 
 /// The blob's text up to [`MAX_TEMPLATE_BYTES`], `None` for one too large to
 /// be a template.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "worker-side: only the git engine's job handler reaches it"
+)]
 fn body_of(repo: &Repository, id: ObjectId) -> Result<Option<String>, ScmError> {
     if repo.find_header(id).map_err(read_error)?.size() > MAX_BLOB_BYTES {
         return Ok(None);

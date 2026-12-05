@@ -746,7 +746,11 @@ fn measure_the_engine_latency() {
     let checked = Checked::worktree(&repo).unwrap();
     println!(
         "{} changes | runs | p50 ms | p95 ms | min ms | max ms |",
-        repo.status().unwrap().len()
+        Engine::InProcess
+            .status(&checked, &never)
+            .unwrap()
+            .changes
+            .len()
     );
     report("no-op job", timed(NOOP_RUNS, || engine.noop().unwrap()));
     report(
@@ -758,10 +762,7 @@ fn measure_the_engine_latency() {
     report(
         "status in this process",
         timed(STATUS_RUNS, || {
-            repo.status().unwrap();
-            repo.head_label();
-            repo.web_remote().unwrap();
-            repo.operation().unwrap();
+            drop(Engine::InProcess.status(&checked, &never).unwrap())
         }),
     );
 }

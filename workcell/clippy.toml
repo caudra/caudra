@@ -14,6 +14,7 @@ disallowed-methods = [
   { path = "workcell_git::discover", reason = "opens a repository in this process; read objects through a bounded git CLI child and keep in-process opens to refs and config", allow-invalid = true },
   { path = "gix::Repository::find_object", reason = "reads git objects in this process; read them through a bounded git CLI child, such as workspace-scm's git cat-file", allow-invalid = true },
   { path = "gix::Repository::try_find_object", reason = "reads git objects in this process; read them through a bounded git CLI child, such as workspace-scm's git cat-file", allow-invalid = true },
+  { path = "gix::Repository::find_header", reason = "reads git objects in this process; read them through a bounded git CLI child, such as workspace-scm's git cat-file", allow-invalid = true },
   { path = "gix::Repository::find_commit", reason = "reads git objects in this process; read them through a bounded git CLI child, such as workspace-scm's git cat-file", allow-invalid = true },
   { path = "gix::Repository::find_tree", reason = "reads git objects in this process; read them through a bounded git CLI child, such as workspace-scm's git cat-file", allow-invalid = true },
   { path = "gix::Repository::find_blob", reason = "reads git objects in this process; read them through a bounded git CLI child, such as workspace-scm's git cat-file", allow-invalid = true },

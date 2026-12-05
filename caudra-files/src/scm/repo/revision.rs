@@ -144,6 +144,10 @@ impl Objects for Repository {
         Ok((header.kind(), header.size()))
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "worker-side: only the git engine's job handler reaches it"
+    )]
     fn body(&self, id: ObjectId) -> Result<Vec<u8>, ScmError> {
         Ok(self.find_object(id).map_err(read_error)?.detach().data)
     }
