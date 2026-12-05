@@ -257,19 +257,19 @@ The question mark beside a page's title, a section's heading, or a dialog's titl
 
 ### Usage
 
-**Usage** shows what the terminal's [`/usage`](/docs/token-economy/#lifetime-spend) shows for all time, with charts and filters. `/usage` covers the server and every node it manages, and a node's **Usage** tab covers that machine alone. The page reads each machine live when it opens, when you press **Refresh**, and every minute while it is visible. A machine that is offline, that another server manages, or whose Caudra is too old to report usage stays out of every number. The line above the totals says how many nodes are included and names each one left out, with the reason.
+**Usage** shows what the terminal's [`/usage`](/docs/token-economy/#lifetime-spend) shows for all time, with charts and filters. `/usage` covers the server and every node it manages, and a node's **Usage** tab covers that machine alone. The page reads each machine live when it opens, when you press **Refresh**, and every minute while it is visible. A machine that is offline, that another server manages, whose Caudra is too old to report usage, or that does not know the browser's time zone stays out of every number. The line above the totals says how many nodes are included and names each one left out, with the reason.
 
 The toolbar picks:
 
 - **Range:** the last 24 hours, 7, 30, or 90 days, 12 months, or all time. The chart shows hours for 24 hours, days up to 90 days, weeks starting Monday for 12 months, and months for all time, in the browser's time zone.
 - **Measure:** cost, tokens, or turns.
-- **Paid by:** for cost, **Billed** spend or spend **Covered** by subscriptions, priced at API rates. The two are never added together. A range with no billed spend opens on **Covered**.
+- **Paid by:** for cost, **Billed** spend or spend **Covered** by subscriptions, priced at API rates. The two are never added together. A range with covered spend and no billed spend opens on **Covered**.
 - **Split by:** the colours of the chart, by model, provider, credential, project, purpose, token type, or, on `/usage`, node.
 - **Project** and, on `/usage`, **Nodes**.
 
-A click on a part of the chart, an entry in its legend, or a row of a breakdown adds that filter. Each filter shows as a chip that removes it. The address holds the whole view, so a reload, Back, or a shared link opens it again.
+A click on a part of the chart, an entry in its legend, or a row of a breakdown adds that filter. Each filter shows as a chip that removes it. The address holds the range, the choices above, the filters, the breakdown tab, and an open session, so a reload, Back, or a shared link opens the same view.
 
-The totals compare each figure with the period of the same length before it. Below the chart, **Breakdown** lists models, providers, credentials, purposes, projects, and nodes with billed and covered spend side by side. **Top sessions** lists the sessions whose last activity falls in the range, costliest first. A row opens that session's spend by model and by purpose, as `/usage` shows it for one session, and **Open session** opens it when the workspace lists it. The figures are the spend each session recorded. **Cache warming** matches the [block in `/usage`](/docs/token-economy/#cache-warming). Quotas stay on **Credentials**, which the page links to.
+The totals compare each figure with the period of the same length before it. A 7-day range runs from midnight six days ago until now, and the earlier period is exactly as long. Below the chart, **Breakdown** lists models, providers, credentials, purposes, projects, and nodes with billed and covered spend side by side. **Top sessions** lists the sessions whose last activity falls in the range, costliest first, with each session's total rather than its spend inside the range. A row opens that session's spend by model and by purpose, and **Open session** opens it when the workspace lists it. These figures are the spend each session recorded. For sessions saved by an older Caudra, `/usage` in the terminal may also estimate turns that have no recorded price. **Cache warming** matches the [block in `/usage`](/docs/token-economy/#cache-warming). Quotas stay on **Credentials**, which the page links to.
 
 ### Built-in docs
 
