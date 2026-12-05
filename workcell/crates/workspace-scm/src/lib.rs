@@ -15,12 +15,12 @@ use std::{
     time::Duration,
 };
 
-use gix::{refs::TargetRef, remote::Direction};
+use gix::{bstr::BStr, remote::Direction};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs,
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{OwnedSemaphorePermit, Semaphore},
     time::{Instant, sleep, timeout, timeout_at},
@@ -66,8 +66,25 @@ const CAT_FILE_MISSING: &[u8] = b"missing";
 /// The refs a log request reads, and the bytes of their names in all, so a
 /// repository with a great many refs decorates its log from the first of
 /// them rather than reading every one.
-const MAX_LOG_REF_TARGETS: usize = 10_000;
-const MAX_LOG_REF_NAME_BYTES: usize = 1_024 * 1_024;
+const MAX_LOG_REF_TARGETS: usize = 100_000;
+const MAX_LOG_REF_NAME_BYTES: usize = 4 * 1_024 * 1_024;
+/// The namespaces a log lists refs from, in the order `git for-each-ref`
+/// sorts them, with the kind of ref each holds.
+const LOG_REF_NAMESPACES: [(&str, ScmRefKind); 3] = [
+    ("refs/heads/", ScmRefKind::Branch),
+    ("refs/remotes/", ScmRefKind::Remote),
+    ("refs/tags/", ScmRefKind::Tag),
+];
+/// Each ref as its object id, the id a tag peels to and that object's kind,
+/// `s` when it is symbolic, and its full name. Peeling reads every ref's
+/// object, so git fails the listing on a ref at a missing object.
+const PEELED_REF_FORMAT: &str = "--format=%(objectname)%00%(*objectname)%00%(*objecttype)%00%(if)%(symref)%(then)s%(end)%00%(refname)";
+/// [`PEELED_REF_FORMAT`] without the fields that read objects.
+const UNPEELED_REF_FORMAT: &str =
+    "--format=%(objectname)%00%00%00%(if)%(symref)%(then)s%(end)%00%(refname)";
+/// Longer than a ref's fields besides its short name, with their separators.
+const MAX_REF_FIELDS_BYTES: usize = 256;
+const TAG_KIND: &[u8] = b"tag";
 const CONFIG_FILE_NAME: &str = "config";
 const SHALLOW_FILE_NAME: &str = "shallow";
 /// The ref a detached `HEAD` is listed as.
@@ -543,9 +560,30 @@ impl ScmGroup {
         let head_id = head_object_id(&repo)?;
         let head = revision_from_head(head_id.as_ref())?;
         let tracking = tracking(&repo)?;
-        let ref_targets = ref_targets(&repo, head_id, deadline, token)?;
+        let current = repo
+            .head_name()
+            .map_err(|_| ScmError::RepositoryUnavailable)?;
         let object_hash = repo.object_hash();
         drop(repo);
+        let (mut ref_targets, admission) = ref_targets(
+            &self.git_executable,
+            repository.resource.git_dir(),
+            current.as_ref().map(|current| current.as_bstr()),
+            object_hash,
+            deadline,
+            token,
+            admission,
+        )
+        .await?;
+        if current.is_none()
+            && let Some(head) = head_id
+        {
+            ref_targets.push(RefTarget {
+                name: DETACHED_HEAD.to_owned(),
+                kind: ScmRefKind::Head,
+                target: head,
+            });
+        }
         let mut objects = CatFile::spawn(
             &self.git_executable,
             repository.resource.git_dir(),
@@ -587,7 +625,7 @@ impl ScmGroup {
                 token,
             )
             .await?;
-            let refs = page_refs(&mut objects, ref_targets, &page.commits).await?;
+            let refs = page_refs(ref_targets, &page.commits)?;
             let next_offset = offset.saturating_add(page.commits.len());
             let next_cursor = page
                 .has_more
@@ -1155,6 +1193,28 @@ impl Admitted {
         }
         self.0 = None;
     }
+
+    /// Reaps the child, then hands back the admission it ran under.
+    async fn release(mut self) -> Result<ScmAdmission, ScmError> {
+        if let Some((child, _)) = self.0.as_mut() {
+            terminate_and_reap(child).await;
+        }
+        self.0
+            .take()
+            .map(|(_, admission)| admission)
+            .ok_or(ScmError::OperationFailed)
+    }
+
+    /// Whether the child, once its output ends, exits successfully before
+    /// `deadline`.
+    async fn succeeded(
+        &mut self,
+        deadline: Instant,
+        token: &CancellationToken,
+    ) -> Result<bool, ScmError> {
+        let (child, _) = self.0.as_mut().ok_or(ScmError::OperationFailed)?;
+        Ok(within(token, deadline, child.wait()).await?.success())
+    }
 }
 
 impl Drop for Admitted {
@@ -1262,15 +1322,9 @@ async fn spawn_object_reader(
     token: &CancellationToken,
 ) -> Result<(Child, ChildStdin, BufReader<ChildStdout>), ScmError> {
     check_cancelled(token)?;
-    let mut git_dir_option = OsString::from(GIT_DIR_OPTION);
-    git_dir_option.push(git_dir);
-    let mut child = object_reader_command(git_executable, std::env::vars_os())
-        .arg(git_dir_option)
+    let mut child = git_dir_reader(git_executable, git_dir)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn()
         .map_err(|_| ScmError::OperationFailed)?;
     let (Some(requests), Some(answers)) = (child.stdin.take(), child.stdout.take()) else {
@@ -1278,6 +1332,43 @@ async fn spawn_object_reader(
         return Err(ScmError::OperationFailed);
     };
     Ok((child, requests, BufReader::new(answers)))
+}
+
+/// A `git for-each-ref` child that lists the refs of [`LOG_REF_NAMESPACES`]
+/// in `format`.
+async fn spawn_ref_lister(
+    git_executable: &Path,
+    git_dir: &Path,
+    format: &str,
+    token: &CancellationToken,
+) -> Result<(Child, BufReader<ChildStdout>), ScmError> {
+    check_cancelled(token)?;
+    let mut child = git_dir_reader(git_executable, git_dir)
+        .arg("for-each-ref")
+        .arg(format)
+        .args(LOG_REF_NAMESPACES.map(|(namespace, _)| namespace))
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|_| ScmError::OperationFailed)?;
+    let Some(listing) = child.stdout.take() else {
+        terminate_and_reap(&mut child).await;
+        return Err(ScmError::OperationFailed);
+    };
+    Ok((child, BufReader::new(listing)))
+}
+
+/// A git reader of `git_dir` whose output is piped and whose errors are
+/// dropped, killed should it outlive its handle.
+fn git_dir_reader(git_executable: &Path, git_dir: &Path) -> Command {
+    let mut git_dir_option = OsString::from(GIT_DIR_OPTION);
+    git_dir_option.push(git_dir);
+    let mut command = object_reader_command(git_executable, std::env::vars_os());
+    command
+        .arg(git_dir_option)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
 }
 
 impl CommitObjectStore for CatFile {
@@ -1598,90 +1689,163 @@ fn node_index(nodes: &[LogNode]) -> HashMap<gix::ObjectId, usize> {
         .collect()
 }
 
-/// A ref a log page may name, and the object it points at before peeling.
+/// A ref a log page may name, and the object it points at once peeled.
+#[derive(Debug, PartialEq, Eq)]
 struct RefTarget {
     name: String,
     kind: ScmRefKind,
     target: gix::ObjectId,
 }
 
-/// Every branch, remote branch and tag that points at an object, the
-/// checked-out branch as `HEAD`'s, and `HEAD` itself when it is detached. A
-/// remote's symbolic `HEAD` only repeats one of its branches. Only the first
-/// [`MAX_LOG_REF_TARGETS`] refs, and names of up to [`MAX_LOG_REF_NAME_BYTES`]
-/// in all, in that order, and only until `deadline`.
-fn ref_targets(
-    repository: &gix::Repository,
-    head: Option<gix::ObjectId>,
-    deadline: Instant,
-    token: &CancellationToken,
-) -> Result<Vec<RefTarget>, ScmError> {
-    let current = repository
-        .head_name()
-        .map_err(|_| ScmError::RepositoryUnavailable)?;
-    let platform = repository
-        .references()
-        .map_err(|_| ScmError::RepositoryUnavailable)?;
-    let mut targets = Vec::new();
-    let mut name_bytes = 0_usize;
-    'kinds: for (kind, references) in [
-        (ScmRefKind::Branch, platform.local_branches()),
-        (ScmRefKind::Remote, platform.remote_branches()),
-        (ScmRefKind::Tag, platform.tags()),
-    ] {
-        for reference in references.map_err(|_| ScmError::RepositoryUnavailable)? {
-            check_cancelled(token)?;
-            if Instant::now() >= deadline {
-                return Err(ScmError::ReadTimeLimit);
-            }
-            let reference = reference.map_err(|_| ScmError::RepositoryUnavailable)?;
-            let TargetRef::Object(target) = reference.target() else {
-                continue;
-            };
-            let name = reference.name().shorten().to_string();
-            name_bytes = name_bytes.saturating_add(name.len());
-            if targets.len() == MAX_LOG_REF_TARGETS || name_bytes > MAX_LOG_REF_NAME_BYTES {
-                break 'kinds;
-            }
-            let checked_out = current
-                .as_ref()
-                .is_some_and(|current| current.as_ref() == reference.name());
-            targets.push(RefTarget {
-                name,
-                kind: match kind {
-                    ScmRefKind::Branch if checked_out => ScmRefKind::Head,
-                    kind => kind,
-                },
-                target: target.to_owned(),
-            });
-        }
-    }
-    if current.is_none()
-        && let Some(head) = head
-    {
-        targets.push(RefTarget {
-            name: DETACHED_HEAD.to_owned(),
-            kind: ScmRefKind::Head,
-            target: head,
-        });
-    }
-    Ok(targets)
+/// The refs one listing names, and whether a bound cut the listing short.
+struct ListedRefs {
+    targets: Vec<RefTarget>,
+    cut_short: bool,
 }
 
-/// The refs of `targets` naming one of `commits` once peeled, by kind and
-/// then name.
-async fn page_refs(
-    objects: &mut impl CommitObjectStore,
-    targets: Vec<RefTarget>,
-    commits: &[ScmCommit],
-) -> Result<Vec<ScmRef>, ScmError> {
-    let page: HashSet<&str> = commits.iter().map(|commit| commit.id.as_str()).collect();
-    let mut buffer = Vec::new();
-    let mut refs = Vec::new();
-    for RefTarget { name, kind, target } in targets {
-        let Some(target) = peel(objects, target, &mut buffer).await? else {
+/// Every branch, remote branch and tag that points at an object, peeled, and
+/// the checked-out branch `current` as `HEAD`'s, listed by a
+/// `git for-each-ref` child under `admission`, which comes back once the
+/// child is reaped. A remote's symbolic `HEAD` only repeats one of its
+/// branches. Only the first [`MAX_LOG_REF_TARGETS`] refs, and names of up to
+/// [`MAX_LOG_REF_NAME_BYTES`] in all, in that order, and only until
+/// `deadline`.
+///
+/// Known limits: when git fails the listing, as it does on a ref at a missing
+/// object, a second child lists the refs unpeeled, so annotated tags decorate
+/// nothing. Git before 2.44 peels a tag only once, so there a tag of a tag
+/// decorates nothing.
+async fn ref_targets(
+    git_executable: &Path,
+    git_dir: &Path,
+    current: Option<&BStr>,
+    object_hash: gix::hash::Kind,
+    deadline: Instant,
+    token: &CancellationToken,
+    mut admission: ScmAdmission,
+) -> Result<(Vec<RefTarget>, ScmAdmission), ScmError> {
+    for format in [PEELED_REF_FORMAT, UNPEELED_REF_FORMAT] {
+        let (child, mut listing) = spawn_ref_lister(git_executable, git_dir, format, token).await?;
+        let mut lister = Admitted(Some((child, admission)));
+        let listed = read_ref_targets(&mut listing, current, object_hash, deadline, token).await;
+        let succeeded = match &listed {
+            Ok(listed) if !listed.cut_short => lister.succeeded(deadline, token).await,
+            _ => Ok(true),
+        };
+        admission = lister.release().await?;
+        if succeeded? {
+            return Ok((listed?.targets, admission));
+        }
+    }
+    Err(ScmError::RepositoryUnavailable)
+}
+
+/// The refs a listing in [`PEELED_REF_FORMAT`] or [`UNPEELED_REF_FORMAT`]
+/// names, until a bound of [`ref_targets`] cuts it short.
+async fn read_ref_targets(
+    listing: &mut (impl AsyncBufRead + Unpin),
+    current: Option<&BStr>,
+    object_hash: gix::hash::Kind,
+    deadline: Instant,
+    token: &CancellationToken,
+) -> Result<ListedRefs, ScmError> {
+    let mut targets = Vec::new();
+    let mut name_bytes = 0_usize;
+    let mut record = Vec::new();
+    loop {
+        if targets.len() == MAX_LOG_REF_TARGETS {
+            return Ok(ListedRefs {
+                targets,
+                cut_short: true,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(ScmError::ReadTimeLimit);
+        }
+        let limit = MAX_REF_FIELDS_BYTES + (MAX_LOG_REF_NAME_BYTES - name_bytes);
+        record.clear();
+        within(
+            token,
+            deadline,
+            (&mut *listing)
+                .take(limit as u64)
+                .read_until(b'\n', &mut record),
+        )
+        .await?;
+        let Some(fields) = record.strip_suffix(b"\n") else {
+            return Ok(ListedRefs {
+                targets,
+                cut_short: record.len() == limit,
+            });
+        };
+        let Some(target) = ref_target(fields, current, object_hash)? else {
             continue;
         };
+        name_bytes = name_bytes.saturating_add(target.name.len());
+        if name_bytes > MAX_LOG_REF_NAME_BYTES {
+            return Ok(ListedRefs {
+                targets,
+                cut_short: true,
+            });
+        }
+        targets.push(target);
+    }
+}
+
+/// The ref one listed record names, or `None` for a symbolic ref or a tag
+/// git peeled only as far as another tag.
+fn ref_target(
+    record: &[u8],
+    current: Option<&BStr>,
+    object_hash: gix::hash::Kind,
+) -> Result<Option<RefTarget>, ScmError> {
+    let mut fields = record.splitn(5, |byte| *byte == 0);
+    let (Some(object), Some(peeled), Some(peeled_kind), Some(symbolic), Some(name)) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err(ScmError::RepositoryUnavailable);
+    };
+    if !symbolic.is_empty() || peeled_kind == TAG_KIND {
+        return Ok(None);
+    }
+    let (short_name, kind) = LOG_REF_NAMESPACES
+        .iter()
+        .find_map(|(namespace, kind)| Some((name.strip_prefix(namespace.as_bytes())?, *kind)))
+        .ok_or(ScmError::RepositoryUnavailable)?;
+    let object = full_object_id(object, object_hash)?;
+    let target = if peeled.is_empty() {
+        object
+    } else {
+        full_object_id(peeled, object_hash)?
+    };
+    let checked_out = current.is_some_and(|current| current == name);
+    Ok(Some(RefTarget {
+        name: String::from_utf8_lossy(short_name).into_owned(),
+        kind: match kind {
+            ScmRefKind::Branch if checked_out => ScmRefKind::Head,
+            kind => kind,
+        },
+        target,
+    }))
+}
+
+/// `hex` as an object id, refused unless it is a full id of `object_hash`.
+fn full_object_id(hex: &[u8], object_hash: gix::hash::Kind) -> Result<gix::ObjectId, ScmError> {
+    gix::ObjectId::from_hex(hex)
+        .ok()
+        .filter(|id| id.kind() == object_hash)
+        .ok_or(ScmError::RepositoryUnavailable)
+}
+
+/// The refs of `targets` naming one of `commits`, by kind and then name.
+fn page_refs(targets: Vec<RefTarget>, commits: &[ScmCommit]) -> Result<Vec<ScmRef>, ScmError> {
+    let page: HashSet<&str> = commits.iter().map(|commit| commit.id.as_str()).collect();
+    let mut refs = Vec::new();
+    for RefTarget { name, kind, target } in targets {
         let target = target.to_string();
         if page.contains(target.as_str()) {
             refs.push(scm_ref(name, kind, target)?);
@@ -3051,16 +3215,22 @@ mod tests {
     const UPSTREAM: &str = "origin/main";
     const OBJECT_ID: &str = "1111111111111111111111111111111111111111";
     const OTHER_OBJECT_ID: &str = "2222222222222222222222222222222222222222";
+    const SHA256_OBJECT_ID: &str =
+        "1111111111111111111111111111111111111111111111111111111111111111";
     const STALL_LIMIT: Duration = Duration::from_millis(50);
     /// Wide enough for every index a test names a tag by, so packed tags sort.
-    const SHORT_REF_NAME: usize = 5;
+    const SHORT_REF_NAME: usize = 6;
     const MAIN_BRANCH: &str = "main";
+    const CURRENT_BRANCH: &str = "refs/heads/main";
     /// Divides what [`MAIN_BRANCH`] leaves of a log's ref name bytes, so
     /// [`LONG_REF_NAMES`] tags fill them exactly.
-    const LONG_REF_NAME: usize = 1_026;
+    const LONG_REF_NAME: usize = 1_023;
     const LONG_REF_NAMES: usize = (MAX_LOG_REF_NAME_BYTES - MAIN_BRANCH.len()) / LONG_REF_NAME;
-    /// A packed tag after every padded index, whose object id is no id.
-    const UNREADABLE_TAG: &str = "not-an-object-id refs/tags/~\n";
+    /// A tag that sorts after every tag named by a padded index.
+    const LAST_TAG: &str = "zz";
+    const NESTED_TAG: &str = "nested";
+    const FOR_EACH_REF: &str = "for-each-ref";
+    const CAT_FILE: &str = "cat-file";
 
     #[tokio::test]
     async fn discovery_distinguishes_absent_repositories_from_corrupt_or_missing_roots() {
@@ -4559,19 +4729,50 @@ mod tests {
         assert!(rustix::process::test_kill_process(pid).is_err());
     }
 
+    /// A git that adds its process id and subcommand to `spawned`, then runs
+    /// as git does.
+    #[cfg(unix)]
+    fn spawn_logging_git(directory: &Path, spawned: &Path) -> PathBuf {
+        fake_git(
+            directory,
+            &format!("echo \"$$ $2\" >> '{}'\nexec git \"$@\"", spawned.display()),
+        )
+    }
+
+    /// The process id and subcommand of every child [`spawn_logging_git`]
+    /// started, in the order it started them.
+    #[cfg(unix)]
+    fn spawned_children(spawned: &Path) -> Vec<(rustix::process::Pid, String)> {
+        std_fs::read_to_string(spawned)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let (pid, subcommand) = line.split_once(' ').unwrap();
+                (
+                    rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap(),
+                    subcommand.to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn subcommands(spawned: &Path) -> Vec<String> {
+        spawned_children(spawned)
+            .into_iter()
+            .map(|(_, subcommand)| subcommand)
+            .collect()
+    }
+
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_log_reaps_its_object_reader() {
+    async fn a_log_reaps_its_git_readers() {
         let _serial = concurrency_test_lock().lock().await;
         let fixture = fixture(true).await;
         let scripts = tempfile::tempdir().unwrap();
-        let pid_file = scripts.path().join("pid");
-        let git = fake_git(
-            scripts.path(),
-            &format!("echo $$ > '{}'\nexec git \"$@\"", pid_file.display()),
-        );
+        let spawned = scripts.path().join("spawned");
         let group = ScmGroup {
-            git_executable: Arc::new(git),
+            git_executable: Arc::new(spawn_logging_git(scripts.path(), &spawned)),
             ..fixture.group.clone()
         };
 
@@ -4580,9 +4781,11 @@ mod tests {
             .await
             .unwrap();
 
-        let pid = std_fs::read_to_string(&pid_file).unwrap();
-        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
-        assert!(rustix::process::test_kill_process(pid).is_err());
+        let children = spawned_children(&spawned);
+        assert!(!children.is_empty());
+        for (pid, _) in children {
+            assert!(rustix::process::test_kill_process(pid).is_err());
+        }
         assert!(
             concurrency()
                 .try_acquire_many(u32::try_from(MAX_CONCURRENT_SCM_OPERATIONS).unwrap())
@@ -4597,9 +4800,16 @@ mod tests {
             .collect()
     }
 
+    /// A log aborted while a git child of `subcommand` has written `written`
+    /// and stalls keeps its admission until that child is reaped.
     #[cfg(unix)]
+    #[test_case(FOR_EACH_REF, true ; "mid listing")]
+    #[test_case(CAT_FILE, false ; "reading objects")]
     #[tokio::test]
-    async fn an_aborted_log_holds_its_admission_until_its_object_reader_is_reaped() {
+    async fn an_aborted_log_holds_its_admission_until_its_git_reader_is_reaped(
+        subcommand: &str,
+        written: bool,
+    ) {
         let _serial = concurrency_test_lock().lock().await;
         let fixture = fixture(true).await;
         let scripts = tempfile::tempdir().unwrap();
@@ -4611,9 +4821,17 @@ mod tests {
                 .unwrap()
                 .success()
         );
+        let output = if written {
+            format!("printf '{OBJECT_ID}\\000\\000\\000\\000{CURRENT_BRANCH}\\n'")
+        } else {
+            String::new()
+        };
         let git = fake_git(
             scripts.path(),
-            &format!("echo $$ > '{}'\nexec sleep 600", started.display()),
+            &format!(
+                "if [ \"$2\" = {subcommand} ]; then\n{output}\necho $$ > '{}'\nexec sleep 600\nfi\nexec git \"$@\"",
+                started.display()
+            ),
         );
         let group = ScmGroup {
             git_executable: Arc::new(git),
@@ -4633,9 +4851,11 @@ mod tests {
         assert!(rustix::process::test_kill_process(reader[0]).is_err());
     }
 
+    /// Git peels every tag as it lists the refs, so a log reads no tagged
+    /// object itself, however large, and runs one child of each kind.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_log_replaces_its_object_reader_rather_than_read_a_large_body_nobody_wanted() {
+    async fn a_log_peels_its_tags_without_reading_what_they_tag() {
         let fixture = fixture(true).await;
         let root = fixture._root.path();
         std_fs::write(
@@ -4648,12 +4868,8 @@ mod tests {
         git(root, &["tag", "b-head"]);
         let scripts = tempfile::tempdir().unwrap();
         let spawned = scripts.path().join("spawned");
-        let git = fake_git(
-            scripts.path(),
-            &format!("echo $$ >> '{}'\nexec git \"$@\"", spawned.display()),
-        );
         let group = ScmGroup {
-            git_executable: Arc::new(git),
+            git_executable: Arc::new(spawn_logging_git(scripts.path(), &spawned)),
             ..fixture.group.clone()
         };
 
@@ -4669,13 +4885,9 @@ mod tests {
             .collect();
         assert_eq!(
             refs,
-            [(ScmRefKind::Head, "main"), (ScmRefKind::Tag, "b-head")]
+            [(ScmRefKind::Head, MAIN_BRANCH), (ScmRefKind::Tag, "b-head")]
         );
-        let readers = pids(&std_fs::read_to_string(&spawned).unwrap());
-        assert_eq!(readers.len(), 2);
-        for reader in readers {
-            assert!(rustix::process::test_kill_process(reader).is_err());
-        }
+        assert_eq!(subcommands(&spawned), [FOR_EACH_REF, CAT_FILE]);
     }
 
     #[cfg(unix)]
@@ -4707,74 +4919,144 @@ mod tests {
         assert!(rustix::process::test_kill_process(second).is_err());
     }
 
-    /// A repository whose `HEAD` is `main`, with `tags` more tags on it,
-    /// each named by its index padded to `name_length`, and after them, when
-    /// `unreadable_after`, a tag no reader can read.
-    fn tagged(
-        tags: usize,
-        name_length: usize,
-        unreadable_after: bool,
-    ) -> (tempfile::TempDir, gix::ObjectId) {
-        let root = tempfile::tempdir().unwrap();
-        init_repository(root.path());
-        git(root.path(), &["commit", "--allow-empty", "-m", "initial"]);
-        let head = git_text(root.path(), &["rev-parse", "HEAD"]);
-        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+    /// A listing in [`PEELED_REF_FORMAT`] of the branch [`MAIN_BRANCH`] and
+    /// then `tags` tags, each at [`OBJECT_ID`] and named by its index padded
+    /// to `name_length`.
+    fn listing(tags: usize, name_length: usize) -> Vec<u8> {
+        let mut listing = format!("{OBJECT_ID}\0\0\0\0{CURRENT_BRANCH}\n");
         for index in 0..tags {
-            packed.push_str(&format!("{head} refs/tags/{index:0>name_length$}\n"));
+            listing.push_str(&format!(
+                "{OBJECT_ID}\0\0\0\0refs/tags/{index:0>name_length$}\n"
+            ));
         }
-        if unreadable_after {
-            packed.push_str(UNREADABLE_TAG);
-        }
-        std_fs::write(root.path().join(".git/packed-refs"), packed).unwrap();
-        (root, gix::ObjectId::from_hex(head.as_bytes()).unwrap())
+        listing.into_bytes()
     }
 
-    /// The repository at `root`, opened as [`verify_repository`] opens it, for its refs.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the refs a log reads, from an open as verify_repository's"
-    )]
-    fn refs_of(root: &Path) -> gix::Repository {
-        gix::open(root).unwrap()
+    async fn read_listing(
+        listing: &[u8],
+        deadline: Instant,
+        token: &CancellationToken,
+    ) -> Result<ListedRefs, ScmError> {
+        read_ref_targets(
+            &mut &*listing,
+            Some(BStr::new(CURRENT_BRANCH)),
+            gix::hash::Kind::Sha1,
+            deadline,
+            token,
+        )
+        .await
     }
 
-    #[test_case(MAX_LOG_REF_TARGETS - 1, SHORT_REF_NAME, false, MAX_LOG_REF_TARGETS ; "as many as fit")]
-    #[test_case(MAX_LOG_REF_TARGETS, SHORT_REF_NAME, true, MAX_LOG_REF_TARGETS ; "too many")]
-    #[test_case(LONG_REF_NAMES, LONG_REF_NAME, false, LONG_REF_NAMES + 1 ; "names that fill the bytes")]
-    #[test_case(LONG_REF_NAMES + 1, LONG_REF_NAME, true, LONG_REF_NAMES + 1 ; "names past the bytes")]
-    fn a_log_reads_its_refs_within_their_bounds(
+    #[test_case(1, SHORT_REF_NAME, 2, false ; "fewer than fit")]
+    #[test_case(MAX_LOG_REF_TARGETS - 1, SHORT_REF_NAME, MAX_LOG_REF_TARGETS, true ; "as many as fit")]
+    #[test_case(MAX_LOG_REF_TARGETS, SHORT_REF_NAME, MAX_LOG_REF_TARGETS, true ; "too many")]
+    #[test_case(LONG_REF_NAMES, LONG_REF_NAME, LONG_REF_NAMES + 1, false ; "names that fill the bytes")]
+    #[test_case(LONG_REF_NAMES + 1, LONG_REF_NAME, LONG_REF_NAMES + 1, true ; "names past the bytes")]
+    #[tokio::test]
+    async fn a_log_reads_its_refs_within_their_bounds(
         tags: usize,
         name_length: usize,
-        unreadable_after: bool,
         listed: usize,
+        cut_short: bool,
     ) {
-        let (root, head) = tagged(tags, name_length, unreadable_after);
-
-        let targets = ref_targets(
-            &refs_of(root.path()),
-            Some(head),
+        let read = read_listing(
+            &listing(tags, name_length),
             Instant::now() + GIT_TIMEOUT,
             &CancellationToken::new(),
         )
+        .await
         .unwrap();
 
-        assert_eq!(targets[0].name, MAIN_BRANCH);
-        assert_eq!(targets.len(), listed);
+        assert_eq!(read.targets[0].name, MAIN_BRANCH);
+        assert_eq!(read.targets.len(), listed);
+        assert_eq!(read.cut_short, cut_short);
     }
 
     #[test_case(true, Instant::now() + GIT_TIMEOUT, ScmError::Cancelled ; "cancelled")]
     #[test_case(false, Instant::now(), ScmError::ReadTimeLimit ; "past its deadline")]
-    fn a_log_stops_reading_its_refs_when(cancelled: bool, deadline: Instant, expected: ScmError) {
-        let (root, head) = tagged(1, SHORT_REF_NAME, false);
+    #[tokio::test]
+    async fn a_log_stops_reading_its_refs_when(
+        cancelled: bool,
+        deadline: Instant,
+        expected: ScmError,
+    ) {
         let token = CancellationToken::new();
         if cancelled {
             token.cancel();
         }
 
-        let refused = ref_targets(&refs_of(root.path()), Some(head), deadline, &token);
+        let refused = read_listing(&listing(1, SHORT_REF_NAME), deadline, &token).await;
 
         assert_eq!(refused.err(), Some(expected));
+    }
+
+    #[test_case("{id}\0\0\0\0refs/heads/main", Ok(Some((ScmRefKind::Head, "main", OBJECT_ID))) ; "the checked out branch")]
+    #[test_case("{id}\0\0\0\0refs/heads/side", Ok(Some((ScmRefKind::Branch, "side", OBJECT_ID))) ; "another branch")]
+    #[test_case("{id}\0\0\0\0refs/remotes/origin/main", Ok(Some((ScmRefKind::Remote, UPSTREAM, OBJECT_ID))) ; "a remote branch")]
+    #[test_case("{id}\0{other}\0commit\0\0refs/tags/v1", Ok(Some((ScmRefKind::Tag, "v1", OTHER_OBJECT_ID))) ; "an annotated tag")]
+    #[test_case("{id}\0\0\0s\0refs/remotes/origin/HEAD", Ok(None) ; "a symbolic ref")]
+    #[test_case("{id}\0{other}\0tag\0\0refs/tags/nested", Ok(None) ; "a tag peeled only as far as a tag")]
+    #[test_case("{id}\0\0\0\0refs/notes/commits", Err(ScmError::RepositoryUnavailable) ; "a namespace not listed")]
+    #[test_case("{id}\0\0\0refs/heads/main", Err(ScmError::RepositoryUnavailable) ; "a field short")]
+    #[test_case("111\0\0\0\0refs/heads/main", Err(ScmError::RepositoryUnavailable) ; "a shortened id")]
+    #[test_case("{sha256}\0\0\0\0refs/heads/main", Err(ScmError::RepositoryUnavailable) ; "an id of another hash")]
+    #[test_case("{id}\0{other}1\0commit\0\0refs/tags/v1", Err(ScmError::RepositoryUnavailable) ; "a peeled id that is no id")]
+    fn a_listed_ref_is_read_as_git_writes_it(
+        record: &str,
+        expected: Result<Option<(ScmRefKind, &str, &str)>, ScmError>,
+    ) {
+        let record = record
+            .replace("{id}", OBJECT_ID)
+            .replace("{other}", OTHER_OBJECT_ID)
+            .replace("{sha256}", SHA256_OBJECT_ID);
+
+        let target = ref_target(
+            record.as_bytes(),
+            Some(BStr::new(CURRENT_BRANCH)),
+            gix::hash::Kind::Sha1,
+        );
+
+        let expected = expected.map(|target| {
+            target.map(|(kind, name, id)| RefTarget {
+                name: name.to_owned(),
+                kind,
+                target: gix::ObjectId::from_hex(id.as_bytes()).unwrap(),
+            })
+        });
+        assert_eq!(target, expected);
+    }
+
+    #[test]
+    fn a_listed_name_past_utf8_reads_as_git_shows_it() {
+        let mut record = format!("{OBJECT_ID}\0\0\0\0refs/heads/a").into_bytes();
+        record.push(0xff);
+
+        let target = ref_target(&record, None, gix::hash::Kind::Sha1)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(target.name, "a\u{fffd}");
+    }
+
+    /// A name whose bytes as listed fit what the listing keeps can still
+    /// pass it once shown, each byte that is no UTF-8 then taking three.
+    #[tokio::test]
+    async fn a_name_past_the_bytes_once_shown_cuts_the_listing_short() {
+        let mut listing = listing(LONG_REF_NAMES - 1, LONG_REF_NAME);
+        listing.extend_from_slice(format!("{OBJECT_ID}\0\0\0\0refs/tags/").as_bytes());
+        listing.extend_from_slice(&[0xff; LONG_REF_NAME]);
+        listing.push(b'\n');
+
+        let read = read_listing(
+            &listing,
+            Instant::now() + GIT_TIMEOUT,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(read.targets.len(), LONG_REF_NAMES);
+        assert!(read.cut_short);
     }
 
     #[test]
@@ -4914,7 +5196,7 @@ mod tests {
         (ScmRefKind::Head, "main", "main-1"),
         (ScmRefKind::Remote, UPSTREAM, "initial"),
         (ScmRefKind::Tag, "light", "initial"),
-        (ScmRefKind::Tag, "nested", "main-1"),
+        (ScmRefKind::Tag, "oversized", "main-1"),
         (ScmRefKind::Tag, "v1", "main-1"),
     ] ; "on a branch")]
     #[test_case(true, &[
@@ -4922,7 +5204,7 @@ mod tests {
         (ScmRefKind::Branch, "main", "main-1"),
         (ScmRefKind::Remote, UPSTREAM, "initial"),
         (ScmRefKind::Tag, "light", "initial"),
-        (ScmRefKind::Tag, "nested", "main-1"),
+        (ScmRefKind::Tag, "oversized", "main-1"),
         (ScmRefKind::Tag, "v1", "main-1"),
     ] ; "detached")]
     #[tokio::test]
@@ -4947,20 +5229,68 @@ mod tests {
         git(root, &["checkout", "--quiet", "main"]);
         commit_at(root, "main-1", BASE_TIME + 200);
         git(root, &["tag", "-a", "v1", "-m", "release"]);
-        git(root, &["tag", "-a", "nested", "v1", "-m", "nested"]);
+        git(root, &["tag", "-a", NESTED_TAG, "v1", "-m", "nested"]);
         let message = root.join(".git/oversized-tag-message");
         std_fs::write(&message, "m".repeat(MAX_SCM_COMMIT_BYTES as usize + 1)).unwrap();
         git(
             root,
             &["tag", "-a", "oversized", "-F", message.to_str().unwrap()],
         );
-        std_fs::write(root.join(".git/refs/tags/ghost"), format!("{OBJECT_ID}\n")).unwrap();
         if detached {
             git(root, &["checkout", "--quiet", "--detach"]);
         }
 
         let log = fixture
             .group
+            .log(&log_request(&fixture, 10), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let (nested, refs): (Vec<_>, Vec<_>) = log
+            .refs
+            .iter()
+            .map(|reference| {
+                (
+                    reference.kind,
+                    reference.name.as_str(),
+                    summary_of(&log, &reference.target),
+                )
+            })
+            .partition(|(_, name, _)| *name == NESTED_TAG);
+        assert_eq!(refs, expected);
+        // Git before 2.44 peels a tag of a tag only as far as the inner tag.
+        assert!(nested.iter().all(|(_, _, summary)| *summary == "main-1"));
+        assert_eq!(log.head.as_ref(), Some(&log.commits[0].id));
+    }
+
+    #[cfg(unix)]
+    fn ghost_tag(root: &Path) {
+        std_fs::write(root.join(".git/refs/tags/ghost"), format!("{OBJECT_ID}\n")).unwrap();
+    }
+
+    /// Git fails a peeled listing at a ref whose object the repository lacks,
+    /// so the log lists its refs again unpeeled once the first lister is
+    /// reaped: every ref but an annotated tag still names its commit.
+    #[cfg(unix)]
+    #[test_case(ghost_tag ; "a tag")]
+    #[test_case(break_origin ; "a remote branch")]
+    #[tokio::test]
+    async fn log_names_its_refs_beside_a_ref_at_a_missing_object(break_ref: fn(&Path)) {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        break_ref(root);
+        git(root, &["branch", "side"]);
+        git(root, &["update-ref", "refs/remotes/origin/other", "HEAD"]);
+        git(root, &["tag", "light"]);
+        git(root, &["tag", "-a", "v1", "-m", "release"]);
+        let scripts = tempfile::tempdir().unwrap();
+        let spawned = scripts.path().join("spawned");
+        let group = ScmGroup {
+            git_executable: Arc::new(spawn_logging_git(scripts.path(), &spawned)),
+            ..fixture.group.clone()
+        };
+
+        let log = group
             .log(&log_request(&fixture, 10), &CancellationToken::new())
             .await
             .unwrap();
@@ -4972,12 +5302,80 @@ mod tests {
                 (
                     reference.kind,
                     reference.name.as_str(),
-                    summary_of(&log, &reference.target),
+                    log.head.as_ref() == Some(&reference.target),
                 )
             })
             .collect();
+        assert_eq!(
+            refs,
+            [
+                (ScmRefKind::Head, MAIN_BRANCH, true),
+                (ScmRefKind::Branch, "side", true),
+                (ScmRefKind::Remote, "origin/other", true),
+                (ScmRefKind::Tag, "light", true),
+            ]
+        );
+        assert_eq!(
+            subcommands(&spawned),
+            [FOR_EACH_REF, FOR_EACH_REF, CAT_FILE]
+        );
+    }
+
+    /// `count` tags at `HEAD`'s parent, each named by its padded index and
+    /// packed as `git pack-refs` packs them, and [`LAST_TAG`] at `HEAD`.
+    #[cfg(unix)]
+    fn pack_tags(root: &Path, count: usize) {
+        let parent = git_text(root, &["rev-parse", "HEAD~1"]);
+        let head = git_text(root, &["rev-parse", "HEAD"]);
+        let mut packed = String::from("# pack-refs with: peeled fully-peeled sorted \n");
+        for index in 0..count {
+            packed.push_str(&format!("{parent} refs/tags/{index:0>SHORT_REF_NAME$}\n"));
+        }
+        packed.push_str(&format!("{head} refs/tags/{LAST_TAG}\n"));
+        std_fs::write(root.join(".git/packed-refs"), packed).unwrap();
+    }
+
+    /// Branches come first, so `main` takes one of the places a log lists
+    /// refs in, and [`LAST_TAG`] gets one only while the numbered tags leave
+    /// it one. A lister cut short is reaped all the same.
+    #[cfg(unix)]
+    #[test_case(MAX_LOG_REF_TARGETS - 2, true ; "the last ref that fits")]
+    #[test_case(MAX_LOG_REF_TARGETS - 1, false ; "past the refs a log lists")]
+    #[tokio::test]
+    async fn a_log_lists_as_many_refs_as_it_may_within_its_time_limit(
+        tags: usize,
+        last_listed: bool,
+    ) {
+        let fixture = fixture(true).await;
+        let root = fixture._root.path();
+        commit_at(root, "second", BASE_TIME);
+        pack_tags(root, tags);
+        let scripts = tempfile::tempdir().unwrap();
+        let spawned = scripts.path().join("spawned");
+        let group = ScmGroup {
+            git_executable: Arc::new(spawn_logging_git(scripts.path(), &spawned)),
+            ..fixture.group.clone()
+        };
+
+        let log = group
+            .log(&log_request(&fixture, 1), &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let refs: Vec<_> = log
+            .refs
+            .iter()
+            .map(|reference| (reference.kind, reference.name.as_str()))
+            .collect();
+        let last = last_listed.then_some((ScmRefKind::Tag, LAST_TAG));
+        let expected: Vec<_> = [(ScmRefKind::Head, MAIN_BRANCH)]
+            .into_iter()
+            .chain(last)
+            .collect();
         assert_eq!(refs, expected);
-        assert_eq!(log.head.as_ref(), Some(&log.commits[0].id));
+        for (pid, _) in spawned_children(&spawned) {
+            assert!(rustix::process::test_kill_process(pid).is_err());
+        }
     }
 
     #[test_case(diverge_from_origin, Some((Some("upstream-1"), 2, 1, Some("initial"))), &["local-2", "local-1", "upstream-1", "initial"] ; "diverged")]
