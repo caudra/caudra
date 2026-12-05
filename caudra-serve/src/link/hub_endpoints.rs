@@ -45,6 +45,9 @@ pub(crate) const NODE_HUB_MODELS_PATH: &str = "/api/nodes/{id}/hub-models";
 pub(crate) const KEY_UNSET_KIND: &str = "key_unset";
 /// Why an endpoint may not leave the hub: its key could not be read.
 const KEY_UNREADABLE_KIND: &str = "key_unreadable";
+/// Why an endpoint may not leave the hub: its key does not fit in the one
+/// link message that would lend it.
+const KEY_TOO_LARGE_KIND: &str = "key_too_large";
 /// Why the hub lends a node an endpoint it was given no more: the hub's
 /// `providers.toml` no longer defines it.
 const REMOVED_KIND: &str = "removed";
@@ -52,6 +55,7 @@ const REMOVED: &str = "The hub no longer defines this endpoint, so the node cann
 const REFERENCE: &str = "Its base URL or model reads a variable or a file, which never leaves the hub. Write them out in providers.toml to lend it";
 const KEY_UNSET: &str = "Its key comes from a variable that is not set where the hub runs. Set it there, or save the key on the hub's Models page, to lend it";
 const KEY_UNREADABLE: &str = "The hub could not read its key; see the server's log";
+const KEY_TOO_LARGE: &str = "Its key is too long to lend in one message to a node";
 const UNSAFE: &str = "Its base URL or model is not one a node takes: the base URL must be http or https with no user name, password, query, or fragment";
 const REVISION_REQUIRED: &str = "Send the ETag the list was read with in If-Match";
 const STALE: &str = "The node's hub models changed since they were read. Read them again";
@@ -248,6 +252,12 @@ fn lent<C: EndpointClass>(
     if key.is_none() && def.api_key_env().is_some() {
         return Err(KEY_UNSET_KIND);
     }
+    if key
+        .as_ref()
+        .is_some_and(|key| !key_grant(key.value.clone()).fits())
+    {
+        return Err(KEY_TOO_LARGE_KIND);
+    }
     endpoint.keyed = key.is_some();
     Ok((endpoint, key.map(|key| key.value)))
 }
@@ -258,6 +268,7 @@ pub(super) fn unlendable_message(reason: &str) -> &'static str {
         REFERENCE_KIND => REFERENCE,
         KEY_UNSET_KIND => KEY_UNSET,
         KEY_UNREADABLE_KIND => KEY_UNREADABLE,
+        KEY_TOO_LARGE_KIND => KEY_TOO_LARGE,
         REMOVED_KIND => REMOVED,
         _ => UNSAFE,
     }
@@ -286,10 +297,7 @@ pub(super) fn lend(
     }
     match lent {
         Ok((key, tenure)) => LeaseOutcome::Granted {
-            grant: LeaseGrant::ApiKey {
-                key: LeasedSecret::new(key),
-                host: None,
-            },
+            grant: key_grant(key),
             tenure,
         },
         Err(code) => {
@@ -298,6 +306,15 @@ pub(super) fn lend(
                 code: code.to_owned(),
             }
         }
+    }
+}
+
+/// The grant that lends `key`, which [`lent`] checks fits before the hub
+/// offers the endpoint or leases its key.
+fn key_grant(key: String) -> LeaseGrant {
+    LeaseGrant::ApiKey {
+        key: LeasedSecret::new(key),
+        host: None,
     }
 }
 
@@ -601,4 +618,51 @@ fn listing(links: &LinkHub, id: &str) -> Result<NodeModelsReply, Failure> {
         endpoints,
         refused: links.hub_accounts.refused(id).endpoints,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_agent::named_endpoints::{DecisionEndpoints, EndpointClass};
+    use caudra_config::decisions::{DecisionEndpointDef, DecisionProtocol};
+    use caudra_link::control::{MAX_CONTROL_MESSAGE, ModelClass};
+    use caudra_storage::StateDir;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::{KEY_TOO_LARGE_KIND, Shape, lent};
+
+    const NAME: &str = "judge";
+    const BASE_URL: &str = "https://models.example.com/v1";
+    const MODEL: &str = "jev-1";
+    const KEY_BYTE: &str = "k";
+    const SHORT_KEY_BYTES: usize = 32;
+
+    /// A key the one link message that would lend it cannot hold leaves
+    /// the endpoint on the hub, so no node is offered what it cannot lease.
+    #[test_case(SHORT_KEY_BYTES => Ok(true) ; "a_key_that_fits")]
+    #[test_case(MAX_CONTROL_MESSAGE => Err(KEY_TOO_LARGE_KIND) ; "a_key_as_long_as_a_message")]
+    fn an_endpoint_is_offered_only_with_a_key_that_fits(
+        key_bytes: usize,
+    ) -> Result<bool, &'static str> {
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_path_buf());
+        DecisionEndpoints::save_key(&state_dir, NAME, &KEY_BYTE.repeat(key_bytes)).unwrap();
+        let def = DecisionEndpointDef {
+            protocol: DecisionProtocol::OpenAI,
+            base_url: BASE_URL.to_owned(),
+            model: Some(MODEL.to_owned()),
+            api_key_env: None,
+            allow_http: None,
+            images: None,
+        };
+        let shape = Shape {
+            model: MODEL.to_owned(),
+            dimensions: None,
+            images: None,
+            allow_http: false,
+        };
+
+        lent::<DecisionEndpoints>(ModelClass::Decisions, NAME, &def, &shape, &state_dir)
+            .map(|(endpoint, _)| endpoint.keyed)
+    }
 }
