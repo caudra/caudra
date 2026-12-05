@@ -203,7 +203,7 @@ pub struct CacheWarmEpisode {
     /// The mode in force, or the one a shadow episode simulated.
     pub mode: String,
     pub provider: String,
-    #[serde(rename = "credential")]
+    #[serde(rename = "account")]
     pub credential: String,
     pub model: String,
     pub cwd: String,
