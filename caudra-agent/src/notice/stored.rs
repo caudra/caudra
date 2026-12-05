@@ -371,7 +371,7 @@ mod tests {
         assert_eq!(
             placed,
             [
-                (0, NoticeKind::AccountSwitched),
+                (0, NoticeKind::CredentialSwitched),
                 (1, NoticeKind::GoalCleared),
                 (1, NoticeKind::Autopilot),
                 (1, NoticeKind::Autopilot),

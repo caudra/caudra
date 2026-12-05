@@ -2508,7 +2508,7 @@ pub(crate) mod tests {
             purpose: LedgerPurpose::Chat,
             cost: None,
             billing: Billing::Api,
-            account: None,
+            credential: None,
             context_size: Some(CONTEXT_SIZE),
             context_window: CONTEXT_WINDOW,
         }))

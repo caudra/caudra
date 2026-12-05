@@ -1555,7 +1555,7 @@ pub enum MobileAction {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum ServeAction {
-    /// Start the server at login under your user credential
+    /// Start the server at login under your OS user
     Install {
         /// Accept restarting the server without prompting
         #[arg(long)]
@@ -1622,7 +1622,8 @@ pub enum LinkAction {
         json: bool,
     },
     /// Hand management of this machine to a paired hub, or stop every hub
-    /// managing it. The managing hub reads this machine's credentials. The
+    /// managing it. The managing hub can list this machine's provider
+    /// credentials, check their quota, and change which one it uses. The
     /// others still reach its sessions, files, and terminals
     Manage {
         /// The hub's id or label, as caudra link list prints it
@@ -2203,7 +2204,7 @@ pub enum AuthAction {
         #[arg(long, requires = "provider")]
         hostname: Option<String>,
         /// Name to save the credential under. Without it, a terminal asks whether to add a
-        /// credential or sign in again to one. A new login is named after who it signs in as,
+        /// credential or update an existing one. A new login is named after who it signs in as,
         /// and a login under a name already stored refreshes it.
         #[arg(long, requires = "provider")]
         name: Option<CredentialName>,

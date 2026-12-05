@@ -43,7 +43,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use self::mcp::{McpFrom, McpScreen};
-use super::hub_credentials::{LEASE_BUSY, LEASE_NOT_LEASABLE};
+use super::hub_credentials::{LEASE_BUSY, LEASE_NOT_LEASABLE, adopt_retired};
 use crate::manage::Managers;
 
 mod mcp;
@@ -51,6 +51,8 @@ mod mcp;
 /// The first version of the file.
 pub(crate) const HUB_LEASES_VERSION: u32 = 1;
 const HUB_LEASES_FILE: &str = "link/hub-credentials.json";
+/// What builds before the credentials rename called [`HUB_LEASES_FILE`].
+const RETIRED_HUB_LEASES_FILE: &str = "link/hub-accounts.json";
 const HUB_LEASES_LIMIT: usize = 256 * 1024;
 /// How long a request for a lease waits for the hub's answer.
 const LEASE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -349,6 +351,10 @@ impl HubLeases {
     /// empty one when it cannot be read, keeping only what the hub that
     /// manages the node now told in its current tenure.
     pub(crate) fn open(root: &Path, managers: Managers) -> Result<Self, LinkError> {
+        adopt_retired(
+            &root.join(RETIRED_HUB_LEASES_FILE),
+            &root.join(HUB_LEASES_FILE),
+        );
         let file = PrivateFile::new(root.join(HUB_LEASES_FILE), HUB_LEASES_LIMIT)?;
         let mut assigned = match file.load() {
             Ok(snapshot) => snapshot
@@ -873,6 +879,7 @@ impl HubLeases {
                 {
                     match lease(grant.clone()) {
                         Some(lease) => {
+                            tracing::trace!(%hub, provider = %asked.provider, credential = %asked.credential, "holding what a hub lent");
                             leasing.busy.remove(&key);
                             leasing.held.insert(
                                 key,

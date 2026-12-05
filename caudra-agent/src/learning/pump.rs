@@ -516,7 +516,7 @@ impl Shared {
                     provider,
                     model,
                     purpose: LedgerPurpose::Decision,
-                    account: None,
+                    credential: None,
                 })
                 .await;
         }

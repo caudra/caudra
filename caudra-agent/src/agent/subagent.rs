@@ -3506,7 +3506,7 @@ mod tests {
             interrupted: false,
             cost: Some(cost),
             billing: Billing::Api,
-            account: None,
+            credential: None,
             context_size: None,
             context_window: 0,
         }))

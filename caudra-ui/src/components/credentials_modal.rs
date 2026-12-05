@@ -75,7 +75,7 @@ const ORDER_KEYS: &str = "Ctrl+↑↓";
 const TIP_USE: &str = "Pins the selected credential so every request goes to it. On a signed-out credential, signs in again";
 const TIP_AUTO: &str =
     "Turns on Auto: requests move between this provider's credentials as their quotas run low";
-const TIP_ADD: &str = "Signs in to another credential for this provider";
+const TIP_ADD: &str = "Adds a credential for this provider";
 const TIP_RENAME: &str = "Renames the selected credential";
 const TIP_REMOVE: &str =
     "Signs out of the selected credential and removes its providers.toml entry. Asks twice";

@@ -5516,7 +5516,7 @@ impl App {
             self.add_session_spend(cost, billing);
             self.record_model_usage(Spend {
                 provider: &provider,
-                account: None,
+                credential: None,
                 model: &model,
                 purpose: LedgerPurpose::Title,
                 usage,
@@ -5939,7 +5939,7 @@ impl App {
             }
             self.record_model_usage(Spend {
                 provider: &tc.provider,
-                account: tc.account.as_deref(),
+                credential: tc.credential.as_deref(),
                 model: &tc.model,
                 purpose: tc.purpose,
                 usage: tc.usage,
@@ -5992,14 +5992,14 @@ impl App {
                 provider,
                 model,
                 purpose,
-                account: credential,
+                credential,
             } => {
                 self.state.token_usage += usage;
                 self.add_session_spend(cost, billing);
                 add_chat_spend(&mut self.chats[chat_idx], cost, billing);
                 let spend = Spend {
                     provider: &provider,
-                    account: credential.as_deref(),
+                    credential: credential.as_deref(),
                     model: &model,
                     purpose,
                     usage,
@@ -6118,12 +6118,12 @@ impl App {
                 self.flush_goal_log();
                 return vec![];
             }
-            AgentEvent::AccountRouted { .. } => {
+            AgentEvent::CredentialRouted { .. } => {
                 let notice = session_notice(&envelope.event, credentials::now_ms());
                 self.credential_routed(chat_idx, main_agent, &envelope.event, notice);
                 return vec![];
             }
-            AgentEvent::AccountExhausted(ref exhaustion) => {
+            AgentEvent::CredentialExhausted(ref exhaustion) => {
                 let notice = session_notice(&envelope.event, credentials::now_ms());
                 self.credential_exhausted(chat_idx, main_agent, exhaustion, notice);
                 return vec![];
@@ -7949,7 +7949,7 @@ impl App {
         }
         let ClientSpend {
             provider,
-            account: credential,
+            credential,
             model,
             purpose,
             usage,
@@ -7961,7 +7961,7 @@ impl App {
         add_chat_spend(self.main_chat(), cost, billing);
         let spend = Spend {
             provider: &provider,
-            account: credential.as_deref(),
+            credential: credential.as_deref(),
             model: &model,
             purpose,
             usage,

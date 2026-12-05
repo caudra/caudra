@@ -58,6 +58,9 @@ const HUB_CREDENTIALS_SUFFIX: &str = "/hub-credentials";
 const NODE_CREDENTIALS_SUFFIX: &str = "/manage/credentials";
 const API_KEY_KIND: &str = "api_key";
 const TRACE_LINE: &str = "\"level\":\"TRACE\"";
+/// The node's trace line where it takes the lent key, so the canary search
+/// covers the most detailed output of the code that held it.
+const HELD_LEASE_TRACE: &str = "holding what a hub lent";
 
 /// An OpenAI-compatible provider on loopback that answers [`ANSWERED`] to
 /// every request, and keeps the `Authorization` header each one carried.
@@ -308,7 +311,12 @@ fn a_lent_key_signs_the_nodes_request_and_never_reaches_its_disk_or_logs() {
         );
         assert!(log::flush_blocking(LOG_FLUSH));
         let logged = fs::read_to_string(log::file_path(&log::tail_dir().unwrap(), 0)).unwrap();
-        assert!(logged.contains(TRACE_LINE), "the log kept no trace line");
+        assert!(
+            logged
+                .lines()
+                .any(|line| line.contains(TRACE_LINE) && line.contains(HELD_LEASE_TRACE)),
+            "the log kept no trace line from the lease"
+        );
         let home = PathBuf::from(env::var_os(HOME_ENV).unwrap());
         let files: Vec<(PathBuf, Vec<u8>)> = [home.as_path(), node_home.path()]
             .into_iter()

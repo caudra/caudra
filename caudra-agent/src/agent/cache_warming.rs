@@ -166,7 +166,7 @@ pub struct FinishedRequest<'a> {
     pub model: &'a Arc<Model>,
     pub fast: bool,
     pub billing: Billing,
-    pub account: Option<String>,
+    pub credential: Option<String>,
     pub warm: Option<Warmable>,
     pub events: &'a EventSender,
 }
@@ -403,7 +403,7 @@ struct Episode {
     prompt: u64,
     model: Arc<Model>,
     fast: bool,
-    account: Option<String>,
+    credential: Option<String>,
     billing: Billing,
     prices: Prices,
     ttl: Duration,
@@ -443,7 +443,7 @@ struct Shot {
     model: Arc<Model>,
     fast: bool,
     billing: Billing,
-    account: Option<String>,
+    credential: Option<String>,
     prompt: u64,
     phase: &'static str,
     events: EventSender,
@@ -704,9 +704,9 @@ impl Inner {
             prompt,
             model: Arc::clone(request.model),
             fast: request.fast,
-            account: routed
+            credential: routed
                 .map(|credential| credential.name.clone())
-                .or(request.account),
+                .or(request.credential),
             billing: routed.map_or(request.billing, |credential| credential.billing),
             prices,
             ttl,
@@ -797,7 +797,7 @@ impl Inner {
             model: Arc::clone(&episode.model),
             fast: episode.fast,
             billing: episode.billing,
-            account: episode.account.clone(),
+            credential: episode.credential.clone(),
             prompt: episode.prompt,
             phase: episode.phase(),
             events: episode.events.clone(),
@@ -843,7 +843,7 @@ impl Inner {
             agent = self.agent(),
             provider = %shot.model.provider,
             model = %shot.model.id,
-            account = shot.account.as_deref().unwrap_or_default(),
+            credential = shot.credential.as_deref().unwrap_or_default(),
             phase = shot.phase,
             age_ms = u64::try_from(shot.fired.as_millis()).unwrap_or(u64::MAX),
             prompt_tokens = shot.prompt,
@@ -865,7 +865,7 @@ impl Inner {
             provider: shot.model.provider.to_string(),
             model: shot.model.id.clone(),
             purpose: LedgerPurpose::CacheWarm,
-            account: shot.account.clone(),
+            credential: shot.credential.clone(),
         });
         if self.context.subagent.is_none() {
             state.spend.push(WarmSpend {
@@ -991,7 +991,7 @@ impl Inner {
             kind,
             mode: mode.as_str().to_owned(),
             provider: episode.model.provider.to_string(),
-            credential: episode.account.clone().unwrap_or_default(),
+            credential: episode.credential.clone().unwrap_or_default(),
             model: episode.model.id.clone(),
             cwd: self.context.cwd.clone(),
             started_at: episode.started_ms,
@@ -1328,7 +1328,7 @@ mod tests {
                 model: &self.model,
                 fast: false,
                 billing: Billing::Api,
-                account: None,
+                credential: None,
                 warm: Some(warm),
                 events: &self.events,
             });

@@ -36,8 +36,10 @@ pub enum NoticeKind {
     Autopilot,
     AutopilotDecision,
     ModelRerouted,
-    AccountSwitched,
-    AccountsExhausted,
+    #[serde(rename = "account_switched")]
+    CredentialSwitched,
+    #[serde(rename = "accounts_exhausted")]
+    CredentialsExhausted,
     Injected,
 }
 
@@ -56,8 +58,8 @@ impl NoticeKind {
             Self::Autopilot => "autopilot",
             Self::AutopilotDecision => "autopilot_decision",
             Self::ModelRerouted => "model_rerouted",
-            Self::AccountSwitched => "account_switched",
-            Self::AccountsExhausted => "accounts_exhausted",
+            Self::CredentialSwitched => "account_switched",
+            Self::CredentialsExhausted => "accounts_exhausted",
             Self::Injected => "injected",
         }
     }
@@ -124,9 +126,9 @@ impl SessionNotice {
 pub fn session_notice(event: &AgentEvent, now_ms: u64) -> Option<SessionNotice> {
     match event {
         AgentEvent::Autopilot(event) => autopilot::autopilot_notice(event),
-        AgentEvent::AccountRouted { .. }
+        AgentEvent::CredentialRouted { .. }
         | AgentEvent::ModelRerouted(_)
-        | AgentEvent::AccountExhausted(_) => credentials::credential_notice(event, now_ms),
+        | AgentEvent::CredentialExhausted(_) => credentials::credential_notice(event, now_ms),
         event => goal::goal_notice(event),
     }
 }

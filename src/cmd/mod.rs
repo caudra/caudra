@@ -77,6 +77,10 @@ const SHORT_DIGEST_LEN: usize = 12;
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
 const CREDENTIAL_ENV: &str = "CAUDRA_CREDENTIAL";
+/// What builds before the credentials rename read instead of [`CREDENTIAL_ENV`].
+const RETIRED_CREDENTIAL_ENV: &str = "CAUDRA_ACCOUNT";
+const RETIRED_CREDENTIAL_ENV_IGNORED: &str =
+    "CAUDRA_ACCOUNT is ignored; set CAUDRA_CREDENTIAL instead";
 
 /// Guards a command hands back because work they guard may outlive it:
 /// `main` drops them last, after the final telemetry and log flushes.
@@ -95,7 +99,16 @@ fn apply_credential_overrides(flags: &[(String, CredentialSelection)]) -> Result
     let from_env = match env::var(CREDENTIAL_ENV) {
         Ok(specs) => parse_credential_overrides(&specs)
             .with_context(|| format!("invalid {CREDENTIAL_ENV}"))?,
-        Err(_) => Vec::new(),
+        Err(_) => {
+            if env::var_os(RETIRED_CREDENTIAL_ENV).is_some() {
+                tracing::warn!(
+                    variable = RETIRED_CREDENTIAL_ENV,
+                    "{RETIRED_CREDENTIAL_ENV_IGNORED}"
+                );
+                eprintln!("warning: {RETIRED_CREDENTIAL_ENV_IGNORED}");
+            }
+            Vec::new()
+        }
     };
     for (provider, selection) in from_env.into_iter().chain(flags.iter().cloned()) {
         set_process_selection(&provider, Some(selection));

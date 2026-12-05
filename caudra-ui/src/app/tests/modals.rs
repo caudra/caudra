@@ -1837,7 +1837,7 @@ fn repair_accounting_persists_once_without_changing_context(subagent: bool, stal
         provider: OTHER_PROVIDER.into(),
         model: LEDGER_MODEL.into(),
         purpose: LedgerPurpose::ToolJsonRepair,
-        account: None,
+        credential: None,
     };
     let message = if subagent {
         subagent_msg(event, TASK_ID, Some(RESEARCH_NAME))
@@ -1905,7 +1905,7 @@ fn spend_ledgered_at_source_counts_for_the_session_without_a_second_ledger_row(
         provider: OTHER_PROVIDER.into(),
         model: LEDGER_MODEL.into(),
         purpose,
-        account: None,
+        credential: None,
     }));
     assert_eq!(app.state.cost, Some(GOAL_COST));
     assert_eq!(
@@ -2481,7 +2481,7 @@ fn btw_usage_settles_into_the_session_ledger() {
         provider: TEST_PROVIDER.into(),
         model: BTW_MODEL.into(),
         purpose: LedgerPurpose::Btw,
-        account: None,
+        credential: None,
     });
     for envelope in published.try_iter() {
         app.update(Msg::Agent(Box::new(envelope)));

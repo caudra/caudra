@@ -148,7 +148,7 @@ fn alternative(alternative: &CredentialAlternative) -> String {
 /// A stored switch's row, as it drew when the switch was made.
 pub fn stored_switch_notice(switch: &StoredCredentialSwitch) -> SessionNotice {
     SessionNotice::new(
-        NoticeKind::AccountSwitched,
+        NoticeKind::CredentialSwitched,
         NoticeTone::Info,
         switch.summary.clone(),
     )
@@ -157,11 +157,11 @@ pub fn stored_switch_notice(switch: &StoredCredentialSwitch) -> SessionNotice {
 /// The row a credential event draws: a switch, a move to another provider, or a spent credential.
 pub(super) fn credential_notice(event: &AgentEvent, now_ms: u64) -> Option<SessionNotice> {
     let notice = match event {
-        AgentEvent::AccountRouted {
-            account: credential,
+        AgentEvent::CredentialRouted {
+            credential,
             switch: Some(switch),
         } => SessionNotice::new(
-            NoticeKind::AccountSwitched,
+            NoticeKind::CredentialSwitched,
             NoticeTone::Info,
             switch_row(
                 &provider_display_name(&credential.provider),
@@ -175,8 +175,8 @@ pub(super) fn credential_notice(event: &AgentEvent, now_ms: u64) -> Option<Sessi
             NoticeTone::Info,
             reroute_text(reroute),
         ),
-        AgentEvent::AccountExhausted(exhaustion) => SessionNotice::new(
-            NoticeKind::AccountsExhausted,
+        AgentEvent::CredentialExhausted(exhaustion) => SessionNotice::new(
+            NoticeKind::CredentialsExhausted,
             NoticeTone::Error,
             exhausted_row(
                 &provider_display_name(&exhaustion.provider),
@@ -206,8 +206,8 @@ pub fn credential_switch_record(
     history_len: usize,
 ) -> Option<StoredCredentialSwitch> {
     let (provider, from_credential, to_credential, summary) = match event {
-        AgentEvent::AccountRouted {
-            account: credential,
+        AgentEvent::CredentialRouted {
+            credential,
             switch: Some(switch),
         } => (
             credential.provider.clone(),

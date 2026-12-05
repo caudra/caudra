@@ -89,7 +89,7 @@ impl Compose for SideComposer {
             provider: side.model.provider.to_string(),
             model: side.model.id.clone(),
             purpose: LedgerPurpose::Browser,
-            account: response.credential_name(),
+            credential: response.credential_name(),
         });
         Ok(Composed {
             text: parse(&response_text(&response.message)),

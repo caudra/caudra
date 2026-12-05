@@ -336,11 +336,7 @@ pub(super) fn save(
         None => login_name(storage, slug, &login)?,
     };
     let saved = save_login(storage, slug, login, name.as_ref())?;
-    let verb = if saved.refreshed {
-        "Signed in again as"
-    } else {
-        "Added"
-    };
+    let verb = if saved.refreshed { "Updated" } else { "Added" };
     println!(
         "  {STATUS_SIGNED_IN} {verb} {} credential `{}`",
         saved.id.provider, saved.id.name
@@ -402,7 +398,7 @@ fn credential_menu(credentials: &[CredentialStatus]) -> Vec<(String, Option<Cred
             let name = credential.name.parse().ok()?;
             Some((
                 format!(
-                    "Sign in again as {}{DETAIL_SEPARATOR}{detail}",
+                    "Update credential {}{DETAIL_SEPARATOR}{detail}",
                     credential.name
                 ),
                 Some(name),
@@ -559,12 +555,12 @@ mod tests {
     #[test_case(&[(WORK, CredentialKind::EnvKey)], &[] ; "an_env_key_cannot_be_renewed")]
     #[test_case(
         &[(WORK, CredentialKind::Subscription)],
-        &[MENU_ADD, "Sign in again as work · subscription"]
+        &[MENU_ADD, "Update credential work · subscription"]
         ; "a_subscription_can_be_signed_in_again"
     )]
     #[test_case(
         &[(WORK, CredentialKind::SignedOut), (PERSONAL, CredentialKind::StoredKey), ("env", CredentialKind::EnvKey)],
-        &[MENU_ADD, "Sign in again as work · signed out", "Sign in again as personal · API key"]
+        &[MENU_ADD, "Update credential work · signed out", "Update credential personal · API key"]
         ; "signed_out_and_stored_keys_are_listed"
     )]
     fn the_credential_menu_offers_what_a_login_can_renew(

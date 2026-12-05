@@ -999,6 +999,17 @@ base_url = "https://openai.example/v1"
         );
     }
 
+    #[test_case("[decisions.accounts]" ; "decision_endpoint")]
+    #[test_case("[embeddings.accounts]" ; "embedding_endpoint")]
+    #[test_case("[images.accounts]" ; "image_endpoint")]
+    fn a_version_3_upgrade_keeps_an_endpoint_named_accounts(table: &str) {
+        let text = format!("version = 3\n{table}\nmodel = \"{TEAM}\"\n");
+
+        let loaded = migration::upgrade_text(text, &PROVIDERS_FORMAT).unwrap();
+
+        assert!(loaded.text.contains(table), "{}", loaded.text);
+    }
+
     #[test]
     fn a_version_3_file_with_both_keys_is_refused() {
         let text = format!(

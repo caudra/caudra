@@ -70,6 +70,10 @@ const WARNING_FIELD: &str = "warning";
 const REVISION_FIELD: &str = "revision";
 const NODE_FILE: &str = "link/hub-credentials.json";
 pub(super) const HUB_FILE: &str = "hub-credentials.json";
+const RETIRED_NODE_FILE: &str = "link/hub-accounts.json";
+const RETIRED_HUB_FILE: &str = "hub-accounts.json";
+const RETIRED_CONTENT: &str = "{\"version\":1,\"nodes\":{\"retired\":{}}}";
+const CURRENT_CONTENT: &str = "{\"version\":1,\"nodes\":{\"current\":{}}}";
 const NEVER_LEASED: &str = "the node never held the hub's lease";
 const NEVER_WITHDRAWN: &str = "the hub never withdrew the node's lease";
 const NEVER_READ: &str = "the hub never showed the node's quota reading";
@@ -589,6 +593,45 @@ fn a_node_restarted_with_its_hub_offline_lists_its_hub_credentials_unleased() {
             .lease(&hub, SUBSCRIPTION_PROVIDER, &work_name(), None)
             .is_err()
     );
+}
+
+/// A node upgraded from a build before the credentials rename keeps the hub
+/// credentials it listed under the file's old name.
+#[test]
+fn a_node_upgraded_from_the_accounts_file_lists_its_hub_credentials() {
+    let linked = leased();
+    let root = linked.node.root().canonicalize().unwrap();
+    fs::rename(root.join(NODE_FILE), root.join(RETIRED_NODE_FILE)).unwrap();
+
+    let upgraded = HubLeases::open(&root, managers_of(&linked)).unwrap();
+
+    let assigned = upgraded.assigned();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0].credential, work_name());
+    assert!(!root.join(RETIRED_NODE_FILE).exists());
+}
+
+/// A hub upgraded from a build before the credentials rename keeps what it
+/// gave its nodes, and a file already under the new name wins.
+#[test_case(false ; "renamed")]
+#[test_case(true ; "new_name_already_taken")]
+fn a_hub_upgraded_from_the_accounts_file_keeps_what_it_gave(taken: bool) {
+    let dir = TempDir::new().unwrap();
+    let (retired, current) = (dir.path().join(RETIRED_HUB_FILE), dir.path().join(HUB_FILE));
+    fs::write(&retired, RETIRED_CONTENT).unwrap();
+    if taken {
+        fs::write(&current, CURRENT_CONTENT).unwrap();
+    }
+
+    HubCredentialsStore::open(dir.path()).unwrap();
+
+    let expected = if taken {
+        CURRENT_CONTENT
+    } else {
+        RETIRED_CONTENT
+    };
+    assert_eq!(fs::read_to_string(&current).unwrap(), expected);
+    assert_eq!(retired.exists(), taken);
 }
 
 #[test]

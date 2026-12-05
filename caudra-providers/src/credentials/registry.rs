@@ -1028,7 +1028,7 @@ pub(crate) fn no_local_credential_error(slug: &str, credentials: &[CredentialSlo
     match only_lend_only(credentials) {
         true => AgentError::Config {
             message: format!(
-                "every {slug} credential here is lend only, so this machine's sessions have none to use; sign in to another credential or let this machine use one again"
+                "every {slug} credential here is lend only, so this machine's sessions have none to use; add another credential or let this machine use one again"
             ),
         },
         false => no_credential_error(slug),

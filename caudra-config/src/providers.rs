@@ -72,6 +72,14 @@ const EMBEDDINGS_PROVIDER_REFUSED: &str = "version 2 keeps embedding endpoints u
 const CREDENTIALS_WHY: &str = "a provider's accounts are now called credentials";
 /// What version 3 called a provider's `credentials`.
 const ACCOUNTS_KEY: &str = "accounts";
+/// Top-level keys of `providers.toml` that are not provider slugs.
+const RESERVED_KEYS: [&str; 5] = [
+    CONFIG_VERSION_KEY,
+    DECISIONS_TABLE,
+    EMBEDDINGS_TABLE,
+    IMAGES_TABLE,
+    SWITCHING_KEY,
+];
 const BAD_CONFIG_EXIT_CODE: i32 = 2;
 /// The only built-in that reads `enable_free_models`.
 const OPENCODE_SLUG: &str = "opencode";
@@ -661,20 +669,12 @@ pub enum ProviderSlugError {
 /// `switching` keys cannot be one.
 pub fn custom_provider_slug(name: &str) -> Result<String, ProviderSlugError> {
     let slug = slugify(name);
-    match slug.as_str() {
-        "" => Err(ProviderSlugError::Empty),
-        CONFIG_VERSION_KEY => Err(ProviderSlugError::Reserved {
-            key: CONFIG_VERSION_KEY,
-        }),
-        DECISIONS_TABLE => Err(ProviderSlugError::Reserved {
-            key: DECISIONS_TABLE,
-        }),
-        EMBEDDINGS_TABLE => Err(ProviderSlugError::Reserved {
-            key: EMBEDDINGS_TABLE,
-        }),
-        IMAGES_TABLE => Err(ProviderSlugError::Reserved { key: IMAGES_TABLE }),
-        SWITCHING_KEY => Err(ProviderSlugError::Reserved { key: SWITCHING_KEY }),
-        _ => Ok(slug),
+    if slug.is_empty() {
+        return Err(ProviderSlugError::Empty);
+    }
+    match RESERVED_KEYS.into_iter().find(|key| *key == slug) {
+        Some(key) => Err(ProviderSlugError::Reserved { key }),
+        None => Ok(slug),
     }
 }
 
@@ -1770,11 +1770,13 @@ fn upgrade_from_2(_: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     Ok(())
 }
 
+/// Version 4 calls a provider's `accounts` its `credentials`. Only provider
+/// tables hold them: a decision or embedding endpoint may be named `accounts`.
 fn upgrade_from_3(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     let slugs: Vec<String> = upgrade
         .document()
         .iter()
-        .filter(|(_, item)| item.is_table_like())
+        .filter(|(key, item)| item.is_table_like() && !RESERVED_KEYS.contains(key))
         .map(|(slug, _)| slug.to_owned())
         .collect();
     for slug in slugs {

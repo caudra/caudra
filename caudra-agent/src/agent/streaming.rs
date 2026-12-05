@@ -352,15 +352,11 @@ async fn forward_provider_events(
             aliases = current;
             continue;
         }
-        if let ProviderEvent::CredentialRouted {
-            credential: account,
-            switch,
-        } = pe
-        {
+        if let ProviderEvent::CredentialRouted { credential, switch } = pe {
             if !progress_only
                 && let Some(tx) = event_tx
                 && tx
-                    .send(AgentEvent::AccountRouted { account, switch })
+                    .send(AgentEvent::CredentialRouted { credential, switch })
                     .is_err()
             {
                 break;
@@ -672,7 +668,7 @@ async fn fail_over(
         Failover::Reroute(reroute) => Recovery::Rerouted(reroute),
         Failover::Stay { exhausted } => {
             if let (Some(exhaustion), Some(event_tx)) = (exhausted, event_tx) {
-                let _ = event_tx.send(AgentEvent::AccountExhausted(Box::new(exhaustion)));
+                let _ = event_tx.send(AgentEvent::CredentialExhausted(Box::new(exhaustion)));
             }
             Recovery::Stay
         }

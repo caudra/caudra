@@ -1747,7 +1747,7 @@ fn credential_choices(
         .map(|(name, credential)| (name.clone(), stored_detail(credential)))
         .chain(signed_out)
         .map(|(name, detail)| CredentialChoice {
-            label: format!("Sign in again as {name}"),
+            label: format!("Update credential {name}"),
             detail: Some(detail),
             credential: Some(name),
         })
@@ -2608,8 +2608,8 @@ mod tests {
             choice_labels(&choices),
             [
                 ADD_CREDENTIAL,
-                "Sign in again as work",
-                "Sign in again as spare"
+                "Update credential work",
+                "Update credential spare"
             ]
         );
         assert_eq!(choices[1].detail.as_deref(), Some(API_KEY_DETAIL));

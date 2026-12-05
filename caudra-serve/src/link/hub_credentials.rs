@@ -9,6 +9,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -64,6 +65,8 @@ pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-credentials/refresh";
 pub(crate) const HUB_CREDENTIALS_VERSION: u32 = 1;
 const HUB_CREDENTIALS_FILE: &str = "hub-credentials.json";
 const HUB_CREDENTIALS_FILE_NAME: &str = "serve/hub-credentials.json";
+/// What builds before the credentials rename called [`HUB_CREDENTIALS_FILE`].
+const RETIRED_HUB_CREDENTIALS_FILE: &str = "hub-accounts.json";
 const HUB_CREDENTIALS_LIMIT: usize = 1024 * 1024;
 /// The provider whose consumer subscription a hub warns about sharing.
 const SHARED_WARNING_PROVIDER: &str = "anthropic";
@@ -339,6 +342,10 @@ pub(crate) enum StoreError {
 
 impl HubCredentialsStore {
     pub(crate) fn open(serve_directory: &Path) -> Result<Self, LinkError> {
+        adopt_retired(
+            &serve_directory.join(RETIRED_HUB_CREDENTIALS_FILE),
+            &serve_directory.join(HUB_CREDENTIALS_FILE),
+        );
         Ok(Self {
             file: PrivateFile::new(
                 serve_directory.join(HUB_CREDENTIALS_FILE),
@@ -953,6 +960,22 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
         return Err(StoreError::Version(stored.version));
     }
     Ok(stored)
+}
+
+/// Moves the file a build before the credentials rename kept at `retired` to
+/// `current`, once, while nothing is at `current` yet.
+pub(super) fn adopt_retired(retired: &Path, current: &Path) {
+    if current.symlink_metadata().is_ok() || retired.symlink_metadata().is_err() {
+        return;
+    }
+    if let Err(error) = fs::rename(retired, current) {
+        tracing::warn!(
+            %error,
+            retired = %retired.display(),
+            current = %current.display(),
+            "could not move the file to its new name"
+        );
+    }
 }
 
 /// What the hub lends node `id`: the credentials it may use that the hub

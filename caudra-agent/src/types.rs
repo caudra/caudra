@@ -3703,8 +3703,8 @@ pub enum AgentEvent {
         model: String,
         purpose: LedgerPurpose,
         /// The credential that paid, when the sender knows it.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        account: Option<String>,
+        #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+        credential: Option<String>,
     },
     /// What one cache-warming episode cost and saved, for the ledger.
     CacheWarmEpisode(Box<CacheWarmEpisode>),
@@ -3810,14 +3810,17 @@ pub enum AgentEvent {
     /// The credential a conversation's request went to, on its first
     /// request, whenever it moves, and whenever a response changes what is
     /// left of its quota.
-    AccountRouted {
-        account: RoutedCredential,
+    #[serde(rename = "account_routed")]
+    CredentialRouted {
+        #[serde(rename = "account")]
+        credential: RoutedCredential,
         #[serde(skip_serializing_if = "Option::is_none")]
         switch: Option<CredentialSwitch>,
     },
     /// The conversation's credential ran out and no other took over, so the user
     /// may choose one instead of waiting.
-    AccountExhausted(Box<CredentialExhaustion>),
+    #[serde(rename = "account_exhausted")]
+    CredentialExhausted(Box<CredentialExhaustion>),
     /// The model or level the user picked while the conversation ran is what
     /// its requests now carry. `thinking` is snapped to `model`, and `None`
     /// when it cannot reason.
@@ -4287,8 +4290,8 @@ pub struct TurnCompleteEvent {
     #[serde(skip)]
     pub billing: Billing,
     /// The credential that served the turn, when routing named one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
+    #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_size: Option<u32>,
     /// The model's context window, so consumers can gauge `context_size`

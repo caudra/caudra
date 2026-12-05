@@ -1486,7 +1486,7 @@ impl SessionStore {
                 return Ok(());
             }
             AgentEvent::DecisionPending(_) | AgentEvent::DecisionSettled(_) => return Ok(()),
-            AgentEvent::AccountRouted {
+            AgentEvent::CredentialRouted {
                 switch: Some(_), ..
             }
             | AgentEvent::ModelRerouted(_)

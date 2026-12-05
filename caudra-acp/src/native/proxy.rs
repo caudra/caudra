@@ -353,7 +353,7 @@ impl RemoteControl {
             SessionCommand::ClientSpend(spend) => {
                 let caudra_agent::session::control::ClientSpend {
                     provider,
-                    account,
+                    credential,
                     model,
                     usage,
                     cost,
@@ -364,7 +364,7 @@ impl RemoteControl {
                     .submit(Op::ClientSpend {
                         spend: WireClientSpend {
                             provider,
-                            account,
+                            credential,
                             model,
                             usage,
                             cost,

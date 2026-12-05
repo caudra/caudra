@@ -3004,7 +3004,7 @@ impl<'h> Agent<'h> {
                 model: &self.model,
                 fast: self.opts.clamped(&self.model).fast,
                 billing: response.billing(&self.model),
-                account: response.credential_name(),
+                credential: response.credential_name(),
                 warm,
                 events: &self.event_tx,
             }),
@@ -4828,7 +4828,7 @@ impl<'h> Agent<'h> {
                     .model
                     .billed_cost(&response.usage, self.opts.clamped(&self.model).fast),
                 billing: response.billing(&self.model),
-                account: response.credential_name(),
+                credential: response.credential_name(),
                 // The reply reaches history after this fires but is replayed by
                 // the next request all the same, so count it here too. Leaving
                 // it out is what the session would persist, and the bar would
@@ -5016,7 +5016,7 @@ impl<'h> Agent<'h> {
                 provider,
                 model,
                 purpose: LedgerPurpose::Decision,
-                account: None,
+                credential: None,
             });
         }
     }
@@ -5032,7 +5032,7 @@ impl<'h> Agent<'h> {
                 provider: repair.provider,
                 model: repair.model,
                 purpose: repair.purpose,
-                account: None,
+                credential: None,
             });
         }
     }
@@ -6942,7 +6942,7 @@ mod tests {
                     purpose: LedgerPurpose::Decision,
                     cost: Some(cost),
                     billing: Billing::Api,
-                    account: None,
+                    credential: None,
                 },
                 AgentEvent::Done { .. },
             ] = reported.as_slice()

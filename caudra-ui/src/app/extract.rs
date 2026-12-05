@@ -230,12 +230,12 @@ impl App {
                     provider,
                     model,
                     purpose,
-                    account: credential,
+                    credential,
                 } => {
                     extraction.window.record_request(usage, cost, billing);
                     self.settle_side_spend(ClientSpend {
                         provider,
-                        account: credential,
+                        credential,
                         model,
                         purpose,
                         usage,
@@ -390,7 +390,7 @@ async fn run_extract(
         provider: side.model.provider.to_string(),
         model: side.model.id.clone(),
         purpose: LedgerPurpose::Extract,
-        account: None,
+        credential: None,
     });
     settled.push(AgentEvent::Done {
         usage: outcome.usage,

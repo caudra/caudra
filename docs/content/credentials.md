@@ -22,11 +22,11 @@ Caudra suggests the part of your email address before `@`, or your organization 
 
 Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
 
-When a provider already has credentials, `caudra auth login` in a terminal and `/login` in the TUI ask whether to add one or sign in again to an existing one. The terminal asks you to confirm the name for a new credential.
+When a provider already has credentials, `caudra auth login` in a terminal and `/login` in the TUI ask whether to add one or update an existing one. The terminal asks you to confirm the name for a new credential.
 
 Caudra renews the OAuth token of every signed-in subscription in the background every five minutes, not only the one serving requests. Processes share one renewal through a lock on each credential, so a rotated refresh token is never used twice.
 
-`caudra auth status` lists every provider with its selection and strategy, then each credential with its kind, its email or plan, the quota left in each window, and whether it is blocked or signed out. `--refresh` asks each subscription for its quota first.
+`caudra auth status` lists every provider with its selection and strategy, then each credential with its kind, the email or plan its provider reports, the quota left in each window, and whether it is blocked or signed out. `--refresh` asks each subscription for its quota first.
 
 Caudra saves each sign-in in `auth/credentials/<provider>/<name>.json` under the state directory. Only you can read it. On first start after an upgrade, Caudra moves `auth/accounts/` to `auth/credentials/` and keeps the names. An older build will no longer see the moved credentials. If both directories already exist, Caudra logs a warning, leaves them in place, and reads only the new one. Sign-ins from before Caudra supported names become `default`. Secrets for MCP, decision endpoints, [embedding endpoints](/docs/providers/#embedding-endpoints), and [image backends](/docs/providers/#image-endpoints) stay where they are.
 
@@ -195,11 +195,11 @@ When the pinned credential is spent, or every credential is spent on Auto, a car
 - Switch to one of up to three other subscriptions, each shown with the quota it has left.
 - Switch and turn on Auto, when a credential was pinned.
 - Use an API key for this run only, whether or not it sets `fallback`.
-- Wait until the credential refills, at the reset time the provider reported.
+- Wait until the credential's quota resets, at the time the provider reported.
 - Choose another credential from the full list.
 - Use another model, which opens the model list for the chat that waits. See [Switch models while work runs](/docs/commands/#switch-models-while-work-runs).
 
-`Esc` puts the card away, and the request keeps waiting until the credential refills.
+`Esc` puts the card away, and the request keeps waiting until the credential's quota resets.
 
 `/usage` lists every credential of the provider with its quota, the current one first. Press `g` for lifetime spend, which has a **Per credential** section.
 

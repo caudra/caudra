@@ -310,12 +310,7 @@ impl App {
         event: &AgentEvent,
         notice: Option<SessionNotice>,
     ) {
-        if main_agent
-            && let AgentEvent::AccountRouted {
-                account: credential,
-                ..
-            } = event
-        {
+        if main_agent && let AgentEvent::CredentialRouted { credential, .. } = event {
             self.routed_credential = Some(credential.clone());
             self.credentials_modal.stop_waiting();
         }

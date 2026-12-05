@@ -132,7 +132,7 @@ impl From<CredentialName> for String {
 /// same person from a new credential, names the credential, and labels it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountIdentity {
-    /// The provider's stable id for the credential or organization.
+    /// The provider's stable id for the account or organization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,7 +144,7 @@ pub struct AccountIdentity {
 }
 
 impl AccountIdentity {
-    /// Whether both sides name the same credential. Identities with nothing to
+    /// Whether both sides name the same provider account. Identities with nothing to
     /// compare never match.
     pub fn same_as(&self, other: &Self) -> bool {
         match (&self.subject, &other.subject) {

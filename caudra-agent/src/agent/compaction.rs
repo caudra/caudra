@@ -191,7 +191,7 @@ impl Drop for PreparedCompaction {
                 provider: completed.provider,
                 model: completed.model,
                 purpose: LedgerPurpose::Compaction,
-                account: completed.account,
+                credential: completed.credential,
             });
         }
     }
@@ -392,7 +392,7 @@ pub async fn prepare_compaction(
                 provider: extractor.model.provider.to_string(),
                 model: extractor.model.id.clone(),
                 purpose: LedgerPurpose::Extract,
-                account: None,
+                credential: None,
             });
             Some((outcome.text, spend))
         }
@@ -568,7 +568,7 @@ fn finish_compact(
         interrupted: false,
         cost: model.billed_cost(&response.usage, false),
         billing: response.billing(model),
-        account: response.credential_name(),
+        credential: response.credential_name(),
         context_size: Some(u32::try_from(response.usage.output).unwrap_or(u32::MAX)),
         context_window: model.context_window,
     };
