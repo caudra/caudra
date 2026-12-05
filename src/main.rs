@@ -2,6 +2,8 @@
 // data directory on drop. A `process::exit` anywhere below `main` skips it.
 #![deny(clippy::exit)]
 
+#[cfg(unix)]
+mod broken_pipe;
 mod cli;
 mod cmd;
 mod docs;
@@ -18,6 +20,8 @@ mod update;
 #[cfg(unix)]
 use std::env;
 use std::io::{self, IsTerminal};
+#[cfg(unix)]
+use std::panic;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -76,10 +80,20 @@ fn main() -> ExitCode {
     if let Some(code) = terminal_holder_command() {
         return code;
     }
-    let code = run();
     #[cfg(unix)]
-    let code = exit::skip_handlers(code);
+    let code = exit::skip_handlers(run_until_stdout_closes());
+    #[cfg(not(unix))]
+    let code = run();
     code
+}
+
+/// Every guard in `run` has dropped by the time a panic unwinds out of it, so
+/// a closed stdout ends the process like any other exit.
+#[cfg(unix)]
+fn run_until_stdout_closes() -> ExitCode {
+    panic::catch_unwind(run).unwrap_or_else(|payload| {
+        broken_pipe::exit_code(&*payload).unwrap_or_else(|| panic::resume_unwind(payload))
+    })
 }
 
 /// Runs a terminal holder or zygote before anything else starts a thread:
@@ -101,6 +115,8 @@ fn terminal_holder_command() -> Option<ExitCode> {
 /// `process::exit` deeper in the tree would skip them.
 fn run() -> ExitCode {
     color_eyre::install().ok();
+    #[cfg(unix)]
+    broken_pipe::install_quiet_hook();
     // Read before parsing, so help lists only the experiments this process
     // turned on. A file that cannot be read shows none of them; dispatch then
     // reports why.
