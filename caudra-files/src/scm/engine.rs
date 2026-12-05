@@ -824,6 +824,12 @@ enum Job {
     },
     /// Lists every branch, remote branch and tag with the commit it names.
     Refs { repository: Checked },
+    /// Lists the branches, remote branches and tags named one of `names`, with the commit each
+    /// names.
+    NamedRefs {
+        repository: Checked,
+        names: Vec<String>,
+    },
     /// Reads the branch the checked-out one tracks, and how far the two moved apart.
     Upstream { repository: Checked },
     /// Tells whether every commit of the local branch `branch` is in its upstream, or in `HEAD`.
@@ -937,6 +943,7 @@ impl Job {
             Self::FileLog { .. }
             | Self::Graph { .. }
             | Self::Refs { .. }
+            | Self::NamedRefs { .. }
             | Self::Stashes { .. }
             | Self::Upstream { .. }
             | Self::Merged { .. }
@@ -1403,6 +1410,24 @@ impl Engine {
         }
     }
 
+    /// The branches, remote branches and tags of `repository` named one of `names`, as
+    /// [`Repo::refs_named`] reads them.
+    pub fn refs_named(
+        &self,
+        repository: &Checked,
+        names: &[String],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Refs, ScmError> {
+        let job = Job::NamedRefs {
+            repository: repository.clone(),
+            names: names.to_vec(),
+        };
+        match self.run(job, stop)? {
+            (Answer::Refs(refs), files) if files.is_empty() => checked_named_refs(refs, names),
+            _ => Err(mismatched()),
+        }
+    }
+
     /// The branch the checked-out branch of `repository` tracks, as [`Repo::upstream`] reads it,
     /// under a walk's limits.
     pub fn upstream(
@@ -1768,6 +1793,22 @@ fn checked_log(log: Vec<CommitSummary>, limit: usize) -> Result<Vec<CommitSummar
 fn checked_refs(refs: Refs) -> Result<Refs, ScmError> {
     let listed = refs.branches.len() + refs.remotes.len() + refs.tags.len();
     held(refs, listed <= MAX_LISTED_REFS)
+}
+
+/// `refs` once each list holds only refs named one of `names`, each name at most once.
+fn checked_named_refs(refs: Refs, names: &[String]) -> Result<Refs, ScmError> {
+    let holds = !refs.truncated
+        && [&refs.branches, &refs.remotes, &refs.tags]
+            .into_iter()
+            .all(|listed| {
+                let distinct: HashSet<&str> =
+                    listed.iter().map(|target| target.name.as_str()).collect();
+                distinct.len() == listed.len()
+                    && distinct
+                        .iter()
+                        .all(|name| names.iter().any(|wanted| wanted == name))
+            });
+    held(refs, holds)
 }
 
 /// `read` once its refs and branches are no more than one answer holds, and each count of
@@ -2220,6 +2261,10 @@ fn answer(job: Job) -> Response {
             Answer::Refs(listed_refs(repository.repo()?.refs()?)),
             Vec::new(),
         )),
+        Job::NamedRefs { repository, names } => Ok((
+            Answer::Refs(repository.repo()?.refs_named(&names)?),
+            Vec::new(),
+        )),
         Job::Upstream { repository } => {
             Ok((Answer::Upstream(repository.repo()?.upstream()?), Vec::new()))
         }
@@ -2615,6 +2660,11 @@ mod tests {
         (0..count).map(|index| target(index.to_string())).collect()
     }
 
+    /// The names of the first `count` of [`names`], as a request asks for them.
+    fn asked(count: usize) -> Vec<String> {
+        names(count).into_iter().map(|target| target.name).collect()
+    }
+
     fn state(upstream: usize, ahead: usize) -> BranchState {
         BranchState {
             name: String::new(),
@@ -2807,6 +2857,9 @@ mod tests {
     }
 
     #[test_case(|| checked_refs(Refs { tags: names(MAX_LISTED_REFS + 1), ..Refs::default() }).map(drop) ; "more_refs_than_one_answer_lists")]
+    #[test_case(|| checked_named_refs(Refs { tags: names(2), ..Refs::default() }, &asked(1)).map(drop) ; "a_ref_not_named")]
+    #[test_case(|| checked_named_refs(Refs { remotes: [names(1), names(1)].concat(), ..Refs::default() }, &asked(1)).map(drop) ; "a_named_ref_listed_twice")]
+    #[test_case(|| checked_named_refs(Refs { truncated: true, ..Refs::default() }, &[]).map(drop) ; "named_refs_cut_short")]
     #[test_case(|| checked_branches(branches(Vec::new(), MAX_LISTED_REFS + 1)).map(drop) ; "branches_listing_more_refs_than_one_answer_lists")]
     #[test_case(|| checked_branches(branches(vec![state(0, 0); MAX_LISTED_REFS + 1], 0)).map(drop) ; "more_branch_states_than_one_answer_lists")]
     #[test_case(|| checked_branches(branches(vec![BranchState { upstream: Some(Divergence { name: String::new(), ahead: MAX_DIVERGENCE + 2, behind: 0 }), ..state(0, 0) }], 0)).map(drop) ; "a_branch_further_ahead_of_its_upstream_than_counted")]
@@ -2857,6 +2910,7 @@ mod tests {
     /// Listing every ref or stash entry walks files a repository can hold without bound, so it
     /// waits for a place past the one kept for reads a person waits on.
     #[test_case(|repository| Job::Refs { repository } ; "refs")]
+    #[test_case(|repository| Job::NamedRefs { repository, names: Vec::new() } ; "named_refs")]
     #[test_case(|repository| Job::Stashes { repository } ; "stashes")]
     fn a_listing_never_takes_the_place_kept_for_a_person(job: fn(Checked) -> Job) {
         let (_dir, repo, _) = repository();

@@ -784,13 +784,23 @@ impl Repo {
     }
 
     pub fn refs(&self) -> Result<Refs, ScmError> {
+        self.refs_where(|_| true)
+    }
+
+    /// The branches, remote branches and tags named one of `names`, as [`Self::refs`] lists
+    /// them, peeling no other ref.
+    pub fn refs_named(&self, names: &[String]) -> Result<Refs, ScmError> {
+        self.refs_where(|name| names.iter().any(|wanted| wanted == name))
+    }
+
+    fn refs_where(&self, keep: impl Fn(&str) -> bool) -> Result<Refs, ScmError> {
         let repo = self.open()?;
         let current = repo.head_name().map_err(read_error)?;
         let mut refs = Refs {
             current: current.map(|name| name.shorten().to_string()),
             ..Refs::default()
         };
-        for (reference, id) in named_refs(&repo)? {
+        for (reference, id) in named_refs_where(&repo, keep)? {
             let target = RefTarget {
                 name: reference.name,
                 target: id.to_string(),
@@ -2283,6 +2293,15 @@ fn remote_only(
 /// ref whose commit is missing, as past a shallow clone's edge, names nothing
 /// the history can show.
 fn named_refs(repo: &Repository) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
+    named_refs_where(repo, |_| true)
+}
+
+/// The branches, remote branches and tags whose short name `keep` keeps, each peeled to the
+/// commit it names. Peels no other ref.
+fn named_refs_where(
+    repo: &Repository,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
     let platform = repo.references().map_err(read_error)?;
     let mut named = Vec::new();
     for (kind, references) in [
@@ -2296,6 +2315,9 @@ fn named_refs(repo: &Repository) -> Result<Vec<(Ref, ObjectId)>, ScmError> {
                 continue;
             }
             let name = reference.name().shorten().to_string();
+            if !keep(&name) {
+                continue;
+            }
             let id = match reference.peel_to_id() {
                 Ok(id) => id.detach(),
                 Err(error) => {
@@ -5081,6 +5103,29 @@ mod tests {
         );
         assert_eq!(refs.remotes, [at_head(ORIGIN_MAIN)], "{WRONG_REFS}");
         assert_eq!(refs.tags, [at_head("v1")], "{WRONG_REFS}");
+        assert_eq!(refs.current.as_deref(), Some(MAIN), "{WRONG_REFS}");
+    }
+
+    #[test]
+    fn the_named_refs_list_only_the_refs_of_those_names() {
+        let (_tmp, _origin, clone) = cloned(&["first"]);
+        git(&clone, &["branch", SIDE]);
+        git(&clone, &["tag", SIDE]);
+        git(&clone, &["tag", "v1"]);
+        let head = git(&clone, &["rev-parse", "HEAD"]);
+        let at_head = |name: &str| RefTarget {
+            name: name.to_owned(),
+            target: head.clone(),
+        };
+
+        let refs = Repo::discover(&clone)
+            .unwrap()
+            .refs_named(&[SIDE.to_owned(), ORIGIN_MAIN.to_owned()])
+            .unwrap();
+
+        assert_eq!(refs.branches, [at_head(SIDE)], "{WRONG_REFS}");
+        assert_eq!(refs.remotes, [at_head(ORIGIN_MAIN)], "{WRONG_REFS}");
+        assert_eq!(refs.tags, [at_head(SIDE)], "{WRONG_REFS}");
         assert_eq!(refs.current.as_deref(), Some(MAIN), "{WRONG_REFS}");
     }
 

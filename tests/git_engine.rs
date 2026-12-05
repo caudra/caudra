@@ -1476,13 +1476,14 @@ fn slow_tag() -> TempDir {
     dir
 }
 
-/// An operation that checks the names of the refs before it runs git reads them in its engine, so
-/// a tag that takes past the time limit to peel refuses it within a second of that limit.
+/// An operation that checks the refs of a name before it runs git reads them in its engine, so a
+/// tag of that name that takes past the time limit to peel refuses it within a second of that
+/// limit.
 #[cfg(target_os = "linux")]
-#[test_case(|repo| ops::switch(repo, &Refused, SwitchRequest { branch: TOPIC.to_owned(), refuse_dirty: None, fast_forward: false }) ; "a_switch")]
-#[test_case(|repo| ops::branch(repo, &Refused, BranchRequest { name: TOPIC.to_owned(), from: None }) ; "a_new_branch")]
-#[test_case(|repo| ops::delete_branch(repo, &Refused, DeleteBranchRequest { name: TOPIC.to_owned(), force: true }) ; "a_branch_deletion")]
-#[test_case(|repo| ops::delete_remote_branch(repo, &Refused, DeleteRemoteBranchRequest { name: ORIGIN_MAIN.to_owned() }) ; "a_remote_branch_deletion")]
+#[test_case(|repo| ops::switch(repo, &Refused, SwitchRequest { branch: TAG.to_owned(), refuse_dirty: None, fast_forward: false }) ; "a_switch")]
+#[test_case(|repo| ops::branch(repo, &Refused, BranchRequest { name: TAG.to_owned(), from: None }) ; "a_new_branch")]
+#[test_case(|repo| ops::delete_branch(repo, &Refused, DeleteBranchRequest { name: TAG.to_owned(), force: true }) ; "a_branch_deletion")]
+#[test_case(|repo| ops::delete_remote_branch(repo, &Refused, DeleteRemoteBranchRequest { name: TAG.to_owned() }) ; "a_remote_branch_deletion")]
 #[test_case(|repo| ops::delete_tag(repo, &Refused, DeleteTagRequest { name: TAG.to_owned() }) ; "a_tag_deletion")]
 #[test_case(|repo| ops::tag(repo, &Refused, TagRequest { name: TAG.to_owned(), id: ABSENT_COMMIT.to_owned(), message: None }) ; "a_new_tag")]
 fn an_operation_whose_refs_peel_past_the_time_limit_is_refused_within_a_second_of_it(
@@ -1504,6 +1505,24 @@ fn an_operation_whose_refs_peel_past_the_time_limit_is_refused_within_a_second_o
         started.elapsed() < SHORT.time + TIME_LIMIT_GRACE,
         "{:?}",
         started.elapsed()
+    );
+}
+
+/// An operation peels only the refs of the names it checks, so a tag of another name that takes
+/// past the time limit to peel never holds it up.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_operation_peels_only_the_refs_it_names() {
+    let dir = slow_tag();
+    start_from(PathBuf::from(BINARY), SHORT);
+    let repo = Repo::discover(dir.path()).unwrap();
+    let request = DeleteTagRequest {
+        name: TOPIC.to_owned(),
+    };
+    let refused = ops::delete_tag(&repo, &Refused, request);
+    assert!(
+        matches!(&refused, Err(OpsError::NoSuchTag(name)) if name == TOPIC),
+        "{refused:?}"
     );
 }
 

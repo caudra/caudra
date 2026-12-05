@@ -4,8 +4,10 @@
 //! long it runs and how much of its output is kept.
 
 use std::env;
+use std::iter;
 use std::num::NonZeroU32;
 use std::process::{Command, ExitStatus};
+use std::slice;
 use std::time::Duration;
 
 use gix::bstr::ByteSlice;
@@ -900,15 +902,20 @@ pub fn switch(
                 .collect(),
         ));
     }
-    let refs = refs(repo)?;
-    let named = |targets: &[RefTarget]| targets.iter().any(|target| target.name == request.branch);
-    if named(&refs.branches) {
+    let tracking = tracking_name(repo, &request.branch)?;
+    let names: Vec<String> = iter::once(request.branch.clone())
+        .chain(tracking.clone())
+        .collect();
+    let refs = refs(repo, &names)?;
+    let named =
+        |targets: &[RefTarget], name: &str| targets.iter().any(|target| target.name == name);
+    if named(&refs.branches, &request.branch) {
         return git(repo, runner, &args(&["switch", &request.branch]));
     }
-    if !named(&refs.remotes) {
+    if !named(&refs.remotes, &request.branch) {
         return Err(OpsError::NoSuchBranch(request.branch));
     }
-    let Some(local) = local_branch_of(repo, &refs, &request.branch)? else {
+    let Some(local) = tracking.filter(|local| named(&refs.branches, local)) else {
         return git(repo, runner, &args(&["switch", "--track", &request.branch]));
     };
     if !request.fast_forward {
@@ -936,15 +943,13 @@ pub fn switch(
     })
 }
 
-/// The local branch that `git switch --track` would create for the remote
-/// branch `remote`, when one of that name already exists.
-fn local_branch_of(repo: &Repo, refs: &Refs, remote: &str) -> Result<Option<String>, OpsError> {
+/// The local branch that `git switch --track` would create for `branch`,
+/// when it names a remote branch.
+fn tracking_name(repo: &Repo, branch: &str) -> Result<Option<String>, OpsError> {
     let remotes = repo.remote_names()?;
     Ok(
-        split_remote_branch(remote, remotes.iter().map(String::as_str))
-            .map(|(_, branch)| branch)
-            .filter(|local| refs.branches.iter().any(|branch| branch.name == *local))
-            .map(str::to_owned),
+        split_remote_branch(branch, remotes.iter().map(String::as_str))
+            .map(|(_, local)| local.to_owned()),
     )
 }
 
@@ -958,7 +963,10 @@ pub fn branch(
     if !valid_branch_name(&request.name) {
         return Err(OpsError::InvalidBranch);
     }
-    let refs = refs(repo)?;
+    let names: Vec<String> = iter::once(request.name.clone())
+        .chain(request.from.clone())
+        .collect();
+    let refs = refs(repo, &names)?;
     if refs
         .branches
         .iter()
@@ -999,7 +1007,7 @@ pub fn delete_branch(
     if !valid_branch_name(&request.name) {
         return Err(OpsError::InvalidBranch);
     }
-    let refs = refs(repo)?;
+    let refs = refs(repo, slice::from_ref(&request.name))?;
     if !refs
         .branches
         .iter()
@@ -1025,7 +1033,7 @@ pub fn delete_remote_branch(
     runner: &dyn Runner,
     request: DeleteRemoteBranchRequest,
 ) -> Result<GitOutput, OpsError> {
-    if !refs(repo)?
+    if !refs(repo, slice::from_ref(&request.name))?
         .remotes
         .iter()
         .any(|remote| remote.name == request.name)
@@ -1067,7 +1075,11 @@ pub fn delete_tag(
     if !valid_tag_name(&request.name) {
         return Err(OpsError::InvalidTag);
     }
-    if !refs(repo)?.tags.iter().any(|tag| tag.name == request.name) {
+    if !refs(repo, slice::from_ref(&request.name))?
+        .tags
+        .iter()
+        .any(|tag| tag.name == request.name)
+    {
         return Err(OpsError::NoSuchTag(request.name));
     }
     git(repo, runner, &args(&["tag", "-d", &request.name]))
@@ -1090,7 +1102,11 @@ pub fn tag(repo: &Repo, runner: &dyn Runner, request: TagRequest) -> Result<GitO
     }
     checked_id(&request.id)?;
     let message = checked_message(request.message, OpsError::TagMessageTooLong)?;
-    if refs(repo)?.tags.iter().any(|tag| tag.name == request.name) {
+    if refs(repo, slice::from_ref(&request.name))?
+        .tags
+        .iter()
+        .any(|tag| tag.name == request.name)
+    {
         return Err(OpsError::TagExists(request.name));
     }
     let target = commit_id(repo, &request.id)?;
@@ -1178,9 +1194,10 @@ fn pending(repo: &Repo) -> Result<Pending, ScmError> {
     Engine::current().pending(&Checked::worktree(repo)?, &|| false)
 }
 
-/// Every branch, remote branch and tag of `repo`, read in the git engine.
-fn refs(repo: &Repo) -> Result<Refs, ScmError> {
-    Engine::current().refs(&Checked::worktree(repo)?, &|| false)
+/// The branches, remote branches and tags of `repo` named one of `names`, read in the git
+/// engine.
+fn refs(repo: &Repo, names: &[String]) -> Result<Refs, ScmError> {
+    Engine::current().refs_named(&Checked::worktree(repo)?, names, &|| false)
 }
 
 /// The branch the checked-out branch of `repo` tracks, read in the git engine.
