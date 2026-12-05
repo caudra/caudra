@@ -147,7 +147,7 @@ pub use policy::{LiveNodePolicy, PolicySnapshot};
 pub use quic::LinkTransport;
 pub(crate) use registry::Removal;
 use registry::{Grant, NodeRecord, NodeRegistry, node_id};
-pub(crate) use routing::{RoutingRefusal, Selection};
+pub(crate) use routing::{RoutingRefusal, Selection, WORKTREES_SEGMENT};
 #[cfg(test)]
 pub(crate) use vault_quota::NodeDeadlines;
 pub(crate) use vault_quota::{VaultQuota, node_deadlines};

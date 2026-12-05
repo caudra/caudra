@@ -11,6 +11,7 @@ use super::{Attached, Carries, Linked, PolicyView};
 use crate::node::NOT_SERVED;
 use crate::projects::ProjectError;
 use crate::terminal::TerminalRefusal;
+use crate::workbench::page::{HELPER_SEGMENT, PAGE_SEGMENT, UNSELECTED_INSTANCE};
 
 pub(super) const CONTROL_PAUSED: &str = "Remote control is paused";
 const NEW_SESSIONS_OFF: &str = "this machine lets a hub reach only the sessions it already runs, since its link limits turn new sessions off";
@@ -24,7 +25,7 @@ const NOT_MACHINE_MANAGER: &str = "This instance does not manage the machine. Se
 const TERMINALS_SEGMENT: &str = "terminals";
 const BROWSER_SEGMENT: &str = "browser";
 const OVERVIEW_SEGMENT: &str = "overview";
-const WORKTREES_SEGMENT: &str = "worktrees";
+pub(crate) const WORKTREES_SEGMENT: &str = "worktrees";
 const SESSIONS_SEGMENT: &str = "sessions";
 const PROJECTS_SEGMENT: &str = "projects";
 const FOLDERS_SEGMENT: &str = "folders";
@@ -149,12 +150,13 @@ impl Selection {
                 None | Some(SESSIONS_SEGMENT) => None,
                 Some(operation) => {
                     let segment = match operation {
-                        "page" => parts.nth(1),
-                        "page-helper" => parts.next(),
+                        PAGE_SEGMENT => parts.nth(1),
+                        HELPER_SEGMENT => parts.next(),
                         _ => None,
                     };
                     if let Some(instance) = segment {
-                        self.instance = (instance != "_").then(|| instance.to_owned());
+                        self.instance =
+                            (instance != UNSELECTED_INSTANCE).then(|| instance.to_owned());
                     }
                     Some(LinkService::Workbench)
                 }
@@ -431,6 +433,7 @@ mod tests {
     #[test_case("page/cap/i/file", Some("i"); "page_instance")]
     #[test_case("page/cap/_/file", None; "no_page_instance")]
     #[test_case("page-helper/i/page-helper.js", Some("i"); "page_helper_instance")]
+    #[test_case("pages/cap/keep", Some("query"); "page_keep_query_instance")]
     fn page_routing_uses_instance_segment(path: &str, expected: Option<&str>) {
         let selection = Selection {
             instance: Some("query".into()),

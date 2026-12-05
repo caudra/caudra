@@ -8,8 +8,8 @@ import type { FragmentReveal } from "@/store/center"
 import { PreviewFragment } from "./markdown-links"
 import MarkdownPreview from "./markdown-preview"
 import { OUTLINE } from "./markdown-outline"
-import { ALWAYS_REMOTE, blockedText, LOAD_REMOTE, REMOTE_ALLOWED_VIEW } from "./remote-content-bar"
-import { REMOTE_IMAGES_ROUTE } from "./remote-image"
+import { ALWAYS_REMOTE, BLOCK_REMOTE, blockedText, LOAD_REMOTE, REMOTE_ALLOWED_VIEW } from "./remote-content-bar"
+import { MAX_IMAGES_IN_FLIGHT, REMOTE_IMAGES_ROUTE } from "./remote-image"
 import { OPEN_IMAGE } from "./row"
 
 declare global {
@@ -38,6 +38,8 @@ const OBJECT_URL = "blob:remote-image"
 const NO_REFERRER = "no-referrer"
 const UPSTREAM_FAILED = "The image server did not answer"
 const BAD_GATEWAY = 502
+const UNSUPPORTED_MEDIA = 415
+const RASTER_ONLY = "Only raster images are supported."
 const mounted: Root[] = []
 const spies: { mockRestore: () => void }[] = []
 
@@ -54,13 +56,13 @@ afterEach(() => {
 
 /** A node that remembers no file's remote content and a hub that answers each remote image with
  * `image`, recording every request. */
-function serve(image: () => Response = () => new Response(new Blob([PIXEL], { type: PNG }), { headers: { "Content-Type": PNG } })) {
+function serve(image: (signal: AbortSignal) => Response | Promise<Response> = () => new Response(new Blob([PIXEL], { type: PNG }), { headers: { "Content-Type": PNG } })) {
   const requests: { method: string; path: string; body: unknown }[] = []
   spies.push(spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input)
     const method = init?.method ?? "GET"
     requests.push({ method, path, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined })
-    if (path === REMOTE_IMAGES_ROUTE) return image()
+    if (path === REMOTE_IMAGES_ROUTE) return image(init!.signal!)
     return Response.json({ remembered: false })
   }) as typeof fetch))
   return requests
@@ -163,16 +165,35 @@ test("loading remote content once draws each remote image from the hub", async (
   expect(container.querySelector(`button[aria-label="${REMOTE_ALLOWED_VIEW}"]`)).not.toBeNull()
 })
 
-test("a remote image the hub refuses stays a link, beside why", async () => {
-  const { text, url } = remoteText("refused")
-  serve(() => new Response(UPSTREAM_FAILED, { status: BAD_GATEWAY }))
-  const { container } = await mount({ contents: text })
+test("blocking remote images again stops current requests and drops queued ones", async () => {
+  const signals: AbortSignal[] = []
+  serve(signal => new Promise((_resolve, reject) => {
+    signals.push(signal)
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true })
+  }))
+  const contents = Array.from({ length: MAX_IMAGES_IN_FLIGHT + 1 }, (_, index) => `![stop](https://stop.test/${index})`).join(" ")
+  const { container } = await mount({ contents })
+  await act(async () => button(container, LOAD_REMOTE).click())
+  expect(signals).toHaveLength(MAX_IMAGES_IN_FLIGHT)
+  await act(async () => container.querySelector<HTMLButtonElement>(`[aria-label="${REMOTE_ALLOWED_VIEW}"]`)!.click())
+  await act(async () => button(document.body, BLOCK_REMOTE).click())
+  expect(signals.map(signal => signal.aborted)).toEqual(Array(MAX_IMAGES_IN_FLIGHT).fill(true))
+  expect(button(container, LOAD_REMOTE)).toBeDefined()
+})
+
+test.each([
+  ["png", BAD_GATEWAY, UPSTREAM_FAILED],
+  ["svg", UNSUPPORTED_MEDIA, RASTER_ONLY],
+] as const)("a refused remote %s stays a link beside the hub's reason", async (extension, status, reason) => {
+  const url = `https://images.test/refused.${extension}`
+  serve(() => new Response(reason, { status }))
+  const { container } = await mount({ contents: `![refused](${url})` })
 
   await act(async () => button(container, LOAD_REMOTE).click())
 
   expect(container.querySelector("img")).toBeNull()
   expect(container.querySelector(`a[href="${url}"]`)?.textContent).toBe("Remote image: refused")
-  expect(container.textContent).toContain(`(${UPSTREAM_FAILED})`)
+  expect(container.textContent).toContain(`(${reason})`)
 })
 
 test("a chat message never fetches a remote image", async () => {

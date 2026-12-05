@@ -80,6 +80,10 @@ export async function updateDraft(page: Page, draft: string, signal?: AbortSigna
   })
 }
 
+export async function keepPage(page: Page, signal: AbortSignal, send: Send = mediaRequest) {
+  await send(worktreeRoute(page.worktree, `pages/${page.capability}/keep`), { method: "POST", signal })
+}
+
 /** Lets go of `page` without waiting: the node forgets it here, or once it expires. */
 export function releasePage(page: Page, send: Send = mediaRequest) {
   void send(worktreeRoute(page.worktree, `pages/${page.capability}`), { method: "DELETE", keepalive: true }).catch(() => {})

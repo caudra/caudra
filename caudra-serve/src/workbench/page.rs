@@ -10,13 +10,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Extension, Json, Router};
 use caudra_files::fs::confined::{self, Root};
+use caudra_storage::StateDir;
 use caudra_storage::remote_content;
 use caudra_storage::sessions::SessionDatabase;
 use http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
     REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
-use http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use http::{HeaderMap, StatusCode, Uri};
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
 
@@ -24,32 +25,36 @@ use super::files::FileQuery;
 use super::git::BlobQuery;
 use super::{Access, ApiError, TEXT_BODY_LIMIT, run, run_while_asked};
 use crate::auth::{Auth, Principal, random_token, request_host};
-use crate::browser::{ANY_ORIGIN, CROSS_ORIGIN_RESOURCE_POLICY, RESOURCE_CSP};
+use crate::browser::{ANY_ORIGIN, CROSS_ORIGIN, CROSS_ORIGIN_RESOURCE_POLICY, RESOURCE_CSP};
 use crate::link::Selection;
 use crate::node::NodeState;
 use crate::routes::{NO_REFERRER, NO_SNIFF, NO_STORE};
 
 const MAX_PAGES: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 const IDLE_TTL: Duration = Duration::from_secs(15 * 60);
-const NO_INSTANCE: &str = "_";
+pub(crate) const UNSELECTED_INSTANCE: &str = "_";
+pub(crate) const PAGE_SEGMENT: &str = "page";
+pub(crate) const HELPER_SEGMENT: &str = "page-helper";
 const PAGES_ROUTE: &str = "/worktrees/{id}/pages";
 const PAGE_ROUTE: &str = "/worktrees/{id}/pages/{cap}";
 const DRAFT_ROUTE: &str = "/worktrees/{id}/pages/{cap}/draft";
+const KEEP_ROUTE: &str = "/worktrees/{id}/pages/{cap}/keep";
 const TRUST_ROUTE: &str = "/worktrees/{id}/remote-content";
 const FRAME_ROUTE: &str = "/worktrees/{id}/page/{cap}/{instance}/{*path}";
 const HELPER_ROUTE: &str = "/worktrees/{id}/page-helper/{instance}/page-helper.js";
+const HELPER_FILE: &str = "page-helper.js";
 const HELPER: &str = include_str!("page-helper.js");
 const HTML: &str = "text/html";
 const UTF8_HTML: &str = "text/html; charset=utf-8";
 const JS: &str = "text/javascript";
-const BINARY: &str = "application/octet-stream";
+/// What a page may load without `connect-src`: nothing a script could only
+/// fetch, such as JSON or WebAssembly, so nothing else is served.
 const EXTENSIONS: &[(&str, &str)] = &[
     ("htm", HTML),
     ("html", HTML),
     ("css", "text/css"),
     ("js", JS),
     ("mjs", JS),
-    ("json", "application/json"),
     ("svg", "image/svg+xml"),
     ("png", "image/png"),
     ("jpg", "image/jpeg"),
@@ -64,17 +69,22 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("ttf", "font/ttf"),
     ("otf", "font/otf"),
     ("mp3", "audio/mpeg"),
+    ("m4a", "audio/mp4"),
+    ("flac", "audio/flac"),
     ("wav", "audio/wav"),
     ("ogg", "audio/ogg"),
     ("mp4", "video/mp4"),
     ("webm", "video/webm"),
-    ("txt", "text/plain"),
-    ("md", "text/markdown"),
-    ("wasm", "application/wasm"),
-    ("xml", "application/xml"),
+    ("vtt", "text/vtt"),
 ];
-const BOM: &[u8] = b"\xef\xbb\xbf";
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+const UTF16_LE_BOM: &[u8] = b"\xff\xfe";
+const UTF16_BE_BOM: &[u8] = b"\xfe\xff";
+/// What a UTF-16 unit outside ASCII reads as while finding the prologue.
+const NON_ASCII: u8 = 0xff;
 const DOCTYPE: &[u8] = b"<!doctype";
+const COMMENT_START: &[u8] = b"<!--";
+const COMMENT_END: &[u8] = b"-->";
 
 pub(crate) struct Pages(Mutex<LruCache<String, Entry>>);
 
@@ -109,10 +119,13 @@ impl Pages {
             .put(cap, entry);
     }
 
+    /// Runs `work` on the page `cap` names, when `scope` reaches it. Only its
+    /// holder's calls keep it alive, never the frame's reads, so a leaked URL
+    /// dies [`IDLE_TTL`] after the holder last kept it.
     fn access<T>(
         &self,
         cap: &str,
-        scope: (&str, &str, Option<&Principal>),
+        scope: &Scope,
         auth: &Auth,
         now: Instant,
         work: impl FnOnce(&mut Page) -> Result<T, ApiError>,
@@ -126,15 +139,38 @@ impl Pages {
             pages.pop(cap);
             return Err(StatusCode::NOT_FOUND.into());
         }
-        if entry.id != scope.0
-            || entry.instance != scope.1
-            || scope.2.is_some_and(|p| p != &entry.holder)
-        {
+        if !scope.reaches(entry) {
             return Err(StatusCode::NOT_FOUND.into());
         }
         let entry = pages.get_mut(cap).ok_or(StatusCode::NOT_FOUND)?;
-        entry.last_use = now;
+        if scope.holder.is_some() {
+            entry.last_use = now;
+        }
         work(&mut entry.page)
+    }
+}
+
+/// Where a request for a page comes from: the worktree and instance it names,
+/// and for an API call the principal, who must be the page's holder.
+struct Scope<'a> {
+    id: &'a str,
+    instance: &'a str,
+    holder: Option<&'a Principal>,
+}
+
+impl<'a> Scope<'a> {
+    fn held(id: &'a str, selection: &'a Selection, holder: &'a Principal) -> Self {
+        Self {
+            id,
+            instance: selection.instance.as_deref().unwrap_or(UNSELECTED_INSTANCE),
+            holder: Some(holder),
+        }
+    }
+
+    fn reaches(&self, entry: &Entry) -> bool {
+        entry.id == self.id
+            && entry.instance == self.instance
+            && self.holder.is_none_or(|holder| holder == &entry.holder)
     }
 }
 
@@ -178,6 +214,7 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
             post(create).layer(DefaultBodyLimit::max(TEXT_BODY_LIMIT)),
         )
         .route(DRAFT_ROUTE, put(draft))
+        .route(KEEP_ROUTE, post(keep))
         .route(PAGE_ROUTE, delete(remove))
         .route(TRUST_ROUTE, get(remembered).put(remember).delete(forget))
 }
@@ -190,10 +227,20 @@ pub(super) fn frame_routes() -> Router<Arc<NodeState>> {
 }
 
 fn check_path(path: &str) -> Result<(), ApiError> {
-    if path.is_empty() || path.split('/').any(|p| p.starts_with('.')) {
+    if path.is_empty() || !visible(path) {
         return Err(StatusCode::NOT_FOUND.into());
     }
     Ok(confined::validate(path)?)
+}
+
+fn visible(path: &str) -> bool {
+    !path.split('/').any(|part| part.starts_with('.'))
+}
+
+/// Whether the worktree file a requested path resolves to may be served:
+/// visible and of a served type itself, so a link widens neither rule.
+fn servable(resolved: &str) -> bool {
+    visible(resolved) && content_type(resolved).is_some()
 }
 
 fn encoded(path: &str) -> String {
@@ -210,7 +257,7 @@ fn encoded(path: &str) -> String {
 
 fn served(prefix: &str, id: &str, cap: &str, instance: &str) -> String {
     format!(
-        "{prefix}/worktrees/{}/page/{cap}/{}/",
+        "{prefix}/worktrees/{}/{PAGE_SEGMENT}/{cap}/{}/",
         encoded(id),
         encoded(instance)
     )
@@ -243,7 +290,7 @@ async fn create(
     Json(request): Json<Create>,
 ) -> Result<Json<Reply>, ApiError> {
     check_path(&request.path)?;
-    if content_type(&request.path) != HTML {
+    if content_type(&request.path) != Some(HTML) {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE.into());
     }
     if let Some(from) = request.revision.as_ref().and_then(BlobQuery::rename_source) {
@@ -257,7 +304,9 @@ async fn create(
     let cap = random_token().map_err(internal)?;
     let entry = Entry {
         id,
-        instance: selection.instance.unwrap_or_else(|| NO_INSTANCE.into()),
+        instance: selection
+            .instance
+            .unwrap_or_else(|| UNSELECTED_INSTANCE.into()),
         holder,
         generation,
         last_use: Instant::now(),
@@ -287,16 +336,26 @@ async fn draft(
     Query(selection): Query<Selection>,
     bytes: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let scope = (
-        id.as_str(),
-        selection.instance.as_deref().unwrap_or(NO_INSTANCE),
-        Some(&holder),
-    );
+    let scope = Scope::held(&id, &selection, &holder);
     state
         .pages
-        .access(&cap, scope, &state.auth, Instant::now(), |page| {
+        .access(&cap, &scope, &state.auth, Instant::now(), |page| {
             check_size(&page.path, bytes.len())?;
             page.draft = Some(bytes);
+            Ok(StatusCode::NO_CONTENT)
+        })
+}
+
+async fn keep(
+    State(state): State<Arc<NodeState>>,
+    Path((id, cap)): Path<(String, String)>,
+    Extension(holder): Extension<Principal>,
+    Query(selection): Query<Selection>,
+) -> Result<StatusCode, ApiError> {
+    let scope = Scope::held(&id, &selection, &holder);
+    state
+        .pages
+        .access(&cap, &scope, &state.auth, Instant::now(), |_| {
             Ok(StatusCode::NO_CONTENT)
         })
 }
@@ -309,10 +368,7 @@ async fn remove(
 ) -> StatusCode {
     let mut pages = state.pages.0.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = pages.peek(&cap) {
-        if entry.id != id
-            || entry.instance != selection.instance.as_deref().unwrap_or(NO_INSTANCE)
-            || entry.holder != holder
-        {
+        if !Scope::held(&id, &selection, &holder).reaches(entry) {
             return StatusCode::NOT_FOUND;
         }
         pages.pop(&cap);
@@ -339,17 +395,23 @@ async fn trust(
     check_path(&path)?;
     let directory = state.state_dir.clone();
     run(Arc::clone(state), id, Access::Read, move |root, _| {
-        let key = root.resolve(&path)?;
-        let key = key.to_str().ok_or(confined::Error::Path)?;
-        let db = SessionDatabase::open_state(&directory).map_err(internal)?;
-        match action {
-            Trust::Read => remote_content::remembers(&db, key),
-            Trust::Remember => remote_content::remember(&db, key).map(|()| true),
-            Trust::Forget => remote_content::forget(&db, key).map(|()| false),
-        }
-        .map_err(internal)
+        trusted(&directory, root, &path, action)
     })
     .await
+}
+
+/// Applies `action` to the trust of the file `path` resolves to, and answers
+/// whether that file may load remote content now.
+fn trusted(directory: &StateDir, root: &Root, path: &str, action: Trust) -> Result<bool, ApiError> {
+    let key = root.resolve(path)?;
+    let key = key.to_str().ok_or(confined::Error::Path)?;
+    let db = SessionDatabase::open_state(directory).map_err(internal)?;
+    match action {
+        Trust::Read => remote_content::remembers(&db, key),
+        Trust::Remember => remote_content::remember(&db, key).map(|()| true),
+        Trust::Forget => remote_content::forget(&db, key).map(|()| false),
+    }
+    .map_err(internal)
 }
 
 async fn remembered(
@@ -378,33 +440,53 @@ async fn forget(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn content_type(path: &str) -> &'static str {
-    FilePath::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .and_then(|ext| {
-            EXTENSIONS
-                .iter()
-                .find(|(key, _)| ext.eq_ignore_ascii_case(key))
-        })
-        .map_or(BINARY, |(_, kind)| kind)
+fn content_type(path: &str) -> Option<&'static str> {
+    let extension = FilePath::new(path).extension()?.to_str()?;
+    EXTENSIONS
+        .iter()
+        .find(|(key, _)| extension.eq_ignore_ascii_case(key))
+        .map(|(_, kind)| *kind)
 }
 
 fn page_policy(served: &str, helper: &str, remote: bool) -> String {
     let https = if remote { " https:" } else { "" };
     format!(
-        "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; script-src {served} {helper} 'unsafe-inline' 'unsafe-eval'{https}; style-src {served} 'unsafe-inline'{https}; img-src {served} data: blob:{https}; font-src {served} data:{https}; media-src {served} data: blob:{https}; frame-src {served}{https}; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+        "sandbox allow-scripts allow-popups; default-src 'none'; script-src {served} {helper} 'unsafe-inline' 'unsafe-eval'{https}; style-src {served} 'unsafe-inline'{https}; img-src {served} data: blob:{https}; font-src {served} data:{https}; media-src {served} data: blob:{https}; frame-src {served}{https}; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     )
 }
 
+/// `bytes` with `tag` after its byte order mark, leading whitespace, comments
+/// and doctype, encoded as the mark says.
 fn inject_helper(bytes: &[u8], tag: &str) -> Vec<u8> {
-    let mut rest = bytes.strip_prefix(BOM).unwrap_or(bytes);
+    let (at, tag) = if let Some(body) = bytes.strip_prefix(UTF16_LE_BOM) {
+        (
+            UTF16_LE_BOM.len() + utf16_prologue(body, u16::from_le_bytes),
+            utf16(tag, u16::to_le_bytes),
+        )
+    } else if let Some(body) = bytes.strip_prefix(UTF16_BE_BOM) {
+        (
+            UTF16_BE_BOM.len() + utf16_prologue(body, u16::from_be_bytes),
+            utf16(tag, u16::to_be_bytes),
+        )
+    } else {
+        let body = bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes);
+        (
+            bytes.len() - body.len() + prologue(body),
+            tag.as_bytes().to_vec(),
+        )
+    };
+    [&bytes[..at], &tag, &bytes[at..]].concat()
+}
+
+/// How many bytes of `body` its leading whitespace, comments and doctype take.
+fn prologue(body: &[u8]) -> usize {
+    let mut rest = body;
     loop {
         rest = rest.trim_ascii_start();
-        if let Some(comment) = rest.strip_prefix(b"<!--")
-            && let Some(end) = memchr::memmem::find(comment, b"-->")
+        if let Some(comment) = rest.strip_prefix(COMMENT_START)
+            && let Some(end) = memchr::memmem::find(comment, COMMENT_END)
         {
-            rest = &comment[end + 3..];
+            rest = &comment[end + COMMENT_END.len()..];
         } else {
             break;
         }
@@ -416,33 +498,42 @@ fn inject_helper(bytes: &[u8], tag: &str) -> Vec<u8> {
     {
         rest = &rest[end + 1..];
     }
-    let mut result = Vec::with_capacity(bytes.len() + tag.len());
-    result.extend_from_slice(&bytes[..bytes.len() - rest.len()]);
-    result.extend_from_slice(tag.as_bytes());
-    result.extend_from_slice(rest);
-    result
+    body.len() - rest.len()
+}
+
+/// [`prologue`] of UTF-16 `body`, read one unit at a time.
+fn utf16_prologue(body: &[u8], decode: fn([u8; 2]) -> u16) -> usize {
+    let (units, _) = body.as_chunks::<2>();
+    let narrowed: Vec<u8> = units
+        .iter()
+        .map(|&unit| {
+            u8::try_from(decode(unit))
+                .ok()
+                .filter(u8::is_ascii)
+                .unwrap_or(NON_ASCII)
+        })
+        .collect();
+    size_of::<u16>() * prologue(&narrowed)
+}
+
+fn utf16(text: &str, encode: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    text.encode_utf16().flat_map(encode).collect()
 }
 
 fn resource(bytes: Bytes, kind: &'static str) -> Response {
-    let mut response = (
+    (
         [
             (CONTENT_TYPE, kind),
             (CONTENT_SECURITY_POLICY, RESOURCE_CSP),
-            (CROSS_ORIGIN_RESOURCE_POLICY, "cross-origin"),
+            (CROSS_ORIGIN_RESOURCE_POLICY, CROSS_ORIGIN),
+            (ACCESS_CONTROL_ALLOW_ORIGIN, ANY_ORIGIN),
             (X_CONTENT_TYPE_OPTIONS, NO_SNIFF),
             (REFERRER_POLICY, NO_REFERRER),
             (CACHE_CONTROL, NO_STORE),
         ],
         bytes,
     )
-        .into_response();
-    if kind.starts_with("font/") {
-        response.headers_mut().insert(
-            ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static(ANY_ORIGIN),
-        );
-    }
-    response
+        .into_response()
 }
 
 fn document(bytes: &[u8], helper: &str, policy: String) -> Response {
@@ -455,6 +546,7 @@ fn document(bytes: &[u8], helper: &str, policy: String) -> Response {
         [
             (CONTENT_TYPE, kind),
             (CONTENT_SECURITY_POLICY, policy.as_str()),
+            (ACCESS_CONTROL_ALLOW_ORIGIN, ANY_ORIGIN),
             (X_CONTENT_TYPE_OPTIONS, NO_SNIFF),
             (REFERRER_POLICY, NO_REFERRER),
             (CACHE_CONTROL, NO_STORE),
@@ -465,14 +557,16 @@ fn document(bytes: &[u8], helper: &str, policy: String) -> Response {
 }
 
 impl Page {
-    fn read(self, root: &Root, path: String, stop: &dyn Fn() -> bool) -> Result<Bytes, ApiError> {
+    fn read(self, root: &Root, path: &str, stop: &dyn Fn() -> bool) -> Result<Bytes, ApiError> {
         let document = path == self.path;
         if document && let Some(draft) = self.draft {
             return Ok(draft);
         }
         Ok(match self.revision {
-            Some(revision) => revision.at(path, document).bytes(root, stop)?,
-            None => root.read(&path)?,
+            Some(revision) => revision.at(path.to_owned(), document).bytes(root, stop)?,
+            None => root
+                .read_accepted(path, servable)?
+                .ok_or(StatusCode::NOT_FOUND)?,
         }
         .into())
     }
@@ -485,23 +579,32 @@ async fn frame(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     check_path(&path)?;
-    let page = state.pages.access(
-        &cap,
-        (&id, &instance, None),
-        &state.auth,
-        Instant::now(),
-        |page| Ok(page.clone()),
-    )?;
-    let kind = content_type(&path);
-    let remote = page.remote;
+    let kind = content_type(&path).ok_or(StatusCode::NOT_FOUND)?;
+    let scope = Scope {
+        id: &id,
+        instance: &instance,
+        holder: None,
+    };
+    let page = state
+        .pages
+        .access(&cap, &scope, &state.auth, Instant::now(), |page| {
+            Ok(page.clone())
+        })?;
     let base = served(&state.frame_prefix, &id, &cap, &instance);
     let helper = format!(
-        "{}/worktrees/{}/page-helper/{}/page-helper.js",
+        "{}/worktrees/{}/{HELPER_SEGMENT}/{}/{HELPER_FILE}",
         state.frame_prefix,
         encoded(&id),
         encoded(&instance)
     );
-    let bytes = run_while_asked(state, id, move |root, stop| page.read(root, path, stop)).await?;
+    let directory = state.state_dir.clone();
+    let (bytes, remote) = run_while_asked(state, id, move |root, stop| {
+        let allowed = page.remote && path == page.path;
+        let bytes = page.read(root, &path, stop)?;
+        let remote = kind == HTML && (allowed || trusted(&directory, root, &path, Trust::Read)?);
+        Ok((bytes, remote))
+    })
+    .await?;
     if kind != HTML {
         return Ok(resource(bytes, kind));
     }
@@ -521,7 +624,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Entry, IDLE_TTL, MAX_PAGES, NO_INSTANCE, Page, Pages, inject_helper, page_policy, reply,
+        Entry, IDLE_TTL, MAX_PAGES, Page, Pages, Scope, UNSELECTED_INSTANCE, inject_helper,
+        page_policy, reply, utf16,
     };
     use crate::auth::{Principal, tests::auth};
     use crate::node::SELF_FRAME_PREFIX;
@@ -530,13 +634,13 @@ mod tests {
     const CAP: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const PATH: &str = "docs/Hello world.html";
     const FIXTURE: &str = "web/client/src/media/page-reply.json";
-    const OFF: &str = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; script-src root/ helper 'unsafe-inline' 'unsafe-eval'; style-src root/ 'unsafe-inline'; img-src root/ data: blob:; font-src root/ data:; media-src root/ data: blob:; frame-src root/; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
-    const ON: &str = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; script-src root/ helper 'unsafe-inline' 'unsafe-eval' https:; style-src root/ 'unsafe-inline' https:; img-src root/ data: blob: https:; font-src root/ data: https:; media-src root/ data: blob: https:; frame-src root/ https:; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+    const OFF: &str = "sandbox allow-scripts allow-popups; default-src 'none'; script-src root/ helper 'unsafe-inline' 'unsafe-eval'; style-src root/ 'unsafe-inline'; img-src root/ data: blob:; font-src root/ data:; media-src root/ data: blob:; frame-src root/; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+    const ON: &str = "sandbox allow-scripts allow-popups; default-src 'none'; script-src root/ helper 'unsafe-inline' 'unsafe-eval' https:; style-src root/ 'unsafe-inline' https:; img-src root/ data: blob: https:; font-src root/ data: https:; media-src root/ data: blob: https:; frame-src root/ https:; connect-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
     fn entry(now: Instant) -> Entry {
         Entry {
             id: ID.into(),
-            instance: NO_INSTANCE.into(),
+            instance: UNSELECTED_INSTANCE.into(),
             holder: Principal::Cli,
             generation: 0,
             last_use: now,
@@ -567,23 +671,44 @@ mod tests {
         );
     }
 
-    #[test_case(false; "idle_expiry")]
-    #[test_case(true; "sign_out_all")]
-    fn page_expires(sign_out: bool) {
+    #[test_case(u16::to_le_bytes, ""; "little_endian")]
+    #[test_case(u16::to_be_bytes, ""; "big_endian")]
+    #[test_case(u16::to_le_bytes, " <!--\u{e9}--> <!doctype html>"; "little_endian_prologue")]
+    #[test_case(u16::to_be_bytes, " <!--\u{e9}--> <!doctype html>"; "big_endian_prologue")]
+    fn page_helper_follows_utf16_prologue(encode: fn(u16) -> [u8; 2], prologue: &str) {
+        let page = |tag| utf16(&format!("\u{feff}{prologue}{tag}<p>h\u{e9}"), encode);
+        assert_eq!(inject_helper(&page(""), "tag"), page("tag"));
+    }
+
+    fn scope(holder: Option<&Principal>) -> Scope<'_> {
+        Scope {
+            id: ID,
+            instance: UNSELECTED_INSTANCE,
+            holder,
+        }
+    }
+
+    #[test_case(None, false; "frame_reads_keep_nothing")]
+    #[test_case(Some(Principal::Cli), true; "holder_keeps_alive")]
+    fn page_idle_expiry(keeper: Option<Principal>, alive: bool) {
         let (_temp, auth) = auth();
         let now = Instant::now();
         let pages = Pages::default();
         pages.insert(CAP.into(), entry(now));
-        let read = |now| pages.access(CAP, (ID, NO_INSTANCE, None), &auth, now, |_| Ok(()));
-        let used = now + IDLE_TTL / 2;
-        read(used).unwrap();
-        let denied = if sign_out {
-            auth.sign_out_all().unwrap();
-            used
-        } else {
-            used + IDLE_TTL
-        };
-        assert_eq!(read(denied).unwrap_err().status, StatusCode::NOT_FOUND);
+        let read = |holder, at| pages.access(CAP, &scope(holder), &auth, at, |_| Ok(()));
+        read(keeper.as_ref(), now + IDLE_TTL / 2).unwrap();
+        assert_eq!(read(None, now + IDLE_TTL).is_ok(), alive);
+    }
+
+    #[test]
+    fn page_expires_on_sign_out_all() {
+        let (_temp, auth) = auth();
+        let now = Instant::now();
+        let pages = Pages::default();
+        pages.insert(CAP.into(), entry(now));
+        auth.sign_out_all().unwrap();
+        let read = pages.access(CAP, &scope(None), &auth, now, |_| Ok(()));
+        assert_eq!(read.unwrap_err().status, StatusCode::NOT_FOUND);
     }
 
     #[test]
@@ -594,7 +719,7 @@ mod tests {
         for n in 0..MAX_PAGES.get() {
             pages.insert(n.to_string(), entry(now));
         }
-        let read = |cap| pages.access(cap, (ID, NO_INSTANCE, None), &auth, now, |_| Ok(()));
+        let read = |cap| pages.access(cap, &scope(None), &auth, now, |_| Ok(()));
         read("0").unwrap();
         pages.insert(CAP.into(), entry(now));
         assert_eq!(read("1").unwrap_err().status, StatusCode::NOT_FOUND);

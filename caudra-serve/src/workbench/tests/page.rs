@@ -1,4 +1,6 @@
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 
 use http::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
@@ -8,7 +10,7 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::{Fixture, git};
-use crate::browser::{CROSS_ORIGIN_RESOURCE_POLICY, RESOURCE_CSP};
+use crate::browser::{ANY_ORIGIN, CROSS_ORIGIN, CROSS_ORIGIN_RESOURCE_POLICY, RESOURCE_CSP};
 use crate::routes::NO_SNIFF;
 use crate::test_server::RawReply;
 
@@ -18,6 +20,8 @@ const DOC: &str = "<!doctype html><p>original";
 const DRAFT: &str = "draft";
 const PAGES: &str = "pages";
 const TRUST: &str = "remote-content";
+const SIBLING: &str = "sibling.html";
+const REMOTE_SOURCE: &str = " https:";
 
 fn open(f: &Fixture) -> Value {
     f.ok(PAGES, json!({"path":PATH,"remote":"default"}))
@@ -86,6 +90,15 @@ fn page_scope_and_sign_out() {
     };
     assert_eq!(put(&other).status, StatusCode::NOT_FOUND);
     assert_eq!(put(&f.token).status, StatusCode::NO_CONTENT);
+    let keep = |token| {
+        f.server
+            .send(Method::POST, &f.url(&format!("pages/{cap}/keep")), |r| {
+                r.bearer_auth(token)
+            })
+            .status
+    };
+    assert_eq!(keep(&other), StatusCode::NOT_FOUND);
+    assert_eq!(keep(&f.token), StatusCode::NO_CONTENT);
     assert!(get(&f, url).body.ends_with(DRAFT.as_bytes()));
     f.server.sign_out(&f.server.device_id(&f.token));
     assert_eq!(get(&f, url).status, StatusCode::NOT_FOUND);
@@ -100,27 +113,74 @@ fn page_resource_headers_and_charset() {
     let doc = get(&f, url);
     assert_eq!(doc.headers[CONTENT_TYPE], "text/html");
     assert_eq!(doc.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
-    for (name, kind, cors) in [
-        ("type.WOFF2", "font/woff2", true),
-        ("data.unknown", "application/octet-stream", false),
-        ("code.mjs", "text/javascript", false),
-        ("data.SVG", "image/svg+xml", false),
+    assert_eq!(doc.headers[ACCESS_CONTROL_ALLOW_ORIGIN], ANY_ORIGIN);
+    for (name, kind) in [
+        ("type.WOFF2", Some("font/woff2")),
+        ("code.mjs", Some("text/javascript")),
+        ("data.SVG", Some("image/svg+xml")),
+        ("data.json", None),
+        ("module.wasm", None),
+        ("data.unknown", None),
     ] {
         fs::write(f.root.path().join(name), DOC).unwrap();
         let reply = get(&f, &url.replace(ENCODED, name));
+        let Some(kind) = kind else {
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{name}");
+            continue;
+        };
         assert_eq!(reply.status, StatusCode::OK);
         assert_eq!(reply.headers[CONTENT_TYPE], kind);
         assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], RESOURCE_CSP);
         assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
-        assert_eq!(reply.headers[CROSS_ORIGIN_RESOURCE_POLICY], "cross-origin");
-        assert_eq!(
-            reply
-                .headers
-                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
-                .map(|v| v.to_str().unwrap()),
-            cors.then_some("*")
-        );
+        assert_eq!(reply.headers[CROSS_ORIGIN_RESOURCE_POLICY], CROSS_ORIGIN);
+        assert_eq!(reply.headers[ACCESS_CONTROL_ALLOW_ORIGIN], ANY_ORIGIN);
     }
+}
+
+#[cfg(unix)]
+#[test_case("cfg.js", ".env", "cfg.js", StatusCode::NOT_FOUND; "link_to_dot_file")]
+#[test_case("cfg.js", ".hidden/app.js", "cfg.js", StatusCode::NOT_FOUND; "link_into_dot_directory")]
+#[test_case("assets", ".hidden", "assets/app.js", StatusCode::NOT_FOUND; "linked_dot_directory")]
+#[test_case("cfg.js", "secret", "cfg.js", StatusCode::NOT_FOUND; "link_to_unserved_type")]
+#[test_case("cfg.js", "lib/app.js", "cfg.js", StatusCode::OK; "link_to_served_file")]
+fn page_judges_where_links_lead(link: &str, target: &str, request: &str, expected: StatusCode) {
+    let f = Fixture::new();
+    let root = f.root.path();
+    fs::write(root.join(PATH), DOC).unwrap();
+    for directory in [".hidden", "lib"] {
+        fs::create_dir(root.join(directory)).unwrap();
+    }
+    for file in [".env", ".hidden/app.js", "secret", "lib/app.js"] {
+        fs::write(root.join(file), DOC).unwrap();
+    }
+    symlink(root.join(target), root.join(link)).unwrap();
+    let url = open(&f)["url"].as_str().unwrap().replace(ENCODED, request);
+    assert_eq!(get(&f, &url).status, expected);
+}
+
+#[test]
+fn page_allows_remote_content_per_document() {
+    let f = Fixture::new();
+    for name in [PATH, SIBLING] {
+        fs::write(f.root.path().join(name), DOC).unwrap();
+    }
+    let page = f.ok(PAGES, json!({"path":PATH,"remote":"once"}));
+    let url = page["url"].as_str().unwrap();
+    let remote = |name: &str| {
+        let reply = get(&f, &url.replace(ENCODED, name));
+        assert_eq!(reply.status, StatusCode::OK);
+        reply.headers[CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains(REMOTE_SOURCE)
+    };
+    assert!(remote(ENCODED));
+    assert!(!remote(SIBLING));
+    let trusted = f.server.send(Method::PUT, &f.url(TRUST), |r| {
+        r.bearer_auth(&f.token).json(&json!({"path":SIBLING}))
+    });
+    assert_eq!(trusted.status, StatusCode::NO_CONTENT);
+    assert!(remote(SIBLING));
 }
 
 #[test]

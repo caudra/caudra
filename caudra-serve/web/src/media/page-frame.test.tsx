@@ -6,14 +6,14 @@ import { createRoot, type Root } from "react-dom/client"
 import { appRouter } from "#web/router"
 import type { HtmlMedia } from "@/media/model"
 import HtmlPreview from "./html-preview"
-import { DRAFT_DELAY_MS } from "./page-frame"
+import { DRAFT_DELAY_MS, KEEP_ALIVE_MS } from "./page-frame"
 import { LOAD_REMOTE } from "./remote-content-bar"
 
 const CAPABILITIES = ["a", "b", "c", "d"].map((letter) => letter.repeat(43))
 const PAGES = "/api/n/self/worktrees/tree/pages"
 const NOT_FOUND = 404
 const NO_CONTENT = 204
-const SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox"
+const SANDBOX = "allow-scripts allow-popups"
 const mounted: Root[] = []
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -36,7 +36,7 @@ function pageUrl(capability: string) {
 }
 
 /** A node that mints a new capability for each page and answers drafts with `draftStatus`. */
-function node(draftStatus = NO_CONTENT) {
+function node(draftStatus: number | (() => Promise<number>) = NO_CONTENT, keepStatus = NO_CONTENT) {
   const requests: Request[] = []
   let minted = 0
   spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -49,7 +49,8 @@ function node(draftStatus = NO_CONTENT) {
       const remote = { allowed: body.remote === "once", remembered: false }
       return Response.json({ url: pageUrl(capability), capability, remote })
     }
-    if (method === "PUT" && path.endsWith("/draft")) return new Response(null, { status: draftStatus })
+    if (method === "PUT" && path.endsWith("/draft")) return new Response(null, { status: typeof draftStatus === "number" ? draftStatus : await draftStatus() })
+    if (method === "POST" && path.endsWith("/keep")) return new Response(null, { status: keepStatus })
     return new Response(null, { status: NO_CONTENT })
   }) as typeof fetch)
   return requests
@@ -74,6 +75,7 @@ async function mount(item: HtmlMedia, contents?: string) {
 
 const minted = (requests: Request[]) => requests.filter(({ method, path }) => method === "POST" && path === PAGES)
 const drafts = (requests: Request[]) => requests.filter(({ method }) => method === "PUT")
+const keeps = (requests: Request[]) => requests.filter(({ method, path }) => method === "POST" && path.endsWith("/keep")).map(({ path }) => path)
 
 test("a worktree page opens in a sandboxed frame at the address the node minted", async () => {
   const requests = node()
@@ -94,6 +96,32 @@ test("a page lets go of its capability when it closes", async () => {
   expect(requests.filter(({ method }) => method === "DELETE").map(({ path }) => path)).toEqual([`${PAGES}/${CAPABILITIES[0]}`])
 })
 
+test("keep renews only the mounted capability, and reload replaces it", async () => {
+  jest.useFakeTimers()
+  const requests = node()
+  const { root } = await mount(page())
+  await act(async () => jest.advanceTimersByTime(KEEP_ALIVE_MS - 1))
+  expect(keeps(requests)).toEqual([])
+  await act(async () => jest.advanceTimersByTime(1))
+  await act(async () => jest.advanceTimersByTime(KEEP_ALIVE_MS))
+  const first = `${PAGES}/${CAPABILITIES[0]}/keep`
+  expect(keeps(requests)).toEqual([first, first])
+  await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Reload preview"]')!.click())
+  await act(async () => jest.advanceTimersByTime(KEEP_ALIVE_MS))
+  await act(async () => root.render(null))
+  await act(async () => jest.advanceTimersByTime(KEEP_ALIVE_MS))
+  expect(keeps(requests)).toEqual([first, first, `${PAGES}/${CAPABILITIES[1]}/keep`])
+})
+
+test("keep re-mints a missing capability with the latest contents", async () => {
+  jest.useFakeTimers()
+  const requests = node(NO_CONTENT, NOT_FOUND)
+  await mount(page(), "draft")
+  await act(async () => jest.advanceTimersByTime(KEEP_ALIVE_MS))
+  expect(document.querySelector("iframe")?.getAttribute("src")).toBe(pageUrl(CAPABILITIES[1]))
+  expect(minted(requests)[1].body).toMatchObject({ draft: "draft" })
+})
+
 test("edits reach the page once typing rests, in one draft, and reload it at the same address", async () => {
   jest.useFakeTimers()
   const requests = node()
@@ -111,6 +139,24 @@ test("edits reach the page once typing rests, in one draft, and reload it at the
   expect(after).not.toBe(before)
   expect(after?.getAttribute("src")).toBe(pageUrl(CAPABILITIES[0]))
   expect(minted(requests)).toHaveLength(1)
+})
+
+test("undoing to the acknowledged text waits for the pending write and restores the server draft", async () => {
+  jest.useFakeTimers()
+  const replies: ((status: number) => void)[] = []
+  const requests = node(() => new Promise(resolve => replies.push(resolve)))
+  const { show } = await mount(page(), "original")
+  const before = document.querySelector("iframe")
+  await show("changed")
+  await act(async () => jest.advanceTimersByTime(DRAFT_DELAY_MS))
+  await show("intermediate")
+  await act(async () => jest.advanceTimersByTime(DRAFT_DELAY_MS))
+  await show("original")
+  expect(drafts(requests).map(({ body }) => body)).toEqual(["changed"])
+  await act(async () => replies.shift()!(NO_CONTENT))
+  expect(drafts(requests).map(({ body }) => body)).toEqual(["changed", "original"])
+  await act(async () => replies.shift()!(NO_CONTENT))
+  expect(document.querySelector("iframe")).not.toBe(before)
 })
 
 test("a draft the node no longer knows mints the page again with the edits", async () => {
@@ -155,9 +201,25 @@ test("links the page opens go to the file opener, and a spoofed window is not he
     )
   )
   const source = frameWindow()
+  await say(source, { kind: "ready", path: "site/index.html" })
+  expect(source.postMessage).toHaveBeenCalledWith({ type: "caudra:page", version: 1, kind: "embed", files: true }, "*")
   await say({} as Window, { kind: "open", path: "docs/spoofed.md", fragment: null })
   await say(source, { kind: "open", path: "docs/guide.md", fragment: "intro" })
   expect(opened.mock.calls).toEqual([["docs/guide.md", "intro"]])
+})
+
+test("an embedded preview without a file opener only brokers external web links from its frame", async () => {
+  node()
+  await mount(page())
+  const source = frameWindow()
+  const opened = spyOn(window, "open").mockReturnValue(null)
+  await say(source, { kind: "ready", path: "site/index.html" })
+  expect(source.postMessage).toHaveBeenCalledWith({ type: "caudra:page", version: 1, kind: "embed", files: false }, "*")
+  const url = "https://example.test/guide"
+  await say({} as Window, { kind: "external", url })
+  await say(source, { kind: "external", url: "file:///example" })
+  await say(source, { kind: "external", url })
+  expect(opened.mock.calls).toEqual([[url, "_blank", "noopener,noreferrer"]])
 })
 
 test("a reloaded page returns to where it was scrolled", async () => {

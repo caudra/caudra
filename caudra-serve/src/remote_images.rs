@@ -1,6 +1,9 @@
-use std::time::Duration;
 #[cfg(debug_assertions)]
-use std::{env, sync::Arc};
+use std::env;
+#[cfg(debug_assertions)]
+use std::sync::Arc;
+use std::sync::LazyLock;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -9,7 +12,7 @@ use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTE
 use http::{HeaderValue, StatusCode};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
-use workcell_net::{FetchOptions, HttpClient, NetError, ProxyConfiguration, RetryPolicy};
+use workcell_net::{FetchOptions, HttpClient, NetError, RetryPolicy};
 #[cfg(debug_assertions)]
 use workcell_net::{PrivateAllowlist, PrivateNetwork};
 
@@ -23,7 +26,12 @@ const WAIT: Duration = Duration::from_secs(10);
 const MAX_FETCHES: usize = 8;
 const CACHE: &str = "private, max-age=3600";
 const ICO_HEADER: &[u8] = b"\0\0\x01\0";
+const ICO_KIND: &str = "image/x-icon";
+const IMAGE_PREFIX: &str = "image/";
 static FETCHES: Semaphore = Semaphore::const_new(MAX_FETCHES);
+/// Connects directly, never through a proxy, so every hop's address is
+/// resolved and checked here and the connection pinned to it.
+static CLIENT: LazyLock<HttpClient> = LazyLock::new(client);
 type Refusal = (StatusCode, &'static str);
 const BAD_URL: Refusal = (StatusCode::BAD_REQUEST, "Invalid image URL");
 const PRIVATE: Refusal = (StatusCode::FORBIDDEN, "Private image address");
@@ -41,22 +49,20 @@ pub(crate) struct Request {
 pub(crate) async fn fetch(body: Result<Json<Request>, JsonRejection>) -> Result<Response, Refusal> {
     let Json(request) = body.map_err(|_| BAD_URL)?;
     let _permit = FETCHES.try_acquire().map_err(|_| BUSY)?;
-    let proxy =
-        ProxyConfiguration::from_lookup(|key| caudra_config::global_env_value(key).ok().flatten())
-            .map_err(|_| UPSTREAM)?;
+    image(&CLIENT, &request.url).await
+}
+
+fn client() -> HttpClient {
     let client = HttpClient::public_internet()
-        .with_proxy(proxy)
         .with_user_agent(HeaderValue::from_static(caudra_proxy::user_agent()));
     #[cfg(debug_assertions)]
-    let client = if env::var("CAUDRA_REMOTE_IMAGES_ALLOW_LOOPBACK").as_deref() == Ok("1") {
-        client.with_private_allowlist(Arc::new(PrivateAllowlist::new(
+    if env::var("CAUDRA_REMOTE_IMAGES_ALLOW_LOOPBACK").as_deref() == Ok("1") {
+        return client.with_private_allowlist(Arc::new(PrivateAllowlist::new(
             Vec::new(),
             vec![PrivateNetwork::Loopback],
-        )))
-    } else {
-        client
-    };
-    image(&client, &request.url).await
+        )));
+    }
+    client
 }
 
 async fn image(client: &HttpClient, url: &str) -> Result<Response, Refusal> {
@@ -98,35 +104,18 @@ async fn image(client: &HttpClient, url: &str) -> Result<Response, Refusal> {
         .into_response())
 }
 
+/// The raster image type `bytes` sniff as. SVG is never one: it can carry
+/// scripts and pull more from the network.
 fn image_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes
         .strip_prefix(ICO_HEADER)
         .and_then(|b| b.get(..2))
         .is_some_and(|count| count != [0, 0])
     {
-        return Some("image/x-icon");
+        return Some(ICO_KIND);
     }
     let (kind, _) = content_type(bytes);
-    if kind.starts_with("image/") && kind != SVG_KIND.0 {
-        return Some(kind);
-    }
-    // XML is an image only if its root is SVG, not merely because it contains an SVG element.
-    let mut xml = bytes
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(bytes)
-        .trim_ascii_start();
-    loop {
-        let (body, end) = if let Some(body) = xml.strip_prefix(b"<?") {
-            (body, b"?>".as_slice())
-        } else if let Some(body) = xml.strip_prefix(b"<!--") {
-            (body, b"-->".as_slice())
-        } else {
-            break;
-        };
-        xml = body[memchr::memmem::find(body, end)? + end.len()..].trim_ascii_start();
-    }
-    let next = xml.strip_prefix(b"<svg")?.first()?;
-    (next.is_ascii_whitespace() || matches!(next, b'/' | b'>')).then_some(SVG_KIND.0)
+    (kind.starts_with(IMAGE_PREFIX) && kind != SVG_KIND.0).then_some(kind)
 }
 
 #[cfg(test)]
@@ -144,7 +133,7 @@ mod tests {
     };
 
     use super::{
-        BAD_URL, MAX_BYTES, NOT_IMAGE, PRIVATE, Refusal, SVG_KIND, TOO_LARGE, image, image_type,
+        BAD_URL, ICO_KIND, MAX_BYTES, NOT_IMAGE, PRIVATE, Refusal, TOO_LARGE, image, image_type,
     };
 
     const HOST: &str = "images.example.com";
@@ -153,10 +142,11 @@ mod tests {
     struct Dns;
     struct Upstream(usize);
 
-    #[test_case(b"<?xml version='1.0'?><!-- icon --><svg/>", Some(SVG_KIND.0); "svg")]
-    #[test_case(b"<?xml version='1.0'?><html><svg/></html>", None; "not_an_svg_document")]
-    #[test_case(b"<svgdata/>", None; "not_an_svg_element")]
-    fn page_image_sniffs_xml(bytes: &[u8], expected: Option<&str>) {
+    #[test_case(b"<?xml version='1.0'?><!-- icon --><svg/>", None; "svg_document")]
+    #[test_case(b"<svg xmlns='http://www.w3.org/2000/svg'/>", None; "bare_svg")]
+    #[test_case(b"\x89PNG\r\n\x1a\n", Some("image/png"); "png")]
+    #[test_case(b"\0\0\x01\0\x01\0", Some(ICO_KIND); "icon")]
+    fn page_image_accepts_only_raster(bytes: &[u8], expected: Option<&str>) {
         assert_eq!(image_type(bytes), expected);
     }
 

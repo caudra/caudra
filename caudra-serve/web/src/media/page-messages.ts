@@ -24,7 +24,7 @@ const relativePath = z
   .string()
   .min(1)
   .max(MAX_PATH_CHARS)
-  .refine((path) => !path.startsWith("/") && !path.includes("\\") && path.split("/").every((part) => part !== "" && part !== "." && part !== ".."))
+  .refine((path) => !path.includes("\\") && path.split("/").every((part) => part !== "" && !part.startsWith(".")))
 const envelope = { type: z.literal(PAGE_MESSAGE), version: z.literal(PAGE_VERSION) }
 
 const frameMessageSchema = z.discriminatedUnion("kind", [
@@ -38,11 +38,13 @@ const frameMessageSchema = z.discriminatedUnion("kind", [
     hosts: z.array(z.string().min(1).max(MAX_HOST_CHARS)).transform((hosts) => [...new Set(hosts)].slice(0, MAX_BLOCKED_HOSTS)),
     fetch: count
   }),
-  z.object({ ...envelope, kind: z.literal("open"), path: relativePath, fragment: z.string().max(MAX_PATH_CHARS).nullable() })
+  z.object({ ...envelope, kind: z.literal("open"), path: relativePath, fragment: z.string().max(MAX_PATH_CHARS).nullable() }),
+  z.object({ ...envelope, kind: z.literal("external"), url: z.url({ protocol: /^https?$/, normalize: true }) })
 ])
 
 export type FrameMessage = z.infer<typeof frameMessageSchema>
 export type ParentMessage =
+  | { type: typeof PAGE_MESSAGE; version: typeof PAGE_VERSION; kind: "embed"; files: boolean }
   | { type: typeof PAGE_MESSAGE; version: typeof PAGE_VERSION; kind: "scroll-to"; fraction: number }
   | { type: typeof PAGE_MESSAGE; version: typeof PAGE_VERSION; kind: "restore"; x: number; y: number }
 
@@ -54,6 +56,10 @@ export function pageMessage(event: Pick<MessageEvent, "data" | "source" | "origi
 
 export function scrollTo(value: number): ParentMessage {
   return { type: PAGE_MESSAGE, version: PAGE_VERSION, kind: "scroll-to", fraction: clamp(0, 1)(value) }
+}
+
+export function embed(files: boolean): ParentMessage {
+  return { type: PAGE_MESSAGE, version: PAGE_VERSION, kind: "embed", files }
 }
 
 export function restoreScroll(x: number, y: number): ParentMessage {

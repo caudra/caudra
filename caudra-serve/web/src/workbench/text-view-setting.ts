@@ -22,6 +22,9 @@ const DEFAULT_VIEWS: Record<ViewFamily, ChoiceSetting<TextView>> = {
   html: choiceSetting("caudra-text-view-html", TEXT_VIEWS, "preview"),
   table: choiceSetting("caudra-text-view-table", TEXT_VIEWS, "preview"),
 }
+const useMarkdownView = DEFAULT_VIEWS.markdown.use
+const useHtmlView = DEFAULT_VIEWS.html.use
+const useTableView = DEFAULT_VIEWS.table.use
 
 /** The family of `media`, null for a format without the three views. */
 export function viewFamily(media: MediaItem | null): ViewFamily | null {
@@ -43,7 +46,7 @@ export function useTextViews(): readonly TextView[] {
 export function useTextView(id: TabId, media: MediaItem | null): TextView | null {
   const family = viewFamily(media)
   const chosen = useApp(state => state.textView[id])
-  const remembered = DEFAULT_VIEWS[family ?? "markdown"].use()
+  const remembered = { markdown: useMarkdownView(), html: useHtmlView(), table: useTableView() }[family ?? "markdown"]
   const small = useSmallScreen()
   if (family === null) return null
   const view = chosen ?? remembered

@@ -41,22 +41,27 @@
   addEventListener('scroll', throttle(() => post('scroll', {
     fraction: clamp(scrollY / (range() || 1)), x: scrollX, y: scrollY,
   })), { passive: true });
+  let files = null;
   addEventListener('message', ({ source, data }) => {
-    if (source !== parent || data?.type !== type || data.version !== version) return;
+    if (parent === window || source !== parent || data?.type !== type || data.version !== version) return;
+    if (data.kind === 'embed' && typeof data.files === 'boolean') files = data.files;
     if (data.kind === 'scroll-to' && Number.isFinite(data.fraction)) scrollTo(scrollX, clamp(data.fraction) * range());
     if (data.kind === 'restore' && Number.isFinite(data.x) && Number.isFinite(data.y)) scrollTo(data.x, data.y);
   });
-  document.addEventListener('click', event => {
+  const followLink = event => {
+    if (files === null) return;
     const link = event.target.closest?.('a[href]');
     if (!link || link.getAttribute('href').startsWith('#')) return;
     const url = new URL(link.href, location.href);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
     if (url.origin !== location.origin || !url.pathname.startsWith(prefix)) {
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-    } else if (!/\.html?$/i.test(path(url))) {
+      event.preventDefault();
+      post('external', { url: url.href });
+    } else if (files && !/\.html?$/i.test(path(url))) {
       event.preventDefault();
       post('open', { path: path(url), fragment: url.hash.slice(1) || null });
     }
-  }, true);
+  };
+  document.addEventListener('click', followLink, true);
+  document.addEventListener('auxclick', event => { if (event.button === 1) followLink(event); }, true);
 })();

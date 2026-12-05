@@ -10,14 +10,15 @@ import { mediaError } from "./client"
 import { useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { Download } from "./download"
 import { FRAME_DEFAULT_HEIGHT, RESIZE_CORNER } from "./frame-messages"
-import { mintPage, pageFile, releasePage, updateDraft, type Page, type PageFile, type PageSource } from "./page-client"
-import { pageMessage, restoreScroll, scrollTo, type ParentMessage } from "./page-messages"
+import { keepPage, mintPage, pageFile, releasePage, updateDraft, type Page, type PageFile, type PageSource } from "./page-client"
+import { embed, pageMessage, restoreScroll, scrollTo, type ParentMessage } from "./page-messages"
 import type { PreviewSync } from "./preview-sync"
 import { useRemoteContent } from "./remote-content"
 import { RemoteContentBar, RemoteContentShield } from "./remote-content-bar"
 
 /** How long edits rest before the page shows them. */
 export const DRAFT_DELAY_MS = 400
+export const KEEP_ALIVE_MS = 5 * 60 * 1000
 export const VIEWPORTS = ["fit", 1280, 768, 390] as const
 export const LOADING_PAGE = "Loading preview…"
 export const PAGE_FAILED = "Could not load the preview. Try reloading it."
@@ -80,6 +81,7 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
   const latestContents = useRef(contents)
   latestContents.current = contents
   const sentDraft = useRef<string | undefined>(undefined)
+  const flushDraft = useRef<(() => Promise<void>) | null>(null)
   const remoteChoice = useRef(remote.choice)
   remoteChoice.current = remote.choice
   const retried = useRef(false)
@@ -110,6 +112,7 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
     const draft = latestContents.current
     let minted: Page | null = null
     setState({ status: "loading" })
+    setNotice(null)
     mintPage(file, { draft, remote: remoteChoice.current }, controller.signal).then(
       (next) => {
         if (controller.signal.aborted) return releasePage(next)
@@ -127,32 +130,58 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
     }
   }, [file, generation, remote.version])
   useEffect(() => {
-    if (contents === undefined || page === null || contents === sentDraft.current) return
+    if (!page) return
     const controller = new AbortController()
-    const timer = setTimeout(() => {
-      updateDraft(page, contents, controller.signal).then(
-        () => {
-          if (controller.signal.aborted) return
-          sentDraft.current = contents
-          setNotice(null)
-          setNonce((value) => value + 1)
-        },
-        (error: unknown) => {
-          if (controller.signal.aborted) return
-          if (!(error instanceof Refused && error.status === NOT_FOUND && mintAgain())) setNotice(mediaError(error))
-        }
-      )
-    }, DRAFT_DELAY_MS)
-    return () => {
-      clearTimeout(timer)
-      controller.abort()
+    const { signal } = controller
+    const failed = (error: unknown) => {
+      if (signal.aborted) return
+      if (error instanceof Refused && error.status === NOT_FOUND) {
+        controller.abort()
+        setGeneration((value) => value + 1)
+      } else setNotice(mediaError(error))
     }
+    let writing = false
+    flushDraft.current = async () => {
+      if (writing) return
+      writing = true
+      try {
+        while (!signal.aborted) {
+          const desired = latestContents.current
+          if (desired === undefined || desired === sentDraft.current) break
+          try {
+            await updateDraft(page, desired, signal)
+          } catch (error) {
+            failed(error)
+            if (latestContents.current === desired) break
+            continue
+          }
+          if (signal.aborted) break
+          sentDraft.current = desired
+          setNotice(null)
+          if (desired === latestContents.current) setNonce((value) => value + 1)
+        }
+      } finally {
+        writing = false
+      }
+    }
+    const timer = setInterval(() => void keepPage(page, signal).catch(failed), KEEP_ALIVE_MS)
+    return () => {
+      clearInterval(timer)
+      controller.abort()
+      flushDraft.current = null
+    }
+  }, [page])
+  useEffect(() => {
+    if (!page || contents === undefined || contents === sentDraft.current) return
+    const timer = setTimeout(() => void flushDraft.current?.(), DRAFT_DELAY_MS)
+    return () => clearTimeout(timer)
   }, [contents, page])
   const receive = useEffectEvent((event: MessageEvent) => {
     const message = pageMessage(event, frame.current?.contentWindow ?? null)
     if (!message) return
     switch (message.kind) {
       case "ready": {
+        post(embed(!!onOpenFile))
         shownPath.current = message.path
         retried.current = false
         setReadyFrame(frameKey)
@@ -172,6 +201,9 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
         return
       case "open":
         onOpenFile?.(message.path, message.fragment)
+        return
+      case "external":
+        window.open(message.url, "_blank", "noopener,noreferrer")
     }
   })
   useEffect(() => {
@@ -279,7 +311,7 @@ export default function PageFrame({ item, contents, panel, sync, onOpenFile }: P
               ref={frame}
               src={page.url}
               title={item.title}
-              sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+              sandbox="allow-scripts allow-popups"
               referrerPolicy="no-referrer"
               data-viewport={viewport}
               style={viewport === "fit" ? undefined : { width: viewport }}

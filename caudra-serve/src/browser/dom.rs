@@ -34,7 +34,7 @@ pub(crate) const RESOURCE_CSP: &str = "sandbox; default-src 'none'";
 const RESOURCE_CACHE: &str = "private, max-age=300";
 pub(crate) const CROSS_ORIGIN_RESOURCE_POLICY: HeaderName =
     HeaderName::from_static("cross-origin-resource-policy");
-pub(super) const CROSS_ORIGIN: &str = "cross-origin";
+pub(crate) const CROSS_ORIGIN: &str = "cross-origin";
 const NO_SUCH_COPY: &str = "No DOM view with that capability is open in this project's browser";
 
 #[derive(Deserialize)]
