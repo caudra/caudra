@@ -227,7 +227,7 @@ pub(crate) mod tests {
         CancellationResult, HolderPage, OpenRecord, OperationHandle, OperationId, OperationPhase,
         OperationStatus, RecordLimits, RecordListing, RecordPage, RecordRequest, RecordScope,
         RecordSummary, RecordTicket, ReleaseResult, ReleaseSelection, ReleaseSummary, RevertCounts,
-        SequenceMetadata, WorkspaceError, WorkspacePath,
+        WorkspaceError, WorkspacePath,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -417,9 +417,6 @@ pub(crate) mod tests {
     fn handle() -> OperationHandle {
         OperationHandle {
             preparation_id: OperationId::new(PREPARED).unwrap(),
-            invocation_id: None,
-            execution_id: None,
-            expires_at_unix_ms: None,
         }
     }
 
@@ -567,12 +564,6 @@ pub(crate) mod tests {
                     result: ChangeOperationResult::Revert(self.status()),
                     side_effects_possible: true,
                 },
-                progress: Vec::new(),
-                progress_metadata: SequenceMetadata {
-                    first_retained_sequence: None,
-                    next_sequence: 0,
-                    gap_before_first: false,
-                },
             })
         }
 
@@ -597,7 +588,7 @@ pub(crate) mod tests {
             self.call(Call::Release);
             self.hold.wait().await;
             Ok(ReleaseResult {
-                state: OperationPhase::Forgotten,
+                state: OperationPhase::NeverSeen,
                 released: true,
             })
         }

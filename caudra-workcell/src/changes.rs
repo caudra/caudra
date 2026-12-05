@@ -25,8 +25,7 @@ use caudra_workspace::{
     CleanupSummary, HolderPage, HolderSummary, OpenRecord, OperationError, OperationHandle,
     OperationId, OperationPhase, OperationState, OperationStatus, PreparedChangeOperation,
     RecordHolder, RecordPage, RecordRequest, RecordSummary, RecordTicket, ReleaseResult,
-    ReleaseSelection, ReleaseSummary, RevertStatus, SequenceMetadata, TransportErrorKind,
-    WorkspaceChangeService, WorkspaceError, WorkspacePath,
+    ReleaseSelection, ReleaseSummary, RevertStatus, WorkspaceChangeService, WorkspaceError,
 };
 use futures_lite::FutureExt;
 use futures_lite::future::{self, Boxed};
@@ -192,9 +191,7 @@ fn change_error(error: SnapshotError) -> WorkspaceError {
             maximum,
         },
         SnapshotError::Busy => WorkspaceError::Busy,
-        SnapshotError::TimedOut => WorkspaceError::Transport {
-            kind: TransportErrorKind::Timeout,
-        },
+        SnapshotError::TimedOut => WorkspaceError::TimedOut,
         SnapshotError::Conflict => WorkspaceError::Conflict,
         SnapshotError::Cancelled => WorkspaceError::Cancelled,
         SnapshotError::OperationFailed => WorkspaceError::Unavailable,
@@ -389,9 +386,6 @@ impl LocalChanges {
         let operation = OperationHandle {
             preparation_id: OperationId::new(StoredOperationId::generate().to_string())
                 .map_err(|_| WorkspaceError::Unavailable)?,
-            invocation_id: None,
-            execution_id: None,
-            expires_at_unix_ms: None,
         };
         lock(&self.registry).prepare(operation.preparation_id.clone(), prepared);
         Ok(PreparedChangeOperation { operation, preview })
@@ -401,8 +395,7 @@ impl LocalChanges {
 #[async_trait]
 impl WorkspaceChangeService for LocalChanges {
     async fn begin(&self, request: &RecordRequest) -> Result<RecordTicket, WorkspaceError> {
-        let request =
-            wire::record_request(request, &WorkspacePath::root(), &SnapshotManager::limits())?;
+        let request = wire::record_request(request, &SnapshotManager::limits())?;
         let ticket = self
             .run(|engine, token| async move { engine.begin_record(request, &token).await })
             .await?;
@@ -717,16 +710,7 @@ fn status(
     handle: OperationHandle,
     state: OperationState<ChangeOperationResult>,
 ) -> OperationStatus<ChangeOperationResult> {
-    OperationStatus {
-        handle,
-        state,
-        progress: Vec::new(),
-        progress_metadata: SequenceMetadata {
-            first_retained_sequence: None,
-            next_sequence: 0,
-            gap_before_first: false,
-        },
-    }
+    OperationStatus { handle, state }
 }
 
 fn phase<T>(state: &OperationState<T>) -> OperationPhase {
@@ -736,8 +720,6 @@ fn phase<T>(state: &OperationState<T>) -> OperationPhase {
         OperationState::Running => OperationPhase::Running,
         OperationState::Completed { .. } => OperationPhase::Completed,
         OperationState::Failed { .. } => OperationPhase::Failed,
-        OperationState::Cancelled { .. } => OperationPhase::Cancelled,
-        OperationState::Forgotten => OperationPhase::Forgotten,
         OperationState::Indeterminate { .. } => OperationPhase::Indeterminate,
     }
 }
@@ -1097,7 +1079,7 @@ mod tests {
         OperationPhase, OperationState, PreparedChangeOperation, RecordHolder, RecordLimits,
         RecordPage, RecordRequest, RecordScope, RecordState, RecordSummary, ReleaseResult,
         ReleaseSelection, ReleaseSummary, RevertConflictKind, RevertPreview, RevertStatus,
-        TransportErrorKind, WorkspaceChangeService, WorkspaceError, WorkspacePath,
+        WorkspaceChangeService, WorkspaceError, WorkspacePath,
     };
     use futures_lite::FutureExt;
     use futures_lite::future::{self, Boxed};
@@ -1714,13 +1696,13 @@ mod tests {
     #[test_case(SnapshotError::Busy, WorkspaceError::Busy ; "busy")]
     #[test_case(
         SnapshotError::TimedOut,
-        WorkspaceError::Transport { kind: TransportErrorKind::Timeout }
+        WorkspaceError::TimedOut
         ; "timed_out"
     )]
     #[test_case(SnapshotError::Conflict, WorkspaceError::Conflict ; "conflict")]
     #[test_case(SnapshotError::Cancelled, WorkspaceError::Cancelled ; "cancelled")]
     #[test_case(SnapshotError::OperationFailed, WorkspaceError::Unavailable ; "operation_failed")]
-    fn an_engine_error_reads_as_a_remote_session_reads_it(
+    fn an_engine_error_maps_to_the_workspace_error_a_recorder_reads(
         error: SnapshotError,
         expected: WorkspaceError,
     ) {
@@ -1972,7 +1954,7 @@ mod tests {
     #[test_case(OpenFailure::Engine(SnapshotError::Busy), WorkspaceError::Busy ; "busy")]
     #[test_case(
         OpenFailure::Engine(SnapshotError::TimedOut),
-        WorkspaceError::Transport { kind: TransportErrorKind::Timeout }
+        WorkspaceError::TimedOut
         ; "timed_out"
     )]
     #[test_case(OpenFailure::Engine(SnapshotError::Cancelled), WorkspaceError::Cancelled ; "cancelled")]

@@ -2574,7 +2574,7 @@ mod tests {
     use caudra_storage::shell_runs::reading::read;
     use caudra_storage::shell_runs::{RunOutcome, ShellRun, ShellRuns};
     use caudra_storage::tool_outputs::ToolOutputStore;
-    use caudra_workspace::{RecordScope, TransportErrorKind, WorkspaceError, WorkspacePath};
+    use caudra_workspace::{RecordScope, WorkspaceError, WorkspacePath};
     use futures_lite::future::poll_once;
     use serde_json::json;
     use tempfile::TempDir;
@@ -7297,7 +7297,7 @@ mod tests {
     }
 
     #[test_case(WorkspaceError::QuotaExceeded { limit: None, maximum: None }, false => vec![Step::Begin(RecordScope::Workspace), Step::Execute] ; "a_refusal_runs_the_call_unrecorded")]
-    #[test_case(WorkspaceError::Transport { kind: TransportErrorKind::Disconnected }, true => vec![Step::Begin(RecordScope::Workspace)] ; "a_transport_failure_blocks_the_call")]
+    #[test_case(WorkspaceError::Unavailable, true => vec![Step::Begin(RecordScope::Workspace)] ; "an_unavailable_store_blocks_the_call")]
     fn a_record_that_cannot_open(error: WorkspaceError, blocked: bool) -> Vec<Step> {
         smol::block_on(async {
             let changes = Arc::new(FakeChanges::failing_begin(error));

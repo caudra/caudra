@@ -255,7 +255,7 @@ kind = "record"
 
 [[tracked]]
 name = "workspace-authority-identity"
-path = "caudra-workspace/src/identity.rs"
+path = "caudra-storage/src/workspace_binding.rs"
 const = "AUTHORITY_IDENTITY_VERSION"
 kind = "record"
 

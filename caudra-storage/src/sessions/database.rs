@@ -7163,12 +7163,12 @@ fn backfill_workspace_bindings(transaction: &Transaction<'_>) -> Result<(), Sess
              logical_bytes = logical_bytes + length(CAST(?1 AS BLOB)) WHERE id = ?8",
             params![
                 serialized,
-                binding.trust_anchor().as_str(),
+                binding.trust_anchor(),
                 binding.authority_storage_key(),
                 binding.principal_id(),
                 binding.project_key().as_str(),
-                binding.cwd_handle().as_str(),
-                binding.cursor_label(),
+                binding.cwd_handle(),
+                None::<&str>,
                 id,
             ],
         )?;
@@ -8729,10 +8729,6 @@ mod tests {
     use crate::tool_outputs::ToolOutputStore;
     use crate::usage_ledger::BUCKET_SECONDS;
     use crate::workspace_binding::LOCAL_SOURCE;
-    use caudra_workspace::{
-        AuthenticatedPrincipalId, AuthorityIdentity, PlanRef, ProjectIdentity, ProjectKey,
-        SourceTrustAnchor,
-    };
     use rusqlite::config::DbConfig;
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -16910,7 +16906,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 ],
             )
             .unwrap();
-        let plan_target = json!({"kind": "plan_ref", "reference": PlanRef::new(PLAN_ID).unwrap()});
+        let plan_target = json!({"kind": "plan_ref", "reference": PLAN_ID});
         for (id, source) in [
             (local.id, LOCAL_SOURCE),
             (remote.id, REMOTE_WORKSPACE_SOURCE),
@@ -17142,18 +17138,18 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
     /// A remote workspace's identity as schema 65 stored it in a rule.
     fn remote_identity() -> Value {
-        let authority = AuthorityIdentity::new(
-            SourceTrustAnchor::new(REMOTE_WORKSPACE_SOURCE).unwrap(),
-            "server",
-            "workspace",
-            "generation",
-            "namespace",
-        )
-        .unwrap();
+        let authority = json!({
+            "version": 2,
+            "trust_anchor": REMOTE_WORKSPACE_SOURCE,
+            "server_id": "server",
+            "workspace_id": "workspace",
+            "workspace_generation": "generation",
+            "resource_namespace_version": "namespace",
+        });
         json!({
             "authority": authority,
-            "principal": AuthenticatedPrincipalId::new(authority.clone(), "principal").unwrap(),
-            "project": ProjectIdentity::new(authority, ProjectKey::new("project").unwrap()),
+            "principal": {"authority": authority, "subject": "principal"},
+            "project": {"authority": authority, "key": "project"},
         })
     }
 

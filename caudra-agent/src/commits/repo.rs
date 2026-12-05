@@ -8,7 +8,6 @@
 
 use std::path::{Path, PathBuf};
 
-use caudra_workspace::ScmChangeKind;
 use gix::bstr::ByteSlice;
 use gix::object::tree::diff::{Action, Change as TreeChange};
 
@@ -70,10 +69,17 @@ pub struct CommitDetail {
     pub files_truncated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitFile {
     pub path: String,
-    pub change: ScmChangeKind,
+    pub change: ChangeKind,
 }
 
 /// The most recent `limit` commits reachable from `HEAD`.
@@ -164,13 +170,13 @@ fn files_of(
             }
             let kind = match change {
                 TreeChange::Addition { entry_mode, .. } if entry_mode.is_blob() => {
-                    ScmChangeKind::Added
+                    ChangeKind::Added
                 }
                 TreeChange::Deletion { entry_mode, .. } if entry_mode.is_blob() => {
-                    ScmChangeKind::Deleted
+                    ChangeKind::Deleted
                 }
                 TreeChange::Modification { entry_mode, .. } if entry_mode.is_blob() => {
-                    ScmChangeKind::Modified
+                    ChangeKind::Modified
                 }
                 _ => return Ok(Action::Continue(())),
             };
@@ -357,8 +363,8 @@ mod tests {
                 .map(|file| (file.path.as_str(), file.change))
                 .collect::<Vec<_>>(),
             [
-                ("first.txt", ScmChangeKind::Modified),
-                ("second.txt", ScmChangeKind::Added),
+                ("first.txt", ChangeKind::Modified),
+                ("second.txt", ChangeKind::Added),
             ],
             "{EXPECT_FILES}"
         );
@@ -393,7 +399,7 @@ mod tests {
                 .iter()
                 .map(|file| (file.path.as_str(), file.change))
                 .collect::<Vec<_>>(),
-            [("first.txt", ScmChangeKind::Added)],
+            [("first.txt", ChangeKind::Added)],
             "{EXPECT_FILES}"
         );
         assert!(detail.parents.is_empty());

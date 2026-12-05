@@ -246,7 +246,7 @@ pub struct Commit {
     pub body: Option<String>,
     pub author: String,
     pub email: String,
-    /// Seconds since the Unix epoch, the unit the workspace protocol reports.
+    /// Seconds since the Unix epoch.
     pub committed: i64,
     pub parents: Vec<String>,
 }

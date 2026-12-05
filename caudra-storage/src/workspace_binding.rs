@@ -1,213 +1,224 @@
 use std::fmt;
 
-use caudra_workspace::{
-    AuthenticatedPrincipalId, AuthorityIdentity, CwdHandle, ProjectIdentity, ProjectKey,
-    SessionBindingId, SessionWorkspaceBinding, SourceTrustAnchor, WorkspaceCursor,
-};
+use caudra_workspace::ProjectKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const BINDING_VERSION: u32 = 2;
+const AUTHORITY_IDENTITY_VERSION: u32 = 2;
 const HASH_DOMAIN: &[u8] = b"caudra.workspace-identity.v1\0";
 pub(crate) const LOCAL_SOURCE: &str = "caudra:local:v1";
-const MAX_CURSOR_LABEL_BYTES: usize = 128;
+const LOCAL_NAMESPACE: &str = "local:v1";
+const MAX_IDENTIFIER_BYTES: usize = 128;
+const MAX_TRUST_ANCHOR_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum WorkspaceBindingError {
-    #[error("workspace cursor label exceeds {MAX_CURSOR_LABEL_BYTES} bytes")]
-    LabelTooLong,
-    #[error("workspace cursor label contains a control character")]
-    InvalidLabel,
+pub(crate) enum WorkspaceBindingError {
+    #[error("workspace identifier must be 1 to {0} bytes without control characters")]
+    InvalidIdentifier(usize),
     #[error("workspace identity is inconsistent")]
     IdentityMismatch,
     #[error("unsupported workspace binding version {0}")]
     UnsupportedVersion(u32),
+    #[error("unsupported workspace authority version {0}")]
+    UnsupportedAuthorityVersion(u32),
     #[error("only a local workspace binding can be stored")]
     NotLocal,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize)]
+/// A stored identifier of at most `MAX` bytes. Its debug output never shows it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+struct Identifier<const MAX: usize>(String);
+
+type OpaqueId = Identifier<MAX_IDENTIFIER_BYTES>;
+type TrustAnchor = Identifier<MAX_TRUST_ANCHOR_BYTES>;
+
+impl<const MAX: usize> TryFrom<String> for Identifier<MAX> {
+    type Error = WorkspaceBindingError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.is_empty() || value.len() > MAX || value.chars().any(char::is_control) {
+            return Err(WorkspaceBindingError::InvalidIdentifier(MAX));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl<const MAX: usize> From<Identifier<MAX>> for String {
+    fn from(identifier: Identifier<MAX>) -> Self {
+        identifier.0
+    }
+}
+
+impl<const MAX: usize> fmt::Debug for Identifier<MAX> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<opaque>")
+    }
+}
+
+/// The workspace identity a session was created with, which no later save may
+/// change. The stored form keeps the shape remote workspaces once shared, so
+/// older builds still read the rows this one writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(into = "StoredWorkspaceBindingWire")]
 pub struct StoredWorkspaceBinding {
-    binding: SessionWorkspaceBinding,
-    cwd_handle: CwdHandle,
-    cursor_label: Option<String>,
-    cursor: Option<WorkspaceCursor>,
+    binding: Binding,
+    cwd_handle: OpaqueId,
 }
 
 #[derive(Serialize, Deserialize)]
 struct StoredWorkspaceBindingWire {
     version: u32,
-    binding: SessionWorkspaceBinding,
-    cwd_handle: CwdHandle,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cursor_label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    cursor: Option<WorkspaceCursor>,
+    binding: Binding,
+    cwd_handle: OpaqueId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Binding {
+    binding_id: OpaqueId,
+    authority: Authority,
+    principal: Principal,
+    project: Project,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "AuthorityWire")]
+struct Authority {
+    version: u32,
+    trust_anchor: TrustAnchor,
+    server_id: OpaqueId,
+    workspace_id: OpaqueId,
+    workspace_generation: OpaqueId,
+    resource_namespace_version: OpaqueId,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AuthorityWire {
+    Current(CurrentAuthority),
+    Legacy(LegacyAuthority),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurrentAuthority {
+    version: u32,
+    trust_anchor: TrustAnchor,
+    server_id: OpaqueId,
+    workspace_id: OpaqueId,
+    workspace_generation: OpaqueId,
+    resource_namespace_version: OpaqueId,
+}
+
+/// Version 1 bindings named their authority by one id.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyAuthority {
+    trust_anchor: TrustAnchor,
+    authority_id: OpaqueId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Principal {
+    authority: Authority,
+    subject: OpaqueId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Project {
+    authority: Authority,
+    key: ProjectKey,
+}
+
+impl TryFrom<AuthorityWire> for Authority {
+    type Error = WorkspaceBindingError;
+
+    fn try_from(wire: AuthorityWire) -> Result<Self, Self::Error> {
+        match wire {
+            AuthorityWire::Current(current) if current.version == AUTHORITY_IDENTITY_VERSION => {
+                Ok(Self {
+                    version: current.version,
+                    trust_anchor: current.trust_anchor,
+                    server_id: current.server_id,
+                    workspace_id: current.workspace_id,
+                    workspace_generation: current.workspace_generation,
+                    resource_namespace_version: current.resource_namespace_version,
+                })
+            }
+            AuthorityWire::Current(current) => Err(
+                WorkspaceBindingError::UnsupportedAuthorityVersion(current.version),
+            ),
+            AuthorityWire::Legacy(legacy) => Ok(Self {
+                version: AUTHORITY_IDENTITY_VERSION,
+                trust_anchor: legacy.trust_anchor,
+                server_id: legacy.authority_id.clone(),
+                workspace_id: legacy.authority_id.clone(),
+                workspace_generation: legacy.authority_id,
+                resource_namespace_version: Identifier(LOCAL_NAMESPACE.to_owned()),
+            }),
+        }
+    }
 }
 
 impl StoredWorkspaceBinding {
-    pub fn new(
-        binding: SessionWorkspaceBinding,
-        cwd_handle: CwdHandle,
-        cursor_label: Option<String>,
-    ) -> Result<Self, WorkspaceBindingError> {
-        validate_local(&binding)?;
-        validate_label(cursor_label.as_deref())?;
-        Ok(Self {
-            binding,
-            cwd_handle,
-            cursor_label,
-            cursor: None,
-        })
-    }
-
-    pub fn new_with_cursor(
-        binding: SessionWorkspaceBinding,
-        cursor: WorkspaceCursor,
-        cursor_label: Option<String>,
-    ) -> Result<Self, WorkspaceBindingError> {
-        if cursor.binding_id() != binding.binding_id() || cursor.project() != binding.project() {
-            return Err(WorkspaceBindingError::IdentityMismatch);
-        }
-        validate_local(&binding)?;
-        validate_label(cursor_label.as_deref())?;
-        Ok(Self {
-            cwd_handle: cursor.cwd_handle().clone(),
-            binding,
-            cursor_label,
-            cursor: Some(cursor),
-        })
-    }
-
     pub fn local_from_cwd(cwd: &str) -> Self {
-        let trust_anchor = SourceTrustAnchor::new(LOCAL_SOURCE).expect("valid local source");
-        let authority = AuthorityIdentity::new(
-            trust_anchor,
-            opaque_hash("local-authority", cwd.as_bytes()),
-            opaque_hash("local-workspace", cwd.as_bytes()),
-            opaque_hash("local-generation", cwd.as_bytes()),
-            "local:v1",
-        )
-        .expect("hashed local authority");
-        let principal = AuthenticatedPrincipalId::new(
-            authority.clone(),
-            opaque_hash("local-principal", cwd.as_bytes()),
-        )
-        .expect("hashed local principal");
-        let project = ProjectIdentity::new(authority.clone(), local_project_key(cwd));
-        let binding = SessionWorkspaceBinding::new(
-            SessionBindingId::new(opaque_hash("local-binding", cwd.as_bytes()))
-                .expect("hashed local binding"),
-            authority,
-            principal,
-            project,
-        )
-        .expect("consistent local binding");
+        let hash = |purpose| Identifier(opaque_hash(purpose, cwd.as_bytes()));
+        let authority = Authority {
+            version: AUTHORITY_IDENTITY_VERSION,
+            trust_anchor: Identifier(LOCAL_SOURCE.to_owned()),
+            server_id: hash("local-authority"),
+            workspace_id: hash("local-workspace"),
+            workspace_generation: hash("local-generation"),
+            resource_namespace_version: Identifier(LOCAL_NAMESPACE.to_owned()),
+        };
         Self {
-            binding,
-            cwd_handle: CwdHandle::new(opaque_hash("local-cursor", cwd.as_bytes()))
-                .expect("hashed local cursor"),
-            cursor_label: None,
-            cursor: None,
+            binding: Binding {
+                binding_id: hash("local-binding"),
+                principal: Principal {
+                    authority: authority.clone(),
+                    subject: hash("local-principal"),
+                },
+                project: Project {
+                    authority: authority.clone(),
+                    key: local_project_key(cwd),
+                },
+                authority,
+            },
+            cwd_handle: hash("local-cursor"),
         }
     }
 
-    pub fn binding(&self) -> &SessionWorkspaceBinding {
-        &self.binding
+    pub(crate) fn trust_anchor(&self) -> &str {
+        &self.binding.authority.trust_anchor.0
     }
 
-    pub fn cwd_handle(&self) -> &CwdHandle {
-        &self.cwd_handle
+    pub(crate) fn cwd_handle(&self) -> &str {
+        &self.cwd_handle.0
     }
 
-    pub fn cursor_label(&self) -> Option<&str> {
-        self.cursor_label.as_deref()
-    }
-
-    pub fn cursor(&self) -> Option<&WorkspaceCursor> {
-        self.cursor.as_ref()
-    }
-
-    pub fn with_cursor(&self, cursor: WorkspaceCursor) -> Result<Self, WorkspaceBindingError> {
-        Self::new_with_cursor(self.binding.clone(), cursor, self.cursor_label.clone())
-    }
-
-    pub fn trust_anchor(&self) -> &SourceTrustAnchor {
-        self.binding.authority().trust_anchor()
-    }
-
-    pub fn server_id(&self) -> &str {
-        self.binding.authority().server_id()
-    }
-
-    pub fn workspace_id(&self) -> &str {
-        self.binding.authority().workspace_id()
-    }
-
-    pub fn workspace_generation(&self) -> &str {
-        self.binding.authority().workspace_generation()
-    }
-
-    pub fn resource_namespace_version(&self) -> &str {
-        self.binding.authority().resource_namespace_version()
-    }
-
-    pub fn authority_storage_key(&self) -> String {
+    /// The `workspace_authority` value schema 7 backfilled, which schema 66
+    /// drops again.
+    pub(crate) fn authority_storage_key(&self) -> String {
         opaque_hash(
             "durable-authority",
-            &serde_json::to_vec(self.binding.authority())
+            &serde_json::to_vec(&self.binding.authority)
                 .expect("authority identity serialization cannot fail"),
         )
     }
 
-    pub fn matches_authority_storage_key(&self, key: &str) -> bool {
-        self.authority_storage_key() == key
-            || self.binding.authority().legacy_local_authority_id() == Some(key)
+    pub(crate) fn principal_id(&self) -> &str {
+        &self.binding.principal.subject.0
     }
 
-    pub fn principal_id(&self) -> &str {
-        self.binding.principal().subject()
+    pub(crate) fn project_key(&self) -> &ProjectKey {
+        &self.binding.project.key
     }
 
-    pub fn project_key(&self) -> &ProjectKey {
-        self.binding.project().key()
-    }
-
-    pub fn same_workspace_identity(&self, other: &Self) -> bool {
-        self.trust_anchor() == other.trust_anchor()
-            && self.binding.authority() == other.binding.authority()
+    pub(crate) fn same_workspace_identity(&self, other: &Self) -> bool {
+        self.binding.authority == other.binding.authority
             && self.principal_id() == other.principal_id()
             && self.project_key() == other.project_key()
-    }
-
-    /// Names the change store a session records in. Equal exactly when
-    /// [`Self::same_workspace_identity`] holds.
-    pub fn change_store_key(&self) -> String {
-        opaque_hash(
-            "change-store",
-            &serde_json::to_vec(&(
-                self.binding.authority(),
-                self.principal_id(),
-                self.project_key(),
-            ))
-            .expect("workspace identity serialization cannot fail"),
-        )
-    }
-}
-
-impl fmt::Debug for StoredWorkspaceBinding {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("StoredWorkspaceBinding")
-            .field("binding", &self.binding)
-            .field("cwd_handle", &self.cwd_handle)
-            .field(
-                "cursor_label",
-                &self.cursor_label.as_ref().map(|_| "<redacted>"),
-            )
-            .field("cursor", &self.cursor)
-            .finish()
     }
 }
 
@@ -217,8 +228,6 @@ impl From<StoredWorkspaceBinding> for StoredWorkspaceBindingWire {
             version: BINDING_VERSION,
             binding: binding.binding,
             cwd_handle: binding.cwd_handle,
-            cursor_label: binding.cursor_label,
-            cursor: binding.cursor,
         }
     }
 }
@@ -234,37 +243,22 @@ impl<'de> Deserialize<'de> for StoredWorkspaceBinding {
                 WorkspaceBindingError::UnsupportedVersion(wire.version),
             ));
         }
-        match wire.cursor {
-            Some(cursor) if cursor.cwd_handle() != &wire.cwd_handle => Err(
-                serde::de::Error::custom(WorkspaceBindingError::IdentityMismatch),
-            ),
-            Some(cursor) => Self::new_with_cursor(wire.binding, cursor, wire.cursor_label)
-                .map_err(serde::de::Error::custom),
-            None => Self::new(wire.binding, wire.cwd_handle, wire.cursor_label)
-                .map_err(serde::de::Error::custom),
+        let binding = wire.binding;
+        if binding.principal.authority != binding.authority
+            || binding.project.authority != binding.authority
+        {
+            return Err(serde::de::Error::custom(
+                WorkspaceBindingError::IdentityMismatch,
+            ));
         }
+        if binding.authority.trust_anchor.0 != LOCAL_SOURCE {
+            return Err(serde::de::Error::custom(WorkspaceBindingError::NotLocal));
+        }
+        Ok(Self {
+            binding,
+            cwd_handle: wire.cwd_handle,
+        })
     }
-}
-
-fn validate_local(binding: &SessionWorkspaceBinding) -> Result<(), WorkspaceBindingError> {
-    if binding.authority().trust_anchor().as_str() == LOCAL_SOURCE {
-        Ok(())
-    } else {
-        Err(WorkspaceBindingError::NotLocal)
-    }
-}
-
-fn validate_label(label: Option<&str>) -> Result<(), WorkspaceBindingError> {
-    let Some(label) = label else {
-        return Ok(());
-    };
-    if label.len() > MAX_CURSOR_LABEL_BYTES {
-        return Err(WorkspaceBindingError::LabelTooLong);
-    }
-    if label.chars().any(char::is_control) {
-        return Err(WorkspaceBindingError::InvalidLabel);
-    }
-    Ok(())
 }
 
 /// The project key [`StoredWorkspaceBinding::local_from_cwd`] gives `cwd`.
@@ -290,6 +284,9 @@ mod tests {
     const MISSING_CWD: &str = "/definitely/missing/workspace";
     const REMOTE_SOURCE: &str = "https://remote.example";
     const OLD_SANDBOX_RECORD: &str = "sbx_7Kq2mN4pR8sT1vW3xY5zA6";
+    const MISSING_CWD_BINDING: &str = r#"{"version":2,"binding":{"binding_id":"2JC4yJrDChH1jdyFUD7s52xBYbac3AJtgCbmYmaRQq6o","authority":{"version":2,"trust_anchor":"caudra:local:v1","server_id":"BvUPQnKAkFT4sRy3qpfMyhvm6XHa72Xo94YhyJiXpMpP","workspace_id":"AZxp8poyNGKFok3U1RCcAbSmA5NW2hkaMNn6JHjC5yDf","workspace_generation":"Gzs48K7RDLTZMSjXRKGn7Bzjz6AjgWg8SvFZ175fTp5t","resource_namespace_version":"local:v1"},"principal":{"authority":{"version":2,"trust_anchor":"caudra:local:v1","server_id":"BvUPQnKAkFT4sRy3qpfMyhvm6XHa72Xo94YhyJiXpMpP","workspace_id":"AZxp8poyNGKFok3U1RCcAbSmA5NW2hkaMNn6JHjC5yDf","workspace_generation":"Gzs48K7RDLTZMSjXRKGn7Bzjz6AjgWg8SvFZ175fTp5t","resource_namespace_version":"local:v1"},"subject":"CZr8Rnet1oM8myu7cS95jFA1h6XK2RBn4TBMEvY565Um"},"project":{"authority":{"version":2,"trust_anchor":"caudra:local:v1","server_id":"BvUPQnKAkFT4sRy3qpfMyhvm6XHa72Xo94YhyJiXpMpP","workspace_id":"AZxp8poyNGKFok3U1RCcAbSmA5NW2hkaMNn6JHjC5yDf","workspace_generation":"Gzs48K7RDLTZMSjXRKGn7Bzjz6AjgWg8SvFZ175fTp5t","resource_namespace_version":"local:v1"},"key":"D3bVhsGr1rCgkpcZvmRZCEDrKVjDPLoYHvXU6FTzcQWP"}},"cwd_handle":"CNpjGB1PM9VuFj6FdmtQPoVi1ep6bCqhFmq9xNyWqyhG"}"#;
+    const MISSING_CWD_AUTHORITY_KEY: &str = "Fb59JzFHE5PbfYsvHZuie5yEMfffGeKk4g9XpBwixLbh";
+    const IDENTIFIER_SHOWN: &str = "debug output must not show a stored identifier";
 
     fn downgrade_local_authorities(value: &mut serde_json::Value) {
         match value {
@@ -320,18 +317,91 @@ mod tests {
         let second = StoredWorkspaceBinding::local_from_cwd(MISSING_CWD);
 
         assert_eq!(first, second);
-        assert!(!format!("{first:?}").contains(MISSING_CWD));
         assert!(!serde_json::to_string(&first).unwrap().contains(MISSING_CWD));
+    }
+
+    #[test]
+    fn a_local_binding_keeps_its_stored_form_and_keys() {
+        let binding = StoredWorkspaceBinding::local_from_cwd(MISSING_CWD);
+
+        assert_eq!(
+            serde_json::to_string(&binding).unwrap(),
+            MISSING_CWD_BINDING
+        );
+        assert_eq!(binding.authority_storage_key(), MISSING_CWD_AUTHORITY_KEY);
+        assert_eq!(
+            serde_json::from_str::<StoredWorkspaceBinding>(MISSING_CWD_BINDING).unwrap(),
+            binding
+        );
+    }
+
+    #[test]
+    fn debug_output_shows_no_identifier() {
+        let binding = StoredWorkspaceBinding::local_from_cwd(MISSING_CWD);
+        let debug = format!("{binding:?}");
+
+        for identifier in [
+            binding.binding.binding_id.0.as_str(),
+            binding.trust_anchor(),
+            binding.binding.authority.server_id.0.as_str(),
+            binding.principal_id(),
+            binding.project_key().as_str(),
+            binding.cwd_handle(),
+        ] {
+            assert!(!debug.contains(identifier), "{IDENTIFIER_SHOWN}");
+        }
+    }
+
+    #[test_case(&["binding", "binding_id"] ; "binding_id")]
+    #[test_case(&["cwd_handle"] ; "cwd_handle")]
+    #[test_case(&["binding", "principal", "subject"] ; "subject")]
+    fn an_empty_identifier_is_refused(field: &[&str]) {
+        let mut value =
+            serde_json::to_value(StoredWorkspaceBinding::local_from_cwd(MISSING_CWD)).unwrap();
+        let target = field.iter().fold(&mut value, |value, key| &mut value[*key]);
+        *target = serde_json::json!("");
+
+        let error = serde_json::from_value::<StoredWorkspaceBinding>(value).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            WorkspaceBindingError::InvalidIdentifier(MAX_IDENTIFIER_BYTES).to_string()
+        );
+    }
+
+    #[test]
+    fn an_authority_of_an_unknown_version_is_refused() {
+        let mut value =
+            serde_json::to_value(StoredWorkspaceBinding::local_from_cwd(MISSING_CWD)).unwrap();
+        value["binding"]["authority"]["version"] =
+            serde_json::json!(AUTHORITY_IDENTITY_VERSION + 1);
+
+        let error = serde_json::from_value::<StoredWorkspaceBinding>(value).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            WorkspaceBindingError::UnsupportedAuthorityVersion(AUTHORITY_IDENTITY_VERSION + 1)
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn a_legacy_authority_with_a_version_is_refused() {
+        let mut value =
+            serde_json::to_value(StoredWorkspaceBinding::local_from_cwd(MISSING_CWD)).unwrap();
+        value["version"] = serde_json::json!(1);
+        downgrade_local_authorities(&mut value);
+        value["binding"]["authority"]["version"] =
+            serde_json::json!(AUTHORITY_IDENTITY_VERSION + 1);
+
+        assert!(serde_json::from_value::<StoredWorkspaceBinding>(value).is_err());
     }
 
     #[test]
     fn hash_purposes_separate_opaque_identifiers() {
         let binding = StoredWorkspaceBinding::local_from_cwd(MISSING_CWD);
 
-        assert_ne!(
-            binding.binding().binding_id().as_str(),
-            binding.cwd_handle().as_str()
-        );
+        assert_ne!(binding.binding.binding_id.0, binding.cwd_handle());
         assert_ne!(binding.project_key().as_str(), binding.principal_id());
     }
 
@@ -368,20 +438,18 @@ mod tests {
     }
 
     #[test]
-    fn old_local_workspace_bindings_still_load_with_their_existing_storage_key() {
+    fn old_local_workspace_bindings_still_load() {
         let binding = StoredWorkspaceBinding::local_from_cwd(MISSING_CWD);
-        let legacy_key = binding.binding().authority().server_id().to_owned();
+        let legacy_id = binding.binding.authority.server_id.0.clone();
         let mut value = serde_json::to_value(binding).unwrap();
         value["version"] = serde_json::json!(1);
         downgrade_local_authorities(&mut value);
 
         let restored: StoredWorkspaceBinding = serde_json::from_value(value).unwrap();
 
-        assert!(restored.matches_authority_storage_key(&legacy_key));
-        let current_key = restored.authority_storage_key();
+        assert_eq!(restored.binding.authority.workspace_generation.0, legacy_id);
         let rewritten: StoredWorkspaceBinding =
             serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
-        assert!(rewritten.matches_authority_storage_key(&current_key));
         assert!(restored.same_workspace_identity(&rewritten));
     }
 }

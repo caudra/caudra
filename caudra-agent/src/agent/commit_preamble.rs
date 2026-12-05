@@ -16,11 +16,10 @@
 use std::path::Path;
 
 use caudra_providers::Message;
-use caudra_workspace::ScmChangeKind;
 
 use crate::agent::mention_preamble::BUDGET_ERROR;
 use crate::commits::CommitRef;
-use crate::commits::repo::{self, CommitDetail, CommitError};
+use crate::commits::repo::{self, ChangeKind, CommitDetail, CommitError};
 
 /// Bytes one commit may spend of the turn's budget. A merge with a thousand
 /// paths must not crowd out every other attachment the turn asked for.
@@ -126,15 +125,11 @@ fn describe(error: CommitError) -> String {
     }
 }
 
-const fn mark(change: ScmChangeKind) -> &'static str {
+const fn mark(change: ChangeKind) -> &'static str {
     match change {
-        ScmChangeKind::Added => "A",
-        ScmChangeKind::Deleted => "D",
-        ScmChangeKind::Modified => "M",
-        ScmChangeKind::Renamed => "R",
-        ScmChangeKind::Copied => "C",
-        ScmChangeKind::TypeChanged => "T",
-        ScmChangeKind::Unmerged => "U",
+        ChangeKind::Added => "A",
+        ChangeKind::Deleted => "D",
+        ChangeKind::Modified => "M",
     }
 }
 
@@ -207,7 +202,7 @@ mod tests {
         }
     }
 
-    fn file(path: &str, change: ScmChangeKind) -> CommitFile {
+    fn file(path: &str, change: ChangeKind) -> CommitFile {
         CommitFile {
             path: path.to_owned(),
             change,
@@ -219,8 +214,8 @@ mod tests {
         let rendered = render(&detail(
             BODY,
             vec![
-                file("src/auth.rs", ScmChangeKind::Modified),
-                file("src/guard.rs", ScmChangeKind::Added),
+                file("src/auth.rs", ChangeKind::Modified),
+                file("src/guard.rs", ChangeKind::Added),
             ],
         ));
         assert!(
@@ -257,16 +252,15 @@ mod tests {
 
     #[test]
     fn a_truncated_listing_says_so_on_the_element() {
-        let mut truncated = detail(BODY, vec![file("a.rs", ScmChangeKind::Added)]);
+        let mut truncated = detail(BODY, vec![file("a.rs", ChangeKind::Added)]);
         truncated.files_truncated = true;
         assert!(render(&truncated).contains("<files truncated=\"true\">"));
     }
 
-    #[test_case(ScmChangeKind::Added, "A" ; "added")]
-    #[test_case(ScmChangeKind::Deleted, "D" ; "deleted")]
-    #[test_case(ScmChangeKind::Modified, "M" ; "modified")]
-    #[test_case(ScmChangeKind::Renamed, "R" ; "renamed")]
-    fn a_change_is_marked_the_way_git_marks_it(change: ScmChangeKind, expected: &str) {
+    #[test_case(ChangeKind::Added, "A" ; "added")]
+    #[test_case(ChangeKind::Deleted, "D" ; "deleted")]
+    #[test_case(ChangeKind::Modified, "M" ; "modified")]
+    fn a_change_is_marked_the_way_git_marks_it(change: ChangeKind, expected: &str) {
         assert!(
             render(&detail(BODY, vec![file("a.rs", change)])).contains(&format!("{expected} a.rs"))
         );
@@ -303,7 +297,7 @@ mod tests {
     #[test]
     fn an_oversized_commit_is_cut_and_still_closes_its_element() {
         let files = (0..4_000)
-            .map(|index| file(&format!("src/file{index}.rs"), ScmChangeKind::Added))
+            .map(|index| file(&format!("src/file{index}.rs"), ChangeKind::Added))
             .collect();
         let rendered = render(&detail(BODY, files));
         assert!(rendered.len() < MAX_COMMIT_BYTES + 64, "{}", rendered.len());

@@ -161,28 +161,14 @@ fn is_refusal(error: &WorkspaceError) -> bool {
     match error {
         WorkspaceError::LimitExceeded { .. }
         | WorkspaceError::QuotaExceeded { .. }
-        | WorkspaceError::UnsupportedCapability { .. }
         | WorkspaceError::UnsupportedEntry
         | WorkspaceError::Refused { .. } => true,
         WorkspaceError::Unavailable
-        | WorkspaceError::CapabilityMismatch { .. }
-        | WorkspaceError::StaleResource { .. }
-        | WorkspaceError::StaleCursor
-        | WorkspaceError::IdentityMismatch
-        | WorkspaceError::PermissionDenied
-        | WorkspaceError::PolicyDenied
         | WorkspaceError::Conflict
         | WorkspaceError::Busy
-        | WorkspaceError::NotRepository
-        | WorkspaceError::WatchUnavailable
-        | WorkspaceError::TransferIntegrity
-        | WorkspaceError::TransferQuota
-        | WorkspaceError::PendingOperation { .. }
         | WorkspaceError::Cancelled
-        | WorkspaceError::IndeterminateOutcome
-        | WorkspaceError::ResponseTooLarge { .. }
-        | WorkspaceError::InvalidResponse { .. }
-        | WorkspaceError::Transport { .. } => false,
+        | WorkspaceError::TimedOut
+        | WorkspaceError::InvalidResponse { .. } => false,
     }
 }
 
@@ -596,9 +582,7 @@ mod tests {
 
     use caudra_config::SnapshotsConfig;
     use caudra_storage::id::ItemId;
-    use caudra_workspace::{
-        RecordLimits, RecordScope, TransportErrorKind, WorkspaceCapability, WorkspaceError,
-    };
+    use caudra_workspace::{RecordLimits, RecordScope, WorkspaceError};
     use futures_lite::future::{self, poll_once};
     use test_case::test_case;
 
@@ -635,7 +619,6 @@ mod tests {
 
     #[test_case(WorkspaceError::LimitExceeded { limit: None, maximum: None } ; "a_ceiling")]
     #[test_case(WorkspaceError::QuotaExceeded { limit: None, maximum: None } ; "a_full_store")]
-    #[test_case(WorkspaceError::UnsupportedCapability { capability: WorkspaceCapability::ChangeRecords } ; "a_host_without_the_contract")]
     #[test_case(WorkspaceError::UnsupportedEntry ; "an_unsupported_entry")]
     #[test_case(WorkspaceError::Refused { code: 1, symbolic: "declined".into() } ; "an_unmapped_refusal")]
     fn a_refused_record_lets_the_call_run_and_reports_a_gap(error: WorkspaceError) {
@@ -654,11 +637,9 @@ mod tests {
     }
 
     #[test_case(WorkspaceError::Busy ; "a_busy_host")]
-    #[test_case(WorkspaceError::Transport { kind: TransportErrorKind::Disconnected } ; "a_lost_connection")]
-    #[test_case(WorkspaceError::PolicyDenied ; "a_policy_denial")]
-    #[test_case(WorkspaceError::PermissionDenied ; "a_permission_denial")]
+    #[test_case(WorkspaceError::TimedOut ; "a_timeout")]
     #[test_case(WorkspaceError::Unavailable ; "an_unavailable_host")]
-    #[test_case(WorkspaceError::IndeterminateOutcome ; "an_indeterminate_outcome")]
+    #[test_case(WorkspaceError::Cancelled ; "a_cancelled_record")]
     fn a_record_that_may_still_open_blocks_the_call(error: WorkspaceError) {
         smol::block_on(async {
             let changes = Arc::new(FakeChanges::failing_begin(error.clone()));
@@ -697,9 +678,7 @@ mod tests {
     #[test]
     fn a_finish_that_fails_after_the_call_ran_reports_a_gap() {
         smol::block_on(async {
-            let error = WorkspaceError::Transport {
-                kind: TransportErrorKind::Timeout,
-            };
+            let error = WorkspaceError::TimedOut;
             let changes = Arc::new(FakeChanges::failing_finish(error.clone()));
             let (ctx, events) = recording_ctx(Some(changes.recorder(Path::new(ROOT))));
 
@@ -732,7 +711,7 @@ mod tests {
     }
 
     #[test_case(None ; "and_kept")]
-    #[test_case(Some(WorkspaceError::Transport { kind: TransportErrorKind::Timeout }) ; "or_reported_as_a_gap")]
+    #[test_case(Some(WorkspaceError::TimedOut) ; "or_reported_as_a_gap")]
     fn a_record_whose_call_is_dropped_while_running_is_finished(failure: Option<WorkspaceError>) {
         smol::block_on(async {
             let changes = Arc::new(

@@ -714,15 +714,10 @@ fn settled(
             error,
             side_effects_possible,
         } => unsettled_if(*side_effects_possible, &error.message),
-        OperationState::Cancelled {
-            side_effects_possible,
-        }
-        | OperationState::Indeterminate {
+        OperationState::Indeterminate {
             side_effects_possible,
         } => unsettled_if(*side_effects_possible, INTERRUPTED),
-        OperationState::NeverSeen | OperationState::Forgotten => {
-            Settled::Unchanged(PREPARED_EXPIRED.to_owned())
-        }
+        OperationState::NeverSeen => Settled::Unchanged(PREPARED_EXPIRED.to_owned()),
     }
 }
 

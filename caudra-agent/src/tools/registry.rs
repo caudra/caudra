@@ -19,7 +19,7 @@ use caudra_providers::DocumentSource;
 use caudra_storage::local_documents::LocalDocumentError;
 use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
-use caudra_workspace::{RecordScope, TransportErrorKind, WorkspaceError};
+use caudra_workspace::{RecordScope, WorkspaceError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -246,10 +246,7 @@ impl From<&WorkspaceError> for ToolFailure {
     fn from(error: &WorkspaceError) -> Self {
         match error {
             WorkspaceError::Cancelled => Self::Cancelled,
-            WorkspaceError::Transport {
-                kind: TransportErrorKind::Timeout,
-            } => Self::Timeout,
-            WorkspaceError::PermissionDenied | WorkspaceError::PolicyDenied => Self::Denied,
+            WorkspaceError::TimedOut => Self::Timeout,
             WorkspaceError::LimitExceeded { .. } => Self::InvalidInput,
             WorkspaceError::Refused { symbolic, .. } => Self::from_code(symbolic),
             _ => Self::Other,

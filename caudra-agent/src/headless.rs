@@ -5289,7 +5289,6 @@ mod tests {
     use caudra_storage::sessions::{RecordCoverage, generate_title};
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_storage::usage_ledger::UsageLedger;
-    use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_workspace::WorkspaceChangeService;
     use futures_lite::future;
     use tempfile::TempDir;
@@ -5357,6 +5356,8 @@ mod tests {
         "a stored run must hold the spend of every request it made, and its end";
 
     const FLUSH_LET_GO: &str = "a flush no forwarder can answer must return";
+
+    const COVERED_STORE: &str = "covered-store";
 
     const QUEUED_PROMPT: &str = "queued while a controller held it";
 
@@ -5494,12 +5495,11 @@ mod tests {
 
     #[test]
     fn a_local_run_without_a_store_covers_nothing() {
-        let binding = StoredWorkspaceBinding::local_from_cwd(CWD);
         let mut session = StoredSession::new(MODEL_SPEC, CWD);
         session
             .replace_messages(History::new(vec![Message::user(CHANGE_PROMPT.into())]).into_items());
         session.meta.record_coverage = Some(RecordCoverage {
-            store: binding.change_store_key(),
+            store: COVERED_STORE.to_owned(),
             since: None,
         });
 
